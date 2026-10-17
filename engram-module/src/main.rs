@@ -1210,6 +1210,10 @@ struct HealthSnapshot {
     /// The durable streak is diagnostic only. Whether it actually closes the
     /// capture gate comes from CaptureFailureGateEvaluation.
     capture_failure_count: u64,
+    /// The latest capture attempt's outcome code (`None` for a success or no
+    /// attempt yet). The health probe needs it to tell whether the streak above
+    /// can close the gate at all, and to say when the loop is idle.
+    capture_outcome_code: Option<String>,
     /// When this snapshot was computed. Because the cache refreshes only
     /// when a run RETURNS, every field above is frozen for the whole
     /// duration of a long publish — a multi-hour upload leaves
@@ -2232,7 +2236,7 @@ fn capture_outcome_class(code: &str) -> &'static str {
         "running" => "running",
         // The loop ran and had nothing to do. Not a refusal; its TIMESTAMP is
         // the live-producer proof that the capture loop is reaching the funnel.
-        "nothing_to_capture" => "routine",
+        engram_store::NOTHING_TO_CAPTURE_CODE => "routine",
         engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => "transient",
         // A caller sent a malformed request. Nothing about the box is wrong.
         "invalid_request" => "caller",
@@ -3116,15 +3120,18 @@ impl EngramState {
         // due. With a daily cadence that leaves it unevaluated for up to a day
         // after every restart, and health used to read degraded for all of
         // that time on a module with nothing wrong. The gate can only hold
-        // with a ceiling-sized failure streak, and the streak is already in
-        // the snapshot, so below the ceiling the answer is known to be "not
-        // halted" without the environment check. At or above the ceiling it
-        // stays unknown until the scheduler measures. A snapshot that has
-        // never been refreshed says nothing about the streak, so it settles
-        // nothing.
+        // with a ceiling-sized failure streak whose latest outcome is a real
+        // failure, and both are already in the snapshot, so otherwise the
+        // answer is known to be "not halted" without the environment check.
+        // A real-failure streak at or above the ceiling stays unknown until
+        // the scheduler measures. A snapshot that has never been refreshed
+        // says nothing about the streak, so it settles nothing.
         let capture_failure_halted = capture_failure_gate.halted().or_else(|| {
             (snap.computed_at.is_some()
-                && !failure_streak_can_close_capture_gate(snap.capture_failure_count))
+                && !failure_streak_can_close_capture_gate(
+                    snap.capture_outcome_code.as_deref(),
+                    snap.capture_failure_count,
+                ))
             .then_some(false)
         });
         let captures_running = (self.active_run.load(std::sync::atomic::Ordering::Acquire)
@@ -3294,6 +3301,19 @@ impl EngramState {
         } else {
             format!(" capture=HALTED ({})", halt_reasons.join("; "))
         };
+        // The latest attempt ran and found no module catalog or declared
+        // repository. That is the normal state of a freshly enrolled machine,
+        // not a fault, so it leaves the status Ok; the line says so, so that a
+        // reader seeing nothing staged knows why. It shares the `capture=` key
+        // with HALTED, so it is shown only when no halt is.
+        let capture_idle =
+            snap.capture_outcome_code.as_deref() == Some(engram_store::NOTHING_TO_CAPTURE_CODE);
+        let halt_detail = if halt_detail.is_empty() && capture_idle {
+            " capture=IDLE (no module has a backup catalog and no repository is declared yet)"
+                .to_string()
+        } else {
+            halt_detail
+        };
         let gate_detail = if gate_unknown {
             " captureFailureGate=NOT_EVALUATED (the scheduler has not measured the environment)"
         } else {
@@ -3364,6 +3384,9 @@ impl EngramState {
                 .age()
                 .map(|age| age.as_millis() as u64),
             "captureConsecutiveFailures": snap.capture_failure_count,
+            // True when the latest attempt found nothing to capture, mirroring
+            // the capture=IDLE segment of the detail line.
+            "captureIdle": capture_idle,
             // Publish recency in machine-readable form, mirroring the
             // publish= segment of the detail line. `lastPublishUnix` and
             // `publishAgeSeconds` are null when no generation has ever
@@ -3577,8 +3600,8 @@ impl EngramState {
         // a read failure the previous snapshot stands and its age keeps
         // growing, which is the one signal that says "refresh is failing"
         // rather than "nothing is happening".
-        let (stats, capture_failure_count) = match self.store.as_ref() {
-            None => (engram_store::GenerationStats::default(), 0),
+        let (stats, capture_failure_count, capture_outcome_code) = match self.store.as_ref() {
+            None => (engram_store::GenerationStats::default(), 0, None),
             Some(store) => {
                 let stats = match store.generation_stats() {
                     Ok(stats) => stats,
@@ -3589,8 +3612,10 @@ impl EngramState {
                         return;
                     }
                 };
-                let failures = match store.capture_attempt() {
-                    Ok(attempt) => attempt.map(|a| a.consecutive_failures).unwrap_or(0),
+                let (failures, outcome_code) = match store.capture_attempt() {
+                    Ok(attempt) => attempt
+                        .map(|a| (a.consecutive_failures, a.outcome_code))
+                        .unwrap_or((0, None)),
                     Err(error) => {
                         eprintln!(
                             "engram: health refresh skipped, capture attempt unreadable: {error}"
@@ -3598,7 +3623,7 @@ impl EngramState {
                         return;
                     }
                 };
-                (stats, failures)
+                (stats, failures, outcome_code)
             }
         };
         // Publish progress from the durable rows, so a publish orphaned by
@@ -3707,6 +3732,7 @@ impl EngramState {
             // scheduler-written in-memory cache.
             capture_halted: stats.staged_unpublished >= BACKPRESSURE_CAPTURE_LIMIT,
             capture_failure_count,
+            capture_outcome_code,
             computed_at: Some(std::time::Instant::now()),
             publish,
             last_verify,
@@ -13079,7 +13105,7 @@ impl EngramState {
             ));
         }
         if capture_set.is_empty() {
-            return Err(("nothing_to_capture".into(), format!("no enrolled module descriptors or declared repo paths found: {fleet_status:?}; repo skips: {:?}", repo_discovery.skips)));
+            return Err((engram_store::NOTHING_TO_CAPTURE_CODE.into(), format!("no enrolled module descriptors or declared repo paths found: {fleet_status:?}; repo skips: {:?}", repo_discovery.skips)));
         }
 
         // Per-catalog planning cannot see cross-module collisions. Discovery has
@@ -16972,10 +16998,12 @@ fn capture_failure_gate_holds(state: &EngramState, environment: [u8; 32]) -> Opt
     match state.store.as_ref().map(|store| store.capture_attempt()) {
         None => Some(false),
         Some(Ok(attempt)) => Some(attempt.is_some_and(|attempt| {
-            failure_streak_can_close_capture_gate(attempt.consecutive_failures)
-                && attempt
-                    .attempt_environment
-                    .is_some_and(|previous| previous == environment)
+            failure_streak_can_close_capture_gate(
+                attempt.outcome_code.as_deref(),
+                attempt.consecutive_failures,
+            ) && attempt
+                .attempt_environment
+                .is_some_and(|previous| previous == environment)
         })),
         Some(Err(error)) => {
             eprintln!("engram scheduler: capture failure gate not evaluated: {error}");
@@ -16988,8 +17016,26 @@ fn capture_failure_gate_holds(state: &EngramState, environment: [u8; 32]) -> Opt
 /// this many consecutive failures are recorded. The health probe uses it on its
 /// own to settle the gate without the environment (see `health_report`), so
 /// both callers must go through this one function.
-fn failure_streak_can_close_capture_gate(consecutive_failures: u64) -> bool {
-    consecutive_failures >= CAPTURE_FAILURE_CEILING
+///
+/// The streak counts only while the latest recorded outcome is itself a real
+/// failure (class `halted`). Any other latest outcome means the most recent
+/// attempt did not fail, so there is nothing for the gate to hold back. An
+/// idle tick can carry a real-failure streak (the store neither adds to it nor
+/// clears it), and the gate opening for that tick is safe: the next real
+/// failure latches a `halted` outcome again with the streak one higher, and
+/// the gate closes again.
+///
+/// Deriving the answer from the latched outcome is also what opens the gate
+/// on a store written by an older binary, which counted `nothing_to_capture`
+/// as a strike and so could leave `nothing_to_capture` with a ceiling-sized
+/// streak. Old and new rows are read by the same rule, so no migration
+/// rewrites them.
+fn failure_streak_can_close_capture_gate(
+    outcome_code: Option<&str>,
+    consecutive_failures: u64,
+) -> bool {
+    outcome_code.is_some_and(|code| capture_outcome_class(code) == "halted")
+        && consecutive_failures >= CAPTURE_FAILURE_CEILING
 }
 
 fn evaluate_capture_failure_gate(
@@ -21104,20 +21150,23 @@ mod tests {
             "an idle loop must not raise a capture alarm"
         );
         assert_eq!(
-            row.consecutive_failures, 1,
-            "non-success advances the streak"
+            row.consecutive_failures, 0,
+            "an idle attempt is not a failure, so it adds no strike to the streak"
         );
 
-        // The halt that actually happened.
-        store
-            .record_capture_attempt_with_cost(
-                Some("dedup_map_unreadable"),
-                Some("slabs unresolvable"),
-                None,
-                None,
-                engram_store::CaptureCaller::Scheduler,
-            )
-            .expect("latch a halt");
+        // Two real failures: a dedup map whose slabs cannot be resolved halts
+        // capture, and each one adds a strike.
+        for _ in 0..2 {
+            store
+                .record_capture_attempt_with_cost(
+                    Some("dedup_map_unreadable"),
+                    Some("slabs unresolvable"),
+                    None,
+                    None,
+                    engram_store::CaptureCaller::Scheduler,
+                )
+                .expect("latch a halt");
+        }
         let row = store.capture_attempt().unwrap().expect("a row must exist");
         assert_eq!(
             capture_outcome_class(row.outcome_code.as_deref().unwrap()),
@@ -21388,6 +21437,239 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// One scheduler tick in fleet-discovery mode, the way the daemon's own
+    /// loop runs it: no descriptor is named, so the tick captures whatever
+    /// module catalogs the data home holds.
+    async fn fleet_scheduler_tick(state: &Arc<EngramState>) {
+        capture_scheduler_tick(
+            Arc::clone(state),
+            &due_capture_inputs(),
+            |_| json!({ "captureOnly": true }),
+        )
+        .await;
+    }
+
+    fn backup_acquisitions(state: &EngramState) -> usize {
+        state
+            .run_acquisitions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|kind| **kind == RunKind::Backup)
+            .count()
+    }
+
+    /// A freshly enrolled machine where no module has written a backup catalog
+    /// yet: every tick ends `nothing_to_capture`. Those ticks used to count as
+    /// failures, so the third one closed the capture gate and health read
+    /// HALTED on a machine with nothing wrong. They must leave the streak at
+    /// zero, the gate open, and health Ok with the idle state named, while a
+    /// module holding databases without a catalog still shows as unprotected.
+    #[tokio::test]
+    async fn idle_capture_ticks_leave_the_gate_open_and_health_routine() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let module_dir = data_home.join("notes");
+        std::fs::create_dir_all(&module_dir).unwrap();
+        std::fs::write(module_dir.join("notes.db"), b"a store with no catalog").unwrap();
+        let state = Arc::new(state);
+
+        let ticks = CAPTURE_FAILURE_CEILING as usize + 2;
+        for _ in 0..ticks {
+            fleet_scheduler_tick(&state).await;
+        }
+        assert_eq!(
+            backup_acquisitions(&state),
+            ticks,
+            "every idle tick must still run: the gate must not stop the loop"
+        );
+        let row = state
+            .store
+            .as_ref()
+            .unwrap()
+            .capture_attempt()
+            .unwrap()
+            .expect("idle ticks are latched");
+        assert_eq!(
+            row.outcome_code.as_deref(),
+            Some(engram_store::NOTHING_TO_CAPTURE_CODE),
+            "precondition: the fixture must be idle, not failing: {:?}",
+            row.detail
+        );
+        assert_eq!(
+            row.consecutive_failures, 0,
+            "nothing_to_capture must not count toward the capture failure streak"
+        );
+
+        let prepared = prepare_scheduler_capture(
+            &state,
+            &due_capture_inputs(),
+            |_| json!({ "captureOnly": true }),
+        )
+        .expect("a due capture must be evaluated");
+        assert_eq!(
+            prepared.gate.halted(),
+            Some(false),
+            "idle ticks must leave the capture gate open"
+        );
+        drop(prepared);
+
+        state.refresh_health_cache();
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(
+            health,
+            HealthStatus::Ok,
+            "an idle machine is healthy: {detail}"
+        );
+        assert!(
+            !detail.contains("HALTED"),
+            "idle must not read as halted: {detail}"
+        );
+        assert!(
+            detail.contains("capture=IDLE (no module has a backup catalog"),
+            "health must say why nothing is captured: {detail}"
+        );
+        assert_eq!(metrics["captureHalted"], json!(false));
+        assert_eq!(metrics["captureIdle"], json!(true));
+
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["unprotectedModules"],
+            json!([{ "module": "notes", "stores": 1 }]),
+            "a module holding a database with no catalog is still unprotected data"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// The row an older binary leaves on such a machine: it counted every idle
+    /// tick as a failure, so the latch reads `nothing_to_capture` with a streak
+    /// past the ceiling and the environment it was recorded under. After the
+    /// upgrade that row alone must not keep the gate closed, or the machine
+    /// stays halted until somebody intervenes.
+    #[test]
+    fn a_legacy_idle_row_past_the_ceiling_leaves_the_gate_open() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let params = json!({ "captureOnly": true });
+        let environment = capture_environment_token(&state, &params);
+        let store = state.store.as_ref().unwrap();
+        store
+            .record_capture_attempt_with_cost(
+                Some("capture_failed"),
+                Some("seed"),
+                None,
+                Some(environment),
+                engram_store::CaptureCaller::Scheduler,
+            )
+            .unwrap();
+        let database = rusqlite::Connection::open(data_home.join("engram/store.db")).unwrap();
+        database
+            .execute(
+                "UPDATE capture_attempt_latch SET consecutive_failures = 7 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            capture_failure_gate_holds(&state, environment),
+            Some(true),
+            "control: seven real failures in this environment do close the gate"
+        );
+
+        // Exactly what the older binary wrote: only the outcome differs from
+        // the control above.
+        database
+            .execute(
+                "UPDATE capture_attempt_latch
+                    SET outcome_code = 'nothing_to_capture',
+                        detail = 'no enrolled module descriptors or declared repo paths found'
+                  WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        drop(database);
+        let row = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(
+            row.outcome_code.as_deref(),
+            Some(engram_store::NOTHING_TO_CAPTURE_CODE)
+        );
+        assert_eq!(row.consecutive_failures, 7);
+        assert_eq!(row.attempt_environment, Some(environment));
+
+        assert_eq!(
+            capture_failure_gate_holds(&state, environment),
+            Some(false),
+            "a latched nothing_to_capture row must not keep the capture gate closed"
+        );
+        let prepared = prepare_scheduler_capture(&state, &due_capture_inputs(), |_| params.clone())
+            .expect("a due capture must be evaluated");
+        assert_eq!(prepared.gate.halted(), Some(false));
+        drop(prepared);
+        state.refresh_health_cache();
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, HealthStatus::Ok, "{detail}");
+        assert!(!detail.contains("HALTED"), "{detail}");
+        assert_eq!(metrics["captureFailureCeilingReached"], json!(false));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// The recovery a machine needs with nobody at it: after any number of
+    /// idle ticks, the first tick after a module writes its catalog captures.
+    #[tokio::test]
+    async fn idle_ticks_then_a_new_module_catalog_capture_on_the_next_tick() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let state = Arc::new(state);
+        let idle_ticks = CAPTURE_FAILURE_CEILING as usize + 1;
+        for _ in 0..idle_ticks {
+            fleet_scheduler_tick(&state).await;
+        }
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(
+            store
+                .capture_attempt()
+                .unwrap()
+                .unwrap()
+                .outcome_code
+                .as_deref(),
+            Some(engram_store::NOTHING_TO_CAPTURE_CODE),
+            "precondition: the ticks so far found nothing to capture"
+        );
+        assert_eq!(store.generation_stats().unwrap().staged, 0);
+
+        let module_dir = data_home.join("demo");
+        std::fs::create_dir_all(module_dir.join("tree")).unwrap();
+        std::fs::write(module_dir.join("tree/data.bin"), b"module data").unwrap();
+        write_fleet_descriptor(
+            &data_home,
+            "demo",
+            r#"{"schema_version":1,"module_id":"demo","entries":[
+                {"entry_id":"demo/tree","class":"portable","mechanism":"filetree","path":"tree"}
+            ]}"#,
+        );
+        fleet_scheduler_tick(&state).await;
+
+        assert_eq!(
+            backup_acquisitions(&state),
+            idle_ticks + 1,
+            "the tick after the catalog appears must run a capture"
+        );
+        assert_eq!(
+            store.generation_stats().unwrap().staged,
+            1,
+            "the new catalog must be captured without an operator"
+        );
+        let row = store.capture_attempt().unwrap().unwrap();
+        assert!(row.outcome_code.is_none(), "a success: {:?}", row.detail);
+        assert_eq!(row.consecutive_failures, 0);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
     }
 
     /// Latch a failure streak at the ceiling under the environment `params`
