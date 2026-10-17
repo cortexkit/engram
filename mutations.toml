@@ -6367,3 +6367,51 @@ target = "--lib"
 select = "expected"
 expect_red = ["catalog::tests::non_captured_classes_parse_without_mechanism"]
 expect_message = "non-captured entries need no mechanism"
+
+[[control]]
+id = "carried-entries-declare-support-for-their-objects"
+guards = "A carried entry's objects keep their support edges and closure claims in the publication declaration, so a real reclamation pass leaves them Live"
+file = "engram-module/src/main.rs"
+old = '''        journal.publication = Some(engram_core::staging::PublicationPlan {
+            declaration,
+            upload_ids: split.upload_ids.clone(),
+            pin_ids: split.pin_ids.clone(),'''
+new = '''        let mut declaration = declaration; // NON-VACUITY BREAK
+        let carried_ids: std::collections::BTreeSet<[u8; 16]> = carried
+            .entries
+            .values()
+            .flat_map(|(_, items)| engram_core::staging::entry_closure(items).map(|r| r.object_id))
+            .collect();
+        let carried_key = engram_core::account::derive_entry_pseudonym_key(&bmk_epoch0);
+        let carried_pseudonyms: Vec<[u8; 16]> = carried
+            .entries
+            .keys()
+            .map(|entry_id| engram_core::account::entry_pseudonym(&carried_key, entry_id))
+            .collect();
+        declaration
+            .support
+            .retain(|edge| !carried_pseudonyms.contains(&edge.entry_pseudonym));
+        declaration
+            .closure
+            .retain(|claim| !carried_ids.contains(&claim.object_id));
+        for entry in &mut declaration.entries {
+            if carried_pseudonyms.contains(&entry.entry_pseudonym) {
+                entry.object_count = 0;
+            }
+        }
+        let kept_pins: Vec<[u8; 16]> = split
+            .pin_ids
+            .iter()
+            .copied()
+            .filter(|id| !carried_ids.contains(id))
+            .collect();
+        journal.publication = Some(engram_core::staging::PublicationPlan {
+            declaration,
+            upload_ids: split.upload_ids.clone(),
+            pin_ids: kept_pins,'''
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::carried_entries_of_a_rejected_module_survive_a_real_reclamation_pass"]
+expect_message = "must stay Live after reclamation"
