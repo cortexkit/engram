@@ -119,6 +119,10 @@ async fn start_daemon_with(
     let router = std::sync::Arc::new(Router::with_control_handler(std::sync::Arc::new(control)));
     let forwarding = router.forwarding();
     let auth = ServerAuth::new(conn.key, conn.daemon_id, conn.daemon_ver);
+    daemon_starts()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(port, (Instant::now(), temp_dir.clone()));
     let task = tokio::spawn(serve_listener(listener, router, auth));
     TestDaemon {
         registry,
@@ -292,10 +296,114 @@ pub(crate) async fn control_rpc(
     .expect("control RPC never received its correlated reply")
 }
 
+/// When each test daemon started listening and its temp directory, keyed by
+/// its port, so a setup failure on a consumer stream can say how long after
+/// daemon start it came and find that daemon's managed store.
+type DaemonStarts = std::collections::HashMap<u16, (Instant, PathBuf)>;
+
+fn daemon_starts() -> &'static std::sync::Mutex<DaemonStarts> {
+    static STARTS: std::sync::OnceLock<std::sync::Mutex<DaemonStarts>> = std::sync::OnceLock::new();
+    STARTS.get_or_init(Default::default)
+}
+
+fn daemon_of(stream: &TcpStream) -> Option<(Instant, PathBuf)> {
+    let peer = stream.peer_addr().ok()?;
+    daemon_starts()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&peer.port())
+        .cloned()
+}
+
+fn since_daemon_start(stream: &TcpStream) -> String {
+    match daemon_of(stream) {
+        Some((started, _)) => format!("{:?}", started.elapsed()),
+        None => "unknown (no daemon recorded for this stream)".to_owned(),
+    }
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// When the engram module's managed store applied its schema migrations,
+/// relative to `sent_unix` (when the refused request was sent), read from the
+/// `applied_at_unix` column the store's migration runner stamps on each one.
+/// The module opens and migrates its store after the daemon has registered
+/// it and before its frame loop reads anything, so this says whether that
+/// startup work was still running while the request waited.
+fn store_migration_timeline(stream: &TcpStream, sent_unix: i64) -> String {
+    let Some((_, temp_dir)) = daemon_of(stream) else {
+        return "store: unknown daemon".to_owned();
+    };
+    let path = temp_dir
+        .join("data/cortexkit")
+        .join(MODULE_ID)
+        .join("store.db");
+    if !path.exists() {
+        return format!("store: none at {}", path.display());
+    }
+    let read = || -> rusqlite::Result<(i64, i64, i64)> {
+        let conn = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        conn.busy_timeout(Duration::from_secs(2))?;
+        conn.query_row(
+            "SELECT COUNT(*), MIN(applied_at_unix), MAX(applied_at_unix) FROM cortexkit_schema_version",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+    };
+    match read() {
+        Ok((count, first, last)) => format!(
+            "store: {count} migrations applied from {:+}s to {:+}s relative to the request \
+             (now {:+}s)",
+            first - sent_unix,
+            last - sent_unix,
+            unix_now_secs() - sent_unix,
+        ),
+        Err(error) => format!("store: unreadable at {}: {error}", path.display()),
+    }
+}
+
+/// Return a control reply's JSON body, or panic naming what the daemon said
+/// instead: the decoded subc `ErrorBody` (code, message, detail), the request
+/// that was refused, and how long after daemon start the refusal came.
+fn expect_control_response(
+    stream: &TcpStream,
+    frame: &subc_protocol::Frame,
+    request: &str,
+    context: impl FnOnce() -> String,
+) -> Value {
+    if frame.header.ty == FrameType::Response {
+        return serde_json::from_slice(&frame.body).unwrap();
+    }
+    let elapsed = since_daemon_start(stream);
+    let context = context();
+    match serde_json::from_slice::<subc_protocol::ErrorBody>(&frame.body) {
+        Ok(error) if frame.header.ty == FrameType::Error => panic!(
+            "{request} refused {elapsed} after daemon start: code={} message={:?} detail={}; {context}",
+            error.code,
+            error.message,
+            error
+                .detail
+                .map_or_else(|| "none".to_owned(), |detail| detail.to_string()),
+        ),
+        _ => panic!(
+            "{request} answered with a {:?} frame {elapsed} after daemon start, not a Response: {}; {context}",
+            frame.header.ty,
+            String::from_utf8_lossy(&frame.body)
+        ),
+    }
+}
+
 async fn catalog_list(stream: &mut TcpStream, corr: u64) -> Vec<Value> {
     let frame = control_rpc(stream, corr, serde_json::json!({ "op": "catalog.list" })).await;
-    assert_eq!(frame.header.ty, FrameType::Response);
-    let value: Value = serde_json::from_slice(&frame.body).unwrap();
+    let value = expect_control_response(stream, &frame, "catalog.list", String::new);
     value["modules"].as_array().cloned().unwrap_or_default()
 }
 
@@ -308,14 +416,19 @@ pub(crate) async fn route_open(
         module_id: MODULE_ID.to_string(),
     };
     let identity = BindIdentity::new(project_root, "engram-e2e", "session-1");
+    let sent_unix = unix_now_secs();
     let frame = control_rpc(
         stream,
         corr,
         serde_json::json!({ "op": "route.open", "target": target, "identity": identity }),
     )
     .await;
-    assert_eq!(frame.header.ty, FrameType::Response);
-    let value: Value = serde_json::from_slice(&frame.body).unwrap();
+    let value = expect_control_response(
+        stream,
+        &frame,
+        &format!("route.open of the {MODULE_ID} management surface"),
+        || store_migration_timeline(stream, sent_unix),
+    );
     (
         value["route_channel"].as_u64().unwrap() as u16,
         value["route_epoch"].as_u64().unwrap_or(0) as u32,
