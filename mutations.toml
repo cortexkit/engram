@@ -6415,3 +6415,17 @@ command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::carried_entries_of_a_rejected_module_survive_a_real_reclamation_pass"]
 expect_message = "must stay Live after reclamation"
+
+[[control]]
+id = "absent-portable-source-carries-last-good-copy"
+guards = "A portable entry whose source is absent is skipped without stopping the fleet, and its last good copy is carried into the new generation"
+file = "engram-module/src/main.rs"
+old = '''            if let Some(items) = journal.entries.get(&source.entry_id) {'''
+new = '''            if let Some(items) = None::<&Vec<engram_core::staging::StagedItem>> { // NON-VACUITY BREAK'''
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::missing_fleet_source_carries_its_last_good_copy_forward"]
+expect_message = "alpha plus carried beta"
