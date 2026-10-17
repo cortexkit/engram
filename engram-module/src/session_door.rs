@@ -734,7 +734,7 @@ mod tests {
                 epoch: 1,
                 principal: Some(Principal::Direct),
                 scoped: false,
-                session_door: true,
+                kind: crate::agent_sync::BindingKind::SessionDoor,
             },
         );
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);

@@ -24,6 +24,7 @@ mod capture_manifest;
 mod cloud;
 mod config;
 mod cut_ops;
+mod device_streams;
 mod export;
 mod fleet;
 mod keystore;
@@ -17492,20 +17493,26 @@ async fn handle_frame(
                 .unwrap_or(false);
             tokio::spawn(async move {
                 let result = if agent_route {
-                    let door = state
+                    let kind = state
                         .agent_routes
                         .lock()
                         .ok()
                         .and_then(|routes| {
                             routes
                                 .get(&frame.header.channel)
-                                .map(|binding| binding.session_door)
+                                .map(|binding| binding.kind)
                         })
-                        .unwrap_or(false);
-                    if door {
-                        session_door::serve(frame, &writer, &state).await
-                    } else {
-                        agent_sync::serve(frame, &writer, &state).await
+                        .unwrap_or(agent_sync::BindingKind::AgentSync);
+                    match kind {
+                        agent_sync::BindingKind::SessionDoor => {
+                            session_door::serve(frame, &writer, &state).await
+                        }
+                        agent_sync::BindingKind::DeviceStreams => {
+                            device_streams::serve(frame, &writer, &state).await
+                        }
+                        agent_sync::BindingKind::AgentSync => {
+                            agent_sync::serve(frame, &writer, &state).await
+                        }
                     }
                 } else {
                     handle_management_request(frame, &writer, &state).await
@@ -17562,7 +17569,10 @@ async fn handle_control_request(
             if let Ok(mut routes) = state.agent_routes.lock() {
                 routes.remove(&route_channel);
             }
-            if agent_sync::is_target(&target) || session_door::is_target(&target) {
+            if agent_sync::is_target(&target)
+                || session_door::is_target(&target)
+                || device_streams::is_target(&target)
+            {
                 state
                     .agent_routes
                     .lock()
@@ -17570,7 +17580,13 @@ async fn handle_control_request(
                     .insert(
                         route_channel,
                         agent_sync::Binding {
-                            session_door: session_door::is_target(&target),
+                            kind: if session_door::is_target(&target) {
+                                agent_sync::BindingKind::SessionDoor
+                            } else if device_streams::is_target(&target) {
+                                agent_sync::BindingKind::DeviceStreams
+                            } else {
+                                agent_sync::BindingKind::AgentSync
+                            },
                             epoch,
                             principal,
                             scoped: scope.is_some(),
@@ -18090,6 +18106,11 @@ fn manifest(module_id: &str) -> ModuleManifest {
         transport: subc_protocol::manifest::InternalTransport::Bulk,
         agent_facing: false,
         operations: session_door::METHODS.iter().map(|s| (*s).into()).collect(),
+    }, ProviderRole::InternalService {
+        service_id: device_streams::SERVICE_ID.into(),
+        transport: subc_protocol::manifest::InternalTransport::Bulk,
+        agent_facing: false,
+        operations: device_streams::METHODS.iter().map(|s| (*s).into()).collect(),
     }, ProviderRole::ManagementSurface {
             // Concurrent delivery is load-bearing, not merely tolerated: a
             // wire-driven publish runs for minutes, and serial delivery would
