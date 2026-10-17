@@ -107,6 +107,8 @@ mod restore_routes;
 mod roster_routes;
 #[path = "session_routes.rs"]
 mod session_routes;
+#[path = "stream_routes.rs"]
+mod stream_routes;
 #[path = "sync_routes.rs"]
 mod sync_routes;
 #[path = "wrapper_row_routes.rs"]
@@ -333,6 +335,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
 ) -> Option<Result<Response>> {
     let path = req.path();
     if let Err(error) = rows.prepare_publish_schema() {
+        if let Some(route) = stream_routes::route_name(&path) {
+            return Some(stream_routes::unavailable(route, &error).response());
+        }
         if matches!(
             path.trim_matches('/').split('/').nth(2),
             Some("identity-log" | "record")
@@ -344,6 +349,14 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             );
         }
         return Some(crate::internal_error(&path, &error));
+    }
+    // Stream resends and reads remain available to removed devices; only the
+    // append decision's insert path checks current roster membership.
+    if let Some(response) = stream_routes::dispatch(req, rows, account_do).await {
+        return Some(named(
+            stream_routes::route_name(&path).unwrap_or("stream"),
+            response,
+        ));
     }
     if req.method() == Method::Post && path.ends_with("/meter") {
         return Some(record_edge_meter(req, rows, account_do).await);

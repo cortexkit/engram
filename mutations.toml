@@ -5696,3 +5696,199 @@ package = "engram-worker"
 target = "--lib"
 select = "expected"
 expect_red = ["account_do::rows_sql::index_membership_tests::stream_debit_feeds_storage_byte_hours_not_object_totals"]
+
+[[control]]
+id = "stream-route-unfenced-schema"
+guards = "An append without a record-version condition never creates agent record tables"
+file = "engram-worker/src/stream_routes.rs"
+old = "    if request.fence.is_some() {"
+new = "    if true { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::unfenced_append_never_creates_agent_records"]
+expect_message = "assertion failed"
+
+[[control]]
+id = "stream-route-fenced-schema"
+guards = "An append with a record-version condition prepares record tables so a missing record reports current version zero"
+file = "engram-worker/src/stream_routes.rs"
+old = "    if request.fence.is_some() {"
+new = "    if false { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::fenced_append_without_records_returns_version_zero"]
+expect_message = "assertion failed"
+
+[[control]]
+id = "stream-route-apply-effects"
+guards = "Successful append replies reflect applied entries, head and quota debit"
+file = "engram-worker/src/stream_routes.rs"
+old = "    rows.apply(&decision.effects)?;"
+new = "    let _ = &decision.effects; // NON-VACUITY BREAK"
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::unfenced_append_never_creates_agent_records"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "stream-route-token-signer-binding"
+guards = "Signer authorization is bound to the authenticated token writer"
+file = "engram-worker/src/stream_routes.rs"
+old = "        agent_sync_routes::authorized_signer(rows, key, Some(writer))"
+new = "        agent_sync_routes::authorized_signer(rows, key, Some([3; 16])) // NON-VACUITY BREAK"
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::token_owns_writer_and_removed_device_can_replay"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "stream-route-missing-token"
+guards = "A missing token pseudonym cannot become a stream writer"
+file = "engram-worker/src/stream_routes.rs"
+old = '        .and_then(crate::decode_hex::<16>)'
+new = '        .and_then(crate::decode_hex::<16>).or(Some([2; 16])) // NON-VACUITY BREAK'
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::missing_token_is_not_member"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "stream-route-append-decode-refusal"
+guards = "Malformed append bytes are invalid_request rather than verify_failed"
+file = "engram-worker/src/stream_routes.rs"
+old = '    StreamAppendRequest::decode(body).map_err(|_| Reply::invalid("body"))'
+new = '    StreamAppendRequest::decode(body).map_err(|_| Reply::error(422, "verify_failed")) // NON-VACUITY BREAK'
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::append_decode_failures_are_invalid_request_and_body_cap_is_typed"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "stream-route-append-body-cap"
+guards = "Append bodies above the codec maximum receive HTTP 413 too_large with field body"
+file = "engram-worker/src/stream_routes.rs"
+old = "    if body.len() > STREAM_APPEND_BODY_CAP {"
+new = "    if body.len() > STREAM_APPEND_BODY_CAP + 1 { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::append_decode_failures_are_invalid_request_and_body_cap_is_typed"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "stream-route-lowercase-hex"
+guards = "Writer and tag parameters reject uppercase hexadecimal aliases"
+file = "engram-worker/src/stream_routes.rs"
+old = "    if !value\n        .bytes()"
+new = "    if false && !value // NON-VACUITY BREAK\n        .bytes()"
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::read_requires_lowercase_hex_and_bounded_decimal_parameters"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "stream-route-decimal-parameters"
+guards = "Read positions must be unsigned decimal text without signs"
+file = "engram-worker/src/stream_routes.rs"
+old = "    let value = value.filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))?;"
+new = "    let value = value?; // NON-VACUITY BREAK"
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::read_requires_lowercase_hex_and_bounded_decimal_parameters"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "stream-route-read-limit"
+guards = "Read limit is restricted to 1 through 256 before storage access"
+file = "engram-worker/src/stream_routes.rs"
+old = "        .filter(|n| (1..=STREAM_COUNT_CAP as u64).contains(n))"
+new = "        .filter(|n| (1..=STREAM_COUNT_CAP as u64 + 1).contains(n)) // NON-VACUITY BREAK"
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::read_requires_lowercase_hex_and_bounded_decimal_parameters"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "stream-route-binary-replies"
+guards = "Read and heads successes carry the core binary codecs, never JSON"
+file = "engram-worker/src/stream_routes.rs"
+old = "            .map(Reply::Binary)"
+new = '            .map(|_| Reply::Json(200, json!({}))) // NON-VACUITY BREAK'
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::read_and_heads_are_binary_even_after_writer_removal"]
+expect_message = "expected binary page"
+
+[[control]]
+id = "stream-route-heads-decode-refusal"
+guards = "Malformed or duplicate heads requests receive invalid_request"
+file = "engram-worker/src/stream_routes.rs"
+old = '    StreamHeadsRequest::decode(body).map_err(|_| Reply::invalid("body"))'
+new = '    StreamHeadsRequest::decode(body).map_err(|_| Reply::error(422, "verify_failed")) // NON-VACUITY BREAK'
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::heads_decode_rejects_duplicates_trailing_truncation_and_oversize"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "stream-route-heads-body-cap"
+guards = "Heads bodies above 4096 bytes receive HTTP 413 too_large with field body"
+file = "engram-worker/src/stream_routes.rs"
+old = "    if body.len() > HEADS_BODY_CAP {"
+new = "    if body.len() > HEADS_BODY_CAP + 1 { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::heads_decode_rejects_duplicates_trailing_truncation_and_oversize"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "stream-route-storage-unavailable"
+guards = "Storage failures are retryable 503 unavailable without leaked storage details"
+file = "engram-worker/src/stream_routes.rs"
+old = '    Reply::error(503, "unavailable")'
+new = '    Reply::error(500, "unavailable") // NON-VACUITY BREAK'
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::storage_failures_are_unavailable_without_storage_details"]
+expect_message = "assertion `left == right` failed"
