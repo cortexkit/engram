@@ -3003,7 +3003,7 @@ package = "engram-core"
 target = "--lib"
 select = "expected"
 expect_red = ["agent_sync::tests::cut_abort_receipts_name_no_items_and_manifests_may_name_none"]
-expect_message = "a manifest must name at least one item"
+expect_message = "an abort receipt must name no items"
 
 [[control]]
 id = "cut-manifest-content-length-cap"
