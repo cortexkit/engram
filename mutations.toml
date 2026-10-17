@@ -6318,3 +6318,88 @@ command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker"]
 expect_message = "heads list every pseudonym the roster ever held, self only for A"
+
+# Three device-stream rules that no earlier control broke directly: the
+# catalogue could only break them through a neighbouring check, or in one
+# direction. Each control below breaks exactly one rule in the way the rule
+# forbids and must redden the test that drives the code that owns that rule.
+
+[[control]]
+id = "stream-route-writer-from-token"
+guards = "The insert path stores rows under the token's writer pseudonym, so a submitted envelope naming another device cannot move the write into that device's stream"
+file = "engram-worker/src/stream_routes.rs"
+old = '''    let decision = decisions::append(rows, account, writer, request, |key| {'''
+new = '''    // NON-VACUITY BREAK: trust the writer named inside the submitted envelope
+    // instead of the writer the device token authenticated.
+    let writer = request
+        .entries
+        .first()
+        .and_then(|wire| engram_core::device_stream::StreamEnvelope::decode(wire).ok())
+        .map_or(writer, |envelope| envelope.header.writer);
+    let decision = decisions::append(rows, account, writer, request, |key| {'''
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::token_owns_writer_and_removed_device_can_replay"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "stream-core-fence-admits-older-version"
+guards = "A fenced insert is admitted only at exactly the expected record version, never at a record that has already moved past it"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "        if current.is_none() || version != fence.version {"
+new = "        if current.is_none() || version < fence.version { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::fence_uses_only_exact_existing_version"]
+expect_message = "called `Result::unwrap_err()` on an `Ok` value"
+
+[[control]]
+id = "module-stream-read-check-order"
+guards = "Read verification checks the header metadata before the signature, so a tampered header is reported as metadata_mismatch rather than signature_invalid"
+file = "engram-module/src/device_streams.rs"
+old = '''        if c.account_id != self.ks.account_id
+            || &h.writer != device
+            || &h.module_tag != tag
+            || h.seq != seq
+        {
+            return Err("metadata_mismatch");
+        }
+        let bound = history
+            .rosters
+            .get(&c.control_head)
+            .is_some_and(|(control_seq, roster)| {
+                *control_seq == c.control_seq && roster.get(&c.signer) == Some(device)
+            });
+        if !bound || envelope.verify_signature().is_err() {
+            return Err("signature_invalid");
+        }'''
+new = '''        // NON-VACUITY BREAK: check the signature before the header metadata.
+        let bound = history
+            .rosters
+            .get(&c.control_head)
+            .is_some_and(|(control_seq, roster)| {
+                *control_seq == c.control_seq && roster.get(&c.signer) == Some(device)
+            });
+        if !bound || envelope.verify_signature().is_err() {
+            return Err("signature_invalid");
+        }
+        if c.account_id != self.ks.account_id
+            || &h.writer != device
+            || &h.module_tag != tag
+            || h.seq != seq
+        {
+            return Err("metadata_mismatch");
+        }'''
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::read_returns_the_valid_prefix_and_pins_first_failure_order"]
+expect_message = "first failure: metadata_mismatch"
