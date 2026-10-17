@@ -6318,3 +6318,52 @@ command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker"]
 expect_message = "heads list every pseudonym the roster ever held, self only for A"
+
+[[control]]
+id = "rejected-descriptor-does-not-refuse-fleet"
+guards = "A rejected module descriptor no longer refuses the whole fleet capture; the valid modules are captured and the generation lands"
+file = "engram-module/src/main.rs"
+old = '''        let carried = if invalid_descriptors.is_empty() {'''
+new = '''        if !invalid_descriptors.is_empty() { // NON-VACUITY BREAK
+            return Err((
+                "capture_failed".to_string(),
+                "fleet capture refused because descriptor discovery failed".to_string(),
+            ));
+        }
+        let carried = if invalid_descriptors.is_empty() {'''
+test_file = "engram-module/tests/it/skeleton_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["skeleton_e2e::a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_capturing"]
+expect_message = "a rejected descriptor must not stop the fleet capture"
+
+[[control]]
+id = "rejected-descriptor-carries-last-good-entries"
+guards = "A rejected module's last good entries are carried into the new generation, so restoring the newest generation returns its last good bytes"
+file = "engram-module/src/main.rs"
+old = '''            journal.entries.insert(entry_id.clone(), items.clone());'''
+new = '''            let _ = (entry_id, items); // NON-VACUITY BREAK'''
+test_file = "engram-module/tests/it/skeleton_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["skeleton_e2e::a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_capturing"]
+expect_message = "restore of the newest generation must include the carried module"
+
+[[control]]
+id = "non-captured-entries-need-no-mechanism"
+guards = "Excluded, device-local and rebuild catalog entries parse without a capture mechanism"
+file = "engram-core/src/catalog.rs"
+old = '''            c @ (Class::DeviceLocal | Class::Rebuild | Class::Excluded) => {'''
+new = '''            c @ (Class::DeviceLocal | Class::Rebuild | Class::Excluded) => {
+                let Some(_) = e.mechanism else { // NON-VACUITY BREAK
+                    return Err(CatalogError::MissingMechanism(e.entry_id));
+                };'''
+test_file = "engram-core/src/catalog.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["catalog::tests::non_captured_classes_parse_without_mechanism"]
+expect_message = "non-captured entries need no mechanism"

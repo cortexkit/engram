@@ -1278,6 +1278,44 @@ async fn a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_ca
     );
     let second: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(second["result"]["generation"], serde_json::json!(2));
+
+    // Restoring the NEWEST generation brings back the valid module's new data
+    // and the flaky module's last good bytes, not what is on disk now.
+    let restore_root = daemon.temp_dir.join("carried-restore");
+    let frame = route_request(
+        &mut consumer,
+        route,
+        85,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 2,
+            "targetRoot": restore_root.to_string_lossy(),
+        }}),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "restore of the generation that carried a module: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let restored: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(
+        restored["result"]["restored"],
+        serde_json::json!(["flakymod/notes", "goodmod/docs"]),
+        "restore of the newest generation must include the carried module: {restored}"
+    );
+    assert_eq!(
+        std::fs::read(restore_root.join("goodmod_docs/readme.md")).unwrap(),
+        b"good v2\n"
+    );
+    assert_eq!(
+        std::fs::read(restore_root.join("flakymod_notes/a.txt")).unwrap(),
+        b"flaky last good\n"
+    );
+    assert_eq!(
+        std::fs::read(restore_root.join("flakymod_notes/b.bin")).unwrap(),
+        last_good_binary
+    );
     assert_eq!(
         second["result"]["entries"],
         serde_json::json!(2),
@@ -1364,44 +1402,6 @@ async fn a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_ca
         health.contains("descriptors=REJECTED (flakymod: descriptor rejected")
             && health.contains("missing field `entries`"),
         "health names the module and the parse error: {health}"
-    );
-
-    // Restoring the NEWEST generation brings back the valid module's new data
-    // and the flaky module's last good bytes, not what is on disk now.
-    let restore_root = daemon.temp_dir.join("carried-restore");
-    let frame = route_request(
-        &mut consumer,
-        route,
-        85,
-        serde_json::json!({ "method": "restore.run", "params": {
-            "generation": 2,
-            "targetRoot": restore_root.to_string_lossy(),
-        }}),
-    )
-    .await;
-    assert_eq!(
-        frame.header.ty,
-        FrameType::Response,
-        "restore of the generation that carried a module: {}",
-        String::from_utf8_lossy(&frame.body)
-    );
-    let restored: Value = serde_json::from_slice(&frame.body).unwrap();
-    assert_eq!(
-        restored["result"]["restored"],
-        serde_json::json!(["flakymod/notes", "goodmod/docs"]),
-        "{restored}"
-    );
-    assert_eq!(
-        std::fs::read(restore_root.join("goodmod_docs/readme.md")).unwrap(),
-        b"good v2\n"
-    );
-    assert_eq!(
-        std::fs::read(restore_root.join("flakymod_notes/a.txt")).unwrap(),
-        b"flaky last good\n"
-    );
-    assert_eq!(
-        std::fs::read(restore_root.join("flakymod_notes/b.bin")).unwrap(),
-        last_good_binary
     );
 }
 
