@@ -27,6 +27,7 @@ pub mod control;
 pub mod cut;
 #[cfg(feature = "client")]
 pub mod dedup;
+pub mod device_stream;
 pub mod enrollment;
 pub mod envelope;
 #[cfg(feature = "client")]

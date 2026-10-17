@@ -4179,3 +4179,342 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::manifest_limit_dropped_repo_objects_are_neither_uploaded_nor_claimed"]
 expect_message = "repo-only object was uploaded"
+
+[[control]]
+id = "stream-version"
+guards = "Every stream codec rejects unknown versions"
+file = "engram-core/src/device_stream.rs"
+old = 'if self.byte()? != STREAM_VERSION {'
+new = 'if self.byte()? == 255 { // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::all_codecs_refuse_truncation_trailing_and_unknown_version"]
+expect_message = "unknown version accepted"
+
+[[control]]
+id = "stream-trailing-bytes"
+guards = "Stream codecs consume the entire frame"
+file = "engram-core/src/device_stream.rs"
+old = 'if self.0.is_empty() {'
+new = 'if true { // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::all_codecs_refuse_truncation_trailing_and_unknown_version"]
+expect_message = "trailing bytes accepted"
+
+[[control]]
+id = "stream-truncated-signature"
+guards = "A truncated signature is not a decoded envelope"
+file = "engram-core/src/device_stream.rs"
+old = 'let signature = r.array()?;'
+new = 'let signature = r.array().unwrap_or([0; 64]); // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::all_codecs_refuse_truncation_trailing_and_unknown_version"]
+expect_message = "truncation accepted"
+
+[[control]]
+id = "stream-fence-flag"
+guards = "The append fence flag is exactly zero or one"
+file = "engram-core/src/device_stream.rs"
+old = '_ => return Err(Error::InvalidEncoding),'
+new = '_ => None, // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::counts_and_fence_flags_are_canonical"]
+expect_message = "invalid fence flag accepted"
+
+[[control]]
+id = "stream-count-bounds"
+guards = "Append and heads counts are nonempty and bounded; pages are bounded"
+file = "engram-core/src/device_stream.rs"
+old = 'if n > maximum || (!empty && n == 0) {'
+new = 'if false { // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::counts_and_fence_flags_are_canonical"]
+expect_message = "count bound accepted"
+
+[[control]]
+id = "stream-seq-zero"
+guards = "Seq and fence positions start at one"
+file = "engram-core/src/device_stream.rs"
+old = 'if value == 0 {'
+new = 'if false { // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::positions_are_nonzero_exact_sql_integers"]
+expect_message = "invalid header seq accepted"
+
+[[control]]
+id = "stream-sql-integer-ceiling"
+guards = "Stream positions and heads fit the SQL exact-integer ceiling"
+file = "engram-core/src/device_stream.rs"
+old = 'if value > MAX_SQL_INTEGER {'
+new = 'if false { // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::positions_are_nonzero_exact_sql_integers"]
+expect_message = "invalid header seq accepted"
+
+[[control]]
+id = "stream-entry-envelope-caps"
+guards = "Plaintext and envelope lengths have hard upper bounds"
+file = "engram-core/src/device_stream.rs"
+old = 'if len > maximum {'
+new = 'if false { // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::entry_and_envelope_caps_are_enforced"]
+expect_message = "oversized plaintext accepted"
+
+[[control]]
+id = "stream-cumulative-batch-cap"
+guards = "The append decoder bounds cumulative envelope bytes, even below the HTTP cap"
+file = "engram-core/src/device_stream.rs"
+old = 'if len > maximum {'
+new = 'if len > maximum && maximum != STREAM_BATCH_WIRE_CAP { // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::batch_caps_and_body_cap_match_the_maximal_codec"]
+expect_message = "oversized cumulative batch accepted"
+
+[[control]]
+id = "stream-page-wire-cap"
+guards = "Pages bound stored wire bytes rather than just entry count"
+file = "engram-core/src/device_stream.rs"
+old = 'if len > maximum {'
+new = 'if len > maximum && maximum != STREAM_PAGE_DATA_CAP { // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::page_wire_byte_cap_is_enforced"]
+expect_message = "oversized page accepted"
+
+[[control]]
+id = "stream-key-family"
+guards = "Stream envelopes reject an unknown key family"
+file = "engram-core/src/device_stream.rs"
+old = 'if r.byte()? != KeyId::FAMILY {'
+new = 'if r.byte()? == 255 { // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::entry_and_envelope_caps_are_enforced"]
+expect_message = "unknown key family accepted"
+
+[[control]]
+id = "stream-module-tag-purpose-key"
+guards = "Module tags use the pinned epoch-zero purpose key"
+file = "engram-core/src/device_stream.rs"
+old = 'module_tag: derive(bmk, MODULE_TAG_KEY_INFO),'
+new = 'module_tag: derive(bmk, ENTRY_DIGEST_KEY_INFO), // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::golden_module_tag_and_digest"]
+expect_message = "module tag literal changed"
+
+[[control]]
+id = "stream-digest-purpose-key"
+guards = "Entry digests use their own pinned epoch-zero purpose key"
+file = "engram-core/src/device_stream.rs"
+old = 'entry_digest: derive(bmk, ENTRY_DIGEST_KEY_INFO),'
+new = 'entry_digest: derive(bmk, MODULE_TAG_KEY_INFO), // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::golden_module_tag_and_digest"]
+expect_message = "entry digest literal changed"
+
+[[control]]
+id = "stream-digest-logical-position"
+guards = "Stable entry digests bind the logical sequence position"
+file = "engram-core/src/device_stream.rs"
+old = 'hash.update(&seq.to_le_bytes());'
+new = 'let _ = seq; // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::entry_digest_covers_each_logical_input"]
+expect_message = "assertion `left != right` failed"
+
+[[control]]
+id = "stream-seal-purpose-key"
+guards = "Stream AEAD uses the pinned stream key rather than the record key"
+file = "engram-core/src/device_stream.rs"
+old = 'let key = derive(bmk, SEAL_KEY_INFO);'
+new = 'let key = derive(bmk, b"engram/record/v1/seal"); // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::golden_signed_envelope"]
+expect_message = "stream envelope literal changed"
+
+[[control]]
+id = "stream-signature-domain"
+guards = "Stream signatures have their pinned stream-only domain"
+file = "engram-core/src/device_stream.rs"
+old = 'let mut out = STREAM_SIGNATURE_DOMAIN.to_vec();'
+new = 'let mut out = b"engram/record/v1".to_vec(); // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::golden_signed_envelope"]
+expect_message = "stream envelope literal changed"
+
+[[control]]
+id = "stream-signature-header-binding"
+guards = "Every stream header byte is authenticated by the signature"
+file = "engram-core/src/device_stream.rs"
+old = 'out.extend_from_slice(&self.header.associated_data());'
+new = '// NON-VACUITY BREAK: omit the header from the signature'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::every_envelope_byte_is_authenticated"]
+expect_message = "unauthenticated envelope byte"
+
+[[control]]
+id = "stream-aead-header-binding"
+guards = "AEAD authenticates the raw header even when a member re-signs changed metadata"
+file = "engram-core/src/device_stream.rs"
+old = 'let aad = header.associated_data();'
+new = 'let aad = Vec::new(); // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::aead_authenticates_the_header_even_when_resigned"]
+expect_message = "AEAD did not bind header byte"
+
+[[control]]
+id = "stream-retry-digest-stability"
+guards = "Resealing after epoch rotation leaves the logical digest unchanged"
+file = "engram-core/src/device_stream.rs"
+old = 'let ciphertext = crypt(&header, plaintext, bmk, false)?;'
+new = '''let mut header = header; // NON-VACUITY BREAK
+    header.entry_digest[0] ^= header.common.key_id.epoch as u8;
+    let ciphertext = crypt(&header, plaintext, bmk, false)?;'''
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::resealed_retry_preserves_digest_across_all_rotations"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "stream-page-sequence-order"
+guards = "Page rows are strictly ascending and do not pass head"
+file = "engram-core/src/device_stream.rs"
+old = 'if entry.seq <= previous || entry.seq > self.head {'
+new = 'if false { // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::pages_are_bounded_ordered_windows_but_keep_opaque_bad_rows"]
+expect_message = "unordered or past-head row accepted"
+
+[[control]]
+id = "stream-heads-duplicate-writers"
+guards = "Heads requests and responses reject duplicate writer pseudonyms"
+file = "engram-core/src/device_stream.rs"
+old = 'if !seen.insert(*writer) {'
+new = 'if !seen.insert(*writer) && false { // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::heads_preserve_order_and_refuse_duplicate_writers"]
+expect_message = "duplicate writer accepted"
+
+[[control]]
+id = "stream-page-request-window"
+guards = "Decoded pages are bound to the caller's after and limit window"
+file = "engram-core/src/device_stream.rs"
+old = '.any(|entry| entry.seq <= after || entry.seq > end)'
+new = '.all(|entry| entry.seq <= after || entry.seq > end) // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::pages_are_bounded_ordered_windows_but_keep_opaque_bad_rows"]
+expect_message = "out-of-window page accepted"
+
+[[control]]
+id = "stream-heads-request-order"
+guards = "Heads responses contain exactly the requested writers in request order"
+file = "engram-core/src/device_stream.rs"
+old = '.eq(request.writers.iter())'
+new = '.eq(self.heads.iter().map(|entry| &entry.writer)) // NON-VACUITY BREAK'
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::heads_preserve_order_and_refuse_duplicate_writers"]
+expect_message = "reordered heads accepted"
+
+[[control]]
+id = "stream-no-outer-digest"
+guards = "The append frame carries no digest outside its envelope headers"
+file = "engram-core/src/device_stream.rs"
+old = 'out.push(u8::from(self.fence.is_some()));'
+new = '''out.extend_from_slice(&[0; 32]); // NON-VACUITY BREAK
+        out.push(u8::from(self.fence.is_some()));'''
+test_file = "engram-core/src/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["device_stream::tests::golden_append_page_and_heads"]
+expect_message = "append literal changed"
