@@ -1761,6 +1761,35 @@ impl CloudTarget {
             .map_err(|error| CloudError::Http(format!("bad agent-sync response: {error}")))
     }
 
+    /// Send a binary stream request without interpreting its successful response.
+    /// A lost append reply is left to the caller to retry at the same sequence.
+    pub fn device_stream_request(
+        &self,
+        account_id: [u8; 16],
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, CloudError> {
+        let url = format!("{}/a/{}/{}", self.base_url, hex(&account_id), path);
+        let request = match body {
+            Some(body) => self
+                .client()
+                .post(url)
+                .header("content-type", "application/octet-stream")
+                .body(body),
+            None => self.client().get(url),
+        };
+        let reply = exchange(
+            request
+                .timeout(std::time::Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS))
+                .bearer_auth(self.bearer().map_err(AttemptError::into_cloud_error)?),
+        )
+        .map_err(AttemptError::into_cloud_error)?;
+        if reply.status != 200 {
+            return Err(CloudError::Rejected(reply.status, reply.error_text()));
+        }
+        Ok(reply.body)
+    }
+
     /// Send one `/session` operation. Operations whose exact replay the Worker
     /// answers as success are retried after a transport loss. Lease mutations
     /// reconcile before one resend; other non-replayable operations send once.

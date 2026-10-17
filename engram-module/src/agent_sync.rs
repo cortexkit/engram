@@ -645,12 +645,19 @@ impl Context<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingKind {
+    AgentSync,
+    SessionDoor,
+    DeviceStreams,
+}
+
 #[derive(Clone)]
 pub struct Binding {
     pub epoch: u32,
     pub principal: Option<subc_protocol::Principal>,
     pub scoped: bool,
-    pub session_door: bool,
+    pub kind: BindingKind,
 }
 /// The service id is the only routing distinction from management.
 pub fn is_target(target: &subc_protocol::RouteTarget) -> bool {
@@ -1045,7 +1052,7 @@ mod tests {
         state.agent_routes.lock().unwrap().insert(
             9,
             Binding {
-                session_door: false,
+                kind: BindingKind::AgentSync,
                 epoch: 1,
                 principal: Some(serde_json::from_value(json!({"kind":"direct"})).unwrap()),
                 scoped: false,

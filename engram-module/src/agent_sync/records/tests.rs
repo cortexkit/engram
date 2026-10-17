@@ -1026,7 +1026,7 @@ async fn record_dispatch_refuses_direct_other_and_scoped_bindings() {
                 epoch: 1,
                 principal: Some(principal),
                 scoped,
-                session_door: false,
+                kind: crate::agent_sync::BindingKind::AgentSync,
             },
         );
         for method in ["record.read", "record.read_many", "record.cas"] {

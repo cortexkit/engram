@@ -4959,3 +4959,585 @@ package = "engram-core"
 target = "--lib"
 select = "expected"
 expect_red = ["cloud::device_stream::tests::last_bad_signature_has_no_effects"]
+
+id = "module-stream-caller"
+guards = "Only the daemon-attested Magic Context module can use device streams"
+file = "engram-module/src/device_streams.rs"
+old = 'if module_id == ALLOWED_MODULE)'
+new = 'if !module_id.is_empty()) // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::callers_methods_and_epochs_are_isolated_at_the_service_boundary"]
+expect_message = "caller admission"
+
+[[control]]
+id = "module-stream-scope"
+guards = "Scoped callers cannot use device streams"
+file = "engram-module/src/device_streams.rs"
+old = '''!scoped
+        && matches!'''
+new = '''(!scoped || true) // NON-VACUITY BREAK
+        && matches!'''
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::callers_methods_and_epochs_are_isolated_at_the_service_boundary"]
+expect_message = "caller admission"
+
+[[control]]
+id = "module-stream-exact-integers"
+guards = "Stream positions and versions are exact JSON integers"
+file = "engram-module/src/device_streams.rs"
+old = '''params[field]
+        .as_u64()'''
+new = '''params[field]
+        .as_f64().map(|n| n as u64) // NON-VACUITY BREAK'''
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::local_validation_refuses_without_any_transport_calls"]
+expect_message = "local refusal reached cloud"
+
+[[control]]
+id = "module-stream-sql-integers"
+guards = "Stream positions and versions preserve JavaScript SQL integer precision"
+file = "engram-module/src/device_streams.rs"
+old = 'value <= MAX_SQL_INTEGER'
+new = 'value <= u64::MAX // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::local_validation_refuses_without_any_transport_calls"]
+expect_message = "local validation"
+
+[[control]]
+id = "module-stream-canonical-hex"
+guards = "Module byte arrays use lowercase canonical hex before any network access"
+file = "engram-module/src/device_streams.rs"
+old = ".all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))"
+new = ".all(|b| b.is_ascii_hexdigit()) // NON-VACUITY BREAK"
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::local_validation_refuses_without_any_transport_calls"]
+expect_message = "local validation"
+
+[[control]]
+id = "module-stream-empty-entry"
+guards = "Empty plaintext entries refuse locally with their index"
+file = "engram-module/src/device_streams.rs"
+old = 'if bytes.is_empty() {'
+new = 'if bytes.is_empty() && false { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::local_validation_refuses_without_any_transport_calls"]
+expect_message = "local validation"
+
+[[control]]
+id = "module-stream-entry-cap"
+guards = "The module refuses plaintext entries over 65536 bytes before preparing transport"
+file = "engram-module/src/device_streams.rs"
+old = 'if bytes.len() > STREAM_ENTRY_CAP {'
+new = 'if bytes.len() > STREAM_ENTRY_CAP + 1 { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::caps_are_checked_locally_and_boundaries_are_admitted"]
+expect_message = "decoded cap"
+
+[[control]]
+id = "module-stream-count-cap"
+guards = "The module refuses more than 256 entries before preparing transport"
+file = "engram-module/src/device_streams.rs"
+old = 'if values.len() > STREAM_COUNT_CAP {'
+new = 'if values.len() > STREAM_COUNT_CAP + 1 { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::caps_are_checked_locally_and_boundaries_are_admitted"]
+expect_message = "decoded cap"
+
+[[control]]
+id = "module-stream-batch-cap"
+guards = "The module refuses a batch exceeding one MiB of plaintext before transport"
+file = "engram-module/src/device_streams.rs"
+old = 'if total > STREAM_BATCH_DATA_CAP {'
+new = 'if total > STREAM_BATCH_DATA_CAP + 1 { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::caps_are_checked_locally_and_boundaries_are_admitted"]
+expect_message = "oversize reached cloud"
+
+[[control]]
+id = "module-stream-fence-subject"
+guards = "A stream fence cannot reveal versions of non-role record subjects"
+file = "engram-module/src/device_streams.rs"
+old = 'if !subject.as_str().starts_with("role:") {'
+new = 'if !subject.as_str().starts_with("role:") && false { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::local_validation_refuses_without_any_transport_calls"]
+expect_message = "local refusal reached cloud"
+
+[[control]]
+id = "module-stream-fence-version"
+guards = "A stream fence version is positive before any cloud or chain call"
+file = "engram-module/src/device_streams.rs"
+old = 'integer(fence, "version", 1)?'
+new = 'integer(fence, "version", 0)? /* NON-VACUITY BREAK */'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::local_validation_refuses_without_any_transport_calls"]
+expect_message = "local validation"
+
+[[control]]
+id = "module-stream-fence-key"
+guards = "The cloud receives the StableKeys record row key, never a subject or a different keyed namespace"
+file = "engram-module/src/device_streams.rs"
+old = 'row_key: keys.record_row_key(&subject),'
+new = 'row_key: keys.record_row_key(&RecordSubject::parse("role:other").unwrap()), // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::append_seals_and_hashes_the_fence_without_sending_its_subject"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "module-stream-chain-before-append"
+guards = "An unreachable control chain prevents every cloud append call"
+file = "engram-module/src/device_streams.rs"
+old = 'let chain = transport.chain()?;'
+new = '''if matches!(request, Request::Append { .. }) { transport.request("stream/append", Some(vec![]))?; } // NON-VACUITY BREAK
+        let chain = transport.chain()?;'''
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::chain_failure_prevents_append_and_every_operation_is_offline_unavailable"]
+expect_message = "unreachable chain must prevent cloud calls"
+
+[[control]]
+id = "module-stream-prepared-keystore"
+guards = "The signing envelope uses keys and head reloaded after token preparation"
+file = "engram-module/src/device_streams.rs"
+old = 'ks: prepared.as_ref().unwrap_or(self.ks),'
+new = 'ks: self.ks, // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::token_preparation_reloads_signing_keys_before_sealing"]
+expect_message = "prepared control head"
+
+[[control]]
+id = "module-stream-append-reply"
+guards = "Append success must report exactly the admitted end sequence as an exact integer"
+file = "engram-module/src/device_streams.rs"
+old = 'if reply["seq_end"].as_u64() != Some(seq_end) {'
+new = 'if reply["seq_end"].as_u64() != Some(seq_end) && false { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::cloud_refusals_keep_metadata_under_error_body_detail_and_reject_other_codes"]
+expect_message = "malformed append reply"
+
+[[control]]
+id = "module-stream-page-window"
+guards = "Read pages are checked against the caller's after and limit window"
+file = "engram-module/src/device_streams.rs"
+old = 'page.validate_range(after, limit).map_err(|_| malformed())?;'
+new = 'let _ = page.validate_range(after, limit); // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::malformed_or_out_of_window_pages_are_whole_call_refusals"]
+expect_message = "page framing or request window was accepted"
+
+[[control]]
+id = "module-stream-metadata-before-signature"
+guards = "Read metadata mismatch wins before signature and AEAD failures"
+file = "engram-module/src/device_streams.rs"
+old = 'if c.account_id != self.ks.account_id'
+new = 'if false && c.account_id != self.ks.account_id // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::read_returns_the_valid_prefix_and_pins_first_failure_order"]
+expect_message = "first failure: metadata_mismatch"
+
+[[control]]
+id = "module-stream-writer-roster-binding"
+guards = "A valid member signature cannot impersonate another writer pseudonym"
+file = "engram-module/src/device_streams.rs"
+old = 'roster.get(&c.signer) == Some(device)'
+new = 'roster.contains_key(&c.signer) /* NON-VACUITY BREAK */'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::reads_bind_the_writer_to_historical_rosters_across_rekey_and_revocation"]
+expect_message = "another member cannot sign for the writer"
+
+[[control]]
+id = "module-stream-control-sequence"
+guards = "The embedded control sequence must match its verified historical head"
+file = "engram-module/src/device_streams.rs"
+old = '*control_seq == c.control_seq && roster.get(&c.signer) == Some(device)'
+new = 'roster.get(&c.signer) == Some(device) /* NON-VACUITY BREAK */'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::read_returns_the_valid_prefix_and_pins_first_failure_order"]
+expect_message = "first failure: signature_invalid"
+
+[[control]]
+id = "module-stream-signature-order"
+guards = "Signature failure precedes a missing epoch key"
+file = "engram-module/src/device_streams.rs"
+old = 'if !bound || envelope.verify_signature().is_err() {'
+new = 'if !bound { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::read_returns_the_valid_prefix_and_pins_first_failure_order"]
+expect_message = "first failure: signature_invalid"
+
+[[control]]
+id = "module-stream-digest"
+guards = "Opened plaintext must reproduce the signed stable entry digest"
+file = "engram-module/src/device_streams.rs"
+old = '!= h.entry_digest'
+new = '!= h.entry_digest && false /* NON-VACUITY BREAK */'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::read_returns_the_valid_prefix_and_pins_first_failure_order"]
+expect_message = "first failure: metadata_mismatch"
+
+[[control]]
+id = "module-stream-missing-key-prefix"
+guards = "A missing epoch key after valid entries ends the page without invalid"
+file = "engram-module/src/device_streams.rs"
+old = 'Err("key_unavailable") => {'
+new = 'Err("key_unavailable") => { return Err(refusal("key_unavailable")); // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::missing_epoch_key_cuts_a_page_without_marking_an_invalid_entry"]
+expect_message = "called `Result::unwrap()` on an `Err` value"
+
+[[control]]
+id = "module-stream-empty-gap"
+guards = "An empty page before head reports the missing first sequence"
+file = "engram-module/src/device_streams.rs"
+old = 'if page.entries.is_empty() && after < page.head {'
+new = 'if page.entries.is_empty() && after < page.head && false { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::read_gaps_cuts_and_end_positions_are_distinct"]
+expect_message = "empty page before head is a gap"
+
+[[control]]
+id = "module-stream-short-page"
+guards = "A nonempty short cloud page is a cut, not a trailing gap"
+file = "engram-module/src/device_streams.rs"
+old = 'if page.entries.is_empty() && after < page.head {'
+new = 'if expected <= page.head { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::read_gaps_cuts_and_end_positions_are_distinct"]
+expect_message = "short nonempty page is a cut"
+
+[[control]]
+id = "module-stream-heads-history"
+guards = "Heads retain pseudonyms removed before the final roster state"
+file = "engram-module/src/device_streams.rs"
+old = 'devices.extend(state.devices.values().copied());'
+new = 'devices = state.devices.values().copied().collect(); // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::heads_replay_all_rosters_sort_deduplicate_and_chunk_at_64"]
+expect_message = "heads must chunk at 64"
+
+[[control]]
+id = "module-stream-heads-chunk"
+guards = "Heads query the full roster history in chunks of 64 writers"
+file = "engram-module/src/device_streams.rs"
+old = 'writers.chunks(STREAM_HEADS_CAP)'
+new = 'writers.chunks(32) /* NON-VACUITY BREAK */'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::heads_replay_all_rosters_sort_deduplicate_and_chunk_at_64"]
+expect_message = "heads must chunk at 64"
+
+[[control]]
+id = "module-stream-unknown-device"
+guards = "A canonical device absent from roster history makes no cloud read call"
+file = "engram-module/src/device_streams.rs"
+old = 'if !history.devices.contains(&device) {'
+new = 'if !history.devices.contains(&device) && false { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::heads_replay_all_rosters_sort_deduplicate_and_chunk_at_64"]
+expect_message = "unknown device created a head"
+
+[[control]]
+id = "module-stream-heads-reply"
+guards = "Heads replies are bound to the requested writers and order"
+file = "engram-module/src/device_streams.rs"
+old = 'reply.validate_request(&request).map_err(|_| malformed())?;'
+new = 'let _ = reply.validate_request(&request); // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::heads_refuse_malformed_or_substituted_responses"]
+expect_message = "heads reply binding"
+
+[[control]]
+id = "module-stream-binding-dispatch"
+guards = "The frame loop dispatches device-stream bindings to their own service"
+file = "engram-module/src/main.rs"
+old = '''agent_sync::BindingKind::DeviceStreams => {
+                            device_streams::serve(frame, &writer, &state).await
+                        }'''
+new = '''agent_sync::BindingKind::DeviceStreams => {
+                            agent_sync::serve(frame, &writer, &state).await // NON-VACUITY BREAK
+                        }'''
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::manifest_bind_frame_dispatch_and_goodbye_use_the_device_streams_kind"]
+expect_message = "frame dispatch must reach device streams"
+
+[[control]]
+id = "module-stream-empty-batch"
+guards = "An empty batch is refused locally without an index"
+file = "engram-module/src/device_streams.rs"
+old = '.filter(|v| !v.is_empty())'
+new = '.filter(|_| true) /* NON-VACUITY BREAK */'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::local_validation_refuses_without_any_transport_calls"]
+expect_message = "local validation"
+
+[[control]]
+id = "module-stream-seq-positive"
+guards = "Stream appends start at one, not zero"
+file = "engram-module/src/device_streams.rs"
+old = 'let seq = integer(params, "seq", 1)?;'
+new = 'let seq = integer(params, "seq", 0)?; // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::local_validation_refuses_without_any_transport_calls"]
+expect_message = "local validation"
+
+[[control]]
+id = "module-stream-read-limit"
+guards = "Read limits above 256 refuse before preparation or chain calls"
+file = "engram-module/src/device_streams.rs"
+old = 'if limit > STREAM_COUNT_CAP as u64 {'
+new = 'if limit > STREAM_COUNT_CAP as u64 && false { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::local_validation_refuses_without_any_transport_calls"]
+expect_message = "local refusal reached cloud"
+
+[[control]]
+id = "module-stream-after-head"
+guards = "Only after greater than head refuses; after equal to head returns empty"
+file = "engram-module/src/device_streams.rs"
+old = 'if after > page.head {'
+new = 'if after >= page.head { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::read_gaps_cuts_and_end_positions_are_distinct"]
+expect_message = "called `Result::unwrap()` on an `Err` value"
+
+[[control]]
+id = "module-stream-gap-first"
+guards = "A missing expected sequence wins before decoding the next row"
+file = "engram-module/src/device_streams.rs"
+old = 'if row.seq != expected {'
+new = 'if row.seq != expected && false { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::read_returns_the_valid_prefix_and_pins_first_failure_order"]
+expect_message = "gap precedes decode"
+
+[[control]]
+id = "module-stream-historical-rosters"
+guards = "Read verification retains each embedded historical head, not just the live roster"
+file = "engram-module/src/device_streams.rs"
+old = 'if heads.contains(&state.head) || state.head == ks.control_head {'
+new = 'if state.head == ks.control_head { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::reads_bind_the_writer_to_historical_rosters_across_rekey_and_revocation"]
+expect_message = "another member cannot sign for the writer"
+
+[[control]]
+id = "module-stream-missing-first-key"
+guards = "A read whose first entry needs a missing epoch refuses key_unavailable"
+file = "engram-module/src/device_streams.rs"
+old = 'if entries.is_empty() {'
+new = 'if entries.is_empty() && false { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::missing_epoch_key_cuts_a_page_without_marking_an_invalid_entry"]
+expect_message = "first missing key must refuse"
+
+[[control]]
+id = "module-stream-aead-reason"
+guards = "Authenticated open failure is reported as open_failed at the entry sequence"
+file = "engram-module/src/device_streams.rs"
+old = '.map_err(|_| "open_failed")?;'
+new = '.map_err(|_| "metadata_mismatch")?; // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::read_returns_the_valid_prefix_and_pins_first_failure_order"]
+expect_message = "first failure: open_failed"
+
+[[control]]
+id = "module-stream-binding-epoch"
+guards = "Frames from stale stream binding epochs cannot execute"
+file = "engram-module/src/device_streams.rs"
+old = '.filter(|b| b.epoch == epoch)'
+new = '.filter(|_| true) /* NON-VACUITY BREAK */'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::callers_methods_and_epochs_are_isolated_at_the_service_boundary"]
+expect_message = "stale binding epoch"
+
+[[control]]
+id = "module-stream-method-isolation"
+guards = "Device streams reject methods belonging to other services as unknown"
+file = "engram-module/src/device_streams.rs"
+old = 'if !METHODS.contains(&method) {'
+new = 'if !METHODS.contains(&method) && false { // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::callers_methods_and_epochs_are_isolated_at_the_service_boundary"]
+expect_message = "device streams unknown method"
+
+[[control]]
+id = "module-stream-cloud-code"
+guards = "Unknown cloud refusals become verify_failed rather than extending the module API"
+file = "engram-module/src/device_streams.rs"
+old = 'json!({"error":"verify_failed", "cloud":code})'
+new = 'error // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::cloud_refusals_keep_metadata_under_error_body_detail_and_reject_other_codes"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "module-stream-cloud-unavailable"
+guards = "Cloud HTTP 503 always maps to retryable unavailable"
+file = "engram-module/src/device_streams.rs"
+old = 'crate::cloud::CloudError::Rejected(503, _) => refusal("unavailable"),'
+new = 'crate::cloud::CloudError::Rejected(503, _) => refusal("verify_failed"), // NON-VACUITY BREAK'
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::chain_failure_prevents_append_and_every_operation_is_offline_unavailable"]
+expect_message = "assertion `left == right` failed"
