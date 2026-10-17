@@ -1874,8 +1874,10 @@ pub struct DescriptorRejectionStatus {
     /// Captures that met at least one rejected descriptor.
     pub count: u64,
     pub last_rejected_at: i64,
-    /// The newest generation captured while a descriptor was rejected; `None`
-    /// when no generation existed yet at the latest rejection.
+    /// Where the latest rejection sits: the newest generation that existed
+    /// when it was recorded, moved to the generation that carried the rejected
+    /// modules forward once that capture marks it. `None` when no generation
+    /// existed yet.
     pub rejected_generation: Option<u64>,
     /// The newest generation captured at all.
     pub newest_generation: Option<u64>,

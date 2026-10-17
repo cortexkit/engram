@@ -1181,8 +1181,8 @@ async fn fleet_discovery_backup() {
 /// both modules' files change. The next capture publishes the valid module's
 /// new data and carries the broken module's last good entry forward without
 /// reading its files again, so restoring the newest generation brings back
-/// the broken module's last good bytes. Health reads degraded and names the
-/// module until its descriptor is fixed.
+/// the broken module's last good bytes. While the descriptor stays rejected,
+/// health reads degraded and names the module and the parse error.
 #[tokio::test]
 async fn a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_capturing() {
     let _kdf_slot = crate::support::kdf();
@@ -1356,7 +1356,9 @@ async fn a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_ca
     );
     assert_eq!(flaky_status["carriedFromGeneration"], serde_json::json!(1));
 
-    // backup.status names the module, why, and that this generation carried it.
+    // backup.status reports flakymod's descriptor as rejected in generation 2,
+    // and the skip record says generation 2 carried flakymod/notes forward
+    // unchanged from generation 1.
     let frame = route_request(
         &mut consumer,
         route,

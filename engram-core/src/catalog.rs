@@ -134,11 +134,12 @@ pub struct EntryDecl {
     #[serde(default)]
     pub reason: Option<String>,
     /// How a portable entry is captured. Required for `portable` (planning
-    /// refuses a portable entry without one, by entry id); optional for the
-    /// classes that are never captured (`device-local`, `rebuild`,
-    /// `excluded`), where it is documentation only. Owners declaring a
-    /// secrets folder as excluded should not have to invent a capture method
-    /// for data that is never read.
+    /// refuses a portable entry without one, naming the entry id). Optional for
+    /// the classes that are never captured (`device-local`, `rebuild`,
+    /// `excluded`): nothing is read for them. On a device-local or rebuild
+    /// entry, `filetree` still lists its path for symlink reporting; an
+    /// excluded entry's path is listed whatever the mechanism. Owners declaring
+    /// a secrets folder as excluded need not invent a capture method.
     #[serde(default)]
     pub mechanism: Option<CaptureMechanism>,
     /// Root-relative path of the entry's data (file or directory).
@@ -749,7 +750,8 @@ mod tests {
         assert_eq!(plan.excluded["lease"].class, Class::DeviceLocal);
         assert_eq!(plan.excluded["index"].class, Class::Rebuild);
         // The excluded path still feeds the absence preflight, with no
-        // mechanism recorded; the device-local path is not a filetree.
+        // mechanism recorded; the device-local path is not listed because it
+        // declares no `filetree` mechanism.
         assert_eq!(plan.excluded_filetrees.len(), 1);
         assert_eq!(plan.excluded_filetrees[0].entry_id, "vault");
         assert_eq!(plan.excluded_filetrees[0].mechanism, None);

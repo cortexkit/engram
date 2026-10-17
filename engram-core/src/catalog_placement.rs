@@ -67,7 +67,8 @@ pub const DESCRIPTOR_FILENAME: &str = "engram-catalog.json";
 pub enum ScanCoverage {
     /// Every directory a fleet capture would walk was read. "No enrolled owner
     /// here" therefore means "no enrolled owner", and a mismatch that finds
-    /// none is the refusal the daemon will produce.
+    /// none is a module the daemon will not capture (its last good entries
+    /// are carried forward instead).
     WholeFleet,
     /// Some smaller or unrelated root was read. A module absent from it may be
     /// enrolled and captured perfectly well elsewhere, so a mismatch that finds
@@ -162,7 +163,8 @@ impl ScanPlacement {
 }
 
 /// THE RULE, as the daemon asks it: over a walk covering the whole fleet, is a
-/// misplaced descriptor a copy to skip, or a refusal?
+/// misplaced descriptor a copy to skip, or a possibly renamed module that is
+/// not captured (`Fatal`)?
 ///
 /// Two copies naming the same unenrolled module need no separate ambiguity
 /// rule: neither can be shown redundant, so both come back `Fatal`, and nothing
@@ -198,9 +200,9 @@ pub fn settle_over_fleet(
 
 /// The same rule, for a scan that may have read less than the whole fleet.
 ///
-/// This calls [`settle_over_fleet`] and changes exactly one thing: a refusal
-/// reached by a scan that did not cover the fleet becomes
-/// [`ScanPlacement::Unresolved`], because that refusal rests on not having
+/// This calls [`settle_over_fleet`] and changes exactly one thing: a `Fatal`
+/// verdict reached by a scan that did not cover the fleet becomes
+/// [`ScanPlacement::Unresolved`], because that verdict rests on not having
 /// found the named module, and a scan of one staging root never looked. Calling
 /// that "fatal" trains operators to ignore the answer; calling it "fine" is the
 /// defect this whole module exists to remove.
@@ -495,12 +497,13 @@ impl Preflight {
     /// The process status callers can use to stop an unsafe fleet backup.
     /// Zero means at least one descriptor was checked and the scan found none of
     /// the failures listed below. One means it found a rejected or unreadable
-    /// descriptor, a fleet-fatal or unresolved placement, a missing portable
+    /// descriptor, a not-captured (`Fatal`) or unresolved placement, a missing portable
     /// source, or no descriptors at all.
     ///
     /// A partial scan cannot tell whether a misplaced descriptor is a harmless
     /// copy or a renamed module, so it returns the same non-zero status as a
-    /// proven refusal instead of allowing the caller to proceed on uncertainty.
+    /// proven not-captured placement instead of allowing the caller to proceed
+    /// on uncertainty.
     pub fn exit_code(&self) -> i32 {
         let counts = self.counts();
         let clear = counts.rejected == 0
@@ -962,7 +965,9 @@ mod tests {
 
     /// Both arms of the rule the daemon acts on. An implementation that always
     /// skipped would pass the first and re-create the silent-drop defect; one
-    /// that always refused would pass the second and keep the fleet down.
+    /// that always returned `Fatal` would pass the second and report every
+    /// copy as an uncaptured module, even one whose module is captured from
+    /// its own directory.
     #[test]
     fn the_fleet_rule_skips_a_copy_and_refuses_a_possible_rename() {
         let copy = misplaced("claustrum-premigration-20260919-185240", "claustrum");
