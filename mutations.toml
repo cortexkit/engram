@@ -6020,3 +6020,149 @@ target = "--lib"
 select = "expected"
 expect_red = ["account_do::stream_row_seam_tests::test_controls_are_refused_without_the_test_binding"]
 expect_message = "test-stream-row must be refused"
+
+# Real-Worker device stream controls. Each breaks a rule that only the
+# account object's runtime path exercises end to end.
+[[control]]
+id = "stream-worker-fence-version-read-inside-transaction"
+guards = "A fenced append decides its record version inside the transaction that inserts its rows, so a record CAS committing in between makes it fence_stale"
+file = "engram-worker/src/stream_routes.rs"
+old = '''                prepare_append(rows, &request).map_err(storage_error)?;'''
+new = '''                prepare_append(rows, &request).map_err(storage_error)?;
+                // NON-VACUITY BREAK: the fence is decided from a version read before the transaction.
+                let mut request = request;
+                if let Some(fence) = request.fence.as_mut() {
+                    let outside = rows.agent_record(&fence.row_key).map_err(storage_error)?.map_or(0, |row| row.version);
+                    worker::Delay::from(std::time::Duration::from_millis(100)).await;
+                    if outside == fence.version {
+                        fence.version = rows.agent_record(&fence.row_key).map_err(storage_error)?.map_or(0, |row| row.version);
+                    }
+                }'''
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["stream_fence_versions_follow_do_commit_order"]
+expect_message = "admitted on fence"
+
+[[control]]
+id = "stream-worker-append-decided-inside-transaction"
+guards = "Concurrent appends at one seq are decided and applied in one account-object transaction, so exactly one row and one debit result"
+file = "engram-worker/src/stream_routes.rs"
+old = '''                let reply = account_do
+                    .in_row_transaction(rows, move |rows| append(rows, &request, account, writer))
+                    .await
+                    .map_err(storage_error)?;'''
+new = '''                // NON-VACUITY BREAK: the append is decided before its transaction.
+                let decision = decisions::append(rows, account, writer, &request, |key| {
+                    agent_sync_routes::authorized_signer(rows, key, Some(writer))
+                })
+                .map_err(storage_error)?;
+                worker::Delay::from(std::time::Duration::from_millis(100)).await;
+                let reply = account_do
+                    .in_row_transaction(rows, move |rows| {
+                        rows.apply(&decision.effects)?;
+                        Ok(match decision.result {
+                            Ok(success) => Reply::Json(200, json!({"seq_end":success.seq_end})),
+                            Err(refusal) => Reply::Json(refusal.status(), refusal.body()),
+                        })
+                    })
+                    .await
+                    .map_err(storage_error)?;'''
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["stream_same_seq_race_stores_one_row"]
+expect_message = "round 0"
+
+[[control]]
+id = "stream-worker-unfenced-append-skips-record-schema"
+guards = "On the real Worker an append without a fence never creates v2_agent_records"
+file = "engram-worker/src/stream_routes.rs"
+old = "    if request.fence.is_some() {"
+new = "    if true { // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["stream_routes_refuse_account_jwt_and_create_tables_lazily"]
+expect_message = "an unfenced append creates no v2_agent_records"
+
+[[control]]
+id = "stream-worker-edge-device-token-required"
+guards = "On the real Worker an account JWT on stream append and read gets 403 device_token_required at the edge"
+file = "engram-worker/src/lib.rs"
+old = '''(auth::CredentialProfile::AccountJwt, "stream" | "stream-heads") => {'''
+new = '''(auth::CredentialProfile::AccountJwt, "stream-heads") => { // NON-VACUITY BREAK'''
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["stream_routes_refuse_account_jwt_and_create_tables_lazily"]
+expect_message = "stream append under an account JWT"
+
+[[control]]
+id = "stream-worker-fence-exact-version"
+guards = "On the real Worker an append fenced on a replaced record version is fence_stale and writes nothing"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "if current.is_none() || version != fence.version {"
+new = "if false && (current.is_none() || version != fence.version) { // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["stream_fence_admits_only_the_current_record_version"]
+expect_message = "append fenced on the replaced version"
+
+[[control]]
+id = "stream-worker-storage-ceiling"
+guards = "On the real Worker an append one byte over the quota is storage_ceiling_exceeded with no row, head move or debit"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "*bytes <= effective_quota(registers.quota_bytes) && *bytes <= MAX_SQL_INTEGER"
+new = "*bytes <= MAX_SQL_INTEGER // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["stream_storage_ceiling_admits_exact_quota"]
+expect_message = "one byte over the quota"
+
+[[control]]
+id = "stream-worker-verify-last-signature"
+guards = "On the real Worker a bad signature on any entry, including only the last, refuses the batch with no writes"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "|| envelope.verify_signature().is_err()"
+new = "|| false // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["stream_insert_verification_writes_nothing"]
+expect_message = "bad signature"
+
+[[control]]
+id = "stream-worker-writer-namespace"
+guards = "On the real Worker a token cannot store an envelope whose header names another device as writer"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "|| header.writer != writer"
+new = "|| false // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["stream_namespace_belongs_to_the_token"]
+expect_message = "B's token claiming A as writer"
+
+[[control]]
+id = "stream-worker-page-byte-cap"
+guards = "On the real Worker a stream page stops before its stored wire exceeds 1048576 bytes"
+file = "engram-worker/src/rows_sql.rs"
+old = "            if projected > engram_core::agent_sync::limits::PAGE_DATA_CAP as u64 {"
+new = "            if false { // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["stream_pages_are_byte_bounded_and_resume_without_gaps"]
+expect_message = "stream/"
