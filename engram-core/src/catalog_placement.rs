@@ -1026,8 +1026,9 @@ mod tests {
     }
 
     /// A copy beside its enrolled owner is named as skippable and does not
-    /// fail the check (the case behind the 2026-09-19 incident in the module
-    /// docs, when such a copy stopped every module's capture).
+    /// fail the check. This is the shape that once stopped every module's
+    /// capture, when a pre-migration copy of a module's directory sat beside
+    /// the real one.
     ///
     /// Both orderings of copy and owner are present because the walk is sorted:
     /// a rule applied while walking would answer differently depending on which

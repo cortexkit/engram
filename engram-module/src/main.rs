@@ -3937,7 +3937,8 @@ impl EngramState {
                     .unwrap_or_default()
             }
         };
-        // Same rule as above: a failed read keeps the previous list.
+        // A failed read keeps the previous list: an empty one would read as
+        // "every portable source is present".
         let absent_sources = match self.store.as_ref().map(|store| store.generation(None)) {
             None | Some(Ok(None)) => Vec::new(),
             Some(Ok(Some(row))) => row

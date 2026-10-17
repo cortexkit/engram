@@ -25,7 +25,8 @@
 //! The command makes no network calls and does not open databases. Usage:
 //!   cargo run -p engram-core --example catalog_check -- [fleet-data-home]
 //!
-//! Exit 0 means no issue found can stop a capture. Exit 1 is returned for a
+//! Exit 0 means the scan found nothing that would leave a module or entry
+//! uncaptured. Exit 1 is returned for a
 //! rejected descriptor, an absent portable source, a fatal or unresolved module
 //! mismatch, or a root with no descriptors.
 
