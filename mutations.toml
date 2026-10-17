@@ -6202,3 +6202,85 @@ command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "re
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["stream_fence_versions_follow_do_commit_order"]
 expect_message = "admitted on fence"
+
+# Device streams through the module and a real Worker. Each control breaks a
+# module rule that the cloud_v2 real-Worker stream trials observe end to end.
+[[control]]
+id = "module-stream-real-worker-scoped-bind"
+guards = "A scoped magic-context bind on a real daemon route is refused caller_forbidden before any stream op runs"
+file = "engram-module/src/device_streams.rs"
+old = '''!scoped
+        && matches!'''
+new = '''(!scoped || true) // NON-VACUITY BREAK
+        && matches!'''
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::device_streams_bad_entries_callers_and_offline_real_worker"]
+expect_message = "stream.append unexpectedly succeeded"
+
+[[control]]
+id = "module-stream-real-worker-caller"
+guards = "A reserved module other than magic-context on a real daemon route is refused caller_forbidden"
+file = "engram-module/src/device_streams.rs"
+old = 'if module_id == ALLOWED_MODULE)'
+new = 'if !module_id.is_empty()) // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::device_streams_bad_entries_callers_and_offline_real_worker"]
+expect_message = "stream.append unexpectedly succeeded"
+
+[[control]]
+id = "module-stream-real-worker-writer-roster-binding"
+guards = "A stored entry another roster member signed for the writer reads as signature_invalid"
+file = "engram-module/src/device_streams.rs"
+old = 'roster.get(&c.signer) == Some(device)'
+new = 'roster.contains_key(&c.signer) /* NON-VACUITY BREAK */'
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::device_streams_bad_entries_callers_and_offline_real_worker"]
+expect_message = "an entry another member signed for A: reading from 0"
+
+[[control]]
+id = "module-stream-real-worker-missing-key-prefix"
+guards = "A stored entry under an epoch key the device lacks ends the page without an invalid entry"
+file = "engram-module/src/device_streams.rs"
+old = 'Err("key_unavailable") => {'
+new = 'Err("key_unavailable") if false => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::device_streams_bad_entries_callers_and_offline_real_worker"]
+expect_message = "an entry under an epoch key the device lacks: reading from 0"
+
+[[control]]
+id = "module-stream-real-worker-gap"
+guards = "A stored row missing below the head reads as a gap at its seq"
+file = "engram-module/src/device_streams.rs"
+old = 'if row.seq != expected {'
+new = 'if false { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::device_streams_bad_entries_callers_and_offline_real_worker"]
+expect_message = "a deleted seq 3, reading from 0"
+
+[[control]]
+id = "module-stream-real-worker-heads-history"
+guards = "stream.heads on a real Worker lists a device removed from the roster"
+file = "engram-module/src/device_streams.rs"
+old = 'devices.extend(state.devices.values().copied());'
+new = 'devices = state.devices.values().copied().collect(); // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker"]
+expect_message = "heads list every pseudonym the roster ever held, self only for A"
