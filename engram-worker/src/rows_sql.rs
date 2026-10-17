@@ -66,6 +66,54 @@ struct IdentityHeadSql {
     head: i64,
 }
 
+#[derive(Deserialize)]
+struct StreamDigestSql {
+    seq: u64,
+    #[serde(with = "serde_bytes")]
+    digest: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct StreamLengthSql {
+    seq: u64,
+    wire_len: u64,
+}
+
+#[derive(Deserialize)]
+struct StreamWireSql {
+    seq: u64,
+    #[serde(with = "serde_bytes")]
+    wire: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct StreamHeadSql {
+    #[serde(with = "serde_bytes")]
+    writer: Vec<u8>,
+    head: u64,
+}
+
+#[derive(Deserialize)]
+struct StreamBytesSql {
+    #[serde(with = "serde_bytes")]
+    writer: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    module_tag: Vec<u8>,
+    seq: u64,
+    wire_len: u64,
+}
+
+fn stream_range(from: u64, through: u64) -> R<()> {
+    if from == 0
+        || through > MAX_SQL_INTEGER as u64
+        || through < from
+        || through - from >= PAGE_CAP as u64
+    {
+        return Err(RowsError::InvalidInput("stream range out of bounds".into()));
+    }
+    Ok(())
+}
+
 pub const SQL_BIND_PARAM_CAP: usize = 90;
 // Worker-local obligation; the pure row decision supplies the cleanup effects.
 pub const UNFINISHED_INDEX_SWEEP_TASK: i64 = 23;
@@ -2482,6 +2530,33 @@ impl<B: SqlBackend> SqlRows<B> {
         Ok(())
     }
 
+    fn stream_schema_exists(&self) -> R<bool> {
+        match self.counting.query_typed::<serde_json::Value>(
+            "SELECT e.seq FROM v2_stream_entries e,v2_stream_heads LIMIT 0",
+            &[],
+        ) {
+            Ok(_) => Ok(true),
+            Err(error) if error.contains("no such table: v2_stream_") => Ok(false),
+            Err(error) => Err(RowsError::Storage(error)),
+        }
+    }
+
+    /// Stream routes prepare only their own tables before entering the row transaction.
+    pub fn prepare_stream_schema(&self) -> R<()> {
+        if self.stream_schema_exists()? {
+            return Ok(());
+        }
+        self.atomic(|| {
+            for sql in [
+                "CREATE TABLE IF NOT EXISTS v2_stream_entries (writer BLOB NOT NULL, module_tag BLOB NOT NULL, seq INTEGER NOT NULL, digest BLOB NOT NULL, wire BLOB NOT NULL, PRIMARY KEY(writer,module_tag,seq))",
+                "CREATE TABLE IF NOT EXISTS v2_stream_heads (writer BLOB NOT NULL, module_tag BLOB NOT NULL, head INTEGER NOT NULL, PRIMARY KEY(writer,module_tag))",
+            ] {
+                self.counting.exec_direct(sql, &[]).map_err(RowsError::Storage)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn with_schema_state(mut self, ready: Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.schema_ready = ready;
         self
@@ -3521,9 +3596,8 @@ impl<B: SqlBackend> SqlRows<B> {
             }
         }
         let (sql, params) = match effect {
-            // No stream tables or SQL writes exist here yet, so these effects cannot be applied.
-            Effect::InsertStreamEntry(_) => return Err(RowsError::Unimplemented("InsertStreamEntry")),
-            Effect::SetStreamHead { .. } => return Err(RowsError::Unimplemented("SetStreamHead")),
+            Effect::InsertStreamEntry(r) => ("INSERT INTO v2_stream_entries(writer,module_tag,seq,digest,wire) VALUES(?,?,?,?,?)", vec![SqlParam::Blob(r.writer.to_vec()),SqlParam::Blob(r.module_tag.to_vec()),SqlParam::Integer(sql_i64(r.seq)?),SqlParam::Blob(r.digest.to_vec()),SqlParam::Blob(r.wire.clone())]),
+            Effect::SetStreamHead { writer, module_tag, head } => ("INSERT INTO v2_stream_heads(writer,module_tag,head) VALUES(?,?,?) ON CONFLICT(writer,module_tag) DO UPDATE SET head=excluded.head", vec![SqlParam::Blob(writer.to_vec()),SqlParam::Blob(module_tag.to_vec()),SqlParam::Integer(sql_i64(*head)?)]),
             Effect::InsertIdentityEntry(r) => ("INSERT INTO v2_identity_entries (position,wire) VALUES (?,?)", vec![SqlParam::Integer(sql_i64(r.position)?),SqlParam::Blob(r.wire.clone())]),
             Effect::SetIdentityHead(h) => ("INSERT OR REPLACE INTO v2_identity_head (id,head) VALUES (1,?)",vec![SqlParam::Integer(sql_i64(*h)?)]),
             Effect::InsertIdentityReceipt(r) => ("INSERT INTO v2_agent_receipts (claim,id,digest,outcome) VALUES (0,?,?,?)",vec![SqlParam::Blob(r.id.to_vec()),SqlParam::Blob(r.digest.to_vec()),SqlParam::Integer(sql_i64(r.position)?)]),
@@ -3701,6 +3775,110 @@ impl<B: SqlBackend> SqlRows<B> {
 }
 
 impl<B: SqlBackend> AccountRows for SqlRows<B> {
+    fn stream_head(&self, writer: &Pseudonym, module_tag: &[u8; 32]) -> R<u64> {
+        Ok(self
+            .counting
+            .query_typed::<IdentityHeadSql>(
+                "SELECT head FROM v2_stream_heads WHERE writer=? AND module_tag=?",
+                &[writer.into(), module_tag.into()],
+            )
+            .map_err(RowsError::Storage)?
+            .first()
+            .map_or(0, |row| row.head as u64))
+    }
+
+    fn stream_digests(
+        &self,
+        writer: &Pseudonym,
+        module_tag: &[u8; 32],
+        from: u64,
+        through: u64,
+    ) -> R<Vec<(u64, [u8; 32])>> {
+        stream_range(from, through)?;
+        self.counting.query_typed::<StreamDigestSql>(
+            "SELECT seq,digest FROM v2_stream_entries WHERE writer=? AND module_tag=? AND seq>=? AND seq<=? ORDER BY seq",
+            &[writer.into(), module_tag.into(), from.try_into()?, through.try_into()?],
+        ).map_err(RowsError::Storage)?.iter().map(|row| Ok((row.seq, fixed(row.digest.clone(), "stream_digest")?))).collect()
+    }
+
+    fn stream_entries(
+        &self,
+        writer: &Pseudonym,
+        module_tag: &[u8; 32],
+        from: u64,
+        through: u64,
+        limit: usize,
+    ) -> R<Vec<engram_core::device_stream::StreamPageEntry>> {
+        stream_range(from, through)?;
+        if !(1..=PAGE_CAP).contains(&limit) {
+            return Err(RowsError::InvalidInput("stream limit out of range".into()));
+        }
+        // Read lengths first so a full sequence window never materializes more
+        // than one page of wire bytes in the Worker.
+        let lengths = self.counting.query_typed::<StreamLengthSql>(
+            "SELECT seq,length(wire) AS wire_len FROM v2_stream_entries WHERE writer=? AND module_tag=? AND seq>=? AND seq<=? ORDER BY seq LIMIT ?",
+            &[writer.into(), module_tag.into(), from.try_into()?, through.try_into()?, SqlParam::Integer(sql_i64(limit)?)],
+        ).map_err(RowsError::Storage)?;
+        let mut bytes = 0u64;
+        let mut end = None;
+        for row in lengths.iter() {
+            let Some(projected) = bytes.checked_add(row.wire_len) else {
+                break;
+            };
+            if projected > engram_core::agent_sync::limits::PAGE_DATA_CAP as u64 {
+                break;
+            }
+            bytes = projected;
+            end = Some(row.seq);
+        }
+        let Some(end) = end else {
+            return Ok(Vec::new());
+        };
+        Ok(self.counting.query_typed::<StreamWireSql>(
+            "SELECT seq,wire FROM v2_stream_entries WHERE writer=? AND module_tag=? AND seq>=? AND seq<=? ORDER BY seq LIMIT ?",
+            &[writer.into(), module_tag.into(), from.try_into()?, end.try_into()?, SqlParam::Integer(sql_i64(limit)?)],
+        ).map_err(RowsError::Storage)?.iter().map(|row| engram_core::device_stream::StreamPageEntry { seq: row.seq, wire: row.wire.clone() }).collect())
+    }
+
+    fn stream_heads(
+        &self,
+        module_tag: &[u8; 32],
+        writers: &[Pseudonym],
+    ) -> R<Vec<engram_core::device_stream::StreamHead>> {
+        if writers.is_empty() || writers.len() > engram_core::device_stream::STREAM_HEADS_CAP {
+            return Err(RowsError::InvalidInput(
+                "stream writers out of range".into(),
+            ));
+        }
+        let mut heads = std::collections::BTreeMap::new();
+        // Each keyed predicate binds both components of the head's primary key.
+        for chunk in writers.chunks(SQL_BIND_PARAM_CAP / 2) {
+            let sql = format!(
+                "SELECT writer,head FROM v2_stream_heads WHERE {}",
+                vec!["(writer=? AND module_tag=?)"; chunk.len()].join(" OR ")
+            );
+            let params: Vec<_> = chunk
+                .iter()
+                .flat_map(|writer| [writer.into(), module_tag.into()])
+                .collect();
+            for row in self
+                .counting
+                .query_typed::<StreamHeadSql>(&sql, &params)
+                .map_err(RowsError::Storage)?
+                .iter()
+            {
+                heads.insert(fixed::<16>(row.writer.clone(), "stream_writer")?, row.head);
+            }
+        }
+        Ok(writers
+            .iter()
+            .map(|writer| engram_core::device_stream::StreamHead {
+                writer: *writer,
+                head: heads.get(writer).copied().unwrap_or(0),
+            })
+            .collect())
+    }
+
     fn cut_receipt(&self, cut_id: &[u8; 16]) -> R<Option<CutReceiptRow>> {
         self.prepare_cut_schema()?;
         let rows = self
@@ -5239,6 +5417,14 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
+        if effects.iter().any(|e| {
+            matches!(
+                e,
+                Effect::InsertStreamEntry(_) | Effect::SetStreamHead { .. }
+            )
+        }) {
+            self.prepare_stream_schema()?;
+        }
         if effects
             .iter()
             .any(|e| matches!(e, Effect::InsertCutReceipt(_)))
@@ -5270,8 +5456,36 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 
     fn stream_wire_bytes(&self) -> R<u64> {
-        // No stream tables exist in this adapter yet, so no stream bytes are stored.
-        Ok(0)
+        // Quota checks on accounts that never used streams must not create tables.
+        if !self.stream_schema_exists()? {
+            return Ok(0);
+        }
+        let mut total = 0u64;
+        let mut cursor: Option<(Vec<u8>, Vec<u8>, u64)> = None;
+        loop {
+            let (predicate, params) = match &cursor {
+                Some((writer, tag, seq)) => (
+                    "WHERE (writer,module_tag,seq)>(?,?,?)",
+                    vec![
+                        writer.clone().into(),
+                        tag.clone().into(),
+                        (*seq).try_into()?,
+                    ],
+                ),
+                None => ("", Vec::new()),
+            };
+            let page = self.counting.query_typed::<StreamBytesSql>(&format!("SELECT writer,module_tag,seq,length(wire) AS wire_len FROM v2_stream_entries {predicate} ORDER BY writer,module_tag,seq LIMIT {PAGE_CAP}"), &params).map_err(RowsError::Storage)?;
+            for row in page.iter() {
+                total = total
+                    .checked_add(row.wire_len)
+                    .ok_or_else(|| RowsError::InvalidInput("stream wire bytes overflow".into()))?;
+            }
+            if page.len() < PAGE_CAP {
+                return Ok(total);
+            }
+            let last = page.last().unwrap();
+            cursor = Some((last.writer.clone(), last.module_tag.clone(), last.seq));
+        }
     }
 }
 
@@ -5620,6 +5834,9 @@ mod index_membership_tests {
         }
 
         fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
+            if params.len() > SQL_BIND_PARAM_CAP {
+                return Err("query exceeds the 90-bind cap".into());
+            }
             let connection = self.connection.lock().unwrap();
             let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
             let names = statement
@@ -5731,6 +5948,419 @@ mod index_membership_tests {
         rows.prepare_publish_schema().unwrap();
         rows.set_request_time(1);
         rows
+    }
+
+    fn stream_row(writer: u8, tag: u8, seq: u64, bytes: usize) -> StreamEntryRow {
+        StreamEntryRow {
+            writer: [writer; 16],
+            module_tag: [tag; 32],
+            seq,
+            digest: [seq as u8; 32],
+            wire: vec![seq as u8; bytes],
+        }
+    }
+
+    fn stream_table_count(rows: &SqlRows<IndexSqlEnvironment>) -> i64 {
+        rows.counting.backend.connection.lock().unwrap().query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('v2_stream_entries','v2_stream_heads')",
+            [], |row| row.get(0),
+        ).unwrap()
+    }
+
+    #[test]
+    fn stream_schema_is_lazy_for_account_creation_and_non_stream_routes() {
+        let mut rows = regression_rows();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let record = engram_core::control::sign_record(
+            [0; 32],
+            0,
+            &key,
+            engram_core::control::RecordBody::Genesis {
+                account_id: [3; 16],
+                keyset_id: [4; 16],
+                device_pseudonym: [4; 16],
+                recovery_authority_pubkey: key.verifying_key().to_bytes(),
+                bmk_commitment: [6; 32],
+                wrapper_locator: [1; 32],
+                ts: 1,
+            },
+        );
+        let mut registers = rows.registers().unwrap();
+        registers.account_generation = 1;
+        let effects = vec![
+            Effect::UpdateRegisters(registers),
+            Effect::SetControlHead(engram_core::control::record_hash(&record)),
+            Effect::InsertChain(ChainRow {
+                seq: 0,
+                wire: engram_core::control::record_to_bytes(&record),
+            }),
+            Effect::UpdateRoster(RosterState {
+                devices: vec![[4; 16]],
+            }),
+        ];
+        rows.apply(&effects).unwrap();
+        rows.finish_genesis_schema().unwrap();
+        assert_eq!(
+            stream_table_count(&rows),
+            0,
+            "account creation must not create stream tables"
+        );
+        rows.prepare_agent_sync_schema().unwrap();
+        assert!(rows.agent_record(&[9; 32]).unwrap().is_none());
+        assert_eq!(rows.stream_wire_bytes().unwrap(), 0);
+        assert_eq!(
+            stream_table_count(&rows),
+            0,
+            "non-stream routes must not create stream tables"
+        );
+    }
+
+    #[test]
+    fn stream_prepare_is_separate_idempotent_and_recovers_after_rollback() {
+        let rows = regression_rows();
+        let _: R<()> = rows.atomic(|| {
+            rows.prepare_stream_schema()?;
+            assert_eq!(stream_table_count(&rows), 2);
+            Err(RowsError::Storage("roll back schema".into()))
+        });
+        assert_eq!(stream_table_count(&rows), 0);
+        rows.prepare_stream_schema().unwrap();
+        assert_eq!(stream_table_count(&rows), 2);
+        assert_eq!(
+            rows.counting
+                .backend
+                .connection
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name='v2_agent_records'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0,
+            "unfenced streams must not prepare records"
+        );
+        let writes = rows.counting.counters.snapshot().rows_written;
+        rows.prepare_stream_schema().unwrap();
+        assert_eq!(rows.counting.counters.snapshot().rows_written, writes);
+    }
+
+    #[test]
+    fn stream_keyed_reads_isolate_writer_tag_and_preserve_sparse_order() {
+        let mut rows = regression_rows();
+        rows.prepare_stream_schema().unwrap();
+        assert_eq!(rows.stream_head(&[1; 16], &[2; 32]).unwrap(), 0);
+        for row in [
+            stream_row(1, 2, 3, 3),
+            stream_row(9, 2, 2, 8),
+            stream_row(1, 9, 2, 8),
+            stream_row(1, 2, 1, 1),
+        ] {
+            rows.apply(&[Effect::InsertStreamEntry(row)]).unwrap();
+        }
+        rows.apply(&[Effect::SetStreamHead {
+            writer: [1; 16],
+            module_tag: [2; 32],
+            head: 3,
+        }])
+        .unwrap();
+        assert_eq!(rows.stream_head(&[1; 16], &[2; 32]).unwrap(), 3);
+        assert_eq!(rows.stream_head(&[1; 16], &[9; 32]).unwrap(), 0);
+        assert_eq!(rows.stream_head(&[9; 16], &[2; 32]).unwrap(), 0);
+        assert_eq!(
+            rows.stream_digests(&[1; 16], &[2; 32], 1, 3).unwrap(),
+            vec![(1, [1; 32]), (3, [3; 32])]
+        );
+        assert_eq!(
+            rows.stream_digests(&[1; 16], &[2; 32], 2, 3).unwrap(),
+            vec![(3, [3; 32])]
+        );
+        assert_eq!(
+            rows.stream_entries(&[1; 16], &[2; 32], 1, 3, 256).unwrap(),
+            vec![
+                engram_core::device_stream::StreamPageEntry {
+                    seq: 1,
+                    wire: vec![1]
+                },
+                engram_core::device_stream::StreamPageEntry {
+                    seq: 3,
+                    wire: vec![3; 3]
+                },
+            ]
+        );
+        assert_eq!(
+            rows.stream_entries(&[1; 16], &[2; 32], 1, 3, 1)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(rows
+            .stream_entries(&[1; 16], &[2; 32], 2, 2, 1)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn stream_read_bounds_reject_unbounded_or_unsafe_ranges() {
+        let rows = regression_rows();
+        rows.prepare_stream_schema().unwrap();
+        for (from, through) in [
+            (0, 1),
+            (2, 1),
+            (1, 257),
+            (MAX_SQL_INTEGER as u64, MAX_SQL_INTEGER as u64 + 1),
+        ] {
+            assert!(rows
+                .stream_digests(&[1; 16], &[2; 32], from, through)
+                .is_err());
+            assert!(rows
+                .stream_entries(&[1; 16], &[2; 32], from, through, 256)
+                .is_err());
+        }
+        for limit in [0, 257] {
+            assert!(rows
+                .stream_entries(&[1; 16], &[2; 32], 1, 1, limit)
+                .is_err());
+        }
+        assert!(rows.stream_heads(&[2; 32], &[]).is_err());
+        assert!(rows.stream_heads(&[2; 32], &[[1; 16]; 65]).is_err());
+    }
+
+    #[test]
+    fn stream_page_caps_wire_before_materialization() {
+        let mut rows = regression_rows();
+        let cap = engram_core::agent_sync::limits::PAGE_DATA_CAP;
+        rows.apply(
+            &(1..=17)
+                .map(|seq| Effect::InsertStreamEntry(stream_row(1, 2, seq, cap / 16)))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let page = rows.stream_entries(&[1; 16], &[2; 32], 1, 17, 256).unwrap();
+        assert_eq!(page.len(), 16, "wire page must stop at the byte cap");
+        assert_eq!(page.iter().map(|row| row.wire.len()).sum::<usize>(), cap);
+        assert_eq!(page.last().unwrap().seq, 16);
+        assert_eq!(
+            rows.stream_entries(&[1; 16], &[2; 32], 17, 17, 256)
+                .unwrap()[0]
+                .seq,
+            17
+        );
+        rows.apply(&[Effect::InsertStreamEntry(stream_row(1, 2, 18, cap + 1))])
+            .unwrap();
+        assert!(rows
+            .stream_entries(&[1; 16], &[2; 32], 18, 18, 1)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn stream_heads_chunk_under_bind_cap_in_request_order() {
+        let mut rows = regression_rows();
+        rows.prepare_stream_schema().unwrap();
+        let writers: Vec<_> = (1..=64).rev().map(|n| [n; 16]).collect();
+        for (index, writer) in writers.iter().enumerate().filter(|(i, _)| i % 2 == 0) {
+            rows.apply(&[Effect::SetStreamHead {
+                writer: *writer,
+                module_tag: [2; 32],
+                head: index as u64 + 1,
+            }])
+            .unwrap();
+        }
+        rows.apply(&[Effect::SetStreamHead {
+            writer: writers[1],
+            module_tag: [9; 32],
+            head: 999,
+        }])
+        .unwrap();
+        let start = rows
+            .counting
+            .counters
+            .phases
+            .sql_statements
+            .load(Ordering::SeqCst);
+        let heads = rows.stream_heads(&[2; 32], &writers).unwrap();
+        assert_eq!(
+            rows.counting
+                .counters
+                .phases
+                .sql_statements
+                .load(Ordering::SeqCst)
+                - start,
+            2,
+            "64 writer pairs must be split below the 90-bind cap"
+        );
+        for (index, head) in heads.iter().enumerate() {
+            assert_eq!(head.writer, writers[index]);
+            assert_eq!(head.head, if index % 2 == 0 { index as u64 + 1 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn stream_effect_batch_rolls_back_entries_heads_registers_and_usage() {
+        let mut rows = regression_rows();
+        rows.prepare_stream_schema().unwrap();
+        let before = rows.registers().unwrap();
+        rows.counting.exec_direct("CREATE TRIGGER reject_stream_debit BEFORE INSERT ON v2_registers BEGIN SELECT RAISE(ABORT,'injected register failure'); END", &[]).unwrap();
+        let mut registers = before.clone();
+        registers.used_bytes += 17;
+        rows.set_request_time(3_600_000);
+        assert!(rows
+            .apply(&[
+                Effect::InsertStreamEntry(stream_row(1, 2, 1, 17)),
+                Effect::SetStreamHead {
+                    writer: [1; 16],
+                    module_tag: [2; 32],
+                    head: 1
+                },
+                Effect::UpdateRegisters(registers),
+            ])
+            .is_err());
+        assert_eq!(
+            rows.stream_head(&[1; 16], &[2; 32]).unwrap(),
+            0,
+            "head must roll back with the failed debit"
+        );
+        assert!(
+            rows.stream_entries(&[1; 16], &[2; 32], 1, 1, 1)
+                .unwrap()
+                .is_empty(),
+            "entry must roll back with the failed debit"
+        );
+        assert_eq!(rows.registers().unwrap(), before);
+        assert_eq!(
+            rows.counting
+                .backend
+                .connection
+                .lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM v2_usage_meta", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn stream_sequences_are_immutable_and_sql_integers_are_checked() {
+        let mut rows = regression_rows();
+        rows.apply(&[Effect::InsertStreamEntry(stream_row(1, 2, 1, 1))])
+            .unwrap();
+        assert!(
+            rows.apply(&[Effect::InsertStreamEntry(stream_row(1, 2, 1, 2))])
+                .is_err(),
+            "duplicate sequence must not replace a stream entry"
+        );
+        assert_eq!(
+            rows.stream_entries(&[1; 16], &[2; 32], 1, 1, 1).unwrap()[0].wire,
+            vec![1]
+        );
+        assert!(rows
+            .apply(&[Effect::InsertStreamEntry(stream_row(
+                1,
+                2,
+                MAX_SQL_INTEGER as u64 + 1,
+                1
+            ))])
+            .is_err());
+        assert!(rows
+            .apply(&[Effect::SetStreamHead {
+                writer: [1; 16],
+                module_tag: [2; 32],
+                head: MAX_SQL_INTEGER as u64 + 1
+            }])
+            .is_err());
+    }
+
+    #[test]
+    fn stream_wire_bytes_are_paged_and_existing_wipe_clears_both_tables() {
+        let mut rows = regression_rows();
+        let mut expected = 0;
+        for (writer, tag, count, bytes) in [(1, 2, 260, 3), (1, 3, 2, 5), (2, 2, 2, 7)] {
+            rows.apply(
+                &(1..=count)
+                    .map(|seq| Effect::InsertStreamEntry(stream_row(writer, tag, seq, bytes)))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            rows.apply(&[Effect::SetStreamHead {
+                writer: [writer; 16],
+                module_tag: [tag; 32],
+                head: count,
+            }])
+            .unwrap();
+            expected += count * bytes as u64;
+        }
+        assert_eq!(
+            rows.stream_wire_bytes().unwrap(),
+            expected,
+            "quota observation must count all stored stream wires"
+        );
+        let mut progress = purge_rows::WipeProgress::default();
+        for _ in 0..20 {
+            purge_rows::wipe_sql_page(&rows, &mut progress).unwrap();
+            if progress.sql_done {
+                break;
+            }
+        }
+        assert!(progress.sql_done);
+        assert_eq!(rows.stream_wire_bytes().unwrap(), 0);
+        for (writer, tag) in [(1, 2), (1, 3), (2, 2)] {
+            assert_eq!(rows.stream_head(&[writer; 16], &[tag; 32]).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn stream_debit_feeds_storage_byte_hours_not_object_totals() {
+        let mut rows = regression_rows().with_product_meters(true, true);
+        let mut registers = rows.registers().unwrap();
+        rows.set_request_time(3_600_000);
+        registers.used_bytes += 17;
+        rows.apply(&[
+            Effect::InsertStreamEntry(stream_row(1, 2, 1, 17)),
+            Effect::SetStreamHead {
+                writer: [1; 16],
+                module_tag: [2; 32],
+                head: 1,
+            },
+            Effect::UpdateRegisters(registers.clone()),
+        ])
+        .unwrap();
+        assert_eq!(
+            rows.usage_meta().unwrap().fold.gauge_at_fold,
+            17,
+            "stream debit must feed the storage gauge"
+        );
+        rows.set_request_time(7_200_000);
+        rows.apply(&[Effect::UpdateRegisters(registers)]).unwrap();
+        usage_rows::seal_and_fold(&mut rows, 7_200_000).unwrap();
+        let facts = usage_rows::pending_batch(&rows, 256).unwrap();
+        let storage = facts
+            .iter()
+            .find(|fact| fact.resource == "r2_storage_byte_hours" && fact.period_start == 3_600_000)
+            .unwrap();
+        assert_eq!(storage.quantity, "17");
+        assert_eq!(
+            rows.counting
+                .backend
+                .connection
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT coalesce(sum(objects),0)+coalesce(sum(bytes),0) FROM v2_object_totals",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0,
+            "streams are not R2 objects"
+        );
+        engram_core::cloud::reclamation::assert_quota_invariant(
+            &rows,
+            &IdSet::new(Vec::new()).unwrap(),
+        )
+        .unwrap();
     }
     fn regression_object() -> ObjectRow {
         ObjectRow {
