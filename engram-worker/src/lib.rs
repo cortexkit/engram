@@ -253,12 +253,14 @@ pub(crate) fn is_agent_sync_path(path: &str) -> bool {
         Some("identity-log" | "record" | "cut" | "stream" | "stream-heads")
     )
 }
-/// Edge cap for a binary stream-heads request: 64 writers fit well inside it.
+/// Edge cap for a binary stream-heads request. The largest valid request, a
+/// 32-byte module tag and 64 writer pseudonyms of 16 bytes, is about 1 KiB.
 const STREAM_HEADS_BODY_CAP: u64 = 4096;
 
-/// Routes whose oversize bodies get the typed agent-sync refusal, a 413
-/// `{"error":"too_large","field":"body"}` the module can map, rather than a
-/// plain-text 413.
+/// Routes whose oversize bodies get a typed 413
+/// `{"error":"too_large","field":"body"}` that the module maps to its own
+/// refusal, rather than a plain-text 413. The agent-sync and device-stream
+/// routes share this shape.
 fn account_route_typed_too_large(route: &str) -> bool {
     matches!(
         route,
@@ -1102,9 +1104,10 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
                 trailing_segment: Some(operation),
             }
         }
-        // The account object validates the writer pseudonym and answers a
-        // non-canonical one with 422 invalid_request, so the edge forwards any
-        // single trailing segment.
+        // Stream append takes only the fixed `append` segment. Stream read
+        // forwards any single trailing segment as the writer pseudonym: the
+        // account object validates it and answers a non-canonical one with 422
+        // invalid_request.
         (Method::Post, ["a", account_id, "stream", "append"]) => EdgeRoute::AccountDo {
             account_id,
             route: "stream",

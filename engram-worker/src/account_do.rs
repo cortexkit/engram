@@ -2182,8 +2182,8 @@ async fn test_stream_row_route<B: rows_sql::SqlBackend + 'static>(
 /// changes the stream head or `used_bytes`, so a test can leave a stored row
 /// that disagrees with the head or the quota accounting on purpose.
 /// Bad input is 400 `invalid_request` naming the field, a missing source row
-/// is 404 `row_not_found`, and absent stream tables are 409
-/// `stream_tables_absent`.
+/// is 404 `row_not_found`, and a row operation while `v2_stream_entries` does
+/// not exist is 409 `stream_tables_absent`.
 fn stream_row_seam<B: rows_sql::SqlBackend>(
     rows: &rows_sql::SqlRows<B>,
     body: &serde_json::Value,
