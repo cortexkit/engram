@@ -6203,8 +6203,11 @@ test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["stream_fence_versions_follow_do_commit_order"]
 expect_message = "admitted on fence"
 
-# Device streams through the module and a real Worker. Each control breaks a
-# module rule that the cloud_v2 real-Worker stream trials observe end to end.
+# Device streams through the module and a real Worker. Each control below
+# breaks one rule in engram-module/src/device_streams.rs (caller admission,
+# writer signer binding, missing-key page cut, gap reporting, heads history)
+# and must redden the cloud_v2 device_streams_* test that drives that rule
+# through a real daemon route and a real Worker.
 [[control]]
 id = "module-stream-real-worker-scoped-bind"
 guards = "A scoped magic-context bind on a real daemon route is refused caller_forbidden before any stream op runs"

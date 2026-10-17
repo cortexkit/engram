@@ -6865,9 +6865,10 @@ fn magic_context_tag(bmk0: &[u8; 32]) -> [u8; 32] {
         .module_tag(STREAM_MODULE)
 }
 
-/// One stream entry sealed and signed the way the module seals it, but with
-/// every header field and the signer chosen by the test, so a test can store
-/// entries an honest device would never send.
+/// One stream envelope built as `stream.append` builds it (header with the
+/// keyed entry digest, sealed under `bmk`, Ed25519-signed by `signer`), but
+/// with every header field and the signer chosen by the test, so a test can
+/// store entries an honest device would never send.
 #[allow(clippy::too_many_arguments)]
 fn craft_stream_entry(
     bmk0: &[u8; 32],
@@ -7307,9 +7308,9 @@ fn device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker
 /// module and a real Worker. Rows of A's stream are rewritten through the
 /// Worker's `/test-stream-row` seam; each read returns the valid entries
 /// before the bad one, names it in `invalid` with its pinned reason, and a
-/// read after it resumes. An entry under an epoch key the device lacks ends
-/// the page without an `invalid`, and starting a read at it is
-/// `key_unavailable`. Direct, scoped and other reserved callers are refused on
+/// read after it resumes. An entry sealed under key epoch 9, a backup master
+/// key epoch this device's keystore never held, ends the page without an
+/// `invalid`, and starting a read at it is `key_unavailable`. Direct, scoped and other reserved callers are refused on
 /// every stream op, and another service's methods get that service's
 /// unknown-method refusal. With the cloud or only the chain unreachable every
 /// op is `unavailable`, and an append never reaches the Worker or the local
