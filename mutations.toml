@@ -4960,6 +4960,7 @@ target = "--lib"
 select = "expected"
 expect_red = ["cloud::device_stream::tests::last_bad_signature_has_no_effects"]
 
+[[control]]
 id = "module-stream-caller"
 guards = "Only the daemon-attested Magic Context module can use device streams"
 file = "engram-module/src/device_streams.rs"
