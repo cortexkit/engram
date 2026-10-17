@@ -6377,9 +6377,8 @@ fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
 /// An agent with no sessions moves with a cut naming no items. Every step of
 /// the move must work for it against the real Worker: seal and publish on A,
 /// read and status on B, handoff on A, takeover and accept on B, plus retry,
-/// id reuse and abort. The refusals Entorhinal met before empty cuts were
-/// valid (a cut call sent to agent-sync, a missing cutId) must name their
-/// cause on the wire.
+/// id reuse and abort. Refusals for a cut call sent to the agent-sync
+/// service and for a missing cutId must name their cause on the wire.
 #[test]
 fn cut_zero_item_move_two_device_real_worker() {
     let _kdf_slot = support::kdf();

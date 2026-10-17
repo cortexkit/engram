@@ -29,8 +29,8 @@ fn row(outcome: CutOutcome) -> Result<CutRow> {
     match outcome {
         CutOutcome::Row(row) => Ok(row),
         CutOutcome::Refused { code, .. } if code == "invalid_request" => {
-            // The store refuses `invalid_request` only for a takeover of a cut
-            // this device sealed; name the parameter that pointed at it.
+            // The store refuses `invalid_request` only when `cut.takeover`
+            // names a cut this device sealed, so the refusal names `cutId`.
             Err(sealed_here())
         }
         CutOutcome::Refused {

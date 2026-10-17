@@ -6202,3 +6202,36 @@ command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "re
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["stream_fence_versions_follow_do_commit_order"]
 expect_message = "admitted on fence"
+
+[[control]]
+id = "cut-empty-items-accepted"
+guards = "cut.seal accepts an empty item list, so an agent with no sessions can move end to end against the real Worker"
+file = "engram-module/src/cut_ops.rs"
+old = '''    // An empty list is a valid cut: an agent with no sessions still moves,
+    // and its manifest records that nothing had to travel.
+'''
+new = '''    // NON-VACUITY BREAK: refuse an empty list again.
+    if raw.is_empty() {
+        return Err(refusal("invalid_request"));
+    }
+'''
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::cut_zero_item_move_two_device_real_worker"]
+expect_message = "cut.seal failed"
+
+[[control]]
+id = "agent-sync-unknown-method-detail"
+guards = "agent-sync refuses a method it does not serve with detail.method and detail.service, so a call sent to the wrong service says so"
+file = "engram-module/src/agent_sync.rs"
+old = "            Err(unknown_method(SERVICE_ID, &request.method))"
+new = '            Err(refusal("invalid_request")) // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::tests::agent_sync_refusals_name_the_unknown_method_or_missing_field"]
+expect_message = "unknown-method refusal names the method and service"

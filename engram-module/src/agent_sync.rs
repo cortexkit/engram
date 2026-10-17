@@ -46,9 +46,9 @@ pub(crate) fn invalid_field(field: &str) -> Value {
 pub(crate) fn unknown_method(service: &str, method: &str) -> Value {
     json!({"error":"invalid_request","message":format!("service {service} does not serve method {method}"),"method":method,"service":service})
 }
-/// The same refusal for a field of a cloud reply rather than of the caller's
-/// request; `detail.source` says so, so a caller does not hunt for the field
-/// in its own parameters.
+/// Reword an `invalid_request` produced while reading a field of the cloud's
+/// reply (not of the caller's request) and mark it `source: cloud_reply`, so
+/// the caller does not look for that field among its own parameters.
 fn from_reply(mut error: Value) -> Value {
     if error["error"] == "invalid_request" {
         let field = error["field"].as_str().unwrap_or("reply").to_owned();
