@@ -350,8 +350,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         }
         return Some(crate::internal_error(&path, &error));
     }
-    // Stream resends and reads remain available to removed devices; only the
-    // append decision's insert path checks current roster membership.
+    // Removed devices may replay an exact append without effects; fresh inserts
+    // are refused by the core decision. Stream reads and heads require current
+    // membership inside their routes, before accessing stream rows.
     if let Some(response) = stream_routes::dispatch(req, rows, account_do).await {
         return Some(named(
             stream_routes::route_name(&path).unwrap_or("stream"),

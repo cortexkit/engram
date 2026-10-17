@@ -5892,3 +5892,17 @@ target = "--lib"
 select = "expected"
 expect_red = ["account_do::routes_v2::stream_routes::tests::storage_failures_are_unavailable_without_storage_details"]
 expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "stream-route-current-reader-membership"
+guards = "A revoked device token cannot read stream rows or list heads, but can replay an exact append without writes"
+file = "engram-worker/src/stream_routes.rs"
+old = "    match require_enrolled(rows, reader) {"
+new = "    match Ok::<(), RowsError>(()) { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/stream_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::stream_routes::tests::removed_token_cannot_read_or_list_heads_but_can_resend_without_writes"]
+expect_message = "assertion `left == right` failed"

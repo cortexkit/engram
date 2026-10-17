@@ -1,5 +1,5 @@
-//! Binary device-stream routes. The token owns the writer namespace; current
-//! roster membership is checked only when the core decision inserts new entries.
+//! Binary device-stream routes. The token owns the writer namespace. Reads need
+//! current membership; exact append resends remain available after removal.
 use super::*;
 use engram_core::cloud::device_stream::{self as decisions, StreamDecision};
 use engram_core::device_stream::{
@@ -183,14 +183,35 @@ fn read_query(
     })
 }
 
-fn read_page(rows: &impl AccountRows, query: &ReadQuery) -> R<Reply> {
+fn prepare_read<B: SqlBackend>(rows: &SqlRows<B>, reader: &[u8; 16]) -> R<Option<Reply>> {
+    match require_enrolled(rows, reader) {
+        Ok(()) => {
+            rows.prepare_stream_schema()?;
+            Ok(None)
+        }
+        Err(RowsError::Conflict(_)) => Ok(Some(Reply::error(403, "not_member"))),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_page<B: SqlBackend>(rows: &SqlRows<B>, reader: &[u8; 16], query: &ReadQuery) -> R<Reply> {
+    if let Some(refusal) = prepare_read(rows, reader)? {
+        return Ok(refusal);
+    }
     binary(
         decisions::page(rows, &query.writer, &query.tag, query.after, query.limit)?,
         |page| page.encode(),
     )
 }
 
-fn heads(rows: &impl AccountRows, request: &StreamHeadsRequest) -> R<Reply> {
+fn heads<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    reader: &[u8; 16],
+    request: &StreamHeadsRequest,
+) -> R<Reply> {
+    if let Some(refusal) = prepare_read(rows, reader)? {
+        return Ok(refusal);
+    }
     binary(decisions::heads(rows, request)?, |heads| heads.encode())
 }
 
@@ -238,8 +259,9 @@ pub async fn dispatch<B: SqlBackend + 'static>(
                     Ok(query) => query,
                     Err(reply) => return reply.response(),
                 };
-                rows.prepare_stream_schema().map_err(storage_error)?;
-                return read_page(rows, &query).map_err(storage_error)?.response();
+                return read_page(rows, &writer, &query)
+                    .map_err(storage_error)?
+                    .response();
             }
             if req.method() == Method::Post && parts.as_slice().get(2..) == Some(&["stream-heads"])
             {
@@ -250,8 +272,9 @@ pub async fn dispatch<B: SqlBackend + 'static>(
                     Ok(request) => request,
                     Err(reply) => return reply.response(),
                 };
-                rows.prepare_stream_schema().map_err(storage_error)?;
-                return heads(rows, &request).map_err(storage_error)?.response();
+                return heads(rows, &writer, &request)
+                    .map_err(storage_error)?
+                    .response();
             }
             Reply::error(404, "not_found").response()
         }
@@ -582,7 +605,7 @@ mod tests {
             after: 0,
             limit: 256,
         };
-        let Reply::Binary(wire) = read_page(&rows, &query).unwrap() else {
+        let Reply::Binary(wire) = read_page(&rows, &OTHER, &query).unwrap() else {
             panic!("expected binary page")
         };
         let page = StreamPage::decode(&wire).unwrap();
@@ -592,7 +615,7 @@ mod tests {
         assert_eq!(page.entries[0].wire, request.entries[0]);
         query.after = 2;
         assert_eq!(
-            read_page(&rows, &query).unwrap(),
+            read_page(&rows, &OTHER, &query).unwrap(),
             Reply::Json(
                 422,
                 json!({"error":"invalid_request","field":"after","head":1})
@@ -602,7 +625,7 @@ mod tests {
             module_tag: TAG,
             writers: vec![OTHER, WRITER],
         };
-        let Reply::Binary(wire) = heads(&rows, &request).unwrap() else {
+        let Reply::Binary(wire) = heads(&rows, &OTHER, &request).unwrap() else {
             panic!("expected binary heads")
         };
         assert_eq!(
@@ -619,6 +642,80 @@ mod tests {
             ]
         );
         assert!(!table_exists(&rows, "v2_agent_records"));
+    }
+
+    #[test]
+    fn removed_token_cannot_read_or_list_heads_but_can_resend_without_writes() {
+        use std::sync::atomic::Ordering;
+
+        let mut rows = fixture();
+        let request = request(1);
+        prepare_append(&rows, &request).unwrap();
+        assert_eq!(
+            append(&mut rows, &request, ACCOUNT, WRITER).unwrap(),
+            Reply::Json(200, json!({"seq_end":1}))
+        );
+        rows.apply(&[Effect::UpdateRoster(RosterState {
+            devices: vec![OTHER],
+        })])
+        .unwrap();
+        let reader = token_writer(Some(&hex(&WRITER))).unwrap();
+        let counters = rows.counting().counters().clone();
+        let statements = counters.phases.sql_statements.load(Ordering::SeqCst);
+        let reads = counters.rows_read.load(Ordering::SeqCst);
+        let writes = counters.rows_written.load(Ordering::SeqCst);
+        let query = ReadQuery {
+            writer: OTHER,
+            tag: TAG,
+            after: 0,
+            limit: 1,
+        };
+        assert_eq!(
+            read_page(&rows, &reader, &query).unwrap(),
+            Reply::Json(403, json!({"error":"not_member"}))
+        );
+        // The current roster is the only SQL read permitted before refusal.
+        assert_eq!(
+            counters.phases.sql_statements.load(Ordering::SeqCst),
+            statements + 1
+        );
+        assert_eq!(counters.rows_read.load(Ordering::SeqCst), reads + 1);
+        assert_eq!(
+            heads(
+                &rows,
+                &reader,
+                &StreamHeadsRequest {
+                    module_tag: TAG,
+                    writers: vec![WRITER, OTHER],
+                }
+            )
+            .unwrap(),
+            Reply::Json(403, json!({"error":"not_member"}))
+        );
+        assert_eq!(
+            counters.phases.sql_statements.load(Ordering::SeqCst),
+            statements + 2
+        );
+        assert_eq!(counters.rows_read.load(Ordering::SeqCst), reads + 2);
+        assert_eq!(
+            append(&mut rows, &request, ACCOUNT, reader).unwrap(),
+            Reply::Json(200, json!({"seq_end":1}))
+        );
+        assert_eq!(counters.rows_written.load(Ordering::SeqCst), writes);
+        assert_eq!(rows.stream_head(&WRITER, &TAG).unwrap(), 1);
+        assert_eq!(
+            rows.stream_entries(&WRITER, &TAG, 1, 1, 1).unwrap()[0].wire,
+            request.entries[0]
+        );
+        assert_eq!(
+            rows.registers().unwrap().used_bytes,
+            request.entries[0].len() as u64
+        );
+        assert_eq!(
+            append(&mut rows, &self::request(2), ACCOUNT, reader).unwrap(),
+            Reply::Json(403, json!({"error":"not_member"}))
+        );
+        assert_eq!(counters.rows_written.load(Ordering::SeqCst), writes);
     }
 
     #[test]
@@ -649,8 +746,12 @@ mod tests {
     #[test]
     fn storage_failures_are_unavailable_without_storage_details() {
         let rows = fixture();
+        rows.counting()
+            .exec_direct("CREATE TABLE v2_stream_heads (invalid INTEGER)", &[])
+            .unwrap();
         let result = read_page(
             &rows,
+            &WRITER,
             &ReadQuery {
                 writer: WRITER,
                 tag: TAG,
