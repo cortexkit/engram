@@ -6323,14 +6323,14 @@ expect_message = "heads list every pseudonym the roster ever held, self only for
 id = "rejected-descriptor-does-not-refuse-fleet"
 guards = "A rejected module descriptor no longer refuses the whole fleet capture; the valid modules are captured and the generation lands"
 file = "engram-module/src/main.rs"
-old = '''        let carried = if invalid_descriptors.is_empty() {'''
+old = '''        let carried = if invalid_descriptors.is_empty() && absent_sources.is_empty() {'''
 new = '''        if !invalid_descriptors.is_empty() { // NON-VACUITY BREAK
             return Err((
                 "capture_failed".to_string(),
                 "fleet capture refused because descriptor discovery failed".to_string(),
             ));
         }
-        let carried = if invalid_descriptors.is_empty() {'''
+        let carried = if invalid_descriptors.is_empty() && absent_sources.is_empty() {'''
 test_file = "engram-module/tests/it/skeleton_e2e.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
