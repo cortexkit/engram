@@ -236,8 +236,18 @@ fn spawn_engram_module_with(subc_connection_file: &Path, log: Option<&ModuleLog>
     ModuleProcess { child }
 }
 
-/// Wait until `module_id` is registered AND has declared itself ready for new
-/// routes, which is the daemon's own admission signal for `route.open`.
+/// How long a registered module may take to declare itself ready. For engram
+/// that is opening and migrating its managed store, which on a loaded build
+/// server has taken longer than the daemon's 12s route.bind budget. Before
+/// engram declared readiness, that store work was bounded by the bind budget
+/// on the first route.open, and failed with `module_timeout` when it ran over.
+/// The bound here only stops a module that never becomes ready from hanging
+/// the test; it does not stand in for a readiness signal.
+const READINESS_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Wait until `module_id` is registered (within `wait`) AND has declared
+/// itself ready for new routes (within `READINESS_TIMEOUT` of registering),
+/// which is the daemon's own admission signal for `route.open`.
 ///
 /// Registration alone is not enough: the daemon registers engram when it
 /// answers engram's HELLO, but engram then opens and migrates its managed
@@ -249,21 +259,25 @@ fn spawn_engram_module_with(subc_connection_file: &Path, log: Option<&ModuleLog>
 /// as `module_warming`. A module that never declares readiness (the stub
 /// modules some tests register) reads as ready from registration on.
 pub(crate) async fn wait_for_registration(registry: &Registry, module_id: &str, wait: Duration) {
-    let deadline = Instant::now() + wait;
-    loop {
-        let registration = registry.get_module(module_id).unwrap();
-        if registration
-            .as_ref()
-            .is_some_and(|registration| registration.ready)
-        {
-            return;
-        }
+    let registered_by = Instant::now() + wait;
+    while registry.get_module(module_id).unwrap().is_none() {
         assert!(
-            Instant::now() < deadline,
-            "module {module_id} did not register and declare itself ready within {wait:?} \
-             (registered: {}, ready: false)",
-            registration.is_some()
+            Instant::now() < registered_by,
+            "module {module_id} did not register within {wait:?}"
         );
+        sleep(Duration::from_millis(20)).await;
+    }
+    let registered_at = Instant::now();
+    loop {
+        match registry.get_module(module_id).unwrap() {
+            Some(registration) if registration.ready => return,
+            registration => assert!(
+                registered_at.elapsed() < READINESS_TIMEOUT,
+                "module {module_id} registered but did not declare itself ready within \
+                 {READINESS_TIMEOUT:?} (still registered: {})",
+                registration.is_some()
+            ),
+        }
         sleep(Duration::from_millis(20)).await;
     }
 }
