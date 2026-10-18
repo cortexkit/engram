@@ -53,7 +53,8 @@ use subc_protocol::{
         ProviderRole,
     },
     session::{
-        HealthStatus, ModuleControlRequest, ModuleControlResponse, MODULE_CONTROL_OP_HEALTH_CHECK,
+        HealthStatus, ModuleControlRequest, ModuleControlRequestFromModule, ModuleControlResponse,
+        MODULE_CONTROL_OP_HEALTH_CHECK,
     },
     ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
     PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
@@ -773,6 +774,9 @@ impl engram_core::restore::ChunkSource for VerifySource {
     }
 }
 const HELLO_CORR: u64 = 1;
+/// Correlation id of the `catalog.update` that declares this module ready,
+/// the only request engram itself sends on its registration connection.
+const READY_CORR: u64 = 2;
 const EGRESS_BUFFER: usize = 64;
 
 fn main() -> Result<(), ModuleError> {
@@ -2331,6 +2335,11 @@ struct EngramState {
     agent_sync_chain: agent_sync::ChainCache,
     agent_records: agent_sync::LocalRecords,
     agent_routes: std::sync::Mutex<std::collections::HashMap<u16, agent_sync::Binding>>,
+    /// Why the daemon refused this module's readiness declaration, as
+    /// `code: message`, or `None` when it has not. While set, the daemon
+    /// refuses every route.open to engram as warming, so health reports
+    /// degraded and names it.
+    readiness_refusal: std::sync::RwLock<Option<String>>,
 }
 
 #[cfg(test)]
@@ -2356,6 +2365,7 @@ impl Default for EngramState {
             agent_sync_chain: Default::default(),
             agent_records: Default::default(),
             agent_routes: Default::default(),
+            readiness_refusal: Default::default(),
         }
     }
 }
@@ -3504,6 +3514,11 @@ impl EngramState {
                     .join("; ")
             )
         };
+        let readiness_refusal = self
+            .readiness_refusal
+            .read()
+            .map(|refusal| refusal.clone())
+            .unwrap_or_default();
         let status = if halt_reasons.is_empty()
             && !gate_unknown
             && !publish_loud
@@ -3513,6 +3528,7 @@ impl EngramState {
             && snap.session_history_errors.is_empty()
             && snap.descriptor_rejections.is_empty()
             && snap.absent_sources.is_empty()
+            && readiness_refusal.is_none()
         {
             HealthStatus::Ok
         } else {
@@ -3577,8 +3593,15 @@ impl EngramState {
                     .join(",")
             )
         };
+        // A refused readiness declaration leads the line: while it stands the
+        // daemon refuses every new route to engram as warming, which outranks
+        // anything the rest of the line can say about backups.
+        let readiness_detail = readiness_refusal
+            .as_ref()
+            .map(|refusal| format!("readiness_refused: {refusal}; "))
+            .unwrap_or_default();
         let detail = format!(
-            "enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}{descriptor_detail}{absent_detail}",
+            "{readiness_detail}enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}{descriptor_detail}{absent_detail}",
             snap.staged,
             last_published,
             if snap.cloud_configured { "yes" } else { "no" },
@@ -3655,6 +3678,9 @@ impl EngramState {
             metrics["oldestOpMethod"] = json!(method);
             metrics["oldestOpAgeMs"] = json!(age_ms);
         }
+        // The daemon's `code: message` for a refused readiness declaration;
+        // null while engram is routable (or has not yet declared).
+        metrics["readinessRefused"] = json!(readiness_refusal);
         (status, detail, metrics)
     }
 
@@ -16978,6 +17004,7 @@ where
         agent_records: Default::default(),
         agent_routes: Default::default(),
         consecutive_stale_dedup_self_heals: Default::default(),
+        readiness_refusal: Default::default(),
     });
     if let Some(keystore) = &state.keystore {
         // A data directory that can't be narrowed (another owner, a read-only
@@ -17021,6 +17048,11 @@ where
     // A closed channel means the task failed before claiming; its error is
     // returned when the loop below awaits the task.
     let _ = claimed_rx.await;
+    // The frame loop below is the first thing that reads a route.bind, so only
+    // now can a bind be answered. Until this declaration the daemon refuses
+    // route.open as `module_warming` (retryable) instead of relaying binds
+    // that would sit unread through the store open and migrations above.
+    declare_ready(&writer, config).await?;
     let mut boot_finished = false;
     let mut schedulers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let boot_outcome = |joined: Result<Result<(), ModuleError>, tokio::task::JoinError>| {
@@ -17849,6 +17881,14 @@ where
 /// nonce itself. With no nonce, neither is declared.
 fn hello_body(config: &ModuleConfig) -> ModuleHelloBody {
     let mut manifest = manifest(&config.module_id);
+    // Registered but not yet routable. The daemon registers the module when it
+    // answers this HELLO, but the module can only open its store from the
+    // descriptor in the HELLO_ACK and does not read frames until that is done.
+    // A manifest that left readiness unset reads as ready, so a route.open in
+    // that window was relayed as a route.bind nobody read, and failed as
+    // `module_timeout` when opening and migrating the store outlasted the
+    // daemon's bind budget. `declare_ready` flips this once the frame loop runs.
+    manifest.ready = Some(false);
     if let (Some(provenance), Some(nonce)) =
         (manifest.provenance.as_mut(), config.launch_nonce.as_ref())
     {
@@ -17871,6 +17911,24 @@ async fn send_hello(
 ) -> Result<(), ModuleError> {
     let body = serde_json::to_vec(&hello_body(config)).map_err(ModuleError::Json)?;
     let frame = Frame::build(FrameType::Hello, control_flags(), 0, 0, HELLO_CORR, body)
+        .map_err(|e| ModuleError::Message(e.to_string()))?;
+    send(writer, frame).await
+}
+
+/// Tell the daemon this module now accepts new routes: a `catalog.update`
+/// that repeats the HELLO's roles unchanged and sets `ready`. The daemon's
+/// reply arrives in the frame loop; see `handle_frame`.
+async fn declare_ready(
+    writer: &mpsc::Sender<Frame>,
+    config: &ModuleConfig,
+) -> Result<(), ModuleError> {
+    let body = serde_json::to_vec(&ModuleControlRequestFromModule::CatalogUpdate {
+        provides: manifest(&config.module_id).provides,
+        capabilities: None,
+        ready: Some(true),
+    })
+    .map_err(ModuleError::Json)?;
+    let frame = Frame::build(FrameType::Request, control_flags(), 0, 0, READY_CORR, body)
         .map_err(|e| ModuleError::Message(e.to_string()))?;
     send(writer, frame).await
 }
@@ -17929,6 +17987,38 @@ async fn handle_frame(
         }
         FrameType::Request if frame.header.channel == 0 => {
             handle_control_request(frame, writer, state).await?;
+            Ok(true)
+        }
+        // The daemon accepted the readiness declaration sent by `declare_ready`:
+        // new routes are admitted from now on, and there is nothing to record.
+        // Engram sends no other request on this connection, so a channel-0
+        // Response with this correlation id can only be that reply. A refusal
+        // recorded earlier is cleared, though engram declares only once.
+        FrameType::Response if frame.header.channel == 0 && frame.header.corr == READY_CORR => {
+            if let Ok(mut refusal) = state.readiness_refusal.write() {
+                *refusal = None;
+            }
+            Ok(true)
+        }
+        // The daemon refused the readiness declaration sent by `declare_ready`.
+        // Retrying cannot help (the declaration repeats the roles the daemon
+        // already accepted in the HELLO), and exiting would only restart into
+        // the same refusal. So the module keeps running and records the
+        // refusal, which health reports as degraded with the daemon's code and
+        // message, because the daemon now refuses every route.open to engram
+        // (agent-sync, session-door and management alike) as warming.
+        FrameType::Error if frame.header.channel == 0 && frame.header.corr == READY_CORR => {
+            let refusal = serde_json::from_slice::<ErrorBody>(&frame.body)
+                .map(|error| format!("{}: {}", error.code, error.message))
+                .unwrap_or_else(|_| {
+                    format!("undecodable: {}", String::from_utf8_lossy(&frame.body))
+                });
+            eprintln!(
+                "engram: subc refused the readiness declaration ({refusal}); new routes will be refused as warming"
+            );
+            if let Ok(mut recorded) = state.readiness_refusal.write() {
+                *recorded = Some(refusal);
+            }
             Ok(true)
         }
         FrameType::Request => {
@@ -29412,6 +29502,7 @@ mod tests {
                 agent_records: Default::default(),
                 agent_routes: Default::default(),
                 consecutive_stale_dedup_self_heals: Default::default(),
+                readiness_refusal: Default::default(),
             },
         )
     }

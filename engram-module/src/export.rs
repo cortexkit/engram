@@ -475,6 +475,7 @@ mod transport_tests {
             agent_sync_chain: Default::default(),
             agent_records: Default::default(),
             agent_routes: Default::default(),
+            readiness_refusal: Default::default(),
         };
         let _kdf_slot = crate::test_support::kdf();
         state
