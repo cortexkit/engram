@@ -12,9 +12,10 @@
 //! stop this check with a non-zero status.
 //!
 //! The preflight also resolves every portable path with capture's typed-root
-//! resolver. A portable entry promises that its source exists; capture refuses
-//! the generation if it does not, so this report names the absent path before the
-//! next fleet backup begins.
+//! resolver. A portable entry promises that its source exists. If it does not,
+//! fleet capture skips that entry and carries its last good copy forward (and
+//! an explicit single-descriptor run refuses), so this report names the absent
+//! path before the next fleet backup begins.
 //!
 //! Scan and report logic lives in `engram_core::catalog_placement`, not in this
 //! example, so daemon tests can compare the check with `fleet::discover` over the
@@ -24,7 +25,8 @@
 //! The command makes no network calls and does not open databases. Usage:
 //!   cargo run -p engram-core --example catalog_check -- [fleet-data-home]
 //!
-//! Exit 0 means no issue found can stop a capture. Exit 1 is returned for a
+//! Exit 0 means the scan found nothing that would leave a module or entry
+//! uncaptured. Exit 1 is returned for a
 //! rejected descriptor, an absent portable source, a fatal or unresolved module
 //! mismatch, or a root with no descriptors.
 

@@ -726,10 +726,10 @@ impl<'a> CaptureRoots<'a> {
     }
 
     /// Every portable entry whose source is absent, by entry id and path.
-    /// A stat per entry, no walk: this is the
-    /// cheap preflight that lets a caller refuse a whole fleet generation
-    /// before creating a staging directory, rather than after another entry
-    /// has already staged gigabytes.
+    /// A stat per entry, no walk: this is the cheap preflight that lets a
+    /// caller set an absent entry aside (fleet capture) or refuse the run
+    /// (an explicit single-descriptor capture) before creating a staging
+    /// directory, rather than after another entry has already staged gigabytes.
     pub fn absent_portable_sources(
         self,
         plan: &CapturePlan,
@@ -1232,7 +1232,7 @@ impl Staging<'_> {
         // Excluded filetrees are never walked, but a symlink at their declared
         // root is still an observable skip rather than an unexplained omission.
         for entry in &plan.excluded_filetrees {
-            if entry.mechanism != crate::catalog::CaptureMechanism::Filetree {
+            if entry.mechanism != Some(crate::catalog::CaptureMechanism::Filetree) {
                 continue;
             }
             let Ok(base) = roots.resolve(entry.root) else {

@@ -1176,6 +1176,237 @@ async fn fleet_discovery_backup() {
     assert_eq!(restored, b"alpha docs\n");
 }
 
+/// One module's descriptor going bad must not stop the fleet's backups. Two
+/// modules are captured; then one module's descriptor becomes malformed and
+/// both modules' files change. The next capture publishes the valid module's
+/// new data and carries the broken module's last good entry forward without
+/// reading its files again, so restoring the newest generation brings back
+/// the broken module's last good bytes. While the descriptor stays rejected,
+/// health reads degraded and names the module and the parse error.
+#[tokio::test]
+async fn a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_capturing() {
+    let _kdf_slot = crate::support::kdf();
+    let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+
+    let frame = route_request(
+        &mut consumer,
+        route,
+        80,
+        serde_json::json!({ "method": "engram.enroll", "params": {"localOnly": true} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+
+    let data_home = daemon.temp_dir.join("data/cortexkit");
+    let good = data_home.join("goodmod");
+    std::fs::create_dir_all(good.join("docs")).unwrap();
+    std::fs::write(good.join("docs/readme.md"), b"good v1\n").unwrap();
+    std::fs::write(
+        good.join("engram-catalog.json"),
+        r#"{"schema_version":1,"module_id":"goodmod","entries":[
+            {"entry_id":"goodmod/docs","class":"portable","mechanism":"filetree","path":"docs"}
+        ]}"#,
+    )
+    .unwrap();
+    // The flaky module's last good data: a small text file and an
+    // incompressible binary, so a byte-for-byte restore means something.
+    let flaky = data_home.join("flakymod");
+    std::fs::create_dir_all(flaky.join("notes")).unwrap();
+    std::fs::create_dir_all(flaky.join("secrets")).unwrap();
+    let mut last_good_binary = Vec::with_capacity(80_000);
+    let mut x: u64 = 0x2545F4914F6CDD1D;
+    while last_good_binary.len() < 80_000 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        last_good_binary.extend_from_slice(&x.to_le_bytes());
+    }
+    std::fs::write(flaky.join("notes/a.txt"), b"flaky last good\n").unwrap();
+    std::fs::write(flaky.join("notes/b.bin"), &last_good_binary).unwrap();
+    // The excluded entry declares no mechanism: nothing is ever captured for
+    // it, so the descriptor need not invent one.
+    std::fs::write(
+        flaky.join("engram-catalog.json"),
+        r#"{"schema_version":1,"module_id":"flakymod","entries":[
+            {"entry_id":"flakymod/notes","class":"portable","mechanism":"filetree","path":"notes"},
+            {"entry_id":"flakymod/secrets","class":"excluded","path":"secrets","reason":"credentials stay on this device"}
+        ]}"#,
+    )
+    .unwrap();
+
+    let frame = route_request(
+        &mut consumer,
+        route,
+        81,
+        serde_json::json!({ "method": "backup.run", "params": {"captureOnly": true} }),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "first fleet capture: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let first: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(first["result"]["generation"], serde_json::json!(1));
+    assert_eq!(first["result"]["entries"], serde_json::json!(2), "{first}");
+
+    // Both modules change on disk, and the flaky module's descriptor loses a
+    // required field. Its new bytes must not reach the next generation: a
+    // rejected descriptor says nothing trustworthy about what to read.
+    std::fs::write(good.join("docs/readme.md"), b"good v2\n").unwrap();
+    std::fs::write(flaky.join("notes/a.txt"), b"written after the break\n").unwrap();
+    std::fs::write(flaky.join("notes/b.bin"), b"also after the break\n").unwrap();
+    std::fs::write(
+        flaky.join("engram-catalog.json"),
+        r#"{"schema_version":1,"module_id":"flakymod"}"#,
+    )
+    .unwrap();
+
+    let frame = route_request(
+        &mut consumer,
+        route,
+        82,
+        serde_json::json!({ "method": "backup.run", "params": {"captureOnly": true} }),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "a rejected descriptor must not stop the fleet capture: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let second: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(second["result"]["generation"], serde_json::json!(2));
+
+    // Restoring the NEWEST generation brings back the valid module's new data
+    // and the flaky module's last good bytes, not what is on disk now.
+    let restore_root = daemon.temp_dir.join("carried-restore");
+    let frame = route_request(
+        &mut consumer,
+        route,
+        85,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 2,
+            "targetRoot": restore_root.to_string_lossy(),
+        }}),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "restore of the generation that carried a module: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let restored: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(
+        restored["result"]["restored"],
+        serde_json::json!(["flakymod/notes", "goodmod/docs"]),
+        "restore of the newest generation must include the carried module: {restored}"
+    );
+    assert_eq!(
+        std::fs::read(restore_root.join("goodmod_docs/readme.md")).unwrap(),
+        b"good v2\n"
+    );
+    assert_eq!(
+        std::fs::read(restore_root.join("flakymod_notes/a.txt")).unwrap(),
+        b"flaky last good\n"
+    );
+    assert_eq!(
+        std::fs::read(restore_root.join("flakymod_notes/b.bin")).unwrap(),
+        last_good_binary
+    );
+    assert_eq!(
+        second["result"]["entries"],
+        serde_json::json!(2),
+        "the valid module's entry plus the carried one: {second}"
+    );
+    // Only the valid module's changed file was sealed: one new pack plus the
+    // manifest. The carried entry's one pack is reused by reference. Had the
+    // flaky module been read again, its changed files would have sealed a
+    // second new pack.
+    assert_eq!(
+        second["result"]["uploadObjects"],
+        serde_json::json!(2),
+        "{second}"
+    );
+    assert_eq!(
+        second["result"]["pinnedObjects"],
+        serde_json::json!(1),
+        "{second}"
+    );
+    let flaky_status = second["result"]["fleet"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|module| module["module"] == "flakymod")
+        .unwrap_or_else(|| panic!("flakymod has a fleet row: {second}"))
+        .clone();
+    assert_eq!(flaky_status["status"], serde_json::json!("invalid"));
+    assert!(
+        flaky_status["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing field `entries`"),
+        "{flaky_status}"
+    );
+    assert_eq!(
+        flaky_status["carriedEntries"],
+        serde_json::json!(["flakymod/notes"])
+    );
+    assert_eq!(flaky_status["carriedFromGeneration"], serde_json::json!(1));
+
+    // backup.status reports flakymod's descriptor as rejected in generation 2,
+    // and the skip record says generation 2 carried flakymod/notes forward
+    // unchanged from generation 1.
+    let frame = route_request(
+        &mut consumer,
+        route,
+        83,
+        serde_json::json!({ "method": "backup.status", "params": {} }),
+    )
+    .await;
+    let status: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(status["result"]["invalidDescriptors"], serde_json::json!(1));
+    let rejection = &status["result"]["descriptorRejection"];
+    assert_eq!(rejection["state"], serde_json::json!("active"), "{status}");
+    assert_eq!(rejection["lastRejectedGeneration"], serde_json::json!(2));
+    assert_eq!(
+        rejection["modules"][0]["module"],
+        serde_json::json!("flakymod")
+    );
+    assert!(status["result"]["lastGeneration"]["skips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|skip| skip["entryId"] == "flakymod"
+            && skip["cause"] == "descriptor_rejected"
+            && skip["reason"]
+                .as_str()
+                .unwrap()
+                .contains("carried 1 entries unchanged from generation 1: flakymod/notes")));
+
+    // Health is degraded and names the module and the parse error.
+    let mut probe = connect_consumer(&daemon.connection_file_path).await;
+    let frame = control_rpc(
+        &mut probe,
+        84,
+        serde_json::json!({ "op": "supervisor.health_probe", "module_id": MODULE_ID }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+    let health = String::from_utf8_lossy(&frame.body).into_owned();
+    assert!(
+        health.to_lowercase().contains("degraded"),
+        "a module that is not being captured degrades health: {health}"
+    );
+    assert!(
+        health.contains("descriptors=REJECTED (flakymod: descriptor rejected")
+            && health.contains("missing field `entries`"),
+        "health names the module and the parse error: {health}"
+    );
+}
+
 /// Health probes must answer while a wire-driven publication is parked at
 /// the cloud. A handshake establishes the parked request before probing;
 /// the mock is released only after the probes answer. Deadlines stop hangs,

@@ -6432,3 +6432,115 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::a_legacy_idle_row_past_the_ceiling_leaves_the_gate_open"]
 expect_message = "a latched nothing_to_capture row must not keep the capture gate closed"
+
+
+[[control]]
+id = "rejected-descriptor-does-not-refuse-fleet"
+guards = "A rejected module descriptor no longer refuses the whole fleet capture; the valid modules are captured and the generation lands"
+file = "engram-module/src/main.rs"
+old = '''        let carried = if invalid_descriptors.is_empty() && absent_sources.is_empty() {'''
+new = '''        if !invalid_descriptors.is_empty() { // NON-VACUITY BREAK
+            return Err((
+                "capture_failed".to_string(),
+                "fleet capture refused because descriptor discovery failed".to_string(),
+            ));
+        }
+        let carried = if invalid_descriptors.is_empty() && absent_sources.is_empty() {'''
+test_file = "engram-module/tests/it/skeleton_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["skeleton_e2e::a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_capturing"]
+expect_message = "a rejected descriptor must not stop the fleet capture"
+
+[[control]]
+id = "rejected-descriptor-carries-last-good-entries"
+guards = "A rejected module's last good entries are carried into the new generation, so restoring the newest generation returns its last good bytes"
+file = "engram-module/src/main.rs"
+old = '''            journal.entries.insert(entry_id.clone(), items.clone());'''
+new = '''            let _ = (entry_id, items); // NON-VACUITY BREAK'''
+test_file = "engram-module/tests/it/skeleton_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["skeleton_e2e::a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_capturing"]
+expect_message = "restore of the newest generation must include the carried module"
+
+[[control]]
+id = "non-captured-entries-need-no-mechanism"
+guards = "Excluded, device-local and rebuild catalog entries parse without a capture mechanism"
+file = "engram-core/src/catalog.rs"
+old = '''            c @ (Class::DeviceLocal | Class::Rebuild | Class::Excluded) => {'''
+new = '''            c @ (Class::DeviceLocal | Class::Rebuild | Class::Excluded) => {
+                let Some(_) = e.mechanism else { // NON-VACUITY BREAK
+                    return Err(CatalogError::MissingMechanism(e.entry_id));
+                };'''
+test_file = "engram-core/src/catalog.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["catalog::tests::non_captured_classes_parse_without_mechanism"]
+expect_message = "non-captured entries need no mechanism"
+
+[[control]]
+id = "carried-entries-declare-support-for-their-objects"
+guards = "A carried entry's objects keep their support edges and closure claims in the publication declaration, so a real reclamation pass leaves them Live"
+file = "engram-module/src/main.rs"
+old = '''        journal.publication = Some(engram_core::staging::PublicationPlan {
+            declaration,
+            upload_ids: split.upload_ids.clone(),
+            pin_ids: split.pin_ids.clone(),'''
+new = '''        let mut declaration = declaration; // NON-VACUITY BREAK
+        let carried_ids: std::collections::BTreeSet<[u8; 16]> = carried
+            .entries
+            .values()
+            .flat_map(|(_, items)| engram_core::staging::entry_closure(items).map(|r| r.object_id))
+            .collect();
+        let carried_key = engram_core::account::derive_entry_pseudonym_key(&bmk_epoch0);
+        let carried_pseudonyms: Vec<[u8; 16]> = carried
+            .entries
+            .keys()
+            .map(|entry_id| engram_core::account::entry_pseudonym(&carried_key, entry_id))
+            .collect();
+        declaration
+            .support
+            .retain(|edge| !carried_pseudonyms.contains(&edge.entry_pseudonym));
+        declaration
+            .closure
+            .retain(|claim| !carried_ids.contains(&claim.object_id));
+        for entry in &mut declaration.entries {
+            if carried_pseudonyms.contains(&entry.entry_pseudonym) {
+                entry.object_count = 0;
+            }
+        }
+        let kept_pins: Vec<[u8; 16]> = split
+            .pin_ids
+            .iter()
+            .copied()
+            .filter(|id| !carried_ids.contains(id))
+            .collect();
+        journal.publication = Some(engram_core::staging::PublicationPlan {
+            declaration,
+            upload_ids: split.upload_ids.clone(),
+            pin_ids: kept_pins,'''
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::carried_entries_of_a_rejected_module_survive_a_real_reclamation_pass"]
+expect_message = "must stay Live after reclamation"
+
+[[control]]
+id = "absent-portable-source-carries-last-good-copy"
+guards = "A portable entry whose source is absent is skipped without stopping the fleet, and its last good copy is carried into the new generation"
+file = "engram-module/src/main.rs"
+old = '''            if let Some(items) = journal.entries.get(&source.entry_id) {'''
+new = '''            if let Some(items) = None::<&Vec<engram_core::staging::StagedItem>> { // NON-VACUITY BREAK'''
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::missing_fleet_source_carries_its_last_good_copy_forward"]
+expect_message = "alpha plus carried beta"

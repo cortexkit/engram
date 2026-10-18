@@ -1040,6 +1040,314 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
     });
 }
 
+/// Every object id an entry's staged items name, by object type, as hex.
+fn entry_objects(
+    journal: &engram_core::staging::Journal,
+    entry_id: &str,
+) -> std::collections::BTreeMap<String, engram_core::envelope::ObjectType> {
+    engram_core::staging::entry_closure(&journal.entries[entry_id])
+        .map(|reference| (hex(&reference.object_id), reference.object_type))
+        .collect()
+}
+
+/// The staged journal of the only staging directory under `staging_root`.
+/// After a cloud publish, the post-publish sweep keeps exactly the newest
+/// published generation's directory.
+fn only_staged_journal(
+    staging_root: &std::path::Path,
+    keys: &Value,
+    account_id: [u8; 16],
+) -> engram_core::staging::Journal {
+    let dirs: Vec<_> = std::fs::read_dir(staging_root)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.join("journal.bin").exists())
+        .collect();
+    assert_eq!(dirs.len(), 1, "one published staging directory: {dirs:?}");
+    let bmk = bytes::<32>(&json!({"bmk": keys["bmks"][0][1]}), "bmk");
+    engram_core::staging::Staging {
+        dir: dirs[0].clone(),
+        bmk: &bmk,
+        chunker_bmk_epoch0: &bmk,
+        account_id,
+        keyset_id: bytes(keys, "keyset_id"),
+        key_epoch: 0,
+    }
+    .resume()
+    .unwrap()
+}
+
+/// Object id (hex) -> stored state code (1 Live, 4 Deleted), plus the number
+/// of generation rows, read from the account's Durable Object.
+fn reclamation_rows(
+    worker: &mut WorkerHarness,
+    account_id: [u8; 16],
+) -> (std::collections::BTreeMap<String, String>, u64) {
+    let objects = worker
+        .account_rows(
+            account_id,
+            "SELECT lower(hex(object_id)), state FROM v2_objects",
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row[0].clone().unwrap_or_default(),
+                row[1].clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let generations = worker
+        .account_rows(account_id, "SELECT COUNT(*) FROM v2_generations")
+        .unwrap()[0][0]
+        .clone()
+        .unwrap()
+        .parse()
+        .unwrap();
+    (objects, generations)
+}
+
+/// A module whose descriptor breaks keeps its cloud data through a real
+/// reclamation pass. Generation 1 captures modules xmod (a PageDb database and
+/// a filetree) and ymod. Then xmod's descriptor breaks and ymod's files change,
+/// and generation 2 publishes with xmod carried forward. Retention is set to
+/// one generation and the account clock is aged past the reclamation grace
+/// until nothing more is deleted: generation 1 is deleted and so is ymod's
+/// generation-1 pack, which nothing references any more. That deletion is the
+/// control that shows the pass ran. Every object of xmod's carried entries,
+/// its page maps and slabs included, must still be Live, and restoring
+/// generation 2 from the cloud returns xmod's last good bytes.
+#[test]
+fn carried_entries_of_a_rejected_module_survive_a_real_reclamation_pass() {
+    let _kdf_slot = crate::support::kdf();
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let mut worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account_id = [0xD7; 16];
+    let client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let jwt = client.account_jwt().to_string();
+    let url = worker.base_url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let enrolled = rpc(
+            &mut consumer,
+            route,
+            10,
+            "engram.enroll",
+            json!({"accountJwt": jwt, "quotaBytes": 96_u64 * 1024 * 1024 * 1024}),
+        )
+        .await;
+        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
+        rpc(
+            &mut consumer,
+            route,
+            11,
+            "engram.recovery_confirm",
+            json!({ "recoveryCode": recovery_code }),
+        )
+        .await;
+
+        let data_home = daemon.temp_dir.join("data/cortexkit");
+        let xmod = data_home.join("xmod");
+        std::fs::create_dir_all(xmod.join("notes")).unwrap();
+        let db = rusqlite::Connection::open(xmod.join("pages.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA page_size=512; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; \
+             CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB)",
+        )
+        .unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        {
+            let mut insert = tx.prepare("INSERT INTO t VALUES (?1, randomblob(400))").unwrap();
+            for id in 0..600 {
+                insert.execute([id]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let mut notes = Vec::with_capacity(70_000);
+        let mut x: u64 = 0x5DEECE66D;
+        while notes.len() < 70_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            notes.extend_from_slice(&x.to_le_bytes());
+        }
+        std::fs::write(xmod.join("notes/n.bin"), &notes).unwrap();
+        std::fs::write(
+            xmod.join("engram-catalog.json"),
+            r#"{"schema_version":1,"module_id":"xmod","entries":[
+                {"entry_id":"xmod/pages","class":"portable","mechanism":"page-db","path":"pages.db","writer_interaction":"read-transaction-live"},
+                {"entry_id":"xmod/notes","class":"portable","mechanism":"filetree","path":"notes"}
+            ]}"#,
+        )
+        .unwrap();
+        let ymod = data_home.join("ymod");
+        std::fs::create_dir_all(ymod.join("docs")).unwrap();
+        std::fs::write(ymod.join("docs/d.bin"), vec![0x31; 90_000]).unwrap();
+        std::fs::write(
+            ymod.join("engram-catalog.json"),
+            r#"{"schema_version":1,"module_id":"ymod","entries":[
+                {"entry_id":"ymod/docs","class":"portable","mechanism":"filetree","path":"docs"}
+            ]}"#,
+        )
+        .unwrap();
+        let cloud_params = json!({"workerUrl": url, "accountJwt": jwt});
+
+        let first = rpc(&mut consumer, route, 12, "backup.run", cloud_params.clone()).await;
+        assert_eq!(first["result"]["published"], true, "{first}");
+        let data_dir = data_home.join("engram");
+        let keys: Value =
+            serde_json::from_slice(&std::fs::read(data_dir.join("keystore.json")).unwrap())
+                .unwrap();
+        let staging_root = data_dir.join("staging");
+        let first_journal = only_staged_journal(&staging_root, &keys, account_id);
+        let mut carried_objects = entry_objects(&first_journal, "xmod/pages");
+        carried_objects.extend(entry_objects(&first_journal, "xmod/notes"));
+        for object_type in [
+            engram_core::envelope::ObjectType::PageMap,
+            engram_core::envelope::ObjectType::Slab,
+        ] {
+            assert!(
+                carried_objects.values().any(|kind| *kind == object_type),
+                "the carried database must name a {object_type:?}: {carried_objects:?}"
+            );
+        }
+        let ymod_first_objects = entry_objects(&first_journal, "ymod/docs");
+        let expected_db = std::fs::read(xmod.join("pages.db")).unwrap();
+
+        // xmod's descriptor loses a required field; its data keeps changing.
+        // ymod changes, so its generation-1 pack is referenced by nothing new.
+        std::fs::write(
+            xmod.join("engram-catalog.json"),
+            r#"{"schema_version":1,"module_id":"xmod"}"#,
+        )
+        .unwrap();
+        db.execute("UPDATE t SET v = randomblob(400) WHERE id < 50", [])
+            .unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        std::fs::write(xmod.join("notes/n.bin"), b"after the break").unwrap();
+        std::fs::write(ymod.join("docs/d.bin"), vec![0x32; 90_000]).unwrap();
+        let second = rpc(&mut consumer, route, 13, "backup.run", cloud_params.clone()).await;
+        assert_eq!(second["result"]["published"], true, "{second}");
+        let second_generation = second["result"]["generation"].as_u64().unwrap();
+        let second_journal = only_staged_journal(&staging_root, &keys, account_id);
+        let mut second_carried = entry_objects(&second_journal, "xmod/pages");
+        second_carried.extend(entry_objects(&second_journal, "xmod/notes"));
+        assert_eq!(
+            second_carried, carried_objects,
+            "generation 2 carries xmod's generation-1 objects unchanged"
+        );
+        assert!(
+            ymod_first_objects
+                .keys()
+                .all(|id| !entry_objects(&second_journal, "ymod/docs").contains_key(id)),
+            "control fixture: ymod's generation-1 objects must be unreferenced by generation 2"
+        );
+
+        rpc(
+            &mut consumer,
+            route,
+            14,
+            "engram.retention_set",
+            json!({"keepGenerations": 1, "workerUrl": url, "accountJwt": jwt}),
+        )
+        .await;
+
+        // Age the account past the reclamation grace and run the alarm, round
+        // after round, until a whole round changes nothing: demotion, then
+        // retirement, delete claims and executes, generation deletion, and the
+        // manifests' own grace all happen across these rounds.
+        let (objects, generations) = tokio::task::block_in_place(|| {
+            let mut previous = reclamation_rows(&mut worker, account_id);
+            for _ in 0..8 {
+                worker
+                    .age_account_clock(account_id, 22 * 24 * 60 * 60 * 1000)
+                    .unwrap();
+                for _ in 0..4 {
+                    let alarm = client
+                        .post_v2(
+                            account_id,
+                            "test-usage",
+                            &json!({"op": "account_alarm"}),
+                            V2Credential::AccountJwt,
+                        )
+                        .unwrap();
+                    assert_eq!(alarm.status, 200, "{}", alarm.text());
+                }
+                let next = reclamation_rows(&mut worker, account_id);
+                if next == previous && next.1 == 1 {
+                    return next;
+                }
+                previous = next;
+            }
+            panic!("reclamation did not settle: {previous:?}");
+        });
+        assert_eq!(generations, 1, "only generation 2 remains");
+        for id in ymod_first_objects.keys() {
+            assert_eq!(
+                objects.get(id).map(String::as_str),
+                Some("4"),
+                "control: ymod's unreferenced generation-1 object {id} was deleted by the pass"
+            );
+        }
+        for (id, kind) in &carried_objects {
+            assert_eq!(
+                objects.get(id).map(String::as_str),
+                Some("1"),
+                "carried {kind:?} object {id} of xmod must stay Live after reclamation: {objects:?}"
+            );
+        }
+
+        // Restore generation 2 from the cloud alone.
+        std::fs::rename(&staging_root, daemon.temp_dir.join("staging-moved-aside")).unwrap();
+        let cache_dir = data_dir.join("page-map-cache");
+        if cache_dir.exists() {
+            std::fs::rename(&cache_dir, daemon.temp_dir.join("cache-moved-aside")).unwrap();
+        }
+        let restored = daemon.temp_dir.join("restored-carried");
+        let reply = rpc(
+            &mut consumer,
+            route,
+            15,
+            "restore.run",
+            json!({
+                "generation": second_generation,
+                "targetRoot": restored,
+                "workerUrl": url,
+                "accountJwt": jwt,
+            }),
+        )
+        .await;
+        assert_eq!(
+            reply["result"]["restored"],
+            json!(["xmod/notes", "xmod/pages", "ymod/docs"]),
+            "{reply}"
+        );
+        assert_eq!(
+            std::fs::read(restored.join("xmod_pages/xmod/pages")).unwrap(),
+            expected_db,
+            "xmod's last good database, byte for byte"
+        );
+        assert_eq!(std::fs::read(restored.join("xmod_notes/n.bin")).unwrap(), notes);
+        assert_eq!(
+            std::fs::read(restored.join("ymod_docs/d.bin")).unwrap(),
+            vec![0x32; 90_000]
+        );
+        drop(db);
+    });
+}
+
 /// Object ids as the module sends them: lowercase hex. A `[u8; 16]` serialises
 /// as a JSON array of numbers; accept a hex string too so a wire change to
 /// either spelling does not silently empty every set below.
