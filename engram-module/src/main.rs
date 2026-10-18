@@ -2139,6 +2139,11 @@ struct EngramState {
     agent_sync_chain: agent_sync::ChainCache,
     agent_records: agent_sync::LocalRecords,
     agent_routes: std::sync::Mutex<std::collections::HashMap<u16, agent_sync::Binding>>,
+    /// Why the daemon refused this module's readiness declaration, as
+    /// `code: message`, or `None` when it has not. While set, the daemon
+    /// refuses every route.open to engram as warming, so health reports
+    /// degraded and names it.
+    readiness_refusal: std::sync::RwLock<Option<String>>,
 }
 
 #[cfg(test)]
@@ -2164,6 +2169,7 @@ impl Default for EngramState {
             agent_sync_chain: Default::default(),
             agent_records: Default::default(),
             agent_routes: Default::default(),
+            readiness_refusal: Default::default(),
         }
     }
 }
@@ -3281,6 +3287,11 @@ impl EngramState {
             Some(_) => " journal=UNKNOWN".into(),
             None => String::new(),
         };
+        let readiness_refusal = self
+            .readiness_refusal
+            .read()
+            .map(|refusal| refusal.clone())
+            .unwrap_or_default();
         let status = if halt_reasons.is_empty()
             && !gate_unknown
             && !publish_loud
@@ -3288,6 +3299,7 @@ impl EngramState {
             && !keystore_unreadable
             && !journal_large
             && snap.session_history_errors.is_empty()
+            && readiness_refusal.is_none()
         {
             HealthStatus::Ok
         } else {
@@ -3339,8 +3351,15 @@ impl EngramState {
                     .join(",")
             )
         };
+        // A refused readiness declaration leads the line: while it stands the
+        // daemon refuses every new route to engram as warming, which outranks
+        // anything the rest of the line can say about backups.
+        let readiness_detail = readiness_refusal
+            .as_ref()
+            .map(|refusal| format!("readiness_refused: {refusal}; "))
+            .unwrap_or_default();
         let detail = format!(
-            "enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}",
+            "{readiness_detail}enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}",
             snap.staged,
             last_published,
             if snap.cloud_configured { "yes" } else { "no" },
@@ -3412,6 +3431,9 @@ impl EngramState {
             metrics["oldestOpMethod"] = json!(method);
             metrics["oldestOpAgeMs"] = json!(age_ms);
         }
+        // The daemon's `code: message` for a refused readiness declaration;
+        // null while engram is routable (or has not yet declared).
+        metrics["readinessRefused"] = json!(readiness_refusal);
         (status, detail, metrics)
     }
 
@@ -16542,6 +16564,7 @@ where
         agent_records: Default::default(),
         agent_routes: Default::default(),
         consecutive_stale_dedup_self_heals: Default::default(),
+        readiness_refusal: Default::default(),
     });
     if let Some(keystore) = &state.keystore {
         // A data directory that can't be narrowed (another owner, a read-only
@@ -17506,18 +17529,36 @@ async fn handle_frame(
             handle_control_request(frame, writer, state).await?;
             Ok(true)
         }
+        // The daemon accepted the readiness declaration sent by `declare_ready`:
+        // new routes are admitted from now on, and there is nothing to record.
+        // Engram sends no other request on this connection, so a channel-0
+        // Response with this correlation id can only be that reply. A refusal
+        // recorded earlier is cleared, though engram declares only once.
+        FrameType::Response if frame.header.channel == 0 && frame.header.corr == READY_CORR => {
+            if let Ok(mut refusal) = state.readiness_refusal.write() {
+                *refusal = None;
+            }
+            Ok(true)
+        }
         // The daemon refused the readiness declaration sent by `declare_ready`.
         // Retrying cannot help (the declaration repeats the roles the daemon
         // already accepted in the HELLO), and exiting would only restart into
-        // the same refusal, so the module keeps running and says loudly why
-        // the daemon will refuse every route.open to it as warming.
+        // the same refusal. So the module keeps running and records the
+        // refusal, which health reports as degraded with the daemon's code and
+        // message, because the daemon now refuses every route.open to engram
+        // (agent-sync, session-door and management alike) as warming.
         FrameType::Error if frame.header.channel == 0 && frame.header.corr == READY_CORR => {
             let refusal = serde_json::from_slice::<ErrorBody>(&frame.body)
                 .map(|error| format!("{}: {}", error.code, error.message))
-                .unwrap_or_else(|_| String::from_utf8_lossy(&frame.body).into_owned());
+                .unwrap_or_else(|_| {
+                    format!("undecodable: {}", String::from_utf8_lossy(&frame.body))
+                });
             eprintln!(
                 "engram: subc refused the readiness declaration ({refusal}); new routes will be refused as warming"
             );
+            if let Ok(mut recorded) = state.readiness_refusal.write() {
+                *recorded = Some(refusal);
+            }
             Ok(true)
         }
         FrameType::Request => {
@@ -28521,6 +28562,7 @@ mod tests {
                 agent_records: Default::default(),
                 agent_routes: Default::default(),
                 consecutive_stale_dedup_self_heals: Default::default(),
+                readiness_refusal: Default::default(),
             },
         )
     }

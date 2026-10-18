@@ -5,14 +5,24 @@
 //! not ready and declares itself ready once its frame loop runs, and the test
 //! harness waits for that declaration rather than for registration alone.
 //!
-//! The test below holds engram inside that window on purpose by holding the
-//! write lock of its store file, so the store migrations wait (within the
-//! store's 5s busy timeout) until the test lets go.
+//! The first test below holds engram inside that window on purpose by holding
+//! the write lock of its store file, so the store migrations wait (within the
+//! store's 5s busy timeout) until the test lets go. The last two answer
+//! engram's readiness declaration from a stand-in daemon, once refusing it and
+//! once accepting it, and read what engram's health then reports.
 
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use subc_protocol::{BindIdentity, ErrorBody, FrameType, RouteTarget};
+use subc_protocol::{
+    session::{HealthStatus, ModuleControlRequest, ModuleControlResponse},
+    BindIdentity, ErrorBody, Flags, Frame, FrameType, Priority, RouteTarget, PROTOCOL_VERSION,
+};
+use subc_transport::{
+    authenticate_server, generate_daemon_id, generate_key, read_frame, write_atomic, write_frame,
+    ConnectionInfo, Endpoint, SCHEMA_VERSION,
+};
+use tokio::net::{TcpListener, TcpStream};
 
 use crate::support::{self, MODULE_ID};
 
@@ -128,4 +138,191 @@ async fn route_open_waits_for_engram_to_declare_ready_after_opening_its_store() 
     };
     let ((), route) = tokio::join!(release_store, harness_setup);
     assert_ne!(route.0, 0, "route.open after readiness must bind a channel");
+}
+
+/// How the stand-in daemon answers engram's readiness declaration.
+enum ReadinessReply {
+    Accept,
+    Refuse {
+        code: &'static str,
+        message: &'static str,
+    },
+}
+
+/// Read frames from engram until one matches `wanted`, failing after 60s.
+async fn next_frame_where(stream: &mut TcpStream, wanted: impl Fn(&Frame) -> bool) -> Frame {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let frame = read_frame(stream)
+                .await
+                .unwrap()
+                .expect("engram closed its connection to the stand-in daemon");
+            if wanted(&frame) {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("engram did not send the expected frame within 60s")
+}
+
+fn control_frame(ty: FrameType, corr: u64, body: &impl serde::Serialize) -> Frame {
+    Frame::build(
+        ty,
+        Flags::new(false, Priority::Passive, false),
+        0,
+        0,
+        corr,
+        serde_json::to_vec(body).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Run engram against a stand-in daemon that authenticates it, answers its
+/// HELLO without managed storage, answers its readiness declaration with
+/// `reply`, and then asks engram for a health check over the same
+/// connection, the way subc's supervisor probes it. Returns that health
+/// check's status, detail and metrics.
+async fn health_after_readiness_reply(
+    reply: ReadinessReply,
+) -> (HealthStatus, String, Option<Value>) {
+    let temp_dir = support::unique_temp_dir("engram-readiness-reply");
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let conn = ConnectionInfo {
+        schema: SCHEMA_VERSION,
+        endpoints: vec![Endpoint {
+            host: std::net::Ipv4Addr::LOCALHOST.to_string(),
+            port: listener.local_addr().unwrap().port(),
+        }],
+        key: generate_key().unwrap(),
+        daemon_id: generate_daemon_id().unwrap(),
+        pid: std::process::id(),
+        daemon_ver: "engram-readiness-stand-in".to_owned(),
+        wire_version: Some(PROTOCOL_VERSION),
+    };
+    let connection_file = temp_dir.join("subc-conn.json");
+    write_atomic(&connection_file, &conn).unwrap();
+    let _module = support::spawn_engram_module(&connection_file);
+
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept())
+        .await
+        .expect("engram did not connect within 60s")
+        .unwrap();
+    authenticate_server(
+        &mut stream,
+        &conn.key,
+        &conn.daemon_id,
+        &conn.daemon_ver,
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+
+    let hello = next_frame_where(&mut stream, |frame| frame.header.ty == FrameType::Hello).await;
+    let hello_body: Value = serde_json::from_slice(&hello.body).unwrap();
+    assert_eq!(
+        hello_body["manifest"]["ready"],
+        json!(false),
+        "engram must register as not ready"
+    );
+    let ack = control_frame(
+        FrameType::HelloAck,
+        hello.header.corr,
+        &json!({
+            "negotiated_ver": PROTOCOL_VERSION,
+            "subc_ops": [],
+            "subc_capabilities": [],
+        }),
+    );
+    write_frame(&mut stream, &ack).await.unwrap();
+
+    let declaration = next_frame_where(&mut stream, |frame| {
+        frame.header.ty == FrameType::Request && frame.header.channel == 0
+    })
+    .await;
+    let declared: Value = serde_json::from_slice(&declaration.body).unwrap();
+    assert_eq!(
+        (declared["op"].as_str(), declared["ready"].as_bool()),
+        (Some("catalog.update"), Some(true)),
+        "engram's first request must declare it ready: {declared}"
+    );
+    let answer = match reply {
+        ReadinessReply::Accept => control_frame(
+            FrameType::Response,
+            declaration.header.corr,
+            &json!({ "op": "catalog.update" }),
+        ),
+        ReadinessReply::Refuse { code, message } => control_frame(
+            FrameType::Error,
+            declaration.header.corr,
+            &ErrorBody::new(code, message),
+        ),
+    };
+    write_frame(&mut stream, &answer).await.unwrap();
+
+    // Engram reads its frames in order, so this probe is answered after the
+    // readiness reply above has been handled. Its correlation id differs from
+    // the declaration's on purpose: the reply must not be read as an answer
+    // to anything else.
+    const PROBE_CORR: u64 = 77;
+    let probe = control_frame(
+        FrameType::Request,
+        PROBE_CORR,
+        &ModuleControlRequest::HealthCheck {},
+    );
+    write_frame(&mut stream, &probe).await.unwrap();
+    let health = next_frame_where(&mut stream, |frame| {
+        frame.header.channel == 0 && frame.header.corr == PROBE_CORR
+    })
+    .await;
+    assert_eq!(
+        health.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&health.body)
+    );
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    match serde_json::from_slice(&health.body).unwrap() {
+        ModuleControlResponse::HealthCheck {
+            status,
+            detail,
+            metrics,
+        } => (status, detail.unwrap_or_default(), metrics),
+        other => panic!("health.check answered with {other:?}"),
+    }
+}
+
+/// A daemon that refuses engram's readiness declaration refuses every
+/// route.open to engram as warming from then on, so engram's health must say
+/// so by name rather than leave the refusal on stderr.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_readiness_declaration_degrades_health_with_the_daemons_reason() {
+    let (status, detail, metrics) = health_after_readiness_reply(ReadinessReply::Refuse {
+        code: "catalog_update_frozen_field",
+        message: "stand-in daemon refuses the declaration",
+    })
+    .await;
+    assert_eq!(status, HealthStatus::Degraded, "{detail}");
+    assert!(
+        detail.starts_with(
+            "readiness_refused: catalog_update_frozen_field: stand-in daemon refuses the declaration;"
+        ),
+        "{detail}"
+    );
+    assert_eq!(
+        metrics.unwrap()["readinessRefused"],
+        json!("catalog_update_frozen_field: stand-in daemon refuses the declaration")
+    );
+}
+
+/// An accepted declaration is consumed without effect: engram keeps
+/// answering on the connection and health names no readiness refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_readiness_declaration_leaves_health_without_a_refusal() {
+    let (_status, detail, metrics) = health_after_readiness_reply(ReadinessReply::Accept).await;
+    assert!(!detail.contains("readiness_refused"), "{detail}");
+    assert_eq!(metrics.unwrap()["readinessRefused"], Value::Null);
 }
