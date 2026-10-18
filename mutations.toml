@@ -6544,3 +6544,17 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::missing_fleet_source_carries_its_last_good_copy_forward"]
 expect_message = "alpha plus carried beta"
+
+[[control]]
+id = "pagedb-dead-version-retention-age"
+guards = "The PageDb read-only diagnostic charges the live slots of a slab whose dead version is older than the retention limit, not the slab's creation age"
+file = "engram-module/examples/pagedb_dead_pages.rs"
+old = "now_ms.saturating_sub(death_ms) > days * DAY_MS"
+new = "false && now_ms.saturating_sub(death_ms) > days * DAY_MS /* NON-VACUITY BREAK */"
+test_file = "engram-module/examples/pagedb_dead_pages.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--example pagedb_dead_pages"
+select = "expected"
+expect_red = ["tests::retention_chain_costs_match_hand_computed_supersession_ages"]
+expect_message = "old dead version must force its slab to be repacked"

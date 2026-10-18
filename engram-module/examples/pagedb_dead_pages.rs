@@ -34,6 +34,13 @@ struct Generation {
     manifest_id: [u8; 16],
     commit_hash: [u8; 32],
     key_epoch: u32,
+    entry_new: Option<BTreeMap<String, EntryNew>>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+struct EntryNew {
+    new_bytes: u64,
+    new_objects: u64,
 }
 
 fn published_generations(path: &Path) -> Result<Vec<Generation>> {
@@ -56,7 +63,8 @@ fn published_generations(path: &Path) -> Result<Vec<Generation>> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
     )?;
     let mut statement = conn.prepare(
-        "SELECT device_seq, created_at, manifest_object_id, commit_hash, key_epoch
+        "SELECT device_seq, created_at, manifest_object_id, commit_hash, key_epoch,
+                generation_entry_new_json
          FROM generations WHERE published = 1 ORDER BY device_seq ASC",
     )?;
     let rows = statement.query_map([], |row| {
@@ -66,10 +74,11 @@ fn published_generations(path: &Path) -> Result<Vec<Generation>> {
             row.get::<_, Vec<u8>>(2)?,
             row.get::<_, Vec<u8>>(3)?,
             row.get::<_, u32>(4)?,
+            row.get::<_, Option<Vec<u8>>>(5)?,
         ))
     })?;
     rows.map(|row| {
-        let (generation, seconds, manifest, commit, key_epoch) = row?;
+        let (generation, seconds, manifest, commit, key_epoch, entry_new) = row?;
         Ok(Generation {
             observation: Observation {
                 generation,
@@ -84,6 +93,9 @@ fn published_generations(path: &Path) -> Result<Vec<Generation>> {
                 .try_into()
                 .map_err(|_| "invalid commit hash length")?,
             key_epoch,
+            entry_new: entry_new
+                .map(|json| serde_json::from_slice(&json))
+                .transpose()?,
         })
     })
     .collect()
@@ -98,6 +110,8 @@ struct MapLink {
     reference: ObjRef,
     slabs: BTreeSet<[u8; 16]>,
     next: Vec<ObjRef>,
+    plain: Vec<u8>,
+    prev: Option<ObjRef>,
 }
 
 impl ChainIndex {
@@ -118,18 +132,22 @@ impl ChainIndex {
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 self.links.entry(object.object_id)
             {
-                let map = PageMap::decode(&fetch(&object)?)?;
+                let plain = fetch(&object)?;
+                let map = PageMap::decode(&plain)?;
                 let slabs: BTreeSet<_> = map
                     .rows
                     .iter()
                     .filter_map(|row| row.slab.as_ref().map(|slab| slab.object_id))
                     .collect();
+                let prev = map.header.prev.clone();
                 let mut next = map.header.chunks;
                 next.extend(map.header.prev);
                 entry.insert(MapLink {
                     reference: object.clone(),
                     slabs,
                     next,
+                    plain,
+                    prev,
                 });
             }
             let link = &self.links[&object.object_id];
@@ -150,6 +168,30 @@ impl ChainIndex {
                 .or_insert_with(|| generation.clone());
         }
         Ok(())
+    }
+
+    fn states(&self, tip: &ObjRef, seen: &BTreeSet<[u8; 16]>) -> Result<Vec<MaterializedPageMap>> {
+        let mut states = Vec::new();
+        let mut next = Some(tip);
+        let mut visited = BTreeSet::new();
+        while let Some(object) = next {
+            if seen.contains(&object.object_id) {
+                break;
+            }
+            if !visited.insert(object.object_id) {
+                return Err("cycle in page-map history".into());
+            }
+            states.push(materialize_page_map(object, &|reference| {
+                self.links
+                    .get(&reference.object_id)
+                    .filter(|link| link.reference == *reference)
+                    .map(|link| link.plain.clone())
+                    .ok_or_else(|| PageMapError::ChainBroken("map unavailable in index".into()))
+            })?);
+            next = self.links[&object.object_id].prev.as_ref();
+        }
+        states.reverse();
+        Ok(states)
     }
 }
 
@@ -538,6 +580,8 @@ struct EntryReport {
     measurement: Measurement,
     dated_maps: usize,
     unavailable_maps: usize,
+    retention: RetentionHistory,
+    nightly: Nightly,
 }
 
 struct Diagnostic {
@@ -545,6 +589,224 @@ struct Diagnostic {
     reports: Vec<EntryReport>,
     available_manifests: usize,
     unavailable_manifests: usize,
+}
+
+#[derive(Clone, Debug)]
+struct SlabState {
+    id: [u8; 16],
+    live_slots: u64,
+    raw_live_bytes: u64,
+    wire_live_bytes: f64,
+    raw_fallback: bool,
+    oldest_death_ms: Option<u64>,
+    unknown_dead: u64,
+}
+
+#[derive(Default)]
+struct RetentionHistory {
+    seen_maps: BTreeSet<[u8; 16]>,
+    live: BTreeSet<([u8; 16], u16)>,
+    deaths: BTreeMap<([u8; 16], u16), u64>,
+    snapshots: Vec<(u64, Vec<SlabState>)>,
+}
+
+impl RetentionHistory {
+    fn observe(&mut self, map: &MaterializedPageMap, time_ms: u64) -> Result<()> {
+        if !self.seen_maps.insert(map.tip_ref.object_id) {
+            return Ok(());
+        }
+        if self
+            .snapshots
+            .last()
+            .is_some_and(|(time, _)| *time > time_ms)
+        {
+            return Err("published page-map timestamps run backwards".into());
+        }
+        let mut slabs = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        for row in map.rows.values() {
+            if let Some(slab) = &row.slab {
+                slabs
+                    .entry(slab.object_id)
+                    .or_insert((slab, BTreeSet::new()))
+                    .1
+                    .insert(row.offset);
+                live.insert((slab.object_id, row.offset));
+            }
+        }
+        for slot in self.live.difference(&live) {
+            self.deaths.entry(*slot).or_insert(time_ms);
+        }
+        for slot in &live {
+            self.deaths.remove(slot);
+        }
+        self.live = live;
+        let page_bytes = u64::from(map.header.page_bytes);
+        if page_bytes == 0 {
+            return Err("zero page size".into());
+        }
+        let mut states = Vec::new();
+        for (id, (slab, offsets)) in slabs {
+            let slots = slab.raw_len / page_bytes;
+            if slab.raw_len % page_bytes != 0
+                || offsets.iter().any(|offset| u64::from(*offset) >= slots)
+            {
+                return Err("invalid slab page slots".into());
+            }
+            let live_slots = offsets.len() as u64;
+            let mut oldest_death_ms = None;
+            let mut known_dead = 0;
+            for ((_, offset), time) in self.deaths.range((id, 0)..=(id, u16::MAX)) {
+                if u64::from(*offset) < slots {
+                    known_dead += 1;
+                    oldest_death_ms =
+                        Some(oldest_death_ms.map_or(*time, |old: u64| old.min(*time)));
+                }
+            }
+            let raw_live_bytes = live_slots * page_bytes;
+            states.push(SlabState {
+                id,
+                live_slots,
+                raw_live_bytes,
+                wire_live_bytes: if slab.wire_len == 0 {
+                    raw_live_bytes as f64
+                } else {
+                    slab.wire_len as f64 * live_slots as f64 / slots as f64
+                },
+                raw_fallback: slab.wire_len == 0,
+                oldest_death_ms,
+                unknown_dead: slots - live_slots - known_dead,
+            });
+        }
+        // Intermediate Patches without their own published manifest share the
+        // first observation time. Only the final state at that instant persists.
+        if self
+            .snapshots
+            .last()
+            .is_some_and(|(time, _)| *time == time_ms)
+        {
+            self.snapshots.pop();
+        }
+        self.snapshots.push((time_ms, states));
+        Ok(())
+    }
+
+    fn cost(&self, days: u64, now_ms: u64) -> RetentionCost {
+        let mut result = RetentionCost::default();
+        let Some((start, latest)) = self
+            .snapshots
+            .first()
+            .zip(self.snapshots.last())
+            .map(|(a, b)| (a.0, &b.1))
+        else {
+            return result;
+        };
+        for slab in latest {
+            if slab
+                .oldest_death_ms
+                .is_some_and(|death| overdue(now_ms, death, days))
+            {
+                result.violations.push(slab.id);
+                result.catchup.add(slab);
+            }
+            if slab.unknown_dead != 0 {
+                result.unknown.add(slab);
+                result.unknown_dead_slots += slab.unknown_dead;
+            }
+        }
+        result.history_days = now_ms.saturating_sub(start) as f64 / DAY_MS as f64;
+        let mut expired = BTreeSet::new();
+        for (index, (time, slabs)) in self.snapshots.iter().enumerate() {
+            let end = self
+                .snapshots
+                .get(index + 1)
+                .map_or(now_ms, |(time, _)| *time)
+                .min(now_ms);
+            for slab in slabs {
+                if slab
+                    .oldest_death_ms
+                    .is_some_and(|death| !overdue(*time, death, days) && overdue(end, death, days))
+                    && expired.insert(slab.id)
+                {
+                    result.crossings.add(slab);
+                }
+            }
+        }
+        result
+    }
+}
+
+fn overdue(now_ms: u64, death_ms: u64, days: u64) -> bool {
+    now_ms.saturating_sub(death_ms) > days * DAY_MS
+}
+
+#[derive(Default, Debug)]
+struct CostBytes {
+    slabs: u64,
+    live_slots: u64,
+    raw: u64,
+    wire: f64,
+    raw_fallback_slabs: u64,
+}
+
+impl CostBytes {
+    fn add(&mut self, slab: &SlabState) {
+        self.slabs += 1;
+        self.live_slots += slab.live_slots;
+        self.raw += slab.raw_live_bytes;
+        self.wire += slab.wire_live_bytes;
+        self.raw_fallback_slabs += u64::from(slab.raw_fallback);
+    }
+}
+
+#[derive(Default)]
+struct RetentionCost {
+    violations: Vec<[u8; 16]>,
+    catchup: CostBytes,
+    unknown: CostBytes,
+    unknown_dead_slots: u64,
+    crossings: CostBytes,
+    history_days: f64,
+}
+
+#[derive(Default)]
+struct Nightly {
+    bytes: u64,
+    objects: u64,
+    samples: u64,
+    missing: u64,
+    days: f64,
+}
+
+fn nightly(generations: &[Generation], entry: &str, recent_days: u64) -> Nightly {
+    let mut result = Nightly::default();
+    let Some(latest) = generations.last() else {
+        return result;
+    };
+    let end = latest.observation.created_ms;
+    let start = end.saturating_sub(recent_days * DAY_MS);
+    let recent: Vec<_> = generations
+        .iter()
+        .filter(|g| g.observation.created_ms > start && g.observation.created_ms <= end)
+        .collect();
+    if let Some(first) = recent.first() {
+        result.days = ((end - first.observation.created_ms) as f64 / DAY_MS as f64 + 1.0)
+            .min(recent_days as f64);
+    }
+    for generation in recent {
+        if let Some(new) = generation
+            .entry_new
+            .as_ref()
+            .and_then(|entries| entries.get(entry))
+        {
+            result.samples += 1;
+            result.bytes += new.new_bytes;
+            result.objects += new.new_objects;
+        } else {
+            result.missing += 1;
+        }
+    }
+    result
 }
 
 fn tips(entries: &[engram_core::commit::Entry]) -> Result<BTreeMap<String, ObjRef>> {
@@ -570,6 +832,7 @@ fn analyze(
     generations: &[Generation],
     cache_dir: &Path,
     now_ms: u64,
+    recent_days: u64,
 ) -> Result<Diagnostic> {
     let latest = generations
         .last()
@@ -636,9 +899,15 @@ fn analyze(
         let mut first_seen = BTreeMap::new();
         let mut dated_maps = 0;
         let mut unavailable_maps = 0;
+        let mut retention = RetentionHistory::default();
         for (observation, tip) in &history[&entry] {
             match index.observe(tip, observation, &mut first_seen, &fetch) {
-                Ok(()) => dated_maps += 1,
+                Ok(()) => {
+                    for state in index.states(tip, &retention.seen_maps)? {
+                        retention.observe(&state, observation.created_ms)?;
+                    }
+                    dated_maps += 1;
+                }
                 Err(error) => {
                     unavailable_maps += 1;
                     eprintln!(
@@ -648,11 +917,14 @@ fn analyze(
                 }
             }
         }
+        retention.observe(&map, latest.observation.created_ms)?;
         reports.push(EntryReport {
+            nightly: nightly(generations, &entry, recent_days),
             entry,
             measurement: measure(&map, &first_seen, now_ms)?,
             dated_maps,
             unavailable_maps,
+            retention,
         });
     }
     Ok(Diagnostic {
@@ -663,7 +935,7 @@ fn analyze(
     })
 }
 
-fn print_report(diagnostic: &Diagnostic, now_ms: u64) {
+fn print_report(diagnostic: &Diagnostic, now_ms: u64, retention_days: &[u64], recent_days: u64) {
     println!(
         "generation={} manifest={} generation_created_unix_s={} measured_unix_s={}",
         diagnostic.latest.observation.generation,
@@ -717,6 +989,77 @@ fn print_report(diagnostic: &Diagnostic, now_ms: u64) {
             report.unavailable_maps
         );
     }
+    print_retention(diagnostic, now_ms, retention_days, recent_days);
+}
+
+fn rate(value: f64, days: f64) -> Option<f64> {
+    (days > 0.0).then(|| value / days)
+}
+
+fn number(value: Option<f64>) -> String {
+    value.map_or_else(|| "unknown".into(), |n| format!("{n:.3}"))
+}
+
+fn print_retention(diagnostic: &Diagnostic, now_ms: u64, thresholds: &[u64], recent_days: u64) {
+    println!("Retention ages date physical-slot supersession, not slab creation: compare materialized Base/Patch states in published order, using each generation's capture timestamp (created_at), not its cloud landing time. Intermediate prev/seq states first seen together share that timestamp; missing history makes known ages lower bounds. Never-observed-live dead slots have unknown ages and can hide additional violations; unknown-age slabs may overlap known violations.");
+    println!("Catch-up counts each currently referenced violating source slab once (strictly older than N days), and all its distinct live slots. raw_live_bytes is exact plaintext; estimated_wire_live_bytes prorates each slab's sealed wire_len by live/total slots, falling back to plaintext when wire_len=0. Compression/envelope changes after repacking are unknown; source slab counts are not predicted output-object counts.");
+    println!("Steady-state estimate: replay each observed slab's oldest known death + N days over the observed history through now, counting it once if still referenced at expiry. Use live slots and sealed-size shares from the last snapshot at/before expiry, held constant until the next snapshot; divide by full observed calendar days (including warm-up). Extrapolates stationary churn, does not simulate replacement slabs, competing natural repacks, compression changes, or retained historical-generation GC. Missing history and survivor bias can undercount; this is not a forecast or an upper bound.");
+    println!("Today: sum generation_entry_new_json new_bytes/new_objects from published generations in the last {recent_days} days ending at the latest capture timestamp; divide by elapsed calendar days from the first selected generation plus one night, capped at the window. Multiple generations in a night are summed. Missing JSON or entry accounting makes the comparison unknown (never a false zero). Baseline includes all entry object types, not just slabs. Percent compares estimated added wire bytes/day with recorded new_bytes/day. Total rates sum entry rates, not means of percentages.");
+    println!("retention_entry\tlimit_days\tviolating_source_slabs\tcatchup_live_slots\tcatchup_raw_live_bytes\tcatchup_estimated_wire_live_bytes\tunknown_age_slabs\tunknown_dead_slots\tunknown_age_raw_live_bytes\thistory_days\texpiring_source_slabs_per_day\tsteady_raw_live_bytes_per_day\tsteady_estimated_wire_live_bytes_per_day\tbaseline_days\tbaseline_generations\tbaseline_missing_accounting\ttoday_new_bytes_per_day\ttoday_new_objects_per_day\tadded_pct\twire_fallback_slabs\tviolating_slab_ids");
+    for &days in thresholds {
+        let mut total_catchup = CostBytes::default();
+        let mut unknown_slabs = 0;
+        let mut unknown_dead = 0;
+        let mut unknown_raw = 0;
+        let mut steady_raw = Some(0.0);
+        let mut steady_wire = Some(0.0);
+        let mut steady_objects = Some(0.0);
+        let mut today_bytes = Some(0.0);
+        let mut today_objects = Some(0.0);
+        for report in &diagnostic.reports {
+            let c = report.retention.cost(days, now_ms);
+            let n = &report.nightly;
+            let raw = rate(c.crossings.raw as f64, c.history_days);
+            let wire = rate(c.crossings.wire, c.history_days);
+            let objects = rate(c.crossings.slabs as f64, c.history_days);
+            let baseline = (n.missing == 0 && n.samples > 0)
+                .then(|| rate(n.bytes as f64, n.days))
+                .flatten();
+            let baseline_objects = (n.missing == 0 && n.samples > 0)
+                .then(|| rate(n.objects as f64, n.days))
+                .flatten();
+            let percent = wire
+                .zip(baseline)
+                .filter(|(_, b)| *b > 0.0)
+                .map(|(w, b)| 100.0 * w / b);
+            println!("{}\t{days}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                serde_json::to_string(&report.entry).unwrap(), c.catchup.slabs, c.catchup.live_slots,
+                c.catchup.raw, c.catchup.wire, c.unknown.slabs, c.unknown_dead_slots, c.unknown.raw,
+                c.history_days, number(objects), number(raw), number(wire), n.days, n.samples, n.missing,
+                number(baseline), number(baseline_objects), number(percent), c.catchup.raw_fallback_slabs,
+                serde_json::to_string(&c.violations.iter().map(|id| hex(id)).collect::<Vec<_>>()).unwrap());
+            total_catchup.slabs += c.catchup.slabs;
+            total_catchup.live_slots += c.catchup.live_slots;
+            total_catchup.raw += c.catchup.raw;
+            total_catchup.wire += c.catchup.wire;
+            total_catchup.raw_fallback_slabs += c.catchup.raw_fallback_slabs;
+            unknown_slabs += c.unknown.slabs;
+            unknown_dead += c.unknown_dead_slots;
+            unknown_raw += c.unknown.raw;
+            steady_raw = steady_raw.zip(raw).map(|(a, b)| a + b);
+            steady_wire = steady_wire.zip(wire).map(|(a, b)| a + b);
+            steady_objects = steady_objects.zip(objects).map(|(a, b)| a + b);
+            today_bytes = today_bytes.zip(baseline).map(|(a, b)| a + b);
+            today_objects = today_objects.zip(baseline_objects).map(|(a, b)| a + b);
+        }
+        let percent = steady_wire
+            .zip(today_bytes)
+            .filter(|(_, b)| *b > 0.0)
+            .map(|(w, b)| 100.0 * w / b);
+        println!("TOTAL\t{days}\t{}\t{}\t{}\t{:.3}\t{unknown_slabs}\t{unknown_dead}\t{unknown_raw}\tper_entry\t{}\t{}\t{}\tper_entry\tper_entry\tper_entry\t{}\t{}\t{}\t{}\tnot_listed",
+            total_catchup.slabs, total_catchup.live_slots, total_catchup.raw, total_catchup.wire,
+            number(steady_objects), number(steady_raw), number(steady_wire), number(today_bytes), number(today_objects), number(percent), total_catchup.raw_fallback_slabs);
+    }
 }
 
 fn main() -> Result<()> {
@@ -724,8 +1067,9 @@ fn main() -> Result<()> {
     let mut paths = BTreeMap::new();
     while let Some(flag) = args.next() {
         if flag == "--help" {
-            println!("pagedb_dead_pages --store SQLITE_BACKUP --cache PAGE_MAP_CACHE_DIR --keystore KEYSTORE_JSON --staging STAGING_ROOT [--worker-url HTTPS_ORIGIN]");
+            println!("pagedb_dead_pages --store SQLITE_BACKUP --cache PAGE_MAP_CACHE_DIR --keystore KEYSTORE_JSON --staging STAGING_ROOT [--worker-url HTTPS_ORIGIN] [--retention-days 7,14,30] [--recent-days 30]");
             println!("--store must be a standalone sqlite3 .backup, never the running store; it is opened read-only and immutable to avoid sidecar writes.");
+            println!("--retention-days accepts comma-separated positive day limits (default 7). --recent-days is the nightly accounting window (default 30).");
             return Ok(());
         }
         if ![
@@ -734,6 +1078,8 @@ fn main() -> Result<()> {
             "--keystore",
             "--staging",
             "--worker-url",
+            "--retention-days",
+            "--recent-days",
         ]
         .contains(&flag.as_str())
         {
@@ -749,6 +1095,9 @@ fn main() -> Result<()> {
             .get(key)
             .ok_or_else(|| format!("missing {key}; use --help"))
     };
+    let retention_days =
+        parse_thresholds(paths.get("--retention-days").map_or("7", String::as_str))?;
+    let recent_days = parse_days(paths.get("--recent-days").map_or("30", String::as_str))?;
     let generations = published_generations(Path::new(required("--store")?))?;
     let keys = Keys::load(Path::new(required("--keystore")?))?;
     let root = PathBuf::from(required("--staging")?);
@@ -789,9 +1138,31 @@ fn main() -> Result<()> {
         verifier,
     };
     let now = unix_ms()?;
-    let diagnostic = analyze(&reader, &generations, Path::new(required("--cache")?), now)?;
-    print_report(&diagnostic, now);
+    let diagnostic = analyze(
+        &reader,
+        &generations,
+        Path::new(required("--cache")?),
+        now,
+        recent_days,
+    )?;
+    print_report(&diagnostic, now, &retention_days, recent_days);
     Ok(())
+}
+
+fn parse_days(value: &str) -> Result<u64> {
+    let days: u64 = value.parse()?;
+    if days == 0 || days > u64::MAX / DAY_MS {
+        return Err("day limits must be positive and fit in milliseconds".into());
+    }
+    Ok(days)
+}
+
+fn parse_thresholds(value: &str) -> Result<Vec<u64>> {
+    value
+        .split(',')
+        .map(parse_days)
+        .collect::<Result<BTreeSet<_>>>()
+        .map(|days| days.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -864,7 +1235,7 @@ mod tests {
         };
         MaterializedPageMap {
             header: PageMapHeader {
-                format_version: 1,
+                format_version: engram_core::capture_db::PAGE_MAP_FORMAT_VERSION,
                 kind: PageMapKind::Base,
                 entry_id: "fixture".into(),
                 page_bytes: 4096,
@@ -1027,8 +1398,9 @@ mod tests {
             rusqlite::Connection::open(&store_path)
                 .unwrap()
                 .execute(
-                    "UPDATE generations SET created_at=?1 WHERE device_seq=?2",
-                    rusqlite::params![observation.created_ms / 1000, seq],
+                    "UPDATE generations SET created_at=?1, generation_entry_new_json=?3 WHERE device_seq=?2",
+                    rusqlite::params![observation.created_ms / 1000, seq,
+                        serde_json::to_vec(&serde_json::json!({"fixture": {"new_bytes": seq * 100, "new_objects": seq}})).unwrap()],
                 )
                 .unwrap();
             PageMapCache {
@@ -1111,7 +1483,8 @@ mod tests {
                 .unwrap();
         }
         let generations = published_generations(&snapshot_path).unwrap();
-        let diagnostic = analyze(&reader, &generations, &cache_dir, now).unwrap();
+        let before = fixture_files(&tmp.0);
+        let diagnostic = analyze(&reader, &generations, &cache_dir, now, 30).unwrap();
         assert_eq!(diagnostic.latest.observation.generation, 4);
         assert_eq!(diagnostic.available_manifests, 4);
         assert_eq!(diagnostic.unavailable_manifests, 0);
@@ -1120,9 +1493,231 @@ mod tests {
         assert_eq!(diagnostic.reports[0].measurement, result);
         assert_eq!(diagnostic.reports[0].dated_maps, 4);
         assert_eq!(diagnostic.reports[0].unavailable_maps, 0);
-        print_report(&diagnostic, now);
-        let uncached = analyze(&reader, &generations, &tmp.0.join("absent-cache"), now).unwrap();
+        assert_eq!(diagnostic.reports[0].nightly.bytes, 900);
+        assert_eq!(diagnostic.reports[0].nightly.objects, 9);
+        assert_eq!(diagnostic.reports[0].nightly.samples, 3);
+        assert_eq!(diagnostic.reports[0].nightly.missing, 0);
+        assert_eq!(diagnostic.reports[0].nightly.days, 19.0);
+        print_report(&diagnostic, now, &[7, 14, 30], 30);
+        let uncached =
+            analyze(&reader, &generations, &tmp.0.join("absent-cache"), now, 30).unwrap();
         assert_eq!(uncached.reports[0].measurement, result);
+        assert_eq!(
+            fixture_files(&tmp.0),
+            before,
+            "analysis must not write store, staging, cache, or sidecars"
+        );
+    }
+
+    fn fixture_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                files.extend(fixture_files(&entry.path()));
+            } else {
+                files.insert(entry.path(), std::fs::read(entry.path()).unwrap());
+            }
+        }
+        files
+    }
+
+    fn retention_fixture(times: [u64; 3]) -> RetentionHistory {
+        let slab = |id, slots: u64, wire_len| {
+            Arc::new(SlabRef {
+                object_id: [id; 16],
+                digest: [id; 32],
+                encoding_id: 1,
+                key_epoch: 0,
+                raw_len: slots * 4096,
+                wire_len,
+                wire_b3: [id; 32],
+            })
+        };
+        let a = slab(10, 4, 400);
+        let b = slab(11, 2, 200);
+        let c = slab(12, 2, 200);
+        let d = slab(13, 1, 100);
+        let row = |page_index, slab: Arc<SlabRef>, offset| PageMapRow {
+            page_index,
+            slab: Some(slab),
+            offset,
+            page_digest: [0; 32],
+        };
+        let rows = [
+            (0..4)
+                .map(|i| row(i, a.clone(), i as u16))
+                .chain((4..6).map(|i| row(i, b.clone(), (i - 4) as u16)))
+                .collect(),
+            vec![row(0, c.clone(), 0), row(4, c, 1)],
+            vec![row(5, d, 0)],
+        ];
+        let mut previous = None;
+        let mut wires = BTreeMap::new();
+        let mut index = ChainIndex::default();
+        let mut first_seen = BTreeMap::new();
+        let mut retention = RetentionHistory::default();
+        for (seq, rows) in rows.into_iter().enumerate() {
+            let mut header = synthetic_map().header;
+            header.page_count = 6;
+            header.seq = seq as u32;
+            header.kind = if seq == 0 {
+                PageMapKind::Base
+            } else {
+                PageMapKind::Patch
+            };
+            header.prev = previous;
+            let wire = PageMap { header, rows }.encode().unwrap();
+            let mut reference = synthetic_map().tip_ref;
+            reference.object_id = [100 + seq as u8; 16];
+            reference.raw_len = wire.len() as u64;
+            reference.digest = *blake3::hash(&wire).as_bytes();
+            wires.insert(reference.object_id, wire);
+            let fetch = |r: &ObjRef| -> Result<Vec<u8>> { Ok(wires[&r.object_id].clone()) };
+            index
+                .observe(
+                    &reference,
+                    &Observation {
+                        generation: seq as u64 + 1,
+                        created_ms: times[seq] * DAY_MS,
+                    },
+                    &mut first_seen,
+                    &fetch,
+                )
+                .unwrap();
+            for state in index.states(&reference, &retention.seen_maps).unwrap() {
+                retention.observe(&state, times[seq] * DAY_MS).unwrap();
+            }
+            previous = Some(reference);
+        }
+        retention
+    }
+
+    #[test]
+    fn retention_chain_costs_match_hand_computed_supersession_ages() {
+        // A loses one of four slots on day 2; B loses one of two then
+        // disappears on day 12. Their slab creation time is day 0, not day 2.
+        let history = retention_fixture([0, 2, 12]);
+        let cost = history.cost(7, 20 * DAY_MS);
+        assert_eq!(
+            cost.violations,
+            vec![[10; 16]],
+            "old dead version must force its slab to be repacked"
+        );
+        assert_eq!(
+            (
+                cost.catchup.slabs,
+                cost.catchup.live_slots,
+                cost.catchup.raw
+            ),
+            (1, 3, 12288)
+        );
+        assert_eq!(cost.catchup.wire, 300.0);
+        assert_eq!(cost.unknown.slabs, 0);
+        assert_eq!(
+            (
+                cost.crossings.slabs,
+                cost.crossings.live_slots,
+                cost.crossings.raw
+            ),
+            (2, 4, 16384)
+        );
+        assert_eq!(cost.crossings.wire, 400.0);
+        assert_eq!(cost.history_days, 20.0);
+        assert_eq!(rate(cost.crossings.wire, cost.history_days), Some(20.0));
+        let fortnight = history.cost(14, 20 * DAY_MS);
+        assert_eq!(fortnight.catchup.wire, 300.0);
+        assert_eq!(
+            fortnight.crossings.wire, 300.0,
+            "B is naturally retired before its day-16 deadline"
+        );
+        assert_eq!(history.cost(30, 20 * DAY_MS).catchup.slabs, 0);
+        assert_eq!(history.cost(30, 20 * DAY_MS).crossings.slabs, 0);
+
+        let young = retention_fixture([0, 18, 19]);
+        assert_eq!(
+            young.cost(7, 20 * DAY_MS).catchup.slabs,
+            0,
+            "old slab with young dead versions is compliant"
+        );
+        assert_eq!(
+            young.cost(7, 25 * DAY_MS).catchup.slabs,
+            0,
+            "exactly seven days is not older than seven days"
+        );
+        assert_eq!(young.cost(7, 25 * DAY_MS + 1).catchup.slabs, 1);
+    }
+
+    #[test]
+    fn retention_missing_history_is_unknown_and_wire_falls_back_explicitly() {
+        let full = retention_fixture([0, 2, 12]);
+        let mut map = synthetic_map();
+        map.rows.insert(
+            0,
+            PageMapRow {
+                page_index: 0,
+                page_digest: [0; 32],
+                offset: 0,
+                slab: Some(Arc::new(SlabRef {
+                    object_id: [9; 16],
+                    digest: [0; 32],
+                    encoding_id: 1,
+                    key_epoch: 0,
+                    raw_len: 8192,
+                    wire_len: 0,
+                    wire_b3: [0; 32],
+                })),
+            },
+        );
+        let mut history = RetentionHistory::default();
+        history.observe(&map, 10 * DAY_MS).unwrap();
+        let cost = history.cost(7, 20 * DAY_MS);
+        assert_eq!(cost.catchup.slabs, 0);
+        assert_eq!(cost.unknown_dead_slots, 1);
+        assert_eq!(cost.unknown.raw, 4096);
+        assert_eq!(cost.unknown.wire, 4096.0);
+        assert_eq!(cost.unknown.raw_fallback_slabs, 1);
+        assert_eq!(full.cost(7, 0).history_days, 0.0);
+    }
+
+    #[test]
+    fn nightly_accounting_uses_calendar_days_and_preserves_unknowns() {
+        let generation = |day, new: Option<(u64, u64)>| Generation {
+            observation: Observation {
+                generation: day,
+                created_ms: day * DAY_MS,
+            },
+            manifest_id: [0; 16],
+            commit_hash: [0; 32],
+            key_epoch: 0,
+            entry_new: new.map(|(new_bytes, new_objects)| {
+                BTreeMap::from([(
+                    "fixture".into(),
+                    EntryNew {
+                        new_bytes,
+                        new_objects,
+                    },
+                )])
+            }),
+        };
+        let generations = vec![
+            generation(1, None),
+            generation(20, Some((600, 1))),
+            generation(21, Some((1200, 2))),
+        ];
+        let n = nightly(&generations, "fixture", 7);
+        assert_eq!(
+            (n.bytes, n.objects, n.samples, n.missing, n.days),
+            (1800, 3, 2, 0, 2.0)
+        );
+        assert_eq!(rate(n.bytes as f64, n.days), Some(900.0));
+        assert_eq!(rate(n.objects as f64, n.days), Some(1.5));
+        assert_eq!(nightly(&generations, "fixture", 30).missing, 1);
+        assert_eq!(nightly(&generations, "absent", 7).missing, 2);
+        assert_eq!(parse_thresholds("7,14,30,7").unwrap(), [7, 14, 30]);
+        for invalid in ["", "0", "-1", "7,", "18446744073709551615"] {
+            assert!(parse_thresholds(invalid).is_err());
+        }
     }
 
     #[test]
