@@ -1962,8 +1962,16 @@ fn cap_escalation_json(
 /// how many contiguous runs, how many free pages were backed up as zeros
 /// instead of their leftover deleted bytes, and how long that hold lasted. A
 /// module owner asks these to judge what a capture costs their database.
-fn page_db_capture_log_line(entry_id: &str, status: &engram_core::staging::PageDbStatus) -> String {
-    format!(
+///
+/// For an entry with `excludeTables` it also names the excluded tables, how
+/// many b-trees and pages were emptied, and every trigger that writes across
+/// the exclusion boundary, so the owner sees what a restore will need.
+fn page_db_capture_log_line(
+    entry_id: &str,
+    status: &engram_core::staging::PageDbStatus,
+    exclusion: Option<&engram_core::staging::PageDbExclusionStatus>,
+) -> String {
+    let mut line = format!(
         "engram: page-db capture {entry_id} pages={} copied={} ranges={} zeroed={} \
          read_began={} read_ended={} read_hold_ms={:.3}",
         status.page_count,
@@ -1973,7 +1981,40 @@ fn page_db_capture_log_line(entry_id: &str, status: &engram_core::staging::PageD
         page_db_timestamp(status.read_began),
         page_db_timestamp(status.read_ended),
         status.read_transaction_hold.as_secs_f64() * 1000.0,
-    )
+    );
+    if let Some(exclusion) = exclusion {
+        line.push_str(&format!(
+            " excluded_tables={} excluded_trees={} excluded_tree_pages={} free_pages={} \
+             warnings={}",
+            exclusion.tables.join(","),
+            exclusion.trees.len(),
+            exclusion.tree_pages,
+            exclusion.free_pages,
+            exclusion.warnings.len(),
+        ));
+        for warning in &exclusion.warnings {
+            line.push_str(&format!(" warning={warning:?}"));
+        }
+    }
+    line
+}
+
+/// The `excludeTables` block of one PageDb entry in `backup.run` and
+/// `backup.status`; null for an entry that declares none.
+fn page_db_exclusion_json(
+    exclusion: Option<&engram_core::staging::PageDbExclusionStatus>,
+) -> serde_json::Value {
+    match exclusion {
+        None => serde_json::Value::Null,
+        Some(exclusion) => json!({
+            "tables": exclusion.tables,
+            "trees": exclusion.trees,
+            "treePages": exclusion.tree_pages,
+            "freePages": exclusion.free_pages,
+            "trunks": exclusion.trunks,
+            "warnings": exclusion.warnings,
+        }),
+    }
 }
 
 fn page_db_timestamp(timestamp: Option<std::time::SystemTime>) -> String {
@@ -4087,6 +4128,49 @@ impl EngramState {
         rejected: &[(String, String)],
         absent: &[AbsentPortableSource],
     ) -> Result<CarriedModules, (String, String)> {
+        let not_captured = rejected
+            .iter()
+            .map(|(module_id, _)| module_id.as_str())
+            .chain(absent.iter().map(|source| source.entry_id.as_str()))
+            .collect::<Vec<_>>();
+        let Some((device_seq, key_epoch, journal)) =
+            self.carry_base_journal(store, ks, &not_captured)?
+        else {
+            return Ok(CarriedModules::default());
+        };
+        let mut carried = CarriedModules {
+            from_generation: Some(device_seq),
+            ..Default::default()
+        };
+        for (module_id, _) in rejected {
+            for (entry_id, items) in carried_module_entries(&journal, key_epoch, module_id) {
+                carried.entries.insert(entry_id, (module_id.clone(), items));
+            }
+        }
+        // An absent source's entry is named exactly by its (valid) module's
+        // plan, so it is looked up by id rather than by prefix.
+        for source in absent {
+            if let Some(items) = journal.entries.get(&source.entry_id) {
+                carried.entries.insert(
+                    source.entry_id.clone(),
+                    (source.module_id.clone(), carried_items(items, key_epoch)),
+                );
+            }
+        }
+        Ok(carried)
+    }
+
+    /// The generation a capture carries entries forward from, as (device
+    /// sequence, key epoch, staged journal); `None` when there is none. See
+    /// `carry_forward_rejected_modules` for which generation that is and why
+    /// an unreadable journal refuses the capture. `not_captured` names the
+    /// modules or entries being carried, for that refusal's message.
+    fn carry_base_journal(
+        &self,
+        store: &engram_store::EngramStore,
+        ks: &keystore::Keystore,
+        not_captured: &[&str],
+    ) -> Result<Option<(u64, u32, engram_core::staging::Journal)>, (String, String)> {
         let unreadable = |what: &str, error: String| {
             (
                 "store_unreadable".to_string(),
@@ -4104,7 +4188,7 @@ impl EngramState {
             None => None,
         };
         let Some(base) = base else {
-            return Ok(CarriedModules::default());
+            return Ok(None);
         };
         let (journal, _) = self.resume_generation_journal(&base, ks).map_err(|error| {
             (
@@ -4113,39 +4197,12 @@ impl EngramState {
                     "modules or entries {} are not being captured and generation {}'s staged \
                      journal, \
                      which holds their last good entries, cannot be read: {error}",
-                    rejected
-                        .iter()
-                        .map(|(module_id, _)| module_id.as_str())
-                        .chain(absent.iter().map(|source| source.entry_id.as_str()))
-                        .collect::<Vec<_>>()
-                        .join(", "),
+                    not_captured.join(", "),
                     base.device_seq
                 ),
             )
         })?;
-        let mut carried = CarriedModules {
-            from_generation: Some(base.device_seq),
-            ..Default::default()
-        };
-        for (module_id, _) in rejected {
-            for (entry_id, items) in carried_module_entries(&journal, base.key_epoch, module_id) {
-                carried.entries.insert(entry_id, (module_id.clone(), items));
-            }
-        }
-        // An absent source's entry is named exactly by its (valid) module's
-        // plan, so it is looked up by id rather than by prefix.
-        for source in absent {
-            if let Some(items) = journal.entries.get(&source.entry_id) {
-                carried.entries.insert(
-                    source.entry_id.clone(),
-                    (
-                        source.module_id.clone(),
-                        carried_items(items, base.key_epoch),
-                    ),
-                );
-            }
-        }
-        Ok(carried)
+        Ok(Some((base.device_seq, base.key_epoch, journal)))
     }
 
     /// `backup.status` — the design's status contract (§13/§15 of
@@ -4240,6 +4297,7 @@ impl EngramState {
                                     "capture": if status.is_base { "base" } else { "patch" },
                                     "headMapSource": status.head_map_source.map(|source| source.as_str()),
                                     "pageMapCache": page_map_cache_write_status(kf, &entry_id),
+                                    "excludeTables": page_db_exclusion_json(journal.page_db_exclusions.get(&entry_id)),
                                 })).collect::<Vec<_>>(),
                             })
                         }
@@ -13934,9 +13992,17 @@ impl EngramState {
                     journal.entries.insert(entry_id, items);
                 }
                 for (entry_id, status) in one.page_db {
-                    eprintln!("{}", page_db_capture_log_line(&entry_id, &status));
+                    eprintln!(
+                        "{}",
+                        page_db_capture_log_line(
+                            &entry_id,
+                            &status,
+                            one.page_db_exclusions.get(&entry_id)
+                        )
+                    );
                     journal.page_db.insert(entry_id, status);
                 }
+                journal.page_db_exclusions.extend(one.page_db_exclusions);
                 journal.filetree.extend(one.filetree);
                 // Carry every module's skipped entries into the fleet
                 // journal so the honesty report is complete across modules. Causes
@@ -13979,6 +14045,59 @@ impl EngramState {
             engram_core::staging::CapturePass::PageDbOnly,
         ] {
             capture_pass(pass, &mut budgeted, &mut journal)?;
+        }
+        // A PageDb entry whose excludeTables could not be emptied in this
+        // snapshot was skipped by capture, alone: the rest of the fleet is
+        // captured. Its last good copy is carried forward exactly as an absent
+        // portable source's is, by entry id from the generation this one builds
+        // on. The refusal is only known inside the entry's read transaction, so
+        // this runs after the capture passes rather than in the preflight.
+        let refused_exclusions: Vec<String> = capture_set
+            .iter()
+            .flat_map(|(_, plan, _)| plan.include.iter())
+            .filter(|entry| {
+                journal
+                    .skip_reports
+                    .get(&entry.entry_id)
+                    .is_some_and(|reports| {
+                        reports.iter().any(|(cause, _)| {
+                            *cause == engram_core::staging::CaptureSkipCause::PageDbExclusionRefused
+                        })
+                    })
+            })
+            .map(|entry| entry.entry_id.clone())
+            .collect();
+        let mut exclusion_carry = std::collections::BTreeMap::new();
+        if !refused_exclusions.is_empty() {
+            let not_captured = refused_exclusions
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let base = self.carry_base_journal(store, &ks, &not_captured)?;
+            for entry_id in &refused_exclusions {
+                let carried = match &base {
+                    Some((generation, key_epoch, base_journal)) => {
+                        match base_journal.entries.get(entry_id) {
+                            Some(items) => {
+                                journal
+                                    .entries
+                                    .insert(entry_id.clone(), carried_items(items, *key_epoch));
+                                format!(
+                                    "last good copy carried unchanged from generation {generation}"
+                                )
+                            }
+                            None => format!(
+                                "generation {generation} holds no copy of it, so this generation \
+                                 has none"
+                            ),
+                        }
+                    }
+                    None => "no earlier generation holds a copy of it, so this generation has \
+                             none"
+                        .to_string(),
+                };
+                exclusion_carry.insert(entry_id.clone(), carried);
+            }
         }
         // Only a completed fleet walk is a measurement. A partial journal would
         // understate an attempt that failed after writing an unreturned module.
@@ -14029,6 +14148,19 @@ impl EngramState {
                     }
                     engram_core::staging::CaptureSkipCause::WorkspaceInvalidName => {
                         engram_store::GenerationCaptureSkipCause::WorkspaceInvalidName
+                    }
+                    engram_core::staging::CaptureSkipCause::PageDbExclusionRefused => {
+                        // The ledger row also says what stands in for the
+                        // entry, decided after capture above.
+                        let carried = exclusion_carry
+                            .get(entry_id)
+                            .map(String::as_str)
+                            .unwrap_or("nothing carried");
+                        return Ok(engram_store::GenerationCaptureSkip {
+                            entry_id: entry_id.clone(),
+                            cause: engram_store::GenerationCaptureSkipCause::PageDbExclusionRefused,
+                            reason: format!("{reason}; {carried}"),
+                        });
                     }
                 };
                 Ok(engram_store::GenerationCaptureSkip {
@@ -14497,6 +14629,7 @@ impl EngramState {
                     "capEscalation": cap_escalation_json(status.cap_escalation),
                     "capture": if status.is_base { "base" } else { "patch" },
                     "headMapSource": status.head_map_source.map(|source| source.as_str()),
+                    "excludeTables": page_db_exclusion_json(journal.page_db_exclusions.get(entry_id)),
                 })
             })
             .collect::<Vec<_>>();
@@ -19011,10 +19144,31 @@ mod tests {
             read_ended: Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(18_373)),
         };
         assert_eq!(
-            page_db_capture_log_line("astrocyte/store", &status),
+            page_db_capture_log_line("astrocyte/store", &status, None),
             "engram: page-db capture astrocyte/store pages=2418432 copied=517 ranges=42 \
              zeroed=14523 read_began=1970-01-01T00:00:00.123Z \
              read_ended=1970-01-01T00:00:18.373Z read_hold_ms=18.250"
+        );
+        let exclusion = engram_core::staging::PageDbExclusionStatus {
+            tables: vec!["room_events".into(), "bus_outbox".into()],
+            trees: vec![
+                "room_events".into(),
+                "room_events_at".into(),
+                "bus_outbox".into(),
+            ],
+            tree_pages: 60_311,
+            free_pages: 60_340,
+            trunks: 59,
+            warnings: vec!["trigger t on rooms writes room_events: why".into()],
+        };
+        assert_eq!(
+            page_db_capture_log_line("astrocyte/store", &status, Some(&exclusion)),
+            "engram: page-db capture astrocyte/store pages=2418432 copied=517 ranges=42 \
+             zeroed=14523 read_began=1970-01-01T00:00:00.123Z \
+             read_ended=1970-01-01T00:00:18.373Z read_hold_ms=18.250 \
+             excluded_tables=room_events,bus_outbox excluded_trees=3 \
+             excluded_tree_pages=60311 free_pages=60340 warnings=1 \
+             warning=\"trigger t on rooms writes room_events: why\""
         );
     }
 

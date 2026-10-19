@@ -6,6 +6,19 @@
 //! an unknown class, or an unknown capture mechanism all mean the
 //! module is skipped with a loud status — never a best-effort walk
 //! (REQ-3-*, §3.4 fail-closed rule).
+//!
+//! A `page-db` entry may also name tables whose rows engram must not back up,
+//! with `"excludeTables": ["table", ...]`. Capture then backs the database up
+//! as a normal SQLite file in which those tables (and every index on them)
+//! are empty; a restore needs no extra step. Engram resolves each table's
+//! b-trees from the captured snapshot's own schema every time, so an index a
+//! module adds later is emptied with its table. A table that cannot be emptied
+//! safely (a kept table's foreign key points into it, a virtual or internal
+//! table, a name the database does not hold, an auto_vacuum database, or
+//! reserved page bytes in use) stops only that entry's capture: the entry is
+//! skipped with a named reason and its last good copy is carried forward.
+//! Triggers that cross between excluded and kept tables are reported as
+//! warnings, not refused.
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -162,6 +175,16 @@ pub struct EntryDecl {
     /// Post-restore validation op, optional for any portable entry.
     #[serde(default)]
     pub validate_hook: Option<OpContract>,
+    /// `page-db` only: tables whose rows are never backed up. The restored
+    /// database holds these tables (and every index on them) empty but
+    /// otherwise intact, so the module can keep writing to them. Each name
+    /// must be a plain SQLite identifier (letters, digits and underscores,
+    /// not starting with a digit), named once; names compare ASCII
+    /// case-insensitively, as SQLite compares them. Absent means every table
+    /// is backed up; an empty list is refused, since it is more likely a
+    /// mistake than a request.
+    #[serde(default, rename = "excludeTables")]
+    pub exclude_tables: Option<Vec<String>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -183,6 +206,13 @@ pub enum CatalogError {
         key: String,
         first: String,
         second: String,
+    },
+    /// An entry's `excludeTables` is invalid: declared on a mechanism other
+    /// than page-db, empty, holding a duplicate, or naming something that is
+    /// not a plain SQLite identifier.
+    InvalidExcludeTables {
+        entry_id: String,
+        reason: String,
     },
 }
 
@@ -226,6 +256,9 @@ pub struct PlannedEntry {
     pub writer_interaction: WriterInteraction,
     pub export_contract: Option<OpContract>,
     pub validate_hook: Option<OpContract>,
+    /// Tables a page-db capture empties in the backed-up image (see
+    /// `EntryDecl::exclude_tables`); empty for every other entry.
+    pub exclude_tables: Vec<String>,
 }
 
 /// Parse and validate a descriptor into a capture plan (fail-closed).
@@ -258,6 +291,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
                 e.entry_id
             )));
         }
+        validate_exclude_tables(&e)?;
         match e.class {
             Class::Portable => {
                 let Some(mechanism) = e.mechanism else {
@@ -290,6 +324,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
                     writer_interaction: e.writer_interaction,
                     export_contract: e.export_contract,
                     validate_hook: e.validate_hook,
+                    exclude_tables: e.exclude_tables.unwrap_or_default(),
                 });
             }
             c @ (Class::DeviceLocal | Class::Rebuild | Class::Excluded) => {
@@ -358,6 +393,56 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
         excluded,
         excluded_filetrees,
     })
+}
+
+/// Check an entry's `excludeTables` list, if it has one.
+fn validate_exclude_tables(entry: &EntryDecl) -> Result<(), CatalogError> {
+    let Some(tables) = entry.exclude_tables.as_ref() else {
+        return Ok(());
+    };
+    let invalid = |reason: String| CatalogError::InvalidExcludeTables {
+        entry_id: entry.entry_id.clone(),
+        reason,
+    };
+    if entry.mechanism != Some(CaptureMechanism::PageDb) {
+        return Err(invalid(
+            "excludeTables is only valid on page-db entries, which back a database up page by \
+             page and can empty named tables in the copy"
+                .into(),
+        ));
+    }
+    if tables.is_empty() {
+        return Err(invalid(
+            "excludeTables is empty; omit it to back up every table".into(),
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for table in tables {
+        if !is_plain_identifier(table) {
+            return Err(invalid(format!(
+                "{table:?} is not a plain SQLite identifier (letters, digits and underscores, \
+                 not starting with a digit)"
+            )));
+        }
+        if !seen.insert(table.to_ascii_lowercase()) {
+            return Err(invalid(format!(
+                "{table:?} is named more than once (SQLite compares table names ignoring ASCII \
+                 case)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A name SQLite accepts unquoted as a table name: ASCII letters, digits and
+/// underscores, not starting with a digit. Quoting rules and non-ASCII names
+/// are left out on purpose, so a declared name always means exactly one table.
+fn is_plain_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// §9/F21 path rules, applied at declaration time too: root-relative,
@@ -457,6 +542,81 @@ mod tests {
             planned.include[0].writer_interaction,
             WriterInteraction::ReadTransactionLive
         );
+        // A descriptor written before excludeTables existed plans exactly as
+        // before: nothing is excluded.
+        assert!(planned.include[0].exclude_tables.is_empty());
+    }
+
+    fn page_db_entry(extra: &str) -> String {
+        base(&format!(
+            r#"{{"entry_id":"db","class":"portable","mechanism":"page-db","path":"state.db","writer_interaction":"read-transaction-live"{extra}}}"#
+        ))
+    }
+
+    fn exclude_tables_refusal(json: &str) -> String {
+        match plan(json) {
+            Err(CatalogError::InvalidExcludeTables { entry_id, reason }) => {
+                assert_eq!(entry_id, "db");
+                reason
+            }
+            other => panic!("expected an excludeTables refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exclude_tables_plans_on_a_page_db_entry() {
+        let planned = plan(&page_db_entry(
+            r#","excludeTables":["event_log","_cache2","Telemetry"]"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            planned.include[0].exclude_tables,
+            ["event_log", "_cache2", "Telemetry"]
+        );
+    }
+
+    #[test]
+    fn exclude_tables_is_refused_on_every_other_mechanism() {
+        for entry in [
+            r#"{"entry_id":"db","class":"portable","mechanism":"whole-db","path":"a.db","excludeTables":["log"]}"#,
+            r#"{"entry_id":"db","class":"portable","mechanism":"filetree","path":"tree","excludeTables":["log"]}"#,
+            r#"{"entry_id":"db","class":"device-local","path":"a.db","excludeTables":["log"]}"#,
+        ] {
+            let reason = exclude_tables_refusal(&base(entry));
+            assert!(reason.contains("only valid on page-db entries"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn exclude_tables_refuses_an_empty_list_duplicates_and_non_identifiers() {
+        let reason = exclude_tables_refusal(&page_db_entry(r#","excludeTables":[]"#));
+        assert!(reason.contains("is empty"), "{reason}");
+        let reason =
+            exclude_tables_refusal(&page_db_entry(r#","excludeTables":["log","other","LOG"]"#));
+        assert!(
+            reason.contains("\"LOG\" is named more than once"),
+            "{reason}"
+        );
+        for name in [
+            "",
+            "1log",
+            "main.log",
+            "log table",
+            "\"log\"",
+            "[log]",
+            "lög",
+            "log;",
+        ] {
+            let json = page_db_entry(&format!(
+                r#","excludeTables":[{}]"#,
+                serde_json::to_string(name).unwrap()
+            ));
+            let reason = exclude_tables_refusal(&json);
+            assert!(
+                reason.contains("is not a plain SQLite identifier"),
+                "{name:?}: {reason}"
+            );
+        }
     }
 
     #[test]

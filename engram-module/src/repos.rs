@@ -260,6 +260,7 @@ pub fn discover(result: RootReply) -> Discovery {
                     writer_interaction: Default::default(),
                     export_contract: None,
                     validate_hook: None,
+                    exclude_tables: Vec::new(),
                 });
             }
             Ok(entries)

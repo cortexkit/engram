@@ -261,6 +261,10 @@ struct Layout<R> {
     filetree: BTreeMap<String, FiletreeStatus>,
     capture_cost: CaptureCost,
     complete: bool,
+    /// Appended after `complete`: positional readers fill a trailing field
+    /// missing from an older journal with its default.
+    #[serde(default)]
+    page_db_exclusions: BTreeMap<String, PageDbExclusionStatus>,
 }
 
 impl<R> Layout<R> {
@@ -299,6 +303,7 @@ impl<R> Layout<R> {
             filetree: journal.filetree.clone(),
             capture_cost: journal.capture_cost,
             complete: journal.complete,
+            page_db_exclusions: journal.page_db_exclusions.clone(),
         }
     }
 }
@@ -369,6 +374,7 @@ pub(super) fn decode(body: &[u8]) -> std::io::Result<Journal> {
         skip_reports: layout.skip_reports,
         publication: layout.publication.map(PublicationPlan::from),
         page_db: layout.page_db,
+        page_db_exclusions: layout.page_db_exclusions,
         filetree: layout.filetree,
         capture_cost: layout.capture_cost,
         complete: layout.complete,

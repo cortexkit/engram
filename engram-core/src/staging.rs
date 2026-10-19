@@ -284,6 +284,28 @@ pub struct PageDbStatus {
     pub read_ended: Option<std::time::SystemTime>,
 }
 
+/// What table exclusion did for one PageDb capture whose entry declares
+/// `excludeTables`: the b-trees it emptied in the backed-up image, and the
+/// triggers that cross between excluded and kept tables.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PageDbExclusionStatus {
+    /// The tables the entry declares, as declared.
+    pub tables: Vec<String>,
+    /// Every b-tree emptied: each table and every index on it, resolved from
+    /// the captured snapshot's schema, in root-page order.
+    pub trees: Vec<String>,
+    /// Pages those b-trees held in the snapshot, roots included.
+    pub tree_pages: u64,
+    /// Freelist pages of the backed-up image, trunks included.
+    pub free_pages: u64,
+    /// Trunk pages of the rebuilt freelist.
+    pub trunks: u64,
+    /// One line per trigger that writes across the exclusion boundary. The
+    /// image is valid whatever triggers say; what they mean after a restore
+    /// (for example, a projection to rebuild on boot) is the module's call.
+    pub warnings: Vec<String>,
+}
+
 /// What packing did for one filetree capture (`FILETREE_PACKING.md`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FiletreeStatus {
@@ -497,6 +519,10 @@ pub struct Journal {
     /// an explicit record when fragmentation forced a WholeDb fallback.
     #[serde(default)]
     pub page_db: BTreeMap<String, PageDbStatus>,
+    /// What table exclusion did, per PageDb entry that declares
+    /// `excludeTables`. Absent in journals written before table exclusion.
+    #[serde(default)]
+    pub page_db_exclusions: BTreeMap<String, PageDbExclusionStatus>,
     /// What packing did for each filetree entry. Absent in journals written
     /// before filetree packing.
     #[serde(default)]
@@ -538,6 +564,8 @@ struct JournalRead {
     #[serde(default)]
     page_db: BTreeMap<String, PageDbStatus>,
     #[serde(default)]
+    page_db_exclusions: BTreeMap<String, PageDbExclusionStatus>,
+    #[serde(default)]
     filetree: BTreeMap<String, FiletreeStatus>,
     #[serde(default)]
     capture_cost: CaptureCost,
@@ -562,6 +590,7 @@ impl From<JournalRead> for Journal {
             skip_reports: read.skip_reports,
             publication: read.publication,
             page_db: read.page_db,
+            page_db_exclusions: read.page_db_exclusions,
             filetree: read.filetree,
             capture_cost: read.capture_cost,
             complete: read.complete,
@@ -589,6 +618,12 @@ pub enum CaptureSkipCause {
     WorkspaceUnreadable,
     WorkspaceSymlink,
     WorkspaceInvalidName,
+    /// A PageDb entry's `excludeTables` could not be masked in the captured
+    /// snapshot (a kept table's foreign key into an excluded one, a virtual,
+    /// internal or unknown table, auto_vacuum, reserved page bytes in use, or
+    /// b-trees that do not add up). The entry was not captured, rather than
+    /// backed up with rows the module declared must never be backed up.
+    PageDbExclusionRefused,
 }
 
 /// How long capture waits for a writer to get out of the way — an owner
@@ -1388,25 +1423,47 @@ impl Staging<'_> {
                         }
                     })?;
                     let cap = head_maps.closure_cap(&entry.entry_id);
-                    let capture = self
-                        .capture_page_db_within(
-                            &entry.entry_id,
-                            &db_path,
-                            mint_object_id,
-                            head.as_ref().map(|(map, _)| map),
-                            cap,
-                        )
-                        .map_err(|e| match e {
-                            // Kept typed so the caller reports the closure
-                            // refusal as one, not as an I/O failure.
-                            crate::capture_db::DbCaptureError::GenerationClosureOverCap(
-                                refusal,
-                            ) => StageError::GenerationClosureOverCap(refusal),
-                            error => StageError::DbCapture {
-                                entry_id: entry.entry_id.clone(),
-                                error: Box::new(error),
-                            },
-                        })?;
+                    let capture = match self.capture_page_db_excluding(
+                        &entry.entry_id,
+                        &db_path,
+                        mint_object_id,
+                        head.as_ref().map(|(map, _)| map),
+                        cap,
+                        &entry.exclude_tables,
+                    ) {
+                        // Only this entry is skipped: the rest of the fleet
+                        // is still captured. Backing it up unmasked would copy
+                        // rows its module declared must never be backed up.
+                        Err(crate::capture_db::DbCaptureError::ExclusionRefused {
+                            tables,
+                            refusal,
+                        }) => {
+                            let reason = format!(
+                                "page-db entry not captured: excludeTables [{}] cannot be \
+                                 emptied in this snapshot: {refusal}",
+                                tables.join(", ")
+                            );
+                            eprintln!("engram: {}: {reason}", entry.entry_id);
+                            journal.record_skip(
+                                entry.entry_id.clone(),
+                                CaptureSkipCause::PageDbExclusionRefused,
+                                reason,
+                            );
+                            return Ok(());
+                        }
+                        other => other,
+                    }
+                    .map_err(|e| match e {
+                        // Kept typed so the caller reports the closure
+                        // refusal as one, not as an I/O failure.
+                        crate::capture_db::DbCaptureError::GenerationClosureOverCap(refusal) => {
+                            StageError::GenerationClosureOverCap(refusal)
+                        }
+                        error => StageError::DbCapture {
+                            entry_id: entry.entry_id.clone(),
+                            error: Box::new(error),
+                        },
+                    })?;
                     // Charge the same count the generation closure gate makes:
                     // distinct objects across the entry's items.
                     let closure_objects = entry_closure(&capture.items)
@@ -1418,6 +1475,11 @@ impl Staging<'_> {
                     let mut status = capture.status;
                     status.head_map_source = head.as_ref().map(|(_, source)| *source);
                     journal.page_db.insert(entry.entry_id.clone(), status);
+                    if let Some(exclusion) = capture.exclusion {
+                        journal
+                            .page_db_exclusions
+                            .insert(entry.entry_id.clone(), exclusion);
+                    }
                     journal
                         .entries
                         .insert(entry.entry_id.clone(), capture.items);
@@ -3901,6 +3963,7 @@ mod sweep_tests {
                 writer_interaction: WriterInteraction::None,
                 export_contract: None,
                 validate_hook: None,
+                exclude_tables: Vec::new(),
             }],
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
@@ -4924,6 +4987,7 @@ mod capture_hold_tests {
                 writer_interaction: interaction,
                 export_contract: None,
                 validate_hook: None,
+                exclude_tables: Vec::new(),
             }],
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),

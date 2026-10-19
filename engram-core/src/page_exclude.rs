@@ -1,4 +1,4 @@
-//! Prototype: back up a SQLite database with named tables emptied.
+//! Back up a SQLite database with named tables emptied.
 //!
 //! Some modules keep rebuildable tables (logs, telemetry, caches) in the same
 //! file as the data that must survive, because a transaction that spans two
@@ -11,8 +11,10 @@
 //! integrity_check` passes, the excluded tables read as empty and accept new
 //! rows, and every other table and index is byte-for-byte unchanged.
 //!
-//! It is a spike. Nothing in capture calls it yet; the design and the way it
-//! would fit PageDb capture are in
+//! PageDb capture (`crate::capture_db`) calls it for an entry that declares
+//! `excludeTables`, inside the read transaction its sweep reads, and backs up
+//! the masked image. The design, the file-format facts it relies on, and
+//! measurements on a production store are in
 //! `.cortexkit/internal-docs/designs/pagedb-exclude-tables.md`.
 //!
 //! Page numbers in this module are SQLite's 1-based page numbers.
@@ -104,6 +106,30 @@ pub struct TriggerWarning {
     /// as written in its SQL, sorted and lowercased.
     pub writes: Vec<String>,
     pub direction: TriggerDirection,
+}
+
+/// One line naming the trigger, both sides of the boundary, and what the
+/// crossing means after a restore. Used in capture logs and `backup.status`.
+impl std::fmt::Display for TriggerWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let consequence = match self.direction {
+            TriggerDirection::IncludedWritesExcluded => {
+                "a kept table's trigger writes an excluded table, which restores empty; the \
+                 module must rebuild it after a restore"
+            }
+            TriggerDirection::ExcludedWritesIncluded => {
+                "an excluded table's trigger writes a kept table; the kept rows it wrote are \
+                 restored while the rows that caused them are not"
+            }
+        };
+        write!(
+            f,
+            "trigger {} on {} writes {}: {consequence}",
+            self.trigger,
+            self.table,
+            self.writes.join(", ")
+        )
+    }
 }
 
 /// What to empty, resolved from the database's own schema.

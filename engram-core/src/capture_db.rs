@@ -7,6 +7,14 @@
 //! in a private staging subdirectory and delete it before returning. Both back
 //! up the database's free leaf pages as zeros, so bytes of rows a module
 //! deleted, which SQLite leaves in freed pages, never reach a backup.
+//!
+//! A PageDb entry can also name tables whose rows are never backed up
+//! (`excludeTables` in the catalog). Inside the same read transaction, the
+//! capture plans and walks those tables' b-trees (`crate::page_exclude`) and
+//! backs up a masked image instead: each excluded b-tree's root as an empty
+//! leaf, its other pages as free zero pages, and a rebuilt freelist and page 1.
+//! The masked image is itself a valid database file, so a restore needs no
+//! extra step.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -24,7 +32,8 @@ use crate::envelope::{Encoding, ObjectType};
 use crate::private_fs::hex;
 pub use crate::reference_budget::PageDbClosureCap;
 use crate::staging::{
-    CapEscalationStatus, CaptureCost, ChunkRef, PageDbStatus, StageError, StagedItem, Staging,
+    CapEscalationStatus, CaptureCost, ChunkRef, PageDbExclusionStatus, PageDbStatus, StageError,
+    StagedItem, Staging,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -576,6 +585,14 @@ pub enum DbCaptureError {
     UnsupportedJournalMode(String),
     /// integrity_check did not return "ok" — the snapshot is discarded.
     IntegrityFailed(String),
+    /// The entry's `excludeTables` cannot be masked in this snapshot (for
+    /// example, a kept table has a foreign key into an excluded one). Nothing
+    /// was staged: backing the database up unmasked would copy rows the module
+    /// declared must never be backed up.
+    ExclusionRefused {
+        tables: Vec<String>,
+        refusal: crate::page_exclude::ExcludeRefusal,
+    },
     Stage(StageError),
     Io(std::io::Error),
     PlaintextSnapshotCleanupFailed {
@@ -699,6 +716,8 @@ pub struct PageDbCapture {
     pub page_digests: Vec<[u8; 32]>,
     pub map_tip: ObjRef,
     pub slabs_sealed: Vec<SlabRef>,
+    /// What table exclusion did, when the entry declares `excludeTables`.
+    pub exclusion: Option<PageDbExclusionStatus>,
 }
 
 fn sqlite_read_only_uri(path: &Path) -> Result<String, DbCaptureError> {
@@ -2148,18 +2167,176 @@ fn zero_snapshot_free_leaves(entry_id: &str, snapshot: &Path) -> Result<u64, DbC
     Ok(leaves.len() as u64)
 }
 
+/// One page whose backed-up content is not the snapshot's.
+#[derive(Debug)]
+enum PageOverride {
+    /// An all-zero page: a free leaf.
+    Zero,
+    /// Explicit bytes and their digest: page 1, an emptied b-tree root, or a
+    /// rebuilt freelist trunk.
+    Bytes(Vec<u8>, [u8; 32]),
+}
+
+/// The pages a PageDb capture backs up with content other than the
+/// snapshot's, keyed by 0-based page index (page number - 1). Without table
+/// exclusion these are the free leaves, backed up as zeros. With it, they are
+/// every page of the masked image (`crate::page_exclude::MaskedImage`).
+///
+/// The sweep digests and the spool copies a page through the same lookup
+/// ([`PageOverrides::get`]), so the digest that change detection compares is
+/// always the digest of the bytes that are sealed. A masked page whose
+/// override does not change between captures therefore reads as unchanged,
+/// however much the excluded table behind it churned.
+#[derive(Debug)]
+struct PageOverrides {
+    pages: BTreeMap<u32, PageOverride>,
+    zeros: Vec<u8>,
+    zero_digest: [u8; 32],
+}
+
+impl PageOverrides {
+    fn new(page_size: usize) -> Self {
+        let zeros = vec![0u8; page_size];
+        let zero_digest = *blake3::hash(&zeros).as_bytes();
+        Self {
+            pages: BTreeMap::new(),
+            zeros,
+            zero_digest,
+        }
+    }
+
+    /// Free leaves (0-based indexes), each backed up as zeros.
+    fn free_leaves(leaves: &BTreeSet<u32>, page_size: usize) -> Self {
+        let mut overrides = Self::new(page_size);
+        overrides
+            .pages
+            .extend(leaves.iter().map(|&index| (index, PageOverride::Zero)));
+        overrides
+    }
+
+    /// Every page of a masked image (keyed by 1-based page number).
+    fn masked(image: crate::page_exclude::MaskedImage, page_size: usize) -> Self {
+        let mut overrides = Self::new(page_size);
+        for (number, page) in image.pages {
+            let page = match page {
+                crate::page_exclude::MaskedPage::Zero => PageOverride::Zero,
+                crate::page_exclude::MaskedPage::Bytes(bytes) => {
+                    let digest = *blake3::hash(&bytes).as_bytes();
+                    PageOverride::Bytes(bytes, digest)
+                }
+            };
+            overrides.pages.insert(number - 1, page);
+        }
+        overrides
+    }
+
+    /// The bytes backed up for page `index` instead of the snapshot's, and
+    /// their digest; `None` when the snapshot's page is backed up as it is.
+    fn get(&self, index: u32) -> Option<(&[u8], &[u8; 32])> {
+        match self.pages.get(&index)? {
+            PageOverride::Zero => Some((&self.zeros, &self.zero_digest)),
+            PageOverride::Bytes(bytes, digest) => Some((bytes, digest)),
+        }
+    }
+
+    fn contains(&self, index: u32) -> bool {
+        self.pages.contains_key(&index)
+    }
+
+    /// How many pages are backed up as zeros.
+    fn zeroed(&self) -> usize {
+        self.pages
+            .values()
+            .filter(|page| matches!(page, PageOverride::Zero))
+            .count()
+    }
+}
+
+/// Plan and mask `exclude_tables` inside `transaction`, the capture's read
+/// transaction, so the masked image describes exactly the snapshot the sweep
+/// reads. The b-trees to empty are resolved from this snapshot's own schema,
+/// so an index a module added since the last capture is found by name of its
+/// table, not from any list kept between captures.
+fn mask_page_db(
+    connection: &Connection,
+    exclude_tables: &[String],
+) -> Result<
+    (
+        crate::page_exclude::ExclusionPlan,
+        crate::page_exclude::MaskedImage,
+    ),
+    DbCaptureError,
+> {
+    let names: Vec<&str> = exclude_tables.iter().map(String::as_str).collect();
+    crate::page_exclude::mask_connection(connection, &names).map_err(|refusal| {
+        DbCaptureError::ExclusionRefused {
+            tables: exclude_tables.to_vec(),
+            refusal,
+        }
+    })
+}
+
+/// What the exclusion did, as the journal and `backup.status` record it.
+fn exclusion_status(
+    exclude_tables: &[String],
+    plan: &crate::page_exclude::ExclusionPlan,
+    image: &crate::page_exclude::MaskedImage,
+) -> PageDbExclusionStatus {
+    PageDbExclusionStatus {
+        tables: exclude_tables.to_vec(),
+        trees: plan.trees.iter().map(|tree| tree.name.clone()).collect(),
+        tree_pages: image.tree_pages,
+        free_pages: image.free_after,
+        trunks: image.trunks,
+        warnings: plan.warnings.iter().map(ToString::to_string).collect(),
+    }
+}
+
+/// Check a PageDb source's `excludeTables` against the live database, read
+/// only, the way capture will: plan the exclusion from the current schema and
+/// walk every b-tree it would empty. Used by the catalog pre-flight so a
+/// refusal is visible before the next capture skips the entry. A WAL database
+/// whose `-wal` companion is absent is refused before opening, as capture
+/// refuses it.
+pub fn check_page_db_exclusion(
+    path: &Path,
+    exclude_tables: &[String],
+) -> Result<
+    (
+        crate::page_exclude::ExclusionPlan,
+        crate::page_exclude::MaskedImage,
+    ),
+    DbCaptureError,
+> {
+    if header_declares_wal(path) && !wal_companion_present(path) {
+        return Err(DbCaptureError::PageSweep(format!(
+            "{}: the -wal companion is absent",
+            path.display()
+        )));
+    }
+    let mut connection = open_page_source(path)?;
+    let transaction = connection
+        .transaction()
+        .map_err(|error| DbCaptureError::PageSweep(format!("BEGIN read transaction: {error}")))?;
+    let masked = mask_page_db(&transaction, exclude_tables)?;
+    transaction
+        .commit()
+        .map_err(|error| DbCaptureError::PageSweep(format!("COMMIT read transaction: {error}")))?;
+    Ok(masked)
+}
+
 /// Hash a pager-consistent view without copying each page out of SQLite's row.
 ///
-/// A page in `free_leaves` (0-based indexes) is digested as a zero page,
-/// because capture backs free leaves up as zeros; its bytes are not hashed.
+/// A page in `overrides` (free leaves, or the pages of a masked image) is
+/// digested as the bytes capture backs up for it; the snapshot's bytes for it
+/// are not hashed.
 fn sweep_page_digests(
     transaction: &rusqlite::Transaction<'_>,
     page_count: usize,
     page_size: usize,
     head_map: Option<&MaterializedPageMap>,
-    free_leaves: &BTreeSet<u32>,
+    overrides: &PageOverrides,
 ) -> Result<(Vec<[u8; 32]>, BTreeSet<u32>), DbCaptureError> {
-    let zero_digest = *blake3::hash(&vec![0u8; page_size]).as_bytes();
     let mut digests = Vec::with_capacity(page_count);
     let mut dirty = BTreeSet::new();
     let mut statement = transaction
@@ -2186,10 +2363,9 @@ fn sweep_page_digests(
             )));
         }
         let index = (number - 1) as u32;
-        let digest = if free_leaves.contains(&index) {
-            zero_digest
-        } else {
-            *blake3::hash(page).as_bytes()
+        let digest = match overrides.get(index) {
+            Some((_, digest)) => *digest,
+            None => *blake3::hash(page).as_bytes(),
         };
         digests.push(digest);
         if head_map
@@ -2228,13 +2404,14 @@ fn contiguous_ranges(pages: &BTreeSet<u32>) -> usize {
 
 /// Copy only selected pages while the same read transaction is held. Sparse
 /// logical offsets let sealing read by page index without a second offset map.
-/// A selected page in `free_leaves` is written as zeros without being read.
+/// A selected page in `overrides` is written as its override (zeros for a
+/// free leaf) without being read.
 fn spool_page_ranges(
     transaction: &rusqlite::Transaction<'_>,
     path: &Path,
     selected: &BTreeSet<u32>,
     page_size: usize,
-    free_leaves: &BTreeSet<u32>,
+    overrides: &PageOverrides,
 ) -> Result<std::io::BufReader<fs::File>, DbCaptureError> {
     let file = crate::private_fs::open_options()
         .create_new(true)
@@ -2243,14 +2420,17 @@ fn spool_page_ranges(
         .open(path)?;
     let mut file = std::io::BufWriter::with_capacity(1024 * 1024, file);
     let mut next_offset = 0;
-    // Free leaves are backed up as zeros, so their bytes are never read.
-    let zeros = vec![0u8; page_size];
-    for &index in selected.intersection(free_leaves) {
+    // Overridden pages are backed up as their override, so the snapshot's
+    // bytes for them are never read.
+    for &index in selected {
+        let Some((bytes, _)) = overrides.get(index) else {
+            continue;
+        };
         let offset = u64::from(index) * page_size as u64;
         if offset != next_offset {
             file.seek(SeekFrom::Start(offset))?;
         }
-        file.write_all(&zeros)?;
+        file.write_all(bytes)?;
         next_offset = offset + page_size as u64;
     }
     // sqlite_dbpage seeks only for pgno equality. A BETWEEN query scans the
@@ -2258,7 +2438,7 @@ fn spool_page_ranges(
     let mut statement = transaction
         .prepare("SELECT pgno, data FROM sqlite_dbpage WHERE pgno = ?1")
         .map_err(|e| DbCaptureError::PageSweep(format!("prepare dbpage copy: {e}")))?;
-    for &index in selected.difference(free_leaves) {
+    for &index in selected.iter().filter(|&&index| !overrides.contains(index)) {
         let mut rows = statement
             .query([u64::from(index) + 1])
             .map_err(|e| DbCaptureError::PageSweep(format!("query dbpage copy: {e}")))?;
@@ -2373,6 +2553,27 @@ impl Staging<'_> {
         head_map: Option<&MaterializedPageMap>,
         cap: Option<PageDbClosureCap>,
     ) -> Result<PageDbCapture, DbCaptureError> {
+        self.capture_page_db_excluding(entry_id, source_db, mint_object_id, head_map, cap, &[])
+    }
+
+    /// [`Staging::capture_page_db_within`] with the rows of `exclude_tables`
+    /// left out of the backup (the entry's `excludeTables`; empty for none).
+    ///
+    /// The capture backs up a masked image of the snapshot: every b-tree of
+    /// those tables emptied, its pages freed, and the freelist rebuilt. The
+    /// plan and the walk run inside the same read transaction as the sweep.
+    /// If this snapshot cannot be masked (see
+    /// [`crate::page_exclude::ExcludeRefusal`]), nothing is staged and the
+    /// capture returns [`DbCaptureError::ExclusionRefused`].
+    pub fn capture_page_db_excluding(
+        &self,
+        entry_id: &str,
+        source_db: &Path,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        head_map: Option<&MaterializedPageMap>,
+        cap: Option<PageDbClosureCap>,
+        exclude_tables: &[String],
+    ) -> Result<PageDbCapture, DbCaptureError> {
         let snapshot_dir = self.dir.join("snapshot");
 
         let result = (|| {
@@ -2415,9 +2616,19 @@ impl Staging<'_> {
                 fs::set_permissions(&snapshot_dir, fs::Permissions::from_mode(0o700))?;
             }
 
-            let free_leaves = page_db_free_leaves(&transaction, entry_id, page_count, page_size)?;
+            // Without exclusions the free leaves are backed up as zeros. With
+            // them, the masked image's rebuilt freelist covers the old one too.
+            let (overrides, exclusion) = if exclude_tables.is_empty() {
+                let free_leaves =
+                    page_db_free_leaves(&transaction, entry_id, page_count, page_size)?;
+                (PageOverrides::free_leaves(&free_leaves, page_size), None)
+            } else {
+                let (plan, image) = mask_page_db(&transaction, exclude_tables)?;
+                let status = exclusion_status(exclude_tables, &plan, &image);
+                (PageOverrides::masked(image, page_size), Some(status))
+            };
             let (page_digests, dirty_indices) =
-                sweep_page_digests(&transaction, page_count, page_size, head_map, &free_leaves)?;
+                sweep_page_digests(&transaction, page_count, page_size, head_map, &overrides)?;
 
             let repack = match head_map {
                 Some(head) => plan_repack_selection(
@@ -2486,7 +2697,7 @@ impl Staging<'_> {
                 &snapshot_dir.join("pages"),
                 &pages_to_copy,
                 page_size,
-                &free_leaves,
+                &overrides,
             )?;
 
             transaction.commit().map_err(|error| {
@@ -2837,7 +3048,7 @@ impl Staging<'_> {
                 }),
                 selected_pages: pages_to_copy.len() as u32,
                 selected_ranges: contiguous_ranges(&pages_to_copy) as u32,
-                zeroed_pages: free_leaves.len() as u32,
+                zeroed_pages: overrides.zeroed() as u32,
                 read_transaction_hold,
                 read_began: Some(read_began),
                 read_ended: Some(read_ended),
@@ -2851,6 +3062,7 @@ impl Staging<'_> {
                 page_digests,
                 map_tip,
                 slabs_sealed: sealed_slabs,
+                exclusion,
             })
         })();
 
