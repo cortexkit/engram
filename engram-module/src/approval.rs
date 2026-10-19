@@ -332,7 +332,7 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             }
             if let Some(generation) = retry {
                 format!(
-                    "retry takeover of parked session {} at generation {generation}",
+                    "retry takeover of parked session {} (retryGeneration request={generation})",
                     hex16(&session)
                 )
             } else {
@@ -592,6 +592,14 @@ mod tests {
     #[test]
     fn effect_summaries_name_targets_values_and_backup_expiry_without_injection() {
         let state = EngramState::default();
+        assert!(describe(
+            &state,
+            SESSION_PARK_REPAIR_OP,
+            &json!({"sessionRef":"55".repeat(16),"retryGeneration":67})
+        )
+        .unwrap()
+        .unwrap()
+        .contains("retryGeneration request=67"));
         let params = json!({"generation":7,"paths":["magic-context/store"],"targetRoot":"/tmp/\"; purge\n\u{202e}","overwrite":true});
         let effect = describe(&state, RESTORE_RUN_OP, &params).unwrap().unwrap();
         assert!(effect.contains("magic-context/store"));
