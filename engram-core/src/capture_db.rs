@@ -9,7 +9,7 @@
 //! deleted, which SQLite leaves in freed pages, never reach a backup.
 //!
 //! A PageDb entry can also name tables whose rows are never backed up
-//! (`excludeTables` in the catalog). Inside the same read transaction, the
+//! (`exclude_tables` in the catalog). Inside the same read transaction, the
 //! capture plans and walks those tables' b-trees (`crate::page_exclude`) and
 //! backs up a masked image instead: each excluded b-tree's root as an empty
 //! leaf, its other pages as free zero pages, and a rebuilt freelist and page 1.
@@ -585,7 +585,7 @@ pub enum DbCaptureError {
     UnsupportedJournalMode(String),
     /// integrity_check did not return "ok" — the snapshot is discarded.
     IntegrityFailed(String),
-    /// The entry's `excludeTables` cannot be masked in this snapshot (for
+    /// The entry's `exclude_tables` cannot be masked in this snapshot (for
     /// example, a kept table has a foreign key into an excluded one). Nothing
     /// was staged: backing the database up unmasked would copy rows the module
     /// declared must never be backed up.
@@ -716,7 +716,7 @@ pub struct PageDbCapture {
     pub page_digests: Vec<[u8; 32]>,
     pub map_tip: ObjRef,
     pub slabs_sealed: Vec<SlabRef>,
-    /// What table exclusion did, when the entry declares `excludeTables`.
+    /// What table exclusion did, when the entry declares `exclude_tables`.
     pub exclusion: Option<PageDbExclusionStatus>,
 }
 
@@ -2289,7 +2289,7 @@ fn exclusion_status(
     }
 }
 
-/// Check a PageDb source's `excludeTables` against the live database, read
+/// Check a PageDb source's `exclude_tables` against the live database, read
 /// only, the way capture will: plan the exclusion from the current schema and
 /// walk every b-tree it would empty. Used by the catalog pre-flight so a
 /// refusal is visible before the next capture skips the entry. A WAL database
@@ -2548,7 +2548,7 @@ impl Staging<'_> {
     }
 
     /// [`Staging::capture_page_db_within`] with the rows of `exclude_tables`
-    /// left out of the backup (the entry's `excludeTables`; empty for none).
+    /// left out of the backup (the entry's `exclude_tables`; empty for none).
     ///
     /// The capture backs up a masked image of the snapshot: every b-tree of
     /// those tables emptied, its pages freed, and the freelist rebuilt.
@@ -6086,7 +6086,7 @@ mod tests {
         fs::remove_dir_all(tmp).unwrap();
     }
 
-    /// A snapshot whose excludeTables cannot be masked stages nothing and
+    /// A snapshot whose exclude_tables cannot be masked stages nothing and
     /// names the refusal, rather than backing the excluded rows up.
     #[test]
     fn a_refused_exclusion_stages_nothing_and_names_the_refusal() {

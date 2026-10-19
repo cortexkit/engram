@@ -12,7 +12,7 @@
 //! rows, and every other table and index is byte-for-byte unchanged.
 //!
 //! PageDb capture (`crate::capture_db`) calls it for an entry that declares
-//! `excludeTables`, inside the read transaction its sweep reads, and backs up
+//! `exclude_tables`, inside the read transaction its sweep reads, and backs up
 //! the masked image. The design, the file-format facts it relies on, and
 //! measurements on a production store are in
 //! `.cortexkit/internal-docs/designs/pagedb-exclude-tables.md`.

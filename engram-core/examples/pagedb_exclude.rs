@@ -1,5 +1,5 @@
 //! Applies the table-exclusion masking that PageDb capture uses for an entry
-//! with `excludeTables` (`engram_core::page_exclude`) to a COPY of a database,
+//! with `exclude_tables` (`engram_core::page_exclude`) to a COPY of a database,
 //! and measures what it changes. An operator tool: it shows, against a copy of
 //! a real store, what a declared exclusion would empty, warn about or refuse.
 //!
@@ -17,7 +17,7 @@
 //!   pagedb_exclude digests <db> <out-prefix> <table>...
 //!       Write one 32-byte BLAKE3 digest per page for three images of <db>:
 //!       <prefix>.raw (pages as they are), <prefix>.today (free leaves zeroed,
-//!       as PageDb captures an entry without excludeTables) and <prefix>.masked
+//!       as PageDb captures an entry without exclude_tables) and <prefix>.masked
 //!       (the masked image).
 //!   pagedb_exclude diff <a.digests> <b.digests>
 //!       Count the pages whose digests differ (pages present in only one

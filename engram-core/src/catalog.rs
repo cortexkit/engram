@@ -8,7 +8,7 @@
 //! (REQ-3-*, §3.4 fail-closed rule).
 //!
 //! A `page-db` entry may also name tables whose rows engram must not back up,
-//! with `"excludeTables": ["table", ...]`. Capture then backs the database up
+//! with `"exclude_tables": ["table", ...]`. Capture then backs the database up
 //! as a normal SQLite file in which those tables (and every index on them)
 //! are empty; a restore needs no extra step. Engram resolves each table's
 //! b-trees from the captured snapshot's own schema every time, so an index a
@@ -19,6 +19,12 @@
 //! skipped with a named reason and its last good copy is carried forward.
 //! Triggers that cross between excluded and kept tables are reported as
 //! warnings, not refused.
+//!
+//! Capture ignores entry keys it does not know, so a misspelled key (for
+//! example `excludeTables` for `exclude_tables`) silently does nothing. For
+//! `exclude_tables` that means every table is backed up. The catalog
+//! pre-flight (`catalog_check`) therefore warns about every unknown entry key
+//! ([`unknown_entry_keys`]).
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -183,8 +189,13 @@ pub struct EntryDecl {
     /// case-insensitively, as SQLite compares them. Absent means every table
     /// is backed up; an empty list is refused, since it is more likely a
     /// mistake than a request.
-    #[serde(default, rename = "excludeTables")]
+    #[serde(default)]
     pub exclude_tables: Option<Vec<String>>,
+    /// Every key this build does not know, by name. Capture ignores them, as
+    /// it always has; the catalog pre-flight warns about each one, because a
+    /// misspelled key is otherwise invisible.
+    #[serde(flatten)]
+    pub unknown_keys: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -207,7 +218,7 @@ pub enum CatalogError {
         first: String,
         second: String,
     },
-    /// An entry's `excludeTables` is invalid: declared on a mechanism other
+    /// An entry's `exclude_tables` is invalid: declared on a mechanism other
     /// than page-db, empty, holding a duplicate, or naming something that is
     /// not a plain SQLite identifier.
     InvalidExcludeTables {
@@ -395,7 +406,26 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
     })
 }
 
-/// Check an entry's `excludeTables` list, if it has one.
+/// Every (entry id, key) pair in a descriptor whose key this build does not
+/// know, in descriptor order. Capture ignores such keys; the pre-flight warns
+/// about them so a misspelling (which silently does nothing) is seen.
+pub fn unknown_entry_keys(json: &str) -> Result<Vec<(String, String)>, CatalogError> {
+    let descriptor: Descriptor =
+        serde_json::from_str(json).map_err(|e| CatalogError::Malformed(e.to_string()))?;
+    Ok(descriptor
+        .entries
+        .into_iter()
+        .flat_map(|entry| {
+            let entry_id = entry.entry_id;
+            entry
+                .unknown_keys
+                .into_keys()
+                .map(move |key| (entry_id.clone(), key))
+        })
+        .collect())
+}
+
+/// Check an entry's `exclude_tables` list, if it has one.
 fn validate_exclude_tables(entry: &EntryDecl) -> Result<(), CatalogError> {
     let Some(tables) = entry.exclude_tables.as_ref() else {
         return Ok(());
@@ -406,14 +436,14 @@ fn validate_exclude_tables(entry: &EntryDecl) -> Result<(), CatalogError> {
     };
     if entry.mechanism != Some(CaptureMechanism::PageDb) {
         return Err(invalid(
-            "excludeTables is only valid on page-db entries, which back a database up page by \
+            "exclude_tables is only valid on page-db entries, which back a database up page by \
              page and can empty named tables in the copy"
                 .into(),
         ));
     }
     if tables.is_empty() {
         return Err(invalid(
-            "excludeTables is empty; omit it to back up every table".into(),
+            "exclude_tables is empty; omit it to back up every table".into(),
         ));
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -542,7 +572,7 @@ mod tests {
             planned.include[0].writer_interaction,
             WriterInteraction::ReadTransactionLive
         );
-        // A descriptor written before excludeTables existed plans exactly as
+        // A descriptor written before exclude_tables existed plans exactly as
         // before: nothing is excluded.
         assert!(planned.include[0].exclude_tables.is_empty());
     }
@@ -559,14 +589,14 @@ mod tests {
                 assert_eq!(entry_id, "db");
                 reason
             }
-            other => panic!("expected an excludeTables refusal, got {other:?}"),
+            other => panic!("expected an exclude_tables refusal, got {other:?}"),
         }
     }
 
     #[test]
     fn exclude_tables_plans_on_a_page_db_entry() {
         let planned = plan(&page_db_entry(
-            r#","excludeTables":["event_log","_cache2","Telemetry"]"#,
+            r#","exclude_tables":["event_log","_cache2","Telemetry"]"#,
         ))
         .unwrap();
         assert_eq!(
@@ -575,12 +605,32 @@ mod tests {
         );
     }
 
+    /// No alias: the camelCase spelling is an unknown key, which capture
+    /// ignores (so nothing is excluded) and the pre-flight names.
+    #[test]
+    fn a_misspelled_exclude_tables_excludes_nothing_and_is_reported_as_unknown() {
+        let json = page_db_entry(r#","excludeTables":["log"],"writer_interactoin":"none""#);
+        let planned = plan(&json).expect("unknown keys are tolerated by capture");
+        assert!(planned.include[0].exclude_tables.is_empty());
+        assert_eq!(
+            unknown_entry_keys(&json).unwrap(),
+            [
+                ("db".to_string(), "excludeTables".to_string()),
+                ("db".to_string(), "writer_interactoin".to_string()),
+            ]
+        );
+        assert_eq!(
+            unknown_entry_keys(&page_db_entry(r#","exclude_tables":["log"]"#)).unwrap(),
+            []
+        );
+    }
+
     #[test]
     fn exclude_tables_is_refused_on_every_other_mechanism() {
         for entry in [
-            r#"{"entry_id":"db","class":"portable","mechanism":"whole-db","path":"a.db","excludeTables":["log"]}"#,
-            r#"{"entry_id":"db","class":"portable","mechanism":"filetree","path":"tree","excludeTables":["log"]}"#,
-            r#"{"entry_id":"db","class":"device-local","path":"a.db","excludeTables":["log"]}"#,
+            r#"{"entry_id":"db","class":"portable","mechanism":"whole-db","path":"a.db","exclude_tables":["log"]}"#,
+            r#"{"entry_id":"db","class":"portable","mechanism":"filetree","path":"tree","exclude_tables":["log"]}"#,
+            r#"{"entry_id":"db","class":"device-local","path":"a.db","exclude_tables":["log"]}"#,
         ] {
             let reason = exclude_tables_refusal(&base(entry));
             assert!(reason.contains("only valid on page-db entries"), "{reason}");
@@ -589,10 +639,10 @@ mod tests {
 
     #[test]
     fn exclude_tables_refuses_an_empty_list_duplicates_and_non_identifiers() {
-        let reason = exclude_tables_refusal(&page_db_entry(r#","excludeTables":[]"#));
+        let reason = exclude_tables_refusal(&page_db_entry(r#","exclude_tables":[]"#));
         assert!(reason.contains("is empty"), "{reason}");
         let reason =
-            exclude_tables_refusal(&page_db_entry(r#","excludeTables":["log","other","LOG"]"#));
+            exclude_tables_refusal(&page_db_entry(r#","exclude_tables":["log","other","LOG"]"#));
         assert!(
             reason.contains("\"LOG\" is named more than once"),
             "{reason}"
@@ -608,7 +658,7 @@ mod tests {
             "log;",
         ] {
             let json = page_db_entry(&format!(
-                r#","excludeTables":[{}]"#,
+                r#","exclude_tables":[{}]"#,
                 serde_json::to_string(name).unwrap()
             ));
             let reason = exclude_tables_refusal(&json);

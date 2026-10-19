@@ -262,12 +262,16 @@ pub struct DirectoryFinding {
     pub finding: Finding,
     /// Portable sources capture would refuse because their resolved path is absent.
     pub missing_portable_sources: Vec<(String, PathBuf)>,
-    /// Every page-db entry with `excludeTables` whose source exists, checked
+    /// Every page-db entry with `exclude_tables` whose source exists, checked
     /// against its live database read-only.
     pub table_exclusions: Vec<TableExclusionCheck>,
+    /// (entry id, key) for every entry key this build does not know. Capture
+    /// ignores them; the report warns, since a misspelled key (for example
+    /// `excludeTables` for `exclude_tables`) silently does nothing.
+    pub unknown_entry_keys: Vec<(String, String)>,
 }
 
-/// What the pre-flight found for one page-db entry's `excludeTables`.
+/// What the pre-flight found for one page-db entry's `exclude_tables`.
 #[derive(Debug)]
 pub struct TableExclusionCheck {
     pub entry_id: String,
@@ -276,7 +280,7 @@ pub struct TableExclusionCheck {
     pub outcome: TableExclusionOutcome,
 }
 
-/// The answer for one entry's `excludeTables`, as capture would reach it.
+/// The answer for one entry's `exclude_tables`, as capture would reach it.
 #[derive(Debug)]
 pub enum TableExclusionOutcome {
     /// The tables can be emptied in the backed-up image.
@@ -358,7 +362,7 @@ pub struct ModuleDirectories {
 
 /// Read every descriptor, settle misplaced ones, and check enrolled portable
 /// sources. The only databases opened are page-db sources whose entries declare
-/// `excludeTables`, read only, to check the exclusion as capture will. Directory-walk errors abort discovery; descriptor
+/// `exclude_tables`, read only, to check the exclusion as capture will. Directory-walk errors abort discovery; descriptor
 /// failures are findings so the scan can report all of them. Coverage is supplied,
 /// never inferred.
 pub fn preflight(root: &Path, coverage: ScanCoverage) -> Result<Preflight, String> {
@@ -398,6 +402,7 @@ pub fn preflight_with_config_home(
             Read::Settled(Finding::Unreadable(format!(
                 "reading symlink target: {error}"
             ))),
+            Vec::new(),
         ));
     }
     for dir in dirs {
@@ -414,6 +419,7 @@ pub fn preflight_with_config_home(
                     directory,
                     descriptor_path,
                     Read::Settled(Finding::Unreadable(error.to_string())),
+                    Vec::new(),
                 ));
                 continue;
             }
@@ -423,12 +429,14 @@ pub fn preflight_with_config_home(
             Ok(plan) if plan.module_id == directory => Read::Settled(Finding::Enrolled(plan)),
             Ok(plan) => Read::Misplaced(plan.module_id),
         };
-        read.push((directory, descriptor_path, outcome));
+        // A descriptor that does not parse has no entries to look at.
+        let unknown_entry_keys = catalog::unknown_entry_keys(&raw).unwrap_or_default();
+        read.push((directory, descriptor_path, outcome, unknown_entry_keys));
     }
 
     let enrolled: EnrolledModules = read
         .iter()
-        .filter_map(|(directory, _, outcome)| match outcome {
+        .filter_map(|(directory, _, outcome, _)| match outcome {
             Read::Settled(Finding::Enrolled(_)) => Some(directory.clone()),
             _ => None,
         })
@@ -438,53 +446,63 @@ pub fn preflight_with_config_home(
     // module enrolled elsewhere?".
     let directories = read
         .into_iter()
-        .map(|(directory, descriptor_path, outcome)| {
-            let finding = match outcome {
-                Read::Settled(finding) => finding,
-                Read::Misplaced(claimed_module_id) => {
-                    let misplaced = MisplacedDescriptor {
-                        directory: directory.clone(),
-                        claimed_module_id,
-                    };
-                    let placement = settle_over_scan(&misplaced, &enrolled, coverage);
-                    Finding::Misplaced {
-                        claimed_module_id: misplaced.claimed_module_id,
-                        placement,
+        .map(
+            |(directory, descriptor_path, outcome, unknown_entry_keys)| {
+                let finding = match outcome {
+                    Read::Settled(finding) => finding,
+                    Read::Misplaced(claimed_module_id) => {
+                        let misplaced = MisplacedDescriptor {
+                            directory: directory.clone(),
+                            claimed_module_id,
+                        };
+                        let placement = settle_over_scan(&misplaced, &enrolled, coverage);
+                        Finding::Misplaced {
+                            claimed_module_id: misplaced.claimed_module_id,
+                            placement,
+                        }
                     }
-                }
-            };
-            let missing_portable_sources = match &finding {
-                Finding::Enrolled(plan) => {
-                    let data_dir = root.join(&directory);
-                    // Reuse capture's resolver so typed roots and relative paths
-                    // cannot drift between this report and the next generation.
-                    CaptureRoots::new(&data_dir, config_home)
-                        .absent_portable_sources(plan)
-                        .map_err(|error| {
-                            format!("checking portable sources for {directory}: {error:?}")
-                        })?
-                }
-                Finding::Misplaced { .. } | Finding::Rejected(_) | Finding::Unreadable(_) => {
-                    Vec::new()
-                }
-            };
-            let table_exclusions = match &finding {
-                Finding::Enrolled(plan) => table_exclusion_checks(
-                    &CaptureRoots::new(&root.join(&directory), config_home),
-                    plan,
-                ),
-                Finding::Misplaced { .. } | Finding::Rejected(_) | Finding::Unreadable(_) => {
-                    Vec::new()
-                }
-            };
-            Ok(DirectoryFinding {
-                directory,
-                descriptor_path,
-                finding,
-                missing_portable_sources,
-                table_exclusions,
-            })
-        })
+                };
+                let missing_portable_sources = match &finding {
+                    Finding::Enrolled(plan) => {
+                        let data_dir = root.join(&directory);
+                        // Reuse capture's resolver so typed roots and relative paths
+                        // cannot drift between this report and the next generation.
+                        CaptureRoots::new(&data_dir, config_home)
+                            .absent_portable_sources(plan)
+                            .map_err(|error| {
+                                format!("checking portable sources for {directory}: {error:?}")
+                            })?
+                    }
+                    Finding::Misplaced { .. } | Finding::Rejected(_) | Finding::Unreadable(_) => {
+                        Vec::new()
+                    }
+                };
+                let table_exclusions = match &finding {
+                    Finding::Enrolled(plan) => table_exclusion_checks(
+                        &CaptureRoots::new(&root.join(&directory), config_home),
+                        plan,
+                    ),
+                    Finding::Misplaced { .. } | Finding::Rejected(_) | Finding::Unreadable(_) => {
+                        Vec::new()
+                    }
+                };
+                // Only an enrolled module is captured, so only its keys matter.
+                let unknown_entry_keys = match &finding {
+                    Finding::Enrolled(_) => unknown_entry_keys,
+                    Finding::Misplaced { .. } | Finding::Rejected(_) | Finding::Unreadable(_) => {
+                        Vec::new()
+                    }
+                };
+                Ok(DirectoryFinding {
+                    directory,
+                    descriptor_path,
+                    finding,
+                    missing_portable_sources,
+                    table_exclusions,
+                    unknown_entry_keys,
+                })
+            },
+        )
         .collect::<Result<Vec<_>, String>>()?;
 
     Ok(Preflight {
@@ -494,7 +512,7 @@ pub fn preflight_with_config_home(
     })
 }
 
-/// The report lines under one page-db entry that declares `excludeTables`.
+/// The report lines under one page-db entry that declares `exclude_tables`.
 fn write_table_exclusion(out: &mut String, check: &TableExclusionCheck) {
     let tables = check.tables.join(", ");
     match &check.outcome {
@@ -505,7 +523,7 @@ fn write_table_exclusion(out: &mut String, check: &TableExclusionCheck) {
         } => {
             let _ = writeln!(
                 out,
-                "      excludeTables [{tables}]: {} b-trees, {tree_pages} pages emptied in the backup",
+                "      exclude_tables [{tables}]: {} b-trees, {tree_pages} pages emptied in the backup",
                 trees.len()
             );
             for tree in trees {
@@ -518,27 +536,27 @@ fn write_table_exclusion(out: &mut String, check: &TableExclusionCheck) {
         TableExclusionOutcome::Refused(reason) => {
             let _ = writeln!(
                 out,
-                "      excludeTables [{tables}]: REFUSED, entry not captured; last good copy \
+                "      exclude_tables [{tables}]: REFUSED, entry not captured; last good copy \
                  carried forward: {reason}"
             );
         }
         TableExclusionOutcome::Unreadable(error) => {
             let _ = writeln!(
                 out,
-                "      excludeTables [{tables}]: NOT CHECKED, the database could not be read: \
+                "      exclude_tables [{tables}]: NOT CHECKED, the database could not be read: \
                  {error}"
             );
         }
         TableExclusionOutcome::Unchecked => {
             let _ = writeln!(
                 out,
-                "      excludeTables [{tables}]: not checked; this build cannot open databases"
+                "      exclude_tables [{tables}]: not checked; this build cannot open databases"
             );
         }
     }
 }
 
-/// Check every page-db entry's `excludeTables` against its live database,
+/// Check every page-db entry's `exclude_tables` against its live database,
 /// read only, with capture's own planner and walk.
 #[cfg(feature = "capture-db")]
 fn table_exclusion_checks(
@@ -615,9 +633,12 @@ pub struct Counts {
     pub uncapturable_entries: usize,
     /// Planned portable entries whose resolved source paths are absent.
     pub missing_portable_entries: usize,
-    /// Page-db entries whose `excludeTables` capture would refuse, or that
+    /// Page-db entries whose `exclude_tables` capture would refuse, or that
     /// could not be checked because their database could not be read.
     pub refused_table_exclusions: usize,
+    /// Entry keys this build does not know. A warning, not a failure: capture
+    /// ignores them.
+    pub unknown_entry_keys: usize,
 }
 
 impl Preflight {
@@ -637,6 +658,7 @@ impl Preflight {
                         .filter(|entry| !entry.mechanism.is_implemented())
                         .count();
                     counts.missing_portable_entries += directory.missing_portable_sources.len();
+                    counts.unknown_entry_keys += directory.unknown_entry_keys.len();
                     counts.refused_table_exclusions += directory
                         .table_exclusions
                         .iter()
@@ -664,7 +686,7 @@ impl Preflight {
     /// Zero means at least one descriptor was checked and the scan found none of
     /// the failures listed below. One means it found a rejected or unreadable
     /// descriptor, a not-captured (`Fatal`) or unresolved placement, a missing portable
-    /// source, an `excludeTables` that capture would refuse or that could not be
+    /// source, an `exclude_tables` that capture would refuse or that could not be
     /// checked, or no descriptors at all.
     ///
     /// A partial scan cannot tell whether a misplaced descriptor is a harmless
@@ -725,6 +747,13 @@ impl Preflight {
                         {
                             write_table_exclusion(&mut out, check);
                         }
+                    }
+                    for (entry_id, key) in &directory.unknown_entry_keys {
+                        let _ = writeln!(
+                            out,
+                            "  WARNING {entry_id}: unknown key {key:?} is ignored by capture; \
+                             check its spelling"
+                        );
                     }
                     for (entry_id, exclusion) in &plan.excluded {
                         let reason = exclusion
@@ -792,8 +821,13 @@ impl Preflight {
         );
         let _ = writeln!(
             out,
-            "excludeTables refused     : {}",
+            "exclude_tables refused    : {}",
             counts.refused_table_exclusions
+        );
+        let _ = writeln!(
+            out,
+            "unknown entry keys        : {}",
+            counts.unknown_entry_keys
         );
         let _ = writeln!(out);
 
@@ -822,11 +856,19 @@ impl Preflight {
         if counts.refused_table_exclusions > 0 {
             let _ = writeln!(
                 out,
-                "ENTRY NOT CAPTURED: a page-db entry's excludeTables cannot be emptied (or its\n  \
+                "ENTRY NOT CAPTURED: a page-db entry's exclude_tables cannot be emptied (or its\n  \
                  database could not be read to check). Capture skips that entry alone, names the\n  \
                  refusal in the generation's skips on backup.status, and carries its last good\n  \
                  copy forward unchanged (none if it was never captured). Fix the database or the\n  \
-                 excludeTables list as the refusal says."
+                 exclude_tables list as the refusal says."
+            );
+        }
+        if counts.unknown_entry_keys > 0 {
+            let _ = writeln!(
+                out,
+                "UNKNOWN ENTRY KEYS: each WARNING above names a key this build does not know.\n  \
+                 Capture ignores it, so a misspelled key silently does nothing: a misspelled\n  \
+                 exclude_tables backs every table up. Correct or remove each one."
             );
         }
         if counts.fleet_fatal > 0 {
@@ -1132,7 +1174,7 @@ mod tests {
         connection
     }
 
-    /// The pre-flight reads each page-db entry's excludeTables against the
+    /// The pre-flight reads each page-db entry's exclude_tables against the
     /// live file: a plan lists every b-tree capture would empty (indexes
     /// found from the schema) and the trigger warnings; a refusal reports the
     /// entry as not captured and fails the check. The file is not written.
@@ -1161,8 +1203,8 @@ mod tests {
         std::fs::write(
             module_dir.join(DESCRIPTOR_FILENAME),
             r#"{"schema_version":1,"module_id":"owner","entries":[
-                {"entry_id":"owner/planned","class":"portable","mechanism":"page-db","path":"planned.db","writer_interaction":"read-transaction-live","excludeTables":["log"]},
-                {"entry_id":"owner/refused","class":"portable","mechanism":"page-db","path":"refused.db","writer_interaction":"read-transaction-live","excludeTables":["parent"]}
+                {"entry_id":"owner/planned","class":"portable","mechanism":"page-db","path":"planned.db","writer_interaction":"read-transaction-live","exclude_tables":["log"]},
+                {"entry_id":"owner/refused","class":"portable","mechanism":"page-db","path":"refused.db","writer_interaction":"read-transaction-live","exclude_tables":["parent"]}
             ]}"#,
         )
         .unwrap();
@@ -1172,7 +1214,7 @@ mod tests {
         assert_eq!(preflight.counts().refused_table_exclusions, 1, "{report}");
         assert_eq!(preflight.exit_code(), 1, "{report}");
         assert!(
-            report.contains("excludeTables [log]: 3 b-trees,"),
+            report.contains("exclude_tables [log]: 3 b-trees,"),
             "the table, its explicit index and its UNIQUE autoindex: {report}"
         );
         for tree in [
@@ -1188,18 +1230,51 @@ mod tests {
         );
         assert!(
             report.contains(
-                "excludeTables [parent]: REFUSED, entry not captured; last good copy carried \
+                "exclude_tables [parent]: REFUSED, entry not captured; last good copy carried \
                  forward: table \"child\" has a foreign key into excluded table \"parent\""
             ),
             "{report}"
         );
-        assert!(report.contains("excludeTables refused     : 1"), "{report}");
+        assert!(report.contains("exclude_tables refused    : 1"), "{report}");
         assert_eq!(
             std::fs::read(module_dir.join("planned.db-wal")).unwrap(),
             before,
             "the check only reads"
         );
         drop((planned, refused));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A key capture does not know is ignored by capture, so the pre-flight
+    /// names it, entry by entry. A warning, not a failure: the descriptor
+    /// still plans and the check can still pass.
+    #[test]
+    fn unknown_entry_keys_are_warned_about_by_name() {
+        let root = tempdir();
+        let module_dir = root.join("owner");
+        std::fs::create_dir_all(module_dir.join("tree")).unwrap();
+        std::fs::write(
+            module_dir.join(DESCRIPTOR_FILENAME),
+            r#"{"schema_version":1,"module_id":"owner","entries":[
+                {"entry_id":"owner/tree","class":"portable","mechanism":"filetree","path":"tree","excludeTables":["log"]},
+                {"entry_id":"owner/clean","class":"portable","mechanism":"filetree","path":"tree"}
+            ]}"#,
+        )
+        .unwrap();
+        let preflight = preflight_with_config_home(&root, ScanCoverage::WholeFleet, None).unwrap();
+        let report = preflight.report();
+        assert_eq!(preflight.counts().unknown_entry_keys, 1, "{report}");
+        assert_eq!(preflight.exit_code(), 0, "{report}");
+        assert!(
+            report.contains(
+                "WARNING owner/tree: unknown key \"excludeTables\" is ignored by capture; \
+                 check its spelling"
+            ),
+            "{report}"
+        );
+        assert!(!report.contains("WARNING owner/clean"), "{report}");
+        assert!(report.contains("unknown entry keys        : 1"), "{report}");
+        assert!(report.contains("UNKNOWN ENTRY KEYS"), "{report}");
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -6599,3 +6599,17 @@ command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::pagedb_excluded_tables_upload_only_kept_churn_and_restore_empty_from_the_cloud"]
 expect_message = "pages for the excluded-table churn were uploaded"
+
+[[control]]
+id = "refused-table-exclusion-degrades-health"
+guards = "A page-db entry skipped because its exclude_tables could not be emptied degrades health and names the entry and the refusal until a generation captures it again"
+file = "engram-module/src/main.rs"
+old = "                        refused_table_exclusions(skips),"
+new = "                        Vec::new(), // NON-VACUITY BREAK"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::a_refused_table_exclusion_degrades_health_by_name_until_captured_again"]
+expect_message = "a refused exclusion must degrade health"

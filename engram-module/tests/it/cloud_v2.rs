@@ -7949,7 +7949,7 @@ fn device_streams_bad_entries_callers_and_offline_real_worker() {
     });
 }
 
-/// The tables the excluded-table fixture's entry declares in `excludeTables`.
+/// The tables the excluded-table fixture's entry declares in `exclude_tables`.
 const EXCLUDED_TABLES: [&str; 2] = ["log", "seen"];
 
 /// A WAL page-db source with automatic checkpoints off, so captures read most
@@ -8066,7 +8066,7 @@ fn integrity(db: &rusqlite::Connection) -> Vec<String> {
     rows
 }
 
-/// A module declares `excludeTables` on its page-db entry, end to end through
+/// A module declares `exclude_tables` on its page-db entry, end to end through
 /// a real Worker. Generation 1 publishes the database with the excluded
 /// tables emptied. Generation 2 follows heavy churn in the excluded tables
 /// (and an index added to one of them) and light churn in the kept table: the
@@ -8127,7 +8127,7 @@ fn pagedb_excluded_tables_upload_only_kept_churn_and_restore_empty_from_the_clou
         std::fs::write(
             &descriptor,
             r#"{"schema_version":1,"module_id":"xt","entries":[
-                {"entry_id":"xt/pages","class":"portable","mechanism":"page-db","path":"pages.db","writer_interaction":"read-transaction-live","excludeTables":["log","seen"]},
+                {"entry_id":"xt/pages","class":"portable","mechanism":"page-db","path":"pages.db","writer_interaction":"read-transaction-live","exclude_tables":["log","seen"]},
                 {"entry_id":"xt/file","class":"portable","mechanism":"filetree","path":"tree"}
             ]}"#,
         )

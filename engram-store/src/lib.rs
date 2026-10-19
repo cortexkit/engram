@@ -1701,7 +1701,7 @@ pub enum GenerationCaptureSkipCause {
     /// entry was not captured; the row says whether its last good copy from
     /// an earlier generation was carried forward in its place.
     PortableSourceAbsent,
-    /// A PageDb entry's `excludeTables` could not be emptied in the captured
+    /// A PageDb entry's `exclude_tables` could not be emptied in the captured
     /// snapshot (for example, a kept table has a foreign key into an excluded
     /// one). The entry was not captured; the row names the refusal and says
     /// whether its last good copy was carried forward in its place.

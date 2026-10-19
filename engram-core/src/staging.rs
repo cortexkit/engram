@@ -285,11 +285,11 @@ pub struct PageDbStatus {
 }
 
 /// What table exclusion did for one PageDb capture whose entry declares
-/// `excludeTables`: the b-trees it emptied in the backed-up image, and the
+/// `exclude_tables`: the b-trees it emptied in the backed-up image, and the
 /// triggers that cross between excluded and kept tables.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PageDbExclusionStatus {
-    /// The table names the catalog entry's `excludeTables` lists, spelled as
+    /// The table names the catalog entry's `exclude_tables` lists, spelled as
     /// the descriptor spells them (`trees` holds what they resolved to).
     pub tables: Vec<String>,
     /// Every b-tree emptied: each table and every index on it, resolved from
@@ -521,7 +521,7 @@ pub struct Journal {
     #[serde(default)]
     pub page_db: BTreeMap<String, PageDbStatus>,
     /// What table exclusion did, per PageDb entry that declares
-    /// `excludeTables`. Absent in journals written before table exclusion.
+    /// `exclude_tables`. Absent in journals written before table exclusion.
     #[serde(default)]
     pub page_db_exclusions: BTreeMap<String, PageDbExclusionStatus>,
     /// What packing did for each filetree entry. Absent in journals written
@@ -619,7 +619,7 @@ pub enum CaptureSkipCause {
     WorkspaceUnreadable,
     WorkspaceSymlink,
     WorkspaceInvalidName,
-    /// A PageDb entry's `excludeTables` could not be masked in the captured
+    /// A PageDb entry's `exclude_tables` could not be masked in the captured
     /// snapshot (a kept table's foreign key into an excluded one, a virtual,
     /// internal or unknown table, auto_vacuum, reserved page bytes in use, or
     /// b-trees that do not add up). The entry was not captured, rather than
@@ -790,7 +790,7 @@ impl<'a> CaptureRoots<'a> {
         Ok(absent)
     }
 
-    /// Every PageDb entry that declares `excludeTables`, checked against its
+    /// Every PageDb entry that declares `exclude_tables`, checked against its
     /// live database read-only exactly as capture will mask it: the plan from
     /// the database's current schema and a walk of every b-tree it would
     /// empty. Entries whose source is absent are left out (the absence is its
@@ -1482,7 +1482,7 @@ impl Staging<'_> {
                             refusal,
                         }) => {
                             let reason = format!(
-                                "page-db entry not captured: excludeTables [{}] cannot be \
+                                "page-db entry not captured: exclude_tables [{}] cannot be \
                                  emptied in this snapshot: {refusal}",
                                 tables.join(", ")
                             );

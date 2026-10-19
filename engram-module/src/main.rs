@@ -1242,6 +1242,11 @@ struct HealthSnapshot {
     /// Portable entries (id, reason) the newest generation did not capture
     /// because their source was absent. Any entry degrades health.
     absent_sources: Vec<(String, String)>,
+    /// Page-db entries (id, reason) the newest generation did not capture
+    /// because their `exclude_tables` could not be emptied in the snapshot;
+    /// their last good copy stands in, so new writes are not backed up. Any
+    /// entry degrades health.
+    refused_exclusions: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -1293,9 +1298,42 @@ fn absent_portable_sources_json(row: Option<&engram_store::GenerationRow>) -> se
 
 /// (entry id, reason) for every skip that records an absent portable source.
 fn absent_portable_sources(skips: &[engram_store::GenerationCaptureSkip]) -> Vec<(String, String)> {
+    skips_with_cause(
+        skips,
+        engram_store::GenerationCaptureSkipCause::PortableSourceAbsent,
+    )
+}
+
+/// The newest generation's `page_db_exclusion_refused` skips as
+/// `[{entryId, reason}]`, or null when the generation records no skips.
+fn refused_table_exclusions_json(row: Option<&engram_store::GenerationRow>) -> serde_json::Value {
+    match row.and_then(|row| row.capture_skips.as_ref()) {
+        None => serde_json::Value::Null,
+        Some(skips) => json!(refused_table_exclusions(skips)
+            .into_iter()
+            .map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason}))
+            .collect::<Vec<_>>()),
+    }
+}
+
+/// (entry id, reason) for every skip that records a page-db entry whose
+/// `exclude_tables` could not be emptied in the captured snapshot.
+fn refused_table_exclusions(
+    skips: &[engram_store::GenerationCaptureSkip],
+) -> Vec<(String, String)> {
+    skips_with_cause(
+        skips,
+        engram_store::GenerationCaptureSkipCause::PageDbExclusionRefused,
+    )
+}
+
+fn skips_with_cause(
+    skips: &[engram_store::GenerationCaptureSkip],
+    cause: engram_store::GenerationCaptureSkipCause,
+) -> Vec<(String, String)> {
     skips
         .iter()
-        .filter(|skip| skip.cause == engram_store::GenerationCaptureSkipCause::PortableSourceAbsent)
+        .filter(|skip| skip.cause == cause)
         .map(|skip| (skip.entry_id.clone(), skip.reason.clone()))
         .collect()
 }
@@ -1972,7 +2010,7 @@ fn cap_escalation_json(
 /// instead of their leftover deleted bytes, and how long that hold lasted. A
 /// module owner asks these to judge what a capture costs their database.
 ///
-/// For an entry with `excludeTables` it also names the excluded tables, how
+/// For an entry with `exclude_tables` it also names the excluded tables, how
 /// many b-trees and pages were emptied, and every trigger that writes across
 /// the exclusion boundary, so the owner sees what a restore will need.
 fn page_db_capture_log_line(
@@ -2009,7 +2047,9 @@ fn page_db_capture_log_line(
 }
 
 /// The `excludeTables` block of one PageDb entry in `backup.run` and
-/// `backup.status`; null for an entry that declares none.
+/// `backup.status` (camelCase like every key on those surfaces; the catalog
+/// key it reports on is `exclude_tables`); null for an entry that declares
+/// none.
 fn page_db_exclusion_json(
     exclusion: Option<&engram_core::staging::PageDbExclusionStatus>,
 ) -> serde_json::Value {
@@ -3564,6 +3604,21 @@ impl EngramState {
                     .join("; ")
             )
         };
+        // A refused table exclusion means that entry's last good copy stands
+        // in for it: its new writes are not backed up until the database or
+        // its exclude_tables list is fixed, so it degrades health by name.
+        let exclusion_detail = if snap.refused_exclusions.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " exclusions=REFUSED ({})",
+                snap.refused_exclusions
+                    .iter()
+                    .map(|(entry_id, reason)| format!("{entry_id}: {reason}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
         let readiness_refusal = self
             .readiness_refusal
             .read()
@@ -3578,6 +3633,7 @@ impl EngramState {
             && snap.session_history_errors.is_empty()
             && snap.descriptor_rejections.is_empty()
             && snap.absent_sources.is_empty()
+            && snap.refused_exclusions.is_empty()
             && readiness_refusal.is_none()
         {
             HealthStatus::Ok
@@ -3651,7 +3707,7 @@ impl EngramState {
             .map(|refusal| format!("readiness_refused: {refusal}; "))
             .unwrap_or_default();
         let detail = format!(
-            "{readiness_detail}enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}{descriptor_detail}{absent_detail}",
+            "{readiness_detail}enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}{descriptor_detail}{absent_detail}{exclusion_detail}",
             snap.staged,
             last_published,
             if snap.cloud_configured { "yes" } else { "no" },
@@ -3670,6 +3726,7 @@ impl EngramState {
             "keystoreError": snap.keystore_error,
             "descriptorRejections": snap.descriptor_rejections.iter().map(|(module_id, reason)| json!({"module": module_id, "reason": reason})).collect::<Vec<_>>(),
             "absentPortableSources": snap.absent_sources.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
+            "refusedTableExclusions": snap.refused_exclusions.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
             "sessionHistoryErrors": snap.session_history_errors.iter().map(|(session, message)| json!({"sessionRef":hex16(session),"code":session_writer_stop_code(message),"message":message})).collect::<Vec<_>>(),
             "capturesRunning": captures_running,
             "stagedUnpublished": snap.staged_unpublished,
@@ -4040,21 +4097,32 @@ impl EngramState {
         };
         // A failed read keeps the previous list: an empty one would read as
         // "every portable source is present".
-        let absent_sources = match self.store.as_ref().map(|store| store.generation(None)) {
-            None | Some(Ok(None)) => Vec::new(),
-            Some(Ok(Some(row))) => row
-                .capture_skips
-                .as_deref()
-                .map(absent_portable_sources)
-                .unwrap_or_default(),
-            Some(Err(error)) => {
-                eprintln!("engram: health refresh kept prior absent sources: {error}");
-                self.health_cache
-                    .read()
-                    .map(|previous| previous.absent_sources.clone())
-                    .unwrap_or_default()
-            }
-        };
+        let (absent_sources, refused_exclusions) =
+            match self.store.as_ref().map(|store| store.generation(None)) {
+                None | Some(Ok(None)) => (Vec::new(), Vec::new()),
+                Some(Ok(Some(row))) => {
+                    let skips = row.capture_skips.as_deref().unwrap_or_default();
+                    (
+                        absent_portable_sources(skips),
+                        refused_table_exclusions(skips),
+                    )
+                }
+                Some(Err(error)) => {
+                    eprintln!(
+                        "engram: health refresh kept prior absent sources and refused \
+                         exclusions: {error}"
+                    );
+                    self.health_cache
+                        .read()
+                        .map(|previous| {
+                            (
+                                previous.absent_sources.clone(),
+                                previous.refused_exclusions.clone(),
+                            )
+                        })
+                        .unwrap_or_default()
+                }
+            };
         let snapshot = HealthSnapshot {
             last_journal,
             session_history_errors: self.session_history_errors(),
@@ -4078,6 +4146,7 @@ impl EngramState {
             last_verify_run,
             descriptor_rejections,
             absent_sources,
+            refused_exclusions,
         };
         install_health_refresh(&self.health_cache, prior_publish, snapshot);
     }
@@ -4986,7 +5055,7 @@ impl EngramState {
             }
         }
 
-        json!({
+        let mut status = json!({
             // Null, not false, when the keystore could not be read: whether
             // this device is enrolled is then unknown, and `keystoreError`
             // says why.
@@ -5084,7 +5153,15 @@ impl EngramState {
                     Some(_) => "nothing_to_publish",
                 },
             },
-        })
+        });
+        // Page-db entries the newest generation did not capture because their
+        // exclude_tables could not be emptied, each with the refusal and
+        // whether its last good copy was carried forward. Empty once a
+        // generation captures them; null as for absentPortableSources. Added
+        // after the literal above, which is at serde_json's macro recursion
+        // limit.
+        status["refusedTableExclusions"] = refused_table_exclusions_json(latest_row.as_ref());
+        status
     }
 
     fn retention_set(
@@ -14062,7 +14139,7 @@ impl EngramState {
         ] {
             capture_pass(pass, &mut budgeted, &mut journal)?;
         }
-        // A PageDb entry whose excludeTables could not be emptied in this
+        // A PageDb entry whose exclude_tables could not be emptied in this
         // snapshot was skipped by capture, alone: the rest of the fleet is
         // captured. Its last good copy is carried forward exactly as an absent
         // portable source's is, by entry id from the generation this one builds
@@ -28380,7 +28457,7 @@ mod tests {
             module_dir.join("engram-catalog.json"),
             format!(
                 r#"{{"schema_version":1,"module_id":"{module_id}","entries":[
-                    {{"entry_id":"{module_id}/store","class":"portable","mechanism":"page-db","path":"store.db","writer_interaction":"read-transaction-live","excludeTables":["log"]}}
+                    {{"entry_id":"{module_id}/store","class":"portable","mechanism":"page-db","path":"store.db","writer_interaction":"read-transaction-live","exclude_tables":["log"]}}
                 ]}}"#
             ),
         )
@@ -28388,7 +28465,7 @@ mod tests {
         connection
     }
 
-    /// A page-db entry whose excludeTables the snapshot cannot honour (a kept
+    /// A page-db entry whose exclude_tables the snapshot cannot honour (a kept
     /// table gained a foreign key into the excluded one) is skipped alone, with
     /// a named cause and reason, while the rest of the fleet is captured; its
     /// last good copy is carried forward object for object.
@@ -28452,13 +28529,80 @@ mod tests {
         let reason = skips[0]["reason"].as_str().unwrap();
         assert!(
             reason.contains(
-                "excludeTables [log] cannot be emptied in this snapshot: table \"pinned\" has a \
+                "exclude_tables [log] cannot be emptied in this snapshot: table \"pinned\" has a \
                  foreign key into excluded table \"log\""
             ) && reason.contains(&format!(
                 "last good copy carried unchanged from generation {}",
                 first["generation"]
             )),
             "{reason}"
+        );
+
+        drop(beta);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// A refused table exclusion leaves the entry's last good copy standing
+    /// in for it, so its new writes are not backed up: health degrades and
+    /// names the entry and the refusal until a generation captures it again.
+    #[test]
+    fn a_refused_table_exclusion_degrades_health_by_name_until_captured_again() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let beta = write_fleet_excluding_page_db_module(&data_home, "beta");
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("healthy capture");
+        state.refresh_health_cache();
+        let (_, detail, metrics) = state.health_report();
+        assert!(!detail.contains("exclusions=REFUSED"), "{detail}");
+        assert_eq!(metrics["refusedTableExclusions"], json!([]));
+
+        beta.execute_batch(
+            "CREATE TABLE pinned(id INTEGER PRIMARY KEY, log_id INTEGER REFERENCES log(id));",
+        )
+        .unwrap();
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("a refused exclusion does not stop the fleet");
+        state.refresh_health_cache();
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(
+            health,
+            HealthStatus::Degraded,
+            "a refused exclusion must degrade health: {detail}"
+        );
+        assert!(
+            detail.contains(
+                "exclusions=REFUSED (beta/store: page-db entry not captured: exclude_tables \
+                 [log] cannot be emptied in this snapshot: table \"pinned\" has a foreign key \
+                 into excluded table \"log\""
+            ),
+            "health must name the refused exclusion: {detail}"
+        );
+        assert_eq!(
+            metrics["refusedTableExclusions"][0]["entryId"],
+            json!("beta/store")
+        );
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["refusedTableExclusions"][0]["entryId"],
+            json!("beta/store"),
+            "{status}"
+        );
+
+        beta.execute_batch("DROP TABLE pinned;").unwrap();
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("the fixed entry captures again");
+        state.refresh_health_cache();
+        let (_, detail, metrics) = state.health_report();
+        assert!(!detail.contains("exclusions=REFUSED"), "{detail}");
+        assert_eq!(metrics["refusedTableExclusions"], json!([]));
+        assert_eq!(
+            state.status(&json!({}))["refusedTableExclusions"],
+            json!([])
         );
 
         drop(beta);
