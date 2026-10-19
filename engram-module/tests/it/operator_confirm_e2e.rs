@@ -117,6 +117,7 @@ fn snapshot(daemon: &TestDaemon) -> Snapshot {
 #[derive(Clone, Copy)]
 enum Setup {
     Empty,
+    Retirement,
     PendingRecovery,
     Enrolled,
     PurgedEnrollment,
@@ -130,7 +131,7 @@ enum Setup {
 impl Setup {
     fn approvals(self) -> usize {
         match self {
-            Self::Empty | Self::Transfer | Self::Session => 0,
+            Self::Empty | Self::Retirement | Self::Transfer | Self::Session => 0,
             Self::PendingRecovery => 1,
             _ => 2,
         }
@@ -159,6 +160,19 @@ async fn setup(
     } else {
         None
     };
+    if matches!(kind, Setup::Retirement) {
+        // Retirement repair only accepts allocated identities. Reserve the
+        // claimed range so a missing approval would actually write a tombstone.
+        let db = rusqlite::Connection::open(home(daemon).join("store.db")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE generation_seq_watermark SET reserved_through=9 WHERE id=1",
+                []
+            )
+            .unwrap(),
+            1
+        );
+    }
     if matches!(kind, Setup::PurgedEnrollment) {
         let path = home(daemon).join("keystore.json");
         let mut keystore: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -438,7 +452,7 @@ decline_case!(
 decline_case!(
     decline_retirement_backfill_preserves_store_and_disk,
     "engram.generation_retirement_backfill",
-    Empty
+    Retirement
 );
 decline_case!(
     decline_restore_run_preserves_store_and_disk,
