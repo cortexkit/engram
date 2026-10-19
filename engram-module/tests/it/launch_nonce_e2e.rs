@@ -163,6 +163,9 @@ fn registered_nonce_source(daemon: &TestDaemon) -> Option<LaunchNonceSource> {
 /// its provenance says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reserved_module_registers_with_only_the_descriptor() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     warm_the_binary().await;
     let handle = SupervisorHandle::new();
@@ -182,6 +185,9 @@ async fn a_reserved_module_registers_with_only_the_descriptor() {
 /// `fd` assertion above from passing on a constant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_the_descriptor_the_module_uses_the_environment_copy_and_says_so() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     warm_the_binary().await;
     let handle = SupervisorHandle::new();
@@ -201,6 +207,9 @@ async fn without_the_descriptor_the_module_uses_the_environment_copy_and_says_so
 /// everything through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reserved_module_without_any_nonce_is_refused() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     warm_the_binary().await;
     let handle = SupervisorHandle::new();
@@ -237,6 +246,9 @@ async fn a_reserved_module_without_any_nonce_is_refused() {
 /// register. The test checks that it exits instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_descriptor_naming_the_wrong_pipe_is_a_startup_error() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     warm_the_binary().await;
     let daemon = start_daemon().await;
@@ -559,6 +571,9 @@ fn write_quiesce_required_catalog(daemon: &TestDaemon) -> (std::path::PathBuf, s
 /// nonce on the owner route as well as on HELLO.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owner_call_is_attested_as_engram_with_only_the_descriptor() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     warm_the_binary().await;
     let handle = SupervisorHandle::new();
@@ -651,6 +666,9 @@ async fn an_owner_call_is_attested_as_engram_with_only_the_descriptor() {
 /// place the daemon checks it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_any_nonce_engram_never_reaches_the_owner() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     warm_the_binary().await;
     let handle = SupervisorHandle::new();
@@ -689,6 +707,9 @@ async fn without_any_nonce_engram_never_reaches_the_owner() {
 /// launch nonce, so Entorhinal sees a verified module, not a claimed name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repo_enumeration_is_fresh_and_attested_as_reserved_engram() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     warm_the_binary().await;
     let handle = SupervisorHandle::new();

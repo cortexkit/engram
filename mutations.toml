@@ -6558,3 +6558,228 @@ target = "--example pagedb_dead_pages"
 select = "expected"
 expect_red = ["tests::retention_chain_costs_match_hand_computed_supersession_ages"]
 expect_message = "old dead version must force its slab to be repacked"
+
+# Each operator-confirm control removes exactly one effect's approval boundary.
+[[control]]
+id = "operator-confirm-enroll"
+guards = "Issuing or redisplaying a recovery code requires operator approval"
+file = "engram-module/src/approval.rs"
+old = "        ENROLL_OP => {"
+new = '        "removed.operator.gate.enroll" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_enroll_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-recover"
+guards = "Account recovery and key replacement require operator approval"
+file = "engram-module/src/approval.rs"
+old = "        RECOVER_OP => {"
+new = '        "removed.operator.gate.recover" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_recover_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-recovery-confirm"
+guards = "Recovery confirmation cannot reuse the approval that displayed the code"
+file = "engram-module/src/approval.rs"
+old = "        RECOVERY_CONFIRM_OP => {"
+new = '        "removed.operator.gate.recovery_confirm" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_recovery_confirm_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-enroll-approve"
+guards = "Transferring keys to a new roster member requires operator approval"
+file = "engram-module/src/approval.rs"
+old = "        ENROLL_APPROVE_OP => {"
+new = '        "removed.operator.gate.enroll_approve" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_enroll_approve_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-enroll-complete"
+guards = "Installing transferred account keys requires operator approval"
+file = "engram-module/src/approval.rs"
+old = "        ENROLL_COMPLETE_OP => {"
+new = '        "removed.operator.gate.enroll_complete" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_enroll_complete_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-revoke"
+guards = "Revoking a device and replacing its recovery code require operator approval"
+file = "engram-module/src/approval.rs"
+old = "        REVOKE_OP => {"
+new = '        "removed.operator.gate.revoke" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_revoke_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-purge"
+guards = "Permanent cloud backup deletion requires operator approval on every call"
+file = "engram-module/src/approval.rs"
+old = "        PURGE_OP => {"
+new = '        "removed.operator.gate.purge" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_purge_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-unenroll"
+guards = "Deleting local enrollment, keys and staged backups requires operator approval"
+file = "engram-module/src/approval.rs"
+old = "        UNENROLL_OP => {"
+new = '        "removed.operator.gate.unenroll" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_unenroll_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-retention-set"
+guards = "Every retention policy set requires approval, including idempotent retries"
+file = "engram-module/src/approval.rs"
+old = "        RETENTION_SET_OP => {"
+new = '        "removed.operator.gate.retention_set" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_retention_set_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-quota-set"
+guards = "Changing the storage ceiling requires operator approval"
+file = "engram-module/src/approval.rs"
+old = "        QUOTA_SET_OP => {"
+new = '        "removed.operator.gate.quota_set" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_quota_set_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-export-generation"
+guards = "Exporting private account keys to a requested directory requires approval"
+file = "engram-module/src/approval.rs"
+old = "        EXPORT_GENERATION_OP => {"
+new = '        "removed.operator.gate.export_generation" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_export_generation_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-retirement-backfill"
+guards = "Operator-attested retirement history replacement requires presence"
+file = "engram-module/src/approval.rs"
+old = "        GENERATION_RETIREMENT_BACKFILL_OP => {"
+new = '        "removed.operator.gate.retirement_backfill" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_retirement_backfill_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-restore-run"
+guards = "Restoring over target data and disposing of undo data require approval"
+file = "engram-module/src/approval.rs"
+old = "        RESTORE_RUN_OP => {"
+new = '        "removed.operator.gate.restore_run" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_restore_run_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-restore-unit"
+guards = "Replacing configured owners' data through unit restore requires approval"
+file = "engram-module/src/approval.rs"
+old = "        RESTORE_UNIT_OP => {"
+new = '        "removed.operator.gate.restore_unit" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_restore_unit_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-force-take"
+guards = "Forcibly replacing a session writer requires approval"
+file = "engram-module/src/approval.rs"
+old = "        SESSION_FORCE_TAKE_OP => {"
+new = '        "removed.operator.gate.force_take" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_force_take_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-park-repair"
+guards = "Operator abandonment or retry of a parked writer requires approval"
+file = "engram-module/src/approval.rs"
+old = "        SESSION_PARK_REPAIR_OP => {"
+new = '        "removed.operator.gate.park_repair" => { // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_park_repair_preserves_store_and_disk"]
+expect_message = "operator_declined"
+
+[[control]]
+id = "operator-confirm-no-cached-approval"
+guards = "One approval never authorizes a second call, even identical code redisplay"
+file = "engram-module/src/operator_confirm.rs"
+old = "        if !self.supported {"
+new = '''        // NON-VACUITY BREAK: reuse a prior call's approval.
+        static APPROVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if APPROVED.swap(true, std::sync::atomic::Ordering::SeqCst) { return Ok(()); }
+        if !self.supported {'''
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::approval_is_never_cached_even_for_recovery_code_redisplay"]
+expect_message = "had no scripted prompt_shown event"

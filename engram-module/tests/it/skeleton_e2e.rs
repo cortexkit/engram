@@ -33,6 +33,9 @@ use support::*;
 /// backup.status answers the honest not-enrolled shape.
 #[tokio::test]
 async fn skeleton_round_trips_backup_status_over_the_wire() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let (_daemon, _module, mut consumer, route_channel) = open_engram_route().await;
 
@@ -60,6 +63,9 @@ async fn skeleton_round_trips_backup_status_over_the_wire() {
 /// enrollment does not exist; unknown methods are named.
 #[tokio::test]
 async fn skeleton_mutates_refuse_and_unknown_method_names_itself() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let (_daemon, _module, mut consumer, route_channel) = open_engram_route().await;
 
@@ -114,6 +120,9 @@ async fn skeleton_mutates_refuse_and_unknown_method_names_itself() {
 /// backup.run (device_seq advances).
 #[tokio::test]
 async fn enroll_and_backup_over_the_wire() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let (daemon, _module, mut consumer, route_channel) = open_engram_route_with_storage().await;
 
@@ -427,6 +436,9 @@ async fn enroll_and_backup_over_the_wire() {
 /// accidental over-fetch fail, while the selected entry still restores.
 #[tokio::test]
 async fn selective_restore_filters_entries_and_fails_closed() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
 
@@ -626,6 +638,9 @@ async fn selective_restore_filters_entries_and_fails_closed() {
 #[tokio::test]
 #[ignore]
 async fn live_cloud_backup_publishes() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let Ok(worker_url) = std::env::var("ENGRAM_WORKER_URL") else {
         panic!("set ENGRAM_WORKER_URL");
     };
@@ -905,6 +920,9 @@ fn mint_fixture_jwt(seed: &[u8; 32], sub: &str) -> String {
 /// passed.
 #[tokio::test]
 async fn verify_catches_corruption() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
 
@@ -1021,6 +1039,9 @@ async fn verify_catches_corruption() {
 /// discovered module's tree back byte-identical.
 #[tokio::test]
 async fn fleet_discovery_backup() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
 
@@ -1185,6 +1206,9 @@ async fn fleet_discovery_backup() {
 /// health reads degraded and names the module and the parse error.
 #[tokio::test]
 async fn a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_capturing() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
 
@@ -1413,6 +1437,9 @@ async fn a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_ca
 /// not measure a machine's speed.
 #[tokio::test]
 async fn health_probe_answers_while_a_wire_publish_is_in_flight() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
 
@@ -1655,6 +1682,9 @@ async fn agent_refusal(
 }
 #[tokio::test]
 async fn agent_sync_direct_and_unbound_callers_get_expected_refusals() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let (daemon, _module, mut management, route) = open_engram_route_with_storage().await;
     let enrolled = agent_rpc(

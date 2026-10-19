@@ -43,7 +43,7 @@ getrandom = { version = "0.2", features = ["js"] }
 # them.
 subc-protocol = "0.29.4"
 subc-transport = "0.10.0"
-subc-daemon = "=0.35.0"
+subc-daemon = "=0.36.14"
 # The module reads its launch nonce through this crate's accessor, which
 # takes the descriptor the daemon hands over and caches it for the process.
 subc-os = "0.1.4"

@@ -122,6 +122,9 @@ fn fixed_hex<const N: usize>(value: &str) -> [u8; N] {
 
 #[test]
 fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -741,18 +744,27 @@ fn pagedb_second_capture_patches_the_published_head(trial: HeadMapTrial) {
 
 #[test]
 fn pagedb_capture_patches_the_head_map_cached_by_the_last_publish() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     pagedb_second_capture_patches_the_published_head(HeadMapTrial::CachedAfterPublish);
 }
 
 #[test]
 fn pagedb_capture_patches_a_head_map_rebuilt_from_cloud_map_objects() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     pagedb_second_capture_patches_the_published_head(HeadMapTrial::RebuiltFromCloud);
 }
 
 #[test]
 fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -1120,6 +1132,9 @@ fn reclamation_rows(
 /// generation 2 from the cloud returns xmod's last good bytes.
 #[test]
 fn carried_entries_of_a_rejected_module_survive_a_real_reclamation_pass() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -1544,6 +1559,9 @@ async fn assert_cloud_restore_of_many_object_fixture(
 /// satisfied by a module that merely reports fewer uploads.
 #[test]
 fn resumed_publish_sends_no_object_from_batches_an_earlier_run_confirmed() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -1684,6 +1702,9 @@ fn resumed_publish_sends_no_object_from_batches_an_earlier_run_confirmed() {
 /// the object loop.
 #[test]
 fn publish_interrupted_inside_a_batch_reuploads_that_whole_batch() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -1873,6 +1894,9 @@ impl PurgedAccountWorker {
 /// deleting the only copy of a device key on a network blip is unrecoverable.
 #[tokio::test]
 async fn purge_reconciles_an_already_absent_account_and_unenroll_then_succeeds() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial_async().await;
     let worker = PurgedAccountWorker::start();
@@ -2167,6 +2191,9 @@ impl VersionOneWorker {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rb2_preflight_refuses_version_one_before_cloud_mutation() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial_async().await;
     let worker = VersionOneWorker::start();
@@ -2223,6 +2250,9 @@ async fn rb2_preflight_refuses_version_one_before_cloud_mutation() {
 /// preflight and fails, if at all, on something later than the version.
 #[tokio::test]
 async fn rb1_export_is_not_gated_by_the_cloud_plane_version_preflight() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial_async().await;
     let worker = VersionOneWorker::start();
@@ -2275,6 +2305,9 @@ async fn rb1_export_is_not_gated_by_the_cloud_plane_version_preflight() {
 /// are different statements about restart safety.
 #[test]
 fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -2480,6 +2513,9 @@ fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
 /// the wire between the module and the real Worker.
 #[test]
 fn a_declaration_larger_than_one_request_publishes_and_restores() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -2619,6 +2655,9 @@ fn log_field(line: &str, name: &str) -> u64 {
 /// R2 checks were counted (`server_r2_calls`).
 #[test]
 fn the_head_commit_log_line_carries_the_workers_phase_totals() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -2756,6 +2795,9 @@ fn packed_fixture_bytes(len: usize, seed: u64) -> Vec<u8> {
 /// cloud alone.
 #[test]
 fn a_packed_filetree_publishes_pins_its_packs_and_restores_from_the_cloud() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -2936,11 +2978,17 @@ fn decode_chain_body(body: &[u8]) -> Vec<Vec<u8>> {
 /// `total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker`.
 #[test]
 fn approving_a_second_device_lands_its_roster_add_on_the_real_worker_chain() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     second_device_enrollment(false);
 }
 
 #[test]
 fn worker_url_only_second_device_enrollment_completes_and_retries_chain_read() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     second_device_enrollment(true);
 }
 
@@ -3418,6 +3466,9 @@ fn device_auth(
 /// Every assertion about the outcome reads the Worker, not the RPC reply.
 #[test]
 fn total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -3673,6 +3724,9 @@ fn tree_files(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<
 /// restored B's generation 1 and reported success.
 #[test]
 fn restore_run_resolves_the_generation_number_against_the_named_device() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     const B_CONTENT: &[u8] = b"device B's own generation 1\n";
     let _serial = serial();
@@ -4134,6 +4188,9 @@ async fn back_up_and_restore_after_rotation(
 /// restores.
 #[test]
 fn revoking_a_lost_device_after_recovery_rotates_the_account_on_the_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -4308,6 +4365,9 @@ fn is_key_rotate_append(request: &ProxiedRequest) -> bool {
 /// The Worker must end in the same state the uninterrupted revocation leaves.
 #[test]
 fn a_revocation_interrupted_after_the_key_rotation_landed_resumes_on_the_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -4497,6 +4557,9 @@ fn with_enrolled_account(
 /// afterwards, so the refusal is the signer check and nothing else.
 #[test]
 fn a_recovery_reset_not_signed_by_the_recovery_authority_is_refused() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     with_enrolled_account([0xE7; 16], |_worker, client, code, _keystore| {
         let account_id = [0xE7; 16];
@@ -4531,6 +4594,9 @@ fn a_recovery_reset_not_signed_by_the_recovery_authority_is_refused() {
 /// the same bytes under the JWT then land.
 #[test]
 fn a_recovery_reset_without_an_account_jwt_is_refused() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     with_enrolled_account([0xE8; 16], |_worker, client, code, _keystore| {
         let account_id = [0xE8; 16];
@@ -4551,6 +4617,9 @@ fn a_recovery_reset_without_an_account_jwt_is_refused() {
 /// the record-type restriction is the only thing that can refuse it here.
 #[test]
 fn the_recovery_path_refuses_every_record_but_a_recovery_reset() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     with_enrolled_account([0xE9; 16], |_worker, client, code, keystore| {
         let account_id = [0xE9; 16];
@@ -4599,6 +4668,9 @@ fn the_recovery_path_refuses_every_record_but_a_recovery_reset() {
 /// records, and `engram.purge` lands a signed `PurgeRequest` and completes.
 #[test]
 fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     use engram_core::control::{LifecycleAct, RecordBody};
     let _serial = serial();
@@ -4786,6 +4858,9 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
 /// safety ceiling (`storage_ceiling_exceeded`); reserving the uploads publishes.
 #[test]
 fn a_mostly_reused_generation_publishes_under_a_quota_its_whole_closure_exceeds() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -4950,6 +5025,9 @@ async fn status_gc(
 /// head refusal and would otherwise hide a module that kept its old head.
 #[test]
 fn a_retention_change_leaves_the_device_at_the_workers_new_control_head() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -5023,6 +5101,9 @@ fn a_retention_change_leaves_the_device_at_the_workers_new_control_head() {
 /// block as unavailable.
 #[test]
 fn a_worker_token_read_recovers_after_the_head_moved_elsewhere() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     use engram_core::control::{LifecycleAct, RecordBody};
     let _serial = serial();
@@ -5113,6 +5194,9 @@ fn a_worker_token_read_recovers_after_the_head_moved_elsewhere() {
 /// worker-token read closes the gap.
 #[test]
 fn a_failed_sync_after_a_landed_retention_change_reports_both_outcomes() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     use engram_core::control::{LifecycleAct, RecordBody};
     let _serial = serial();
@@ -5286,6 +5370,9 @@ fn land_record_behind_the_modules_back(
 /// attempt.
 #[test]
 fn a_sync_interrupted_after_learning_a_new_head_leaves_the_next_sync_able_to_finish() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -5410,6 +5497,9 @@ fn a_sync_interrupted_after_learning_a_new_head_leaves_the_next_sync_able_to_fin
 /// does not hold at or after its sequence number is still refused as rollback.
 #[test]
 fn a_head_saved_ahead_of_its_sequence_number_is_repaired_and_a_rollback_is_still_refused() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -5486,6 +5576,9 @@ fn a_head_saved_ahead_of_its_sequence_number_is_repaired_and_a_rollback_is_still
 
 #[test]
 fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -5646,6 +5739,9 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
 
 #[test]
 fn deliberate_module_assertion_keeps_panic_and_rpc_reply() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -6019,6 +6115,9 @@ fn assert_session_fold_transfer(
 
 #[test]
 fn session_full_wal_64_and_256_mib_fold_transfer_is_delta_bounded_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -6432,6 +6531,9 @@ fn configure_door_cloud(daemon: &support::TestDaemon, url: &str, jwt: &str) {
 
 #[test]
 fn session_door_two_principals_replay_and_cache_from_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -6592,6 +6694,9 @@ async fn stop_supervised_door(
 
 #[test]
 fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -6746,6 +6851,9 @@ fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
 /// service and for a missing cutId must name their cause on the wire.
 #[test]
 fn cut_zero_item_move_two_device_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -7004,6 +7112,9 @@ async fn wait_manifest_attempt(proxy: &RecordingProxy, id: [u8; 16]) {
 
 #[test]
 fn cut_abort_delayed_put_and_lost_receipts_restart_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -7587,6 +7698,9 @@ async fn stream_read(
 /// of its entries and still sees its head.
 #[test]
 fn device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     use engram_core::control::{record_hash, verify_chain, RecordBody};
     use engram_core::device_stream::{StreamAppendRequest, StreamEnvelope};
     let _kdf_slot = support::kdf();
@@ -7787,6 +7901,9 @@ fn device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker
 /// store.
 #[test]
 fn device_streams_bad_entries_callers_and_offline_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     use engram_core::control::RecordBody;
     let _kdf_slot = support::kdf();
     let _serial = serial();

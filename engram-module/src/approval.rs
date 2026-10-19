@@ -250,7 +250,10 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
         RESTORE_RUN_OP => {
             let paths = parse_restore_paths(params)?;
             if paths.as_ref().is_some_and(Vec::is_empty) {
-                return Err(invalid("paths must not be empty"));
+                return Err((
+                    "restore_paths_unmatched".into(),
+                    "requested paths matched no manifest entries: []".into(),
+                ));
             }
             let device = requested_generation_device(params)?
                 .map(|id| hex16(&id))

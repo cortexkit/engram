@@ -1,0 +1,646 @@
+//! Operator confirmation through a real supervised module and scripted daemon.
+
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use subc_protocol::FrameType;
+use tokio::net::TcpStream;
+
+use crate::support::{self, ModuleProcess, TestDaemon};
+
+type Route = (u16, u32);
+
+async fn rpc(stream: &mut TcpStream, route: Route, method: &str, params: Value) -> Value {
+    let frame =
+        support::route_request(stream, route, 100, json!({"method":method,"params":params})).await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "{method}: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    serde_json::from_slice::<Value>(&frame.body).unwrap()["result"].take()
+}
+
+async fn refused(
+    stream: &mut TcpStream,
+    route: Route,
+    method: &str,
+    params: Value,
+    code: &str,
+) -> Value {
+    let frame =
+        support::route_request(stream, route, 101, json!({"method":method,"params":params})).await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Error,
+        "{method} must refuse with {code}"
+    );
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], code, "{method}: {body}");
+    body
+}
+
+async fn fixture(
+    script: &str,
+    limits: Option<subc_daemon::operator_confirm::OperatorLimits>,
+) -> (TestDaemon, ModuleProcess, TcpStream, Route) {
+    let daemon =
+        support::start_daemon_with_operator_script(true, None, None, Some(script), limits).await;
+    support::open_route_on(daemon).await
+}
+
+fn home(daemon: &TestDaemon) -> PathBuf {
+    daemon.temp_dir.join("data/cortexkit/engram")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Snapshot {
+    files: BTreeMap<PathBuf, [u8; 32]>,
+    tables: BTreeMap<String, Vec<String>>,
+}
+
+fn snapshot(daemon: &TestDaemon) -> Snapshot {
+    fn walk(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, [u8; 32]>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, files);
+            } else if !["store.db", "store.db-wal", "store.db-shm"]
+                .iter()
+                .any(|name| path == root.join("data/cortexkit/engram").join(name))
+            {
+                files.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    *blake3::hash(&std::fs::read(&path).unwrap()).as_bytes(),
+                );
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    walk(&daemon.temp_dir, &home(daemon), &mut files);
+    let targets = daemon.temp_dir.join("targets");
+    if targets.exists() {
+        walk(&daemon.temp_dir, &targets, &mut files);
+    }
+    let db = rusqlite::Connection::open_with_flags(
+        home(daemon).join("store.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let names = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").unwrap()
+        .query_map([], |row| row.get::<_,String>(0)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+    let mut tables = BTreeMap::new();
+    for name in names {
+        let query = format!("SELECT * FROM \"{}\"", name.replace('"', "\"\""));
+        let mut statement = db.prepare(&query).unwrap();
+        let columns = statement.column_count();
+        let mut rows = statement
+            .query_map([], |row| {
+                let fields = (0..columns)
+                    .map(|column| row.get_ref(column).map(|value| format!("{value:?}")))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(fields.join("|"))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows.sort();
+        tables.insert(name, rows);
+    }
+    Snapshot { files, tables }
+}
+
+#[derive(Clone, Copy)]
+enum Setup {
+    Empty,
+    PendingRecovery,
+    Enrolled,
+    PurgedEnrollment,
+    Restore,
+    UnitRestore,
+    Transfer,
+    Session,
+    Parked,
+}
+
+impl Setup {
+    fn approvals(self) -> usize {
+        match self {
+            Self::Empty | Self::Transfer | Self::Session => 0,
+            Self::PendingRecovery => 1,
+            _ => 2,
+        }
+    }
+}
+
+async fn setup(
+    daemon: &TestDaemon,
+    stream: &mut TcpStream,
+    route: Route,
+    kind: Setup,
+) -> Option<String> {
+    let code = if kind.approvals() > 0 {
+        let enrolled = rpc(stream, route, "engram.enroll", json!({"localOnly":true})).await;
+        let code = enrolled["recoveryCode"].as_str().unwrap().to_owned();
+        if kind.approvals() == 2 {
+            rpc(
+                stream,
+                route,
+                "engram.recovery_confirm",
+                json!({"code":code}),
+            )
+            .await;
+        }
+        Some(code)
+    } else {
+        None
+    };
+    if matches!(kind, Setup::PurgedEnrollment) {
+        let path = home(daemon).join("keystore.json");
+        let mut keystore: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        keystore["cloud_purged"] = json!(true);
+        std::fs::write(path, serde_json::to_vec(&keystore).unwrap()).unwrap();
+        std::fs::create_dir_all(home(daemon).join("staging/operator-sentinel")).unwrap();
+        std::fs::write(
+            home(daemon).join("staging/operator-sentinel/keep"),
+            b"retained backup bytes",
+        )
+        .unwrap();
+    }
+    if matches!(kind, Setup::Restore | Setup::UnitRestore) {
+        let source = daemon.temp_dir.join("source");
+        std::fs::create_dir_all(source.join("store")).unwrap();
+        std::fs::write(source.join("store/value"), b"historical backup").unwrap();
+        let descriptor = daemon.temp_dir.join("catalog.json");
+        std::fs::write(&descriptor, r#"{"schema_version":1,"module_id":"magic-context","entries":[{"entry_id":"magic-context/store","class":"portable","mechanism":"filetree","path":"store"}]}"#).unwrap();
+        rpc(
+            stream,
+            route,
+            "backup.run",
+            json!({"descriptorPath":descriptor,"sourceRoot":source,"captureOnly":true}),
+        )
+        .await;
+        let target = daemon.temp_dir.join("targets");
+        std::fs::create_dir_all(target.join("magic-context_store")).unwrap();
+        std::fs::write(target.join("magic-context_store/value"), b"live original").unwrap();
+        std::fs::write(
+            target.join("magic-context_store/live-only"),
+            b"not in backup",
+        )
+        .unwrap();
+        if matches!(kind, Setup::UnitRestore) {
+            let config = daemon.temp_dir.join("config/cortexkit/engram.jsonc");
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(config, r#"{"restoreKinds":{"session":[{"module":"magic-context","paths":["magic-context/store"],"source":"magic-context/store"}]}}"#).unwrap();
+        }
+    }
+    if matches!(kind, Setup::Session | Setup::Parked) {
+        rpc(
+            stream,
+            route,
+            "session.register",
+            json!({"sessionRef":"55".repeat(16)}),
+        )
+        .await;
+        if matches!(kind, Setup::Parked) {
+            let db = rusqlite::Connection::open(home(daemon).join("store.db")).unwrap();
+            assert_eq!(
+                db.execute(
+                    "UPDATE lease_state SET state='parked' WHERE session_ref=?1",
+                    [&[0x55u8; 16][..]]
+                )
+                .unwrap(),
+                1
+            );
+        }
+    }
+    code
+}
+
+fn ordinary_params(method: &str, daemon: &TestDaemon, code: Option<&str>) -> Value {
+    let generated = engram_core::wrapper::generate_code(&[7; 16]);
+    let cloud = json!({"workerUrl":"http://127.0.0.1:1","accountJwt":"operator-test-jwt"});
+    let mut params = match method {
+        "engram.enroll" => json!({"localOnly":true}),
+        "engram.recover" => json!({"accountId":"11".repeat(16),"recoveryCode":generated.as_str()}),
+        "engram.recovery_confirm" => json!({"code":code.unwrap()}),
+        "engram.enroll_approve" => {
+            json!({"confirm":true,"challengeId":engram_core::jwt::b64url_encode(&[3;32])})
+        }
+        "engram.revoke" => json!({"confirm":true,"devicePseudonym":"22".repeat(16)}),
+        "engram.purge" => json!({"confirmPhrase":"delete my cloud backups permanently"}),
+        "engram.unenroll" => json!({"confirmPhrase":"delete my local engram enrollment"}),
+        "engram.retention_set" => json!({"keepGenerations":3,"keepDays":7}),
+        "engram.quota_set" => json!({"quotaBytes":4096}),
+        "engram.export_generation" => {
+            json!({"generationSeq":1,"dir":daemon.temp_dir.join("targets/export")})
+        }
+        "engram.generation_retirement_backfill" => {
+            json!({"deviceSeq":9,"pubId":"33".repeat(16),"commitHash":"44".repeat(32),"evidence":"independent ledger","confirm":"BACKFILL RETIRED GENERATION EVIDENCE"})
+        }
+        "restore.run" => {
+            json!({"generation":1,"targetRoot":daemon.temp_dir.join("targets"),"paths":["magic-context/store"],"overwrite":true,"keepBackup":false})
+        }
+        "restore.unit" => {
+            json!({"generation":1,"kind":"session","id":"test","projectRoot":daemon.temp_dir.join("targets")})
+        }
+        "session.force_take" => json!({"sessionRef":"55".repeat(16),"confirm":true}),
+        "session.park_repair" => json!({"sessionRef":"55".repeat(16),"abandon":true}),
+        _ => panic!("no test arguments for {method}"),
+    };
+    if !matches!(
+        method,
+        "engram.enroll"
+            | "engram.unenroll"
+            | "engram.generation_retirement_backfill"
+            | "session.force_take"
+            | "restore.run"
+            | "restore.unit"
+            | "engram.recovery_confirm"
+    ) {
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(cloud.as_object().unwrap().clone());
+    }
+    params
+}
+
+async fn transfer_params(stream: &mut TcpStream, route: Route) -> Value {
+    use engram_core::enrollment::*;
+    let request = rpc(
+        stream,
+        route,
+        "engram.enroll_request",
+        json!({"accountId":"11".repeat(16)}),
+    )
+    .await;
+    let request =
+        engram_core::jwt::b64url_decode(request["requestBlob"].as_str().unwrap()).unwrap();
+    let challenge = build_challenge(&request, [4; 32], [5; 32])
+        .unwrap()
+        .challenge_wire;
+    let transfer = EnrollmentTransfer {
+        account_id: [0x11; 16],
+        keyset_id: [2; 16],
+        bmks: vec![(0, [3; 32])],
+        genesis_wire: vec![4],
+        control_records: vec![vec![4]],
+        last_data_root: vec![5; 32],
+        last_control_root: [6; 32],
+        token_roots: vec![],
+        retired_terminal_roots: vec![],
+    };
+    let approve = seal_approve_blob(&request, &challenge, [5; 32], &transfer).unwrap();
+    json!({"challengeBlob":engram_core::jwt::b64url_encode(&challenge),"approveBlob":engram_core::jwt::b64url_encode(&approve)})
+}
+
+async fn decline_preserves_state(method: &str, kind: Setup) {
+    let script = format!("{}decline\n", "approve\n".repeat(kind.approvals()));
+    let (daemon, _module, mut stream, route) = fixture(&script, None).await;
+    let code = setup(&daemon, &mut stream, route, kind).await;
+    let params = if matches!(kind, Setup::Transfer) {
+        transfer_params(&mut stream, route).await
+    } else {
+        ordinary_params(method, &daemon, code.as_deref())
+    };
+    let before = snapshot(&daemon);
+    let shown = support::prompt_events(&daemon.operator_events).len();
+    assert_eq!(
+        shown,
+        kind.approvals(),
+        "setup approval must come from the scripted provider"
+    );
+    let error = refused(
+        &mut stream,
+        route,
+        method,
+        params.clone(),
+        "operator_declined",
+    )
+    .await;
+    assert_eq!(error["detail"]["daemonCode"], "operator_declined");
+    assert_eq!(
+        snapshot(&daemon),
+        before,
+        "{method}: declined approval changed disk or store state"
+    );
+    let prompts = support::prompt_events(&daemon.operator_events);
+    assert_eq!(
+        prompts.len(),
+        shown + 1,
+        "{method} must show its own scripted prompt"
+    );
+    let text = prompts.last().unwrap()["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("approve a request from engram: "),
+        "{text}"
+    );
+    assert!(text.ends_with("(requested by a local program)"), "{text}");
+    if let Some(code) = code {
+        assert!(
+            !text.contains(&code),
+            "recovery codes must not enter presence prompts"
+        );
+    }
+    match method {
+        "restore.run" => {
+            assert!(text.contains("magic-context/store"));
+            assert!(text.contains(params["targetRoot"].as_str().unwrap()));
+            assert!(text.contains("backup=none"));
+        }
+        "restore.unit" => {
+            assert!(text.contains("session"));
+            assert!(text.contains(params["projectRoot"].as_str().unwrap()));
+        }
+        "engram.retention_set" => {
+            assert!(text.contains("3 generations"));
+            assert!(text.contains("7 days"));
+        }
+        "engram.quota_set" => assert!(text.contains("4096 bytes")),
+        "engram.export_generation" => assert!(text.contains(params["dir"].as_str().unwrap())),
+        _ => {}
+    }
+}
+
+macro_rules! decline_case {
+    ($name:ident, $method:literal, $setup:ident) => {
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $name() {
+            if support::run_as_ckdev_test() {
+                return;
+            }
+            let _kdf_slot = support::kdf();
+            decline_preserves_state($method, Setup::$setup).await;
+        }
+    };
+}
+
+decline_case!(
+    decline_enroll_preserves_store_and_disk,
+    "engram.enroll",
+    Empty
+);
+decline_case!(
+    decline_recover_preserves_store_and_disk,
+    "engram.recover",
+    Empty
+);
+decline_case!(
+    decline_recovery_confirm_preserves_store_and_disk,
+    "engram.recovery_confirm",
+    PendingRecovery
+);
+decline_case!(
+    decline_enroll_approve_preserves_store_and_disk,
+    "engram.enroll_approve",
+    Enrolled
+);
+decline_case!(
+    decline_enroll_complete_preserves_store_and_disk,
+    "engram.enroll_complete",
+    Transfer
+);
+decline_case!(
+    decline_revoke_preserves_store_and_disk,
+    "engram.revoke",
+    Enrolled
+);
+decline_case!(
+    decline_purge_preserves_store_and_disk,
+    "engram.purge",
+    Enrolled
+);
+decline_case!(
+    decline_unenroll_preserves_store_and_disk,
+    "engram.unenroll",
+    PurgedEnrollment
+);
+decline_case!(
+    decline_retention_set_preserves_store_and_disk,
+    "engram.retention_set",
+    Enrolled
+);
+decline_case!(
+    decline_quota_set_preserves_store_and_disk,
+    "engram.quota_set",
+    Enrolled
+);
+decline_case!(
+    decline_export_generation_preserves_store_and_disk,
+    "engram.export_generation",
+    Enrolled
+);
+decline_case!(
+    decline_retirement_backfill_preserves_store_and_disk,
+    "engram.generation_retirement_backfill",
+    Empty
+);
+decline_case!(
+    decline_restore_run_preserves_store_and_disk,
+    "restore.run",
+    Restore
+);
+decline_case!(
+    decline_restore_unit_preserves_store_and_disk,
+    "restore.unit",
+    UnitRestore
+);
+decline_case!(
+    decline_force_take_preserves_store_and_disk,
+    "session.force_take",
+    Session
+);
+decline_case!(
+    decline_park_repair_preserves_store_and_disk,
+    "session.park_repair",
+    Parked
+);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_is_never_cached_even_for_recovery_code_redisplay() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf_slot = support::kdf();
+    let (daemon, _module, mut stream, route) = fixture("approve\napprove\n", None).await;
+    assert!(!home(&daemon).join("keystore.json").exists());
+    let first = rpc(
+        &mut stream,
+        route,
+        "engram.enroll",
+        json!({"localOnly":true}),
+    )
+    .await;
+    assert!(
+        home(&daemon).join("keystore.json").is_file(),
+        "approval must let the enrollment write run"
+    );
+    let persisted: Value =
+        serde_json::from_slice(&std::fs::read(home(&daemon).join("keystore.json")).unwrap())
+            .unwrap();
+    assert!(!persisted["genesis_recovery_confirmed"].as_bool().unwrap());
+    assert_eq!(support::prompt_events(&daemon.operator_events).len(), 1);
+    let second = rpc(
+        &mut stream,
+        route,
+        "engram.enroll",
+        json!({"localOnly":true}),
+    )
+    .await;
+    assert_eq!(
+        first["recoveryCode"], second["recoveryCode"],
+        "an uncertain-response retry redisplays the same code"
+    );
+    let prompts = support::prompt_events(&daemon.operator_events);
+    assert_eq!(
+        prompts.len(),
+        2,
+        "a second call needs a second approval, even when idempotent"
+    );
+    assert!(prompts.iter().all(|event| !event["text"]
+        .as_str()
+        .unwrap()
+        .contains(first["recoveryCode"].as_str().unwrap())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unavailable_presence_preserves_store_and_disk() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let (daemon, _module, mut stream, route) = fixture("unavailable\n", None).await;
+    let before = snapshot(&daemon);
+    let error = refused(
+        &mut stream,
+        route,
+        "engram.enroll",
+        json!({"localOnly":true}),
+        "operator_presence_unavailable",
+    )
+    .await;
+    assert_eq!(
+        error["detail"]["daemonCode"],
+        "operator_presence_unavailable"
+    );
+    assert_eq!(snapshot(&daemon), before);
+    assert!(!home(&daemon).join("keystore.json").exists());
+    assert_eq!(support::prompt_events(&daemon.operator_events).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hung_presence_times_out_without_enrollment() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let limits = subc_daemon::operator_confirm::OperatorLimits {
+        prompt_timeout: Duration::from_millis(100),
+        stuck_grace: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let (daemon, _module, mut stream, route) = fixture("hang\n", Some(limits)).await;
+    let before = snapshot(&daemon);
+    refused(
+        &mut stream,
+        route,
+        "engram.enroll",
+        json!({"localOnly":true}),
+        "operator_presence_unavailable",
+    )
+    .await;
+    assert_eq!(snapshot(&daemon), before);
+    assert!(!home(&daemon).join("keystore.json").exists());
+    assert_eq!(support::prompt_events(&daemon.operator_events).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_requests_do_not_consume_any_presence_prompt() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let (daemon, _module, mut stream, route) = fixture("decline\n", None).await;
+    let before = snapshot(&daemon);
+    for (method, params) in [
+        ("engram.enroll", json!({"localOnly":"true"})),
+        (
+            "engram.recover",
+            json!({"accountId":"bad","recoveryCode":"bad"}),
+        ),
+        ("engram.recovery_confirm", json!({"code":"bad"})),
+        (
+            "engram.enroll_approve",
+            json!({"confirm":true,"challengeId":"AQ"}),
+        ),
+        (
+            "engram.enroll_complete",
+            json!({"challengeBlob":"AQ","approveBlob":"!"}),
+        ),
+        (
+            "engram.revoke",
+            json!({"confirm":true,"devicePseudonym":"bad"}),
+        ),
+        ("engram.purge", json!({"confirmPhrase":"yes"})),
+        ("engram.unenroll", json!({"confirmPhrase":"yes"})),
+        ("engram.retention_set", json!({"keepGenerations":0})),
+        ("engram.quota_set", json!({"quotaBytes":-1})),
+        (
+            "engram.export_generation",
+            json!({"generationSeq":1,"dir":""}),
+        ),
+        (
+            "engram.generation_retirement_backfill",
+            json!({"deviceSeq":1}),
+        ),
+        ("restore.run", json!({"targetRoot":42})),
+        (
+            "restore.unit",
+            json!({"generation":1,"kind":"session","id":"../escape"}),
+        ),
+        (
+            "session.force_take",
+            json!({"sessionRef":"55".repeat(16),"confirm":false}),
+        ),
+        ("session.park_repair", json!({"sessionRef":"55".repeat(16)})),
+    ] {
+        let frame = support::route_request(
+            &mut stream,
+            route,
+            102,
+            json!({"method":method,"params":params}),
+        )
+        .await;
+        assert_eq!(frame.header.ty, FrameType::Error, "{method}");
+        let error: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert!(
+            !error["code"].as_str().unwrap().starts_with("operator_"),
+            "{method}: {error}"
+        );
+        assert!(
+            support::prompt_events(&daemon.operator_events).is_empty(),
+            "{method} prompted on malformed arguments"
+        );
+        assert_eq!(
+            snapshot(&daemon),
+            before,
+            "{method} changed state on malformed arguments"
+        );
+    }
+    refused(
+        &mut stream,
+        route,
+        "engram.enroll",
+        json!({"localOnly":true}),
+        "operator_declined",
+    )
+    .await;
+    assert_eq!(
+        support::prompt_events(&daemon.operator_events).len(),
+        1,
+        "the unconsumed scripted answer must still be reachable"
+    );
+    assert_eq!(snapshot(&daemon), before);
+}

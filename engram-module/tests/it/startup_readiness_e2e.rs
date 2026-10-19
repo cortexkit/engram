@@ -67,6 +67,9 @@ fn hold_engram_store(daemon: &support::TestDaemon) -> rusqlite::Connection {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn route_open_waits_for_engram_to_declare_ready_after_opening_its_store() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let daemon = support::start_daemon_with_storage_and_bind_budget(BIND_BUDGET).await;
     let store_lock = hold_engram_store(&daemon);
     let _module = support::spawn_engram_module(&daemon.connection_file_path);
@@ -300,6 +303,9 @@ async fn health_after_readiness_reply(
 /// so by name rather than leave the refusal on stderr.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_readiness_declaration_degrades_health_with_the_daemons_reason() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let (status, detail, metrics) = health_after_readiness_reply(ReadinessReply::Refuse {
         code: "catalog_update_frozen_field",
         message: "stand-in daemon refuses the declaration",
@@ -322,6 +328,9 @@ async fn a_refused_readiness_declaration_degrades_health_with_the_daemons_reason
 /// answering on the connection and health names no readiness refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_accepted_readiness_declaration_leaves_health_without_a_refusal() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let (_status, detail, metrics) = health_after_readiness_reply(ReadinessReply::Accept).await;
     assert!(!detail.contains("readiness_refused"), "{detail}");
     assert_eq!(metrics.unwrap()["readinessRefused"], Value::Null);

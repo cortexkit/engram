@@ -23,6 +23,52 @@ pub(crate) const MODULE_ID: &str = "engram";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Re-run this libtest case from an immutable ckdev copy before any fixture is
+/// built. The daemon refuses its scripted presence provider in other binaries;
+/// running there could otherwise fall back to real Touch ID on a developer Mac.
+pub(crate) fn run_as_ckdev_test() -> bool {
+    let executable = std::env::current_exe().unwrap();
+    if executable
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("ckdev-")
+    {
+        return false;
+    }
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names the test thread");
+    // Keep the real-Worker scenarios serialized across their staged children,
+    // just as cloud_v2's in-process serial guard serialized the original suite.
+    static CLOUD_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _cloud = name
+        .starts_with("cloud_v2::")
+        .then(|| CLOUD_TEST.lock().unwrap_or_else(|p| p.into_inner()));
+    let output = std::process::Command::new(cortexkit_test_support::ckdev_binary(&executable))
+        .args(["--exact", name, "--nocapture"])
+        .output()
+        .expect("run the staged integration test");
+    // Prefix child verdicts so the mutation runner counts only the outer test,
+    // while keeping the child's assertion and daemon diagnostics on failure.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for line in stdout.lines().chain(stderr.lines()) {
+        eprintln!("ckdev child | {line}");
+    }
+    assert!(
+        output.status.success(),
+        "ckdev test {name} failed: {}",
+        output.status
+    );
+    true
+}
+
+fn assert_scripted_test_process() {
+    let executable = std::env::current_exe().unwrap();
+    assert!(executable.file_name().unwrap().to_string_lossy().starts_with("ckdev-"),
+        "refusing to construct a daemon outside a ckdev test process: OS presence must never be used by tests");
+}
+
 pub(crate) fn unique_temp_dir(label: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -33,6 +79,8 @@ pub(crate) struct TestDaemon {
     pub(crate) registry: std::sync::Arc<Registry>,
     pub(crate) connection_file_path: PathBuf,
     pub(crate) temp_dir: PathBuf,
+    pub(crate) operator_events: PathBuf,
+    supervisor: subc_daemon::SupervisorHandle,
     forwarding: std::sync::Arc<subc_daemon::ForwardingTable>,
     task: tokio::task::JoinHandle<Result<(), subc_daemon::ServerError>>,
 }
@@ -101,6 +149,17 @@ async fn start_daemon_configured(
     supervisor: Option<subc_daemon::SupervisorHandle>,
     bind_budget: Option<Duration>,
 ) -> TestDaemon {
+    start_daemon_with_operator_script(with_storage, supervisor, bind_budget, None, None).await
+}
+
+pub(crate) async fn start_daemon_with_operator_script(
+    with_storage: bool,
+    supervisor: Option<subc_daemon::SupervisorHandle>,
+    bind_budget: Option<Duration>,
+    script: Option<&str>,
+    limits: Option<subc_daemon::operator_confirm::OperatorLimits>,
+) -> TestDaemon {
+    assert_scripted_test_process();
     let temp_dir = unique_temp_dir("engram-e2e-daemon");
     std::fs::create_dir_all(&temp_dir).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -121,16 +180,26 @@ async fn start_daemon_configured(
     write_atomic(&connection_file_path, &conn).unwrap();
 
     let registry = std::sync::Arc::new(Registry::default());
-    let mut control = ControlHandler::new(std::sync::Arc::clone(&registry));
+    let operator_script = temp_dir.join("operator.script");
+    let operator_events = temp_dir.join("operator.events");
+    std::fs::write(
+        &operator_script,
+        script
+            .map(str::to_owned)
+            .unwrap_or_else(|| "approve\n".repeat(4096)),
+    )
+    .unwrap();
+    let forwarding = std::sync::Arc::new(subc_daemon::ForwardingTable::default());
+    forwarding.configure_operator_script(&operator_script, Some(&operator_events), limits);
+    let mut control = ControlHandler::with_forwarding(std::sync::Arc::clone(&registry), forwarding);
     if with_storage {
         control =
             control.with_storage_config(Some(subc_daemon::daemon_config::StorageConfig::Sqlite {
                 data_home: temp_dir.join("data"),
             }));
     }
-    if let Some(supervisor) = supervisor {
-        control = control.with_supervisor(supervisor);
-    }
+    let supervisor = supervisor.unwrap_or_default();
+    control = control.with_supervisor(supervisor.clone());
     if let Some(budget) = bind_budget {
         control = control.with_route_bind_relay_timeout(budget);
     }
@@ -146,13 +215,50 @@ async fn start_daemon_configured(
         registry,
         connection_file_path,
         temp_dir,
+        operator_events,
+        supervisor,
         forwarding,
         task,
     }
 }
 
 pub(crate) struct ModuleProcess {
-    child: Child,
+    child: ModuleChild,
+}
+
+enum ModuleChild {
+    Direct(Child),
+    Supervised(subc_daemon::SupervisedModule),
+}
+
+impl ModuleChild {
+    fn start_kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Direct(child) => child.start_kill(),
+            Self::Supervised(module) => {
+                if let Some(pid) = module.status().unwrap().pid {
+                    #[cfg(unix)]
+                    rustix::process::kill_process(
+                        rustix::process::Pid::from_raw(pid as i32).unwrap(),
+                        rustix::process::Signal::KILL,
+                    )?;
+                    #[cfg(not(unix))]
+                    assert!(std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .status()?
+                        .success());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Direct(child) => child.kill().await,
+            Self::Supervised(_) => self.start_kill(),
+        }
+    }
 }
 
 impl Drop for ModuleProcess {
@@ -171,6 +277,42 @@ pub(crate) struct ModuleLog {
 }
 
 impl ModuleLog {
+    fn record(&self, line: String) {
+        eprintln!("{line}");
+        if line.starts_with("session lease ") {
+            use std::io::Write;
+            if let Some(file) = self.lease_timeline.lock().unwrap().as_mut() {
+                writeln!(file, "{line}").expect("write session lease timeline");
+            }
+        }
+        self.lines.lock().unwrap().push(line);
+    }
+
+    fn follow_capture(&self, path: PathBuf) {
+        let log = self.clone();
+        let file = std::fs::File::open(&path).expect("supervisor created its capture file");
+        tokio::spawn(async move {
+            use std::io::BufRead;
+            let mut reader = std::io::BufReader::new(file);
+            let mut line = String::new();
+            loop {
+                match reader.read_line(&mut line) {
+                    Ok(0) if !path.exists() => break,
+                    Ok(0) => sleep(Duration::from_millis(10)).await,
+                    Ok(_) if line.ends_with('\n') => {
+                        let raw = line.trim_end_matches(['\n', '\r']);
+                        let raw = subc_daemon::stderr_tail::split_capture_stamp(raw)
+                            .map(|(_, raw)| raw)
+                            .unwrap_or(raw);
+                        log.record(raw.to_owned());
+                        line.clear();
+                    }
+                    Ok(_) => {}
+                    Err(error) => panic!("read supervised module log: {error}"),
+                }
+            }
+        });
+    }
     /// Persist only lease diagnostics, not enrollment credentials, in the Worker bundle.
     pub(crate) fn keep_lease_timeline(&self, file: std::fs::File) {
         *self.lease_timeline.lock().unwrap() = Some(file);
@@ -233,7 +375,9 @@ fn spawn_engram_module_with(subc_connection_file: &Path, log: Option<&ModuleLog>
     if let Some(log) = log {
         log.follow(child.stderr.take().expect("piped module stderr"));
     }
-    ModuleProcess { child }
+    ModuleProcess {
+        child: ModuleChild::Direct(child),
+    }
 }
 
 /// How long a registered module may take to declare itself ready. For engram
@@ -514,6 +658,18 @@ pub(crate) async fn route_request_with(
     body: Value,
     wait: Duration,
 ) -> subc_protocol::Frame {
+    let gated = expects_operator_prompt(&body);
+    let wait = if gated {
+        wait.max(Duration::from_secs(300))
+    } else {
+        wait
+    };
+    let events = daemon_of(stream).map(|(_, dir)| dir.join("operator.events"));
+    let prompts_before = events
+        .as_deref()
+        .map(prompt_events)
+        .map(|events| events.len())
+        .unwrap_or(0);
     let frame = subc_protocol::Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
@@ -524,7 +680,7 @@ pub(crate) async fn route_request_with(
     )
     .unwrap();
     // A stream of unrelated frames must not reset the request's hang deadline.
-    timeout(wait, async {
+    let reply = timeout(wait, async {
         write_frame(stream, &frame).await.unwrap();
         loop {
             let frame = read_frame_timeout_with(stream, wait).await;
@@ -541,7 +697,49 @@ pub(crate) async fn route_request_with(
         }
     })
     .await
-    .expect("route RPC never received its correlated reply")
+    .expect("route RPC never received its correlated reply");
+    if gated && reply.header.ty == FrameType::Response {
+        let events = events.expect("a gated management call belongs to a scripted test daemon");
+        assert!(prompt_events(&events).len() > prompts_before,
+            "successful {} had no scripted prompt_shown event; a real OS provider or a missing gate is not a test approval", body["method"]);
+    }
+    reply
+}
+
+fn expects_operator_prompt(body: &Value) -> bool {
+    match body["method"].as_str().unwrap_or_default() {
+        "restore.run" => body["params"]["dryRun"] != true,
+        "engram.enroll_complete" => body["params"].get("approveBlob").is_some(),
+        "engram.enroll"
+        | "engram.enroll_approve"
+        | "engram.recover"
+        | "engram.recovery_confirm"
+        | "engram.revoke"
+        | "engram.purge"
+        | "engram.unenroll"
+        | "engram.retention_set"
+        | "engram.quota_set"
+        | "engram.export_generation"
+        | "engram.generation_retirement_backfill"
+        | "restore.unit"
+        | "session.force_take"
+        | "session.park_repair" => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn prompt_events(path: &Path) -> Vec<Value> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => contents
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).expect("scripted provider emits JSON events")
+            })
+            .filter(|event| event["event"] == "prompt_shown")
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(error) => panic!("read scripted provider events: {error}"),
+    }
 }
 
 pub(crate) async fn open_engram_route() -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32)) {
@@ -563,7 +761,9 @@ pub(crate) async fn open_engram_route_with_storage_logged(
     (daemon, module, consumer, route, log)
 }
 
-async fn open_route_on(daemon: TestDaemon) -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32)) {
+pub(crate) async fn open_route_on(
+    daemon: TestDaemon,
+) -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32)) {
     let (module, consumer, route) = start_module_route(&daemon).await;
     (daemon, module, consumer, route)
 }
@@ -600,7 +800,7 @@ async fn start_module_route_with(
     daemon: &TestDaemon,
     log: Option<&ModuleLog>,
 ) -> (ModuleProcess, TcpStream, (u16, u32)) {
-    let module = spawn_engram_module_with(&daemon.connection_file_path, log);
+    let module = spawn_supervised_engram(daemon, log);
     wait_for_registration(&daemon.registry, MODULE_ID, SETUP_TIMEOUT).await;
     let project_root = unique_temp_dir("engram-e2e-project");
     std::fs::create_dir_all(&project_root).unwrap();
@@ -615,4 +815,40 @@ async fn start_module_route_with(
     let route = route_open(&mut consumer, &project_root, 2).await;
     let _ = std::fs::remove_dir_all(&project_root);
     (module, consumer, route)
+}
+
+pub(crate) fn spawn_supervised_engram(
+    daemon: &TestDaemon,
+    log: Option<&ModuleLog>,
+) -> ModuleProcess {
+    let logs = daemon.temp_dir.join("module-logs");
+    let spec = subc_daemon::ModuleSpec {
+        module_id: MODULE_ID.into(),
+        program: cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-engram")),
+        args: vec![],
+        env: vec![(
+            "XDG_CONFIG_HOME".into(),
+            daemon.temp_dir.join("config").display().to_string(),
+        )],
+        reserved: true,
+        reserved_prefixes: vec![],
+        protocol: Default::default(),
+        overlap: Default::default(),
+    };
+    let module = subc_daemon::Supervisor::new(
+        daemon.registry.clone(),
+        subc_daemon::RestartPolicy::new(0, Duration::from_millis(50)),
+    )
+    .with_handle(daemon.supervisor.clone())
+    .with_forwarding(daemon.forwarding())
+    .with_connection_file_path(&daemon.connection_file_path)
+    .with_capture_logs_dir(&logs)
+    .spawn(spec)
+    .expect("supervisor spawns reserved engram");
+    if let Some(log) = log {
+        log.follow_capture(logs.join("engram.stderr.log"));
+    }
+    ModuleProcess {
+        child: ModuleChild::Supervised(module),
+    }
 }
