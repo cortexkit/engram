@@ -262,6 +262,39 @@ pub struct DirectoryFinding {
     pub finding: Finding,
     /// Portable sources capture would refuse because their resolved path is absent.
     pub missing_portable_sources: Vec<(String, PathBuf)>,
+    /// Every page-db entry with `excludeTables` whose source exists, checked
+    /// against its live database read-only.
+    pub table_exclusions: Vec<TableExclusionCheck>,
+}
+
+/// What the pre-flight found for one page-db entry's `excludeTables`.
+#[derive(Debug)]
+pub struct TableExclusionCheck {
+    pub entry_id: String,
+    /// The tables the entry declares.
+    pub tables: Vec<String>,
+    pub outcome: TableExclusionOutcome,
+}
+
+/// The answer for one entry's `excludeTables`, as capture would reach it.
+#[derive(Debug)]
+pub enum TableExclusionOutcome {
+    /// The tables can be emptied in the backed-up image.
+    Planned {
+        /// Every b-tree that would be emptied, one line each: the table and
+        /// every index on it, resolved from the database's current schema.
+        trees: Vec<String>,
+        /// Pages those b-trees hold now.
+        tree_pages: u64,
+        /// Triggers that write across the exclusion boundary.
+        warnings: Vec<String>,
+    },
+    /// Capture would skip the entry and carry its last good copy forward.
+    Refused(String),
+    /// The database could not be opened or read, so nothing was checked.
+    Unreadable(String),
+    /// This build cannot open databases (no `capture-db` feature).
+    Unchecked,
 }
 
 /// Everything one pre-flight scan established.
@@ -323,8 +356,9 @@ pub struct ModuleDirectories {
     pub unreadable_links: Vec<(PathBuf, String)>,
 }
 
-/// Read every descriptor, settle misplaced ones, and check enrolled portable sources
-/// without opening databases. Directory-walk errors abort discovery; descriptor
+/// Read every descriptor, settle misplaced ones, and check enrolled portable
+/// sources. The only databases opened are page-db sources whose entries declare
+/// `excludeTables`, read only, to check the exclusion as capture will. Directory-walk errors abort discovery; descriptor
 /// failures are findings so the scan can report all of them. Coverage is supplied,
 /// never inferred.
 pub fn preflight(root: &Path, coverage: ScanCoverage) -> Result<Preflight, String> {
@@ -434,11 +468,21 @@ pub fn preflight_with_config_home(
                     Vec::new()
                 }
             };
+            let table_exclusions = match &finding {
+                Finding::Enrolled(plan) => table_exclusion_checks(
+                    &CaptureRoots::new(&root.join(&directory), config_home),
+                    plan,
+                ),
+                Finding::Misplaced { .. } | Finding::Rejected(_) | Finding::Unreadable(_) => {
+                    Vec::new()
+                }
+            };
             Ok(DirectoryFinding {
                 directory,
                 descriptor_path,
                 finding,
                 missing_portable_sources,
+                table_exclusions,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -448,6 +492,114 @@ pub fn preflight_with_config_home(
         coverage,
         directories,
     })
+}
+
+/// The report lines under one page-db entry that declares `excludeTables`.
+fn write_table_exclusion(out: &mut String, check: &TableExclusionCheck) {
+    let tables = check.tables.join(", ");
+    match &check.outcome {
+        TableExclusionOutcome::Planned {
+            trees,
+            tree_pages,
+            warnings,
+        } => {
+            let _ = writeln!(
+                out,
+                "      excludeTables [{tables}]: {} b-trees, {tree_pages} pages emptied in the backup",
+                trees.len()
+            );
+            for tree in trees {
+                let _ = writeln!(out, "        {tree}");
+            }
+            for warning in warnings {
+                let _ = writeln!(out, "        WARNING {warning}");
+            }
+        }
+        TableExclusionOutcome::Refused(reason) => {
+            let _ = writeln!(
+                out,
+                "      excludeTables [{tables}]: REFUSED, entry not captured; last good copy \
+                 carried forward: {reason}"
+            );
+        }
+        TableExclusionOutcome::Unreadable(error) => {
+            let _ = writeln!(
+                out,
+                "      excludeTables [{tables}]: NOT CHECKED, the database could not be read: \
+                 {error}"
+            );
+        }
+        TableExclusionOutcome::Unchecked => {
+            let _ = writeln!(
+                out,
+                "      excludeTables [{tables}]: not checked; this build cannot open databases"
+            );
+        }
+    }
+}
+
+/// Check every page-db entry's `excludeTables` against its live database,
+/// read only, with capture's own planner and walk.
+#[cfg(feature = "capture-db")]
+fn table_exclusion_checks(
+    roots: &CaptureRoots<'_>,
+    plan: &CapturePlan,
+) -> Vec<TableExclusionCheck> {
+    roots
+        .page_db_exclusion_checks(plan)
+        .into_iter()
+        .map(|(entry_id, tables, result)| {
+            let outcome = match result {
+                Ok((plan, image)) => TableExclusionOutcome::Planned {
+                    trees: plan
+                        .trees
+                        .iter()
+                        .map(|tree| {
+                            format!(
+                                "{} (table {}, root page {}, {} b-tree)",
+                                tree.name,
+                                tree.table,
+                                tree.root,
+                                match tree.kind {
+                                    crate::page_exclude::TreeKind::Table => "table",
+                                    crate::page_exclude::TreeKind::Index => "index",
+                                }
+                            )
+                        })
+                        .collect(),
+                    tree_pages: image.tree_pages,
+                    warnings: plan.warnings.iter().map(ToString::to_string).collect(),
+                },
+                Err(crate::capture_db::DbCaptureError::ExclusionRefused { refusal, .. }) => {
+                    TableExclusionOutcome::Refused(refusal.to_string())
+                }
+                Err(error) => TableExclusionOutcome::Unreadable(format!("{error:?}")),
+            };
+            TableExclusionCheck {
+                entry_id,
+                tables,
+                outcome,
+            }
+        })
+        .collect()
+}
+
+/// Without SQLite in this build, every declared exclusion is reported as
+/// unchecked rather than silently passed.
+#[cfg(not(feature = "capture-db"))]
+fn table_exclusion_checks(
+    _roots: &CaptureRoots<'_>,
+    plan: &CapturePlan,
+) -> Vec<TableExclusionCheck> {
+    plan.include
+        .iter()
+        .filter(|entry| !entry.exclude_tables.is_empty())
+        .map(|entry| TableExclusionCheck {
+            entry_id: entry.entry_id.clone(),
+            tables: entry.exclude_tables.clone(),
+            outcome: TableExclusionOutcome::Unchecked,
+        })
+        .collect()
 }
 
 /// Counted outcomes of a scan, as the report prints them.
@@ -463,6 +615,9 @@ pub struct Counts {
     pub uncapturable_entries: usize,
     /// Planned portable entries whose resolved source paths are absent.
     pub missing_portable_entries: usize,
+    /// Page-db entries whose `excludeTables` capture would refuse, or that
+    /// could not be checked because their database could not be read.
+    pub refused_table_exclusions: usize,
 }
 
 impl Preflight {
@@ -482,6 +637,17 @@ impl Preflight {
                         .filter(|entry| !entry.mechanism.is_implemented())
                         .count();
                     counts.missing_portable_entries += directory.missing_portable_sources.len();
+                    counts.refused_table_exclusions += directory
+                        .table_exclusions
+                        .iter()
+                        .filter(|check| {
+                            matches!(
+                                check.outcome,
+                                TableExclusionOutcome::Refused(_)
+                                    | TableExclusionOutcome::Unreadable(_)
+                            )
+                        })
+                        .count();
                 }
                 Finding::Misplaced { placement, .. } => match placement {
                     ScanPlacement::SkippedCopy { .. } => counts.skipped_copies += 1,
@@ -498,7 +664,8 @@ impl Preflight {
     /// Zero means at least one descriptor was checked and the scan found none of
     /// the failures listed below. One means it found a rejected or unreadable
     /// descriptor, a not-captured (`Fatal`) or unresolved placement, a missing portable
-    /// source, or no descriptors at all.
+    /// source, an `excludeTables` that capture would refuse or that could not be
+    /// checked, or no descriptors at all.
     ///
     /// A partial scan cannot tell whether a misplaced descriptor is a harmless
     /// copy or a renamed module, so it returns the same non-zero status as a
@@ -510,6 +677,7 @@ impl Preflight {
             && counts.fleet_fatal == 0
             && counts.unresolved == 0
             && counts.missing_portable_entries == 0
+            && counts.refused_table_exclusions == 0
             && counts.with_descriptor > 0;
         i32::from(!clear)
     }
@@ -550,6 +718,13 @@ impl Preflight {
                             format!("{:?}", entry.writer_interaction),
                             status
                         );
+                        if let Some(check) = directory
+                            .table_exclusions
+                            .iter()
+                            .find(|check| check.entry_id == entry.entry_id)
+                        {
+                            write_table_exclusion(&mut out, check);
+                        }
                     }
                     for (entry_id, exclusion) in &plan.excluded {
                         let reason = exclusion
@@ -615,6 +790,11 @@ impl Preflight {
             "missing portable entries  : {}",
             counts.missing_portable_entries
         );
+        let _ = writeln!(
+            out,
+            "excludeTables refused     : {}",
+            counts.refused_table_exclusions
+        );
         let _ = writeln!(out);
 
         // A rejected descriptor and an unowned mismatch both stop their module
@@ -637,6 +817,16 @@ impl Preflight {
                  unchanged (none if it was never captured), and reports it on backup.status\n  \
                  (absentPortableSources) and health until the path exists. Create the listed path\n  \
                  or remove/correct its descriptor entry."
+            );
+        }
+        if counts.refused_table_exclusions > 0 {
+            let _ = writeln!(
+                out,
+                "ENTRY NOT CAPTURED: a page-db entry's excludeTables cannot be emptied (or its\n  \
+                 database could not be read to check). Capture skips that entry alone, names the\n  \
+                 refusal in the generation's skips on backup.status, and carries its last good\n  \
+                 copy forward unchanged (none if it was never captured). Fix the database or the\n  \
+                 excludeTables list as the refusal says."
             );
         }
         if counts.fleet_fatal > 0 {
@@ -927,6 +1117,89 @@ mod tests {
         assert!(report.contains("missing portable entries  : 1"), "{report}");
         assert!(report.contains("ENTRY NOT CAPTURED"), "{report}");
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A WAL database left with its write-ahead log in place, so the check
+    /// reads rows through the pager as capture does.
+    #[cfg(feature = "capture-db")]
+    fn wal_database(path: &Path, sql: &str) -> rusqlite::Connection {
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        connection.execute_batch(sql).unwrap();
+        connection
+    }
+
+    /// The pre-flight reads each page-db entry's excludeTables against the
+    /// live file: a plan lists every b-tree capture would empty (indexes
+    /// found from the schema) and the trigger warnings; a refusal reports the
+    /// entry as not captured and fails the check. The file is not written.
+    #[cfg(feature = "capture-db")]
+    #[test]
+    fn page_db_exclude_tables_are_checked_against_the_live_database() {
+        let root = tempdir();
+        let module_dir = root.join("owner");
+        std::fs::create_dir_all(&module_dir).unwrap();
+        let planned = wal_database(
+            &module_dir.join("planned.db"),
+            "CREATE TABLE state(id INTEGER PRIMARY KEY, v TEXT);
+             CREATE TABLE log(id INTEGER PRIMARY KEY, msg TEXT UNIQUE, at INTEGER);
+             CREATE INDEX log_at ON log(at);
+             CREATE TRIGGER state_log AFTER INSERT ON state BEGIN
+               INSERT INTO log(msg, at) VALUES (new.v, 0);
+             END;
+             INSERT INTO state(v) VALUES ('a'), ('b');",
+        );
+        let refused = wal_database(
+            &module_dir.join("refused.db"),
+            "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE child(id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id));",
+        );
+        let before = std::fs::read(module_dir.join("planned.db-wal")).unwrap();
+        std::fs::write(
+            module_dir.join(DESCRIPTOR_FILENAME),
+            r#"{"schema_version":1,"module_id":"owner","entries":[
+                {"entry_id":"owner/planned","class":"portable","mechanism":"page-db","path":"planned.db","writer_interaction":"read-transaction-live","excludeTables":["log"]},
+                {"entry_id":"owner/refused","class":"portable","mechanism":"page-db","path":"refused.db","writer_interaction":"read-transaction-live","excludeTables":["parent"]}
+            ]}"#,
+        )
+        .unwrap();
+
+        let preflight = preflight_with_config_home(&root, ScanCoverage::WholeFleet, None).unwrap();
+        let report = preflight.report();
+        assert_eq!(preflight.counts().refused_table_exclusions, 1, "{report}");
+        assert_eq!(preflight.exit_code(), 1, "{report}");
+        assert!(
+            report.contains("excludeTables [log]: 3 b-trees,"),
+            "the table, its explicit index and its UNIQUE autoindex: {report}"
+        );
+        for tree in [
+            "log (table log, root page",
+            "log_at (table log, root page",
+            "sqlite_autoindex_log_1 (table log, root page",
+        ] {
+            assert!(report.contains(tree), "{tree}: {report}");
+        }
+        assert!(
+            report.contains("WARNING trigger state_log on state writes log:"),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "excludeTables [parent]: REFUSED, entry not captured; last good copy carried \
+                 forward: table \"child\" has a foreign key into excluded table \"parent\""
+            ),
+            "{report}"
+        );
+        assert!(report.contains("excludeTables refused     : 1"), "{report}");
+        assert_eq!(
+            std::fs::read(module_dir.join("planned.db-wal")).unwrap(),
+            before,
+            "the check only reads"
+        );
+        drop((planned, refused));
         let _ = std::fs::remove_dir_all(root);
     }
 

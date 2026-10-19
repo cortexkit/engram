@@ -789,6 +789,54 @@ impl<'a> CaptureRoots<'a> {
         Ok(absent)
     }
 
+    /// Every PageDb entry that declares `excludeTables`, checked against its
+    /// live database read-only exactly as capture will mask it: the plan from
+    /// the database's current schema and a walk of every b-tree it would
+    /// empty. Entries whose source is absent are left out (the absence is its
+    /// own finding). For the catalog pre-flight; capture repeats the check
+    /// inside its own read transaction.
+    #[cfg(feature = "capture-db")]
+    pub fn page_db_exclusion_checks(
+        self,
+        plan: &CapturePlan,
+    ) -> Vec<(
+        String,
+        Vec<String>,
+        Result<
+            (
+                crate::page_exclude::ExclusionPlan,
+                crate::page_exclude::MaskedImage,
+            ),
+            crate::capture_db::DbCaptureError,
+        >,
+    )> {
+        let mut checks = Vec::new();
+        for entry in plan.include.iter().filter(|entry| {
+            entry.mechanism == CaptureMechanism::PageDb && !entry.exclude_tables.is_empty()
+        }) {
+            let path = match self.resolve(entry.root) {
+                Ok(base) => base.join(&entry.rel_path),
+                Err(error) => {
+                    checks.push((
+                        entry.entry_id.clone(),
+                        entry.exclude_tables.clone(),
+                        Err(crate::capture_db::DbCaptureError::Stage(error)),
+                    ));
+                    continue;
+                }
+            };
+            if fs::symlink_metadata(&path).is_err() {
+                continue;
+            }
+            checks.push((
+                entry.entry_id.clone(),
+                entry.exclude_tables.clone(),
+                crate::capture_db::check_page_db_exclusion(&path, &entry.exclude_tables),
+            ));
+        }
+        checks
+    }
+
     /// Every PageDb entry's minimum closure and weight for a
     /// [`PageDbClosureBudget`], from the database's current page count and
     /// page size. Two pragmas per database and no page reads, so a fleet whose

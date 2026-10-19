@@ -28338,6 +28338,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_home);
     }
 
+    /// A page-db module whose descriptor excludes its `log` table (which has
+    /// an index), beside its kept `state` table. The returned connection keeps
+    /// the database's write-ahead log in place while the test runs.
+    fn write_fleet_excluding_page_db_module(
+        data_home: &std::path::Path,
+        module_id: &str,
+    ) -> rusqlite::Connection {
+        let module_dir = data_home.join(module_id);
+        std::fs::create_dir_all(&module_dir).unwrap();
+        let connection = rusqlite::Connection::open(module_dir.join("store.db")).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE state(id INTEGER PRIMARY KEY, v TEXT);
+                 CREATE TABLE log(id INTEGER PRIMARY KEY, at INTEGER, msg TEXT);
+                 CREATE INDEX log_at ON log(at);
+                 INSERT INTO state(v) VALUES ('kept-1'), ('kept-2');
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+                   INSERT INTO log(at, msg) SELECT i, 'log line ' || i FROM n;",
+            )
+            .unwrap();
+        std::fs::write(
+            module_dir.join("engram-catalog.json"),
+            format!(
+                r#"{{"schema_version":1,"module_id":"{module_id}","entries":[
+                    {{"entry_id":"{module_id}/store","class":"portable","mechanism":"page-db","path":"store.db","writer_interaction":"read-transaction-live","excludeTables":["log"]}}
+                ]}}"#
+            ),
+        )
+        .unwrap();
+        connection
+    }
+
+    /// A page-db entry whose excludeTables the snapshot cannot honour (a kept
+    /// table gained a foreign key into the excluded one) is skipped alone, with
+    /// a named cause and reason, while the rest of the fleet is captured; its
+    /// last good copy is carried forward object for object.
+    #[test]
+    fn a_refused_table_exclusion_skips_only_its_entry_and_carries_its_last_good_copy() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+        let beta = write_fleet_excluding_page_db_module(&data_home, "beta");
+
+        let first = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("healthy capture");
+        assert_eq!(first["entries"], json!(2), "{first}");
+        let page_db = &first["pageDb"][0];
+        assert_eq!(page_db["entry"], json!("beta/store"), "{first}");
+        assert_eq!(page_db["excludeTables"]["tables"], json!(["log"]));
+        assert_eq!(page_db["excludeTables"]["trees"], json!(["log", "log_at"]));
+        let observed = &state.status(&json!({}))["pageDbFragmentation"]["entries"][0];
+        assert_eq!(observed["excludeTables"]["trees"], json!(["log", "log_at"]));
+
+        beta.execute_batch(
+            "CREATE TABLE pinned(id INTEGER PRIMARY KEY, log_id INTEGER REFERENCES log(id));",
+        )
+        .unwrap();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x33);
+        let second = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("a refused exclusion does not stop the fleet");
+        assert_eq!(
+            second["entries"],
+            json!(2),
+            "alpha plus carried beta: {second}"
+        );
+        assert_eq!(
+            second["pageDb"],
+            json!([]),
+            "beta was not captured: {second}"
+        );
+        let base = run_journal(&state, &first);
+        let carried = run_journal(&state, &second);
+        let object_ids = |items: &[engram_core::staging::StagedItem]| {
+            engram_core::staging::entry_closure(items)
+                .map(|reference| reference.object_id)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(
+            object_ids(&carried.entries["beta/store"]),
+            object_ids(&base.entries["beta/store"])
+        );
+        assert_ne!(
+            object_ids(&carried.entries["alpha/state"]),
+            object_ids(&base.entries["alpha/state"]),
+            "alpha's new bytes were captured"
+        );
+        let skips = state.status(&json!({}))["lastGeneration"]["skips"].clone();
+        let skips = skips.as_array().unwrap();
+        assert_eq!(skips.len(), 1, "{skips:?}");
+        assert_eq!(skips[0]["entryId"], json!("beta/store"));
+        assert_eq!(skips[0]["cause"], json!("page_db_exclusion_refused"));
+        let reason = skips[0]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(
+                "excludeTables [log] cannot be emptied in this snapshot: table \"pinned\" has a \
+                 foreign key into excluded table \"log\""
+            ) && reason.contains(&format!(
+                "last good copy carried unchanged from generation {}",
+                first["generation"]
+            )),
+            "{reason}"
+        );
+
+        drop(beta);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
     /// An explicit single-descriptor run asked for exactly that module, so a
     /// missing source still refuses it before any staging exists.
     #[test]
