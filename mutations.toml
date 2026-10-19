@@ -6783,3 +6783,16 @@ command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["operator_confirm_e2e::approval_is_never_cached_even_for_recovery_code_redisplay"]
 expect_message = "had no scripted prompt_shown event"
+
+[[control]]
+id = "ckdev-worker-requires-one-executed-test"
+guards = "A staged test worker cannot report success when its exact filter selected zero tests"
+file = "engram-module/tests/support/mod.rs"
+old = '        .args(["--exact", name, "--nocapture", "--color", "never"])'
+new = '        .args(["--exact", "nonexistent-ckdev-test", "--nocapture", "--color", "never"]) // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/operator_confirm_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["operator_confirm_e2e::decline_enroll_preserves_store_and_disk"]
+expect_message = "ckdev child did not execute exactly one passing test"

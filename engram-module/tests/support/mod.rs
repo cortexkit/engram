@@ -45,7 +45,7 @@ pub(crate) fn run_as_ckdev_test() -> bool {
         .starts_with("cloud_v2::")
         .then(|| CLOUD_TEST.lock().unwrap_or_else(|p| p.into_inner()));
     let output = std::process::Command::new(cortexkit_test_support::ckdev_binary(&executable))
-        .args(["--exact", name, "--nocapture"])
+        .args(["--exact", name, "--nocapture", "--color", "never"])
         .output()
         .expect("run the staged integration test");
     // Prefix child verdicts so the mutation runner counts only the outer test,
@@ -59,6 +59,13 @@ pub(crate) fn run_as_ckdev_test() -> bool {
         output.status.success(),
         "ckdev test {name} failed: {}",
         output.status
+    );
+    // A successful libtest exit can also mean an exact filter selected nothing.
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")),
+        "ckdev child did not execute exactly one passing test: {name}"
     );
     true
 }
