@@ -958,7 +958,8 @@ impl CloudTarget {
             }
             Ok(reply)
         })?;
-        serde_json::from_slice(&reply.body).map_err(|e| CloudError::Http(format!("bad json: {e}")))
+        serde_json::from_slice(&reply.body)
+            .map_err(|e| CloudError::InvalidStateReply(format!("bad json: {e}")))
     }
 
     fn nonce() -> [u8; 24] {
@@ -2149,6 +2150,9 @@ pub enum CloudError {
     // Payloads surface through Debug formatting in the module's typed errors.
     #[allow(dead_code)]
     Http(String),
+    /// A successful state response was malformed, not an unavailable server.
+    /// Capture may defer a network read, but must not trust invalid head data.
+    InvalidStateReply(#[allow(dead_code)] String),
     /// An immutable PUT exhausted retries after transport or server failures.
     /// Replaying its exact bytes is safe; this is not a terminal publish refusal.
     UploadTransport {
@@ -3877,15 +3881,19 @@ impl CloudTarget {
 
     /// Read the calling device's published head (manifest id and head hash)
     /// from `/state`: the readback that decides whether a head commit landed.
-    fn read_publish_head(
+    pub fn read_publish_head(
         &self,
         account_id: &[u8; 16],
         device_pseudonym: &[u8; 16],
     ) -> Result<ObservedHead, CloudError> {
         let state = self.state_for_device(account_id, device_pseudonym, "publish head readback")?;
-        let observed = state
-            .get("calling_device_head")
-            .filter(|value| !value.is_null());
+        let observed = state.get("calling_device_head").ok_or_else(|| {
+            CloudError::InvalidStateReply("state omitted calling_device_head".into())
+        })?;
+        if observed.is_null() {
+            return Ok((None, None));
+        }
+        let observed = Some(observed);
         let observed_manifest = observed
             .and_then(|value| value.get("manifest_id"))
             .and_then(serde_json::Value::as_str)
@@ -3894,6 +3902,11 @@ impl CloudTarget {
             .and_then(|value| value.get("head_hash"))
             .and_then(serde_json::Value::as_str)
             .and_then(hex_to_32);
+        if observed_manifest.is_none() || observed_hash.is_none() {
+            return Err(CloudError::InvalidStateReply(
+                "state carried a malformed device head".into(),
+            ));
+        }
         Ok((observed_manifest, observed_hash))
     }
 
@@ -4033,6 +4046,87 @@ impl CloudTarget {
             .store
             .publication_reservation(p.pub_id)
             .map_err(|error| CloudError::Http(error.to_string()))?;
+        let (observed_manifest, observed_hash) =
+            self.read_publish_head(&p.account_id, &p.device_pseudonym)?;
+        match classify_head_readback(
+            p.expected_head.as_ref().map(|head| head.object_id),
+            p.new_head.object_id,
+            p.commit_hash,
+            observed_manifest,
+            observed_hash,
+        ) {
+            HeadReadbackClassification::Landed => {
+                // A committed head can outlive its reservation and the local
+                // completion write. Recover costs from the durable receipts,
+                // without re-claiming pieces that retention may have released.
+                let batches = p
+                    .store
+                    .publication_claim_batches(p.pub_id)
+                    .map_err(|error| CloudError::Http(error.to_string()))?;
+                let mut counts = PublishUploadCounts::default();
+                if batches.len() != total_batches as usize {
+                    return Err(CloudError::Http(
+                        "landed publication has incomplete durable claims".into(),
+                    ));
+                }
+                for (index, (batch, expected)) in batches
+                    .iter()
+                    .zip(claims.chunks(PUBLICATION_PAGE_CAP))
+                    .enumerate()
+                {
+                    let stored: Vec<client_ops::PublishClaim> =
+                        serde_json::from_slice(&batch.claims_json)
+                            .map_err(|error| CloudError::Http(error.to_string()))?;
+                    let reply: PublishRouteReply = serde_json::from_slice(&batch.reply_json)
+                        .map_err(|error| CloudError::Http(error.to_string()))?;
+                    let PublishRouteReply::Claimed {
+                        classifications, ..
+                    } = reply
+                    else {
+                        return Err(CloudError::Http(
+                            "landed publication has invalid durable claims".into(),
+                        ));
+                    };
+                    if batch.batch_seq != index as u64
+                        || stored != expected
+                        || classifications.len() != expected.len()
+                    {
+                        return Err(CloudError::Http(
+                            "landed publication durable claims disagree".into(),
+                        ));
+                    }
+                    for (claim, disposition) in expected.iter().zip(classifications) {
+                        if disposition.object_id != claim.object_id {
+                            return Err(CloudError::Http(
+                                "landed publication claim order disagrees".into(),
+                            ));
+                        }
+                        if disposition.upload {
+                            counts.resumed_objects += 1;
+                            counts.resumed_bytes += claim.wire_len;
+                        } else {
+                            counts.reused_objects += 1;
+                        }
+                    }
+                }
+                let mut response = publish_success_response(p.rank, counts);
+                response["reservedBytes"] = serde_json::json!(
+                    stored_reservation
+                        .ok_or_else(|| CloudError::Http(
+                            "landed publication has no durable reservation".into()
+                        ))?
+                        .bytes
+                );
+                response["reconciledBeforeClaims"] = serde_json::json!(true);
+                return Ok((response, p.journal_cursor));
+            }
+            HeadReadbackClassification::NotLanded => {}
+            HeadReadbackClassification::Equivocation => {
+                return Err(CloudError::Equivocation(
+                    "publication base is not the calling device's current head".into(),
+                ))
+            }
+        }
         if p.test_lapse_stored_reservation && stored_reservation.is_none() {
             p.store
                 .put_publication_reservation(&engram_store::PublicationReservationRow {
@@ -5600,6 +5694,16 @@ mod tests {
         faults: Vec<(&'static str, PublishFault)>,
         edit: fn(&mut client_ops::PublicationDeclaration),
     ) -> (PublishResult, Vec<(String, Vec<u8>)>) {
+        replay_publication_fixture(remaining_ms, mark_uploaded, faults, edit, false)
+    }
+
+    fn replay_publication_fixture(
+        remaining_ms: u64,
+        mark_uploaded: bool,
+        faults: Vec<(&'static str, PublishFault)>,
+        edit: fn(&mut client_ops::PublicationDeclaration),
+        already_landed: bool,
+    ) -> (PublishResult, Vec<(String, Vec<u8>)>) {
         static FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "engram-replay-wiring-{}-{}",
@@ -5707,31 +5811,37 @@ mod tests {
         }
 
         let (target, seen, stop) = replay_publish_server(faults);
-        let result = publish_blocking(
-            &target,
-            PublishArgs {
-                account_id: REPLAY_ACCOUNT,
-                journal_cursor: (0, [0; 16]),
-                commit_hash: [0xC0; 32],
-                control_head: [0xC1; 32],
-                device_seed: [0xD0; 32],
-                device_pseudonym: [0xE0; 16],
-                pub_id,
-                rank: 1,
-                declaration,
-                reused_object_ids: Vec::new(),
-                store: &store,
-                staging_dir,
-                expected_head: None,
-                new_head: WireRefOwned {
-                    object_id: manifest_id,
-                },
-                test_expire_after_reserve: false,
-                test_lapse_stored_reservation: false,
-                test_stop_after_first_upload: false,
-                progress: None,
+        let args = || PublishArgs {
+            account_id: REPLAY_ACCOUNT,
+            journal_cursor: (0, [0; 16]),
+            commit_hash: [0xC0; 32],
+            control_head: [0xC1; 32],
+            device_seed: [0xD0; 32],
+            device_pseudonym: [0xE0; 16],
+            pub_id,
+            rank: 1,
+            declaration: declaration.clone(),
+            reused_object_ids: Vec::new(),
+            store: &store,
+            staging_dir: staging_dir.clone(),
+            expected_head: None,
+            new_head: WireRefOwned {
+                object_id: manifest_id,
             },
-        );
+            test_expire_after_reserve: false,
+            test_lapse_stored_reservation: false,
+            test_stop_after_first_upload: false,
+            progress: None,
+        };
+        if already_landed {
+            publish_blocking(&target, args()).expect("first publication lands");
+            seen.lock().unwrap().clear();
+            rusqlite::Connection::open(dir.join("store.db"))
+                .unwrap()
+                .execute("UPDATE publication_reservations SET expires_at=0", [])
+                .unwrap();
+        }
+        let result = publish_blocking(&target, args());
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let seen = seen.lock().unwrap().clone();
         drop(store);
@@ -6306,6 +6416,7 @@ mod tests {
         assert_eq!(
             seen,
             [
+                "State",
                 "Reserve",
                 "HeadCasBegin",
                 "HeadCasPage",
@@ -6314,7 +6425,7 @@ mod tests {
                 "HeadCasCommit",
                 "State"
             ],
-            "the replay goes straight from Reserve to the commit, with no claims or uploads"
+            "the replay reads its head before Reserve, then commits without claims or uploads"
         );
         // The landed commit reports its own cost, and the logged line carries
         // the same fields.
@@ -6372,9 +6483,10 @@ mod tests {
         );
         let (result, seen) = publish_over_stored_reservation(REPLAY_FIXTURE_REMAINING_MS, false);
         assert_refused_as_expired(result.map(|_| stored_reservation(0)));
-        assert!(
-            seen.is_empty(),
-            "a refused replay must not reach the server at all, let alone HeadCasBegin: {seen:?}"
+        assert_eq!(
+            seen,
+            ["State"],
+            "a refused replay may only read the head, never mutate it"
         );
     }
 
@@ -6385,7 +6497,7 @@ mod tests {
         let (result, seen) =
             publish_over_stored_reservation(REPLAY_FIXTURE_COMMIT_ONLY_MS - 1, true);
         assert_refused_as_expired(result.map(|_| stored_reservation(0)));
-        assert!(seen.is_empty(), "{seen:?}");
+        assert_eq!(seen, ["State"], "{seen:?}");
     }
 
     #[test]
@@ -6672,6 +6784,64 @@ mod tests {
 
     fn json_step(status: u16, body: serde_json::Value) -> Step {
         Step::Reply(status, body.to_string().into_bytes())
+    }
+
+    #[test]
+    fn head_read_malformed_state_is_not_network_unavailability() {
+        for body in [
+            b"{".to_vec(),
+            serde_json::to_vec(&serde_json::json!({})).unwrap(),
+            serde_json::to_vec(&serde_json::json!({"calling_device_head": 1})).unwrap(),
+            serde_json::to_vec(&serde_json::json!({
+                "calling_device_head": {"manifest_id":"invalid", "head_hash":"invalid"}
+            }))
+            .unwrap(),
+        ] {
+            let (target, server) = scripted_server(vec![Step::Reply(200, body)]);
+            let error = target
+                .read_publish_head(&[0xAB; 16], &[0xCD; 16])
+                .unwrap_err();
+            assert!(
+                matches!(error, CloudError::InvalidStateReply(_)),
+                "{error:?}"
+            );
+            assert_eq!(
+                engram_worker_harness::join_test_thread(server)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn head_read_transport_and_http_failures_remain_unavailable() {
+        let (target, server) = scripted_server(vec![Step::Drop]);
+        let error = target
+            .read_publish_head(&[0xAB; 16], &[0xCD; 16])
+            .unwrap_err();
+        assert!(matches!(error, CloudError::Http(_)), "{error:?}");
+        assert_eq!(
+            engram_worker_harness::join_test_thread(server)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let (target, server) = scripted_server(vec![json_step(
+            503,
+            serde_json::json!({"code":"unavailable"}),
+        )]);
+        let error = target
+            .read_publish_head(&[0xAB; 16], &[0xCD; 16])
+            .unwrap_err();
+        assert!(matches!(error, CloudError::Rejected(503, _)), "{error:?}");
+        assert_eq!(
+            engram_worker_harness::join_test_thread(server)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     type SeenRequest = (String, String, Vec<u8>);
@@ -7061,6 +7231,22 @@ mod tests {
     }
 
     #[test]
+    fn already_landed_publication_reconciles_before_expired_claims() {
+        let (result, seen) =
+            replay_publication_fixture(REPLAY_FIXTURE_REMAINING_MS, true, Vec::new(), |_| {}, true);
+        let (response, _) = result.expect("landed head survives expired local authority");
+        assert_eq!(
+            request_names(&seen),
+            ["State"],
+            "landed publication must not replay claims or PUTs"
+        );
+        assert_eq!(response["reconciledBeforeClaims"], true);
+        assert_eq!(response["resumedObjects"], 257);
+        assert_eq!(response["transferredObjects"], 0);
+        assert_eq!(response["uploadedBytes"], 2465);
+    }
+
+    #[test]
     fn publish_commit_lost_after_landing_is_read_back_not_resent() {
         let (result, seen) = publish_over_stored_reservation_with_faults(
             REPLAY_FIXTURE_REMAINING_MS,
@@ -7074,6 +7260,7 @@ mod tests {
         assert_eq!(
             request_names(&seen),
             [
+                "State",
                 "Reserve",
                 "HeadCasBegin",
                 "HeadCasPage",
@@ -7099,12 +7286,12 @@ mod tests {
         });
         let names = request_names(&seen);
         assert_eq!(
-            names[5..],
+            names[6..],
             ["HeadCasCommit", "State", "HeadCasCommit", "State"],
             "{names:?}"
         );
         assert_eq!(
-            seen[5].1, seen[7].1,
+            seen[6].1, seen[8].1,
             "the resend must be the identical commit"
         );
     }
@@ -7122,6 +7309,7 @@ mod tests {
         assert_eq!(
             request_names(&seen),
             [
+                "State",
                 "Reserve",
                 "HeadCasBegin",
                 "HeadCasPage",
@@ -7133,7 +7321,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            seen[2].1, seen[3].1,
+            seen[3].1, seen[4].1,
             "the replay must be the identical page"
         );
     }
@@ -7160,7 +7348,7 @@ mod tests {
         );
         assert_eq!(
             request_names(&seen),
-            ["Reserve", "HeadCasBegin", "HeadCasPage"],
+            ["State", "Reserve", "HeadCasBegin", "HeadCasPage"],
             "a refusal is a verdict and is never resent"
         );
     }

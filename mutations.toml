@@ -6824,3 +6824,31 @@ command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["operator_confirm_e2e::decline_enroll_preserves_store_and_disk"]
 expect_message = "ckdev child did not execute exactly one passing test"
+
+[[control]]
+id = "publish-reuse-base-must-be-newest"
+guards = "An obsolete staged base is replaced before any old-only claim or PUT, using one capture from the protected newest head"
+file = "engram-module/src/main.rs"
+old = "        if Self::generation_is_stale(Some(&journal), newest.as_ref()) {"
+new = "        if false && Self::generation_is_stale(Some(&journal), newest.as_ref()) { // NON-VACUITY BREAK"
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::obsolete_staged_base_recaptures_once_after_real_reclamation"]
+expect_message = "obsolete base must recapture once"
+
+[[control]]
+id = "capture-head-unavailable-keeps-local-staging"
+guards = "An unavailable capture-time head read defers reconciliation instead of preventing a local generation from being staged"
+file = "engram-module/src/main.rs"
+old = '''                // Publication admission still checks the cloud head before claims.
+                return Ok(());'''
+new = '''                // Publication admission still checks the cloud head before claims.
+                return Err(("cloud_head_read_failed".into(), format!("{error:?}"))); // NON-VACUITY BREAK'''
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::unavailable_capture_head_read_stages_locally_then_publishes_after_reconnect"]
+expect_message = "head read failure must still stage a local generation"

@@ -8065,3 +8065,255 @@ fn device_streams_bad_entries_callers_and_offline_real_worker() {
         drop((mc, ent, a_module));
     });
 }
+
+/// A delayed client plan must be replaced before it can claim data that a newer
+/// published head released. Cloud rows are changed only by real retention here.
+#[test]
+fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
+    let _kdf_slot = crate::support::kdf();
+    let _serial = serial();
+    let wrangler = required_runtime().expect("required Worker runtime");
+    let mut worker = WorkerHarness::start(wrangler, &[]).unwrap();
+    let account = [0xB7; 16];
+    let client = worker.client_for_account(account).unwrap();
+    let jwt = client.account_jwt().to_string();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let enrolled = rpc(&mut consumer, route, 10, "engram.enroll", json!({"accountJwt":jwt,"quotaBytes":96_u64*1024*1024*1024})).await;
+        rpc(&mut consumer, route, 11, "engram.recovery_confirm", json!({"recoveryCode":enrolled["result"]["recoveryCode"]})).await;
+        let source = daemon.temp_dir.join("data/cortexkit/reuseproof");
+        std::fs::create_dir_all(source.join("files")).unwrap();
+        let original = vec![0x31; 90_000];
+        std::fs::write(source.join("files/payload"), &original).unwrap();
+        std::fs::write(source.join("engram-catalog.json"), r#"{"schema_version":1,"module_id":"reuseproof","entries":[{"entry_id":"reuseproof/pages","class":"portable","mechanism":"page-db","path":"pages.db","writer_interaction":"read-transaction-live"},{"entry_id":"reuseproof/files","class":"portable","mechanism":"filetree","path":"files"}]}"#).unwrap();
+        let db = rusqlite::Connection::open(source.join("pages.db")).unwrap();
+        db.execute_batch("PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY,v BLOB); WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<600) INSERT INTO t SELECT x,zeroblob(400) FROM n; PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let params = json!({"workerUrl":proxy.url(),"accountJwt":jwt});
+        rpc(&mut consumer, route, 12, "backup.run", params.clone()).await;
+        let home = daemon.temp_dir.join("data/cortexkit/engram");
+        let keys: Value = serde_json::from_slice(&std::fs::read(home.join("keystore.json")).unwrap()).unwrap();
+        let a = only_staged_journal(&home.join("staging"), &keys, account);
+        let old_pages = entry_objects(&a, "reuseproof/pages");
+        let mut old = old_pages.clone();
+        let old_packs = entry_objects(&a, "reuseproof/files");
+        old.extend(old_packs.clone());
+        let mut stage = params.clone(); stage["captureOnly"] = json!(true);
+        let staged = rpc(&mut consumer, route, 13, "backup.run", stage).await;
+        let s = staged["result"]["generation"].as_u64().unwrap();
+        let store_path = home.join("store.db");
+        let local = rusqlite::Connection::open(&store_path).unwrap();
+        let saved: Vec<rusqlite::types::Value> = local.query_row("SELECT * FROM generations WHERE device_seq=?1", [s], |row| (0..row.as_ref().column_count()).map(|i| row.get(i)).collect()).unwrap();
+        let s_pub: Vec<u8> = local.query_row("SELECT pub_id FROM generations WHERE device_seq=?1", [s], |row| row.get(0)).unwrap();
+        let s_manifest: Vec<u8> = local.query_row("SELECT manifest_object_id FROM generations WHERE device_seq=?1", [s], |row| row.get(0)).unwrap();
+        let s_dir = home.join("staging").join(hex(&s_pub));
+        let bmk = bytes::<32>(&json!({"bmk":keys["bmks"][0][1]}), "bmk");
+        let s_journal = engram_core::staging::Staging {
+            dir: s_dir.clone(), bmk: &bmk, chunker_bmk_epoch0: &bmk,
+            account_id: account, keyset_id: bytes(&keys, "keyset_id"), key_epoch: 0,
+        }.resume().unwrap();
+        let mut s_objects = entry_objects(&s_journal, "reuseproof/pages");
+        s_objects.extend(entry_objects(&s_journal, "reuseproof/files"));
+        let saved_files: Vec<_> = std::fs::read_dir(&s_dir).unwrap().map(|entry| {
+            let path = entry.unwrap().path();
+            (path.file_name().unwrap().to_owned(), std::fs::read(&path).unwrap())
+        }).collect();
+        drop(local);
+        db.execute("UPDATE t SET v=randomblob(400)", []).unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        std::fs::write(source.join("files/payload"), vec![0x72;90_000]).unwrap();
+        // Repack unchanged SQLite metadata pages too, so no A slab is kept
+        // alive only for a few internal pages while its file data is replaced.
+        let mut b_params = params.clone();
+        b_params["testGenerationClosureLimit"] = json!(5);
+        let b_reply = rpc(&mut consumer, route, 14, "backup.run", b_params).await;
+        assert_eq!(b_reply["result"]["published"], true);
+        let b = only_staged_journal(&home.join("staging"), &keys, account);
+        let mut current = entry_objects(&b, "reuseproof/pages");
+        current.extend(entry_objects(&b, "reuseproof/files"));
+        let old_only: BTreeSet<_> = old.keys().filter(|id| !current.contains_key(*id)).cloned().collect();
+        let mut s_only: BTreeSet<_> = s_objects.keys().filter(|id| !current.contains_key(*id)).cloned().collect();
+        s_only.insert(hex(&s_manifest));
+        assert!(old_only.iter().any(|id| old_pages.get(id) == Some(&engram_core::envelope::ObjectType::Slab)));
+        assert!(old_only.iter().any(|id| old_packs.contains_key(id)));
+        rpc(&mut consumer, route, 15, "engram.retention_set", json!({"keepGenerations":1,"workerUrl":proxy.url(),"accountJwt":jwt})).await;
+        tokio::task::block_in_place(|| {
+            let mut previous = reclamation_rows(&mut worker, account);
+            let mut settled = false;
+            for _ in 0..8 {
+                worker.age_account_clock(account, engram_core::cloud::reclamation::RECLAMATION_GRACE_MS + 24*60*60*1000).unwrap();
+                for _ in 0..4 {
+                    let reply = client.post_v2(account, "test-usage", &json!({"op":"account_alarm"}), V2Credential::AccountJwt).unwrap();
+                    assert_eq!(reply.status,200,"{}",reply.text());
+                }
+                let next = reclamation_rows(&mut worker, account);
+                if next == previous && next.1 == 1 { settled = true; break; }
+                previous = next;
+            }
+            assert!(settled,"real reclamation must settle with only B retained");
+            for id in &old_only { assert_eq!(previous.0.get(id).map(String::as_str),Some("4"),"A-only {id} must really be deleted"); }
+            let live = worker.account_rows(account,"SELECT lower(hex(object_id)),refcount FROM v2_objects WHERE object_type<>2 AND state=1").unwrap();
+            for id in current.keys() {
+                assert!(live.iter().any(|row| row[0].as_deref()==Some(id.as_str()) && row[1].as_deref().unwrap().parse::<u64>().unwrap()>0),"B supports {id}");
+            }
+        });
+        // Restore only the client-side delayed plan, modeling interrupted cleanup.
+        let local = rusqlite::Connection::open(&store_path).unwrap();
+        let placeholders = (1..=saved.len()).map(|i|format!("?{i}")).collect::<Vec<_>>().join(",");
+        local.execute("DELETE FROM generation_retirement_tombstones WHERE device_seq=?1", [s]).unwrap();
+        local.execute(&format!("INSERT INTO generations VALUES ({placeholders})"), rusqlite::params_from_iter(saved)).unwrap();
+        drop(local);
+        std::fs::create_dir_all(&s_dir).unwrap();
+        for (name,bytes) in saved_files { std::fs::write(s_dir.join(name),bytes).unwrap(); }
+        db.execute("UPDATE t SET v=zeroblob(400)", []).unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let expected_db = std::fs::read(source.join("pages.db")).unwrap();
+        std::fs::write(source.join("files/payload"), &original).unwrap();
+        proxy.take_requests();
+        let mut publish = params.clone(); publish["generation"] = json!(s);
+        let frame = route_request_with(&mut consumer, route, 16, json!({"method":"backup.publish","params":publish}), CLOUD_WORK_TIMEOUT).await;
+        let requests = proxy.take_requests();
+        let old_claims = forwarded_claim_batches(&requests).iter().filter(|(_,ids)|!ids.is_disjoint(&s_only)).count();
+        let old_puts = forwarded_put_ids(&requests).iter().filter(|id|s_only.contains(*id)).count();
+        assert_eq!((old_claims,old_puts),(0,0),"obsolete S-only ids must receive zero ClaimBatch/PUT requests");
+        assert_eq!(frame.header.ty, FrameType::Response, "obsolete base must recapture once: {}", String::from_utf8_lossy(&frame.body));
+        let repaired: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(repaired["result"]["published"],true,"{repaired}");
+        let commits = requests.iter().filter(|request| !request.refused && request.json_body.as_ref().is_some_and(|body|body["op"]=="head_cas_commit")).count();
+        assert_eq!(commits,1,"one replacement generation must publish");
+        let local = rusqlite::Connection::open(&store_path).unwrap();
+        let c: u64 = local.query_row("SELECT MAX(device_seq) FROM generations",[],|row|row.get(0)).unwrap();
+        assert_eq!(c,s+2,"only one replacement capture is allocated");
+        let strikes: u64 = local.query_row("SELECT consecutive_failures FROM capture_attempt_latch WHERE id=1",[],|row|row.get(0)).unwrap();
+        assert_eq!(strikes,0,"obsolete staged base must not spend a capture strike");
+        drop(local);
+        std::fs::rename(home.join("staging"),home.join("staging-hidden")).unwrap();
+        std::fs::rename(home.join("page-map-cache"),home.join("page-map-cache-hidden")).unwrap();
+        let target = daemon.temp_dir.join("repaired-restore");
+        rpc(&mut consumer, route,17,"restore.run",json!({"generation":c,"targetRoot":target,"workerUrl":proxy.url(),"accountJwt":jwt})).await;
+        assert_eq!(std::fs::read(target.join("reuseproof_files/payload")).unwrap(),original);
+        assert_eq!(std::fs::read(target.join("reuseproof_pages/reuseproof/pages")).unwrap(),expected_db);
+    });
+}
+
+/// An unavailable capture-time head read must not prevent local staging. Cloud
+/// publication still reads the head before claiming any staged or reused piece.
+#[test]
+fn unavailable_capture_head_read_stages_locally_then_publishes_after_reconnect() {
+    let _kdf_slot = crate::support::kdf();
+    let _serial = serial();
+    let wrangler = required_runtime().expect("required Worker runtime");
+    let worker = WorkerHarness::start(wrangler, &[]).unwrap();
+    let client = worker.client_for_account([0xB8; 16]).unwrap();
+    let jwt = client.account_jwt().to_string();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (daemon, _module, mut consumer, route, log) =
+            open_engram_route_with_storage_logged().await;
+        let enrolled = rpc(&mut consumer, route, 10, "engram.enroll", json!({
+            "accountJwt": jwt, "quotaBytes": 1024_u64 * 1024 * 1024
+        })).await;
+        rpc(&mut consumer, route, 11, "engram.recovery_confirm", json!({
+            "recoveryCode": enrolled["result"]["recoveryCode"]
+        })).await;
+        let source = daemon.temp_dir.join("offline-capture-source");
+        std::fs::create_dir_all(source.join("tree")).unwrap();
+        std::fs::write(source.join("tree/data.bin"), vec![0x31; 96_000]).unwrap();
+        let descriptor = daemon.temp_dir.join("offline-capture-catalog.json");
+        std::fs::write(&descriptor, r#"{"schema_version":1,"module_id":"offline","entries":[{"entry_id":"offline/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap();
+        let params = json!({
+            "descriptorPath": descriptor, "sourceRoot": source,
+            "workerUrl": proxy.url(), "accountJwt": jwt
+        });
+        rpc(&mut consumer, route, 12, "backup.run", params.clone()).await;
+        let home = daemon.temp_dir.join("data/cortexkit/engram");
+        let mut last_generation = 1;
+        for (index, transport) in [false, true].into_iter().enumerate() {
+            let expected = vec![0x41 + index as u8; 96_000];
+            std::fs::write(source.join("tree/data.bin"), &expected).unwrap();
+            proxy.take_requests();
+            if transport {
+                proxy.set_fault(Some(Box::new(|request| {
+                    (request.method == "GET" && request.path.ends_with("/state"))
+                        .then_some(ProxyFault::DropRequest)
+                })));
+            } else {
+                proxy.set_refusal(Some(Box::new(|request| {
+                    request.method == "GET" && request.path.ends_with("/state")
+                })));
+            }
+            let line_start = log.lines().len();
+            let error = rpc_error(&mut consumer, route, 20 + index as u64 * 3,
+                "backup.run", params.clone()).await;
+            let local = rusqlite::Connection::open(home.join("store.db")).unwrap();
+            let generation: u64 = local.query_row(
+                "SELECT MAX(device_seq) FROM generations", [], |row| row.get(0)
+            ).unwrap();
+            assert_eq!(generation, last_generation + 1,
+                "head read failure must still stage a local generation: {error}");
+            let (published, pub_id): (bool, Vec<u8>) = local.query_row(
+                "SELECT published,pub_id FROM generations WHERE device_seq=?1", [generation],
+                |row| Ok((row.get(0)?,row.get(1)?))
+            ).unwrap();
+            assert!(!published, "the unavailable cloud cannot publish this generation");
+            assert!(home.join("staging").join(hex(&pub_id)).join("journal.bin").is_file());
+            assert_eq!(error["code"], "publish_cloud_head_read_failed", "{error}");
+            let lines = log.lines();
+            let warnings: Vec<_> = lines[line_start..].iter().filter(|line| {
+                line.starts_with("engram: capture head reconciliation unavailable (")
+            }).collect();
+            assert_eq!(warnings.len(), 1, "one capture fallback diagnostic: {lines:#?}");
+            assert!(warnings[0].contains(if transport { "Http(" } else { "Rejected(503," }),
+                "the diagnostic must name the head-read error: {}", warnings[0]);
+            let offline_requests = proxy.take_requests();
+            assert!(offline_requests.iter().any(|request| {
+                request.method == "GET" && request.path.ends_with("/state")
+                    && (request.refused || request.fault == Some(ProxyFault::DropRequest))
+            }));
+            assert!(forwarded_claim_batches(&offline_requests).is_empty(),
+                "publish admission must not claim while its head read is unavailable");
+            assert!(forwarded_put_ids(&offline_requests).is_empty());
+
+            proxy.set_refusal(None);
+            proxy.set_fault(None);
+            let mut publish = params.clone();
+            publish["generation"] = json!(generation);
+            let resumed = rpc(&mut consumer, route, 21 + index as u64 * 3,
+                "backup.publish", publish).await;
+            assert_eq!(resumed["result"]["generation"], generation,
+                "reconnect must publish the locally staged generation, not recapture");
+            assert_eq!(resumed["result"]["published"], true);
+            let requests = proxy.take_requests();
+            let head_read = requests.iter().position(|request| {
+                request.method == "GET" && request.path.ends_with("/state") && !request.refused
+            }).expect("publication must read the head again after reconnect");
+            let claim = requests.iter().position(|request| claim_batch_seq(request).is_some())
+                .expect("reconnected publication must claim its staged uploads");
+            assert!(head_read < claim, "publication admission must precede claims");
+            assert!(!forwarded_put_ids(&requests).is_empty());
+            assert_eq!(local.query_row::<u64,_,_>(
+                "SELECT MAX(device_seq) FROM generations", [], |row| row.get(0)
+            ).unwrap(), generation);
+            drop(local);
+            last_generation = generation;
+        }
+        std::fs::rename(home.join("staging"), home.join("staging-hidden")).unwrap();
+        let restored = daemon.temp_dir.join("reconnected-restore");
+        rpc(&mut consumer, route, 40, "restore.run", json!({
+            "generation": last_generation, "targetRoot": restored,
+            "workerUrl": proxy.url(), "accountJwt": jwt
+        })).await;
+        assert_eq!(std::fs::read(restored.join("offline_tree/data.bin")).unwrap(),
+            vec![0x42; 96_000]);
+    });
+}
