@@ -139,10 +139,11 @@ pub enum ExcludeRefusal {
     )]
     AutoVacuum(i64),
     #[error(
-        "pages reserve {0} bytes at their end for an extension (for example a checksum or \
-         encryption VFS) whose contents engram cannot recompute for rewritten pages"
+        "pages reserve {reserved} bytes at their end, and page {page} holds data there; an \
+         extension (for example a checksum or encryption VFS) uses that space, and engram \
+         cannot recompute it for the pages it rewrites"
     )]
-    ReservedBytes(u8),
+    ReservedBytesInUse { reserved: u8, page: u32 },
     #[error(
         "table {child:?} has a foreign key into excluded table {parent:?}; after the restore its \
          rows would reference rows that no longer exist"
@@ -828,26 +829,53 @@ fn collect(
     read_page: &mut dyn FnMut(u32) -> Result<Vec<u8>, String>,
     trees: &[ExcludedTree],
 ) -> Result<MaskWork, ExcludeRefusal> {
+    if page_count == 0 || !(512..=65_536).contains(&page_size) {
+        return Err(ExcludeRefusal::Corrupt(format!(
+            "{page_count} pages of {page_size} bytes is not a database"
+        )));
+    }
+    let page1 = read_page(1).map_err(ExcludeRefusal::Read)?;
+    if page1.len() != page_size {
+        return Err(ExcludeRefusal::Read(format!(
+            "page 1 is {} bytes, expected {page_size}",
+            page1.len()
+        )));
+    }
+    let reserved = usize::from(page1[RESERVED_BYTES_OFFSET]);
+    let usable = page_size - reserved;
+    // SQLite refuses databases whose usable page size is below 480 bytes.
+    if usable < 480 {
+        return Err(ExcludeRefusal::Corrupt(format!(
+            "usable page size {usable} is below SQLite's minimum"
+        )));
+    }
+    // Every page this reads is one the masked image rewrites or frees. If an
+    // extension keeps data in the reserved region (a checksum or an
+    // encryption nonce), it is non-zero on every page it covers, and the
+    // rewritten pages would need that extension to recompute it. A region
+    // that is zero on every page read was reserved but never used, and the
+    // rewritten pages keep it zero.
     let mut read = |number: u32| -> Result<Vec<u8>, ExcludeRefusal> {
-        let page = read_page(number).map_err(ExcludeRefusal::Read)?;
+        let page = if number == 1 {
+            page1.clone()
+        } else {
+            read_page(number).map_err(ExcludeRefusal::Read)?
+        };
         if page.len() != page_size {
             return Err(ExcludeRefusal::Read(format!(
                 "page {number} is {} bytes, expected {page_size}",
                 page.len()
             )));
         }
+        if page[usable..].iter().any(|&byte| byte != 0) {
+            return Err(ExcludeRefusal::ReservedBytesInUse {
+                reserved: reserved as u8,
+                page: number,
+            });
+        }
         Ok(page)
     };
-    if page_count == 0 || !(512..=65_536).contains(&page_size) {
-        return Err(ExcludeRefusal::Corrupt(format!(
-            "{page_count} pages of {page_size} bytes is not a database"
-        )));
-    }
     let page1 = read(1)?;
-    let reserved = page1[RESERVED_BYTES_OFFSET];
-    if reserved != 0 {
-        return Err(ExcludeRefusal::ReservedBytes(reserved));
-    }
     // plan_exclusion already asked PRAGMA auto_vacuum; the header field is
     // checked again because a caller can hand this any tree list.
     let largest_root = be_u32(&page1, LARGEST_ROOT_OFFSET);
@@ -858,8 +886,7 @@ fn collect(
     }
     let geometry = Geometry {
         page_count,
-        // No reserved bytes, as checked above, so every byte is usable.
-        usable: page_size,
+        usable,
         lock_page: 0x4000_0000u64 / page_size as u64 + 1,
     };
     let freelist = walk_freelist(&page1, &geometry, &mut read)?;
@@ -1249,6 +1276,12 @@ mod tests {
     /// excluded table takes a new row through `inserts` and stays sound.
     fn assert_masked(source: &Path, masked: &Path, excluded: &[&str], inserts: &[&str]) {
         let expected = in_snapshot(source, |connection| kept_dumps(connection, excluded));
+        // Every fixture keeps at least one non-empty table and one more
+        // object, so the comparison below can never pass by comparing nothing.
+        assert!(
+            expected.len() >= 2 && expected.values().any(|rows| !rows.is_empty()),
+            "the fixture keeps nothing to compare"
+        );
         let connection = Connection::open(masked).unwrap();
         assert_eq!(integrity(&connection), ["ok"]);
         assert!(rows(&connection, "PRAGMA foreign_key_check").is_empty());
@@ -1715,6 +1748,83 @@ mod tests {
         let masked = dir.join("masked.db");
         mask_to(source, excluded, &masked);
         masked
+    }
+
+    #[test]
+    fn an_unused_reserved_region_is_kept_zero_and_a_used_one_is_refused() {
+        let dir = tempdir("reserved");
+        let path = dir.join("source.db");
+        let writer = Connection::open(&path).unwrap();
+        // Reserve 12 bytes per page before the first page is written, as the
+        // production store this was measured on does.
+        let mut reserve: std::os::raw::c_int = 12;
+        let status = unsafe {
+            rusqlite::ffi::sqlite3_file_control(
+                writer.handle(),
+                c"main".as_ptr(),
+                rusqlite::ffi::SQLITE_FCNTL_RESERVE_BYTES,
+                (&mut reserve as *mut std::os::raw::c_int).cast(),
+            )
+        };
+        assert_eq!(status, rusqlite::ffi::SQLITE_OK);
+        writer
+            .execute_batch(&format!(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                {KEPT}
+                CREATE TABLE logs (id INTEGER PRIMARY KEY, msg TEXT NOT NULL, data BLOB);
+                CREATE INDEX logs_msg ON logs(msg);
+                WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 20000)
+                INSERT INTO logs SELECT i, printf('message %d', i),
+                    CASE WHEN i % 50 = 0 THEN randomblob(9000) END FROM c;"
+            ))
+            .unwrap();
+        let reserved = in_snapshot(&path, |c| {
+            let page1: Vec<u8> = c
+                .query_row("SELECT data FROM sqlite_dbpage WHERE pgno = 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            page1[RESERVED_BYTES_OFFSET]
+        });
+        assert_eq!(reserved, 12);
+        let masked = dir.join("masked.db");
+        let (_, image) = mask_to(&path, &["logs"], &masked);
+        assert!(image.tree_pages > 300, "{image:?}");
+        assert_masked(
+            &path,
+            &masked,
+            &["logs"],
+            &["INSERT INTO logs (msg, data) VALUES ('after restore', randomblob(10000))"],
+        );
+
+        // One non-zero byte in the reserved region of a page the masking
+        // reads means an extension owns that space: refuse.
+        let plan = in_snapshot(&path, |c| plan_exclusion(c, &["logs"]).unwrap());
+        let victim = plan.trees[plan.trees.len() - 1].root;
+        let error = in_snapshot(&path, |connection| {
+            let (page_count, page_size) = dbpage_geometry(connection).unwrap();
+            let mut statement = connection
+                .prepare("SELECT data FROM sqlite_dbpage WHERE pgno = ?1")
+                .unwrap();
+            let mut read = |n: u32| -> Result<Vec<u8>, String> {
+                let mut page: Vec<u8> = statement
+                    .query_row([n], |row| row.get(0))
+                    .map_err(|e| e.to_string())?;
+                if n == victim {
+                    *page.last_mut().unwrap() = 1;
+                }
+                Ok(page)
+            };
+            mask_excluded_trees(page_count, page_size, &mut read, &plan.trees).unwrap_err()
+        });
+        assert_eq!(
+            error,
+            ExcludeRefusal::ReservedBytesInUse {
+                reserved: 12,
+                page: victim
+            }
+        );
+        drop(writer);
     }
 
     #[test]

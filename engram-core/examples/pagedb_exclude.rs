@@ -19,6 +19,8 @@
 //!   pagedb_exclude diff <a.digests> <b.digests>
 //!       Count the pages whose digests differ (pages present in only one
 //!       count as differing).
+//!   pagedb_exclude plan <db> <table>...
+//!       Print the exclusion plan and its trigger warnings without masking.
 //!   pagedb_exclude tables <db> [limit]
 //!       List the largest tables by dbstat, with their indexes' pages added.
 //!   pagedb_exclude triggers <db> <table-or-prefix*>...
@@ -265,10 +267,40 @@ fn triggers(db: &Path, watched: &[&str]) -> Fallible<()> {
     Ok(())
 }
 
+fn plan(db: &Path, excluded: &[&str]) -> Fallible<()> {
+    let connection = open_read_only(db)?;
+    let plan = engram_core::page_exclude::plan_exclusion(&connection, excluded)?;
+    for tree in &plan.trees {
+        println!(
+            "tree {} (table {}) root {} {:?}",
+            tree.name, tree.table, tree.root, tree.kind
+        );
+    }
+    for warning in &plan.warnings {
+        println!(
+            "WARNING trigger {} on {} writes [{}]: {:?}",
+            warning.trigger,
+            warning.table,
+            warning.writes.join(", "),
+            warning.direction
+        );
+    }
+    println!(
+        "{} trees, {} warnings",
+        plan.trees.len(),
+        plan.warnings.len()
+    );
+    Ok(())
+}
+
 fn main() -> Fallible<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rest: Vec<&str> = args.iter().skip(3).map(String::as_str).collect();
     match args.first().map(String::as_str) {
+        Some("plan") if args.len() >= 3 => {
+            let excluded: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
+            plan(Path::new(&args[1]), &excluded)
+        }
         Some("mask") if args.len() >= 3 => mask(Path::new(&args[1]), Path::new(&args[2]), &rest),
         Some("digests") if args.len() >= 3 => digests(Path::new(&args[1]), &args[2], &rest),
         Some("diff") if args.len() == 3 => diff(Path::new(&args[1]), Path::new(&args[2])),
