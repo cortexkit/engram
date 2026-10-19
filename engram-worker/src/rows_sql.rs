@@ -6533,7 +6533,9 @@ mod index_membership_tests {
             },
         ])
         .unwrap();
-        rows.set_request_time(1_814_400_005);
+        // The release instant is an arbitrary time past one grace window.
+        let released_at = reclamation_tasks::RECLAMATION_GRACE_MS + 5;
+        rows.set_request_time(released_at);
         rows.apply(&[Effect::RemoveSessionRoot {
             session_ref: [5; 16],
             device: [1; 16],
@@ -6542,7 +6544,7 @@ mod index_membership_tests {
         .unwrap();
         assert_eq!(
             rows.object(&[3; 16]).unwrap().unwrap().unreferenced_since,
-            Some(1_814_400_005)
+            Some(released_at)
         );
         declaration.index_id = [9; 16];
         rows.apply(&declare_index(&rows, declaration, [1; 16]).unwrap())

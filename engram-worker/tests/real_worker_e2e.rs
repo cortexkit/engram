@@ -4383,14 +4383,17 @@ fn reserve_abandon_alarm_refunds_without_head_cas(
 //
 // The account Durable Object's alarm must take a generation that falls outside
 // the retention registers, and an abandoned upload, all the way to "R2 object
-// gone, row Deleted" with no client involved. The grace window is 21 days of
-// server clock, which the runtime cannot fake, so the trials advance the
+// gone, row Deleted" with no client involved. The grace window
+// (`RECLAMATION_GRACE_MS`) is measured on the server clock, which the runtime
+// cannot fake, so the trials advance the
 // account's stored clock with `age_account_clock` and then let the real alarm
 // run.
 
-/// Three weeks of grace plus a day, so every grace window opened before the
-/// shift has closed after it.
-const PAST_GRACE_MS: u64 = 22 * 24 * 60 * 60 * 1000;
+/// One grace window plus a day: after `age_account_clock` moves the account's
+/// clock forward by this much, every grace window opened before the move has
+/// closed.
+const PAST_GRACE_MS: u64 =
+    engram_core::cloud::reclamation::RECLAMATION_GRACE_MS + 24 * 60 * 60 * 1000;
 
 struct GenObject {
     id: [u8; 16],
