@@ -18416,9 +18416,24 @@ async fn handle_management_request(
     let _in_flight = InFlightOp::track(state, corr, &request.method);
 
     let result = if MANAGEMENT_OPS.contains(&request.method.as_str()) {
-        match approval::prepare(state, &request.method, &request.params) {
+        // Validation reads the keystore, SQLite and credential files. Keep it
+        // off the async workers just like execution, so slow local I/O cannot
+        // prevent the module connection from answering health probes.
+        let validation_state = Arc::clone(state);
+        let prepared = tokio::task::spawn_blocking(move || {
+            approval::prepare(&validation_state, &request.method, &request.params)
+                .map(|summary| (request, summary))
+        })
+        .await
+        .unwrap_or_else(|error| {
+            Err((
+                "internal_error".into(),
+                format!("management approval preparation failed: {error}"),
+            ))
+        });
+        match prepared {
             Err(refusal) => Err(refusal),
-            Ok(summary) => {
+            Ok((request, summary)) => {
                 let permission = match summary {
                     Some(summary) => state.operator.confirm(writer, &frame, summary).await,
                     None => Ok(()),
