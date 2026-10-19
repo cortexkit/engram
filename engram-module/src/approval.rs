@@ -1,0 +1,733 @@
+//! Validate management arguments before asking the person to approve an effect.
+
+use serde_json::Value;
+
+use crate::{
+    operator_confirm::{quoted, summary},
+    *,
+};
+
+type Refusal = (String, String);
+
+fn invalid(message: impl Into<String>) -> Refusal {
+    ("invalid_request".into(), message.into())
+}
+
+fn text<'a>(params: &'a Value, field: &str) -> Result<&'a str, Refusal> {
+    params[field]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid(format!("{field} must be a non-empty string")))
+}
+
+fn number(params: &Value, field: &str) -> Result<u64, Refusal> {
+    params[field]
+        .as_u64()
+        .ok_or_else(|| invalid(format!("{field} must be an unsigned integer")))
+}
+
+fn optional_number(params: &Value, field: &str) -> Result<Option<u64>, Refusal> {
+    params.get(field).map(|_| number(params, field)).transpose()
+}
+
+fn optional_bool(params: &Value, field: &str) -> Result<bool, Refusal> {
+    params
+        .get(field)
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| invalid(format!("{field} must be a boolean")))
+        })
+        .transpose()
+        .map(|value| value.unwrap_or(false))
+}
+
+fn confirmation(params: &Value) -> Result<(), Refusal> {
+    if params["confirm"] == true {
+        Ok(())
+    } else {
+        Err((
+            "confirmation_required".into(),
+            "confirm:true is required".into(),
+        ))
+    }
+}
+
+fn phrase(params: &Value, field: &str, expected: &str) -> Result<(), Refusal> {
+    if params[field].as_str() == Some(expected) {
+        Ok(())
+    } else {
+        Err((
+            "confirmation_required".into(),
+            format!("{field} must exactly equal {expected:?}"),
+        ))
+    }
+}
+
+fn hex16_field(params: &Value, field: &str) -> Result<String, Refusal> {
+    hex_to_16(text(params, field)?)
+        .map(|value| hex16(&value))
+        .ok_or_else(|| invalid(format!("{field} must be 32 hex chars")))
+}
+
+/// Only management's destructive or secret-bearing effects produce a summary.
+/// The request stays owned by its serving task while confirmation is pending;
+/// neither the summary nor an approval is stored for a subsequent call.
+pub(crate) fn prepare(
+    state: &EngramState,
+    method: &str,
+    params: &Value,
+) -> Result<Option<String>, Refusal> {
+    let effect = describe(state, method, params)?;
+    if effect.is_none() {
+        return Ok(None);
+    }
+    preflight(state, method, params)?;
+    Ok(effect)
+}
+
+fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<String>, Refusal> {
+    let effect = match method {
+        RETENTION_SET_OP => {
+            let (generations, days) = retention_policy_params(params)?;
+            format!(
+                "set backup retention to {generations} generations and {}",
+                days.map(|n| format!("{n} days"))
+                    .unwrap_or_else(|| "no age limit".into())
+            )
+        }
+        QUOTA_SET_OP => {
+            let quota = number(params, "quotaBytes")?;
+            format!("set the backup account storage quota to {quota} bytes")
+        }
+        PURGE_OP => {
+            phrase(
+                params,
+                "confirmPhrase",
+                "delete my cloud backups permanently",
+            )?;
+            "permanently purge the backup account and all cloud backups".into()
+        }
+        UNENROLL_OP => {
+            phrase(params, "confirmPhrase", "delete my local engram enrollment")?;
+            "delete local enrollment, keys, staged backups and session read cache".into()
+        }
+        ENROLL_OP => {
+            let local_only = optional_bool(params, "localOnly")?;
+            optional_number(params, "quotaBytes")?;
+            let existing = state.enrollment_checked()?;
+            // Once the keystore exists, enrollment can redisplay its pending
+            // recovery code from durable derivation material. That redisplay
+            // does not create an account or require the original account JWT.
+            if existing.is_none() && !local_only {
+                if number(params, "quotaBytes")? == 0 {
+                    return Err((
+                        "quota_bytes_required".into(),
+                        "quotaBytes must be positive".into(),
+                    ));
+                }
+                if let Some(jwt) = params.get("accountJwt") {
+                    account_id_from_jwt_sub(
+                        jwt.as_str()
+                            .ok_or_else(|| invalid("accountJwt must be a string"))?,
+                    )?;
+                }
+            }
+            if let Some(existing) = existing {
+                format!(
+                    "display the pending recovery code for account {}",
+                    hex16(&existing.account_id)
+                )
+            } else if local_only {
+                "create a local backup account and display its recovery code".into()
+            } else {
+                format!(
+                    "create a backup account with quota {} bytes and display its recovery code",
+                    number(params, "quotaBytes")?
+                )
+            }
+        }
+        RECOVER_OP => {
+            let account = hex16_field(params, "accountId")?;
+            let code = text(params, "recoveryCode")?;
+            engram_core::wrapper::normalize_code(code)
+                .map_err(|error| ("recovery_code_invalid".into(), format!("{error:?}")))?;
+            format!("replace device keys by recovering backup account {account}")
+        }
+        RECOVERY_CONFIRM_OP => {
+            let code = params["code"]
+                .as_str()
+                .or_else(|| params["recoveryCode"].as_str())
+                .ok_or_else(|| invalid("code is required"))?;
+            engram_core::wrapper::normalize_code(code)
+                .map_err(|error| ("recovery_code_invalid".into(), format!("{error:?}")))?;
+            "confirm the recovery code and commit pending account key replacement".into()
+        }
+        REVOKE_OP => {
+            confirmation(params)?;
+            let resumed = state
+                .store
+                .as_ref()
+                .map(|store| {
+                    Ok::<_, Refusal>(
+                        store.rotation_wal().map_err(store_error)?.is_some()
+                            || store
+                                .pending_recovery_confirm()
+                                .map_err(store_error)?
+                                .is_some(),
+                    )
+                })
+                .transpose()?
+                .unwrap_or(false);
+            if params.get("devicePseudonym").is_some() {
+                hex16_field(params, "devicePseudonym")?;
+            }
+            if resumed {
+                "resume pending account key rotation and display the replacement recovery code"
+                    .into()
+            } else {
+                let device = hex16_field(params, "devicePseudonym")?;
+                format!("revoke device {device}, rotate account keys and display the replacement recovery code")
+            }
+        }
+        ENROLL_APPROVE_OP => {
+            confirmation(params)?;
+            let challenge = decode_fixed_blob(params, "challengeId")?;
+            format!(
+                "enroll a device and export account keys for challenge {}",
+                hex32(&challenge)
+            )
+        }
+        ENROLL_COMPLETE_OP => {
+            let challenge = decode_blob(params, "challengeBlob")?;
+            engram_core::enrollment::EnrollmentChallenge::decode(&challenge)
+                .map_err(|error| invalid(format!("challengeBlob: {error:?}")))?;
+            if params.get("approveBlob").is_none() {
+                return Ok(None);
+            }
+            let approve = decode_blob(params, "approveBlob")?;
+            let pending = state
+                .store
+                .as_ref()
+                .ok_or_else(|| ("no_storage".into(), "no managed storage".into()))?
+                .pending_enrollment()
+                .map_err(store_error)?
+                .ok_or_else(|| {
+                    (
+                        "enrollment_missing".into(),
+                        "no pending enrollment request".into(),
+                    )
+                })?;
+            engram_core::enrollment::open_approve_blob(
+                &pending.request_blob,
+                pending.ephemeral_secret,
+                &challenge,
+                &approve,
+            )
+            .map_err(|error| invalid(format!("approveBlob: {error:?}")))?;
+            "install transferred backup account keys and device enrollment".into()
+        }
+        EXPORT_GENERATION_OP => {
+            let generation = number(params, "generationSeq")?;
+            let dir = text(params, "dir")?;
+            requested_generation_device(params)?;
+            format!(
+                "export generation {generation} including private account keys into {}",
+                quoted(dir)
+            )
+        }
+        GENERATION_RETIREMENT_BACKFILL_OP => {
+            let generation = number(params, "deviceSeq")?;
+            let publication = hex16_field(params, "pubId")?;
+            hex_to_32(text(params, "commitHash")?)
+                .ok_or_else(|| invalid("commitHash must be 64 hex chars"))?;
+            if text(params, "evidence")?.trim().is_empty() {
+                return Err(invalid("evidence must not be blank"));
+            }
+            phrase(params, "confirm", "BACKFILL RETIRED GENERATION EVIDENCE")?;
+            format!("record retired generation {generation} publication {publication} as operator-attested history")
+        }
+        RESTORE_RUN_OP => {
+            let paths = parse_restore_paths(params)?;
+            if paths.as_ref().is_some_and(Vec::is_empty) {
+                return Err(invalid("paths must not be empty"));
+            }
+            let device = requested_generation_device(params)?
+                .map(|id| hex16(&id))
+                .unwrap_or_else(|| "this device".into());
+            let generation = optional_number(params, "generation")?
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "latest".into());
+            for field in ["overwrite", "keepBackup", "dryRun"] {
+                optional_bool(params, field)?;
+            }
+            let target = match params.get("targetRoot") {
+                None | Some(Value::Null) => "original repository paths".into(),
+                Some(_) => quoted(text(params, "targetRoot")?),
+            };
+            let selection = if let Some(paths) = paths {
+                paths
+                    .iter()
+                    .map(|path| quoted(path))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            } else if let Some(entry) = params.get("entry") {
+                quoted(
+                    entry
+                        .as_str()
+                        .ok_or_else(|| invalid("entry must be a string"))?,
+                )
+            } else {
+                "all entries".into()
+            };
+            // A dry run creates only disposable preparation work, never installs.
+            if params["dryRun"] == true {
+                return Ok(None);
+            }
+            let backup = if params["keepBackup"] == false {
+                "none"
+            } else {
+                "7 days"
+            };
+            format!("restore {device}/{generation} paths={selection} into {target}; overwrite={}, backup={backup}", params["overwrite"] == true)
+        }
+        RESTORE_UNIT_OP => {
+            let generation = number(params, "generation")?;
+            requested_generation_device(params)?;
+            let kind = text(params, "kind")?;
+            let id = text(params, "id")?;
+            restore_unit::sanitize_unit_id(id).map_err(|error| ("id_invalid".into(), error))?;
+            let root = if params.get("projectRoot").is_some() {
+                let path = text(params, "projectRoot")?;
+                if !Path::new(path).is_absolute() {
+                    return Err(invalid("projectRoot must be an absolute path"));
+                }
+                quoted(path)
+            } else {
+                "configured owners".into()
+            };
+            if params.get("runId").is_some() {
+                restore_unit::id_from_param(Some(text(params, "runId")?))?;
+            }
+            let mode = params
+                .get("mode")
+                .map(|mode| quoted(&mode.to_string()))
+                .unwrap_or_else(|| "owner default".into());
+            format!("restore unit {} id {} generation {generation} into {root}, replacing owner data; mode={mode}", quoted(kind), quoted(id))
+        }
+        SESSION_FORCE_TAKE_OP => {
+            confirmation(params)?;
+            let session = EngramState::session_ref(params)?;
+            format!("forcibly replace the writer of session {}", hex16(&session))
+        }
+        SESSION_PARK_REPAIR_OP => {
+            let session = EngramState::session_ref(params)?;
+            let retry = optional_number(params, "retryGeneration")?;
+            let abandon = optional_bool(params, "abandon")?;
+            if retry.is_none() && !abandon {
+                return Err(invalid("provide retryGeneration or abandon:true"));
+            }
+            if let Some(generation) = retry {
+                format!(
+                    "retry takeover of parked session {} at generation {generation}",
+                    hex16(&session)
+                )
+            } else {
+                format!("abandon the parked writer of session {}", hex16(&session))
+            }
+        }
+        _ => return Ok(None),
+    };
+    if !params.is_object() {
+        return Err(invalid("params must be an object"));
+    }
+    // Validate shared cloud argument types, even if a local retry will not use
+    // them. A malformed value must not cause a presence prompt.
+    for field in ["workerUrl", "accountJwt", "jwtPath", "enableAttestation"] {
+        if params.get(field).is_some() {
+            text(params, field)?;
+        }
+    }
+    let effect = summary(effect)?;
+    Ok(Some(effect))
+}
+
+fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Refusal> {
+    let needs_enrollment = !matches!(
+        method,
+        ENROLL_OP
+            | RECOVER_OP
+            | ENROLL_COMPLETE_OP
+            | RECOVERY_CONFIRM_OP
+            | GENERATION_RETIREMENT_BACKFILL_OP
+            | SESSION_FORCE_TAKE_OP
+            | SESSION_PARK_REPAIR_OP
+    );
+    let current = state.enrollment_checked()?;
+    if needs_enrollment && current.is_none() {
+        return Err(("not_enrolled".into(), "run engram.enroll first".into()));
+    }
+    state
+        .store
+        .as_ref()
+        .ok_or_else(|| ("no_storage".into(), "no managed storage".into()))?;
+    if !matches!(
+        method,
+        GENERATION_RETIREMENT_BACKFILL_OP | SESSION_FORCE_TAKE_OP | SESSION_PARK_REPAIR_OP
+    ) {
+        state
+            .keystore
+            .as_ref()
+            .ok_or_else(|| ("no_storage".into(), "no keystore home".into()))?;
+    }
+    if method == UNENROLL_OP
+        && current
+            .as_ref()
+            .is_some_and(|current| !current.cloud_purged)
+    {
+        return Err((
+            "account_still_live".into(),
+            "local enrollment can only be deleted after a completed cloud purge".into(),
+        ));
+    }
+    if method == RESTORE_UNIT_OP {
+        let cfg = config::default_path()
+            .map(|path| config::load(&path))
+            .transpose()
+            .map_err(|error| ("config_invalid".into(), format!("{error:?}")))?
+            .flatten()
+            .unwrap_or_default();
+        let kind = text(params, "kind")?;
+        if !cfg.restore_kinds.contains_key(kind) {
+            return Err((
+                "unknown_kind".into(),
+                format!("restore kind '{kind}' is not configured"),
+            ));
+        }
+    }
+    if let Some(url) = params.get("workerUrl") {
+        let url = reqwest::Url::parse(
+            url.as_str()
+                .ok_or_else(|| invalid("workerUrl must be a string"))?,
+        )
+        .map_err(|_| invalid("workerUrl must be an HTTP(S) URL"))?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return Err(invalid("workerUrl must be an HTTP(S) URL"));
+        }
+    }
+    if matches!(
+        method,
+        RETENTION_SET_OP | QUOTA_SET_OP | PURGE_OP | RECOVER_OP | EXPORT_GENERATION_OP
+    ) {
+        let target = cloud_target_for_publish(params)?;
+        let code = match method {
+            RETENTION_SET_OP => "cloud_unconfigured",
+            EXPORT_GENERATION_OP => "export_cloud_not_configured",
+            RECOVER_OP => "invalid_request",
+            _ => "cloud_required",
+        };
+        let target = target.ok_or_else(|| {
+            (
+                code.into(),
+                "the operation requires the cloud control plane".into(),
+            )
+        })?;
+        if method == RETENTION_SET_OP && target.jwt.is_empty() {
+            return Err((
+                "cloud_unconfigured".into(),
+                "an account JWT is required to set retention policy".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_requests() -> Vec<(&'static str, Value)> {
+        let code = engram_core::wrapper::generate_code(&[7; 16]);
+        vec![
+            (RETENTION_SET_OP, json!({"keepGenerations":3,"keepDays":7})),
+            (QUOTA_SET_OP, json!({"quotaBytes":4096})),
+            (
+                PURGE_OP,
+                json!({"confirmPhrase":"delete my cloud backups permanently"}),
+            ),
+            (
+                UNENROLL_OP,
+                json!({"confirmPhrase":"delete my local engram enrollment"}),
+            ),
+            (ENROLL_OP, json!({"localOnly":true})),
+            (
+                RECOVER_OP,
+                json!({"accountId":"11".repeat(16),"recoveryCode":code.as_str()}),
+            ),
+            (RECOVERY_CONFIRM_OP, json!({"code":code.as_str()})),
+            (
+                REVOKE_OP,
+                json!({"confirm":true,"devicePseudonym":"22".repeat(16)}),
+            ),
+            (
+                ENROLL_APPROVE_OP,
+                json!({"confirm":true,"challengeId":engram_core::jwt::b64url_encode(&[3;32])}),
+            ),
+            (
+                EXPORT_GENERATION_OP,
+                json!({"generationSeq":8,"dir":"/tmp/export"}),
+            ),
+            (
+                GENERATION_RETIREMENT_BACKFILL_OP,
+                json!({"deviceSeq":9,"pubId":"33".repeat(16),"commitHash":"44".repeat(32),"evidence":"independent ledger","confirm":"BACKFILL RETIRED GENERATION EVIDENCE"}),
+            ),
+            (
+                RESTORE_RUN_OP,
+                json!({"generation":5,"paths":["magic-context/store"],"targetRoot":"/tmp/restore","overwrite":true}),
+            ),
+            (
+                RESTORE_UNIT_OP,
+                json!({"generation":5,"kind":"workspace","id":"project"}),
+            ),
+            (
+                SESSION_FORCE_TAKE_OP,
+                json!({"sessionRef":"55".repeat(16),"confirm":true}),
+            ),
+            (
+                SESSION_PARK_REPAIR_OP,
+                json!({"sessionRef":"55".repeat(16),"abandon":true}),
+            ),
+        ]
+    }
+
+    #[test]
+    fn destructive_and_secret_bearing_requests_each_have_an_effect_summary() {
+        let state = EngramState::default();
+        let requests = valid_requests();
+        assert_eq!(requests.len(), 15);
+        let gated = requests
+            .iter()
+            .map(|(method, _)| *method)
+            .collect::<std::collections::BTreeSet<_>>();
+        for (method, params) in requests {
+            let effect = describe(&state, method, &params).unwrap().unwrap();
+            assert!(!effect.is_empty(), "{method}");
+            assert!(effect.len() <= 200, "{method}: {effect}");
+            assert!(effect.is_ascii(), "{method}");
+            assert!(
+                !effect.contains("recoveryCode"),
+                "recovery code values must never enter prompts"
+            );
+        }
+        for method in MANAGEMENT_OPS {
+            if !gated.contains(method) && *method != ENROLL_COMPLETE_OP {
+                assert_eq!(
+                    describe(&state, method, &json!({})).unwrap(),
+                    None,
+                    "{method}"
+                );
+            }
+        }
+        assert_eq!(
+            describe(&state, RESTORE_RUN_OP, &json!({"dryRun":true})).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn malformed_management_arguments_never_produce_an_approval_summary() {
+        let state = EngramState::default();
+        for (method, params) in [
+            (RETENTION_SET_OP, json!({"keepGenerations":0})),
+            (RETENTION_SET_OP, json!({"keepGenerations":1,"keepDays":0})),
+            (QUOTA_SET_OP, json!({"quotaBytes":-1})),
+            (PURGE_OP, json!({"confirmPhrase":"yes"})),
+            (UNENROLL_OP, json!({})),
+            (ENROLL_OP, json!({"localOnly":"true"})),
+            (RECOVER_OP, json!({"accountId":"bad","recoveryCode":"bad"})),
+            (RECOVERY_CONFIRM_OP, json!({"code":"bad"})),
+            (REVOKE_OP, json!({"confirm":true,"devicePseudonym":"bad"})),
+            (
+                ENROLL_APPROVE_OP,
+                json!({"confirm":true,"challengeId":"AQ"}),
+            ),
+            (
+                ENROLL_COMPLETE_OP,
+                json!({"challengeBlob":"AQ","approveBlob":"!"}),
+            ),
+            (EXPORT_GENERATION_OP, json!({"generationSeq":1,"dir":""})),
+            (GENERATION_RETIREMENT_BACKFILL_OP, json!({"deviceSeq":1})),
+            (RESTORE_RUN_OP, json!({"targetRoot":42})),
+            (RESTORE_RUN_OP, json!({"generation":"latest"})),
+            (RESTORE_RUN_OP, json!({"keepBackup":"false"})),
+            (RESTORE_RUN_OP, json!({"paths":[]})),
+            (RESTORE_RUN_OP, json!({"paths":[42]})),
+            (
+                RESTORE_UNIT_OP,
+                json!({"generation":1,"kind":"workspace","id":"../escape"}),
+            ),
+            (
+                SESSION_FORCE_TAKE_OP,
+                json!({"sessionRef":"55".repeat(16),"confirm":false}),
+            ),
+            (
+                SESSION_PARK_REPAIR_OP,
+                json!({"sessionRef":"55".repeat(16)}),
+            ),
+        ] {
+            assert!(
+                describe(&state, method, &params).is_err(),
+                "{method}: {params}"
+            );
+        }
+        for (method, mut params) in valid_requests() {
+            params["workerUrl"] = json!(42);
+            assert!(describe(&state, method, &params).is_err(), "{method}");
+        }
+    }
+
+    #[test]
+    fn effect_summaries_name_targets_values_and_backup_expiry_without_injection() {
+        let state = EngramState::default();
+        let params = json!({"generation":7,"paths":["magic-context/store"],"targetRoot":"/tmp/\"; purge\n\u{202e}","overwrite":true});
+        let effect = describe(&state, RESTORE_RUN_OP, &params).unwrap().unwrap();
+        assert!(effect.contains("magic-context/store"));
+        assert!(effect.contains("this device/7"));
+        assert!(effect.contains(&quoted(params["targetRoot"].as_str().unwrap())));
+        assert!(effect.contains("overwrite=true, backup=7 days"));
+        assert!(!effect.contains('\n'));
+        assert!(!effect.contains('\u{202e}'));
+        assert_eq!(
+            describe(
+                &state,
+                RETENTION_SET_OP,
+                &json!({"keepGenerations":12,"keepDays":30})
+            )
+            .unwrap()
+            .unwrap(),
+            "set backup retention to 12 generations and 30 days"
+        );
+        assert!(describe(&state, QUOTA_SET_OP, &json!({"quotaBytes":4096}))
+            .unwrap()
+            .unwrap()
+            .contains("4096 bytes"));
+        assert!(describe(
+            &state,
+            EXPORT_GENERATION_OP,
+            &json!({"generationSeq":1,"dir":"x".repeat(201)})
+        )
+        .is_err());
+        let code = engram_core::wrapper::generate_code(&[8; 16]);
+        assert!(
+            !describe(&state, RECOVERY_CONFIRM_OP, &json!({"code":code.as_str()}))
+                .unwrap()
+                .unwrap()
+                .contains(code.as_str())
+        );
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_or_unauthenticated_enrollment_transfer_never_prompts() {
+        use engram_core::enrollment::*;
+        let dir = cortexkit_test_support::ScratchDir::new("engram-approval-transfer");
+        let descriptor = cortexkit_store_types::StorageDescriptor {
+            module_id: "engram-approval-test".into(),
+            storage_namespace: "engram".into(),
+            isolation: cortexkit_store_types::Isolation::Module,
+            backend: cortexkit_store_types::StorageBackend::Sqlite {
+                path: dir.path().join("store.db").to_string_lossy().into_owned(),
+            },
+        };
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        let secret = [7; 32];
+        let public =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret)).to_bytes();
+        let request = EnrollmentRequest::new([1; 16], [2; 32], public).encode();
+        store
+            .put_pending_enrollment(&engram_store::PendingEnrollmentRow {
+                account_id: [1; 16],
+                request_digest: EnrollmentRequest::digest(&request),
+                request_blob: request.clone(),
+                ephemeral_secret: secret,
+                device_seed: [3; 32],
+            })
+            .unwrap();
+        let state = EngramState {
+            store: Some(store),
+            ..EngramState::default()
+        };
+        let challenge = build_challenge(&request, [4; 32], [5; 32])
+            .unwrap()
+            .challenge_wire;
+        let transfer = EnrollmentTransfer {
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            bmks: vec![(0, [3; 32])],
+            genesis_wire: vec![4],
+            control_records: vec![vec![4]],
+            last_data_root: vec![5; 32],
+            last_control_root: [6; 32],
+            token_roots: vec![],
+            retired_terminal_roots: vec![],
+        };
+        let approve = seal_approve_blob(&request, &challenge, [5; 32], &transfer).unwrap();
+        let mut params = json!({"challengeBlob":engram_core::jwt::b64url_encode(&challenge),"approveBlob":engram_core::jwt::b64url_encode(&approve)});
+        assert!(describe(&state, ENROLL_COMPLETE_OP, &params)
+            .unwrap()
+            .is_some());
+        let mut corrupt = approve.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        params["approveBlob"] = json!(engram_core::jwt::b64url_encode(&corrupt));
+        assert_eq!(
+            describe(&state, ENROLL_COMPLETE_OP, &params).unwrap_err().0,
+            "invalid_request"
+        );
+        params["approveBlob"] = json!("AQ");
+        assert!(describe(&state, ENROLL_COMPLETE_OP, &params).is_err());
+        params.as_object_mut().unwrap().remove("approveBlob");
+        assert_eq!(describe(&state, ENROLL_COMPLETE_OP, &params).unwrap(), None);
+        params["challengeBlob"] = json!("AQ");
+        assert!(describe(&state, ENROLL_COMPLETE_OP, &params).is_err());
+    }
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_or_impossible_requests_fail_before_presence_is_requested() {
+        let state = EngramState::default();
+        assert_eq!(
+            prepare(&state, ENROLL_OP, &json!({"localOnly":true}))
+                .unwrap_err()
+                .0,
+            "no_storage"
+        );
+        assert_eq!(
+            prepare(&state, RETENTION_SET_OP, &json!({"keepGenerations":1}))
+                .unwrap_err()
+                .0,
+            "not_enrolled"
+        );
+        assert_eq!(
+            prepare(&state, RETENTION_SET_OP, &json!({"keepGenerations":0}))
+                .unwrap_err()
+                .0,
+            "invalid_request"
+        );
+        assert_eq!(
+            prepare(&state, RESTORE_RUN_OP, &json!({})).unwrap_err().0,
+            "not_enrolled"
+        );
+        assert_eq!(
+            prepare(&state, RESTORE_RUN_OP, &json!({"dryRun":true})).unwrap(),
+            None
+        );
+    }
+}

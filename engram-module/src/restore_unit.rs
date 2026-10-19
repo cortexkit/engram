@@ -236,7 +236,7 @@ fn command_hex(command_id: &[u8; 16]) -> String {
     crate::hex_bytes(command_id)
 }
 
-fn id_from_param(value: Option<&str>) -> Result<[u8; 16], (String, String)> {
+pub(super) fn id_from_param(value: Option<&str>) -> Result<[u8; 16], (String, String)> {
     let Some(value) = value else {
         let mut id = [0u8; 16];
         getrandom::getrandom(&mut id).expect("OS CSPRNG");

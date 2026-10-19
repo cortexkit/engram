@@ -19,6 +19,7 @@
 //! typed not-implemented errors — never fabricated results.
 
 mod agent_sync;
+mod approval;
 mod capture_hold;
 mod capture_manifest;
 mod cloud;
@@ -28,6 +29,7 @@ mod device_streams;
 mod export;
 mod fleet;
 mod keystore;
+mod operator_confirm;
 mod private_data;
 mod reply;
 mod repos;
@@ -2291,6 +2293,7 @@ const MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS: u32 = 3;
 /// The keystore holds enrollment (device keys, BMKs) in a 0600 file
 /// outside every catalog root.
 struct EngramState {
+    operator: operator_confirm::Connection,
     store: Option<engram_store::EngramStore>,
     keystore: Option<keystore::KeystoreFile>,
     connection_file_path: PathBuf,
@@ -2346,6 +2349,7 @@ struct EngramState {
 impl Default for EngramState {
     fn default() -> Self {
         Self {
+            operator: Default::default(),
             store: None,
             keystore: None,
             connection_file_path: PathBuf::new(),
@@ -16983,6 +16987,7 @@ where
         None => (None, None),
     };
     let state = Arc::new(EngramState {
+        operator: operator_confirm::Connection::new(&ack.subc_ops),
         store,
         keystore,
         connection_file_path: config.connection_file_path.clone(),
@@ -17102,6 +17107,7 @@ where
     for scheduler in schedulers {
         scheduler.abort();
     }
+    state.operator.close();
     result
 }
 
@@ -17963,6 +17969,9 @@ async fn handle_frame(
     writer: &mpsc::Sender<Frame>,
     state: &Arc<EngramState>,
 ) -> Result<bool, ModuleError> {
+    if state.operator.reply(&frame) {
+        return Ok(true);
+    }
     match frame.header.ty {
         FrameType::Ping if frame.header.channel == 0 => {
             let pong = Frame::build_with_version(
@@ -17991,7 +18000,7 @@ async fn handle_frame(
         }
         // The daemon accepted the readiness declaration sent by `declare_ready`:
         // new routes are admitted from now on, and there is nothing to record.
-        // Engram sends no other request on this connection, so a channel-0
+        // Operator confirmations use separate correlations, so a channel-0
         // Response with this correlation id can only be that reply. A refusal
         // recorded earlier is cleared, though engram declares only once.
         FrameType::Response if frame.header.channel == 0 && frame.header.corr == READY_CORR => {
@@ -18407,7 +18416,21 @@ async fn handle_management_request(
     let _in_flight = InFlightOp::track(state, corr, &request.method);
 
     let result = if MANAGEMENT_OPS.contains(&request.method.as_str()) {
-        run_management_op(Arc::clone(state), request.method, request.params).await
+        match approval::prepare(state, &request.method, &request.params) {
+            Err(refusal) => Err(refusal),
+            Ok(summary) => {
+                let permission = match summary {
+                    Some(summary) => state.operator.confirm(writer, &frame, summary).await,
+                    None => Ok(()),
+                };
+                match permission {
+                    Err(refusal) => Err(refusal),
+                    Ok(()) => {
+                        run_management_op(Arc::clone(state), request.method, request.params).await
+                    }
+                }
+            }
+        }
     } else {
         Err((
             "unknown_method".to_string(),
@@ -18602,6 +18625,13 @@ async fn send_route_error(
 ) -> Result<(), ModuleError> {
     let mut error =
         serde_json::to_value(ErrorBody::new(code, message)).map_err(ModuleError::Json)?;
+    if matches!(
+        code,
+        "operator_declined" | "operator_presence_unavailable" | "operator_confirm_failed"
+    ) {
+        error["message"] = json!("operator confirmation refused this operation");
+        error["detail"] = json!({ "daemonCode": message });
+    }
     if code == "offset_mismatch" {
         if let Ok(offset) = serde_json::from_str::<serde_json::Value>(message) {
             error["expectedOffset"] = offset["expectedOffset"].clone();
@@ -29485,6 +29515,7 @@ mod tests {
         (
             path,
             EngramState {
+                operator: Default::default(),
                 store: Some(store),
                 keystore: Some(keystore),
                 connection_file_path,

@@ -21,6 +21,8 @@ use subc_transport::{authenticate_client, connection_file, read_frame, write_fra
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+// Operator confirmation can take 290 seconds before the operation begins;
+// leave at least 300 seconds, plus room for a long purge or restore.
 const READ_TIMEOUT: Duration = Duration::from_secs(3600);
 
 type OpResult<T> = Result<T, String>;

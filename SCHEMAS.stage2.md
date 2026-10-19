@@ -13,6 +13,38 @@ truncated. This is a reply refusal, not rollback: a mutating operation may
 already have completed. Narrow a query (for example by session or generation,
 or a smaller page) before retrying; do not blindly repeat a mutation.
 
+## Operator approval
+
+Destructive and secret-bearing management requests require a fresh approval
+from the person at the Mac through the daemon's Touch ID prompt. Arguments
+are validated before confirmation, and a refusal never enters the operation.
+`confirm:true` and confirmation phrases remain required where documented;
+they do not replace operator presence. Callers must allow **at least 300 s**
+for a gated call (the confirmation exchange alone may take 290 s).
+
+Gated methods: `engram.purge`, `engram.unenroll`, `engram.retention_set`,
+`engram.quota_set`, `engram.enroll`, `engram.recover`,
+`engram.recovery_confirm`, `engram.revoke`, `engram.enroll_approve`,
+`engram.enroll_complete` when installing `approveBlob`,
+`engram.export_generation`, `engram.generation_retirement_backfill`,
+`restore.run` except `dryRun:true`, `restore.unit`, `session.force_take`,
+and `session.park_repair`. Read-only status, capture, verify, ordinary backups
+and coordinated session writes/handoff do not require presence.
+
+| Refusal code | Meaning |
+| --- | --- |
+| `operator_declined` | The person declined, the daemon withdrew the request, or decline backoff refused it. |
+| `operator_presence_unavailable` | Presence could not be established, the connection/deadline failed, the reply was malformed, or the daemon returned an unknown code. |
+| `operator_confirm_failed` | The daemon lacks `operator.confirm`, rejected the summary, or does not permit this module/caller route to request confirmation. |
+
+These errors include `detail.daemonCode` with the daemon's refusal code (or
+a local diagnostic such as `unsupported_control_frame` for an older daemon).
+Every failure refuses the operation. Approval authorizes only that one
+in-flight request: retries, resumed purges, recovery-code redisplays and
+idempotent sets ask again. No approval is cached. Long or unsafe summaries
+are refused with `invalid_request`, never truncated. Caller-provided values
+are quoted and control, invisible and non-ASCII characters are escaped.
+
 ## Session lifecycle
 
 ### `session.admit`

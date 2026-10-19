@@ -179,8 +179,13 @@ after its own `PurgeRequest` moves the head.
 The module already holds the device key, so the management operations that
 send these acts (`engram.retention_set`, `engram.purge`, `engram.quota_set`,
 and the cutover tooling for reseed) build and sign the record and send it with
-the JWT they already require. There is no new human step, except the
-recovery code for `ReseedOverride`.
+the JWT they already require. Device signatures are not evidence of current
+operator approval: the module holds those keys even when a local program is
+the caller. Destructive and secret-bearing management operations therefore
+also require a fresh daemon-mediated Touch ID approval before execution.
+Every refusal fails closed, and a retry asks again. See `SCHEMAS.stage2.md`,
+"Operator approval", for the methods, named refusals and caller timeout.
+`ReseedOverride` tooling still requires the recovery code as well.
 
 ## Open item not settled here
 
