@@ -4084,6 +4084,7 @@ impl EngramState {
         &self,
         store: &engram_store::EngramStore,
         ks: &keystore::Keystore,
+        published: Option<&engram_store::GenerationRow>,
         rejected: &[(String, String)],
         absent: &[AbsentPortableSource],
     ) -> Result<CarriedModules, (String, String)> {
@@ -4093,11 +4094,8 @@ impl EngramState {
                 format!("cannot read {what} to carry rejected modules forward: {error}"),
             )
         };
-        let published = store
-            .newest_published_generation()
-            .map_err(|error| unreadable("the published head", format!("{error:?}")))?;
         let base = match published {
-            Some(row) => Some(row),
+            Some(row) => Some(row.clone()),
             None if ks.cloud_quota_bytes.is_none() => store
                 .generation(None)
                 .map_err(|error| unreadable("the newest local generation", format!("{error:?}")))?,
@@ -4146,6 +4144,66 @@ impl EngramState {
             }
         }
         Ok(carried)
+    }
+
+    /// Reconcile a commit that landed before its local completion write, before
+    /// choosing any reuse source. An unknown remote head is not an older head.
+    fn reconcile_capture_head(
+        &self,
+        params: &serde_json::Value,
+        store: &engram_store::EngramStore,
+        kf: &keystore::KeystoreFile,
+        ks: &keystore::Keystore,
+    ) -> Result<(), (String, String)> {
+        if ks.cloud_quota_bytes.is_none()
+            || params["captureOnly"].as_bool() == Some(true)
+            || params["stageOnly"].as_bool() == Some(true)
+        {
+            return Ok(());
+        }
+        let published = store.newest_published_generation().map_err(store_error)?;
+        let pending = store.list_unpublished_generations().map_err(store_error)?;
+        let mut attempted = false;
+        for row in &pending {
+            if store
+                .publication_attempt(row.device_seq)
+                .map_err(store_error)?
+                .is_some()
+            {
+                attempted = true;
+                break;
+            }
+        }
+        if published.is_none() && !attempted {
+            return Ok(());
+        }
+        let Some(target) =
+            cloud_worker_target(params, ks, Some(kf)).or_else(|| cloud_target(params))
+        else {
+            return Ok(());
+        };
+        let observed = target
+            .read_publish_head(&ks.account_id, &ks.device_pseudonym)
+            .map_err(|error| ("cloud_head_read_failed".into(), format!("{error:?}")))?;
+        if published
+            .as_ref()
+            .is_some_and(|row| observed == (Some(row.manifest_object_id), Some(row.commit_hash)))
+            || (published.is_none() && observed == (None, None))
+        {
+            return Ok(());
+        }
+        if let Some(row) = pending
+            .iter()
+            .find(|row| observed == (Some(row.manifest_object_id), Some(row.commit_hash)))
+        {
+            self.publish_generation(params, row)?;
+            return Ok(());
+        }
+        Err((
+            "cloud_equivocation_detected".into(),
+            "calling device head is not a known local publication; refusing reuse of an older head"
+                .into(),
+        ))
     }
 
     /// `backup.status` — the design's status contract (§13/§15 of
@@ -12122,6 +12180,7 @@ fn publish_phase_error(error: (String, String)) -> (String, String) {
     if code == "nothing_to_publish"
         || code == "staging_missing"
         || code == "stale_dedup_plan"
+        || code == "stale_publication_base"
         || code.ends_with("_version_mismatch")
         || code.starts_with("publish_")
     {
@@ -13247,14 +13306,46 @@ impl EngramState {
         serde_json::to_value(result).map_err(|error| ("export_failed".into(), error.to_string()))
     }
 
-    /// `backup.publish` resumes the cloud half for an unpublished staged
-    /// generation without walking or chunking any source path.
+    /// Resume a staged publication, or recapture once when its source head has
+    /// been superseded and its immutable reuse inventory is no longer safe.
     fn backup_publish(
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.backup_publish_for_caller(params, engram_store::CaptureCaller::Management)
+    }
+
+    fn backup_publish_for_caller(
+        &self,
+        params: &serde_json::Value,
+        caller: engram_store::CaptureCaller,
+    ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Publish)?;
-        let result = self.backup_publish_inner(params);
+        let mut result = self.backup_publish_inner(params);
+        if matches!(&result, Err((code, _)) if code == "stale_publication_base") {
+            let mut retry = params.clone();
+            retry["stalePublicationBaseRetry"] = json!(true);
+            let mut cost = None;
+            result = self.backup_run_inner(&retry, &mut cost);
+            if let Some(store) = &self.store {
+                let (code, detail) = match &result {
+                    Ok(_) => (None, None),
+                    Err((code, detail)) => (Some(code.as_str()), Some(detail.as_str())),
+                };
+                store
+                    .record_capture_attempt_with_cost(
+                        code,
+                        detail,
+                        cost.map(|cost| engram_store::CaptureAttemptCost {
+                            bytes_read: cost.source_bytes_read,
+                            bytes_written: cost.local_bytes_written,
+                        }),
+                        Some(capture_environment_token(self, &retry)),
+                        caller,
+                    )
+                    .map_err(store_error)?;
+            }
+        }
         self.refresh_health_cache();
         result
     }
@@ -13331,6 +13422,13 @@ impl EngramState {
             "keystore_failed".into(),
             "keystore disappeared during backup preflight".into(),
         ))?;
+        self.reconcile_capture_head(params, store, kf, &ks)?;
+        let ks = self.enrollment_checked()?.ok_or((
+            "keystore_failed".into(),
+            "keystore disappeared during head reconciliation".into(),
+        ))?;
+        // All reuse providers and the immutable CAS base share this selection.
+        let published_head = store.newest_published_generation().map_err(store_error)?;
         // Capture set: explicit {descriptorPath, sourceRoot} params
         // (single-module mode, tests and targeted runs), or — absent
         // both — FLEET DISCOVERY (SUBC ruling (a)): walk the daemon
@@ -13528,7 +13626,13 @@ impl EngramState {
         let carried = if invalid_descriptors.is_empty() && absent_sources.is_empty() {
             CarriedModules::default()
         } else {
-            self.carry_forward_rejected_modules(store, &ks, &invalid_descriptors, &absent_sources)?
+            self.carry_forward_rejected_modules(
+                store,
+                &ks,
+                published_head.as_ref(),
+                &invalid_descriptors,
+                &absent_sources,
+            )?
         };
         for status in &mut fleet_status {
             if status["status"] == "invalid" {
@@ -13610,15 +13714,6 @@ impl EngramState {
         // None skips both, and the capture proceeds with an empty map against
         // a genesis plan -- the full re-upload the guard was built to prevent,
         // staged in full and then swept when the head CAS refuses it.
-        let published_head = store.newest_published_generation().map_err(|error| {
-            (
-                "store_unreadable".to_string(),
-                format!(
-                    "cannot read the published head, refusing to capture against an \
-                     unknown one: {error:?}"
-                ),
-            )
-        })?;
         if let Some(newest) = published_head.as_ref() {
             // Phase writes bracket the intervals that are otherwise silent. The
             // rebuild's slab fetch is the longest of them and had no surface at
@@ -13831,15 +13926,7 @@ impl EngramState {
         // PageDb entries patch against the PUBLISHED head's page map. The head
         // is read here, before capture, and is the same one the publish below
         // names as `expected_head`. With no head every PageDb entry is a Base.
-        let publication_head = store.newest_publication_head().map_err(|error| {
-            (
-                "store_unreadable".to_string(),
-                format!(
-                    "cannot read the published head, refusing to capture PageDb entries \
-                     against an unknown one: {error:?}"
-                ),
-            )
-        })?;
+        let publication_head = published_head.as_ref().map(generation_commit_ref);
         let head_map_bmk = ks.bmk_for_epoch(0).ok_or((
             "keystore_corrupt".to_string(),
             "epoch-zero BMK required for the page-map cache".to_string(),
@@ -13852,10 +13939,8 @@ impl EngramState {
             Some(head) => {
                 // Only a lookup hint: without it the reader walks every
                 // staging directory, which finds the same objects.
-                let head_staging_dir = store
-                    .generation(Some(head.device_seq))
-                    .ok()
-                    .flatten()
+                let head_staging_dir = published_head
+                    .as_ref()
                     .map(|row| kf.data_dir().join("staging").join(hex16(&row.pub_id)));
                 published_head_maps = PublishedHeadMaps {
                     reader: MapObjectReader {
@@ -14093,15 +14178,15 @@ impl EngramState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_micros() as u64)
             .unwrap_or(0);
-        let planned_expected_head = store
-            .publication_head_before(device_seq)
-            .map_err(store_error)?
-            .map(|previous| engram_core::staging::StagedCommitRef {
-                object_id: previous.object_id,
-                commit_hash: previous.commit_hash,
-                key_epoch: previous.key_epoch,
-                encoding_id: previous.encoding_id,
-            });
+        let planned_expected_head =
+            publication_head
+                .as_ref()
+                .map(|previous| engram_core::staging::StagedCommitRef {
+                    object_id: previous.object_id,
+                    commit_hash: previous.commit_hash,
+                    key_epoch: previous.key_epoch,
+                    encoding_id: previous.encoding_id,
+                });
         // The publication intent `build_publication` returns is not used:
         // the plan journaled below carries the expected head the publish
         // fences on. It is still given the real head (or the all-zero "no
@@ -14408,6 +14493,18 @@ impl EngramState {
         note_capture_phase(store, "publishing");
         let cloud_result = match self.publish_generation(params, &generation) {
             Ok(result) => result,
+            Err((code, _))
+                if code == "stale_publication_base"
+                    && params["stalePublicationBaseRetry"].as_bool() != Some(true) =>
+            {
+                let mut retry = params.clone();
+                retry["stalePublicationBaseRetry"] = json!(true);
+                return self.backup_run_inner_with_manifest_limit(
+                    &retry,
+                    capture_cost,
+                    manifest_upload_limit,
+                );
+            }
             Err((code, message))
                 if code == "stale_dedup_plan" && stale_dedup_retry_available(params) =>
             {
@@ -14669,6 +14766,22 @@ impl EngramState {
                 "cloud backups were purged; captureOnly remains available for local staging".into(),
             ));
         }
+        let newest = store.newest_publication_head().map_err(store_error)?;
+        if Self::generation_is_stale(Some(&journal), newest.as_ref()) {
+            // The retention floor protects the newest head's complete support
+            // closure, so one recapture from that head replaces every obsolete
+            // reuse source without discovering condemned ids one at a time.
+            store
+                .delete_generation(generation.device_seq, "stale_publication_base")
+                .map_err(store_error)?;
+            finish_staged_plan_retirement(
+                kf,
+                generation.device_seq,
+                generation.pub_id,
+                "publication base is no longer the newest head",
+            );
+            return Err(("stale_publication_base".into(), "staged publication was based on an older head; recapture from the newest published generation".into()));
+        }
         ensure_cloud_plane_version(&target)?;
         // `/sync` proves the current control head with the enrolled device key
         // and no bearer. A brand-new account has no server roster yet, so only
@@ -14708,6 +14821,44 @@ impl EngramState {
             "keystore_corrupt".into(),
             "keystore vanished during v2 cloud sync".into(),
         ))?;
+
+        if newest.is_some()
+            || store
+                .publication_attempt(generation.device_seq)
+                .map_err(store_error)?
+                .is_some()
+        {
+            let observed = target
+                .read_publish_head(&ks.account_id, &ks.device_pseudonym)
+                .map_err(|error| ("cloud_head_read_failed".into(), format!("{error:?}")))?;
+            let local = newest
+                .as_ref()
+                .map(|head| (head.object_id, head.commit_hash));
+            let landed = observed
+                == (
+                    Some(generation.manifest_object_id),
+                    Some(generation.commit_hash),
+                );
+            if !landed && observed != (local.map(|head| head.0), local.map(|head| head.1)) {
+                let pending = store.list_unpublished_generations().map_err(store_error)?;
+                if let Some(known) = pending
+                    .iter()
+                    .find(|row| observed == (Some(row.manifest_object_id), Some(row.commit_hash)))
+                {
+                    self.publish_generation(params, known)?;
+                    // Publishing the known landed head sweeps the older
+                    // generation that this call was originally asked to publish.
+                    return Err((
+                        "stale_publication_base".into(),
+                        "a newer landed publication was reconciled; recapture from its head".into(),
+                    ));
+                }
+                return Err((
+                    "cloud_equivocation_detected".into(),
+                    "calling device head is not a known local publication".into(),
+                ));
+            }
+        }
 
         let journal_cursor = store.journal_cursor().map_err(store_error)?;
         let mut attempt = match store
@@ -14976,9 +15127,8 @@ impl EngramState {
     /// - `plan.expected_head = None` matches "no reconciled head exists";
     /// - `plan.expected_head = Some(ref)` matches the newest published row or
     ///   observed-landed tombstone's object id;
-    /// - a legacy journal with NO plan (`publication: None`) is NEVER stale
-    ///   by this predicate (its publish path recomputes expected_head fresh;
-    ///   compat fallback, none exist in prod);
+    /// - a legacy journal with NO plan (`publication: None`) is not classified
+    ///   by this predicate; publication refuses it as `staging_incompatible`;
     /// - a journal that is definitively absent, incomplete, or corrupt counts
     ///   as STALE — it can never publish anyway (publish would fail with
     ///   `staging_missing`) — but ONLY when at least one published generation
@@ -15662,7 +15812,8 @@ impl EngramState {
     /// generations row + its store-level dependents (staging_journal,
     /// restore_unit_runs) and remove the on-disk staging dir. Logs one line
     /// per swept generation (eprintln, matching the boot plaintext sweep
-    /// style). Called after successful publication and on every scheduler tick.
+    /// style). Called after successful publication; boot and scheduler admission
+    /// preserve complete obsolete plans as signals that recapture is needed.
     fn sweep_stale_generations(
         &self,
         store: &engram_store::EngramStore,
@@ -16911,17 +17062,8 @@ fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
         }
     }
 
-    // Boot-time stale-generation sweep (Bug 1, recovery): a publish that
-    // landed on a binary WITHOUT this fix leaves previously staged
-    // generations stranded — their expected_head no longer matches the new
-    // published head and their pins may reference objects that never reached
-    // the cloud. Boot on the fixed binary reconciles: re-evaluate every
-    // staged-unpublished generation against the current published head and
-    // retire the stale ones (row + dependents + staging dir). On a
-    // never-published account nothing is swept (fail-safe).
-    if let (Some(store), Some(kf)) = (state.store.as_ref(), state.keystore.as_ref()) {
-        state.sweep_stale_generations(store, kf);
-    }
+    // Keep complete unpublished plans for publication admission: an obsolete
+    // base is a recapture-needed signal, including after a restart.
     Ok(())
 }
 
@@ -17200,7 +17342,7 @@ fn log_cloud_quota(state: &EngramState) {
 /// snapshot while continuing past plans that delete themselves as unpublishable.
 /// Keeping the walk here makes the queue progress rule directly testable without
 /// waiting for the five-minute ticker.
-async fn drain_staged_backlog(state: Arc<EngramState>, publish_params: serde_json::Value) {
+async fn drain_staged_backlog(state: Arc<EngramState>, publish_params: serde_json::Value) -> bool {
     // The listing is a SQLite read, so it runs on the blocking pool like
     // every other store access from this loop. A failed read is logged and
     // drains nothing this tick; it is not an empty backlog.
@@ -17219,11 +17361,11 @@ async fn drain_staged_backlog(state: Arc<EngramState>, publish_params: serde_jso
             eprintln!(
                 "engram scheduler: backlog drain skipped, staged generations unreadable: {error}"
             );
-            return;
+            return false;
         }
         Err(join) => {
             eprintln!("engram scheduler: backlog drain skipped, listing panicked: {join}");
-            return;
+            return false;
         }
     };
     // The store API stays oldest-first for its sweep and inspection callers.
@@ -17235,15 +17377,17 @@ async fn drain_staged_backlog(state: Arc<EngramState>, publish_params: serde_jso
         let seq = row.device_seq;
         let mut params = publish_params.clone();
         params["generation"] = json!(seq);
-        let outcome =
-            tokio::task::spawn_blocking(move || drain_state.backup_publish(&params)).await;
+        let outcome = tokio::task::spawn_blocking(move || {
+            drain_state.backup_publish_for_caller(&params, engram_store::CaptureCaller::Scheduler)
+        })
+        .await;
         match outcome {
             Ok(Ok(response)) => {
                 eprintln!(
                     "engram scheduler: drained backlog generation {} (published)",
                     response["generation"]
                 );
-                break;
+                return true;
             }
             Ok(Err((code, message))) => {
                 eprintln!("engram scheduler: backlog drain gen {seq} failed [{code}]: {message}");
@@ -17266,6 +17410,7 @@ async fn drain_staged_backlog(state: Arc<EngramState>, publish_params: serde_jso
             }
         }
     }
+    false
 }
 
 fn hash_capture_path_identity(hasher: &mut blake3::Hasher, path: &std::path::Path) {
@@ -17759,11 +17904,8 @@ async fn scheduler_loop_with_params(state: Arc<EngramState>, scheduler_params: s
                     params
                 });
 
-                if let (Some(store), Some(keystore)) =
-                    (state.store.as_ref(), state.keystore.as_ref())
-                {
-                    state.sweep_stale_generations(store, keystore);
-                }
+                // Complete obsolete plans stay queued until the drain can
+                // replace them, even when a recent head makes capture not due.
                 // Retention is measured in days, so this per-tick pass is almost always
                 // a no-op; it keeps a long-running daemon from waiting for a restart.
                 state
@@ -17786,9 +17928,11 @@ async fn scheduler_loop_with_params(state: Arc<EngramState>, scheduler_params: s
         // be waiting) but closes the capture gate below: the backpressure cap
         // exists to stop staging piling up, and an unknown count cannot show
         // that it is under the cap.
-        if staged_backlog.is_some_and(|count| count > 0) && can_publish {
-            drain_staged_backlog(Arc::clone(&state), scheduler_params.clone()).await;
-        }
+        let drained = if staged_backlog.is_some_and(|count| count > 0) && can_publish {
+            drain_staged_backlog(Arc::clone(&state), scheduler_params.clone()).await
+        } else {
+            false
+        };
         let backlog_state = Arc::clone(&state);
         let staged_backlog =
             tokio::task::spawn_blocking(move || staged_backlog_count(&backlog_state))
@@ -17808,7 +17952,7 @@ async fn scheduler_loop_with_params(state: Arc<EngramState>, scheduler_params: s
                 "engram scheduler: {staged_backlog} staged generations await publish; \
                  skipping capture until the backlog drains"
             );
-        } else {
+        } else if !drained {
             capture_scheduler_tick_with_evaluation(Arc::clone(&state), &inputs, prepared_capture)
                 .await;
         }
@@ -20995,16 +21139,18 @@ mod tests {
                     continue;
                 }
                 if method == "GET" && path.ends_with("/state") {
-                    let (manifest_id, head_hash) = committed.expect("commit precedes /state");
                     let state_body = serde_json::to_vec(&json!({
-                        "calling_device_head": {
+                        "calling_device_head": committed.map(|(manifest_id, head_hash)| json!({
                             "manifest_id": hex16(&manifest_id),
                             "head_hash": hex32(&head_hash),
-                        }
+                        }))
                     }))
                     .unwrap();
                     mock_respond(&mut stream, "application/json", &state_body);
-                    return;
+                    if committed.is_some() {
+                        return;
+                    }
+                    continue;
                 }
                 assert!(
                     method == "POST" && path.ends_with("/publish"),
@@ -31135,7 +31281,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_retires_stale_generation_before_serving() {
+    fn startup_preserves_obsolete_plan_as_a_recapture_signal() {
         let _kdf_slot = crate::test_support::kdf();
         let (path, state, ks, generation) = staged_successor_after_published_head();
         let descriptor = ceremony_test_storage_descriptor(&path);
@@ -31150,12 +31296,12 @@ mod tests {
             store
                 .generation(Some(generation.device_seq))
                 .unwrap()
-                .is_none(),
-            "startup must retire the stale durable row without waiting for a scheduler tick"
+                .is_some(),
+            "startup must preserve the obsolete row until publication admission recaptures it"
         );
         assert!(
-            !staging_dir.exists(),
-            "startup must remove the retired generation's staging directory"
+            staging_dir.exists(),
+            "startup must keep the immutable plan needed to identify its obsolete base"
         );
 
         drop(store);
@@ -32541,6 +32687,58 @@ mod tests {
         params["descriptorPath"] = json!(descriptor);
         params["sourceRoot"] = json!(source);
         Some((worker, path, state, params))
+    }
+
+    #[test]
+    fn obsolete_backlog_recaptures_even_when_the_current_head_is_recent() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((_worker, path, state, params)) = upload_retry_fixture([0xf3; 16]) else {
+            return;
+        };
+        state.backup_run_management(&params).unwrap();
+        let mut stage = params.clone();
+        stage["captureOnly"] = json!(true);
+        let staged = state.backup_run_management(&stage).unwrap();
+        let seq = staged["generation"].as_u64().unwrap();
+        let local = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        // A failed cleanup must not erase the need to replace this old plan.
+        local.execute_batch(&format!("CREATE TRIGGER interrupt_cleanup BEFORE DELETE ON generations WHEN OLD.device_seq={seq} BEGIN SELECT RAISE(ABORT,'interrupted cleanup'); END")).unwrap();
+        std::fs::write(path.join("upload-source/tree/data.bin"), vec![0x6b; 96_000]).unwrap();
+        state.backup_run_management(&params).unwrap();
+        local
+            .execute_batch("DROP TRIGGER interrupt_cleanup")
+            .unwrap();
+        let state = Arc::new(state);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        assert!(
+            runtime.block_on(drain_staged_backlog(Arc::clone(&state), params)),
+            "obsolete backlog must recapture without waiting for the daily schedule"
+        );
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(store.unpublished_count().unwrap(), 0);
+        assert_eq!(
+            store
+                .newest_published_generation()
+                .unwrap()
+                .unwrap()
+                .device_seq,
+            seq + 2
+        );
+        let attempt = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(attempt.caller, engram_store::CaptureCaller::Scheduler);
+        assert_eq!(attempt.consecutive_failures, 0);
+        assert_eq!(
+            state
+                .consecutive_stale_dedup_self_heals
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        drop(local);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -36256,9 +36454,9 @@ mod tests {
     }
 
     #[test]
-    fn boot_sweep_retires_stale_only_when_published_head_exists() {
+    fn boot_preserves_complete_plans_until_publication_admission() {
         let _kdf_slot = crate::test_support::kdf();
-        startup_retires_stale_generation_before_serving();
+        startup_preserves_obsolete_plan_as_a_recapture_signal();
         let (path, state, source, descriptor) = backup_test_fixture();
         state
             .backup_run_management(&json!({
