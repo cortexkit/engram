@@ -33,6 +33,8 @@ pub mod envelope;
 #[cfg(feature = "client")]
 pub mod filetree_pack;
 pub mod jwt;
+#[cfg(feature = "capture-db")]
+pub mod page_exclude;
 pub mod path_identity;
 #[cfg(feature = "client")]
 pub mod private_fs;

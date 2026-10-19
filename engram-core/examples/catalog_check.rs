@@ -17,17 +17,32 @@
 //! an explicit single-descriptor run refuses), so this report names the absent
 //! path before the next fleet backup begins.
 //!
+//! The preflight also checks every page-db entry that declares
+//! `exclude_tables`: it opens that database read only (`mode=ro`, the way
+//! capture opens it), resolves the b-trees capture would empty from the
+//! database's current schema, walks them, and lists them with any trigger
+//! warnings. If capture would refuse the exclusion, the entry is reported as
+//! not captured with the refusal, because capture skips that entry alone and
+//! carries its last good copy forward.
+//!
+//! Every entry key this build does not know is printed as a WARNING with its
+//! entry id. Capture ignores such keys, so a misspelling silently does nothing
+//! (a misspelled `exclude_tables` backs every table up); the warning is the
+//! only place it shows. Warnings do not change the exit status.
+//!
 //! Scan and report logic lives in `engram_core::catalog_placement`, not in this
 //! example, so daemon tests can compare the check with `fleet::discover` over the
 //! same fixture. This example only chooses the root, prints the report, and
 //! returns its status.
 //!
-//! The command makes no network calls and does not open databases. Usage:
+//! The command makes no network calls and opens only the page-db databases
+//! whose entries declare `exclude_tables`, read only. Usage:
 //!   cargo run -p engram-core --example catalog_check -- [fleet-data-home]
 //!
 //! Exit 0 means the scan found nothing that would leave a module or entry
 //! uncaptured. Exit 1 is returned for a
-//! rejected descriptor, an absent portable source, a fatal or unresolved module
+//! rejected descriptor, an absent portable source, an `exclude_tables` capture
+//! would refuse or could not check, a fatal or unresolved module
 //! mismatch, or a root with no descriptors.
 
 use std::path::PathBuf;

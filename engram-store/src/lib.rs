@@ -1701,6 +1701,11 @@ pub enum GenerationCaptureSkipCause {
     /// entry was not captured; the row says whether its last good copy from
     /// an earlier generation was carried forward in its place.
     PortableSourceAbsent,
+    /// A PageDb entry's `exclude_tables` could not be emptied in the captured
+    /// snapshot (for example, a kept table has a foreign key into an excluded
+    /// one). The entry was not captured; the row names the refusal and says
+    /// whether its last good copy was carried forward in its place.
+    PageDbExclusionRefused,
     /// A cause written by a newer build. Skips are stored inside each
     /// generation row, so without this an older build (after a rollback)
     /// would fail to read the whole generation over one unknown word.
@@ -1732,6 +1737,7 @@ impl GenerationCaptureSkipCause {
             Self::WorkspaceInvalidName => "workspace_invalid_name",
             Self::DescriptorRejected => "descriptor_rejected",
             Self::PortableSourceAbsent => "portable_source_absent",
+            Self::PageDbExclusionRefused => "page_db_exclusion_refused",
             Self::Unrecognized => "unrecognized",
         }
     }

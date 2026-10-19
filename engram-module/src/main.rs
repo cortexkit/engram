@@ -1244,6 +1244,11 @@ struct HealthSnapshot {
     /// Portable entries (id, reason) the newest generation did not capture
     /// because their source was absent. Any entry degrades health.
     absent_sources: Vec<(String, String)>,
+    /// Page-db entries (id, reason) the newest generation did not capture
+    /// because their `exclude_tables` could not be emptied in the snapshot;
+    /// their last good copy stands in, so new writes are not backed up. Any
+    /// entry degrades health.
+    refused_exclusions: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -1295,9 +1300,42 @@ fn absent_portable_sources_json(row: Option<&engram_store::GenerationRow>) -> se
 
 /// (entry id, reason) for every skip that records an absent portable source.
 fn absent_portable_sources(skips: &[engram_store::GenerationCaptureSkip]) -> Vec<(String, String)> {
+    skips_with_cause(
+        skips,
+        engram_store::GenerationCaptureSkipCause::PortableSourceAbsent,
+    )
+}
+
+/// The newest generation's `page_db_exclusion_refused` skips as
+/// `[{entryId, reason}]`, or null when the generation records no skips.
+fn refused_table_exclusions_json(row: Option<&engram_store::GenerationRow>) -> serde_json::Value {
+    match row.and_then(|row| row.capture_skips.as_ref()) {
+        None => serde_json::Value::Null,
+        Some(skips) => json!(refused_table_exclusions(skips)
+            .into_iter()
+            .map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason}))
+            .collect::<Vec<_>>()),
+    }
+}
+
+/// (entry id, reason) for every skip that records a page-db entry whose
+/// `exclude_tables` could not be emptied in the captured snapshot.
+fn refused_table_exclusions(
+    skips: &[engram_store::GenerationCaptureSkip],
+) -> Vec<(String, String)> {
+    skips_with_cause(
+        skips,
+        engram_store::GenerationCaptureSkipCause::PageDbExclusionRefused,
+    )
+}
+
+fn skips_with_cause(
+    skips: &[engram_store::GenerationCaptureSkip],
+    cause: engram_store::GenerationCaptureSkipCause,
+) -> Vec<(String, String)> {
     skips
         .iter()
-        .filter(|skip| skip.cause == engram_store::GenerationCaptureSkipCause::PortableSourceAbsent)
+        .filter(|skip| skip.cause == cause)
         .map(|skip| (skip.entry_id.clone(), skip.reason.clone()))
         .collect()
 }
@@ -1743,6 +1781,15 @@ impl CarriedModules {
     }
 }
 
+/// The generation a capture carries entries forward from: its device
+/// sequence number, the key epoch its objects were sealed under, and its
+/// staged journal.
+struct CarryBase {
+    generation: u64,
+    key_epoch: u32,
+    journal: engram_core::staging::Journal,
+}
+
 /// A portable entry of a valid module whose declared source does not exist
 /// at capture time (for example a folder the module has not created yet).
 struct AbsentPortableSource {
@@ -1964,8 +2011,16 @@ fn cap_escalation_json(
 /// how many contiguous runs, how many free pages were backed up as zeros
 /// instead of their leftover deleted bytes, and how long that hold lasted. A
 /// module owner asks these to judge what a capture costs their database.
-fn page_db_capture_log_line(entry_id: &str, status: &engram_core::staging::PageDbStatus) -> String {
-    format!(
+///
+/// For an entry with `exclude_tables` it also names the excluded tables, how
+/// many b-trees and pages were emptied, and every trigger that writes across
+/// the exclusion boundary, so the owner sees what a restore will need.
+fn page_db_capture_log_line(
+    entry_id: &str,
+    status: &engram_core::staging::PageDbStatus,
+    exclusion: Option<&engram_core::staging::PageDbExclusionStatus>,
+) -> String {
+    let mut line = format!(
         "engram: page-db capture {entry_id} pages={} copied={} ranges={} zeroed={} \
          read_began={} read_ended={} read_hold_ms={:.3}",
         status.page_count,
@@ -1975,7 +2030,42 @@ fn page_db_capture_log_line(entry_id: &str, status: &engram_core::staging::PageD
         page_db_timestamp(status.read_began),
         page_db_timestamp(status.read_ended),
         status.read_transaction_hold.as_secs_f64() * 1000.0,
-    )
+    );
+    if let Some(exclusion) = exclusion {
+        line.push_str(&format!(
+            " excluded_tables={} excluded_trees={} excluded_tree_pages={} free_pages={} \
+             warnings={}",
+            exclusion.tables.join(","),
+            exclusion.trees.len(),
+            exclusion.tree_pages,
+            exclusion.free_pages,
+            exclusion.warnings.len(),
+        ));
+        for warning in &exclusion.warnings {
+            line.push_str(&format!(" warning={warning:?}"));
+        }
+    }
+    line
+}
+
+/// The `excludeTables` block of one PageDb entry in `backup.run` and
+/// `backup.status` (camelCase like every key on those surfaces; the catalog
+/// key it reports on is `exclude_tables`); null for an entry that declares
+/// none.
+fn page_db_exclusion_json(
+    exclusion: Option<&engram_core::staging::PageDbExclusionStatus>,
+) -> serde_json::Value {
+    match exclusion {
+        None => serde_json::Value::Null,
+        Some(exclusion) => json!({
+            "tables": exclusion.tables,
+            "trees": exclusion.trees,
+            "treePages": exclusion.tree_pages,
+            "freePages": exclusion.free_pages,
+            "trunks": exclusion.trunks,
+            "warnings": exclusion.warnings,
+        }),
+    }
 }
 
 fn page_db_timestamp(timestamp: Option<std::time::SystemTime>) -> String {
@@ -3518,6 +3608,21 @@ impl EngramState {
                     .join("; ")
             )
         };
+        // A refused table exclusion means that entry's last good copy stands
+        // in for it: its new writes are not backed up until the database or
+        // its exclude_tables list is fixed, so it degrades health by name.
+        let exclusion_detail = if snap.refused_exclusions.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " exclusions=REFUSED ({})",
+                snap.refused_exclusions
+                    .iter()
+                    .map(|(entry_id, reason)| format!("{entry_id}: {reason}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
         let readiness_refusal = self
             .readiness_refusal
             .read()
@@ -3532,6 +3637,7 @@ impl EngramState {
             && snap.session_history_errors.is_empty()
             && snap.descriptor_rejections.is_empty()
             && snap.absent_sources.is_empty()
+            && snap.refused_exclusions.is_empty()
             && readiness_refusal.is_none()
         {
             HealthStatus::Ok
@@ -3605,7 +3711,7 @@ impl EngramState {
             .map(|refusal| format!("readiness_refused: {refusal}; "))
             .unwrap_or_default();
         let detail = format!(
-            "{readiness_detail}enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}{descriptor_detail}{absent_detail}",
+            "{readiness_detail}enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}{descriptor_detail}{absent_detail}{exclusion_detail}",
             snap.staged,
             last_published,
             if snap.cloud_configured { "yes" } else { "no" },
@@ -3624,6 +3730,7 @@ impl EngramState {
             "keystoreError": snap.keystore_error,
             "descriptorRejections": snap.descriptor_rejections.iter().map(|(module_id, reason)| json!({"module": module_id, "reason": reason})).collect::<Vec<_>>(),
             "absentPortableSources": snap.absent_sources.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
+            "refusedTableExclusions": snap.refused_exclusions.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
             "sessionHistoryErrors": snap.session_history_errors.iter().map(|(session, message)| json!({"sessionRef":hex16(session),"code":session_writer_stop_code(message),"message":message})).collect::<Vec<_>>(),
             "capturesRunning": captures_running,
             "stagedUnpublished": snap.staged_unpublished,
@@ -3994,21 +4101,32 @@ impl EngramState {
         };
         // A failed read keeps the previous list: an empty one would read as
         // "every portable source is present".
-        let absent_sources = match self.store.as_ref().map(|store| store.generation(None)) {
-            None | Some(Ok(None)) => Vec::new(),
-            Some(Ok(Some(row))) => row
-                .capture_skips
-                .as_deref()
-                .map(absent_portable_sources)
-                .unwrap_or_default(),
-            Some(Err(error)) => {
-                eprintln!("engram: health refresh kept prior absent sources: {error}");
-                self.health_cache
-                    .read()
-                    .map(|previous| previous.absent_sources.clone())
-                    .unwrap_or_default()
-            }
-        };
+        let (absent_sources, refused_exclusions) =
+            match self.store.as_ref().map(|store| store.generation(None)) {
+                None | Some(Ok(None)) => (Vec::new(), Vec::new()),
+                Some(Ok(Some(row))) => {
+                    let skips = row.capture_skips.as_deref().unwrap_or_default();
+                    (
+                        absent_portable_sources(skips),
+                        refused_table_exclusions(skips),
+                    )
+                }
+                Some(Err(error)) => {
+                    eprintln!(
+                        "engram: health refresh kept prior absent sources and refused \
+                         exclusions: {error}"
+                    );
+                    self.health_cache
+                        .read()
+                        .map(|previous| {
+                            (
+                                previous.absent_sources.clone(),
+                                previous.refused_exclusions.clone(),
+                            )
+                        })
+                        .unwrap_or_default()
+                }
+            };
         let snapshot = HealthSnapshot {
             last_journal,
             session_history_errors: self.session_history_errors(),
@@ -4032,6 +4150,7 @@ impl EngramState {
             last_verify_run,
             descriptor_rejections,
             absent_sources,
+            refused_exclusions,
         };
         install_health_refresh(&self.health_cache, prior_publish, snapshot);
     }
@@ -4092,6 +4211,52 @@ impl EngramState {
         rejected: &[(String, String)],
         absent: &[AbsentPortableSource],
     ) -> Result<CarriedModules, (String, String)> {
+        let not_captured = rejected
+            .iter()
+            .map(|(module_id, _)| module_id.as_str())
+            .chain(absent.iter().map(|source| source.entry_id.as_str()))
+            .collect::<Vec<_>>();
+        let Some(CarryBase {
+            generation: device_seq,
+            key_epoch,
+            journal,
+        }) = self.carry_base_journal(store, ks, &not_captured)?
+        else {
+            return Ok(CarriedModules::default());
+        };
+        let mut carried = CarriedModules {
+            from_generation: Some(device_seq),
+            ..Default::default()
+        };
+        for (module_id, _) in rejected {
+            for (entry_id, items) in carried_module_entries(&journal, key_epoch, module_id) {
+                carried.entries.insert(entry_id, (module_id.clone(), items));
+            }
+        }
+        // An absent source's entry is named exactly by its (valid) module's
+        // plan, so it is looked up by id rather than by prefix.
+        for source in absent {
+            if let Some(items) = journal.entries.get(&source.entry_id) {
+                carried.entries.insert(
+                    source.entry_id.clone(),
+                    (source.module_id.clone(), carried_items(items, key_epoch)),
+                );
+            }
+        }
+        Ok(carried)
+    }
+
+    /// The generation a capture carries entries forward from; `None` when
+    /// there is none. See
+    /// `carry_forward_rejected_modules` for which generation that is and why
+    /// an unreadable journal refuses the capture. `not_captured` names the
+    /// modules or entries being carried, for that refusal's message.
+    fn carry_base_journal(
+        &self,
+        store: &engram_store::EngramStore,
+        ks: &keystore::Keystore,
+        not_captured: &[&str],
+    ) -> Result<Option<CarryBase>, (String, String)> {
         let unreadable = |what: &str, error: String| {
             (
                 "store_unreadable".to_string(),
@@ -4106,7 +4271,7 @@ impl EngramState {
             None => None,
         };
         let Some(base) = base else {
-            return Ok(CarriedModules::default());
+            return Ok(None);
         };
         let (journal, _) = self.resume_generation_journal(&base, ks).map_err(|error| {
             (
@@ -4115,39 +4280,16 @@ impl EngramState {
                     "modules or entries {} are not being captured and generation {}'s staged \
                      journal, \
                      which holds their last good entries, cannot be read: {error}",
-                    rejected
-                        .iter()
-                        .map(|(module_id, _)| module_id.as_str())
-                        .chain(absent.iter().map(|source| source.entry_id.as_str()))
-                        .collect::<Vec<_>>()
-                        .join(", "),
+                    not_captured.join(", "),
                     base.device_seq
                 ),
             )
         })?;
-        let mut carried = CarriedModules {
-            from_generation: Some(base.device_seq),
-            ..Default::default()
-        };
-        for (module_id, _) in rejected {
-            for (entry_id, items) in carried_module_entries(&journal, base.key_epoch, module_id) {
-                carried.entries.insert(entry_id, (module_id.clone(), items));
-            }
-        }
-        // An absent source's entry is named exactly by its (valid) module's
-        // plan, so it is looked up by id rather than by prefix.
-        for source in absent {
-            if let Some(items) = journal.entries.get(&source.entry_id) {
-                carried.entries.insert(
-                    source.entry_id.clone(),
-                    (
-                        source.module_id.clone(),
-                        carried_items(items, base.key_epoch),
-                    ),
-                );
-            }
-        }
-        Ok(carried)
+        Ok(Some(CarryBase {
+            generation: base.device_seq,
+            key_epoch: base.key_epoch,
+            journal,
+        }))
     }
 
     /// Reconcile a commit that landed before its local completion write, before
@@ -4310,6 +4452,7 @@ impl EngramState {
                                     "capture": if status.is_base { "base" } else { "patch" },
                                     "headMapSource": status.head_map_source.map(|source| source.as_str()),
                                     "pageMapCache": page_map_cache_write_status(kf, &entry_id),
+                                    "excludeTables": page_db_exclusion_json(journal.page_db_exclusions.get(&entry_id)),
                                 })).collect::<Vec<_>>(),
                             })
                         }
@@ -4982,7 +5125,7 @@ impl EngramState {
             }
         }
 
-        json!({
+        let mut status = json!({
             // Null, not false, when the keystore could not be read: whether
             // this device is enrolled is then unknown, and `keystoreError`
             // says why.
@@ -5080,7 +5223,15 @@ impl EngramState {
                     Some(_) => "nothing_to_publish",
                 },
             },
-        })
+        });
+        // Page-db entries the newest generation did not capture because their
+        // exclude_tables could not be emptied, each with the refusal and
+        // whether its last good copy was carried forward. Empty once a
+        // generation captures them; null as for absentPortableSources. Added
+        // after the literal above, which is at serde_json's macro recursion
+        // limit.
+        status["refusedTableExclusions"] = refused_table_exclusions_json(latest_row.as_ref());
+        status
     }
 
     fn retention_set(
@@ -14031,9 +14182,17 @@ impl EngramState {
                     journal.entries.insert(entry_id, items);
                 }
                 for (entry_id, status) in one.page_db {
-                    eprintln!("{}", page_db_capture_log_line(&entry_id, &status));
+                    eprintln!(
+                        "{}",
+                        page_db_capture_log_line(
+                            &entry_id,
+                            &status,
+                            one.page_db_exclusions.get(&entry_id)
+                        )
+                    );
                     journal.page_db.insert(entry_id, status);
                 }
+                journal.page_db_exclusions.extend(one.page_db_exclusions);
                 journal.filetree.extend(one.filetree);
                 // Carry every module's skipped entries into the fleet
                 // journal so the honesty report is complete across modules. Causes
@@ -14076,6 +14235,59 @@ impl EngramState {
             engram_core::staging::CapturePass::PageDbOnly,
         ] {
             capture_pass(pass, &mut budgeted, &mut journal)?;
+        }
+        // A PageDb entry whose exclude_tables could not be emptied in this
+        // snapshot was skipped by capture, alone: the rest of the fleet is
+        // captured. Its last good copy is carried forward exactly as an absent
+        // portable source's is, by entry id from the generation this one builds
+        // on. The refusal is only known inside the entry's read transaction, so
+        // this runs after the capture passes rather than in the preflight.
+        let refused_exclusions: Vec<String> = capture_set
+            .iter()
+            .flat_map(|(_, plan, _)| plan.include.iter())
+            .filter(|entry| {
+                journal
+                    .skip_reports
+                    .get(&entry.entry_id)
+                    .is_some_and(|reports| {
+                        reports.iter().any(|(cause, _)| {
+                            *cause == engram_core::staging::CaptureSkipCause::PageDbExclusionRefused
+                        })
+                    })
+            })
+            .map(|entry| entry.entry_id.clone())
+            .collect();
+        let mut exclusion_carry = std::collections::BTreeMap::new();
+        if !refused_exclusions.is_empty() {
+            let not_captured = refused_exclusions
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let base = self.carry_base_journal(store, &ks, &not_captured)?;
+            for entry_id in &refused_exclusions {
+                let carried = match &base {
+                    Some(CarryBase {
+                        generation,
+                        key_epoch,
+                        journal: base_journal,
+                    }) => match base_journal.entries.get(entry_id) {
+                        Some(items) => {
+                            journal
+                                .entries
+                                .insert(entry_id.clone(), carried_items(items, *key_epoch));
+                            format!("last good copy carried unchanged from generation {generation}")
+                        }
+                        None => format!(
+                            "generation {generation} holds no copy of it, so this generation \
+                                 has none"
+                        ),
+                    },
+                    None => "no earlier generation holds a copy of it, so this generation has \
+                             none"
+                        .to_string(),
+                };
+                exclusion_carry.insert(entry_id.clone(), carried);
+            }
         }
         // Only a completed fleet walk is a measurement. A partial journal would
         // understate an attempt that failed after writing an unreturned module.
@@ -14126,6 +14338,19 @@ impl EngramState {
                     }
                     engram_core::staging::CaptureSkipCause::WorkspaceInvalidName => {
                         engram_store::GenerationCaptureSkipCause::WorkspaceInvalidName
+                    }
+                    engram_core::staging::CaptureSkipCause::PageDbExclusionRefused => {
+                        // The ledger row also says what stands in for the
+                        // entry, decided after capture above.
+                        let carried = exclusion_carry
+                            .get(entry_id)
+                            .map(String::as_str)
+                            .unwrap_or("nothing carried");
+                        return Ok(engram_store::GenerationCaptureSkip {
+                            entry_id: entry_id.clone(),
+                            cause: engram_store::GenerationCaptureSkipCause::PageDbExclusionRefused,
+                            reason: format!("{reason}; {carried}"),
+                        });
                     }
                 };
                 Ok(engram_store::GenerationCaptureSkip {
@@ -14606,6 +14831,7 @@ impl EngramState {
                     "capEscalation": cap_escalation_json(status.cap_escalation),
                     "capture": if status.is_base { "base" } else { "patch" },
                     "headMapSource": status.head_map_source.map(|source| source.as_str()),
+                    "excludeTables": page_db_exclusion_json(journal.page_db_exclusions.get(entry_id)),
                 })
             })
             .collect::<Vec<_>>();
@@ -19208,10 +19434,31 @@ mod tests {
             read_ended: Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(18_373)),
         };
         assert_eq!(
-            page_db_capture_log_line("astrocyte/store", &status),
+            page_db_capture_log_line("astrocyte/store", &status, None),
             "engram: page-db capture astrocyte/store pages=2418432 copied=517 ranges=42 \
              zeroed=14523 read_began=1970-01-01T00:00:00.123Z \
              read_ended=1970-01-01T00:00:18.373Z read_hold_ms=18.250"
+        );
+        let exclusion = engram_core::staging::PageDbExclusionStatus {
+            tables: vec!["room_events".into(), "bus_outbox".into()],
+            trees: vec![
+                "room_events".into(),
+                "room_events_at".into(),
+                "bus_outbox".into(),
+            ],
+            tree_pages: 60_311,
+            free_pages: 60_340,
+            trunks: 59,
+            warnings: vec!["trigger t on rooms writes room_events: why".into()],
+        };
+        assert_eq!(
+            page_db_capture_log_line("astrocyte/store", &status, Some(&exclusion)),
+            "engram: page-db capture astrocyte/store pages=2418432 copied=517 ranges=42 \
+             zeroed=14523 read_began=1970-01-01T00:00:00.123Z \
+             read_ended=1970-01-01T00:00:18.373Z read_hold_ms=18.250 \
+             excluded_tables=room_events,bus_outbox excluded_trees=3 \
+             excluded_tree_pages=60311 free_pages=60340 warnings=1 \
+             warning=\"trigger t on rooms writes room_events: why\""
         );
     }
 
@@ -28379,6 +28626,185 @@ mod tests {
             .unwrap()
             .is_empty());
 
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// A page-db module whose descriptor excludes its `log` table (which has
+    /// an index), beside its kept `state` table. The returned connection keeps
+    /// the database's write-ahead log in place while the test runs.
+    fn write_fleet_excluding_page_db_module(
+        data_home: &std::path::Path,
+        module_id: &str,
+    ) -> rusqlite::Connection {
+        let module_dir = data_home.join(module_id);
+        std::fs::create_dir_all(&module_dir).unwrap();
+        let connection = rusqlite::Connection::open(module_dir.join("store.db")).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE state(id INTEGER PRIMARY KEY, v TEXT);
+                 CREATE TABLE log(id INTEGER PRIMARY KEY, at INTEGER, msg TEXT);
+                 CREATE INDEX log_at ON log(at);
+                 INSERT INTO state(v) VALUES ('kept-1'), ('kept-2');
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+                   INSERT INTO log(at, msg) SELECT i, 'log line ' || i FROM n;",
+            )
+            .unwrap();
+        std::fs::write(
+            module_dir.join("engram-catalog.json"),
+            format!(
+                r#"{{"schema_version":1,"module_id":"{module_id}","entries":[
+                    {{"entry_id":"{module_id}/store","class":"portable","mechanism":"page-db","path":"store.db","writer_interaction":"read-transaction-live","exclude_tables":["log"]}}
+                ]}}"#
+            ),
+        )
+        .unwrap();
+        connection
+    }
+
+    /// A page-db entry whose exclude_tables the snapshot cannot honour (a kept
+    /// table gained a foreign key into the excluded one) is skipped alone, with
+    /// a named cause and reason, while the rest of the fleet is captured; its
+    /// last good copy is carried forward object for object.
+    #[test]
+    fn a_refused_table_exclusion_skips_only_its_entry_and_carries_its_last_good_copy() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+        let beta = write_fleet_excluding_page_db_module(&data_home, "beta");
+
+        let first = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("healthy capture");
+        assert_eq!(first["entries"], json!(2), "{first}");
+        let page_db = &first["pageDb"][0];
+        assert_eq!(page_db["entry"], json!("beta/store"), "{first}");
+        assert_eq!(page_db["excludeTables"]["tables"], json!(["log"]));
+        assert_eq!(page_db["excludeTables"]["trees"], json!(["log", "log_at"]));
+        let observed = &state.status(&json!({}))["pageDbFragmentation"]["entries"][0];
+        assert_eq!(observed["excludeTables"]["trees"], json!(["log", "log_at"]));
+
+        beta.execute_batch(
+            "CREATE TABLE pinned(id INTEGER PRIMARY KEY, log_id INTEGER REFERENCES log(id));",
+        )
+        .unwrap();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x33);
+        let second = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("a refused exclusion does not stop the fleet");
+        assert_eq!(
+            second["entries"],
+            json!(2),
+            "alpha plus carried beta: {second}"
+        );
+        assert_eq!(
+            second["pageDb"],
+            json!([]),
+            "beta was not captured: {second}"
+        );
+        let base = run_journal(&state, &first);
+        let carried = run_journal(&state, &second);
+        let object_ids = |items: &[engram_core::staging::StagedItem]| {
+            engram_core::staging::entry_closure(items)
+                .map(|reference| reference.object_id)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(
+            object_ids(&carried.entries["beta/store"]),
+            object_ids(&base.entries["beta/store"])
+        );
+        assert_ne!(
+            object_ids(&carried.entries["alpha/state"]),
+            object_ids(&base.entries["alpha/state"]),
+            "alpha's new bytes were captured"
+        );
+        let skips = state.status(&json!({}))["lastGeneration"]["skips"].clone();
+        let skips = skips.as_array().unwrap();
+        assert_eq!(skips.len(), 1, "{skips:?}");
+        assert_eq!(skips[0]["entryId"], json!("beta/store"));
+        assert_eq!(skips[0]["cause"], json!("page_db_exclusion_refused"));
+        let reason = skips[0]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(
+                "exclude_tables [log] cannot be emptied in this snapshot: table \"pinned\" has a \
+                 foreign key into excluded table \"log\""
+            ) && reason.contains(&format!(
+                "last good copy carried unchanged from generation {}",
+                first["generation"]
+            )),
+            "{reason}"
+        );
+
+        drop(beta);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// A refused table exclusion leaves the entry's last good copy standing
+    /// in for it, so its new writes are not backed up: health degrades and
+    /// names the entry and the refusal until a generation captures it again.
+    #[test]
+    fn a_refused_table_exclusion_degrades_health_by_name_until_captured_again() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let beta = write_fleet_excluding_page_db_module(&data_home, "beta");
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("healthy capture");
+        state.refresh_health_cache();
+        let (_, detail, metrics) = state.health_report();
+        assert!(!detail.contains("exclusions=REFUSED"), "{detail}");
+        assert_eq!(metrics["refusedTableExclusions"], json!([]));
+
+        beta.execute_batch(
+            "CREATE TABLE pinned(id INTEGER PRIMARY KEY, log_id INTEGER REFERENCES log(id));",
+        )
+        .unwrap();
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("a refused exclusion does not stop the fleet");
+        state.refresh_health_cache();
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(
+            health,
+            HealthStatus::Degraded,
+            "a refused exclusion must degrade health: {detail}"
+        );
+        assert!(
+            detail.contains(
+                "exclusions=REFUSED (beta/store: page-db entry not captured: exclude_tables \
+                 [log] cannot be emptied in this snapshot: table \"pinned\" has a foreign key \
+                 into excluded table \"log\""
+            ),
+            "health must name the refused exclusion: {detail}"
+        );
+        assert_eq!(
+            metrics["refusedTableExclusions"][0]["entryId"],
+            json!("beta/store")
+        );
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["refusedTableExclusions"][0]["entryId"],
+            json!("beta/store"),
+            "{status}"
+        );
+
+        beta.execute_batch("DROP TABLE pinned;").unwrap();
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("the fixed entry captures again");
+        state.refresh_health_cache();
+        let (_, detail, metrics) = state.health_report();
+        assert!(!detail.contains("exclusions=REFUSED"), "{detail}");
+        assert_eq!(metrics["refusedTableExclusions"], json!([]));
+        assert_eq!(
+            state.status(&json!({}))["refusedTableExclusions"],
+            json!([])
+        );
+
+        drop(beta);
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
     }
