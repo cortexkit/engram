@@ -2239,8 +2239,11 @@ impl PageOverrides {
         }
     }
 
+    /// Whether page `index` is backed up as an override rather than read from
+    /// the snapshot. Defined through [`PageOverrides::get`], so the spool's
+    /// choice between reading and overriding can never disagree with it.
     fn contains(&self, index: u32) -> bool {
-        self.pages.contains_key(&index)
+        self.get(index).is_some()
     }
 
     /// How many pages are backed up as zeros.
@@ -5991,6 +5994,11 @@ mod tests {
         let first = st
             .capture_page_db_excluding("db", &db, &mut ids, None, None, &excluded_tables())
             .unwrap();
+        // The restored image is checked first: integrity_check is the oracle
+        // that does not depend on what the capture says it did.
+        let restored = tmp.join("first.db");
+        crate::restore::restore_page_db(&StagedPageSource(&st), &first.map_tip, &restored).unwrap();
+        assert_masked_restore(&restored, &state_rows(&source));
         let exclusion = first.exclusion.clone().expect("exclusion status");
         assert_eq!(exclusion.tables, EXCLUDED);
         let mut trees = exclusion.trees.clone();
@@ -6005,9 +6013,6 @@ mod tests {
             "zeroed {} {exclusion:?}",
             first.status.zeroed_pages
         );
-        let restored = tmp.join("first.db");
-        crate::restore::restore_page_db(&StagedPageSource(&st), &first.map_tip, &restored).unwrap();
-        assert_masked_restore(&restored, &state_rows(&source));
 
         let head = materialize_page_map(&first.map_tip, &|obj| fetch_staged_map(&st, obj)).unwrap();
         let pages_before = dbpage_pages(&source);

@@ -7948,3 +7948,385 @@ fn device_streams_bad_entries_callers_and_offline_real_worker() {
         drop((mc, ent, a_module));
     });
 }
+
+/// The tables the excluded-table fixture's entry declares in `excludeTables`.
+const EXCLUDED_TABLES: [&str; 2] = ["log", "seen"];
+
+/// A WAL page-db source with automatic checkpoints off, so captures read most
+/// rows through the pager from the log. `state` is kept (some rows spill into
+/// overflow pages). `log` (a foreign key into `state`, two explicit indexes,
+/// overflow rows in the table and in an index) and `seen` (WITHOUT ROWID, a
+/// secondary index, overflow keys) are excluded.
+fn excluded_table_fixture(path: &std::path::Path) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "PRAGMA page_size=4096;
+         PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE state(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, body BLOB);
+         CREATE TABLE log(id INTEGER PRIMARY KEY, state_id INTEGER REFERENCES state(id),
+                          at INTEGER, msg TEXT);
+         CREATE INDEX log_at ON log(at);
+         CREATE INDEX log_msg ON log(msg);
+         CREATE TABLE seen(key TEXT PRIMARY KEY, n INTEGER) WITHOUT ROWID;
+         CREATE INDEX seen_n ON seen(n);",
+    )
+    .unwrap();
+    let tx = db.unchecked_transaction().unwrap();
+    for id in 0..300i64 {
+        let body = if id % 15 == 0 {
+            vec![id as u8; 9_000]
+        } else {
+            vec![id as u8; 40]
+        };
+        tx.execute(
+            "INSERT INTO state(id, name, body) VALUES (?1, ?2, ?3)",
+            (id, format!("state-{id}"), body),
+        )
+        .unwrap();
+    }
+    for id in 0..20_000i64 {
+        let msg = if id % 700 == 0 {
+            format!("{id}-{}", "m".repeat(6_000))
+        } else {
+            format!("log line {id} of a module that writes a lot of them")
+        };
+        tx.execute(
+            "INSERT INTO log(id, state_id, at, msg) VALUES (?1, ?2, ?3, ?4)",
+            (id, id % 300, id * 7, msg),
+        )
+        .unwrap();
+    }
+    for n in 0..3_000i64 {
+        let key = if n % 300 == 0 {
+            format!("{n}-{}", "k".repeat(5_000))
+        } else {
+            format!("seen-key-{n:08}")
+        };
+        tx.execute("INSERT INTO seen(key, n) VALUES (?1, ?2)", (key, n))
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    db
+}
+
+type KeptRow = (i64, String, Option<Vec<u8>>);
+
+fn kept_rows(db: &rusqlite::Connection) -> Vec<KeptRow> {
+    let mut statement = db
+        .prepare("SELECT id, name, body FROM state NOT INDEXED ORDER BY id")
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows
+}
+
+fn source_pages(db: &rusqlite::Connection) -> Vec<Vec<u8>> {
+    let mut statement = db
+        .prepare("SELECT data FROM sqlite_dbpage ORDER BY pgno")
+        .unwrap();
+    let pages = statement
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    pages
+}
+
+/// Page numbers `dbstat` places in any b-tree not named in `excluded_trees`:
+/// the kept tables, their indexes, and the schema.
+fn kept_pages(db: &rusqlite::Connection, excluded_trees: &[&str]) -> BTreeSet<u32> {
+    let mut statement = db
+        .prepare("SELECT DISTINCT pageno, name FROM dbstat")
+        .unwrap();
+    let pages = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    pages
+        .into_iter()
+        .filter(|(_, name)| !excluded_trees.contains(&name.as_str()))
+        .map(|(page, _)| page)
+        .collect()
+}
+
+fn integrity(db: &rusqlite::Connection) -> Vec<String> {
+    let mut statement = db.prepare("PRAGMA integrity_check").unwrap();
+    let rows = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<String>, _>>()
+        .unwrap();
+    rows
+}
+
+/// A module declares `excludeTables` on its page-db entry, end to end through
+/// a real Worker. Generation 1 publishes the database with the excluded
+/// tables emptied. Generation 2 follows heavy churn in the excluded tables
+/// (and an index added to one of them) and light churn in the kept table: the
+/// slab pages its publication uploads are the kept churn plus at most a few
+/// rewritten freelist pages. Restored from the cloud alone into a fresh
+/// directory, the file is a normal SQLite database: integrity_check ok, no
+/// foreign key violations, the excluded tables empty and writable, the kept
+/// table identical row for row. Generation 3 meets a kept table with a foreign
+/// key into an excluded one: that entry alone is skipped with a named reason
+/// and carried forward, while the module's other entry publishes.
+#[test]
+fn pagedb_excluded_tables_upload_only_kept_churn_and_restore_empty_from_the_cloud() {
+    let _kdf_slot = crate::support::kdf();
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account_id = [0xE7; 16];
+    let worker_client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let proxy = RecordingProxy::start(worker.base_url()).expect("start recording proxy");
+    let proxy_url = proxy.url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let enrolled = rpc(
+            &mut consumer,
+            route,
+            10,
+            "engram.enroll",
+            json!({
+                "accountJwt": worker_client.account_jwt(),
+                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+            }),
+        )
+        .await;
+        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
+        rpc(
+            &mut consumer,
+            route,
+            11,
+            "engram.recovery_confirm",
+            json!({ "recoveryCode": recovery_code }),
+        )
+        .await;
+
+        let source = daemon.temp_dir.join("source");
+        std::fs::create_dir_all(source.join("tree")).unwrap();
+        let db = excluded_table_fixture(&source.join("pages.db"));
+        std::fs::write(source.join("tree/f.bin"), vec![0x11; 96_000]).unwrap();
+        let descriptor = daemon.temp_dir.join("engram-catalog.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"xt","entries":[
+                {"entry_id":"xt/pages","class":"portable","mechanism":"page-db","path":"pages.db","writer_interaction":"read-transaction-live","excludeTables":["log","seen"]},
+                {"entry_id":"xt/file","class":"portable","mechanism":"filetree","path":"tree"}
+            ]}"#,
+        )
+        .unwrap();
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": proxy_url,
+            "accountJwt": worker_client.account_jwt(),
+        });
+
+        let first = rpc(&mut consumer, route, 12, "backup.run", params.clone()).await;
+        assert_eq!(first["result"]["published"], true, "{first}");
+        let reported = &first["result"]["pageDb"][0];
+        assert_eq!(reported["capture"], "base", "{first}");
+        assert_eq!(reported["excludeTables"]["tables"], json!(EXCLUDED_TABLES));
+        let mut trees: Vec<String> =
+            serde_json::from_value(reported["excludeTables"]["trees"].clone()).unwrap();
+        trees.sort();
+        assert_eq!(trees, ["log", "log_at", "log_msg", "seen", "seen_n"], "{first}");
+        assert_eq!(reported["excludeTables"]["warnings"], json!([]), "{first}");
+
+        // Heavy churn in the excluded tables, an index added to one of them,
+        // and two small updates to the kept table.
+        let pages_before = source_pages(&db);
+        db.execute_batch(
+            "UPDATE log SET msg = msg || ' (rewritten)' WHERE id % 2 = 0;
+             INSERT INTO log(state_id, at, msg)
+               SELECT id % 300, id, 'more log ' || id FROM log WHERE id < 3000;
+             DELETE FROM seen WHERE n % 3 = 0;
+             CREATE INDEX log_state ON log(state_id);
+             UPDATE state SET body = x'0102' WHERE id IN (7, 151);",
+        )
+        .unwrap();
+        let pages_after = source_pages(&db);
+        let changed = |pages: &BTreeSet<u32>| {
+            pages
+                .iter()
+                .filter(|&&page| {
+                    pages_before.get(page as usize - 1) != pages_after.get(page as usize - 1)
+                })
+                .count()
+        };
+        let raw_changed = changed(&(1..=pages_after.len() as u32).collect());
+        let kept_changed = changed(&kept_pages(
+            &db,
+            &["log", "log_at", "log_msg", "log_state", "seen", "seen_n"],
+        ));
+        assert!(
+            raw_changed > 200,
+            "the churn must rewrite many pages for the comparison to mean anything: {raw_changed}"
+        );
+        let expected_kept = kept_rows(&db);
+
+        proxy.take_requests();
+        let second = rpc(&mut consumer, route, 13, "backup.run", params.clone()).await;
+        assert_eq!(second["result"]["published"], true, "{second}");
+        let second_generation = second["result"]["generation"].as_u64().unwrap();
+        let requests = proxy.take_requests();
+
+        // Upload accounting at the wire: every slab of the entry the Worker
+        // received a PUT for, counted in pages.
+        let data_dir = daemon.temp_dir.join("data/cortexkit/engram");
+        let staging_root = data_dir.join("staging");
+        let keys: Value =
+            serde_json::from_slice(&std::fs::read(data_dir.join("keystore.json")).unwrap())
+                .unwrap();
+        let journal = only_staged_journal(&staging_root, &keys, account_id);
+        let put_ids: BTreeSet<String> = forwarded_put_ids(&requests).into_iter().collect();
+        let uploaded_pages: u64 = engram_core::staging::entry_closure(&journal.entries["xt/pages"])
+            .filter(|reference| reference.object_type == engram_core::envelope::ObjectType::Slab)
+            .filter(|reference| put_ids.contains(&hex(&reference.object_id)))
+            .map(|reference| reference.raw_len.div_ceil(4096))
+            .sum();
+        eprintln!(
+            "excluded-table churn: uploaded {uploaded_pages} slab pages for {kept_changed} changed \
+             kept pages ({raw_changed} pages changed in the raw file)"
+        );
+        // The kept churn, plus page 1 and the freelist trunks whose buckets
+        // gained or lost free pages.
+        assert!(
+            uploaded_pages as usize <= kept_changed + 6,
+            "generation 2 uploaded {uploaded_pages} slab pages for {kept_changed} changed kept \
+             pages: pages for the excluded-table churn were uploaded ({raw_changed} pages \
+             changed in the raw file)"
+        );
+
+        let reported = &second["result"]["pageDb"][0];
+        assert_eq!(reported["capture"], "patch", "{second}");
+        let mut trees: Vec<String> =
+            serde_json::from_value(reported["excludeTables"]["trees"].clone()).unwrap();
+        trees.sort();
+        assert_eq!(
+            trees,
+            ["log", "log_at", "log_msg", "log_state", "seen", "seen_n"],
+            "the new index is emptied without being declared: {second}"
+        );
+
+        // Restore generation 2 with nothing local to lean on.
+        let staging_aside = daemon.temp_dir.join("staging-moved-aside");
+        let cache_dir = data_dir.join("page-map-cache");
+        let cache_aside = daemon.temp_dir.join("cache-moved-aside");
+        std::fs::rename(&staging_root, &staging_aside).unwrap();
+        if cache_dir.exists() {
+            std::fs::rename(&cache_dir, &cache_aside).unwrap();
+        }
+        let restored_dir = daemon.temp_dir.join("restored-excluded");
+        let restore = rpc(
+            &mut consumer,
+            route,
+            14,
+            "restore.run",
+            json!({
+                "generation": second_generation,
+                "targetRoot": restored_dir,
+                "workerUrl": proxy_url,
+                "accountJwt": worker_client.account_jwt(),
+            }),
+        )
+        .await;
+        assert!(
+            restore["result"]["restored"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("xt/pages")),
+            "{restore}"
+        );
+        let restored = rusqlite::Connection::open(restored_dir.join("xt_pages/xt/pages")).unwrap();
+        assert_eq!(integrity(&restored), ["ok"]);
+        let violations: i64 = restored
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(violations, 0);
+        for table in EXCLUDED_TABLES {
+            let rows: i64 = restored
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(rows, 0, "excluded table {table} restored with rows");
+        }
+        assert!(
+            kept_rows(&restored) == expected_kept,
+            "the kept table differs from the source"
+        );
+        restored
+            .execute_batch(
+                "INSERT INTO log(state_id, at, msg) VALUES (1, 1, 'after restore');
+                 INSERT INTO seen(key, n) VALUES ('after restore', 1);",
+            )
+            .unwrap();
+        assert_eq!(integrity(&restored), ["ok"], "writes after the restore");
+        drop(restored);
+        std::fs::rename(&staging_aside, &staging_root).unwrap();
+        if cache_aside.exists() {
+            std::fs::rename(&cache_aside, &cache_dir).unwrap();
+        }
+
+        // A kept table gains a foreign key into an excluded one: that entry
+        // cannot be masked, so it alone is skipped and carried forward while
+        // the module's filetree entry publishes its new bytes.
+        db.execute_batch(
+            "CREATE TABLE pinned(id INTEGER PRIMARY KEY, log_id INTEGER REFERENCES log(id));",
+        )
+        .unwrap();
+        std::fs::write(source.join("tree/f.bin"), vec![0x22; 96_000]).unwrap();
+        let third = rpc(&mut consumer, route, 15, "backup.run", params.clone()).await;
+        assert_eq!(third["result"]["published"], true, "{third}");
+        assert_eq!(third["result"]["pageDb"], json!([]), "{third}");
+        let status = rpc(&mut consumer, route, 16, "backup.status", params.clone()).await;
+        let last = &status["result"]["lastGeneration"];
+        let skips: Vec<&Value> = last["skips"]
+            .as_array()
+            .expect("skips")
+            .iter()
+            .filter(|skip| skip["entryId"] == "xt/pages")
+            .collect();
+        assert_eq!(skips.len(), 1, "{last}");
+        assert_eq!(skips[0]["cause"], "page_db_exclusion_refused");
+        let reason = skips[0]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("foreign key into excluded table \"log\"")
+                && reason.contains(&format!(
+                    "last good copy carried unchanged from generation {second_generation}"
+                )),
+            "{reason}"
+        );
+        let entries = last["entries"].as_array().expect("entries");
+        let entry = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry["entryId"] == id)
+                .unwrap_or_else(|| panic!("{id} in {last}"))
+                .clone()
+        };
+        assert_eq!(entry("xt/pages")["newObjects"], json!(0), "carried: {last}");
+        assert!(entry("xt/file")["newObjects"].as_u64().unwrap() > 0, "{last}");
+        drop(db);
+    });
+}

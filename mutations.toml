@@ -39,14 +39,14 @@ file = "engram-core/src/capture_db.rs"
 old = '''    let mut statement = transaction
         .prepare("SELECT pgno, data FROM sqlite_dbpage WHERE pgno = ?1")
         .map_err(|e| DbCaptureError::PageSweep(format!("prepare dbpage copy: {e}")))?;
-    for &index in selected.difference(free_leaves) {
+    for &index in selected.iter().filter(|&&index| !overrides.contains(index)) {
         let mut rows = statement
             .query([u64::from(index) + 1])'''
 new = '''    // NON-VACUITY BREAK
     let mut statement = transaction
         .prepare("SELECT pgno, data FROM sqlite_dbpage WHERE pgno BETWEEN ?1 AND ?2 ORDER BY pgno")
         .map_err(|e| DbCaptureError::PageSweep(format!("prepare dbpage copy: {e}")))?;
-    let mut indices = selected.difference(free_leaves).copied().peekable();
+    let mut indices = selected.iter().copied().filter(|&index| !overrides.contains(index)).peekable();
     while let Some(start) = indices.next() {
         let mut end = start;
         while indices.peek().is_some_and(|next| Some(*next) == end.checked_add(1)) {
@@ -114,8 +114,8 @@ expect_message = "an inconsistent freelist must zero nothing"
 id = "free-leaf-digest-substitution"
 guards = "The PageDb sweep digests a free leaf as a zero page, matching the zeros spooled for it, so the capture neither refuses itself nor re-uploads free-page churn"
 file = "engram-core/src/capture_db.rs"
-old = "        let digest = if free_leaves.contains(&index) {"
-new = "        let digest = if false && free_leaves.contains(&index) { // NON-VACUITY BREAK"
+old = "            Some((_, digest)) => *digest,"
+new = "            Some((_, _)) => *blake3::hash(page).as_bytes(), // NON-VACUITY BREAK"
 test_file = "engram-core/src/capture_db.rs"
 runner = "cargo"
 package = "engram-core"
@@ -6558,3 +6558,44 @@ target = "--example pagedb_dead_pages"
 select = "expected"
 expect_red = ["tests::retention_chain_costs_match_hand_computed_supersession_ages"]
 expect_message = "old dead version must force its slab to be repacked"
+
+[[control]]
+id = "page-exclude-freed-tree-pages-join-the-freelist"
+guards = "Every non-root page of an excluded b-tree joins the rebuilt freelist of a masked PageDb image, so the restored database has no page that is neither in a b-tree nor free"
+file = "engram-core/src/page_exclude.rs"
+old = "        free.extend(pages.into_iter().filter(|&page| page != tree.root));"
+new = "        free.extend(pages.into_iter().filter(|&page| page != tree.root).skip(1)); // NON-VACUITY BREAK"
+test_file = "engram-core/src/capture_db.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["capture_db::tests::page_db_exclusion_backs_up_a_sound_database_and_uploads_only_kept_churn"]
+expect_message = "never used"
+
+[[control]]
+id = "page-exclude-every-index-of-an-excluded-table"
+guards = "PageDb table exclusion empties every index of an excluded table, found from the snapshot's schema, so no kept index describes rows the masked image no longer holds"
+file = "engram-core/src/page_exclude.rs"
+old = """                 WHERE type = 'index' AND tbl_name = ?1 COLLATE NOCASE ORDER BY name","""
+new = """                 WHERE type = 'index' AND tbl_name = ?1 COLLATE NOCASE ORDER BY name LIMIT -1 OFFSET 1", // NON-VACUITY BREAK"""
+test_file = "engram-core/src/capture_db.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["capture_db::tests::page_db_exclusion_backs_up_a_sound_database_and_uploads_only_kept_churn"]
+expect_message = "wrong # of entries in index"
+
+[[control]]
+id = "page-db-masked-pages-are-constant-in-change-detection"
+guards = "PageDb change detection digests a masked page as the bytes it is backed up as, so churn inside excluded tables uploads nothing beyond the kept churn and a few freelist pages"
+file = "engram-core/src/capture_db.rs"
+old = "            PageOverride::Zero => Some((&self.zeros, &self.zero_digest)),"
+new = "            PageOverride::Zero => None, // NON-VACUITY BREAK"
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::pagedb_excluded_tables_upload_only_kept_churn_and_restore_empty_from_the_cloud"]
+expect_message = "pages for the excluded-table churn were uploaded"
