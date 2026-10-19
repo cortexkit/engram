@@ -38,4 +38,4 @@ cortexkit-test-support = "0.1.7"
 rusqlite = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 rustix = { version = "1", features = ["process"] }
-subc-daemon = { workspace = true }
+subc-daemon = { workspace = true, features = ["test-support"] }

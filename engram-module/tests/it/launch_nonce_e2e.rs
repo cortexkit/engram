@@ -139,15 +139,23 @@ fn spawn_supervised_program(
 }
 
 fn registered_nonce_source(daemon: &TestDaemon) -> Option<LaunchNonceSource> {
-    daemon
-        .registry
-        .get_module(MODULE_ID)
-        .unwrap()
-        .expect("engram is registered")
-        .manifest
-        .provenance
-        .expect("engram declares provenance")
-        .launch_nonce_source
+    // The test daemon uses a newer protocol crate than the module. Compare the
+    // declared wire value, not Rust enum identities from different versions.
+    serde_json::from_value(
+        serde_json::to_value(
+            daemon
+                .registry
+                .get_module(MODULE_ID)
+                .unwrap()
+                .expect("engram is registered")
+                .manifest
+                .provenance
+                .expect("engram declares provenance")
+                .launch_nonce_source,
+        )
+        .unwrap(),
+    )
+    .unwrap()
 }
 
 /// With the environment copy removed, the module still registers as a
