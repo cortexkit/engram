@@ -140,6 +140,10 @@ pub struct ExclusionPlan {
     pub warnings: Vec<TriggerWarning>,
 }
 
+/// A resolved exclusion and the masked image of the snapshot it was resolved
+/// against, as [`mask_connection`] returns them.
+pub type MaskedExclusion = (ExclusionPlan, MaskedImage);
+
 /// Why a database, or a requested exclusion, cannot be masked.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ExcludeRefusal {
@@ -1061,7 +1065,7 @@ pub fn dbpage_geometry(connection: &Connection) -> Result<(u32, usize), ExcludeR
 pub fn mask_connection(
     connection: &Connection,
     excluded: &[&str],
-) -> Result<(ExclusionPlan, MaskedImage), ExcludeRefusal> {
+) -> Result<MaskedExclusion, ExcludeRefusal> {
     let plan = plan_exclusion(connection, excluded)?;
     let (page_count, page_size) = dbpage_geometry(connection)?;
     let mut statement = connection

@@ -289,7 +289,8 @@ pub struct PageDbStatus {
 /// triggers that cross between excluded and kept tables.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PageDbExclusionStatus {
-    /// The tables the entry declares, as declared.
+    /// The table names the catalog entry's `excludeTables` lists, spelled as
+    /// the descriptor spells them (`trees` holds what they resolved to).
     pub tables: Vec<String>,
     /// Every b-tree emptied: each table and every index on it, resolved from
     /// the captured snapshot's schema, in root-page order.
@@ -802,13 +803,7 @@ impl<'a> CaptureRoots<'a> {
     ) -> Vec<(
         String,
         Vec<String>,
-        Result<
-            (
-                crate::page_exclude::ExclusionPlan,
-                crate::page_exclude::MaskedImage,
-            ),
-            crate::capture_db::DbCaptureError,
-        >,
+        Result<crate::page_exclude::MaskedExclusion, crate::capture_db::DbCaptureError>,
     )> {
         let mut checks = Vec::new();
         for entry in plan.include.iter().filter(|entry| {

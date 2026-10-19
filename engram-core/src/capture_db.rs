@@ -2263,13 +2263,7 @@ impl PageOverrides {
 fn mask_page_db(
     connection: &Connection,
     exclude_tables: &[String],
-) -> Result<
-    (
-        crate::page_exclude::ExclusionPlan,
-        crate::page_exclude::MaskedImage,
-    ),
-    DbCaptureError,
-> {
+) -> Result<crate::page_exclude::MaskedExclusion, DbCaptureError> {
     let names: Vec<&str> = exclude_tables.iter().map(String::as_str).collect();
     crate::page_exclude::mask_connection(connection, &names).map_err(|refusal| {
         DbCaptureError::ExclusionRefused {
@@ -2304,13 +2298,7 @@ fn exclusion_status(
 pub fn check_page_db_exclusion(
     path: &Path,
     exclude_tables: &[String],
-) -> Result<
-    (
-        crate::page_exclude::ExclusionPlan,
-        crate::page_exclude::MaskedImage,
-    ),
-    DbCaptureError,
-> {
+) -> Result<crate::page_exclude::MaskedExclusion, DbCaptureError> {
     if header_declares_wal(path) && !wal_companion_present(path) {
         return Err(DbCaptureError::PageSweep(format!(
             "{}: the -wal companion is absent",
@@ -2563,8 +2551,10 @@ impl Staging<'_> {
     /// left out of the backup (the entry's `excludeTables`; empty for none).
     ///
     /// The capture backs up a masked image of the snapshot: every b-tree of
-    /// those tables emptied, its pages freed, and the freelist rebuilt. The
-    /// plan and the walk run inside the same read transaction as the sweep.
+    /// those tables emptied, its pages freed, and the freelist rebuilt.
+    /// Resolving those b-trees from the schema and walking their pages happen
+    /// inside the same read transaction that digests and copies the pages, so
+    /// the mask describes exactly the snapshot that is backed up.
     /// If this snapshot cannot be masked (see
     /// [`crate::page_exclude::ExcludeRefusal`]), nothing is staged and the
     /// capture returns [`DbCaptureError::ExclusionRefused`].

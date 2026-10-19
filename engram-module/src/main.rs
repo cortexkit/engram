@@ -1741,6 +1741,15 @@ impl CarriedModules {
     }
 }
 
+/// The generation a capture carries entries forward from: its device
+/// sequence number, the key epoch its objects were sealed under, and its
+/// staged journal.
+struct CarryBase {
+    generation: u64,
+    key_epoch: u32,
+    journal: engram_core::staging::Journal,
+}
+
 /// A portable entry of a valid module whose declared source does not exist
 /// at capture time (for example a folder the module has not created yet).
 struct AbsentPortableSource {
@@ -4133,8 +4142,11 @@ impl EngramState {
             .map(|(module_id, _)| module_id.as_str())
             .chain(absent.iter().map(|source| source.entry_id.as_str()))
             .collect::<Vec<_>>();
-        let Some((device_seq, key_epoch, journal)) =
-            self.carry_base_journal(store, ks, &not_captured)?
+        let Some(CarryBase {
+            generation: device_seq,
+            key_epoch,
+            journal,
+        }) = self.carry_base_journal(store, ks, &not_captured)?
         else {
             return Ok(CarriedModules::default());
         };
@@ -4160,8 +4172,8 @@ impl EngramState {
         Ok(carried)
     }
 
-    /// The generation a capture carries entries forward from, as (device
-    /// sequence, key epoch, staged journal); `None` when there is none. See
+    /// The generation a capture carries entries forward from; `None` when
+    /// there is none. See
     /// `carry_forward_rejected_modules` for which generation that is and why
     /// an unreadable journal refuses the capture. `not_captured` names the
     /// modules or entries being carried, for that refusal's message.
@@ -4170,7 +4182,7 @@ impl EngramState {
         store: &engram_store::EngramStore,
         ks: &keystore::Keystore,
         not_captured: &[&str],
-    ) -> Result<Option<(u64, u32, engram_core::staging::Journal)>, (String, String)> {
+    ) -> Result<Option<CarryBase>, (String, String)> {
         let unreadable = |what: &str, error: String| {
             (
                 "store_unreadable".to_string(),
@@ -4202,7 +4214,11 @@ impl EngramState {
                 ),
             )
         })?;
-        Ok(Some((base.device_seq, base.key_epoch, journal)))
+        Ok(Some(CarryBase {
+            generation: base.device_seq,
+            key_epoch: base.key_epoch,
+            journal,
+        }))
     }
 
     /// `backup.status` — the design's status contract (§13/§15 of
@@ -14076,22 +14092,22 @@ impl EngramState {
             let base = self.carry_base_journal(store, &ks, &not_captured)?;
             for entry_id in &refused_exclusions {
                 let carried = match &base {
-                    Some((generation, key_epoch, base_journal)) => {
-                        match base_journal.entries.get(entry_id) {
-                            Some(items) => {
-                                journal
-                                    .entries
-                                    .insert(entry_id.clone(), carried_items(items, *key_epoch));
-                                format!(
-                                    "last good copy carried unchanged from generation {generation}"
-                                )
-                            }
-                            None => format!(
-                                "generation {generation} holds no copy of it, so this generation \
-                                 has none"
-                            ),
+                    Some(CarryBase {
+                        generation,
+                        key_epoch,
+                        journal: base_journal,
+                    }) => match base_journal.entries.get(entry_id) {
+                        Some(items) => {
+                            journal
+                                .entries
+                                .insert(entry_id.clone(), carried_items(items, *key_epoch));
+                            format!("last good copy carried unchanged from generation {generation}")
                         }
-                    }
+                        None => format!(
+                            "generation {generation} holds no copy of it, so this generation \
+                                 has none"
+                        ),
+                    },
                     None => "no earlier generation holds a copy of it, so this generation has \
                              none"
                         .to_string(),
