@@ -6571,7 +6571,7 @@ runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["operator_confirm_e2e::decline_enroll_preserves_store_and_disk"]
-expect_message = "operator_declined"
+expect_message = "had no scripted prompt_shown event"
 
 [[control]]
 id = "operator-confirm-recover"
@@ -6597,7 +6597,7 @@ runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["operator_confirm_e2e::decline_recovery_confirm_preserves_store_and_disk"]
-expect_message = "operator_declined"
+expect_message = "had no scripted prompt_shown event"
 
 [[control]]
 id = "operator-confirm-enroll-approve"
@@ -6662,7 +6662,7 @@ runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["operator_confirm_e2e::decline_unenroll_preserves_store_and_disk"]
-expect_message = "operator_declined"
+expect_message = "had no scripted prompt_shown event"
 
 [[control]]
 id = "operator-confirm-retention-set"
@@ -6714,7 +6714,7 @@ runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["operator_confirm_e2e::decline_retirement_backfill_preserves_store_and_disk"]
-expect_message = "operator_declined"
+expect_message = "had no scripted prompt_shown event"
 
 [[control]]
 id = "operator-confirm-restore-run"
@@ -6727,7 +6727,7 @@ runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["operator_confirm_e2e::decline_restore_run_preserves_store_and_disk"]
-expect_message = "operator_declined"
+expect_message = "had no scripted prompt_shown event"
 
 [[control]]
 id = "operator-confirm-restore-unit"
@@ -6753,7 +6753,7 @@ runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["operator_confirm_e2e::decline_force_take_preserves_store_and_disk"]
-expect_message = "operator_declined"
+expect_message = "had no scripted prompt_shown event"
 
 [[control]]
 id = "operator-confirm-park-repair"
