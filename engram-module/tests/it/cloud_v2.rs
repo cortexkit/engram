@@ -8083,3 +8083,120 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         assert_eq!(std::fs::read(target.join("reuseproof_pages/reuseproof/pages")).unwrap(),expected_db);
     });
 }
+
+/// An unavailable capture-time head read must not prevent local staging. Cloud
+/// publication still reads the head before claiming any staged or reused piece.
+#[test]
+fn unavailable_capture_head_read_stages_locally_then_publishes_after_reconnect() {
+    let _kdf_slot = crate::support::kdf();
+    let _serial = serial();
+    let wrangler = required_runtime().expect("required Worker runtime");
+    let worker = WorkerHarness::start(wrangler, &[]).unwrap();
+    let client = worker.client_for_account([0xB8; 16]).unwrap();
+    let jwt = client.account_jwt().to_string();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (daemon, _module, mut consumer, route, log) =
+            open_engram_route_with_storage_logged().await;
+        let enrolled = rpc(&mut consumer, route, 10, "engram.enroll", json!({
+            "accountJwt": jwt, "quotaBytes": 1024_u64 * 1024 * 1024
+        })).await;
+        rpc(&mut consumer, route, 11, "engram.recovery_confirm", json!({
+            "recoveryCode": enrolled["result"]["recoveryCode"]
+        })).await;
+        let source = daemon.temp_dir.join("offline-capture-source");
+        std::fs::create_dir_all(source.join("tree")).unwrap();
+        std::fs::write(source.join("tree/data.bin"), vec![0x31; 96_000]).unwrap();
+        let descriptor = daemon.temp_dir.join("offline-capture-catalog.json");
+        std::fs::write(&descriptor, r#"{"schema_version":1,"module_id":"offline","entries":[{"entry_id":"offline/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap();
+        let params = json!({
+            "descriptorPath": descriptor, "sourceRoot": source,
+            "workerUrl": proxy.url(), "accountJwt": jwt
+        });
+        rpc(&mut consumer, route, 12, "backup.run", params.clone()).await;
+        let home = daemon.temp_dir.join("data/cortexkit/engram");
+        let mut last_generation = 1;
+        for (index, transport) in [false, true].into_iter().enumerate() {
+            let expected = vec![0x41 + index as u8; 96_000];
+            std::fs::write(source.join("tree/data.bin"), &expected).unwrap();
+            proxy.take_requests();
+            if transport {
+                proxy.set_fault(Some(Box::new(|request| {
+                    (request.method == "GET" && request.path.ends_with("/state"))
+                        .then_some(ProxyFault::DropRequest)
+                })));
+            } else {
+                proxy.set_refusal(Some(Box::new(|request| {
+                    request.method == "GET" && request.path.ends_with("/state")
+                })));
+            }
+            let line_start = log.lines().len();
+            let error = rpc_error(&mut consumer, route, 20 + index as u64 * 3,
+                "backup.run", params.clone()).await;
+            let local = rusqlite::Connection::open(home.join("store.db")).unwrap();
+            let generation: u64 = local.query_row(
+                "SELECT MAX(device_seq) FROM generations", [], |row| row.get(0)
+            ).unwrap();
+            assert_eq!(generation, last_generation + 1,
+                "head read failure must still stage a local generation: {error}");
+            let (published, pub_id): (bool, Vec<u8>) = local.query_row(
+                "SELECT published,pub_id FROM generations WHERE device_seq=?1", [generation],
+                |row| Ok((row.get(0)?,row.get(1)?))
+            ).unwrap();
+            assert!(!published, "the unavailable cloud cannot publish this generation");
+            assert!(home.join("staging").join(hex(&pub_id)).join("journal.bin").is_file());
+            assert_eq!(error["code"], "publish_cloud_head_read_failed", "{error}");
+            let lines = log.lines();
+            let warnings: Vec<_> = lines[line_start..].iter().filter(|line| {
+                line.starts_with("engram: capture head reconciliation unavailable (")
+            }).collect();
+            assert_eq!(warnings.len(), 1, "one capture fallback diagnostic: {lines:#?}");
+            assert!(warnings[0].contains(if transport { "Http(" } else { "Rejected(503," }),
+                "the diagnostic must name the head-read error: {}", warnings[0]);
+            let offline_requests = proxy.take_requests();
+            assert!(offline_requests.iter().any(|request| {
+                request.method == "GET" && request.path.ends_with("/state")
+                    && (request.refused || request.fault == Some(ProxyFault::DropRequest))
+            }));
+            assert!(forwarded_claim_batches(&offline_requests).is_empty(),
+                "publish admission must not claim while its head read is unavailable");
+            assert!(forwarded_put_ids(&offline_requests).is_empty());
+
+            proxy.set_refusal(None);
+            proxy.set_fault(None);
+            let mut publish = params.clone();
+            publish["generation"] = json!(generation);
+            let resumed = rpc(&mut consumer, route, 21 + index as u64 * 3,
+                "backup.publish", publish).await;
+            assert_eq!(resumed["result"]["generation"], generation,
+                "reconnect must publish the locally staged generation, not recapture");
+            assert_eq!(resumed["result"]["published"], true);
+            let requests = proxy.take_requests();
+            let head_read = requests.iter().position(|request| {
+                request.method == "GET" && request.path.ends_with("/state") && !request.refused
+            }).expect("publication must read the head again after reconnect");
+            let claim = requests.iter().position(|request| claim_batch_seq(request).is_some())
+                .expect("reconnected publication must claim its staged uploads");
+            assert!(head_read < claim, "publication admission must precede claims");
+            assert!(!forwarded_put_ids(&requests).is_empty());
+            assert_eq!(local.query_row::<u64,_,_>(
+                "SELECT MAX(device_seq) FROM generations", [], |row| row.get(0)
+            ).unwrap(), generation);
+            drop(local);
+            last_generation = generation;
+        }
+        std::fs::rename(home.join("staging"), home.join("staging-hidden")).unwrap();
+        let restored = daemon.temp_dir.join("reconnected-restore");
+        rpc(&mut consumer, route, 40, "restore.run", json!({
+            "generation": last_generation, "targetRoot": restored,
+            "workerUrl": proxy.url(), "accountJwt": jwt
+        })).await;
+        assert_eq!(std::fs::read(restored.join("offline_tree/data.bin")).unwrap(),
+            vec![0x42; 96_000]);
+    });
+}

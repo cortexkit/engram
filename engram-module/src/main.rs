@@ -4182,9 +4182,17 @@ impl EngramState {
         else {
             return Ok(());
         };
-        let observed = target
-            .read_publish_head(&ks.account_id, &ks.device_pseudonym)
-            .map_err(|error| ("cloud_head_read_failed".into(), format!("{error:?}")))?;
+        let observed = match target.read_publish_head(&ks.account_id, &ks.device_pseudonym) {
+            Ok(observed) => observed,
+            Err(error @ (cloud::CloudError::Http(_) | cloud::CloudError::Rejected(..))) => {
+                eprintln!(
+                    "engram: capture head reconciliation unavailable ({error:?}); continuing capture against the local newest published head"
+                );
+                // Publication admission still checks the cloud head before claims.
+                return Ok(());
+            }
+            Err(error) => return Err(("cloud_head_read_failed".into(), format!("{error:?}"))),
+        };
         if published
             .as_ref()
             .is_some_and(|row| observed == (Some(row.manifest_object_id), Some(row.commit_hash)))

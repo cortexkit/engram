@@ -958,7 +958,8 @@ impl CloudTarget {
             }
             Ok(reply)
         })?;
-        serde_json::from_slice(&reply.body).map_err(|e| CloudError::Http(format!("bad json: {e}")))
+        serde_json::from_slice(&reply.body)
+            .map_err(|e| CloudError::InvalidStateReply(format!("bad json: {e}")))
     }
 
     fn nonce() -> [u8; 24] {
@@ -2149,6 +2150,9 @@ pub enum CloudError {
     // Payloads surface through Debug formatting in the module's typed errors.
     #[allow(dead_code)]
     Http(String),
+    /// A successful state response was malformed, not an unavailable server.
+    /// Capture may defer a network read, but must not trust invalid head data.
+    InvalidStateReply(#[allow(dead_code)] String),
     /// An immutable PUT exhausted retries after transport or server failures.
     /// Replaying its exact bytes is safe; this is not a terminal publish refusal.
     UploadTransport {
@@ -3883,9 +3887,9 @@ impl CloudTarget {
         device_pseudonym: &[u8; 16],
     ) -> Result<ObservedHead, CloudError> {
         let state = self.state_for_device(account_id, device_pseudonym, "publish head readback")?;
-        let observed = state
-            .get("calling_device_head")
-            .ok_or_else(|| CloudError::Http("state omitted calling_device_head".into()))?;
+        let observed = state.get("calling_device_head").ok_or_else(|| {
+            CloudError::InvalidStateReply("state omitted calling_device_head".into())
+        })?;
         if observed.is_null() {
             return Ok((None, None));
         }
@@ -3899,7 +3903,7 @@ impl CloudTarget {
             .and_then(serde_json::Value::as_str)
             .and_then(hex_to_32);
         if observed_manifest.is_none() || observed_hash.is_none() {
-            return Err(CloudError::Http(
+            return Err(CloudError::InvalidStateReply(
                 "state carried a malformed device head".into(),
             ));
         }
@@ -6780,6 +6784,64 @@ mod tests {
 
     fn json_step(status: u16, body: serde_json::Value) -> Step {
         Step::Reply(status, body.to_string().into_bytes())
+    }
+
+    #[test]
+    fn head_read_malformed_state_is_not_network_unavailability() {
+        for body in [
+            b"{".to_vec(),
+            serde_json::to_vec(&serde_json::json!({})).unwrap(),
+            serde_json::to_vec(&serde_json::json!({"calling_device_head": 1})).unwrap(),
+            serde_json::to_vec(&serde_json::json!({
+                "calling_device_head": {"manifest_id":"invalid", "head_hash":"invalid"}
+            }))
+            .unwrap(),
+        ] {
+            let (target, server) = scripted_server(vec![Step::Reply(200, body)]);
+            let error = target
+                .read_publish_head(&[0xAB; 16], &[0xCD; 16])
+                .unwrap_err();
+            assert!(
+                matches!(error, CloudError::InvalidStateReply(_)),
+                "{error:?}"
+            );
+            assert_eq!(
+                engram_worker_harness::join_test_thread(server)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn head_read_transport_and_http_failures_remain_unavailable() {
+        let (target, server) = scripted_server(vec![Step::Drop]);
+        let error = target
+            .read_publish_head(&[0xAB; 16], &[0xCD; 16])
+            .unwrap_err();
+        assert!(matches!(error, CloudError::Http(_)), "{error:?}");
+        assert_eq!(
+            engram_worker_harness::join_test_thread(server)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let (target, server) = scripted_server(vec![json_step(
+            503,
+            serde_json::json!({"code":"unavailable"}),
+        )]);
+        let error = target
+            .read_publish_head(&[0xAB; 16], &[0xCD; 16])
+            .unwrap_err();
+        assert!(matches!(error, CloudError::Rejected(503, _)), "{error:?}");
+        assert_eq!(
+            engram_worker_harness::join_test_thread(server)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     type SeenRequest = (String, String, Vec<u8>);
