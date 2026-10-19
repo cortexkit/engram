@@ -675,6 +675,32 @@ pub(crate) fn integrity_check(db: &Path) -> Result<(), DbCaptureError> {
     Ok(())
 }
 
+/// `PRAGMA integrity_check` on a database file restore has just written.
+///
+/// The file is opened `immutable=1`, so SQLite reads it without locking and
+/// creates no `-wal` or `-shm` beside it. A plain read-only open of a file whose
+/// header declares WAL (every restored database, since capture reads WAL
+/// sources) leaves an empty `-wal` and a `-shm` behind, and restore would then
+/// install those with the database. Nothing else writes a freshly restored file,
+/// so treating it as unchangeable does not weaken the check. It also checks the
+/// file alone: a `-wal` already beside it is ignored rather than read.
+pub(crate) fn restored_integrity_check(db: &Path) -> Result<(), DbCaptureError> {
+    let conn = Connection::open_with_flags(
+        sqlite_uri(db, "mode=ro&immutable=1")?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| DbCaptureError::Open(format!("open restored database for check: {e}")))?;
+    let result: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .map_err(|e| DbCaptureError::IntegrityFailed(format!("check query: {e}")))?;
+    if result != "ok" {
+        return Err(DbCaptureError::IntegrityFailed(result));
+    }
+    Ok(())
+}
+
 fn remove_plaintext_snapshot_dir(snapshot_dir: &Path) -> Result<(), DbCaptureError> {
     match fs::remove_dir_all(snapshot_dir) {
         Ok(()) => Ok(()),
@@ -702,6 +728,11 @@ pub struct PageDbCapture {
 }
 
 fn sqlite_read_only_uri(path: &Path) -> Result<String, DbCaptureError> {
+    sqlite_uri(path, "mode=ro")
+}
+
+/// A `file:` URI for `path` carrying the given query parameters.
+fn sqlite_uri(path: &Path, query: &str) -> Result<String, DbCaptureError> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -716,7 +747,7 @@ fn sqlite_read_only_uri(path: &Path) -> Result<String, DbCaptureError> {
             byte => encoded.push_str(&format!("%{byte:02X}")),
         }
     }
-    Ok(format!("file:{encoded}?mode=ro"))
+    Ok(format!("file:{encoded}?{query}"))
 }
 
 /// Open with URI processing and `mode=ro`. The open flags are intentionally
@@ -5610,6 +5641,308 @@ mod tests {
                 let _ = fs::remove_file(tmp.join(format!("measured.db{suffix}")));
             }
         }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    // ---- Restoring a database over a directory that holds SQLite companions ----
+    //
+    // SQLite replays a `-wal` onto whichever database file it next opens beside
+    // it; nothing in the WAL ties it to that file's contents. A database entry
+    // restores into its own entry directory, and install swaps that whole
+    // directory, so the old database's `-wal`, `-shm` and `-journal` are parked
+    // in undo together with the old database file and come back with it on
+    // rollback. These tests pin that, plus that restore itself leaves no
+    // companions beside the database it writes.
+
+    struct RecordingJournal(BTreeMap<String, crate::restore::RestoreState>);
+
+    impl crate::restore::RestoreJournal for RecordingJournal {
+        fn record(
+            &mut self,
+            entry_id: &str,
+            state: crate::restore::RestoreState,
+        ) -> Result<(), crate::restore::RestoreError> {
+            self.0.insert(entry_id.into(), state);
+            Ok(())
+        }
+        fn states(&self) -> BTreeMap<String, crate::restore::RestoreState> {
+            self.0.clone()
+        }
+    }
+
+    fn dump_rows(connection: &Connection) -> Vec<(i64, Vec<u8>)> {
+        let mut statement = connection
+            .prepare("SELECT id, v FROM t ORDER BY id")
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
+    fn directory_bytes(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().into_string().unwrap(),
+                    fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// A backed-up database whose live directory still holds a `-wal` with
+    /// frames committed after the backup, as a clean module stop often leaves
+    /// it.
+    struct LeftoverWal {
+        tmp: PathBuf,
+        /// The entry directory: the restore target of entry `db`.
+        live: PathBuf,
+        staging: Staging<'static>,
+        entries: Vec<crate::commit::Entry>,
+        /// Every row as the backup captured it.
+        backed_up: Vec<(i64, Vec<u8>)>,
+    }
+
+    impl LeftoverWal {
+        fn new(label: &str) -> Self {
+            let tmp = tempdir(label);
+            let live = tmp.join("target").join("db");
+            fs::create_dir_all(&live).unwrap();
+            // Entry `db` has one PageDb item whose path is the entry id, so the
+            // database installs at `<entry directory>/db`.
+            let db = live.join("db");
+            let writer = make_page_db(&db, 50);
+            let staging = staging(&[0x62; 32], &tmp.join("stage"));
+            let capture = staging
+                .capture_page_db("db", &db, &mut seq_ids(), None)
+                .unwrap();
+            let entries = publication_split(&capture).entries;
+            let backed_up = dump_rows(&writer);
+
+            // While another connection is open, closing the writer neither
+            // checkpoints nor deletes the WAL, and a read-only connection can
+            // do neither when it closes last. The WAL keeps the new frames.
+            let reader =
+                Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            reader
+                .query_row("SELECT COUNT(*) FROM t", [], |row| row.get::<_, i64>(0))
+                .unwrap();
+            for id in 1_000..1_010u32 {
+                writer
+                    .execute("INSERT INTO t (id, v) VALUES (?1, zeroblob(16))", [id])
+                    .unwrap();
+            }
+            drop(writer);
+            drop(reader);
+            assert!(
+                fs::metadata(live.join("db-wal")).unwrap().len() > 0,
+                "fixture: the live directory must keep a non-empty -wal"
+            );
+            // The leftover WAL is load-bearing: opening a copy of the live
+            // directory shows the rows written after the backup.
+            let probe = tmp.join("probe");
+            fs::create_dir_all(&probe).unwrap();
+            for (name, bytes) in directory_bytes(&live) {
+                fs::write(probe.join(name), bytes).unwrap();
+            }
+            let probed = Connection::open(probe.join("db")).unwrap();
+            assert_eq!(dump_rows(&probed).len(), backed_up.len() + 10);
+            drop(probed);
+
+            Self {
+                tmp,
+                live,
+                staging,
+                entries,
+                backed_up,
+            }
+        }
+
+        fn run<'a>(&self, source: &'a StagedPageSource<'a>) -> crate::restore::RestoreRun<'a> {
+            crate::restore::RestoreRun {
+                scratch_dirs: Default::default(),
+                targets: BTreeMap::from([("db".to_string(), self.live.clone())]),
+                work_dir: self.tmp.join("run"),
+                source,
+                retain_backup_dir: None,
+                unconsented_backup_dir: None,
+            }
+        }
+    }
+
+    #[test]
+    fn in_place_database_restore_parks_the_old_wal_with_the_old_database() {
+        let fixture = LeftoverWal::new("leftover-wal");
+        let source = StagedPageSource(&fixture.staging);
+        let run = fixture.run(&source);
+        let mut journal = RecordingJournal(BTreeMap::new());
+        run.prepare(&fixture.entries, &mut journal).unwrap();
+        let plan = run.plan_entry("db").unwrap();
+        run.install_entry("db", &plan, &mut journal, &|_| Ok(()))
+            .unwrap();
+        assert_eq!(journal.0["db"], crate::restore::RestoreState::Committed);
+        // Listed before opening: opening the database creates its own -wal.
+        let installed = directory_bytes(&fixture.live)
+            .into_keys()
+            .collect::<Vec<_>>();
+
+        let restored = Connection::open(fixture.live.join("db")).unwrap();
+        assert!(
+            dump_rows(&restored) == fixture.backed_up,
+            "the restored database shows rows written after the backup: an old -wal was replayed onto it"
+        );
+        let check: String = restored
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+        assert_eq!(
+            installed,
+            ["db"],
+            "only the restored database may be installed, with no -wal, -shm or -journal beside it"
+        );
+        drop(restored);
+        fs::remove_dir_all(&fixture.tmp).unwrap();
+    }
+
+    #[test]
+    fn failed_database_restore_puts_the_database_and_its_companions_back_byte_identical() {
+        let fixture = LeftoverWal::new("leftover-wal-rollback");
+        // A rollback journal beside the database is parked too, and must
+        // come back byte-identical with the database, -wal and -shm.
+        fs::write(fixture.live.join("db-journal"), b"rollback journal bytes").unwrap();
+        let before = directory_bytes(&fixture.live);
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            ["db", "db-journal", "db-shm", "db-wal"]
+        );
+        let source = StagedPageSource(&fixture.staging);
+        let run = fixture.run(&source);
+        let mut journal = RecordingJournal(BTreeMap::new());
+        run.prepare(&fixture.entries, &mut journal).unwrap();
+        let plan = run.plan_entry("db").unwrap();
+
+        let error = run
+            .install_entry("db", &plan, &mut journal, &|installed| {
+                // The swap ran: the old companions are parked, not beside the
+                // restored database.
+                assert!(!installed.join("db-wal").exists());
+                Err("offline validation rejected the restored database".into())
+            })
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            crate::restore::RestoreError::ValidationFailed(_)
+        ));
+        assert_eq!(journal.0["db"], crate::restore::RestoreState::RolledBack);
+        assert!(
+            directory_bytes(&fixture.live) == before,
+            "rollback must return the database and every companion byte-identical"
+        );
+        fs::remove_dir_all(&fixture.tmp).unwrap();
+    }
+
+    #[test]
+    fn recovery_after_a_crash_between_parking_and_swap_returns_the_companions() {
+        let fixture = LeftoverWal::new("leftover-wal-recovery");
+        fs::write(fixture.live.join("db-journal"), b"rollback journal bytes").unwrap();
+        let before = directory_bytes(&fixture.live);
+        let source = StagedPageSource(&fixture.staging);
+        let run = fixture.run(&source);
+        let mut journal = RecordingJournal(BTreeMap::new());
+        run.prepare(&fixture.entries, &mut journal).unwrap();
+        let plan = run.plan_entry("db").unwrap();
+        // Simulate a crash inside install: the Installing intent is durable
+        // and the old entry directory, companions included, has been parked,
+        // but the restored directory has not been swapped in.
+        journal
+            .0
+            .insert("db".into(), crate::restore::RestoreState::Installing);
+        let undo = run.undo_root("db").unwrap();
+        fs::create_dir_all(undo.parent().unwrap()).unwrap();
+        fs::rename(&fixture.live, &undo).unwrap();
+        assert!(!fixture.live.exists());
+
+        let recovery = run.recover(&plan, &mut journal).unwrap();
+
+        assert_eq!(recovery.rolled_back, ["db"]);
+        assert_eq!(journal.0["db"], crate::restore::RestoreState::RolledBack);
+        assert!(
+            directory_bytes(&fixture.live) == before,
+            "recovery must return the database and every companion byte-identical"
+        );
+        fs::remove_dir_all(&fixture.tmp).unwrap();
+    }
+
+    /// Restore writes only the database file. Its header still declares WAL
+    /// (bytes 18 and 19 are 2), because capture reads WAL sources and copies page
+    /// 1 as it is. The file is a complete database on its own and opens without
+    /// any `-wal`.
+    #[test]
+    fn restoring_a_database_leaves_no_sqlite_companions_beside_it() {
+        let tmp = tempdir("restore-no-companions");
+        let db = tmp.join("source.db");
+        let source_connection = make_page_db(&db, 100);
+        let st = staging(&[0x63; 32], &tmp.join("stage"));
+        let capture = st.capture_page_db("db", &db, &mut seq_ids(), None).unwrap();
+        let entries = publication_split(&capture).entries;
+        let source = StagedPageSource(&st);
+
+        let selected = tmp.join("selected");
+        crate::restore::materialize_selected(&entries, None, &source, &selected).unwrap();
+        assert_eq!(
+            directory_bytes(&selected).into_keys().collect::<Vec<_>>(),
+            ["db"],
+            "materialization must leave only the restored database"
+        );
+        let run = crate::restore::RestoreRun {
+            scratch_dirs: Default::default(),
+            targets: BTreeMap::from([("db".to_string(), tmp.join("target").join("db"))]),
+            work_dir: tmp.join("run"),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        run.prepare(&entries, &mut RecordingJournal(BTreeMap::new()))
+            .unwrap();
+        // The prepared tree of entry `db`, which install swaps in whole.
+        let prepared = tmp.join("run").join("tmp").join("db");
+        assert_eq!(
+            directory_bytes(&prepared).into_keys().collect::<Vec<_>>(),
+            ["db"],
+            "the prepared entry must hold only the restored database"
+        );
+
+        let image = fs::read(selected.join("db")).unwrap();
+        assert_eq!(
+            image[18..20],
+            [2, 2],
+            "a restored page-db image declares WAL"
+        );
+        let opened = Connection::open(selected.join("db")).unwrap();
+        assert_eq!(dump_rows(&opened), dump_rows(&source_connection));
+        drop(opened);
+
+        // WholeDb copies through the online backup API, which also keeps the
+        // source's WAL header.
+        let whole_staging = staging(&[0x63; 32], &tmp.join("whole-stage"));
+        let whole = whole_staging
+            .capture_whole_db("whole", &db, &mut seq_ids(), None)
+            .unwrap();
+        let whole_image = tmp.join("whole.db");
+        reassemble_whole_db(&whole_staging, &whole, &whole_image);
+        assert_eq!(
+            fs::read(&whole_image).unwrap()[18..20],
+            [2, 2],
+            "a WholeDb snapshot declares WAL"
+        );
+        let opened = Connection::open(&whole_image).unwrap();
+        assert_eq!(dump_rows(&opened), dump_rows(&source_connection));
+        drop(opened);
+        drop(source_connection);
         fs::remove_dir_all(tmp).unwrap();
     }
 }
