@@ -828,6 +828,34 @@ expect_red = ["restore::tests::restore_parks_and_flushes_original_before_replaci
 expect_message = "original must be flushed while live is absent"
 
 [[control]]
+id = "restore-parks-database-companions-with-the-entry"
+guards = "An in-place database restore parks the old -wal and -shm with the old database, so SQLite cannot replay the old WAL onto the restored file"
+file = "engram-core/src/restore.rs"
+old = '''            fs::rename(&tmp, &live)?;'''
+new = '''            fs::rename(&undo, &live)?; fs::rename(tmp.join("db"), live.join("db"))?; // NON-VACUITY BREAK: install only the db item, leaving the old directory's companions'''
+test_file = "engram-core/src/capture_db.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["capture_db::tests::in_place_database_restore_parks_the_old_wal_with_the_old_database"]
+expect_message = "the restored database shows rows written after the backup"
+
+[[control]]
+id = "restored-database-check-leaves-no-companions"
+guards = "Verifying a restored database creates no -wal or -shm beside it, so restore installs only the database file"
+file = "engram-core/src/capture_db.rs"
+old = '''        sqlite_uri(db, "mode=ro&immutable=1")?,'''
+new = '''        sqlite_uri(db, "mode=ro")?, // NON-VACUITY BREAK: plain read-only open'''
+test_file = "engram-core/src/capture_db.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["capture_db::tests::restoring_a_database_leaves_no_sqlite_companions_beside_it"]
+expect_message = "materialization must leave only the restored database"
+
+[[control]]
 id = "unenroll-keeps-store-ledger"
 guards = "Unenrollment preserves store-owned migration and lease tables"
 file = "engram-store/src/lib.rs"

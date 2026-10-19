@@ -971,7 +971,7 @@ pub fn spread_sample(len: usize, count: usize) -> Vec<usize> {
 fn verify_page_db(path: &Path) -> Result<(), RestoreError> {
     #[cfg(feature = "capture-db")]
     {
-        crate::capture_db::integrity_check(path).map_err(|error| {
+        crate::capture_db::restored_integrity_check(path).map_err(|error| {
             RestoreError::ValidationFailed(format!(
                 "{}: restored database failed integrity_check: {error:?}",
                 path.display()
@@ -2642,7 +2642,7 @@ impl RestoreRun<'_> {
         }
         refuse_symlinks_beneath(live, live)
     }
-    fn undo_root(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
+    pub(crate) fn undo_root(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
         entry_child_root(&self.scratch_dir(entry_id).join("undo"), entry_id)
     }
 
