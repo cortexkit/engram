@@ -2592,8 +2592,32 @@ impl WorkerClient {
         body: &serde_json::Value,
         credential: V2Credential,
     ) -> Result<HttpResponse, String> {
-        let request = self
-            .http
+        self.post_v2_with_timeout(account_id, route, body, credential, Duration::from_secs(15))
+    }
+
+    /// Override the deadline for one request, without retrying or changing the
+    /// client's other deadlines. Cold enrollment setup can need extra time on
+    /// a contended build host; operations under test keep the ordinary deadline.
+    pub fn post_v2_with_timeout(
+        &self,
+        account_id: [u8; 16],
+        route: &str,
+        body: &serde_json::Value,
+        credential: V2Credential,
+        timeout: Duration,
+    ) -> Result<HttpResponse, String> {
+        let request = self.v2_post_request(account_id, route, body, timeout);
+        self.send_with_v2_credential(request, credential)
+    }
+
+    fn v2_post_request(
+        &self,
+        account_id: [u8; 16],
+        route: &str,
+        body: &serde_json::Value,
+        timeout: Duration,
+    ) -> RequestBuilder {
+        self.http
             .post(format!(
                 "{}/a/{}/{}",
                 self.base_url,
@@ -2601,8 +2625,8 @@ impl WorkerClient {
                 route.trim_start_matches('/')
             ))
             .header("content-type", "application/json")
-            .body(body.to_string());
-        self.send_with_v2_credential(request, credential)
+            .body(body.to_string())
+            .timeout(timeout)
     }
 
     pub fn delete_v2(
@@ -2679,6 +2703,25 @@ impl WorkerClient {
         control_head: [u8; 32],
         account_generation: u32,
     ) -> Result<(), String> {
+        self.mint_worker_token_with_timeout(
+            account_id,
+            device,
+            control_head,
+            account_generation,
+            Duration::from_secs(15),
+        )
+    }
+
+    /// Mint a setup token with a per-request deadline, leaving subsequent
+    /// authenticated operations on the client's ordinary deadline.
+    pub fn mint_worker_token_with_timeout(
+        &mut self,
+        account_id: [u8; 16],
+        device: &SigningKey,
+        control_head: [u8; 32],
+        account_generation: u32,
+        timeout: Duration,
+    ) -> Result<(), String> {
         let context = engram_core::client_ops::OpContext {
             account_id,
             control_head,
@@ -2695,7 +2738,12 @@ impl WorkerClient {
             idempotency,
             nonce,
         )?;
-        let response = self.post_device_auth(account_id, body)?;
+        let response = self.send(
+            self.http
+                .post(format!("{}/a/{}/auth", self.base_url, hex(&account_id)))
+                .body(body)
+                .timeout(timeout),
+        )?;
         if response.status != 200 {
             return Err(format!(
                 "device-auth returned {}: {}",
@@ -3116,6 +3164,9 @@ impl WorkerClient {
 
     fn send(&self, request: RequestBuilder) -> Result<HttpResponse, String> {
         let request = request.build().map_err(|error| error.to_string())?;
+        let setup = request
+            .timeout()
+            .is_some_and(|timeout| *timeout > Duration::from_secs(15));
         let method = request.method().to_string();
         let path = request.url().path().to_string();
         let started = Instant::now();
@@ -3139,15 +3190,36 @@ impl WorkerClient {
                 ))
             })?
             .to_vec();
-        Ok(HttpResponse {
+        let response = HttpResponse {
             status,
             headers,
             body,
             method,
             path,
             elapsed: started.elapsed(),
-        })
+        };
+        if setup {
+            if let Some(diagnostic) = slow_setup_diagnostic(&response) {
+                eprintln!("{diagnostic}");
+            }
+        }
+        Ok(response)
     }
+}
+
+fn slow_setup_diagnostic(response: &HttpResponse) -> Option<String> {
+    if response.elapsed <= Duration::from_secs(15) || !(200..300).contains(&response.status) {
+        return None;
+    }
+    let thread = thread::current();
+    let scenario = SCENARIO
+        .get()
+        .or_else(|| thread.name())
+        .unwrap_or("unknown scenario");
+    Some(format!(
+        "real_worker harness: slow setup during {scenario}: {} {} succeeded with HTTP {} after {:?}",
+        response.method, response.path, response.status, response.elapsed,
+    ))
 }
 
 /// HTTP transport for local-runtime tests, including raw route probes.
@@ -4956,6 +5028,66 @@ mod response_diagnostic_tests {
         let diagnostic = diagnostic_body(body.as_bytes());
         assert!(diagnostic.len() < 4200);
         assert!(diagnostic.ends_with("[truncated]"));
+    }
+}
+
+#[cfg(test)]
+mod request_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn v2_post_request_deadlines_are_per_request() {
+        let client = WorkerClient::new(
+            "http://127.0.0.1:1".into(),
+            "test-jwt".into(),
+            None,
+            PathBuf::new(),
+        )
+        .unwrap();
+        let body = serde_json::json!({"operation": "genesis_create"});
+        for seconds in [60, 15] {
+            let request = client
+                .v2_post_request(
+                    [0x31; 16],
+                    "/lifecycle",
+                    &body,
+                    Duration::from_secs(seconds),
+                )
+                .build()
+                .unwrap();
+            assert_eq!(request.timeout(), Some(&Duration::from_secs(seconds)));
+            assert_eq!(request.method(), reqwest::Method::POST);
+            assert_eq!(
+                request.url().path(),
+                "/a/31313131313131313131313131313131/lifecycle"
+            );
+            assert_eq!(
+                request.body().unwrap().as_bytes(),
+                Some(body.to_string().as_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn slow_setup_success_names_scenario_route_and_elapsed() {
+        let mut response = HttpResponse {
+            status: 200,
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+            method: "POST".into(),
+            path: "/a/31313131313131313131313131313131/lifecycle".into(),
+            elapsed: Duration::from_millis(15_001),
+        };
+        let line = in_scenario("cold_enrollment", || slow_setup_diagnostic(&response)).unwrap();
+        for expected in ["cold_enrollment", "POST /a/3131", "/lifecycle", "15.001s"] {
+            assert!(line.contains(expected), "{line}");
+        }
+        assert_eq!(line.lines().count(), 1);
+        response.elapsed = Duration::from_secs(15);
+        assert!(slow_setup_diagnostic(&response).is_none());
+        response.elapsed = Duration::from_secs(16);
+        response.status = 500;
+        assert!(slow_setup_diagnostic(&response).is_none());
     }
 }
 

@@ -873,7 +873,9 @@ impl V2Account {
         let control_head = engram_core::control::record_hash(&record);
         let record = engram_core::control::record_to_bytes(&record);
         let mut client = harness.client_for_account(id)?;
-        let created = client.post_v2(
+        // Only account setup gets extra time for host/runtime stalls. Requests
+        // made by the scenario after enrollment retain their normal deadlines.
+        let created = client.post_v2_with_timeout(
             id,
             "lifecycle",
             &serde_json::json!({
@@ -885,6 +887,7 @@ impl V2Account {
                 "device": pseudonym,
             }),
             V2Credential::AccountJwt,
+            std::time::Duration::from_secs(60),
         )?;
         assert_response(
             &created,
@@ -894,7 +897,13 @@ impl V2Account {
                 real_worker::hex(&id),
             ),
         )?;
-        client.mint_worker_token(id, &device, control_head, 1)?;
+        client.mint_worker_token_with_timeout(
+            id,
+            &device,
+            control_head,
+            1,
+            std::time::Duration::from_secs(60),
+        )?;
         Ok(Self {
             id,
             device,
