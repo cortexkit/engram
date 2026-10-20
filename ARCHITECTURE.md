@@ -192,13 +192,14 @@ and `b3` check before a root becomes `Live`. `SESSION_WRITER_CONTRACT.md` fixes 
 writer's closed error set and the settlement refusal codes.
 
 **Reclamation.** Retention and deletion are server-side row policy
-(`cloud/reclamation.rs`, `cloud/reconstruction.rs`), exposed on
-`POST /a/:id/reclamation` (worker token). The operations are entry demotion,
-delete claim/execute, generation delete, and reconstruction
-begin/reattest/unfreeze/reclaim. Only row state can authorize a delete; no
-client-authored plan exists. The module does not call this route, and the
-account alarm does not drive it: the alarm handles only publication expiry,
-materialization and reservation sweeps (which also retire expired session claims).
+(`cloud/reclamation.rs`, `cloud/reconstruction.rs`), driven by the account
+alarm (`engram-worker/src/reclamation_tasks.rs`): each alarm runs one bounded
+page of entry demotion, delete claim/execute, or generation delete, with its
+progress in a task row. Only row state can authorize a delete; no
+client-authored plan exists, and the module never asks for one. The
+`POST /a/:id/reclamation` route exposes the same operations directly, plus
+reconstruction begin/reattest/unfreeze/reclaim, but only behind the test-only
+binding; production deployments do not serve it.
 An object that has lost its last reference waits a reclamation grace of 7 days
 (`RECLAMATION_GRACE_DAYS`, server clock) before it can be claimed for deletion.
 Retention has already released the data by then; the grace is an undo window
