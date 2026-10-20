@@ -10,6 +10,14 @@ repository.workspace = true
 name = "ck-engram"
 path = "src/main.rs"
 
+# Test-only: the macOS privacy trampoline the integration harness hands to its
+# in-process subc supervisor. See the file's header.
+[[bin]]
+name = "ckdev-privacy-trampoline"
+path = "tests/support/privacy_trampoline.rs"
+test = false
+bench = false
+
 [dependencies]
 chrono = { workspace = true }
 engram-core = { workspace = true, features = ["client", "capture-db"] }

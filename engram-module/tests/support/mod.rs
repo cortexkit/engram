@@ -76,6 +76,24 @@ fn assert_scripted_test_process() {
         "refusing to construct a daemon outside a ckdev test process: OS presence must never be used by tests");
 }
 
+/// A subc supervisor for the harness's in-process daemon. On macOS the
+/// supervisor refuses every launch unless it has a privacy trampoline (the
+/// helper that makes the system attribute a module's privacy prompts to the
+/// module), and production's `ck-subc` is not in the test process, so the
+/// harness supplies its own `ckdev-privacy-trampoline` binary from an internal
+/// disk copy, like every other binary a test spawns.
+pub(crate) fn test_supervisor(
+    registry: std::sync::Arc<subc_daemon::Registry>,
+    policy: subc_daemon::RestartPolicy,
+) -> subc_daemon::Supervisor {
+    let supervisor = subc_daemon::Supervisor::new(registry, policy);
+    #[cfg(target_os = "macos")]
+    let supervisor = supervisor.with_privacy_trampoline(cortexkit_test_support::ckdev_binary(
+        env!("CARGO_BIN_EXE_ckdev-privacy-trampoline"),
+    ));
+    supervisor
+}
+
 pub(crate) fn unique_temp_dir(label: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -842,7 +860,7 @@ pub(crate) fn spawn_supervised_engram(
         protocol: Default::default(),
         overlap: Default::default(),
     };
-    let module = subc_daemon::Supervisor::new(
+    let module = test_supervisor(
         daemon.registry.clone(),
         subc_daemon::RestartPolicy::new(0, Duration::from_millis(50)),
     )

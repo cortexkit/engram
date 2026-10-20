@@ -6267,7 +6267,7 @@ async fn start_supervised_door(
     tokio::net::TcpStream,
     (u16, u32),
 ) {
-    let module = subc_daemon::Supervisor::new(
+    let module = crate::support::test_supervisor(
         daemon.registry.clone(),
         subc_daemon::RestartPolicy::new(0, std::time::Duration::from_millis(50)),
     )
@@ -6441,7 +6441,7 @@ async fn spawn_participant(
     if let Some(scope_ref) = scope_ref {
         env.push(("DOOR_SCOPE_REF".into(), scope_ref.into()));
     }
-    let child = subc_daemon::Supervisor::new(
+    let child = crate::support::test_supervisor(
         daemon.registry.clone(),
         subc_daemon::RestartPolicy::new(0, std::time::Duration::from_millis(50)),
     )

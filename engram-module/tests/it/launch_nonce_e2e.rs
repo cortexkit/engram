@@ -30,9 +30,7 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use subc_daemon::{
-    ModuleSpec, ModuleState, RestartPolicy, SupervisedModule, Supervisor, SupervisorHandle,
-};
+use subc_daemon::{ModuleSpec, ModuleState, RestartPolicy, SupervisedModule, SupervisorHandle};
 use subc_os::launch_nonce::{LaunchNonceHandoff, LAUNCH_NONCE_ENV, LAUNCH_NONCE_FD_ENV};
 use subc_protocol::{
     manifest::{
@@ -128,7 +126,7 @@ fn spawn_supervised_program(
         protocol: Default::default(),
         overlap: Default::default(),
     };
-    Supervisor::new(
+    crate::support::test_supervisor(
         Arc::clone(&daemon.registry),
         RestartPolicy::new(0, Duration::from_millis(50)),
     )
