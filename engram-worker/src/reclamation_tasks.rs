@@ -21,8 +21,10 @@
 use super::*;
 use engram_core::cloud::reclamation::{claim_delete, confirm_delete, confirmed_delete_effects};
 
-/// §7.2 `grace_days = 21`, on the server clock. Defined in the core so that
-/// `claim_delete` itself enforces it on every path.
+/// §7.2 `grace_days` (`RECLAMATION_GRACE_DAYS`, seven days), on the server
+/// clock. Defined in the core so that `claim_delete` itself enforces it on
+/// every path; every scheduler deadline and SQL cutoff below derives from it,
+/// and the cutoff reaches SQL only as a bound parameter.
 pub use engram_core::cloud::reclamation::RECLAMATION_GRACE_MS;
 /// How long a finished walk waits before looking again for work that no event
 /// announces: a `keep_days` window moving with the clock, a pin that lapsed,

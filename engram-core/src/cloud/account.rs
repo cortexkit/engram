@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::types::*;
 
-pub const MODEL_GC_GRACE: u64 = 21 * 24;
+/// The model's grace, in its clock unit of hours, taken from the production
+/// grace so the model cannot drift from the deployed policy.
+pub const MODEL_GC_GRACE: u64 = super::reclamation::RECLAMATION_GRACE_DAYS * 24;
 pub const MODEL_CHUNK: u8 = 0;
 pub const MODEL_SLAB: u8 = 1;
 pub const MODEL_MANIFEST: u8 = 2;

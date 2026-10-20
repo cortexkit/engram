@@ -2776,3 +2776,176 @@ fn a_1024_id_hold_write_binds_at_most_90_parameters_per_statement() {
         assert!(rows.session_hold_protected(&id).unwrap());
     }
 }
+
+// ------------------------------------------------- grace-change deploy backlog
+
+/// Shortening the grace makes every object that lost its last reference
+/// between the old and the new grace ago claimable at once. That cohort must
+/// drain in the same bounded pages as everyday work: no claim page examines
+/// more than `CLAIM_PAGE_ROWS` candidates, no executor page touches R2 for
+/// more than `EXECUTE_PAGE_ROWS` tokens, and no page's row reads grow with
+/// the size of the backlog. Objects still inside the new grace are untouched.
+#[test]
+fn a_30k_object_backlog_released_by_a_shorter_grace_drains_in_bounded_pages() {
+    // The grace before it was shortened, kept here only to place the cohort
+    // that the shorter grace releases on deploy.
+    const PREVIOUS_GRACE_MS: u64 = 21 * DAY;
+    const BACKLOG: u32 = 30_000;
+    const INSIDE_GRACE: u32 = 3;
+    let mut rows = account_rows();
+    let now = T0 + PREVIOUS_GRACE_MS + 2 * DAY;
+    let object = |marker: u8, index: u32, since: u64| {
+        let mut object_id = [marker; 16];
+        object_id[1..5].copy_from_slice(&index.to_be_bytes());
+        ObjectRow {
+            object_id,
+            object_type: engram_core::envelope::ObjectType::Chunk as u8,
+            state: ObjectState::Live,
+            wire_len: 1,
+            wire_b3: [marker; 32],
+            upload_seq: 0,
+            refcount: 0,
+            unreferenced_since: Some(since),
+            session_provenance: None,
+            claim_expiry: None,
+        }
+    };
+    // Spread the cohort over (now - previous grace, now - grace]: the newest
+    // sits exactly on the new boundary, the oldest one millisecond inside
+    // the previous one, so none of it was claimable before the change.
+    let span = PREVIOUS_GRACE_MS - RECLAMATION_GRACE_MS - 1;
+    let mut effects: Vec<Effect> = (0..BACKLOG)
+        .map(|index| {
+            let age = RECLAMATION_GRACE_MS + u64::from(index) * span / u64::from(BACKLOG - 1);
+            Effect::InsertObject(object(0xb0, index, now - age))
+        })
+        .collect();
+    let fresh: Vec<ObjectRow> = (0..INSIDE_GRACE)
+        .map(|index| object(0xb1, index, now - RECLAMATION_GRACE_MS + 1))
+        .collect();
+    effects.extend(fresh.iter().cloned().map(Effect::InsertObject));
+    let mut registers = rows.registers().unwrap();
+    registers.used_bytes = u64::from(BACKLOG + INSIDE_GRACE);
+    effects.push(Effect::UpdateRegisters(registers));
+    for batch in effects.chunks(1_000) {
+        rows.apply(batch).unwrap();
+    }
+
+    // Claim walk: one page per alarm, each continuing at once while full.
+    tasks::ensure_reclamation_tasks(&rows, now).unwrap();
+    let mut claim_pages = 0;
+    let mut claimed = 0;
+    let mut max_claim_reads = 0;
+    loop {
+        assert_eq!(
+            tasks::due_reclamation_task(&rows, now).unwrap(),
+            Some(TaskKind::DeleteClaim)
+        );
+        let reads = rows.counting().counters().snapshot().rows_read;
+        let report = tasks::delete_claim_page(&mut rows, now).unwrap();
+        let reads = rows.counting().counters().snapshot().rows_read - reads;
+        max_claim_reads = max_claim_reads.max(reads);
+        claim_pages += 1;
+        assert!(
+            report.examined <= tasks::CLAIM_PAGE_ROWS,
+            "claim page {claim_pages} examined {}",
+            report.examined
+        );
+        claimed += report.changed;
+        if report.complete {
+            break;
+        }
+        assert_eq!(
+            rows.task(TaskKind::DeleteClaim).unwrap().unwrap().deadline,
+            now,
+            "a full claim page continues at the next alarm"
+        );
+    }
+    eprintln!("backlog claim walk: pages={claim_pages}, max_rows_read_per_page={max_claim_reads}");
+    assert_eq!(
+        claimed, BACKLOG as usize,
+        "the whole released cohort is claimed"
+    );
+    assert_eq!(
+        claim_pages,
+        BACKLOG as usize / tasks::CLAIM_PAGE_ROWS + 1,
+        "full pages of CLAIM_PAGE_ROWS, then one short page that ends the walk"
+    );
+    // A page's reads are a fixed handful per candidate: the 30k-row backlog
+    // behind the cursor is never read by any one page.
+    assert!(
+        max_claim_reads <= 8 * tasks::CLAIM_PAGE_ROWS as u64,
+        "a claim page read {max_claim_reads} rows: its work must not scale with the backlog"
+    );
+    assert!(
+        rows.task(TaskKind::DeleteClaim).unwrap().unwrap().deadline > now,
+        "a finished claim walk sleeps instead of spinning"
+    );
+
+    // Executor: one page per alarm through the real executor, R2 faked.
+    let io = FakeR2::new(0, Box::new(|_| {}), Box::new(|_| None));
+    let intents = |io: &FakeR2| {
+        io.objects
+            .borrow()
+            .keys()
+            .filter(|key| key.contains("/retired/"))
+            .count()
+    };
+    let mut execute_pages = 0;
+    let mut deleted = 0;
+    let mut max_execute_reads = 0;
+    loop {
+        assert_eq!(
+            tasks::due_reclamation_task(&rows, now).unwrap(),
+            Some(TaskKind::DeleteExecute)
+        );
+        let payload_deletes = io.deletes.borrow().len();
+        let intent_puts = intents(&io);
+        let reads = rows.counting().counters().snapshot().rows_read;
+        let (report, _) =
+            futures_executor::block_on(tasks::execute_delete_page(&io, &rows, ACCOUNT, now))
+                .unwrap();
+        let reads = rows.counting().counters().snapshot().rows_read - reads;
+        max_execute_reads = max_execute_reads.max(reads);
+        execute_pages += 1;
+        let payload_deletes = io.deletes.borrow().len() - payload_deletes;
+        let intent_puts = intents(&io) - intent_puts;
+        assert!(
+            report.examined <= tasks::EXECUTE_PAGE_ROWS
+                && payload_deletes <= tasks::EXECUTE_PAGE_ROWS
+                && intent_puts <= tasks::EXECUTE_PAGE_ROWS,
+            "executor page {execute_pages}: examined {}, payload deletes {payload_deletes}, intent puts {intent_puts}",
+            report.examined
+        );
+        deleted += report.changed;
+        if report.complete {
+            break;
+        }
+    }
+    eprintln!(
+        "backlog executor: pages={execute_pages}, max_rows_read_per_page={max_execute_reads}"
+    );
+    assert_eq!(deleted, BACKLOG as usize);
+    assert_eq!(
+        execute_pages,
+        BACKLOG as usize / tasks::EXECUTE_PAGE_ROWS + 1,
+        "full pages of EXECUTE_PAGE_ROWS, then one short page that ends the drain"
+    );
+    assert!(
+        max_execute_reads <= 16 * tasks::EXECUTE_PAGE_ROWS as u64,
+        "an executor page read {max_execute_reads} rows: its work must not scale with the backlog"
+    );
+
+    // Objects still inside the new grace were never claimed.
+    for row in &fresh {
+        assert_eq!(rows.object(&row.object_id).unwrap().as_ref(), Some(row));
+        assert!(rows.delete_claim(&row.object_id).unwrap().is_none());
+    }
+    assert_eq!(
+        rows.registers().unwrap().used_bytes,
+        u64::from(INSIDE_GRACE)
+    );
+    let counts = rows.read_state_counts().unwrap().unwrap();
+    assert_eq!(counts["object_states"]["Deleted"]["objects"], BACKLOG);
+    assert_eq!(counts["object_states"]["Live"]["objects"], INSIDE_GRACE);
+}

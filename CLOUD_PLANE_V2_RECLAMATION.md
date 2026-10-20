@@ -44,9 +44,17 @@ Retention {
   keep_generations: u8,        // ≥1
   keep_days: Option<u32>,
   per_entry: { pseudonym → { keep_generations?, keep_days? } },
-  grace_days: u8,              // 21
+  grace_days: u8,              // 7 (RECLAMATION_GRACE_DAYS)
 }
 ```
+
+`grace_days = 7`. Retention decides what to keep; once it has released a
+generation, its unreferenced objects wait `grace_days` on the server clock
+before any delete claim. The grace is an undo window on the cloud's own
+deletion decision, not a second retention period: it leaves time to notice
+and stop a wrong reclamation before R2 bytes are gone. It is set once in the
+core (`engram-core/src/cloud/reclamation.rs`), and every scheduler deadline
+and SQL cutoff derives from it.
 
 ### 7.3 Invariants the gateway enforces
 

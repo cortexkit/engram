@@ -1049,6 +1049,19 @@ expect_red = ["cloud_rows_regressions::reattest_refuses_in_flight_deletes_before
 expect_message = "reattest must refuse an in-flight object, manifest or supported-object delete"
 
 [[control]]
+id = "reclamation-grace-seven-days"
+guards = "An unreferenced object becomes claimable for deletion exactly seven days after its last reference, not before and not later"
+file = "engram-core/src/cloud/reclamation.rs"
+old = "pub const RECLAMATION_GRACE_DAYS: u64 = 7;"
+new = "pub const RECLAMATION_GRACE_DAYS: u64 = 21; // NON-VACUITY BREAK"
+test_file = "engram-core/tests/it/reclamation_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-core", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_v2::deletion_becomes_eligible_seven_days_after_the_last_reference_and_not_before"]
+expect_message = "deletion must become eligible exactly seven days after the last reference"
+
+[[control]]
 id = "session-hold-confirm-delete"
 guards = "Delete confirmation rechecks account-side accepted-head holds"
 file = "engram-core/src/cloud/reclamation.rs"

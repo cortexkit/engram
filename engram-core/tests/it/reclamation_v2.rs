@@ -258,7 +258,7 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
         },
     ])
     .unwrap();
-    rows.set_request_time(21 * 24 * 60 * 60 * 1000 + 1);
+    rows.set_request_time(G + 1);
     rows.apply(&delete_generation(&rows, device, 1).unwrap())
         .unwrap();
     used_after_each_step.push(rows.registers().unwrap().used_bytes);
@@ -284,6 +284,28 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
         );
     }
     assert_quota_invariant(&rows, &ids).unwrap();
+}
+
+/// The grace length is a storage policy decision, so its value is pinned here
+/// in days, independently of the constant: changing it must turn this red.
+/// Both sides of the boundary are checked, so a longer or a shorter grace
+/// fails as surely as a missing one.
+#[test]
+fn deletion_becomes_eligible_seven_days_after_the_last_reference_and_not_before() {
+    const SEVEN_DAYS_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+    let since = 1_000;
+    let rows = delete_candidate(ObjectState::Live, 0, Some(since));
+    assert_eq!(
+        claim_delete(&rows, [41; 16], since + SEVEN_DAYS_MS - 1),
+        Err(engram_core::cloud::rows::RowsError::Conflict(
+            "delete_grace_not_elapsed".into()
+        )),
+        "one millisecond short of seven days the object is still in grace"
+    );
+    assert!(
+        claim_delete(&rows, [41; 16], since + SEVEN_DAYS_MS).is_ok(),
+        "deletion must become eligible exactly seven days after the last reference"
+    );
 }
 
 #[test]

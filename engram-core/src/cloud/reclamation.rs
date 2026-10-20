@@ -154,9 +154,17 @@ pub fn demote_entry<S: AccountRows>(
     Ok(effects)
 }
 
-/// §7.2 `grace_days = 21`: an unreferenced object is claimable for deletion
-/// only this long after `unreferenced_since`, on the server clock.
-pub const RECLAMATION_GRACE_MS: u64 = 21 * 24 * 60 * 60 * 1000;
+/// §7.2 `grace_days`: how many days an unreferenced object waits before it
+/// may be claimed for deletion. Retention has already released the data by
+/// then; the grace is an undo window on the cloud's own deletion decision.
+/// This is the one place the length is written: every other grace value,
+/// including the reduced-width model's and the test clocks, is derived from it.
+pub const RECLAMATION_GRACE_DAYS: u64 = 7;
+
+/// [`RECLAMATION_GRACE_DAYS`] in milliseconds: an unreferenced object is
+/// claimable for deletion only this long after `unreferenced_since`, on the
+/// server clock.
+pub const RECLAMATION_GRACE_MS: u64 = RECLAMATION_GRACE_DAYS * 24 * 60 * 60 * 1000;
 
 /// Scan every pin page and compare expiry with the decision's server clock.
 pub fn generation_pinned<S: AccountRows>(

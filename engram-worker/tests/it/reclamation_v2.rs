@@ -266,7 +266,7 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
         },
     ])
     .unwrap();
-    rows.set_request_time(21 * 24 * 60 * 60 * 1000 + 1);
+    rows.set_request_time(G + 1);
     let effects = delete_generation(rows, device, 1).unwrap();
     rows.apply(&effects).unwrap();
     checkpoints.push(("generation_delete", rows.registers().unwrap().used_bytes));

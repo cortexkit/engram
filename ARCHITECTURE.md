@@ -199,6 +199,10 @@ begin/reattest/unfreeze/reclaim. Only row state can authorize a delete; no
 client-authored plan exists. The module does not call this route, and the
 account alarm does not drive it: the alarm handles only publication expiry,
 materialization and reservation sweeps (which also retire expired session claims).
+An object that has lost its last reference waits a reclamation grace of 7 days
+(`RECLAMATION_GRACE_DAYS`, server clock) before it can be claimed for deletion.
+Retention has already released the data by then; the grace is an undo window
+on the cloud's own deletion decision, not extra retention.
 
 **Lifecycle, enrollment, recovery.**
 - **Genesis.** Genesis is `POST /a/:id/lifecycle` `genesis_create` under an

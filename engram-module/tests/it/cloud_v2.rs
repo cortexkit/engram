@@ -1287,7 +1287,10 @@ fn carried_entries_of_a_rejected_module_survive_a_real_reclamation_pass() {
             let mut previous = reclamation_rows(&mut worker, account_id);
             for _ in 0..8 {
                 worker
-                    .age_account_clock(account_id, 22 * 24 * 60 * 60 * 1000)
+                    .age_account_clock(
+                        account_id,
+                        engram_core::cloud::reclamation::RECLAMATION_GRACE_MS + 24 * 60 * 60 * 1000,
+                    )
                     .unwrap();
                 for _ in 0..4 {
                     let alarm = client

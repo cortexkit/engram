@@ -1962,7 +1962,8 @@ impl WorkerHarness {
     /// moves `by_ms` into the past, together, while the runtime is stopped.
     /// Relative order is unchanged, so this is exactly the rows a real clock
     /// `by_ms` later would read. The runtime cannot fake `Date.now()`, and the
-    /// grace window is three weeks.
+    /// grace window (`RECLAMATION_GRACE_MS`, seven days) is far longer than
+    /// any test can wait.
     pub fn age_account_clock(&mut self, account_id: [u8; 16], by_ms: u64) -> Result<(), String> {
         self.with_restore_pin_sql(account_id, |connection| age_clock(connection, by_ms))
     }
