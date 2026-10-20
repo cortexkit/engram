@@ -6972,3 +6972,18 @@ target = "--test it"
 select = "expected"
 expect_red = ["publish_v2::backup_claims_refuse_live_session_objects", "publish_v2::backup_closure_refuses_session_objects_even_without_a_claim"]
 expect_message = "publication_session_object"
+
+
+[[control]]
+id = "engram-startup-catalog-replaces-stale-file"
+guards = "Engram startup replaces a different catalog with its exact own declaration"
+file = "engram-module/src/main.rs"
+old = "if std::fs::read(&catalog_path)? == ENGRAM_CATALOG_JSON {"
+new = "if true { // NON-VACUITY BREAK: leave stale catalog in place"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::startup_replaces_a_different_catalog_file"]
+expect_message = "catalog must replace stale bytes"

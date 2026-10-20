@@ -781,6 +781,83 @@ const HELLO_CORR: u64 = 1;
 const READY_CORR: u64 = 2;
 const EGRESS_BUFFER: usize = 64;
 
+const ENGRAM_CATALOG_JSON: &[u8] = br#"{"schema_version":1,"module_id":"engram","entries":[{"entry_id":"engram/store","class":"rebuild","mechanism":"whole-db","writer_interaction":"backup-api-live","path":"store.db"}]}"#;
+
+fn write_catalog(data_dir: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let catalog_path = data_dir.join(engram_core::catalog_placement::DESCRIPTOR_FILENAME);
+    match std::fs::symlink_metadata(&catalog_path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            if std::fs::read(&catalog_path)? == ENGRAM_CATALOG_JSON {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if metadata.permissions().mode() & 0o777 != 0o600 {
+                        std::fs::set_permissions(
+                            &catalog_path,
+                            std::fs::Permissions::from_mode(0o600),
+                        )?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (temporary_path, mut temporary_file) = loop {
+        let sequence = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!(
+            ".{}.{}.{}.tmp",
+            engram_core::catalog_placement::DESCRIPTOR_FILENAME,
+            std::process::id(),
+            sequence
+        );
+        let path = data_dir.join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => break (path, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+
+    let write_result = temporary_file
+        .write_all(ENGRAM_CATALOG_JSON)
+        .and_then(|()| temporary_file.sync_all());
+    drop(temporary_file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary_path);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temporary_path, &catalog_path) {
+        let _ = std::fs::remove_file(&temporary_path);
+        return Err(error);
+    }
+    std::fs::File::open(data_dir)?.sync_all()
+}
+
+fn initialize_catalog(data_dir: &Path) -> Option<String> {
+    match write_catalog(data_dir) {
+        Ok(()) => None,
+        Err(error) => {
+            let reason = format!("catalog_write_failed: {error}");
+            eprintln!("engram: warning: {reason}");
+            Some(reason)
+        }
+    }
+}
+
 fn main() -> Result<(), ModuleError> {
     // Fleet contract: `ck-engram <version>`, one line, exit 0, BEFORE
     // any runtime setup (E2E harnesses probe binary provenance).
@@ -2433,6 +2510,9 @@ struct EngramState {
     /// refuses every route.open to engram as warming, so health reports
     /// degraded and names it.
     readiness_refusal: std::sync::RwLock<Option<String>>,
+    /// A startup failure to create the module's catalog must not stop service,
+    /// but it means new store data is not discoverable by fleet capture.
+    catalog_write_error: Option<String>,
 }
 
 #[cfg(test)]
@@ -2460,6 +2540,7 @@ impl Default for EngramState {
             agent_records: Default::default(),
             agent_routes: Default::default(),
             readiness_refusal: Default::default(),
+            catalog_write_error: None,
         }
     }
 }
@@ -3628,6 +3709,11 @@ impl EngramState {
             .read()
             .map(|refusal| refusal.clone())
             .unwrap_or_default();
+        let catalog_detail = self
+            .catalog_write_error
+            .as_ref()
+            .map(|reason| format!(" catalog=WRITE_FAILED ({reason})"))
+            .unwrap_or_default();
         let status = if halt_reasons.is_empty()
             && !gate_unknown
             && !publish_loud
@@ -3639,6 +3725,7 @@ impl EngramState {
             && snap.absent_sources.is_empty()
             && snap.refused_exclusions.is_empty()
             && readiness_refusal.is_none()
+            && self.catalog_write_error.is_none()
         {
             HealthStatus::Ok
         } else {
@@ -3711,7 +3798,7 @@ impl EngramState {
             .map(|refusal| format!("readiness_refused: {refusal}; "))
             .unwrap_or_default();
         let detail = format!(
-            "{readiness_detail}enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}{descriptor_detail}{absent_detail}{exclusion_detail}",
+            "{readiness_detail}enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}{descriptor_detail}{absent_detail}{exclusion_detail}{catalog_detail}",
             snap.staged,
             last_published,
             if snap.cloud_configured { "yes" } else { "no" },
@@ -3728,6 +3815,7 @@ impl EngramState {
             // this device is enrolled is then unknown.
             "enrolled": if keystore_unreadable { serde_json::Value::Null } else { json!(snap.enrolled) },
             "keystoreError": snap.keystore_error,
+            "catalogWriteError": self.catalog_write_error,
             "descriptorRejections": snap.descriptor_rejections.iter().map(|(module_id, reason)| json!({"module": module_id, "reason": reason})).collect::<Vec<_>>(),
             "absentPortableSources": snap.absent_sources.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
             "refusedTableExclusions": snap.refused_exclusions.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
@@ -17366,10 +17454,14 @@ where
         }
         None => (None, None),
     };
+    let catalog_write_error = keystore
+        .as_ref()
+        .and_then(|keystore| initialize_catalog(&keystore.data_dir()));
     let state = Arc::new(EngramState {
         operator: operator_confirm::Connection::new(&ack.subc_ops),
         store,
         keystore,
+        catalog_write_error,
         connection_file_path: config.connection_file_path.clone(),
         #[cfg(test)]
         repo_roots_override: Default::default(),
@@ -19400,6 +19492,117 @@ mod test_support;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_writes_catalog_accepted_by_parser_and_preflight() {
+        let root = ceremony_test_dir();
+        let fleet_root = root.join("cortexkit");
+        let data_dir = fleet_root.join("engram");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        assert_eq!(initialize_catalog(&data_dir), None);
+        let catalog_path = data_dir.join(engram_core::catalog_placement::DESCRIPTOR_FILENAME);
+        let contents = std::fs::read(&catalog_path).unwrap();
+        assert_eq!(contents, ENGRAM_CATALOG_JSON);
+        let parsed = engram_core::catalog::plan(std::str::from_utf8(&contents).unwrap()).unwrap();
+        assert_eq!(parsed.module_id, "engram");
+
+        let preflight = engram_core::catalog_placement::preflight_with_config_home(
+            &fleet_root,
+            engram_core::catalog_placement::ScanCoverage::WholeFleet,
+            None,
+        )
+        .unwrap();
+        let counts = preflight.counts();
+        assert_eq!(counts.with_descriptor, 1);
+        assert_eq!(counts.rejected, 0);
+        assert_eq!(preflight.exit_code(), 0);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn second_catalog_startup_preserves_the_file_mtime() {
+        let data_dir = ceremony_test_dir();
+        assert_eq!(initialize_catalog(&data_dir), None);
+        let catalog_path = data_dir.join(engram_core::catalog_placement::DESCRIPTOR_FILENAME);
+        let first = std::fs::metadata(&catalog_path).unwrap();
+        let first_modified = first.modified().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(first.permissions().mode() & 0o777, 0o600);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        assert_eq!(initialize_catalog(&data_dir), None);
+        assert_eq!(
+            std::fs::metadata(&catalog_path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            first_modified
+        );
+
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
+    fn startup_replaces_a_different_catalog_file() {
+        let data_dir = ceremony_test_dir();
+        let catalog_path = data_dir.join(engram_core::catalog_placement::DESCRIPTOR_FILENAME);
+        std::fs::write(&catalog_path, b"stale catalog").unwrap();
+
+        assert_eq!(initialize_catalog(&data_dir), None);
+        assert_eq!(
+            std::fs::read(&catalog_path).unwrap(),
+            ENGRAM_CATALOG_JSON,
+            "catalog must replace stale bytes"
+        );
+
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn catalog_write_failure_degrades_health_without_aborting_startup() {
+        use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+
+        let data_dir = ceremony_test_dir();
+        std::fs::create_dir(data_dir.join(engram_core::catalog_placement::DESCRIPTOR_FILENAME))
+            .unwrap();
+        let descriptor = StorageDescriptor {
+            module_id: "engram-catalog-write-test".into(),
+            storage_namespace: "engram".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: data_dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        };
+
+        assert!(production_startup_result(&descriptor).await.is_ok());
+        let reason = initialize_catalog(&data_dir).expect("the catalog directory blocks rename");
+        assert!(reason.starts_with("catalog_write_failed:"));
+
+        let state = EngramState {
+            catalog_write_error: Some(reason.clone()),
+            ..Default::default()
+        };
+        *state.capture_failure_gate.write().unwrap() =
+            CaptureFailureGateEvaluation::evaluated(false);
+        state.refresh_health_cache();
+        let (status, detail, metrics) = state.health_report();
+        assert_eq!(status, HealthStatus::Degraded);
+        assert!(detail.contains(&reason), "{detail}");
+        assert_eq!(metrics["catalogWriteError"], reason);
+
+        let healthy = EngramState::default();
+        *healthy.capture_failure_gate.write().unwrap() =
+            CaptureFailureGateEvaluation::evaluated(false);
+        healthy.refresh_health_cache();
+        assert_eq!(healthy.health_report().0, HealthStatus::Ok);
+
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
 
     #[test]
     fn startup_removes_retired_claim_cache() {
@@ -30133,6 +30336,7 @@ mod tests {
                 agent_routes: Default::default(),
                 consecutive_stale_dedup_self_heals: Default::default(),
                 readiness_refusal: Default::default(),
+                catalog_write_error: None,
             },
         )
     }
