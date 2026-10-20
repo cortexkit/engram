@@ -2299,13 +2299,10 @@ async fn rb1_export_is_not_gated_by_the_cloud_plane_version_preflight() {
     );
 }
 
-/// The 05:28Z cut incident, end to end: a publish interrupted mid-upload
-/// must be visible on the supervisor's health line and on backup.status as
-/// IN_FLIGHT with exactly the claim-batch progress the store holds — the
-/// operator reading the line before a cut is deciding what a restart
-/// interrupts. After the publish resumes and lands, both surfaces must say
-/// publishing=idle explicitly, because an absent field and an idle publisher
-/// are different statements about restart safety.
+/// An interrupted upload keeps its reservation and claim batches, but health
+/// must not claim it is still uploading after the attempt failed. Metrics
+/// preserve both that failure and the durable progress. Resuming successfully
+/// clears the failure and reports the publisher idle.
 #[test]
 fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
     if crate::support::run_as_ckdev_test() {
@@ -2406,9 +2403,8 @@ fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
         "the batch marker lands only after the whole batch, which the cut preempted"
     );
 
-    // The supervisor's health line carries the in-flight publish with those
-    // exact counts — answered from the snapshot, with no store read on the
-    // probe path.
+    // The supervisor reports the failed attempt and its durable progress
+    // from the snapshot, without store I/O on the health probe path.
     let probe = control_rpc(
         &mut consumer,
         90,
@@ -2424,13 +2420,14 @@ fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
     let probe_body: Value = serde_json::from_slice(&probe.body).unwrap();
     let detail = probe_body["detail"].as_str().expect("health detail text");
     assert!(
-        detail.contains("publishing=IN_FLIGHT gen=1 batches=1/1 uploaded=0"),
-        "the health line must name the publish and its progress: {detail}"
+        detail.contains("Cloud backup failing") && !detail.contains("uploading"),
+        "a failed attempt must not claim ongoing uploads: {detail}"
     );
-    assert!(
-        detail.contains("reservation_expires_in=") && detail.contains("reservation_expires_at="),
-        "the reservation countdown and absolute expiry must be on the line: {detail}"
-    );
+    assert!(probe_body["metrics"]["publishing"]["reservationExpiresInSeconds"].is_u64());
+    assert_eq!(probe_body["metrics"]["lastPublishFailure"]["code"], "publish_cloud_publish_failed");
+    assert!(probe_body["metrics"]["lastPublishFailure"]["at"].is_u64());
+    assert!(probe_body["metrics"]["lastPublishFailure"]["usedBytes"].is_u64());
+    assert!(probe_body["metrics"]["lastPublishFailure"]["quotaBytes"].is_u64());
     assert_eq!(probe_body["metrics"]["publishing"]["state"], json!("in_flight"));
     assert_eq!(
         probe_body["metrics"]["publishing"]["claimedBatches"],
@@ -2486,15 +2483,9 @@ fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
     .await;
     let probe_body: Value = serde_json::from_slice(&probe.body).unwrap();
     let detail = probe_body["detail"].as_str().expect("health detail text");
-    assert!(
-        detail.contains("publishing=idle"),
-        "a landed publish must read idle explicitly: {detail}"
-    );
-    assert!(
-        !detail.contains("IN_FLIGHT"),
-        "nothing remains in flight after the publish lands: {detail}"
-    );
+    assert!(!detail.contains("uploading"), "{detail}");
     assert_eq!(probe_body["metrics"]["publishing"]["state"], json!("idle"));
+    assert_eq!(probe_body["metrics"]["lastPublishFailure"], Value::Null);
     let status = rpc(
         &mut consumer,
         route,

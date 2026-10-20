@@ -7001,3 +7001,17 @@ command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::restore_run_resolves_the_generation_number_against_the_named_device"]
 expect_message = "restore_from_another_machine"
+
+[[control]]
+id = "health-detail-keystore-plain-english"
+guards = "Health detail explains an unreadable keystore in plain English rather than exposing diagnostic codes"
+file = "engram-module/src/main.rs"
+old = '''        conditions.push("The backup keystore could not be read".into());'''
+new = '''        conditions.push("keystore=UNREADABLE".into()); // NON-VACUITY BREAK'''
+test_file = "engram-module/src/health_detail_tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["health_detail_tests::keystore_unreadable"]
+expect_message = "keystore=UNREADABLE"

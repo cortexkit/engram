@@ -312,12 +312,7 @@ async fn a_refused_readiness_declaration_degrades_health_with_the_daemons_reason
     })
     .await;
     assert_eq!(status, HealthStatus::Degraded, "{detail}");
-    assert!(
-        detail.starts_with(
-            "readiness_refused: catalog_update_frozen_field: stand-in daemon refuses the declaration;"
-        ),
-        "{detail}"
-    );
+    assert!(detail.starts_with("Readiness was refused"), "{detail}");
     assert_eq!(
         metrics.unwrap()["readinessRefused"],
         json!("catalog_update_frozen_field: stand-in daemon refuses the declaration")
@@ -332,6 +327,6 @@ async fn an_accepted_readiness_declaration_leaves_health_without_a_refusal() {
         return;
     }
     let (_status, detail, metrics) = health_after_readiness_reply(ReadinessReply::Accept).await;
-    assert!(!detail.contains("readiness_refused"), "{detail}");
+    assert!(!detail.contains("Readiness was refused"), "{detail}");
     assert_eq!(metrics.unwrap()["readinessRefused"], Value::Null);
 }

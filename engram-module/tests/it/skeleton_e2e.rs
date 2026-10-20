@@ -1410,7 +1410,7 @@ async fn a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_ca
                 .unwrap()
                 .contains("carried 1 entries unchanged from generation 1: flakymod/notes")));
 
-    // Health is degraded and names the module and the parse error.
+    // The summary names the module; metrics preserve the full parse error.
     let mut probe = connect_consumer(&daemon.connection_file_path).await;
     let frame = control_rpc(
         &mut probe,
@@ -1424,10 +1424,17 @@ async fn a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_ca
         health.to_lowercase().contains("degraded"),
         "a module that is not being captured degrades health: {health}"
     );
+    let health: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(
+        health["metrics"]["descriptorRejections"][0]["module"],
+        "flakymod"
+    );
     assert!(
-        health.contains("descriptors=REJECTED (flakymod: descriptor rejected")
-            && health.contains("missing field `entries`"),
-        "health names the module and the parse error: {health}"
+        health["metrics"]["descriptorRejections"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("missing field `entries`"),
+        "{health}"
     );
 }
 
@@ -1565,11 +1572,11 @@ async fn health_probe_answers_while_a_wire_publish_is_in_flight() {
         }
         // The wedged publish never reached its reserve call (the mock parks
         // the first HTTP request), so no reservation exists and the publish
-        // field must say idle in as many words — an absent field and an idle
-        // publisher answer "is a restart safe" as different statements.
-        assert!(
-            body.contains("publishing=idle"),
-            "probe {i} must state the publisher is idle: {body}"
+        // metrics must explicitly report idle rather than omit publish state.
+        let health: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(
+            health["metrics"]["publishing"]["state"], "idle",
+            "probe {i}: {body}"
         );
     }
     assert!(

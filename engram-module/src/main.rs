@@ -1249,8 +1249,8 @@ impl CaptureFailureGateEvaluation {
 /// scheduler/store refresh re-reading those same rows, so a crashed publish
 /// is re-derived after restart instead of frozen at its last event.
 /// `total_batches` is knowable only to the running loop (the declaration is
-/// not in SQLite), so a refresh-derived value leaves it `None` and the
-/// health line renders `?` for the denominator rather than inventing one.
+/// not in SQLite), so a refresh-derived value leaves it `None` rather than
+/// inventing a denominator.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 struct PublishHealth {
     in_flight: bool,
@@ -1260,6 +1260,18 @@ struct PublishHealth {
     total_batches: Option<u64>,
     /// Unix milliseconds, the same clock the reservation row stores.
     reservation_expires_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublishFailure {
+    code: String,
+    /// Unix seconds when the attempt returned a failure.
+    at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    used_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quota_bytes: Option<u64>,
 }
 
 /// Last-known module state served on the health lane. The supervisor's
@@ -1275,7 +1287,7 @@ struct HealthSnapshot {
     enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
     /// refresh. `enrolled` is then false only because no enrollment could be
-    /// loaded, and the health line says UNREADABLE rather than `no`.
+    /// loaded, and health reports an unreadable keystore rather than no setup.
     keystore_error: Option<String>,
     staged: u64,
     staged_unpublished: u64,
@@ -1310,6 +1322,9 @@ struct HealthSnapshot {
     /// it happens, which is precisely when the pre-run counters are frozen
     /// and the operator asking "is a restart safe" has no other answer.
     publish: PublishHealth,
+    /// A failed attempt can leave a live reservation without an active upload.
+    /// Cleared by later loop progress or a completed publication, not by refresh.
+    last_publish_failure: Option<PublishFailure>,
     /// The newest scheduled cloud restorability check, of any outcome.
     last_verify: Option<engram_store::ScheduledVerifyRow>,
     /// The newest scheduled check that actually ran (not skipped).
@@ -1505,90 +1520,221 @@ fn last_verify_json(
     rendered
 }
 
-/// The health line's `verify=` segment and whether the scheduled check makes
-/// the module degraded. A passing check adds nothing to the line. The segment
-/// has its own keys (`verify=`, `verifyGen=`, `verifyFailures=`) and never
-/// shares one with the publish segments, because a duplicated key parses
-/// differently per reader.
-fn scheduled_verify_health(
-    last_attempt: Option<&engram_store::ScheduledVerifyRow>,
-    last_run: Option<&engram_store::ScheduledVerifyRow>,
-) -> (String, bool) {
+/// Only a check that ran can say the backup is unreadable. A skipped check
+/// does not clear a previous failure or make an offline laptop degraded.
+fn scheduled_verify_degraded(last_run: Option<&engram_store::ScheduledVerifyRow>) -> bool {
     use engram_store::ScheduledVerifyOutcome as Outcome;
-    let generation = |row: &engram_store::ScheduledVerifyRow| {
-        row.generation
-            .map_or_else(|| "?".to_string(), |generation| generation.to_string())
-    };
-    // Only a check that ran can say the backup is unreadable. A skip is
-    // reported, but an offline laptop is not a degraded backup.
-    let degraded = last_run.is_some_and(|row| {
+    last_run.is_some_and(|row| {
         matches!(
             row.outcome,
             Outcome::Failed | Outcome::Inconclusive | Outcome::Unknown
         )
-    });
-    let Some(last_attempt) = last_attempt else {
-        return (String::new(), degraded);
-    };
-    let detail = match last_attempt.outcome {
-        Outcome::Ok => String::new(),
-        Outcome::Failed => format!(
-            " verify=FAILED verifyGen={} verifyFailures={}",
-            generation(last_attempt),
-            last_attempt.failure_count
-        ),
-        Outcome::Inconclusive => {
-            format!(
-                " verify=INCONCLUSIVE verifyGen={}",
-                generation(last_attempt)
-            )
-        }
-        Outcome::Unknown => format!(" verify=UNKNOWN verifyGen={}", generation(last_attempt)),
-        Outcome::Skipped => format!(
-            " verify=SKIPPED ({}; last run: {})",
-            last_attempt
-                .skip_reason
-                .as_deref()
-                .unwrap_or("no reason recorded"),
-            last_run.map_or_else(
-                || "never".to_string(),
-                |row| format!(
-                    "{} gen {}",
-                    row.outcome.as_str().to_ascii_uppercase(),
-                    generation(row)
-                )
-            )
-        ),
-    };
-    (detail, degraded)
+    })
 }
 
-/// Compact age rendering for the health line — "5d", "7h", "12m": one
-/// unit, no decimals, because the line is scanned at a glance in a fleet
-/// list beside twenty other modules.
+/// One whole, human-readable unit keeps the fleet summary easy to scan.
 fn health_age_short(age_secs: u64) -> String {
     const DAY_SECS: u64 = 24 * 60 * 60;
     const HOUR_SECS: u64 = 60 * 60;
-    if age_secs >= DAY_SECS {
-        format!("{}d", age_secs / DAY_SECS)
+    let (count, unit) = if age_secs >= DAY_SECS {
+        (age_secs / DAY_SECS, "day")
     } else if age_secs >= HOUR_SECS {
-        format!("{}h", age_secs / HOUR_SECS)
+        (age_secs / HOUR_SECS, "hour")
+    } else if age_secs >= 60 {
+        (age_secs / 60, "minute")
     } else {
-        format!("{}m", age_secs / 60)
-    }
+        return "less than a minute".into();
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
-/// Remaining-time rendering with two units — "7h20m", "43m05s", "50s" —
-/// because a reservation countdown is read against a cut decision and one
-/// rounded unit ("7h") hides whether the margin is twenty minutes or fifty.
-fn health_duration_short(secs: u64) -> String {
-    const HOUR_SECS: u64 = 60 * 60;
-    if secs >= HOUR_SECS {
-        format!("{}h{:02}m", secs / HOUR_SECS, (secs % HOUR_SECS) / 60)
-    } else if secs >= 60 {
-        format!("{}m{:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{secs}s")
+/// Probe-time observations enrich the cached backup snapshot without any I/O.
+struct HealthDetailSnapshot<'a> {
+    backup: &'a HealthSnapshot,
+    now_unix: u64,
+    readiness_refused: bool,
+    catalog_write_failed: bool,
+    capture_failure_halted: Option<bool>,
+}
+
+/// Keep the most consequential conditions on the terminal's single summary
+/// line. Full diagnoses and progress remain available in health metrics.
+fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
+    use engram_core::scheduler::PublishStaleness;
+    let snap = snapshot.backup;
+    let mut conditions = Vec::new();
+    if snapshot.readiness_refused {
+        conditions.push("Readiness was refused".to_string());
+    }
+    if snap.keystore_error.is_some() {
+        conditions.push("The backup keystore could not be read".into());
+    }
+    if snap.capture_halted || snapshot.capture_failure_halted == Some(true) {
+        let reason = match (snap.capture_halted, snapshot.capture_failure_halted) {
+            (true, Some(true)) => {
+                "because uploads are backed up and captures keep failing".to_string()
+            }
+            (true, _) => format!("while {} backups await upload", snap.staged_unpublished),
+            _ => format!(
+                "after {} consecutive capture failures",
+                snap.capture_failure_count
+            ),
+        };
+        conditions.push(format!("Capture halted {reason}"));
+    }
+    let age = snap
+        .last_publish_unix
+        .map(|unix| health_age_short(snapshot.now_unix.saturating_sub(unix)));
+    if let Some(failure) = &snap.last_publish_failure {
+        let mut reason = match failure.code.as_str() {
+            "publish_storage_ceiling_exceeded" => {
+                "Cloud backup paused: account storage limit reached".to_string()
+            }
+            engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => {
+                "Cloud backup retrying after an upload failed".into()
+            }
+            "publish_cloud_unreachable" | "publish_cloud_head_read_failed" => {
+                "Cloud backup failing: the cloud could not be reached".into()
+            }
+            "publish_cloud_token_missing" | "publish_cloud_token_expired" => {
+                "Cloud backup paused: sign-in is required".into()
+            }
+            "publish_cloud_publish_terminal" => {
+                "Cloud backup failing: the cloud refused the backup".into()
+            }
+            "staging_missing" => "Cloud backup failing: local backup files are missing".into(),
+            "stale_dedup_plan" | "stale_publication_base" | "publish_staging_incompatible" => {
+                "Cloud backup retrying: a fresh backup is needed".into()
+            }
+            "publish_reservation_expired" | "publish_reservation_refresh_failed" => {
+                "Cloud backup retrying: the upload reservation expired".into()
+            }
+            code if code.ends_with("_version_mismatch") => {
+                "Cloud backup paused: the backup software needs an update".into()
+            }
+            _ => "Cloud backup failing: the latest attempt did not complete".into(),
+        };
+        if failure.code == "publish_storage_ceiling_exceeded" {
+            if let (Some(used), Some(quota)) = (failure.used_bytes, failure.quota_bytes) {
+                reason.push_str(&format!(
+                    " ({:.1} of {:.1} GB)",
+                    used as f64 / 1_000_000_000.0,
+                    quota as f64 / 1_000_000_000.0
+                ));
+            }
+        }
+        conditions.push(reason);
+    }
+    let staleness = engram_core::scheduler::publish_staleness(
+        snapshot.now_unix * 1000,
+        snap.last_publish_unix.map(|unix| unix * 1000),
+    );
+    if snap.enrolled {
+        match staleness {
+            PublishStaleness::Behind | PublishStaleness::StaleLoud
+                if snap.last_publish_failure.is_some() =>
+            {
+                conditions.push(format!("{} behind", age.as_deref().unwrap_or("falling")));
+            }
+            PublishStaleness::Behind => conditions.push(format!(
+                "Cloud backup {} behind",
+                age.as_deref().unwrap_or("is falling")
+            )),
+            PublishStaleness::StaleLoud => conditions.push(format!(
+                "Cloud backup is stale (last backed up {} ago)",
+                age.as_deref().unwrap_or("an unknown time")
+            )),
+            _ => {}
+        }
+    }
+    let mut uploading =
+        (snap.publish.in_flight && snap.last_publish_failure.is_none()).then(|| {
+            let mut progress = snap.publish.generation.map_or_else(
+                || "uploading a backup".to_string(),
+                |generation| format!("uploading generation {generation}"),
+            );
+            if let Some(total) = snap.publish.total_batches {
+                progress.push_str(&format!(
+                    " ({} of {total} batches)",
+                    snap.publish.uploaded_batches
+                ));
+            }
+            progress
+        });
+    if matches!(
+        staleness,
+        PublishStaleness::Behind | PublishStaleness::StaleLoud
+    ) {
+        if let Some(progress) = uploading.take() {
+            conditions.push(progress);
+        }
+    }
+    if scheduled_verify_degraded(snap.last_verify_run.as_ref()) {
+        conditions.push(match snap.last_verify_run.as_ref().map(|row| row.outcome) {
+            Some(engram_store::ScheduledVerifyOutcome::Failed) => {
+                "Backup verification failed".into()
+            }
+            _ => "Backup verification was inconclusive".into(),
+        });
+    }
+    for (module, _) in &snap.descriptor_rejections {
+        conditions.push(format!("{module}'s backup list was rejected"));
+    }
+    if !snap.absent_sources.is_empty() {
+        conditions.push("Portable backup sources are missing".into());
+    }
+    if !snap.refused_exclusions.is_empty() {
+        conditions.push("Table exclusions were refused".into());
+    }
+    if snapshot.catalog_write_failed {
+        conditions.push("The backup catalog could not be written".into());
+    }
+    if !snap.session_history_errors.is_empty() {
+        conditions.push("Session backup is blocked".into());
+    }
+    if journal_size_warning(snap.last_journal.as_ref().and_then(|last| last.sizes)) {
+        conditions.push("The backup journal is nearing its size limit".into());
+    }
+    if snap.enrolled && snapshot.capture_failure_halted.is_none() {
+        conditions.push("Capture safety checks have not run yet".into());
+    }
+    // A live upload is useful alongside a recency warning, but must not hide
+    // a higher-priority fault such as an unreadable keystore.
+    if let Some(progress) = uploading {
+        conditions.push(progress);
+    }
+    if conditions.is_empty()
+        || (conditions.len() == 1 && snap.publish.in_flight && snap.last_publish_failure.is_none())
+    {
+        let baseline = if !snap.enrolled {
+            "Not set up for cloud backup".to_string()
+        } else if let Some(age) = age {
+            format!("Backed up {age} ago")
+        } else {
+            "No cloud backup has completed yet".into()
+        };
+        conditions.insert(0, baseline);
+    }
+
+    let mut shown = conditions.len().min(2);
+    loop {
+        let hidden = conditions.len() - shown;
+        let suffix = if hidden > 0 {
+            format!(", and {hidden} more.")
+        } else {
+            ".".into()
+        };
+        let summary = conditions[..shown].join("; ");
+        if summary.chars().count() + suffix.len() <= 160 {
+            return summary + &suffix;
+        }
+        if shown > 1 {
+            shown -= 1;
+        } else {
+            let shortened: String = summary.chars().take(160 - suffix.len()).collect();
+            let end = shortened.rfind(' ').unwrap_or(shortened.len());
+            return shortened[..end].to_string() + &suffix;
+        }
     }
 }
 
@@ -3475,17 +3621,9 @@ impl EngramState {
         evaluation
     }
 
-    /// Health answers from the cached snapshot + atomics ONLY — no store,
-    /// keystore, or config I/O. A probe during a long run must return
-    /// last-known state within the supervisor's 5s deadline (the overnight
-    /// auto-disable and the mid-publish teardown were both health reads
-    /// blocking on the store while a publish held it).
-    ///
-    /// Returns the status alongside the detail, because "answering" and
-    /// "working" are different questions and this lane is read as both.
-    /// A module held by the backpressure gate is perfectly responsive and
-    /// has stopped backing anything up; reporting Ok there is true about
-    /// the process and misleading about the service.
+    /// Health answers from the cached snapshot and atomics only: no store,
+    /// keystore, or config I/O. Degraded service is reported without asking
+    /// the supervisor to restart a responsive module or interrupt an upload.
     fn health_report(&self) -> (HealthStatus, String, serde_json::Value) {
         let snap = self
             .health_cache
@@ -3493,16 +3631,9 @@ impl EngramState {
             .map(|guard| guard.clone())
             .unwrap_or_default();
         let capture_failure_gate = self.capture_failure_gate_evaluation();
-        // The scheduler evaluates the gate only on a tick where a capture is
-        // due. With a daily cadence that leaves it unevaluated for up to a day
-        // after every restart, and health used to read degraded for all of
-        // that time on a module with nothing wrong. The gate can only hold
-        // with a ceiling-sized failure streak whose latest outcome is a real
-        // failure, and both are already in the snapshot, so otherwise the
-        // answer is known to be "not halted" without the environment check.
-        // A real-failure streak at or above the ceiling stays unknown until
-        // the scheduler measures. A snapshot that has never been refreshed
-        // says nothing about the streak, so it settles nothing.
+        // A refreshed snapshot below the failure ceiling proves the gate open
+        // even before the scheduler's first due capture evaluates it. A real
+        // failure streak at the ceiling stays unknown until that evaluation.
         let capture_failure_halted = capture_failure_gate.halted().or_else(|| {
             (snap.computed_at.is_some()
                 && !failure_streak_can_close_capture_gate(
@@ -3511,27 +3642,13 @@ impl EngramState {
                 ))
             .then_some(false)
         });
-        let captures_running = (self.active_run.load(std::sync::atomic::Ordering::Acquire)
-            == RunKind::Backup.metric_code()) as u8;
-        // Oldest in-flight management op (name + age). A scan under a
-        // microsecond lock — no I/O, safe on the probe path.
+        let active_run = self.active_run.load(std::sync::atomic::Ordering::Acquire);
+        let captures_running = (active_run == RunKind::Backup.metric_code()) as u8;
         let oldest_op = self.in_flight_ops.lock().ok().and_then(|ops| {
             ops.values()
                 .max_by_key(|(_, started)| started.elapsed())
                 .map(|(method, started)| (method.clone(), started.elapsed().as_millis() as u64))
         });
-        let last_published = snap
-            .last_published
-            .map(|generation| generation.to_string())
-            .unwrap_or_else(|| "none".into());
-        // Publish staleness answers the consequential question — how long
-        // since anything reached the cloud — which capture-side gates cannot:
-        // in the five-day outage behind this measure, captures stayed fresh
-        // and the only signal was backpressure reading as ordinary
-        // throttling. A generation that captures and never publishes is not a
-        // backup, so a stalled publish is reported by name, not hidden inside
-        // its backpressure symptom. Wall-clock reads are not I/O; the probe
-        // path stays store-free.
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
@@ -3543,180 +3660,26 @@ impl EngramState {
         let publish_age_secs = snap
             .last_publish_unix
             .map(|unix| now_unix.saturating_sub(unix));
-        let publish_detail = match publish_state {
-            engram_core::scheduler::PublishStaleness::Fresh => String::new(),
-            engram_core::scheduler::PublishStaleness::NeverPublished => {
-                " publish=NEVER (no generation has reached the cloud)".to_string()
-            }
-            engram_core::scheduler::PublishStaleness::Behind => format!(
-                " publish=BEHIND (last publish {} ago)",
-                health_age_short(publish_age_secs.unwrap_or(0))
-            ),
-            engram_core::scheduler::PublishStaleness::StaleLoud => format!(
-                " publish=STALE (no off-machine copy for {})",
-                health_age_short(publish_age_secs.unwrap_or(0))
-            ),
-        };
-        // A stalled publish is degraded service even while a fix is in
-        // flight: the supervisor's Degraded means "report, do not restart",
-        // and an in-flight publish is separately visible via tick=DEFERRED
-        // and activeRunKind. NeverPublished stays informational — a fresh
-        // enrollment legitimately stages its first generation minutes before
-        // the first publish can land, so absence alone never degrades.
+        // Never published is informational during a fresh enrollment. A stale
+        // publication is degraded even while an upload is working to catch up.
         let publish_loud = matches!(
             publish_state,
             engram_core::scheduler::PublishStaleness::Behind
                 | engram_core::scheduler::PublishStaleness::StaleLoud
         );
-        // The in-flight segment leads the publish position: an operator
-        // reading this line before a supervisor cut needs "a publish is
-        // running and this is what a restart interrupts" ahead of any
-        // recency verdict. Idle is stated explicitly rather than left
-        // absent, because an absent field and an idle publisher answer
-        // "is a restart safe" as different statements. The key is
-        // `publishing=`, deliberately NOT `publish=`: the staleness verdict
-        // already owns that key on this line, and a duplicated key parses
-        // differently per reader — a last-wins parser would keep
-        // `publish=STALE` and silently drop the IN_FLIGHT this field
-        // exists to carry.
-        let publish_progress_detail = if snap.publish.in_flight {
-            let total = snap
-                .publish
-                .total_batches
-                .map(|total| total.to_string())
-                .unwrap_or_else(|| "?".into());
-            let expires_at = snap
-                .publish
-                .reservation_expires_at_ms
-                .map(|ms| (ms / 1000).to_string())
-                .unwrap_or_else(|| "?".into());
-            let expires_in = snap
-                .publish
-                .reservation_expires_at_ms
-                .map(|ms| health_duration_short((ms / 1000).saturating_sub(now_unix)))
-                .unwrap_or_else(|| "?".into());
-            let generation = snap
-                .publish
-                .generation
-                .map(|generation| generation.to_string())
-                .unwrap_or_else(|| "?".into());
-            format!(
-                " publishing=IN_FLIGHT gen={generation} batches={}/{} uploaded={} reservation_expires_in={expires_in} reservation_expires_at={expires_at}",
-                snap.publish.claimed_batches,
-                total,
-                snap.publish.uploaded_batches,
-            )
-        } else {
-            " publishing=idle".to_string()
-        };
-        // Degraded rather than Failing: the module is healthy and the work is
-        // stopped or not yet measured, which is the supervisor's "report, do not
-        // restart" case. Restarting cannot settle an unknown verdict, and it can
-        // interrupt publication or another operation already in progress.
-        let mut halt_reasons = Vec::new();
-        if snap.capture_halted {
-            // Backpressure is the MECHANISM; when the publish side is stale
-            // the stalled publication is the CAUSE, and the line names the
-            // cause first so a five-day publish outage cannot read as
-            // ordinary throttling.
-            let cause = if publish_loud {
-                "publication stalled; "
-            } else {
-                ""
-            };
-            halt_reasons.push(format!(
-                "{cause}{} staged generations await publish; backpressure cap \
-                 {BACKPRESSURE_CAPTURE_LIMIT}",
-                snap.staged_unpublished
-            ));
-        }
-        if capture_failure_halted == Some(true) {
-            halt_reasons.push(format!(
-                "{} consecutive capture failures reached ceiling \
-                 {CAPTURE_FAILURE_CEILING}",
-                snap.capture_failure_count
-            ));
-        }
-        let gate_unknown = capture_failure_halted.is_none();
-        let (verify_detail, verify_degraded) =
-            scheduled_verify_health(snap.last_verify.as_ref(), snap.last_verify_run.as_ref());
-        // An unreadable keystore stops every backup, so it degrades health
-        // rather than reading as an account that was never enrolled.
+        let verify_degraded = scheduled_verify_degraded(snap.last_verify_run.as_ref());
         let keystore_unreadable = snap.keystore_error.is_some();
         let journal_large =
             journal_size_warning(snap.last_journal.as_ref().and_then(|last| last.sizes));
-        let journal_detail = match snap.last_journal.as_ref() {
-            Some(LastJournal {
-                sizes: Some(sizes), ..
-            }) => format!(
-                " journal={} journal_plaintext_bytes={} journal_sealed_bytes={}",
-                if journal_large {
-                    "journal_plaintext_above_half_cap"
-                } else {
-                    "ok"
-                },
-                sizes.plaintext_bytes,
-                sizes.sealed_bytes,
-            ),
-            Some(_) => " journal=UNKNOWN".into(),
-            None => String::new(),
-        };
-        // A rejected descriptor no longer stops the capture, which is exactly
-        // why it must degrade health: the module's data is carried forward
-        // unchanged, so new writes to it are not being backed up, and nothing
-        // else on this line would say so.
-        let descriptor_detail = if snap.descriptor_rejections.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " descriptors=REJECTED ({}; carried forward from the last good generation, not captured)",
-                snap.descriptor_rejections
-                    .iter()
-                    .map(|(module_id, reason)| format!("{module_id}: {reason}"))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )
-        };
-        let absent_detail = if snap.absent_sources.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " sources=ABSENT ({})",
-                snap.absent_sources
-                    .iter()
-                    .map(|(entry_id, reason)| format!("{entry_id}: {reason}"))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )
-        };
-        // A refused table exclusion means that entry's last good copy stands
-        // in for it: its new writes are not backed up until the database or
-        // its exclude_tables list is fixed, so it degrades health by name.
-        let exclusion_detail = if snap.refused_exclusions.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " exclusions=REFUSED ({})",
-                snap.refused_exclusions
-                    .iter()
-                    .map(|(entry_id, reason)| format!("{entry_id}: {reason}"))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )
-        };
         let readiness_refusal = self
             .readiness_refusal
             .read()
             .map(|refusal| refusal.clone())
             .unwrap_or_default();
-        let catalog_detail = self
-            .catalog_write_error
-            .as_ref()
-            .map(|reason| format!(" catalog=WRITE_FAILED ({reason})"))
-            .unwrap_or_default();
-        let status = if halt_reasons.is_empty()
-            && !gate_unknown
+        let status = if !snap.capture_halted
+            && capture_failure_halted == Some(false)
             && !publish_loud
+            && snap.last_publish_failure.is_none()
             && !verify_degraded
             && !keystore_unreadable
             && !journal_large
@@ -3731,89 +3694,30 @@ impl EngramState {
         } else {
             HealthStatus::Degraded
         };
-        let halt_detail = if halt_reasons.is_empty() {
-            String::new()
-        } else {
-            format!(" capture=HALTED ({})", halt_reasons.join("; "))
-        };
-        // The latest attempt ran and found no module catalog or declared
-        // repository. That is the normal state of a freshly enrolled machine,
-        // not a fault, so it leaves the status Ok; the line says so, so that a
-        // reader seeing nothing staged knows why. It shares the `capture=` key
-        // with HALTED, so it is shown only when no halt is.
-        let capture_idle =
-            snap.capture_outcome_code.as_deref() == Some(engram_store::NOTHING_TO_CAPTURE_CODE);
-        let halt_detail = if halt_detail.is_empty() && capture_idle {
-            " capture=IDLE (no module has a backup catalog and no repository is declared yet)"
-                .to_string()
-        } else {
-            halt_detail
-        };
-        let gate_detail = if gate_unknown {
-            " captureFailureGate=NOT_EVALUATED (the scheduler has not measured the environment)"
-        } else {
-            ""
-        };
-        // A stale gauge under a bare `ok` is the silent form of this surface:
-        // `ok` answers "is the process alive and answering", while the snapshot
-        // age answers "is the scheduler ticking", and the two are routinely
-        // confused. A long publish legitimately holds the tick, so state the
-        // cause rather than leaving a reader to infer it from the age alone.
-        // Any RunKind holds the guard, not only Backup: `capturesRunning` is
-        // Backup-only and reads 0 during a publish, which is precisely the case
-        // that produced a stale gauge under a bare `ok`.
-        let active_run = self.active_run.load(std::sync::atomic::Ordering::Acquire);
-        let tick_detail = match active_run {
-            0 => String::new(),
-            code => format!(
-                " tick=DEFERRED (run kind {code} holds the scheduler; counters are pre-run)"
-            ),
-        };
-        // The publish verdict precedes the capture-halt detail so the line
-        // leads with whichever side is worse: a publish outage with healthy
-        // captures reads publish-first instead of burying the consequential
-        // fact behind its backpressure symptom.
-        let enrolled_detail = match (&snap.keystore_error, snap.enrolled) {
-            (Some(error), _) => format!("UNREADABLE ({error})"),
-            (None, true) => "yes".to_string(),
-            (None, false) => "no".to_string(),
-        };
-        let session_detail = if snap.session_history_errors.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " sessionHistory=UNREPAIRABLE ({})",
-                snap.session_history_errors
-                    .keys()
-                    .map(hex16)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        };
-        // A refused readiness declaration leads the line: while it stands the
-        // daemon refuses every new route to engram as warming, which outranks
-        // anything the rest of the line can say about backups.
-        let readiness_detail = readiness_refusal
-            .as_ref()
-            .map(|refusal| format!("readiness_refused: {refusal}; "))
-            .unwrap_or_default();
-        let detail = format!(
-            "{readiness_detail}enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}{descriptor_detail}{absent_detail}{exclusion_detail}{catalog_detail}",
-            snap.staged,
-            last_published,
-            if snap.cloud_configured { "yes" } else { "no" },
-        );
+        let detail = health_detail(&HealthDetailSnapshot {
+            backup: &snap,
+            now_unix,
+            readiness_refused: readiness_refusal.is_some(),
+            catalog_write_failed: self.catalog_write_error.is_some(),
+            capture_failure_halted,
+        });
         let capture_halted = if snap.capture_halted {
             Some(true)
         } else {
             capture_failure_halted
         };
+        let capture_idle =
+            snap.capture_outcome_code.as_deref() == Some(engram_store::NOTHING_TO_CAPTURE_CODE);
         let mut metrics = json!({
             "lastJournal": last_journal_json(snap.last_journal.as_ref()),
             "journalWarningReason": if journal_large { Some("journal_plaintext_above_half_cap") } else { None },
-            // Null, not false, when the keystore could not be read: whether
-            // this device is enrolled is then unknown.
+            // Enrollment is unknown, not false, when the keystore is unreadable.
             "enrolled": if keystore_unreadable { serde_json::Value::Null } else { json!(snap.enrolled) },
+            "staged": snap.staged,
+            "lastPublished": snap.last_published,
+            "cloudConfigured": snap.cloud_configured,
+            "captureBackpressureLimit": BACKPRESSURE_CAPTURE_LIMIT,
+            "captureFailureCeiling": CAPTURE_FAILURE_CEILING,
             "keystoreError": snap.keystore_error,
             "catalogWriteError": self.catalog_write_error,
             "descriptorRejections": snap.descriptor_rejections.iter().map(|(module_id, reason)| json!({"module": module_id, "reason": reason})).collect::<Vec<_>>(),
@@ -3830,44 +3734,29 @@ impl EngramState {
                 .age()
                 .map(|age| age.as_millis() as u64),
             "captureConsecutiveFailures": snap.capture_failure_count,
-            // True when the latest attempt found nothing to capture, mirroring
-            // the capture=IDLE segment of the detail line.
             "captureIdle": capture_idle,
-            // Publish recency in machine-readable form, mirroring the
-            // publish= segment of the detail line. `lastPublishUnix` and
-            // `publishAgeSeconds` are null when no generation has ever
-            // reached the cloud — never-published is absence, not a huge age.
+            // Null ages mean no completed cloud backup, not a very old backup.
             "lastPublishUnix": snap.last_publish_unix,
             "publishAgeSeconds": publish_age_secs,
-            // Publish progress in machine-readable form, mirroring the
-            // publishing=IN_FLIGHT / publishing=idle segment of the detail
-            // line, under the same key the line uses.
             "publishing": publish_metrics_json(&snap.publish, now_unix),
+            "lastPublishFailure": snap.last_publish_failure,
             "publishStaleness": match publish_state {
                 engram_core::scheduler::PublishStaleness::NeverPublished => "never_published",
                 engram_core::scheduler::PublishStaleness::Fresh => "fresh",
                 engram_core::scheduler::PublishStaleness::Behind => "behind",
                 engram_core::scheduler::PublishStaleness::StaleLoud => "stale",
             },
-            // How stale the counters above are. A long publish holds them
-            // at their pre-run values, so a large age means "ask
-            // backup.status", not "nothing is happening".
+            // Publish progress and activeRunKind show what continued while
+            // a long run froze the cached counters.
             "snapshotAgeMs": snap
                 .computed_at
                 .map(|at| at.elapsed().as_millis() as u64)
                 .unwrap_or(0),
-            // WHICH run holds the guard, not merely whether one does. Every
-            // refusal a caller sees is `busy`, and without the holder's name a
-            // divergence between this and a `busy` log line can only be settled
-            // by reconstructing a timeline from timestamps -- which is how a
-            // routine boot-time collision was once read as a stranded claim.
-            // `null` means the slot is genuinely free at read time.
             "activeRunKind": match active_run {
                 0 => serde_json::Value::Null,
                 code => json!(RunKind::name_for_metric_code(code)),
             },
-            // The scheduled cloud restorability check, mirroring the verify=
-            // segment of the detail line. Null until the first attempt.
+            "activeRunCode": (active_run != 0).then_some(active_run),
             "lastVerify": last_verify_json(
                 snap.last_verify.as_ref(),
                 snap.last_verify_run.as_ref(),
@@ -3877,8 +3766,6 @@ impl EngramState {
             metrics["oldestOpMethod"] = json!(method);
             metrics["oldestOpAgeMs"] = json!(age_ms);
         }
-        // The daemon's `code: message` for a refused readiness declaration;
-        // null while engram is routable (or has not yet declared).
         metrics["readinessRefused"] = json!(readiness_refusal);
         (status, detail, metrics)
     }
@@ -3902,6 +3789,7 @@ impl EngramState {
                 expires_at_ms,
                 total_batches,
             } => {
+                snap.last_publish_failure = None;
                 snap.publish = PublishHealth {
                     in_flight: true,
                     generation: Some(generation),
@@ -3917,12 +3805,14 @@ impl EngramState {
                 generation,
                 claimed,
             } if snap.publish.generation == Some(generation) => {
+                snap.last_publish_failure = None;
                 snap.publish.claimed_batches = claimed;
             }
             P::Uploaded {
                 generation,
                 uploaded,
             } if snap.publish.generation == Some(generation) => {
+                snap.last_publish_failure = None;
                 snap.publish.uploaded_batches = uploaded;
             }
             _ => {}
@@ -4234,6 +4124,7 @@ impl EngramState {
             capture_outcome_code,
             computed_at: Some(std::time::Instant::now()),
             publish,
+            last_publish_failure: None,
             last_verify,
             last_verify_run,
             descriptor_rejections,
@@ -15143,6 +15034,31 @@ impl EngramState {
         params: &serde_json::Value,
         generation: &engram_store::GenerationRow,
     ) -> Result<Option<serde_json::Value>, (String, String)> {
+        let mut quota = None;
+        let result = self.publish_generation_inner(params, generation, &mut quota);
+        if let Ok(mut snap) = self.health_cache.write() {
+            match &result {
+                Err(error) => {
+                    snap.last_publish_failure = Some(PublishFailure {
+                        code: publish_phase_error(error.clone()).0,
+                        at: unix_now_secs().max(0) as u64,
+                        used_bytes: quota.map(|(used, _)| used),
+                        quota_bytes: quota.map(|(_, quota)| quota),
+                    });
+                }
+                Ok(Some(_)) => snap.last_publish_failure = None,
+                Ok(None) => {}
+            }
+        }
+        result
+    }
+
+    fn publish_generation_inner(
+        &self,
+        params: &serde_json::Value,
+        generation: &engram_store::GenerationRow,
+        failure_quota: &mut Option<(u64, u64)>,
+    ) -> Result<Option<serde_json::Value>, (String, String)> {
         let store = self
             .store
             .as_ref()
@@ -15471,9 +15387,12 @@ impl EngramState {
                     st.get("used_bytes").and_then(serde_json::Value::as_u64),
                     st.get("quota_bytes").and_then(serde_json::Value::as_u64),
                 ) {
-                    (Some(used), Some(quota)) => eprintln!(
-                        "engram: publish-failure cloud quota used_bytes={used} quota_bytes={quota}"
-                    ),
+                    (Some(used), Some(quota)) => {
+                        *failure_quota = Some((used, quota));
+                        eprintln!(
+                            "engram: publish-failure cloud quota used_bytes={used} quota_bytes={quota}"
+                        );
+                    }
                     _ => eprintln!(
                         "engram: publish-failure /state omitted or malformed used_bytes/quota_bytes"
                     ),
@@ -19667,6 +19586,7 @@ fn install_health_refresh(
         if guard.publish != prior_publish {
             snapshot.publish = guard.publish;
         }
+        snapshot.last_publish_failure = guard.last_publish_failure.clone();
         snapshot
             .session_history_errors
             .extend(guard.session_history_errors.clone());
@@ -19676,6 +19596,9 @@ fn install_health_refresh(
 
 #[cfg(test)]
 mod test_support;
+
+#[cfg(test)]
+mod health_detail_tests;
 
 #[cfg(test)]
 mod tests {
@@ -19780,7 +19703,7 @@ mod tests {
         state.refresh_health_cache();
         let (status, detail, metrics) = state.health_report();
         assert_eq!(status, HealthStatus::Degraded);
-        assert!(detail.contains(&reason), "{detail}");
+        assert_eq!(detail, "The backup catalog could not be written.");
         assert_eq!(metrics["catalogWriteError"], reason);
 
         let healthy = EngramState::default();
@@ -20903,7 +20826,7 @@ mod tests {
             HealthStatus::Ok,
             "an unmeasured gate with no failure streak cannot hold: {detail}"
         );
-        assert!(!detail.contains("NOT_EVALUATED"), "{detail}");
+        assert!(!detail.contains("Capture safety checks"), "{detail}");
         assert_eq!(metrics["captureFailureCeilingReached"], json!(false));
 
         // At the ceiling the gate CAN hold, and only the scheduler's
@@ -20933,7 +20856,7 @@ mod tests {
         let (status, detail, metrics) = state.health_report();
         assert_eq!(status, HealthStatus::Degraded, "{detail}");
         assert!(
-            detail.contains("captureFailureGate=NOT_EVALUATED"),
+            metrics["captureFailureCeilingReached"].is_null(),
             "{detail}"
         );
         assert_eq!(metrics["captureFailureCeilingReached"], json!(null));
@@ -20981,7 +20904,10 @@ mod tests {
                     json!(null)
                 }
             );
-            assert_eq!(detail.contains("journal_plaintext_above_half_cap"), warning);
+            assert_eq!(
+                detail.contains("journal is nearing its size limit"),
+                warning
+            );
         }
         std::fs::remove_dir_all(path).unwrap();
         // The probe still serves the cached measurement after files disappear.
@@ -21040,20 +20966,13 @@ mod tests {
         );
         assert_eq!(metrics["captureHalted"], json!(true));
         assert!(
-            detail.contains("capture=HALTED"),
+            detail.contains("Capture halted"),
             "the detail must name the halt in words, got {detail}"
         );
 
-        // A run of ANY kind holds the scheduler, so the counters above go stale
-        // while the surface stays truthful about the process being alive. The
-        // detail must say WHY the tick is old: a stale gauge under a bare `ok` is
-        // read as "nothing is happening" when the real answer is "a publish is
-        // running". Publish is used deliberately rather than Backup, because the
-        // `capturesRunning` metric is Backup-only and reads 0 during a publish --
-        // which is exactly the case that produced the silent stale gauge.
-        // The reverse map is a second spelling of metric_code, so it can drift
-        // silently: a wrong name sends a reader after the wrong subsystem, which
-        // is worse than no name. Pin every variant against its own code.
+        // Any active run can defer a scheduler tick, not just Backup. Metrics
+        // distinguish the holder from the Backup-only capturesRunning gauge. Pin every
+        // variant's reverse map so a wrong name cannot misdirect diagnosis.
         for kind in [
             RunKind::Backup,
             RunKind::Publish,
@@ -21071,23 +20990,22 @@ mod tests {
         }
 
         assert!(
-            !detail.contains("tick=DEFERRED"),
+            metrics["activeRunKind"].is_null(),
             "no run is active, so nothing defers the tick: {detail}"
         );
         state.active_run.store(
             RunKind::Publish.metric_code(),
             std::sync::atomic::Ordering::Release,
         );
-        let (_, detail, metrics) = state.health_report();
+        let (_, _, metrics) = state.health_report();
         assert!(
-            detail.contains("tick=DEFERRED"),
-            "a publish holding the guard must be named in the detail, got {detail}"
+            metrics["activeRunKind"] == json!("publish"),
+            "a publish holding the guard must be named in metrics: {metrics}"
         );
         assert_eq!(
             metrics["capturesRunning"],
             json!(0),
-            "capturesRunning is Backup-only: it cannot report a publish, which is why \
-             the detail carries the cause instead"
+            "capturesRunning is Backup-only; activeRunKind must name a publish"
         );
         state
             .active_run
@@ -21157,15 +21075,11 @@ mod tests {
         (path, state)
     }
 
-    /// The production outage this surface exists to expose: captures fresh,
-    /// the last publish five days old, and the backpressure cap reached —
-    /// the shape that previously read as ordinary throttling while nothing
-    /// had left the machine in five days. The line must lead with the
-    /// publish age, and the halt reason must name the stalled publication
-    /// as the cause of the backpressure rather than reporting only the
-    /// mechanism.
+    /// Captures can remain fresh while publication is stalled. Health names
+    /// both the capture halt and the old cloud copy, with the halt first;
+    /// metrics independently preserve publication state and exact ages.
     #[test]
-    fn health_line_leads_with_publish_staleness_when_captures_keep_running() {
+    fn health_line_names_capture_halt_and_publish_staleness() {
         let _kdf_slot = crate::test_support::kdf();
         let five_days = 5 * 24 * 60 * 60;
         let (path, state) = publish_staleness_fixture(Some(five_days), BACKPRESSURE_CAPTURE_LIMIT);
@@ -21177,37 +21091,13 @@ mod tests {
             HealthStatus::Degraded,
             "five days without anything reaching the cloud is not ok: {detail}"
         );
-        // The in-flight/idle field uses its OWN key, exactly once, so a
-        // last-wins key=value parser cannot drop either verdict: the
-        // staleness token keeps `publish=`, the publisher state is
-        // `publishing=`, and both are present here.
-        assert_eq!(
-            detail.matches("publishing=").count(),
-            1,
-            "the line carries exactly one publishing= key: {detail}"
-        );
+        assert_eq!(metrics["publishing"]["state"], json!("idle"));
+        assert!(detail.starts_with("Capture halted"), "{detail}");
         assert!(
-            detail.contains("publishing=idle"),
-            "the idle publisher is stated beside the staleness verdict: {detail}"
+            detail.contains("Cloud backup is stale (last backed up 5 days ago)"),
+            "{detail}"
         );
-        let publish_pos = detail
-            .find("publish=STALE")
-            .unwrap_or_else(|| panic!("the line must lead with the publish verdict, got {detail}"));
-        assert!(
-            detail.contains("no off-machine copy for 5d"),
-            "the publish age must be stated in words, got {detail}"
-        );
-        let halt_pos = detail
-            .find("capture=HALTED")
-            .expect("the backpressure halt is still reported");
-        assert!(
-            publish_pos < halt_pos,
-            "publish staleness is the worse fact and must lead the capture symptom: {detail}"
-        );
-        assert!(
-            detail.contains("publication stalled"),
-            "backpressure must name its cause when publication is the stall: {detail}"
-        );
+        assert_eq!(metrics["captureBackpressureHalted"], json!(true));
         assert_eq!(metrics["publishStaleness"], json!("stale"));
         assert!(
             metrics["publishAgeSeconds"].as_u64().unwrap_or(0) >= five_days - 60,
@@ -21250,12 +21140,8 @@ mod tests {
 
         let (status, detail, metrics) = state.health_report();
         assert!(
-            detail.contains("publish=NEVER"),
+            detail == "No cloud backup has completed yet.",
             "never-published must say so in words, got {detail}"
-        );
-        assert!(
-            !detail.contains("publish=STALE") && !detail.contains("publish=BEHIND"),
-            "absence must not render as a staleness age, got {detail}"
         );
         assert_eq!(metrics["lastPublishUnix"], serde_json::Value::Null);
         assert_eq!(metrics["publishAgeSeconds"], serde_json::Value::Null);
@@ -21292,9 +21178,7 @@ mod tests {
         let (status, detail, metrics) = state.health_report();
         assert_eq!(status, HealthStatus::Ok, "nothing is wrong: {detail}");
         assert!(
-            !detail.contains("publish=STALE")
-                && !detail.contains("publish=BEHIND")
-                && !detail.contains("publish=NEVER"),
+            metrics["publishStaleness"] == json!("fresh"),
             "a healthy publish lane stays quiet, got {detail}"
         );
         assert_eq!(metrics["publishStaleness"], json!("fresh"));
@@ -21323,7 +21207,7 @@ mod tests {
         state.refresh_health_cache();
         let (status, detail, metrics) = state.health_report();
         assert_eq!(status, HealthStatus::Ok, "healthy daily account: {detail}");
-        assert!(!detail.contains("publish=BEHIND") && !detail.contains("publish=STALE"));
+        assert!(metrics["publishStaleness"] == json!("fresh"));
         assert_eq!(metrics["publishStaleness"], json!("fresh"));
         let status_json = state.status(&json!({}));
         assert_eq!(status_json["publishStaleness"], json!("fresh"));
@@ -21355,7 +21239,7 @@ mod tests {
 
         let (_, detail, metrics) = state.health_report();
         assert!(
-            !detail.contains("publish=STALE") && !detail.contains("publish=BEHIND"),
+            metrics["publishStaleness"] == json!("fresh"),
             "a publish that just landed is not stale, got {detail}"
         );
         assert_eq!(metrics["publishStaleness"], json!("fresh"));
@@ -21501,13 +21385,9 @@ mod tests {
         (generation, pub_id)
     }
 
-    /// The 05:28Z incident shape: a publish interrupted mid-upload leaves a
-    /// durable reservation and its claim batches behind, and the health
-    /// refresh (startup, post-run, scheduler tick — all off the probe path)
-    /// re-derives IN_FLIGHT from those rows. Counts are asserted against the
-    /// store, not against the rendering alone. The total batch count is not
-    /// in SQLite (the declaration lives in the sealed journal), so the
-    /// denominator must render as `?` rather than a fabricated number.
+    /// The total batch count is not stored in SQLite, so a restarted
+    /// publisher reports a null denominator in metrics rather than inventing
+    /// one. The summary can still name the generation being uploaded.
     #[test]
     fn health_line_reports_an_interrupted_publish_from_the_durable_rows() {
         let _kdf_slot = crate::test_support::kdf();
@@ -21519,15 +21399,8 @@ mod tests {
         state.refresh_health_cache();
         let (_, detail, metrics) = state.health_report();
         assert!(
-            detail.contains(&format!(
-                "publishing=IN_FLIGHT gen={generation} batches=2/? uploaded=1"
-            )),
-            "the health line must carry the in-flight publish and its counts: {detail}"
-        );
-        assert!(
-            detail.contains("reservation_expires_in=11h")
-                || detail.contains("reservation_expires_in=12h"),
-            "the reservation countdown must be readable: {detail}"
+            detail.contains(&format!("uploading generation {generation}")),
+            "{detail}"
         );
         let expires_in = metrics["publishing"]["reservationExpiresInSeconds"]
             .as_u64()
@@ -21536,9 +21409,9 @@ mod tests {
             (43_000..=43_200).contains(&expires_in),
             "a fresh 12h reservation counts down from 12h, not less: {expires_in}"
         );
-        assert!(
-            detail.contains(&format!("reservation_expires_at={}", expires_at / 1000)),
-            "the absolute expiry must be on the line: {detail}"
+        assert_eq!(
+            metrics["publishing"]["reservationExpiresAtUnixMs"],
+            json!(expires_at)
         );
         // Cross-check the report against the durable rows themselves.
         let store = state.store.as_ref().unwrap();
@@ -21563,11 +21436,7 @@ mod tests {
             metrics["publishing"]["reservationExpiresAtUnixMs"],
             json!(expires_at)
         );
-        assert_eq!(
-            detail.matches("publishing=").count(),
-            1,
-            "the line carries exactly one publishing= key: {detail}"
-        );
+        assert!(!detail.contains('='), "{detail}");
 
         // backup.status derives from the same rows and must agree.
         let status = state.status(&json!({}));
@@ -21625,11 +21494,11 @@ mod tests {
         state.refresh_health_cache();
         let (_, detail, metrics) = state.health_report();
         assert!(
-            detail.contains(&format!("publishing=IN_FLIGHT gen={older} ")),
+            metrics["publishing"]["generation"] == json!(older),
             "IN_FLIGHT must name the generation holding the live reservation: {detail}"
         );
         assert!(
-            !detail.contains(&format!("gen={newer}")),
+            metrics["publishing"]["generation"] != json!(newer),
             "the newest staged generation holds no reservation: {detail}"
         );
         assert_eq!(metrics["publishing"]["generation"], json!(older));
@@ -21650,13 +21519,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
-    /// `publishing=idle` is a statement, not an absence: an operator deciding
-    /// whether a restart is safe must not have to distinguish "no publish
-    /// running" from "this module does not report publish state". The
-    /// publish's success path marks the generation published and clears the
-    /// reservation with the claim batches, so the next refresh derives idle.
-    /// Non-vacuous: omitting the idle rendering fails the contains
-    /// assertion by name.
+    /// Completing publication clears the durable reservation and batch rows.
+    /// Health metrics must explicitly report idle afterward; missing counts
+    /// remain null rather than pretending an upload has made zero progress.
     #[test]
     fn publish_idle_is_stated_explicitly_after_a_publish_completes() {
         let _kdf_slot = crate::test_support::kdf();
@@ -21665,9 +21530,9 @@ mod tests {
         let expires_at = test_now_unix_ms() + 12 * 60 * 60 * 1000;
         let (generation, _pub_id) = interrupted_publish_fixture(&state, expires_at, 2, 1);
         state.refresh_health_cache();
-        let (_, detail, _) = state.health_report();
+        let (_, detail, metrics) = state.health_report();
         assert!(
-            detail.contains("publishing=IN_FLIGHT"),
+            metrics["publishing"]["state"] == json!("in_flight"),
             "precondition: the interrupted publish must read in flight first: {detail}"
         );
 
@@ -21682,11 +21547,11 @@ mod tests {
 
         let (_, detail, metrics) = state.health_report();
         assert!(
-            detail.contains("publishing=idle"),
+            metrics["publishing"]["state"] == json!("idle"),
             "idle must be stated in as many words: {detail}"
         );
         assert!(
-            !detail.contains("IN_FLIGHT"),
+            metrics["publishing"]["state"] != json!("in_flight"),
             "a completed publish must not linger as in flight: {detail}"
         );
         assert_eq!(metrics["publishing"]["state"], json!("idle"));
@@ -21720,11 +21585,11 @@ mod tests {
         state.refresh_health_cache();
         let (_, detail, metrics) = state.health_report();
         assert!(
-            detail.contains("publishing=idle"),
+            metrics["publishing"]["state"] == json!("idle"),
             "a lapsed reservation is not a running publish: {detail}"
         );
         assert!(
-            !detail.contains("IN_FLIGHT"),
+            metrics["publishing"]["state"] != json!("in_flight"),
             "a stale IN_FLIGHT is the failure this bounds: {detail}"
         );
         assert_eq!(metrics["publishing"]["state"], json!("idle"));
@@ -22048,15 +21913,15 @@ mod tests {
             let (_, detail, metrics) = state.health_report();
             assert!(
                 detail.contains(&format!(
-                    "publishing=IN_FLIGHT gen={generation} batches=1/2 uploaded=1"
+                    "uploading generation {generation} (1 of 2 batches)"
                 )),
-                "the probe reads live publish progress: {detail}"
+                "{detail}"
             );
-            assert!(
-                detail.contains("reservation_expires_in=11h")
-                    || detail.contains("reservation_expires_in=12h"),
-                "the reservation countdown must be readable: {detail}"
-            );
+            assert!((43_000..=43_200).contains(
+                &metrics["publishing"]["reservationExpiresInSeconds"]
+                    .as_u64()
+                    .unwrap()
+            ));
             assert_eq!(metrics["publishing"]["state"], json!("in_flight"));
             assert_eq!(metrics["publishing"]["claimedBatches"], json!(1));
             assert_eq!(metrics["publishing"]["uploadedBatches"], json!(1));
@@ -22869,11 +22734,11 @@ mod tests {
             "an idle machine is healthy: {detail}"
         );
         assert!(
-            !detail.contains("HALTED"),
+            metrics["captureHalted"] == json!(false),
             "idle must not read as halted: {detail}"
         );
         assert!(
-            detail.contains("capture=IDLE (no module has a backup catalog"),
+            metrics["captureIdle"] == json!(true),
             "health must say why nothing is captured: {detail}"
         );
         assert_eq!(metrics["captureHalted"], json!(false));
@@ -22956,7 +22821,7 @@ mod tests {
         state.refresh_health_cache();
         let (health, detail, metrics) = state.health_report();
         assert_eq!(health, HealthStatus::Ok, "{detail}");
-        assert!(!detail.contains("HALTED"), "{detail}");
+        assert!(metrics["captureHalted"] == json!(false), "{detail}");
         assert_eq!(metrics["captureFailureCeilingReached"], json!(false));
 
         drop(state);
@@ -28400,7 +28265,7 @@ mod tests {
         let (health, detail, metrics) = state.health_report();
         assert_eq!(health, HealthStatus::Degraded, "{detail}");
         assert!(
-            detail.contains("descriptors=REJECTED (beta: descriptor rejected"),
+            metrics["descriptorRejections"][0]["module"] == json!("beta"),
             "{detail}"
         );
         assert_eq!(metrics["descriptorRejections"][0]["module"], json!("beta"));
@@ -28945,7 +28810,10 @@ mod tests {
         state.refresh_health_cache();
         let (health, detail, metrics) = state.health_report();
         assert_eq!(health, HealthStatus::Degraded, "{detail}");
-        assert!(detail.contains("sources=ABSENT (beta/state: "), "{detail}");
+        assert_eq!(
+            metrics["absentPortableSources"][0]["entryId"],
+            json!("beta/state")
+        );
         assert_eq!(
             metrics["absentPortableSources"][0]["entryId"],
             json!("beta/state")
@@ -29150,7 +29018,7 @@ mod tests {
             .expect("healthy capture");
         state.refresh_health_cache();
         let (_, detail, metrics) = state.health_report();
-        assert!(!detail.contains("exclusions=REFUSED"), "{detail}");
+        assert!(metrics["refusedTableExclusions"] == json!([]), "{detail}");
         assert_eq!(metrics["refusedTableExclusions"], json!([]));
 
         beta.execute_batch(
@@ -29168,10 +29036,8 @@ mod tests {
             "a refused exclusion must degrade health: {detail}"
         );
         assert!(
-            detail.contains(
-                "exclusions=REFUSED (beta/store: page-db entry not captured: exclude_tables \
-                 [log] cannot be emptied in this snapshot: table \"pinned\" has a foreign key \
-                 into excluded table \"log\""
+            metrics["refusedTableExclusions"][0]["reason"].as_str().unwrap().contains(
+                "page-db entry not captured: exclude_tables [log] cannot be emptied in this snapshot: table \"pinned\" has a foreign key into excluded table \"log\""
             ),
             "health must name the refused exclusion: {detail}"
         );
@@ -29192,7 +29058,7 @@ mod tests {
             .expect("the fixed entry captures again");
         state.refresh_health_cache();
         let (_, detail, metrics) = state.health_report();
-        assert!(!detail.contains("exclusions=REFUSED"), "{detail}");
+        assert!(metrics["refusedTableExclusions"] == json!([]), "{detail}");
         assert_eq!(metrics["refusedTableExclusions"], json!([]));
         assert_eq!(
             state.status(&json!({}))["refusedTableExclusions"],
@@ -30156,7 +30022,7 @@ mod tests {
         );
         let (_, detail, metrics) = state.health_report();
         assert!(
-            !detail.contains("verify="),
+            metrics["lastVerify"]["outcome"] == json!("ok"),
             "a passing check adds nothing: {detail}"
         );
         assert_eq!(metrics["lastVerify"]["outcome"], json!("ok"));
@@ -30169,7 +30035,7 @@ mod tests {
         assert_eq!(fixture.cloud.reads(), reads);
 
         // A day later the cloud copy of a slab is corrupt: the check fails,
-        // is recorded, and the health line says so under its own key.
+        // is recorded, and health reports the failure separately from publish recency.
         let slab = fixture.a_page_slab();
         corrupt_object_file(&fixture.cloud.dir.join(hex16(&slab)));
         // A sample of eight per entry can miss one slab among many, so check
@@ -30190,15 +30056,13 @@ mod tests {
         let (health, detail, metrics) = state.health_report();
         assert_eq!(health, HealthStatus::Degraded, "{detail}");
         assert!(
-            detail.contains(&format!(
-                "verify=FAILED verifyGen={} verifyFailures=1",
-                fixture.row.device_seq
-            )),
+            metrics["lastVerify"]["generation"] == json!(fixture.row.device_seq)
+                && metrics["lastVerify"]["failureCount"] == json!(1),
             "{detail}"
         );
         assert!(
-            !detail.contains("publish="),
-            "never folded into publish=: {detail}"
+            metrics["lastVerify"]["outcome"] == json!("failed"),
+            "verification failures remain separate from publication recency: {metrics}"
         );
         assert_eq!(metrics["lastVerify"]["outcome"], json!("failed"));
         let status = state.status(&json!({}));
@@ -30244,8 +30108,12 @@ mod tests {
             "{status}"
         );
         assert_eq!(status["lastVerify"]["lastRun"], json!(null));
-        let (_, detail, _) = state.health_report();
-        assert!(detail.contains("verify=SKIPPED (busy"), "{detail}");
+        let (_, _, metrics) = state.health_report();
+        assert_eq!(metrics["lastVerify"]["outcome"], json!("skipped"));
+        assert!(metrics["lastVerify"]["skipReason"]
+            .as_str()
+            .unwrap()
+            .contains("busy"));
 
         // A skip is retried after the retry delay, not after a full interval,
         // and not on the very next tick.
@@ -32120,7 +31988,7 @@ mod tests {
         let (health, detail, metrics) = state.health_report();
         assert_eq!(health, HealthStatus::Degraded);
         assert!(
-            detail.contains("captureFailureGate=NOT_EVALUATED"),
+            metrics["captureFailureCeilingReached"].is_null(),
             "unknown gate detail: {detail}"
         );
         assert_eq!(metrics["captureHalted"], serde_json::Value::Null);
@@ -34238,8 +34106,11 @@ mod tests {
         );
         state.refresh_health_cache();
         let (health, detail, metrics) = state.health_report();
-        assert_eq!(health, HealthStatus::Degraded);
-        assert!(detail.contains(&hex16(&id)));
+        assert_eq!(health, HealthStatus::Degraded, "{detail}");
+        assert_eq!(
+            metrics["sessionHistoryErrors"][0]["sessionRef"],
+            json!(hex16(&id))
+        );
         assert_eq!(
             metrics["sessionHistoryErrors"][0]["code"],
             "session_union_foreign_object"
@@ -34320,8 +34191,11 @@ mod tests {
         );
         state.refresh_health_cache();
         let (health, detail, metrics) = state.health_report();
-        assert_eq!(health, HealthStatus::Degraded);
-        assert!(detail.contains(&hex16(&id)));
+        assert_eq!(health, HealthStatus::Degraded, "{detail}");
+        assert_eq!(
+            metrics["sessionHistoryErrors"][0]["sessionRef"],
+            json!(hex16(&id))
+        );
         assert_eq!(
             metrics["sessionHistoryErrors"][0]["code"],
             "session_history_unrepairable"
@@ -37673,7 +37547,7 @@ mod tests {
         state.refresh_health_cache();
         let (health, detail, metrics) = state.health_report();
         assert_eq!(health, HealthStatus::Degraded);
-        assert!(detail.contains("capture=HALTED"), "halt detail: {detail}");
+        assert!(detail.contains("Capture halted"), "halt detail: {detail}");
         assert_eq!(metrics["captureHalted"], json!(true));
         assert_eq!(
             state.status(&json!({}))["captureAttempt"]["standingCost"]["state"],
@@ -38613,6 +38487,9 @@ mod tests {
         let (code, detail) = state.backup_publish(&json!({})).unwrap_err();
         assert_eq!(code, "staging_missing");
         assert!(detail.contains("re-run backup.run"));
+        let (_, _, metrics) = state.health_report();
+        assert_eq!(metrics["lastPublishFailure"]["code"], "staging_missing");
+        assert!(metrics["lastPublishFailure"]["at"].as_u64().unwrap() > 0);
 
         drop(state);
         let _ = std::fs::remove_dir_all(path);
@@ -38692,7 +38569,7 @@ mod tests {
             "an evaluated verdict must carry its staleness qualification"
         );
         assert!(
-            !detail.contains("capture=HALTED"),
+            !detail.contains("Capture halted"),
             "the report must agree with the gate: {detail}"
         );
         let status = state.status(&json!({}));
@@ -39349,7 +39226,7 @@ mod tests {
 
         state.refresh_health_cache();
         let (health, detail, metrics) = state.health_report();
-        assert!(detail.starts_with("enrolled=UNREADABLE ("), "{detail}");
+        assert_eq!(detail, "The backup keystore could not be read.");
         assert_eq!(health, HealthStatus::Degraded);
         assert!(metrics["enrolled"].is_null(), "{metrics}");
         assert!(metrics["keystoreError"].as_str().is_some(), "{metrics}");
