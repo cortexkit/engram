@@ -477,6 +477,7 @@ mod transport_tests {
             agent_records: Default::default(),
             agent_routes: Default::default(),
             readiness_refusal: Default::default(),
+            catalog_write_error: None,
         };
         let _kdf_slot = crate::test_support::kdf();
         state
