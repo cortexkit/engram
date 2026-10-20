@@ -7015,3 +7015,38 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["health_detail_tests::keystore_unreadable"]
 expect_message = "keystore=UNREADABLE"
+
+[[control]]
+id = "publication-progress-one-aggregate-query"
+guards = "Durable publication progress uses one aggregate query rather than querying every staged generation"
+file = "engram-store/src/lib.rs"
+old = '''                let rows = statement.query_map(params![sql_u64(now_ms)?], |row| {
+                    Ok(PublicationProgressRow {
+                        generation_seq: row.get::<_, i64>(0)? as u64,
+                        expires_at: row.get::<_, i64>(1)? as u64,
+                        claimed_batches: row.get::<_, i64>(2)? as u64,
+                        uploaded_batches: row.get::<_, i64>(3)? as u64,
+                    })
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()'''
+new = '''                let rows = statement.query_map(params![sql_u64(now_ms)?], |row| {
+                    Ok(PublicationProgressRow {
+                        generation_seq: row.get::<_, i64>(0)? as u64,
+                        expires_at: row.get::<_, i64>(1)? as u64,
+                        claimed_batches: row.get::<_, i64>(2)? as u64,
+                        uploaded_batches: row.get::<_, i64>(3)? as u64,
+                    })
+                })?;
+                let rows = rows.collect::<Result<Vec<_>, _>>()?;
+                // NON-VACUITY BREAK: simulate one extra query per generation.
+                for _ in &rows {
+                    conn.query_row("SELECT 1", [], |_| Ok(()))?;
+                }
+                Ok(rows)'''
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::publication_progress_uses_one_select_for_many_generations"]
+expect_message = "one SELECT regardless of generation count"

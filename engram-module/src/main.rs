@@ -1807,27 +1807,31 @@ fn decode_generation_manifest_with_chain(
     .map_err(|(code, detail)| format!("verifying manifest [{code}]: {detail}"))
 }
 
-fn manifest_object_count(
+fn local_generation_manifest_entries(
     row: &engram_store::GenerationRow,
     kf: &keystore::KeystoreFile,
     ks: &keystore::Keystore,
-) -> Option<u64> {
-    let wire = std::fs::read(
-        kf.data_dir()
-            .join("staging")
-            .join(hex16(&row.pub_id))
-            .join(hex16(&row.manifest_object_id)),
-    )
-    .ok()?;
-    // `None` renders as an unknown denominator in the saturation status: the
-    // staged manifest is routinely gone once its staging is swept, and a
-    // manifest that fails to verify gives no count worth reporting either.
-    let entries = decode_generation_manifest(row, ks, &wire).ok()?;
+) -> Result<Vec<engram_core::commit::Entry>, String> {
+    let manifest_path = kf
+        .data_dir()
+        .join("staging")
+        .join(hex16(&row.pub_id))
+        .join(hex16(&row.manifest_object_id));
+    let wire = std::fs::read(&manifest_path).map_err(|error| {
+        format!(
+            "reading local manifest {}: {error}",
+            manifest_path.display()
+        )
+    })?;
+    decode_generation_manifest(row, ks, &wire)
+}
+
+fn manifest_object_count_from_entries(entries: &[engram_core::commit::Entry]) -> u64 {
     // Publishing costs one claim/PUT/finalize cycle per distinct payload
     // object. Multiple PageDb runs can name one slab, so counting DataRefs
     // would overstate the denominator after sparse churn.
     let mut object_ids = std::collections::BTreeSet::new();
-    for entry in &entries {
+    for entry in entries {
         for item in &entry.items {
             for data in &item.data {
                 let object_id = match data {
@@ -1838,7 +1842,63 @@ fn manifest_object_count(
             }
         }
     }
-    Some(object_ids.len() as u64)
+    object_ids.len() as u64
+}
+
+fn manifest_object_count(
+    row: &engram_store::GenerationRow,
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+) -> Option<u64> {
+    // `None` renders as an unknown denominator in the saturation status: the
+    // staged manifest is routinely gone once its staging is swept, and a
+    // manifest that fails to verify gives no count worth reporting either.
+    let entries = local_generation_manifest_entries(row, kf, ks).ok()?;
+    Some(manifest_object_count_from_entries(&entries))
+}
+
+fn published_manifest_coverage_for_entries(
+    row: &engram_store::GenerationRow,
+    entries: &[engram_core::commit::Entry],
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut coverage = Vec::with_capacity(entries.len());
+    for entry in entries {
+        // Match entry_churn's accounting: one row owns each distinct manifest
+        // object reference once, and its byte figure is the referenced object's
+        // recorded raw length rather than a local staging-file measurement.
+        let mut objects = std::collections::BTreeSet::new();
+        for item in &entry.items {
+            for data in &item.data {
+                let object = match data {
+                    engram_core::commit::DataRef::Whole { obj } => obj,
+                    engram_core::commit::DataRef::Slice { slab, .. } => slab,
+                };
+                objects.insert((object.object_id, object.raw_len));
+            }
+        }
+        let bytes = objects.iter().try_fold(0u64, |total, (_, length)| {
+            total.checked_add(*length).ok_or_else(|| {
+                format!("manifest byte total overflows for entry {}", entry.entry_id)
+            })
+        })?;
+        let (new_objects, new_bytes) = match row
+            .entry_new
+            .as_ref()
+            .and_then(|entry_new| entry_new.get(&entry.entry_id))
+        {
+            Some(item) => (json!(item.new_objects), json!(item.new_bytes)),
+            None => (serde_json::Value::Null, serde_json::Value::Null),
+        };
+        coverage.push(json!({
+            "entryId": entry.entry_id,
+            "objects": objects.len(),
+            "bytes": bytes,
+            "newObjects": new_objects,
+            "newBytes": new_bytes,
+        }));
+    }
+    coverage.sort_by(|left, right| left["entryId"].as_str().cmp(&right["entryId"].as_str()));
+    Ok(coverage)
 }
 
 fn published_manifest_coverage(
@@ -1875,44 +1935,7 @@ fn published_manifest_coverage(
         }
     };
 
-    let mut coverage = Vec::with_capacity(entries.len());
-    for entry in entries {
-        // Match entry_churn's accounting: one row owns each distinct manifest
-        // object reference once, and its byte figure is the referenced object's
-        // recorded raw length rather than a local staging-file measurement.
-        let mut objects = std::collections::BTreeSet::new();
-        for item in entry.items {
-            for data in item.data {
-                let object = match data {
-                    engram_core::commit::DataRef::Whole { obj } => obj,
-                    engram_core::commit::DataRef::Slice { slab, .. } => slab,
-                };
-                objects.insert((object.object_id, object.raw_len));
-            }
-        }
-        let bytes = objects.iter().try_fold(0u64, |total, (_, length)| {
-            total.checked_add(*length).ok_or_else(|| {
-                format!("manifest byte total overflows for entry {}", entry.entry_id)
-            })
-        })?;
-        let (new_objects, new_bytes) = match row
-            .entry_new
-            .as_ref()
-            .and_then(|entry_new| entry_new.get(&entry.entry_id))
-        {
-            Some(item) => (json!(item.new_objects), json!(item.new_bytes)),
-            None => (serde_json::Value::Null, serde_json::Value::Null),
-        };
-        coverage.push(json!({
-            "entryId": entry.entry_id,
-            "objects": objects.len(),
-            "bytes": bytes,
-            "newObjects": new_objects,
-            "newBytes": new_bytes,
-        }));
-    }
-    coverage.sort_by(|left, right| left["entryId"].as_str().cmp(&right["entryId"].as_str()));
-    Ok(coverage)
+    published_manifest_coverage_for_entries(row, &entries)
 }
 
 /// The last good entries of modules whose descriptor was rejected, and of
@@ -2132,16 +2155,28 @@ fn publish_stale_loud_label() -> String {
 /// interval check stand in for older history.
 const SATURATION_HISTORY_ROWS: usize = 3;
 
+#[cfg(test)]
 fn saturation_history_status(
     history: Option<&engram_store::PublishedHistory>,
     capture_gated: bool,
     kf: Option<&keystore::KeystoreFile>,
     ks: Option<&keystore::Keystore>,
 ) -> serde_json::Value {
+    saturation_history_status_with_local_manifest(history, capture_gated, kf, ks, None)
+}
+
+fn saturation_history_status_with_local_manifest(
+    history: Option<&engram_store::PublishedHistory>,
+    capture_gated: bool,
+    kf: Option<&keystore::KeystoreFile>,
+    ks: Option<&keystore::Keystore>,
+    local_manifest: Option<(u64, &Result<Vec<engram_core::commit::Entry>, String>)>,
+) -> serde_json::Value {
     let rows = history
         .map(|h| &h.recent[h.recent.len().saturating_sub(SATURATION_HISTORY_ROWS)..])
         .unwrap_or_default();
-    let mut status = saturation_status(rows, capture_gated, kf, ks);
+    let mut status =
+        saturation_status_with_local_manifest(rows, capture_gated, kf, ks, local_manifest);
     if status["sampleCount"].as_u64().unwrap_or(0) > 0 {
         if let Some(history) = history {
             status["sampleCount"] = json!(history.sample_count);
@@ -2152,11 +2187,22 @@ fn saturation_history_status(
     status
 }
 
+#[cfg(test)]
 fn saturation_status(
     rows: &[engram_store::GenerationRow],
     capture_gated: bool,
     kf: Option<&keystore::KeystoreFile>,
     ks: Option<&keystore::Keystore>,
+) -> serde_json::Value {
+    saturation_status_with_local_manifest(rows, capture_gated, kf, ks, None)
+}
+
+fn saturation_status_with_local_manifest(
+    rows: &[engram_store::GenerationRow],
+    capture_gated: bool,
+    kf: Option<&keystore::KeystoreFile>,
+    ks: Option<&keystore::Keystore>,
+    local_manifest: Option<(u64, &Result<Vec<engram_core::commit::Entry>, String>)>,
 ) -> serde_json::Value {
     let measurements = rows
         .iter()
@@ -2176,12 +2222,19 @@ fn saturation_status(
             // The newest sample determines the ratio, so its denominator comes
             // from the manifest body itself; when staging is gone or the
             // manifest cannot be opened, None must reach classify unchanged.
+            let cached_entries = local_manifest
+                .filter(|(generation, _)| *generation == row.device_seq)
+                .map(|(_, entries)| entries);
             let manifest_objects = kf.zip(ks).and_then(|(kf, ks)| {
                 let staging_dir = kf.data_dir().join("staging").join(hex16(&row.pub_id));
-                staging_dir
-                    .is_dir()
-                    .then(|| manifest_object_count(row, kf, ks))
-                    .flatten()
+                if !staging_dir.is_dir() {
+                    return None;
+                }
+                match cached_entries {
+                    Some(Ok(entries)) => Some(manifest_object_count_from_entries(entries)),
+                    Some(Err(_)) => None,
+                    None => manifest_object_count(row, kf, ks),
+                }
             });
             engram_core::saturation::GenerationMeasurement {
                 captured_at: row.created_at,
@@ -3851,45 +3904,18 @@ impl EngramState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_millis() as u64)
             .unwrap_or(0);
-        let staged = store
-            .list_unpublished_generations()
-            .map_err(|error| format!("reading staged generations: {error}"))?;
+        let progress = store
+            .publication_progress(now_ms)
+            .map_err(|error| format!("reading publication progress: {error}"))?;
         let mut best: Option<PublishHealth> = None;
-        for generation in staged {
-            // The reservation lives under the CURRENT attempt's publication
-            // id, which rotation moves away from the generation row's
-            // original id.
-            let pub_id = match store
-                .publication_attempt(generation.device_seq)
-                .map_err(|error| format!("reading publication attempt: {error}"))?
-            {
-                Some(attempt) => attempt.pub_id,
-                None => generation.pub_id,
-            };
-            let Some(reservation) = store
-                .publication_reservation(pub_id)
-                .map_err(|error| format!("reading publication reservation: {error}"))?
-            else {
-                continue;
-            };
-            if reservation.expires_at <= now_ms {
-                continue;
-            }
-            let claimed = store
-                .publication_claim_batches(pub_id)
-                .map_err(|error| format!("reading claim batches: {error}"))?
-                .len() as u64;
-            let uploaded = store
-                .publication_uploaded_claim_batches(pub_id)
-                .map_err(|error| format!("reading uploaded claim batches: {error}"))?
-                .len() as u64;
+        for row in progress {
             let candidate = PublishHealth {
                 in_flight: true,
-                generation: Some(generation.device_seq),
-                claimed_batches: claimed,
-                uploaded_batches: uploaded,
+                generation: Some(row.generation_seq),
+                claimed_batches: row.claimed_batches,
+                uploaded_batches: row.uploaded_batches,
                 total_batches: None,
-                reservation_expires_at_ms: Some(reservation.expires_at),
+                reservation_expires_at_ms: Some(row.expires_at),
             };
             let better = match &best {
                 None => true,
@@ -4498,13 +4524,32 @@ impl EngramState {
                 ),
             )
         });
-        let saturation_alarm = saturation_history_status(
+        // Saturation and per-entry coverage both need this local manifest.
+        // Keep one authenticated decode so a PageDb-scale manifest is not
+        // reopened and parsed again for the second view.
+        let local_published_manifest = newest_published
+            .as_ref()
+            .zip(self.keystore.as_ref())
+            .zip(enrollment.as_ref())
+            .and_then(|((row, kf), ks)| {
+                let staging_dir = kf.data_dir().join("staging").join(hex16(&row.pub_id));
+                staging_dir.is_dir().then(|| {
+                    (
+                        row.device_seq,
+                        local_generation_manifest_entries(row, kf, ks),
+                    )
+                })
+            });
+        let saturation_alarm = saturation_history_status_with_local_manifest(
             published_history.as_ref(),
             generation_stats
                 .as_ref()
                 .is_some_and(|stats| stats.staged_unpublished >= BACKPRESSURE_CAPTURE_LIMIT),
             self.keystore.as_ref(),
             enrollment.as_ref(),
+            local_published_manifest
+                .as_ref()
+                .map(|(generation, entries)| (*generation, entries)),
         );
         // `None` when the read failed: an unknown capture time must not be
         // fed to the staleness rule as "never captured".
@@ -4883,7 +4928,13 @@ impl EngramState {
             .and_then(|read| read.as_ref().ok());
         let published_coverage = newest_published.as_ref().map(|row| {
             match (self.keystore.as_ref(), enrollment.as_ref()) {
-                (Some(kf), Some(ks)) => published_manifest_coverage(row, kf, ks, worker_target),
+                (Some(kf), Some(ks)) => match local_published_manifest
+                    .as_ref()
+                    .filter(|(generation, _)| *generation == row.device_seq)
+                {
+                    Some((_, Ok(entries))) => published_manifest_coverage_for_entries(row, entries),
+                    _ => published_manifest_coverage(row, kf, ks, worker_target),
+                },
                 _ => Err("local enrollment material is unavailable".to_string()),
             }
         });
@@ -10621,14 +10672,13 @@ fn sync_chain(
     ks: &keystore::Keystore,
     kf: &keystore::KeystoreFile,
 ) -> Result<[u8; 32], (String, String)> {
-    sync_chain_settling(target, ks, kf, None)
+    sync_chain_settling(target, ks, kf)
 }
 
 fn sync_chain_settling(
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
     kf: &keystore::KeystoreFile,
-    _store: Option<&engram_store::EngramStore>,
 ) -> Result<[u8; 32], (String, String)> {
     let synced = target
         .sync_state(ks)
@@ -12237,7 +12287,7 @@ fn ensure_worker_token_resyncing(
     let Ok(Some(current)) = kf.load() else {
         return Err(refusal);
     };
-    if let Err((code, detail)) = sync_chain_settling(target, &current, kf, None) {
+    if let Err((code, detail)) = sync_chain_settling(target, &current, kf) {
         return Err(cloud::CloudError::Http(format!(
             "worker token mint was refused at a stale control head ({refusal:?}), \
              and the sync that recovers from it failed [{code}]: {detail}"
@@ -12263,7 +12313,7 @@ fn install_stale_head_resync(target: &cloud::CloudTarget, kf: &keystore::Keystor
             .load()
             .map_err(|error| format!("keystore unreadable: {error:?}"))?
             .ok_or_else(|| "keystore missing".to_string())?;
-        sync_chain_settling(target, &current, &kf, None)
+        sync_chain_settling(target, &current, &kf)
             .map(|_| ())
             .map_err(|(code, detail)| format!("[{code}] {detail}"))
     }));
@@ -12413,15 +12463,7 @@ fn ensure_cloud_plane_version(target: &cloud::CloudTarget) -> Result<(), (String
             Err(cloud::CloudError::CloudPlaneVersionMismatch { found }) => {
                 return Err((
                     cloud::cloud_plane_version_mismatch_code(),
-                    format!(
-                        // The 2 is cloud.rs's private MIN_CLOUD_PLANE_VERSION;
-                        // the gate itself reads that constant, only this text
-                        // repeats it.
-                        "worker cloud-plane version {} is below the required version 2",
-                        found
-                            .map(|version| version.to_string())
-                            .unwrap_or_else(|| "unknown".to_string())
-                    ),
+                    cloud::cloud_plane_version_mismatch_message(found),
                 ));
             }
             Err(error) => {
@@ -12613,7 +12655,7 @@ fn sync_cloud(
     let ks = state
         .enrollment_checked()?
         .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
-    sync_chain_settling(target, &ks, kf, None)?;
+    sync_chain_settling(target, &ks, kf)?;
     state.enrollment_checked()?.ok_or((
         "keystore_failed".into(),
         "keystore disappeared during v2 cloud sync".into(),

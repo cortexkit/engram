@@ -64,6 +64,15 @@ pub fn cloud_plane_version_mismatch_code() -> String {
     code
 }
 
+pub(crate) fn cloud_plane_version_mismatch_message(found: Option<u64>) -> String {
+    format!(
+        "worker cloud-plane version {} is below the required version {MIN_CLOUD_PLANE_VERSION}",
+        found
+            .map(|version| version.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    )
+}
+
 #[derive(Clone)]
 struct TokenState {
     token: String,
