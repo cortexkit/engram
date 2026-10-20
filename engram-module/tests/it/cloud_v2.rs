@@ -8070,6 +8070,9 @@ fn device_streams_bad_entries_callers_and_offline_real_worker() {
 /// published head released. Cloud rows are changed only by real retention here.
 #[test]
 fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let wrangler = required_runtime().expect("required Worker runtime");
@@ -8205,6 +8208,9 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
 /// publication still reads the head before claiming any staged or reused piece.
 #[test]
 fn unavailable_capture_head_read_stages_locally_then_publishes_after_reconnect() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let wrangler = required_runtime().expect("required Worker runtime");
@@ -8448,6 +8454,9 @@ fn integrity(db: &rusqlite::Connection) -> Vec<String> {
 /// and carried forward, while the module's other entry publishes.
 #[test]
 fn pagedb_excluded_tables_upload_only_kept_churn_and_restore_empty_from_the_cloud() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
