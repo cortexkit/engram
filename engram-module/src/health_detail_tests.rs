@@ -20,6 +20,14 @@ fn backed_up(age: u64) -> HealthSnapshot {
     }
 }
 
+fn absent_source(ever_captured: bool) -> AbsentPortableSourceMetric {
+    AbsentPortableSourceMetric {
+        entry_id: "alpha/data".into(),
+        reason: "source_absent".into(),
+        ever_captured,
+    }
+}
+
 fn uploading() -> PublishHealth {
     PublishHealth {
         in_flight: true,
@@ -120,7 +128,7 @@ fn multiple_conditions_are_prioritized_and_counted() {
     backup.capture_halted = true;
     backup.staged_unpublished = 8;
     backup.descriptor_rejections = vec![("magic-context".into(), "descriptor_invalid".into())];
-    backup.absent_sources = vec![("alpha/data".into(), "source_absent".into())];
+    backup.absent_sources = vec![absent_source(true)];
     backup.refused_exclusions = vec![("beta/db".into(), "exclusion_refused".into())];
     backup
         .session_history_errors
@@ -141,7 +149,7 @@ fn multiple_conditions_are_prioritized_and_counted() {
 fn long_summary_shows_one_condition_and_counts_the_rest() {
     let mut backup = backed_up(5 * 86400);
     backup.descriptor_rejections = vec![("long-module-name".repeat(20), "invalid".into())];
-    backup.absent_sources = vec![("alpha/data".into(), "absent".into())];
+    backup.absent_sources = vec![absent_source(true)];
     let detail = health_detail(&HealthDetailSnapshot {
         backup: &backup,
         now_unix: NOW,
@@ -180,7 +188,9 @@ fn capture_halt_reasons_are_plain_words() {
 #[test]
 fn other_blockers_use_plain_words() {
     let mut backup = backed_up(0);
-    backup.absent_sources = vec![("alpha/data".into(), "source_absent".into())];
+    backup.absent_sources = vec![absent_source(false)];
+    assert_eq!(summary(&backup), "Backed up less than a minute ago.");
+    backup.absent_sources = vec![absent_source(true)];
     assert_eq!(summary(&backup), "Portable backup sources are missing.");
     backup.absent_sources.clear();
     backup.refused_exclusions = vec![("beta/db".into(), "exclusion_refused".into())];
@@ -243,12 +253,21 @@ fn metrics_preserve_values_removed_from_detail() {
         last_published: Some(43),
         cloud_configured: true,
         enrolled: true,
+        absent_sources: vec![absent_source(false)],
         last_publish_unix: Some(NOW - 3 * 3600),
         computed_at: Some(std::time::Instant::now()),
         ..Default::default()
     };
     let (_, _, metrics) = state.health_report();
     assert_eq!(metrics["staged"], json!(7));
+    assert_eq!(
+        metrics["absentPortableSources"][0]["entryId"],
+        json!("alpha/data")
+    );
+    assert_eq!(
+        metrics["absentPortableSources"][0]["everCaptured"],
+        json!(false)
+    );
     assert_eq!(metrics["stagedUnpublished"], json!(4));
     assert_eq!(metrics["lastPublished"], json!(43));
     assert_eq!(metrics["cloudConfigured"], json!(true));

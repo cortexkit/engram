@@ -1333,14 +1333,22 @@ struct HealthSnapshot {
     /// are being carried forward instead of captured. Empty unless the durable
     /// descriptor rejection is active; any entry degrades health.
     descriptor_rejections: Vec<(String, String)>,
-    /// Portable entries (id, reason) the newest generation did not capture
-    /// because their source was absent. Any entry degrades health.
-    absent_sources: Vec<(String, String)>,
+    /// Portable entries the newest generation did not capture because their
+    /// source was absent. A missing source degrades health when the newest
+    /// generation must carry forward an earlier good copy.
+    absent_sources: Vec<AbsentPortableSourceMetric>,
     /// Page-db entries (id, reason) the newest generation did not capture
     /// because their `exclude_tables` could not be emptied in the snapshot;
     /// their last good copy stands in, so new writes are not backed up. Any
     /// entry degrades health.
     refused_exclusions: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+struct AbsentPortableSourceMetric {
+    entry_id: String,
+    reason: String,
+    ever_captured: bool,
 }
 
 #[derive(Clone)]
@@ -1385,17 +1393,41 @@ fn absent_portable_sources_json(row: Option<&engram_store::GenerationRow>) -> se
         None => serde_json::Value::Null,
         Some(skips) => json!(absent_portable_sources(skips)
             .into_iter()
-            .map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason}))
+            .map(|source| json!({
+                "entryId": source.entry_id,
+                "reason": source.reason,
+                "everCaptured": source.ever_captured,
+            }))
             .collect::<Vec<_>>()),
     }
 }
 
-/// (entry id, reason) for every skip that records an absent portable source.
-fn absent_portable_sources(skips: &[engram_store::GenerationCaptureSkip]) -> Vec<(String, String)> {
+/// The reason distinguishes a source with no earlier captured copy from one
+/// whose last captured copy is being carried forward.
+fn absent_source_ever_captured(reason: &str) -> bool {
+    !reason.contains("holds no copy") && !reason.contains("no earlier generation holds a copy")
+}
+
+/// Returns each skip caused by an absent portable source, including whether an
+/// earlier generation captured a copy.
+fn absent_portable_sources(
+    skips: &[engram_store::GenerationCaptureSkip],
+) -> Vec<AbsentPortableSourceMetric> {
     skips_with_cause(
         skips,
         engram_store::GenerationCaptureSkipCause::PortableSourceAbsent,
     )
+    .into_iter()
+    .map(|(entry_id, reason)| AbsentPortableSourceMetric {
+        entry_id,
+        ever_captured: absent_source_ever_captured(&reason),
+        reason,
+    })
+    .collect()
+}
+
+fn absent_sources_degrade_health(sources: &[AbsentPortableSourceMetric]) -> bool {
+    sources.iter().any(|source| source.ever_captured)
 }
 
 /// The newest generation's `page_db_exclusion_refused` skips as
@@ -1680,7 +1712,7 @@ fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
     for (module, _) in &snap.descriptor_rejections {
         conditions.push(format!("{module}'s backup list was rejected"));
     }
-    if !snap.absent_sources.is_empty() {
+    if absent_sources_degrade_health(&snap.absent_sources) {
         conditions.push("Portable backup sources are missing".into());
     }
     if !snap.refused_exclusions.is_empty() {
@@ -3685,7 +3717,7 @@ impl EngramState {
             && !journal_large
             && snap.session_history_errors.is_empty()
             && snap.descriptor_rejections.is_empty()
-            && snap.absent_sources.is_empty()
+            && !absent_sources_degrade_health(&snap.absent_sources)
             && snap.refused_exclusions.is_empty()
             && readiness_refusal.is_none()
             && self.catalog_write_error.is_none()
@@ -3721,7 +3753,7 @@ impl EngramState {
             "keystoreError": snap.keystore_error,
             "catalogWriteError": self.catalog_write_error,
             "descriptorRejections": snap.descriptor_rejections.iter().map(|(module_id, reason)| json!({"module": module_id, "reason": reason})).collect::<Vec<_>>(),
-            "absentPortableSources": snap.absent_sources.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
+            "absentPortableSources": snap.absent_sources.iter().map(|source| json!({"entryId": source.entry_id, "reason": source.reason, "everCaptured": source.ever_captured})).collect::<Vec<_>>(),
             "refusedTableExclusions": snap.refused_exclusions.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
             "sessionHistoryErrors": snap.session_history_errors.iter().map(|(session, message)| json!({"sessionRef":hex16(session),"code":session_writer_stop_code(message),"message":message})).collect::<Vec<_>>(),
             "capturesRunning": captures_running,
@@ -5139,10 +5171,9 @@ impl EngramState {
             // `active` until a capture runs with every descriptor valid.
             "descriptorRejection": descriptor_rejection,
             // Portable entries the newest generation did not capture because
-            // their declared source was absent, each with the reason and
-            // whether its last good copy was carried forward. Empty once a
-            // generation captures them; null when the newest generation
-            // predates skip recording or none exists.
+            // their declared source was absent, with the reason and whether an
+            // earlier generation captured a copy. Empty once a generation captures
+            // them; null if no generation exists or the newest one has no skip data.
             "absentPortableSources": absent_portable_sources_json(latest_row.as_ref()),
             "pageDbFragmentation": page_db_fragmentation,
             "uncapturableEntries": uncapturable_entry_count,
@@ -28801,6 +28832,7 @@ mod tests {
         let absent = status["absentPortableSources"].as_array().unwrap();
         assert_eq!(absent.len(), 1, "{status}");
         assert_eq!(absent[0]["entryId"], json!("beta/state"));
+        assert_eq!(absent[0]["everCaptured"], json!(false));
         let reason = absent[0]["reason"].as_str().unwrap();
         assert!(
             reason.contains("portable source of module beta is absent")
@@ -28809,14 +28841,18 @@ mod tests {
         );
         state.refresh_health_cache();
         let (health, detail, metrics) = state.health_report();
-        assert_eq!(health, HealthStatus::Degraded, "{detail}");
+        assert_eq!(health, HealthStatus::Ok, "{detail}");
+        assert!(
+            !detail.contains("Portable backup sources are missing"),
+            "{detail}"
+        );
         assert_eq!(
             metrics["absentPortableSources"][0]["entryId"],
             json!("beta/state")
         );
         assert_eq!(
-            metrics["absentPortableSources"][0]["entryId"],
-            json!("beta/state")
+            metrics["absentPortableSources"][0]["everCaptured"],
+            json!(false)
         );
 
         drop(state);
@@ -28873,9 +28909,24 @@ mod tests {
             "{reason}"
         );
         assert_eq!(
+            status["absentPortableSources"][0]["everCaptured"],
+            json!(true)
+        );
+        assert_eq!(
             status["descriptorRejection"],
             serde_json::Value::Null,
             "a valid descriptor with a missing folder is not a rejected descriptor"
+        );
+        state.refresh_health_cache();
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, HealthStatus::Degraded, "{detail}");
+        assert!(
+            detail.contains("Portable backup sources are missing"),
+            "{detail}"
+        );
+        assert_eq!(
+            metrics["absentPortableSources"][0]["everCaptured"],
+            json!(true)
         );
 
         write_fleet_module(&data_home, "beta", "beta/state", 0x22);

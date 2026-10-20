@@ -6519,6 +6519,20 @@ expect_red = ["skeleton_e2e::a_rejected_descriptor_carries_its_module_forward_an
 expect_message = "restore of the newest generation must include the carried module"
 
 [[control]]
+id = "never-captured-absent-source-does-not-degrade-health"
+guards = "An absent portable entry with no captured copy remains visible in metrics without degrading health"
+file = "engram-module/src/main.rs"
+old = "&& !absent_sources_degrade_health(&snap.absent_sources)"
+new = "&& snap.absent_sources.is_empty() // NON-VACUITY BREAK"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::missing_fleet_source_with_no_earlier_copy_is_skipped_and_reported"]
+expect_message = "Portable backup sources are missing"
+
+[[control]]
 id = "non-captured-entries-need-no-mechanism"
 guards = "Excluded, device-local and rebuild catalog entries parse without a capture mechanism"
 file = "engram-core/src/catalog.rs"
