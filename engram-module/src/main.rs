@@ -4220,7 +4220,7 @@ impl EngramState {
             generation: device_seq,
             key_epoch,
             journal,
-        }) = self.carry_base_journal(store, ks, &not_captured)?
+        }) = self.carry_base_journal(store, ks, published, &not_captured)?
         else {
             return Ok(CarriedModules::default());
         };
@@ -4247,14 +4247,17 @@ impl EngramState {
     }
 
     /// The generation a capture carries entries forward from; `None` when
-    /// there is none. See
-    /// `carry_forward_rejected_modules` for which generation that is and why
+    /// there is none. `published` is the capture's one selected newest
+    /// published head, the same one every other reuse source uses, so carried
+    /// entries can only come from a generation retention still protects. See
+    /// `carry_forward_rejected_modules` for the local-only fallback and why
     /// an unreadable journal refuses the capture. `not_captured` names the
     /// modules or entries being carried, for that refusal's message.
     fn carry_base_journal(
         &self,
         store: &engram_store::EngramStore,
         ks: &keystore::Keystore,
+        published: Option<&engram_store::GenerationRow>,
         not_captured: &[&str],
     ) -> Result<Option<CarryBase>, (String, String)> {
         let unreadable = |what: &str, error: String| {
@@ -14263,7 +14266,8 @@ impl EngramState {
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>();
-            let base = self.carry_base_journal(store, &ks, &not_captured)?;
+            let base =
+                self.carry_base_journal(store, &ks, published_head.as_ref(), &not_captured)?;
             for entry_id in &refused_exclusions {
                 let carried = match &base {
                     Some(CarryBase {
