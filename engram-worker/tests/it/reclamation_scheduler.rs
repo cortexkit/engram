@@ -22,7 +22,10 @@ const PAST_GRACE: u64 = RECLAMATION_GRACE_MS + 24 * 60 * 60 * 1000;
 const ACCOUNT: &str = "00112233445566778899aabbccddeeff";
 
 fn account_rows() -> SqlRows<Sqlite> {
-    let backend = Arc::new(Sqlite::new());
+    account_rows_on(Arc::new(Sqlite::new()))
+}
+
+fn account_rows_on(backend: Arc<Sqlite>) -> SqlRows<Sqlite> {
     let counters = RequestCounters::new(Arc::new(InstanceGauge::new("scheduler".into())));
     let mut rows = SqlRows::new(CountingSql::new(backend, counters)).with_request_time(T0);
     rows.prepare_publish_schema().unwrap();
@@ -187,8 +190,8 @@ fn set_retention(rows: &mut SqlRows<Sqlite>, keep_generations: u64, now: u64) {
 /// Run every due reclamation task at `now` until none is due, as the alarm
 /// would (one page per iteration, arming after each).
 fn drive(rows: &mut SqlRows<Sqlite>, now: u64) {
+    tasks::ensure_reclamation_tasks(rows, now).unwrap();
     for _ in 0..500 {
-        tasks::ensure_reclamation_tasks(rows, now).unwrap();
         let Some(kind) = tasks::due_reclamation_task(rows, now).unwrap() else {
             return;
         };
@@ -253,6 +256,129 @@ fn entry_state(rows: &SqlRows<Sqlite>, rank: u64, entry: [u8; 16]) -> EntryState
         .find(|row| row.entry_pseudonym == entry)
         .unwrap()
         .entry_state
+}
+
+fn grace_deadline_fixture(rows: &mut SqlRows<Sqlite>) {
+    for marker in [0x31, 0x32] {
+        rows.apply(&[Effect::InsertObject(ObjectRow {
+            object_id: [marker; 16],
+            object_type: 1,
+            state: ObjectState::Live,
+            wire_len: 1,
+            wire_b3: [marker; 32],
+            upload_seq: 0,
+            refcount: 0,
+            unreferenced_since: Some(T0 + u64::from(marker - 0x31) * 1000),
+            claim_expiry: None,
+            session_provenance: None,
+        })])
+        .unwrap();
+    }
+    rows.apply(&[Effect::InsertGenerationEntry(GenerationEntryRow {
+        device: DEVICE,
+        rank: 1,
+        entry_pseudonym: [0x31; 16],
+        disposition: 0,
+        object_count: 0,
+        entry_state: EntryState::Quarantined(T0),
+    })])
+    .unwrap();
+}
+
+#[test]
+fn shorter_grace_pulls_reclamation_deadlines_earlier_and_claims_at_the_new_due_time() {
+    let backend = Arc::new(Sqlite::new());
+    let mut rows = account_rows_on(Arc::clone(&backend));
+    grace_deadline_fixture(&mut rows);
+    let day = 24 * 60 * 60 * 1000;
+    let new_due = T0 + 7 * day;
+    // Persist the schedule a deployment with a 21-day grace left behind.
+    for kind in [TaskKind::DeleteClaim, TaskKind::Retirement] {
+        rows.apply(&[Effect::SetTask(TaskRow {
+            kind,
+            cursor: None,
+            deadline: T0 + 21 * day,
+        })])
+        .unwrap();
+    }
+    // The old index contains a long prefix of referenced objects. Neither
+    // that prefix nor retained entries may turn deadline repair into a scan.
+    rows.counting().exec_direct(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096) INSERT INTO v2_objects SELECT CAST(printf('%016d',i) AS BLOB),1,1,1,zeroblob(32),0,1,1,NULL,NULL FROM n",
+        &[],
+    ).unwrap();
+    rows.counting().exec_direct(
+        "WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<4097) INSERT INTO v2_generation_entries(device,rank,entry_pseudonym,disposition,object_count,entry_state,state_at) SELECT zeroblob(16),i,zeroblob(16),0,0,0,1 FROM n",
+        &[],
+    ).unwrap();
+    let steps = backend
+        .query_vm_steps
+        .load(std::sync::atomic::Ordering::Relaxed);
+    tasks::ensure_reclamation_tasks(&rows, new_due - 1).unwrap();
+    let steps = backend
+        .query_vm_steps
+        .load(std::sync::atomic::Ordering::Relaxed)
+        - steps;
+    assert!(
+        steps < 150,
+        "deadline repair must seek indexed minima, used {steps} VM steps"
+    );
+    for kind in [TaskKind::DeleteClaim, TaskKind::Retirement] {
+        assert_eq!(
+            rows.task(kind).unwrap().unwrap().deadline,
+            new_due,
+            "a shorter grace must pull the persisted deadline to the current grace end"
+        );
+    }
+    assert_eq!(rows.earliest_alarm_deadline().unwrap(), Some(new_due));
+    assert_eq!(
+        tasks::due_reclamation_task(&rows, new_due - 1).unwrap(),
+        None
+    );
+    assert!(rows.delete_claim(&[0x31; 16]).unwrap().is_none());
+    assert_eq!(
+        tasks::due_reclamation_task(&rows, new_due).unwrap(),
+        Some(TaskKind::Retirement)
+    );
+    assert_eq!(
+        tasks::retirement_page(&mut rows, new_due).unwrap().changed,
+        1
+    );
+    assert_eq!(entry_state(&rows, 1, [0x31; 16]), EntryState::Retired);
+    assert_eq!(
+        tasks::due_reclamation_task(&rows, new_due).unwrap(),
+        Some(TaskKind::DeleteClaim)
+    );
+    assert_eq!(
+        tasks::delete_claim_page(&mut rows, new_due)
+            .unwrap()
+            .changed,
+        1
+    );
+    assert!(
+        rows.delete_claim(&[0x31; 16]).unwrap().is_some(),
+        "claim must run at the new deadline, not the old 21-day deadline"
+    );
+    assert!(
+        rows.delete_claim(&[0x32; 16]).unwrap().is_none(),
+        "a younger object must still receive its full grace"
+    );
+}
+
+#[test]
+fn earlier_reclamation_deadlines_and_cursors_are_preserved() {
+    let mut rows = account_rows();
+    grace_deadline_fixture(&mut rows);
+    for kind in [TaskKind::DeleteClaim, TaskKind::Retirement] {
+        let earlier = TaskRow {
+            kind,
+            cursor: Some("in-progress page".into()),
+            deadline: T0 + 1,
+        };
+        rows.apply(&[Effect::SetTask(earlier.clone())]).unwrap();
+        tasks::ensure_reclamation_tasks(&rows, T0).unwrap();
+        assert_eq!(rows.task(kind).unwrap(), Some(earlier));
+    }
 }
 
 #[test]

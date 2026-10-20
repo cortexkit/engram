@@ -3131,6 +3131,9 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE INDEX IF NOT EXISTS v2_generation_entries_entry ON v2_generation_entries(device, entry_pseudonym, rank)",
             // Delete-claim candidates only: unreferenced rows not yet Deleted.
             "CREATE INDEX IF NOT EXISTS v2_objects_unreferenced ON v2_objects(unreferenced_since, object_id) WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3)",
+            // A grace-deadline seek must not walk a prefix of referenced rows
+            // left in the broader claim-page index.
+            "CREATE INDEX IF NOT EXISTS v2_objects_reclamation_due ON v2_objects(unreferenced_since) WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3) AND refcount=0",
             // Session claims still Claimed, by expiry: the sweep of expired,
             // never-settled claims and its re-arm (the earliest expiry).
             "CREATE INDEX IF NOT EXISTS v2_objects_session_claim_expiry ON v2_objects(claim_expiry, object_id) WHERE state=0 AND session_provenance IS NOT NULL",

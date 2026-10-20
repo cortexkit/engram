@@ -173,6 +173,7 @@ pub struct EngramAccountDo {
     test_wrapper_rollback_failure: Cell<bool>,
     test_wrapper_rollback_failures: Cell<u64>,
     alarm_tasks_ready: Cell<bool>,
+    reclamation_deadlines_ready: Cell<bool>,
     purge_cache_epoch: Cell<u64>,
     purge_state_cache: RefCell<Option<(Option<purge_lifecycle::Followup>, bool)>>,
     pub(super) wrapper_writer: futures_util::lock::Mutex<()>,
@@ -363,15 +364,8 @@ impl EngramAccountDo {
                 }
                 return Ok(());
             }
-            rows.prepare_publish_schema()
+            self.prepare_alarm_tasks(rows, Date::now().as_millis())
                 .map_err(|e| Error::RustError(e.to_string()))?;
-            rows.atomic(|| {
-                rows.backfill_reservation_alarm()?;
-                rows.refresh_unfinished_index_alarm()?;
-                rows_sql::reclamation_tasks::ensure_reclamation_tasks(rows, Date::now().as_millis())
-            })
-            .map_err(|e| Error::RustError(e.to_string()))?;
-            self.alarm_tasks_ready.set(true);
         }
         // Effects arm new obligations; compatibility backfills run once per object instance.
         let deadline = rows
@@ -388,6 +382,24 @@ impl EngramAccountDo {
         } else {
             self.state.storage().delete_alarm().await?;
         }
+        Ok(())
+    }
+
+    fn prepare_alarm_tasks<B: rows_sql::SqlBackend>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        now: u64,
+    ) -> rows_sql::R<()> {
+        if self.alarm_tasks_ready.get() {
+            return Ok(());
+        }
+        rows.prepare_publish_schema()?;
+        rows.atomic(|| {
+            rows.backfill_reservation_alarm()?;
+            rows.refresh_unfinished_index_alarm()?;
+            rows_sql::reclamation_tasks::backfill_reclamation_tasks(rows, now)
+        })?;
+        self.alarm_tasks_ready.set(true);
         Ok(())
     }
 }
@@ -437,6 +449,7 @@ impl DurableObject for EngramAccountDo {
             test_wrapper_rollback_failure: Cell::new(false),
             test_wrapper_rollback_failures: Cell::new(0),
             alarm_tasks_ready: Cell::new(false),
+            reclamation_deadlines_ready: Cell::new(false),
             purge_cache_epoch: Cell::new(0),
             purge_state_cache: RefCell::new(None),
             wrapper_writer: futures_util::lock::Mutex::new(()),
@@ -1426,6 +1439,15 @@ impl EngramAccountDo {
             return Response::ok("terminal purge usage retry");
         }
 
+        // Reconcile the deployed grace before the first alarm selects work,
+        // even if requests already prepared the instance's other alarms.
+        self.prepare_alarm_tasks(&rows, now)
+            .map_err(|error| Error::RustError(error.to_string()))?;
+        if !self.reclamation_deadlines_ready.get() {
+            rows.atomic(|| rows_sql::reclamation_tasks::ensure_reclamation_tasks(&rows, now))
+                .map_err(|error| Error::RustError(error.to_string()))?;
+            self.reclamation_deadlines_ready.set(true);
+        }
         let due = rows_sql::reclamation_tasks::due_reclamation_task(&rows, now)
             .map_err(|error| Error::RustError(error.to_string()))?;
         // §7.4 priority: `retire` runs before the `expiry_sweep` slot (the

@@ -1062,6 +1062,19 @@ expect_red = ["reclamation_v2::deletion_becomes_eligible_seven_days_after_the_la
 expect_message = "deletion must become eligible exactly seven days after the last reference"
 
 [[control]]
+id = "reclamation-deadlines-follow-current-grace"
+guards = "A shorter deployed grace pulls persisted claim and retirement deadlines earlier before the alarm selects work"
+file = "engram-worker/src/reclamation_tasks.rs"
+old = "    pull_reclamation_deadlines_earlier(rows)?;"
+new = "    // NON-VACUITY BREAK: omit grace deadline repair."
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::shorter_grace_pulls_reclamation_deadlines_earlier_and_claims_at_the_new_due_time"]
+expect_message = "a shorter grace must pull the persisted deadline to the current grace end"
+
+[[control]]
 id = "session-hold-confirm-delete"
 guards = "Delete confirmation rechecks account-side accepted-head holds"
 file = "engram-core/src/cloud/reclamation.rs"

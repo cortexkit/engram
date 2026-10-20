@@ -245,10 +245,44 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 }
 
+/// Reconcile grace-based deadlines with the current grace, preserving cursors
+/// and any earlier wake. Both minima seek the first eligible index entry;
+/// pending and unknown objects remain candidates just as in the claim walk.
+fn pull_reclamation_deadlines_earlier<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
+    for (kind, query) in [
+        (
+            TaskKind::Retirement,
+            "SELECT MIN(state_at) AS value FROM v2_generation_entries WHERE entry_state=1",
+        ),
+        (
+            TaskKind::DeleteClaim,
+            "SELECT MIN(unreferenced_since) AS value FROM v2_objects INDEXED BY v2_objects_reclamation_due WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3) AND refcount=0",
+        ),
+    ] {
+        if let Some(oldest) = rows.scalar(query, &[])? {
+            let deadline = (oldest as u64).saturating_add(RECLAMATION_GRACE_MS);
+            rows.counting.exec_direct(
+                "INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES (?,'',NULL,?) ON CONFLICT(kind,task_key) DO UPDATE SET deadline=excluded.deadline WHERE v2_tasks.deadline>excluded.deadline",
+                &[SqlParam::Integer(task_kind_code(kind)), int(deadline)],
+            ).map_err(storage)?;
+        }
+    }
+    Ok(())
+}
+
 /// Arm, without ever pushing back, every reclamation task whose work exists.
-/// Each indexed existence probe is used only for compatibility backfill when
-/// a Durable Object instance first prepares its alarm schedule.
+/// Run once before a Durable Object instance's first alarm chooses due work,
+/// so a deployment's shorter grace takes effect even without new publications.
+/// Later pages retain their bounded retry deadlines.
 pub fn ensure_reclamation_tasks<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
+    pull_reclamation_deadlines_earlier(rows)?;
+    backfill_reclamation_tasks(rows, now)
+}
+
+/// Compatibility backfill for request-side alarm preparation. Grace repair
+/// runs on the first alarm instead, avoiding request-side grace-repair reads
+/// after eviction.
+pub fn backfill_reclamation_tasks<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
     let arms: [(TaskKind, &str); 6] = [
         (
             TaskKind::Demotion,
@@ -260,7 +294,7 @@ pub fn ensure_reclamation_tasks<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R
         ),
         (
             TaskKind::DeleteClaim,
-            "SELECT 1 FROM v2_objects WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3) AND refcount=0 LIMIT 1",
+            "SELECT 1 FROM v2_objects INDEXED BY v2_objects_reclamation_due WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3) AND refcount=0 LIMIT 1",
         ),
         (TaskKind::DeleteExecute, "SELECT 1 FROM v2_deletes LIMIT 1"),
         (

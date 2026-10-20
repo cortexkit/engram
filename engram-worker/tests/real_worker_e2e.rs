@@ -27,6 +27,11 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "shorter_grace_reconciles_the_cold_account_alarm_before_selecting_work",
+        shorter_grace_reconciles_the_cold_account_alarm_before_selecting_work,
+        &["reclamation"],
+    ),
+    (
         "stale_purge_followup_cannot_fence_reenrolled_account",
         stale_purge_followup_cannot_fence_reenrolled_account,
         &["purge"],
@@ -744,6 +749,7 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
     use engram_worker_harness::RuntimeAccess::{Exclusive, Shared};
     match name {
         "product_meters_runtime_counts_pins_uploads_and_coverage"
+        | "shorter_grace_reconciles_the_cold_account_alarm_before_selecting_work"
         | "session_foreign_union_refused_before_hold_or_forward"
         | "stale_purge_followup_cannot_fence_reenrolled_account"
         | "purge_fences_suspended_request_bookkeeping"
@@ -4394,6 +4400,84 @@ fn reserve_abandon_alarm_refunds_without_head_cas(
 /// closed.
 const PAST_GRACE_MS: u64 =
     engram_core::cloud::reclamation::RECLAMATION_GRACE_MS + 24 * 60 * 60 * 1000;
+
+fn shorter_grace_reconciles_the_cold_account_alarm_before_selecting_work(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0x92, 10_000_000)?;
+    let object = [0x92u8; 16];
+    let day = 24 * HOUR_MS;
+    let new_due = now_ms() + 60_000;
+    let since = new_due - 7 * day;
+    harness.with_worker_stopped(|persist| {
+        let (db, _) = real_worker::open_account_do(persist, account.id)?;
+        db.execute(
+            "INSERT INTO v2_objects(object_id,object_type,state,wire_len,wire_b3,upload_seq,refcount,unreferenced_since) VALUES (?1,1,1,1,zeroblob(32),0,0,?2)",
+            rusqlite::params![object.to_vec(), since],
+        ).map_err(|e| e.to_string())?;
+        db.execute("INSERT OR REPLACE INTO v2_tasks(kind,task_key,cursor,deadline) VALUES (6,'',NULL,?1)", [since + 21 * day]).map_err(|e| e.to_string())?;
+        // Existing accounts acquire the narrower deadline index lazily, too.
+        db.execute("DROP INDEX IF EXISTS v2_objects_reclamation_due", []).map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
+    // A request may prepare compatibility alarms before the first alarm runs.
+    assert_response(
+        &account.client.state(account.id)?,
+        200,
+        "request before first alarm",
+    )?;
+    let alarm = test_usage(&account, serde_json::json!({"op":"account_alarm"}))?;
+    assert_equal(
+        alarm["armed"].as_bool(),
+        Some(true),
+        "cold alarm remains armed",
+    )?;
+    if alarm["deadline"]
+        .as_u64()
+        .is_none_or(|deadline| deadline > new_due + 1000)
+    {
+        return Err(format!(
+            "account alarm was not pulled to the new earliest deadline: {alarm}"
+        ));
+    }
+    let rows = harness.account_rows(account.id, &format!("SELECT deadline,(SELECT state FROM v2_objects WHERE object_id=x'{}') FROM v2_tasks WHERE kind=6 AND task_key=''", hex(&object)))?;
+    assert_equal(
+        rows,
+        vec![vec![Some(new_due.to_string()), Some("1".into())]],
+        "cold alarm must pull the task to the current grace without claiming early",
+    )?;
+
+    // Model the first alarm after deployment arriving at the shorter grace
+    // end, while the stored schedule still belongs to the 21-day deployment.
+    let due_since = now_ms() - 7 * day - 1;
+    harness.with_worker_stopped(|persist| {
+        let (db, _) = real_worker::open_account_do(persist, account.id)?;
+        db.execute(
+            "UPDATE v2_objects SET unreferenced_since=?1 WHERE object_id=?2",
+            rusqlite::params![due_since, object.to_vec()],
+        )
+        .map_err(|e| e.to_string())?;
+        db.execute(
+            "UPDATE v2_tasks SET deadline=?1 WHERE kind=6 AND task_key=''",
+            [due_since + 21 * day],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
+    test_usage(&account, serde_json::json!({"op":"account_alarm"}))?;
+    let rows = harness.account_rows(
+        account.id,
+        &format!(
+            "SELECT state FROM v2_objects WHERE object_id=x'{}'",
+            hex(&object)
+        ),
+    )?;
+    if rows != vec![vec![Some("2".into())]] && rows != vec![vec![Some("4".into())]] {
+        return Err(format!("one cold alarm must claim an object due under the current grace, before the old deadline: {rows:?}"));
+    }
+    Ok(())
+}
 
 struct GenObject {
     id: [u8; 16],

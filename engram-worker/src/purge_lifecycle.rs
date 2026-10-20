@@ -387,6 +387,7 @@ impl EngramAccountDo {
         if complete {
             rows.invalidate_schema_state();
             self.alarm_tasks_ready.set(false);
+            self.reclamation_deadlines_ready.set(false);
             // Cleanup dropped a schema trigger. Prepare again on this instance
             // only after the wipe has finished, never between deletion pages.
             self.publish_schema_ready
