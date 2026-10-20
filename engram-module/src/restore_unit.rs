@@ -643,6 +643,15 @@ pub(crate) async fn call_owner_method(
     Ok(Ok(result))
 }
 
+/// Paths, origin report, and warnings to include in a unit-restore reply.
+pub struct RestoreUnitContext<'a> {
+    pub origin: Value,
+    pub warnings: Vec<Value>,
+    pub staging_root: &'a Path,
+    pub store: &'a EngramStore,
+    pub connection_file_path: &'a Path,
+}
+
 /// Execute a unit restore after the caller has verified and opened the
 /// generation manifest. The owner callback is invoked strictly in config
 /// order; each participant's temp root is removed immediately after that
@@ -652,12 +661,10 @@ pub fn execute(
     config: &EngramConfig,
     entries: &[Entry],
     source: &dyn ChunkSource,
-    staging_root: &Path,
-    store: &EngramStore,
-    connection_file_path: &Path,
+    context: RestoreUnitContext<'_>,
 ) -> Result<Value, (String, String)> {
     let mut caller = WireOwnerCaller {
-        connection_file_path: connection_file_path.to_path_buf(),
+        connection_file_path: context.connection_file_path.to_path_buf(),
         deadline: OWNER_IMPORT_DEADLINE,
     };
     execute_with_caller(
@@ -665,10 +672,15 @@ pub fn execute(
         config,
         entries,
         source,
-        staging_root,
-        store,
+        context.staging_root,
+        context.store,
         &mut caller,
     )
+    .map(|mut result| {
+        result["origin"] = context.origin;
+        result["warnings"] = json!(context.warnings);
+        result
+    })
 }
 
 fn execute_with_caller(

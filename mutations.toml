@@ -6972,3 +6972,17 @@ target = "--test it"
 select = "expected"
 expect_red = ["publish_v2::backup_claims_refuse_live_session_objects", "publish_v2::backup_closure_refuses_session_objects_even_without_a_claim"]
 expect_message = "publication_session_object"
+
+
+[[control]]
+id = "restore-cross-machine-origin-warning"
+guards = "A restore reports the signer pseudonym and warns when its generation came from another machine"
+file = "engram-module/src/main.rs"
+old = "            Some(false) => Some(json!({"
+new = "            Some(false) => None, // NON-VACUITY BREAK: omit the cross-machine warning"
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::restore_run_resolves_the_generation_number_against_the_named_device"]
+expect_message = "restore_from_another_machine"
