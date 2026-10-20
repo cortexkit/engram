@@ -361,13 +361,17 @@ admission. A larger `limit` is refused `record_too_large` with `cap: 1048576`.
 `streamEnd` returns empty `bytes`; a `fromOffset` past it is refused
 `offset_out_of_range` with `streamEnd`. With `cutId`, `streamEnd` is that
 cut's `endOffset` for the caller's stream and the read never returns bytes past
-it; a cut that cannot be read is refused as `cut.read` refuses it (`not_found`,
-`verify_failed`), and a cut with no item for the caller's stream is refused
-`cut_item_missing`. The read serves the range from the local WAL when it holds
-it. Otherwise (payloads pruned after upload, or a receiving device that never
-admitted them) it verifies the current cloud token, decodes the token's slabs
-in index order until the range is complete, and extends that prefix with any
-local records past it. Verified slab ciphertext is cached on disk in the
+it; a local pending, aborted or failed cut is refused `cut_not_published`.
+As with `cut.read`, a cut with no cloud manifest is refused `not_found` and a
+manifest that fails authentication is refused `verify_failed`; a cut with no item for the caller's stream
+is refused `cut_item_missing`. A local seal or publication flag never replaces
+the signed cloud manifest (including its historical roster and cutId binding).
+For a cut, the local WAL is used only when the per-record index's SHA-256 at
+the exact cut end equals the manifest digest. Otherwise the read verifies the
+current cloud token and hashes the stream's cloud prefix through the cut end;
+a missing or mismatched prefix is refused `unavailable`. Cut reads never stitch
+an unverified local suffix onto cloud bytes. Unbound reads may extend the cloud
+prefix with local records admitted offline. Verified slab ciphertext is cached on disk in the
 module's `session-read-cache` directory, keyed by account, container and
 object id, bounded at 64 MiB with least-recently-used eviction; takeover
 verification clears a container's entries once it has imported them. A range
@@ -452,3 +456,12 @@ session upload lock. It mints credentials once with a five-second deadline and
 uses server time for lease expiry; it does not replay the control chain or
 re-attest roots on each tick. Slow uploads run in a separate job. Released leases
 retain their fencing term, and the next acquire advances it.
+
+### Backup publication isolation
+
+Backup generation claims and closure pages refuse any object with session
+provenance with HTTP `409 {"code":"publication_session_object"}`, including
+exact-Live reuse. Slab is a valid backup object type, but session slabs belong
+to session reclamation and must never be named by a backup generation. A
+refused closure page aborts the staged publication, like other closure admission
+failures; a refused claim batch changes no reservation or object accounting.

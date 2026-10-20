@@ -172,10 +172,10 @@ pub(crate) fn read(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
         .map_err(storage)?
         .filter(|r| r.local)
     {
-        return Ok(CutBody {
-            author: row.author,
-            items: items(&row)?,
-        });
+        if row.state != CutState::Published {
+            return Err(refusal("cut_not_published"));
+        }
+        // A seal row, even with a publication flag, is not an authenticated manifest.
     }
     agent_sync::cut_read(state, id)
 }
@@ -921,52 +921,41 @@ mod tests {
     }
 
     #[test]
-    fn cut_bound_reads_never_extend_to_the_live_end() {
-        let (_dir, store, current) = fixture();
+    fn cut_bound_reads_refuse_unverified_local_rows() {
+        let (_dir, store, _) = fixture();
+        let state = EngramState {
+            store: Some(store),
+            ..Default::default()
+        };
+        let params = json!({"sessionRef":crate::hex16(&[1;16]),"fromOffset":0,"limit":3,"cutId":crate::hex16(&ID)});
+        for terminal in [None, Some(CutState::Aborted)] {
+            if let Some(terminal) = terminal {
+                state
+                    .store
+                    .as_ref()
+                    .unwrap()
+                    .resolve_session_cut(ID, terminal, None)
+                    .unwrap();
+            }
+            assert_eq!(
+                crate::session_door::execute(&state, "reserved:mc", "session.read", &params)
+                    .unwrap_err()["error"],
+                "cut_not_published",
+                "a seal row is not a published manifest"
+            );
+        }
+        // Even a local publication flag cannot substitute for a signed manifest.
+        let (_dir, store, _) = fixture();
         store
-            .resolve_session_cut(ID, CutState::Aborted, None)
-            .unwrap();
-        store
-            .append_session_record([1; 16], "reserved:mc", Some(3), 2, |offset| {
-                session::records::encode(&session::records::Record {
-                    stream: "reserved:mc".into(),
-                    offset,
-                    bytes: b"de".to_vec(),
-                })
-            })
+            .resolve_session_cut(ID, CutState::Published, None)
             .unwrap();
         let state = EngramState {
             store: Some(store),
             ..Default::default()
         };
-        let bound=crate::session_door::execute(&state,"reserved:mc","session.read",&json!({"sessionRef":crate::hex16(&[1;16]),"fromOffset":1,"limit":4,"cutId":crate::hex16(&ID)})).unwrap();
-        assert_eq!(bound["bytes"], crate::hex_bytes(b"bc"));
-        assert_eq!(
-            bound["streamEnd"], 3,
-            "cut-bound reads must stop at the manifest end"
-        );
-        let sealed = items(&current)
-            .unwrap()
-            .into_iter()
-            .find(|i| i.session_ref == [1; 16] && i.stream == "reserved:mc")
-            .unwrap();
-        assert_eq!(
-            bound["digest"],
-            crate::hex_bytes(&sealed.digest),
-            "cut-bound reads must carry the sealed stream digest"
-        );
-        let unbound = crate::session_door::execute(
-            &state,
-            "reserved:mc",
-            "session.read",
-            &json!({"sessionRef":crate::hex16(&[1;16]),"fromOffset":1,"limit":4}),
-        )
-        .unwrap();
         assert!(
-            unbound.get("digest").is_none(),
-            "only cut-bound reads carry a digest: {unbound}"
+            crate::session_door::execute(&state, "reserved:mc", "session.read", &params).is_err(),
+            "a publication flag alone must not authorize bytes"
         );
-        assert_eq!(crate::session_door::execute(&state,"reserved:mc","session.read",&json!({"sessionRef":crate::hex16(&[1;16]),"fromOffset":4,"limit":1,"cutId":crate::hex16(&ID)})).unwrap_err()["error"],"offset_out_of_range");
-        assert_eq!(read(&state, ID).unwrap().items, items(&current).unwrap());
     }
 }

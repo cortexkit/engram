@@ -3869,3 +3869,78 @@ fn sql_schema_migrates_an_account_from_before_paged_declarations() {
         RowsError::InvalidInput("publication_page_framing".into()),
     );
 }
+
+#[test]
+fn backup_claims_refuse_live_session_objects() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0xD1; 16];
+        let declaration = paging_single_entry(1);
+        paging_begin(rows, pub_id, &[], &declaration);
+        mark_session_object(rows, paging_object(0));
+        let before = rows.registers().unwrap();
+        let refusal = process_publish(
+            rows,
+            PublishRequest::ClaimBatch {
+                pub_id,
+                batch_seq: 1,
+                claims: declaration.closure,
+            },
+            PAGING_NOW,
+        );
+        assert_eq!(
+            refusal,
+            Err(RowsError::Conflict("publication_session_object".into())),
+            "backup claims must refuse session provenance before exact-live reuse"
+        );
+        assert_eq!(rows.registers().unwrap(), before);
+        assert!(rows
+            .open_holds_on(&paging_object(0), None)
+            .unwrap()
+            .rows
+            .is_empty());
+    }
+    on_both_stores!("backup-session-claim", exercise);
+}
+
+fn mark_session_object(rows: &mut impl AccountRows, id: [u8; 16]) {
+    let claim = paging_claim(0);
+    let mut object = ObjectRow {
+        object_id: id,
+        object_type: claim.object_type,
+        state: ObjectState::Live,
+        wire_len: claim.wire_len,
+        wire_b3: claim.wire_b3,
+        upload_seq: 1,
+        refcount: 0,
+        unreferenced_since: None,
+        claim_expiry: None,
+        session_provenance: None,
+    };
+    object.session_provenance = Some(engram_core::cloud::rows::SessionProvenance {
+        session_ref: [0xC1; 16],
+        claim_seq: 1,
+        first_seq: 1,
+        last_seq: 1,
+        account_generation: 1,
+        key_epoch: 0,
+    });
+    rows.apply(&[Effect::InsertObject(object)]).unwrap();
+}
+
+#[test]
+fn backup_closure_refuses_session_objects_even_without_a_claim() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0xD2; 16];
+        let declaration = paging_single_entry(1);
+        paging_begin(rows, pub_id, &[], &declaration);
+        mark_session_object(rows, paging_object(0));
+        let refusal = paging_page(rows, pub_id, 0, declaration.page(0).unwrap());
+        assert_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::Conflict("publication_session_object".into()),
+        );
+    }
+    on_both_stores!("backup-session-closure", exercise);
+}
