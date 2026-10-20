@@ -134,6 +134,28 @@ Recorded early by the three seats for the orchestrator draft:
   digest. Envelope pin: broca's surface is the wrapped {result:...}
   convention (same as session.import).
 
+## Origin diagnostics
+
+Every successful `restore.run` reply, including `dryRun` plans, and every
+`restore.unit` reply includes `origin: {"author": "<32 lowercase hex>",
+"thisMachine": true | false | null}`. `author` is the pseudonym bound to the
+manifest signer's key when resolved; otherwise it preserves the manifest's
+unverified claim. `thisMachine` is `true` when that signer is this daemon's
+enrolled member identity, `false` when it is another enrolled member, and
+`null` when neither the verified chain nor persisted keystore bindings can
+resolve the signer.
+
+A restore from another member adds
+`{"code":"restore_from_another_machine","author":"<32 lowercase hex>"}`
+to `warnings` and logs the selected entry IDs. This warning is informational:
+restoring another machine's generation is a supported recovery path. It is
+reported whether the restore writes to the original paths or a separate
+target folder. An unresolved signer adds
+`{"code":"restore_origin_unknown","author":"<32 lowercase hex>"}`
+to `warnings`; the `author` value preserves the manifest's claimed roster
+pseudonym, but is not treated as verified identity. Engram never assumes
+that an unresolved origin is local.
+
 ## Non-goals
 
 - Engram learning domain semantics (violates zero-knowledge design).

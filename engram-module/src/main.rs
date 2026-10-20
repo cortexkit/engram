@@ -10245,6 +10245,164 @@ fn verify_manifest_with_available_chain(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RestoreOrigin {
+    author: [u8; 16],
+    this_machine: Option<bool>,
+}
+
+struct VerifiedRestoreUnit {
+    generation: engram_store::GenerationRow,
+    entries: Vec<engram_core::commit::Entry>,
+    source: StagingSource,
+    origin: RestoreOrigin,
+}
+
+impl RestoreOrigin {
+    fn json(self) -> serde_json::Value {
+        json!({
+            "author": hex16(&self.author),
+            "thisMachine": self.this_machine,
+        })
+    }
+
+    fn warning(self) -> Option<serde_json::Value> {
+        match self.this_machine {
+            Some(true) => None,
+            Some(false) => Some(json!({
+                "code": "restore_from_another_machine",
+                "author": hex16(&self.author),
+            })),
+            None => Some(json!({
+                "code": "restore_origin_unknown",
+                "author": hex16(&self.author),
+            })),
+        }
+    }
+}
+
+/// Resolve the manifest signer's roster pseudonym without comparing device
+/// keys to identify this machine. When the verified historical chain is
+/// available it is authoritative; offline reads use the pseudonym bindings
+/// persisted in the enrolled keystore.
+fn restore_origin(
+    verified: &engram_core::commit::VerifiedManifest,
+    commit_hash: &[u8; 32],
+    verifier: Option<&ManifestVerifier>,
+    keystore: &keystore::Keystore,
+) -> RestoreOrigin {
+    let resolved_author = match verifier {
+        Some(verifier) => verifier.signer_pseudonym(&verified.commit, commit_hash),
+        None => {
+            let signature = ed25519_dalek::Signature::from_bytes(&verified.commit.sig);
+            let own_key = ed25519_dalek::SigningKey::from_bytes(&keystore.device_seed)
+                .verifying_key()
+                .to_bytes();
+            keystore
+                .roster_devices
+                .iter()
+                .copied()
+                .chain(std::iter::once((own_key, keystore.device_pseudonym)))
+                .find_map(|(key_bytes, pseudonym)| {
+                    let key = ed25519_dalek::VerifyingKey::from_bytes(&key_bytes).ok()?;
+                    key.verify_strict(commit_hash, &signature)
+                        .ok()
+                        .map(|()| pseudonym)
+                })
+        }
+    };
+    let author = resolved_author.unwrap_or(verified.commit.header.writer_device_id);
+    RestoreOrigin {
+        author,
+        this_machine: resolved_author.map(|author| author == keystore.device_pseudonym),
+    }
+}
+
+fn restore_origin_warnings(origin: RestoreOrigin) -> Vec<serde_json::Value> {
+    origin.warning().into_iter().collect()
+}
+
+fn log_restore_origin(
+    origin: RestoreOrigin,
+    operation: &str,
+    entries: &[engram_core::commit::Entry],
+) {
+    if origin.this_machine == Some(true) {
+        return;
+    }
+    let selected = entries
+        .iter()
+        .map(|entry| entry.entry_id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if origin.this_machine == Some(false) {
+        eprintln!(
+            "engram: {operation}: generation signer {} is another machine; selected entries: {selected}",
+            hex16(&origin.author)
+        );
+    } else {
+        eprintln!(
+            "engram: {operation}: generation origin is unknown (claimed author {}); selected entries: {selected}",
+            hex16(&origin.author)
+        );
+    }
+}
+
+#[cfg(test)]
+mod restore_origin_tests {
+    use super::*;
+
+    #[test]
+    fn unresolved_manifest_signer_has_unknown_origin_warning() {
+        let claimed_author = [0xA5; 16];
+        let verified = engram_core::commit::VerifiedManifest {
+            commit: engram_core::commit::SignedCommit {
+                header: engram_core::commit::CommitHeader {
+                    fmt_features: 0,
+                    writer_device_id: claimed_author,
+                    writer_device_seq: 1,
+                    control_head: [0; 32],
+                    parents: Vec::new(),
+                    key_epoch: 0,
+                    entries_hash: [0; 32],
+                    state_root: [0; 32],
+                    checkpoint: false,
+                    checkpoint_anchors: Vec::new(),
+                    header_archives: Vec::new(),
+                },
+                sig: [0; 64],
+            },
+            entries: Vec::new(),
+            references: Vec::new(),
+        };
+        let keystore = keystore::Keystore {
+            account_id: [0; 16],
+            keyset_id: [0; 16],
+            device_pseudonym: [0x11; 16],
+            device_seed: [0x22; 32],
+            pending_device_seed: None,
+            bmks: Vec::new(),
+            wrapper_locator: [0; 32],
+            control_head: [0; 32],
+            control_seq: 0,
+            account_generation: 0,
+            cloud_quota_bytes: None,
+            genesis_wire: Vec::new(),
+            wrapper_wire: Vec::new(),
+            roster_devices: Vec::new(),
+            cloud_purged: false,
+            genesis_recovery_confirmed: false,
+            unknown: std::collections::BTreeMap::new(),
+        };
+
+        let origin = restore_origin(&verified, &[0; 32], None, &keystore);
+
+        assert_eq!(origin.author, claimed_author);
+        assert_eq!(origin.this_machine, None);
+        assert_eq!(origin.warning().unwrap()["code"], "restore_origin_unknown");
+    }
+}
+
 /// A manifest verifier fetched at most once, however many manifests a sweep
 /// verifies through it. A failed fetch is remembered too, so a sweep does not
 /// retry an unreachable cloud once per manifest.
@@ -16425,14 +16583,7 @@ impl EngramState {
     fn restore_unit_generation(
         &self,
         params: &serde_json::Value,
-    ) -> Result<
-        (
-            engram_store::GenerationRow,
-            Vec<engram_core::commit::Entry>,
-            StagingSource,
-        ),
-        (String, String),
-    > {
+    ) -> Result<VerifiedRestoreUnit, (String, String)> {
         let Some(ks) = self.enrollment_checked()? else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         };
@@ -16497,6 +16648,12 @@ impl EngramState {
             control_chain.as_ref(),
             &ks,
         )?;
+        let origin = restore_origin(
+            &verified,
+            &generation.commit_hash,
+            control_chain.as_ref(),
+            &ks,
+        );
         let source = StagingSource {
             staging_dir: staging_dir.clone(),
             staging_root: kf.data_dir().join("staging").into(),
@@ -16507,7 +16664,12 @@ impl EngramState {
                 std::collections::BTreeSet::new(),
             )),
         };
-        Ok((generation, verified.entries, source))
+        Ok(VerifiedRestoreUnit {
+            generation,
+            entries: verified.entries,
+            source,
+            origin,
+        })
     }
 
     /// `restore.unit` — restore every configured owner from one generation,
@@ -16536,20 +16698,34 @@ impl EngramState {
                 format!("restore kind '{kind}' is not configured"),
             ));
         }
-        let (generation, entries, source) = self.restore_unit_generation(params)?;
+        let VerifiedRestoreUnit {
+            generation,
+            entries,
+            source,
+            origin,
+        } = self.restore_unit_generation(params)?;
         let Some(kf) = self.keystore.as_ref() else {
             return Err(("no_storage".into(), "no keystore home".into()));
         };
+        let warnings = restore_origin_warnings(origin);
+        log_restore_origin(origin, RESTORE_UNIT_OP, &entries);
+        let staging_root = kf.data_dir().join("staging");
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
         restore_unit::execute(
             params,
             &cfg,
             &entries,
             &source,
-            &kf.data_dir().join("staging"),
-            self.store
-                .as_ref()
-                .ok_or(("no_storage".into(), "no managed storage".into()))?,
-            &self.connection_file_path,
+            restore_unit::RestoreUnitContext {
+                origin: origin.json(),
+                warnings,
+                staging_root: &staging_root,
+                store,
+                connection_file_path: &self.connection_file_path,
+            },
         )
         .map(|mut result| {
             result["generation"] = json!(generation.device_seq);
@@ -16875,10 +17051,18 @@ impl EngramState {
             control_chain.as_ref(),
             &ks,
         )?;
+        let origin = restore_origin(
+            &verified,
+            &expected_commit_hash,
+            control_chain.as_ref(),
+            &ks,
+        );
         let verified_entries = verified.entries;
         let entry_filter = params["entry"].as_str();
         let entries =
             select_restore_entries(verified_entries, requested_paths.as_deref(), entry_filter)?;
+        log_restore_origin(origin, RESTORE_RUN_OP, &entries);
+        let origin_warnings = restore_origin_warnings(origin);
         engram_core::restore::validate_restore_entry_ids(
             entries.iter().map(|entry| entry.entry_id.as_str()),
         )
@@ -17077,6 +17261,8 @@ impl EngramState {
                 json!({
                     "generation": generation_label,
                     "dryRun": true,
+                    "origin": origin.json(),
+                    "warnings": origin_warnings,
                     "plan": plan_json,
                     "report": report,
                     "detail": "dry run: nothing was written outside engram's work dir",
@@ -17201,6 +17387,8 @@ impl EngramState {
         Ok(echo_restore_paths(
             json!({
                 "generation": generation_label,
+                "origin": origin.json(),
+                "warnings": origin_warnings,
                 "restored": installed,
                 "plan": plan_json,
                 "report": report,

@@ -1089,16 +1089,22 @@ pub fn verify_manifest_plaintext_at_chain(
         .verify_plaintext(plaintext, expected, expected_control_head)
 }
 
+type ManifestDevices = BTreeMap<[u8; 32], [u8; 16]>;
+type ManifestDevicesByHead = BTreeMap<[u8; 32], std::sync::Arc<ManifestDevices>>;
+
 /// Verify a chain once for a batch of manifests. Unchanged rosters share key
 /// arrays across control heads; later revocations never rewrite old authority.
 pub struct ManifestVerifier {
     keys_by_head: BTreeMap<[u8; 32], std::sync::Arc<Vec<VerifyingKey>>>,
+    devices_by_head: ManifestDevicesByHead,
 }
 
 impl ManifestVerifier {
     pub fn new(chain: &[ControlRecord]) -> Result<Self, ChainError> {
         let mut fold = RosterFold::default();
         let mut keys_by_head = BTreeMap::new();
+        let mut devices_by_head = BTreeMap::new();
+        let mut devices = std::sync::Arc::new(BTreeMap::new());
         let mut keys = std::sync::Arc::new(Vec::new());
         for record in chain {
             fold.push(record)?;
@@ -1112,18 +1118,41 @@ impl ManifestVerifier {
             ) {
                 // Malformed legacy additions cannot verify a signature, but must
                 // not prevent an unrelated historical signer from being read.
+                let roster_devices = fold.state().devices.clone();
                 keys = std::sync::Arc::new(
-                    fold.state()
-                        .devices
+                    roster_devices
                         .keys()
                         .filter_map(|bytes| VerifyingKey::from_bytes(bytes).ok())
                         .collect(),
                 );
+                devices = std::sync::Arc::new(roster_devices);
             }
             keys_by_head.insert(fold.state().head, keys.clone());
+            devices_by_head.insert(fold.state().head, devices.clone());
         }
         fold.finish()?;
-        Ok(Self { keys_by_head })
+        Ok(Self {
+            keys_by_head,
+            devices_by_head,
+        })
+    }
+
+    /// Return the pseudonym bound to the key that signed a verified commit.
+    /// The commit hash is the exact digest covered by its signature, and the
+    /// roster snapshot is selected at the control head named by the commit.
+    pub fn signer_pseudonym(
+        &self,
+        commit: &SignedCommit,
+        commit_hash: &[u8; 32],
+    ) -> Option<[u8; 16]> {
+        let devices = self.devices_by_head.get(&commit.header.control_head)?;
+        let signature = Signature::from_bytes(&commit.sig);
+        devices.iter().find_map(|(key_bytes, pseudonym)| {
+            let key = VerifyingKey::from_bytes(key_bytes).ok()?;
+            key.verify_strict(commit_hash, &signature)
+                .ok()
+                .map(|()| *pseudonym)
+        })
     }
 
     pub fn verify_plaintext(

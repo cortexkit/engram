@@ -3760,6 +3760,28 @@ fn restore_run_resolves_the_generation_number_against_the_named_device() {
         .await;
         let a_pseudonym = bytes::<16>(&a_keystore, "device_pseudonym");
         let a_source = tree_files(&a.temp_dir.join("recovery-src/tree"));
+        let a_target = a.temp_dir.join("restore-own-generation");
+        let a_restore = rpc(
+            &mut a_consumer,
+            a_route,
+            13,
+            "restore.run",
+            serde_json::json!({
+                "generation": 1,
+                "targetRoot": a_target,
+                "workerUrl": worker_url,
+                "accountJwt": account_jwt,
+            }),
+        )
+        .await;
+        assert_eq!(a_restore["result"]["origin"]["author"], hex(&a_pseudonym), "{a_restore}");
+        assert_eq!(a_restore["result"]["origin"]["thisMachine"], true, "{a_restore}");
+        assert_eq!(a_restore["result"]["warnings"], json!([]), "{a_restore}");
+        assert_eq!(
+            tree_files(&a_target.join("configs_tree")),
+            a_source,
+            "A restores its own published generation"
+        );
 
         let (b, _b_module, mut b_consumer, b_route) = open_engram_route_with_storage().await;
         recover_on_fresh_machine(
@@ -3821,6 +3843,36 @@ fn restore_run_resolves_the_generation_number_against_the_named_device() {
                 ("device-b", Some(b_pseudonym), &b_source),
             ];
             for (label, device, expected) in cases {
+                if phase == "staged" && label == "device-a" {
+                    let plan_target = b.temp_dir.join("restore-staged-device-a-plan");
+                    let planned = rpc(
+                        &mut b_consumer,
+                        b_route,
+                        corr,
+                        "restore.run",
+                        serde_json::json!({
+                            "generation": 1,
+                            "device": hex(&a_pseudonym),
+                            "targetRoot": plan_target,
+                            "dryRun": true,
+                            "workerUrl": worker_url,
+                            "accountJwt": account_jwt,
+                        }),
+                    )
+                    .await;
+                    corr += 1;
+                    assert_eq!(planned["result"]["origin"]["author"], hex(&a_pseudonym), "{planned}");
+                    assert_eq!(planned["result"]["origin"]["thisMachine"], false, "{planned}");
+                    assert_eq!(
+                        planned["result"]["warnings"][0],
+                        json!({
+                            "code": "restore_from_another_machine",
+                            "author": hex(&a_pseudonym),
+                        }),
+                        "{planned}"
+                    );
+                    assert!(!plan_target.exists(), "a dry plan writes no target tree");
+                }
                 let target = b.temp_dir.join(format!("restore-{phase}-{label}"));
                 let mut params = serde_json::json!({
                     "generation": 1,
@@ -3831,8 +3883,33 @@ fn restore_run_resolves_the_generation_number_against_the_named_device() {
                 if let Some(device) = device {
                     params["device"] = json!(hex(&device));
                 }
-                rpc(&mut b_consumer, b_route, corr, "restore.run", params).await;
+                let restored = rpc(&mut b_consumer, b_route, corr, "restore.run", params).await;
                 corr += 1;
+                let expected_machine = label != "device-a";
+                assert_eq!(
+                    restored["result"]["origin"]["author"],
+                    hex(if label == "device-a" { &a_pseudonym } else { &b_pseudonym }),
+                    "{phase}/{label}: {restored}"
+                );
+                assert_eq!(
+                    restored["result"]["origin"]["thisMachine"],
+                    expected_machine,
+                    "{phase}/{label}: {restored}"
+                );
+                if expected_machine {
+                    assert_eq!(restored["result"]["warnings"], json!([]), "{phase}/{label}: {restored}");
+                } else {
+                    assert_eq!(
+                        restored["result"]["warnings"][0]["code"],
+                        "restore_from_another_machine",
+                        "{phase}/{label}: {restored}"
+                    );
+                    assert_eq!(
+                        restored["result"]["warnings"][0]["author"],
+                        hex(&a_pseudonym),
+                        "{phase}/{label}: {restored}"
+                    );
+                }
                 assert_eq!(
                     &tree_files(&target.join("configs_tree")),
                     expected,
