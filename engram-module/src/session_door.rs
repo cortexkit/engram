@@ -349,8 +349,19 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     }
     let mut bytes = Vec::new();
     let local_end = store.session_wal_watermark(session_ref).map_err(storage)?;
+    // Only an indexed prefix matching the manifest can authorize local cut bytes.
+    // Missing legacy index history is unknown, so use the cloud in that case.
+    let mut cut_verified = match cut_end.zip(cut_digest) {
+        Some((0, digest)) => engram_core::session_index::RunningSha256::new().finish() == digest,
+        Some((bound, digest)) => store
+            .session_stream_digest(session_ref, stream, bound)
+            .map_err(storage)?
+            .is_some_and(|indexed| indexed.digest == digest),
+        None => true,
+    };
+    let local_read_end = if cut_verified { local_end } else { 0 };
     // WAL reads are slab-bounded too: no read allocates the container's backlog.
-    for seq in 1..=local_end {
+    for seq in 1..=local_read_end {
         let raw = store
             .read_session_wal(session_ref, seq, seq)
             .map_err(storage)?;
@@ -362,7 +373,8 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
         }
     }
     let requested = end.saturating_sub(from).min(limit as u64) as usize;
-    if bytes.len() != requested
+    if !cut_verified
+        || bytes.len() != requested
         || (local_end == 0 && end == 0)
         || (from > end && state.enrollment().is_some())
     {
@@ -377,12 +389,23 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
                 .map_err(storage)?
         {
             let mut cloud_bytes = Vec::new();
+            let mut prefix = engram_core::session_index::RunningSha256::new();
             let ends = session::state::visit_records(
                 &target,
                 &ks,
                 &token.body,
                 Some(&cache),
                 |_, record| {
+                    if let Some(bound) = cut_end {
+                        if record.stream == stream && record.offset < bound {
+                            if record.offset != prefix.len() {
+                                return Err("cut stream prefix is not contiguous".into());
+                            }
+                            let take =
+                                (bound - record.offset).min(record.bytes.len() as u64) as usize;
+                            prefix.update(&record.bytes[..take]);
+                        }
+                    }
                     copy_range(&record, stream, from, limit, &mut cloud_bytes);
                     Ok(())
                 },
@@ -392,10 +415,16 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
             if let Some(bound) = cut_end {
                 end = bound;
             }
-            // The verified cloud token confirms a prefix of this stream's bytes.
-            // Add local WAL records beyond it, including bytes admitted offline
-            // that have not yet been uploaded.
-            for seq in 1..=local_end {
+            if let Some((bound, digest)) = cut_end.zip(cut_digest) {
+                if prefix.len() != bound || prefix.finish() != digest {
+                    return Err(refusal("unavailable"));
+                }
+                cut_verified = true;
+            }
+            // Unbound reads may include offline appends. Cut reads use only the
+            // cloud prefix just checked against the manifest, never a local suffix.
+            let stitch_end = if cut_end.is_none() { local_end } else { 0 };
+            for seq in 1..=stitch_end {
                 let raw = store
                     .read_session_wal(session_ref, seq, seq)
                     .map_err(storage)?;
@@ -412,7 +441,7 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     if from > end {
         return Err(json!({"error":"offset_out_of_range","streamEnd":end}));
     }
-    if bytes.len() as u64 != end.saturating_sub(from).min(limit as u64) {
+    if !cut_verified || bytes.len() as u64 != end.saturating_sub(from).min(limit as u64) {
         return Err(refusal("unavailable"));
     }
     let mut reply = json!({"bytes":crate::hex_bytes(&bytes),"fromOffset":from,"endOffset":from+bytes.len() as u64,"streamEnd":end});

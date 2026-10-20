@@ -8711,3 +8711,91 @@ fn pagedb_excluded_tables_upload_only_kept_churn_and_restore_empty_from_the_clou
         drop(db);
     });
 }
+
+#[test]
+fn cut_reads_use_published_bytes_after_two_device_divergence_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf_slot = support::kdf();
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).unwrap();
+    let account = [0xE5; 16];
+    let mut client = worker.client_for_account(account).unwrap();
+    let jwt = client.account_jwt().to_owned();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let url = proxy.url();
+    tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
+        let (a,a_module,mut operator,a_route,a_handle)=open_supervised_engram_for_door().await;
+        let (code,_)=enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
+        configure_door_cloud(&a,&url,&jwt);
+        let (a_mc,mut a_stream,a_stream_route)=open_door_participant(&a,&a_handle,"mc").await;
+        let (b,b_module,mut b_operator,b_route,b_handle)=open_supervised_engram_for_door().await;
+        let b_url=worker.base_url().to_owned();
+        recover_on_fresh_machine(&mut b_operator,b_route,&b_url,&jwt,account,&code).await;
+        configure_door_cloud(&b,&b_url,&jwt);
+        let (b_mc,mut b_stream,b_stream_route)=open_door_participant(&b,&b_handle,"mc").await;
+        let (b_ent,mut b_cut,b_cut_route)=open_door_participant(&b,&b_handle,"entorhinal").await;
+        let _diagnostics=CutModuleDiagnostics(vec![a_module.clone(),b_module.clone()]);
+        let session=[0x81;16];let cut=[0x82;16];
+        rpc(&mut a_stream,a_stream_route,10,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":0,"bytes":hex(b"abc")})).await;
+        let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(90);
+        loop {
+            let covered=rpc(&mut a_stream,a_stream_route,11,"session.cover",json!({"sessionRef":hex(&session)})).await;
+            if covered["result"]["cloudOffset"]==3 {break;}
+            assert!(tokio::time::Instant::now()<deadline,"prefix not covered: {covered}");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // A keeps an offline suffix while B replaces the writer from the shared prefix.
+        proxy.set_refusal(Some(Box::new(|_|true)));
+        rpc(&mut a_stream,a_stream_route,12,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":3,"bytes":hex(b"XXXX")})).await;
+        let cloud=json!({"sessionRef":hex(&session),"workerUrl":b_url,"accountJwt":jwt,"confirm":true});
+        rpc(&mut b_operator,b_route,13,"session.register",cloud.clone()).await;
+        assert_eq!(rpc(&mut b_operator,b_route,14,"session.force_take",cloud).await["result"]["leaseState"],"active");
+        rpc(&mut b_stream,b_stream_route,15,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":3,"bytes":hex(b"YYYY")})).await;
+        rpc(&mut b_cut,b_cut_route,16,"cut.seal",json!({"cutId":hex(&cut),"items":[cut_item(session,"reserved:mc",b"abcYYYY")]})).await;
+        await_cut(&mut b_cut,b_cut_route,cut,"state","published").await;
+        proxy.set_refusal(None);
+        let params=json!({"sessionRef":hex(&session),"fromOffset":3,"limit":4,"cutId":hex(&cut)});
+        let read=rpc(&mut a_stream,a_stream_route,17,"session.read",params).await;
+        assert_eq!(read["result"]["bytes"],hex(b"YYYY"),"a cut read must not relabel A's divergent offline suffix as B's bytes");
+        assert_eq!(read["result"]["digest"],cut_item(session,"reserved:mc",b"abcYYYY")["digest"],"cut-bound reads must carry the sealed stream digest");
+        // Release the seal fence, then extend B's live end without extending the cut.
+        rpc(&mut b_cut,b_cut_route,18,"cut.abort",json!({"cutId":hex(&cut)})).await;
+        rpc(&mut b_stream,b_stream_route,19,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":7,"bytes":hex(b"ZZ")})).await;
+        let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(90);
+        loop {
+            let covered=rpc(&mut b_stream,b_stream_route,191,"session.cover",json!({"sessionRef":hex(&session)})).await;
+            if covered["result"]["cloudOffset"]==9 {break;}
+            assert!(tokio::time::Instant::now()<deadline,"live suffix not covered: {covered}");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let live=rpc(&mut b_stream,b_stream_route,192,"session.read",json!({"sessionRef":hex(&session),"fromOffset":1,"limit":8})).await;
+        assert_eq!(live["result"]["bytes"],hex(b"bcYYYYZZ"));
+        assert!(live["result"].get("digest").is_none());
+        for (stream,route) in [(&mut a_stream,a_stream_route),(&mut b_stream,b_stream_route)] {
+            let read=rpc(stream,route,20,"session.read",json!({"sessionRef":hex(&session),"fromOffset":1,"limit":8,"cutId":hex(&cut)})).await;
+            assert_eq!(read["result"]["bytes"],hex(b"bcYYYY"),"cut-bound reads must stop at the manifest end");
+            assert_eq!(read["result"]["streamEnd"],7);
+            assert_eq!(rpc_error(stream,route,21,"session.read",json!({"sessionRef":hex(&session),"fromOffset":8,"limit":1,"cutId":hex(&cut)})).await["code"],"offset_out_of_range");
+        }
+        // A valid signature authenticates the claim, not the stream bytes it names.
+        let wrong_cut=[0x83;16];
+        let b_keys:Value=serde_json::from_slice(&std::fs::read(b.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
+        let mut wrong_item=cut_item(session,"reserved:mc",b"abcYYYY");wrong_item["digest"]=json!("00".repeat(32));
+        tokio::task::block_in_place(|| {
+            client.mint_worker_token(account,&SigningKey::from_bytes(&bytes::<32>(&b_keys,"device_seed")),bytes::<32>(&b_keys,"control_head"),b_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
+            let reply=reqwest::blocking::Client::builder().pool_max_idle_per_host(0).build().unwrap()
+                .put(format!("{}/a/{}/cut/{}",worker.base_url(),hex(&account),hex(&wrong_cut)))
+                .bearer_auth(client.worker_token().unwrap()).body(cut_wire(&b_keys,wrong_cut,wrong_item)).send().unwrap();
+            assert_eq!(reply.status(),200);
+        });
+        for (from,limit) in [(3,4),(7,0)] {
+            assert_eq!(rpc_error(&mut a_stream,a_stream_route,22,"session.read",json!({"sessionRef":hex(&session),"fromOffset":from,"limit":limit,"cutId":hex(&wrong_cut)})).await["code"],"unavailable","cloud bytes must match the cut even for an empty range");
+        }
+        drop((a_module,b_module,a_mc,b_mc,b_ent));
+    });
+}

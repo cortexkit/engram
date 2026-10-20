@@ -1057,6 +1057,15 @@ fn log_storage_ceiling_unread(account: &str, requested_bytes: u64, read: &RowsEr
     eprintln!("{line}");
 }
 
+fn backup_object_admission(object: &ObjectRow) -> R<()> {
+    // Session reclamation owns these objects; a backup must never extend or
+    // depend on their lifetime, even when their sealed bytes match exactly.
+    if object.session_provenance.is_some() {
+        return Err(publish_conflict("publication_session_object"));
+    }
+    Ok(())
+}
+
 /// Settle one publish request. The outer `Err` is a refusal or failure that
 /// wrote nothing, so the caller rolls its transaction back. `Ok(Err(_))` is a
 /// refusal that aborted a staged publication (see
@@ -1147,6 +1156,9 @@ pub fn process_publish_outcome<S: AccountRows>(
                         "retired_id:{}",
                         engram_core::cloud::rows::object_cursor(&claim.object_id)
                     )));
+                }
+                if let Some(object) = &object {
+                    backup_object_admission(object)?;
                 }
                 let exact_live = object.as_ref().is_some_and(|row| {
                     row.state == ObjectState::Live
@@ -1632,6 +1644,9 @@ fn page_effects<S: AccountRows>(
         let Some(object) = object else {
             return Ok(Err(publish_conflict("upload_unverified")));
         };
+        if let Err(refusal) = backup_object_admission(&object) {
+            return Ok(Err(refusal));
+        }
         if !engram_core::cloud::gateway::is_closure_member_type(object.object_type) {
             return Ok(Err(publish_invalid("not a closure-member type")));
         }

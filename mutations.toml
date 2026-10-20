@@ -3730,13 +3730,12 @@ guards = "A cut-bound read limits payload bytes to the authenticated cut end"
 file = "engram-module/src/session_door.rs"
 old = 'let limit = cut_end.map_or(limit, |end| limit.min(end.saturating_sub(from) as usize));'
 new = 'let limit = limit; // NON-VACUITY BREAK'
-test_file = "engram-module/src/cut_ops.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--bin ck-engram"
-select = "expected"
-expect_red = ["cut_ops::tests::cut_bound_reads_never_extend_to_the_live_end"]
-expect_message = "unwrap"
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::cut_reads_use_published_bytes_after_two_device_divergence_real_worker"]
+expect_message = "session.read failed"
 
 [[control]]
 id = "cut-abort-refuses-foreign-takeover"
@@ -3897,12 +3896,11 @@ guards = "A session.read bound to a cut returns the stream's sealed digest from 
 file = "engram-module/src/session_door.rs"
 old = 'reply["digest"] = json!(crate::hex_bytes(&digest));'
 new = 'let _ = digest; // NON-VACUITY BREAK'
-test_file = "engram-module/src/cut_ops.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--bin ck-engram"
-select = "expected"
-expect_red = ["cut_ops::tests::cut_bound_reads_never_extend_to_the_live_end"]
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::cut_reads_use_published_bytes_after_two_device_divergence_real_worker"]
 expect_message = "cut-bound reads must carry the sealed stream digest"
 
 [[control]]
@@ -6920,3 +6918,44 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::a_refused_table_exclusion_degrades_health_by_name_until_captured_again"]
 expect_message = "a refused exclusion must degrade health"
+
+[[control]]
+id = "cut-read-requires-published-manifest"
+guards = "A local publication flag never substitutes for an authenticated cloud manifest"
+file = "engram-module/src/cut_ops.rs"
+old = "    agent_sync::cut_read(state, id)\n"
+new = "    Ok(CutBody { author: [2; 16], items: items(&store(state)?.session_cut(id).map_err(storage)?.unwrap())? }) // NON-VACUITY BREAK\n"
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::cut_bound_reads_refuse_unverified_local_rows"]
+expect_message = "a publication flag alone must not authorize bytes"
+
+[[control]]
+id = "cut-read-local-prefix-matches-manifest"
+guards = "Two-device same-length divergent WAL bytes cannot be served with a published cut digest"
+file = "engram-module/src/session_door.rs"
+old = '            .is_some_and(|indexed| indexed.digest == digest),'
+new = '            .is_some_and(|indexed| { let _ = (indexed, digest); true }), // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::cut_reads_use_published_bytes_after_two_device_divergence_real_worker"]
+expect_message = "a cut read must not relabel A's divergent offline suffix as B's bytes"
+
+[[control]]
+id = "backup-publication-refuses-session-provenance"
+guards = "Backup claims and closure members cannot couple a generation to session object lifetimes"
+file = "engram-worker/src/rows_sql.rs"
+old = '    if object.session_provenance.is_some() {'
+new = '    if false && object.session_provenance.is_some() { // NON-VACUITY BREAK'
+test_file = "engram-worker/tests/it/publish_v2.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--test it"
+select = "expected"
+expect_red = ["publish_v2::backup_claims_refuse_live_session_objects", "publish_v2::backup_closure_refuses_session_objects_even_without_a_claim"]
+expect_message = "publication_session_object"
