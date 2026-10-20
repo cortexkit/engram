@@ -362,8 +362,8 @@ admission. A larger `limit` is refused `record_too_large` with `cap: 1048576`.
 `offset_out_of_range` with `streamEnd`. With `cutId`, `streamEnd` is that
 cut's `endOffset` for the caller's stream and the read never returns bytes past
 it; a local pending, aborted or failed cut is refused `cut_not_published`.
-A cut that cannot be authenticated is refused as `cut.read` refuses it
-(`not_found`, `verify_failed`), and a cut with no item for the caller's stream
+As with `cut.read`, a cut with no cloud manifest is refused `not_found` and a
+manifest that fails authentication is refused `verify_failed`; a cut with no item for the caller's stream
 is refused `cut_item_missing`. A local seal or publication flag never replaces
 the signed cloud manifest (including its historical roster and cutId binding).
 For a cut, the local WAL is used only when the per-record index's SHA-256 at
