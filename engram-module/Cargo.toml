@@ -5,6 +5,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+# The test-only privacy trampoline is a second binary; `cargo run` means the module.
+default-run = "ck-engram"
 
 [[bin]]
 name = "ck-engram"
