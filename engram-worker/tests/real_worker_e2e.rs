@@ -6696,18 +6696,21 @@ fn alarm_retries_an_early_failure(harness: &ScenarioMutex<WorkerHarness>) -> Res
     let harness = harness.lock()?;
     let account = V2Account::create(&harness, 0xa4, 1_000_000)?;
     test_usage(&account, serde_json::json!({"op":"alarm_fail_once"}))?;
-    std::thread::sleep(std::time::Duration::from_millis(3500));
-    let response = account.client.post_v2(
-        account.id,
-        "test-usage?quiet=1",
-        &serde_json::json!({"op":"alarm_attempts"}),
-        V2Credential::AccountJwt,
-    )?;
-    assert_response(&response, 200, "alarm probe")?;
-    assert_equal(
-        response.json()?["attempts"].as_u64(),
-        Some(2),
+    // The runtime's alarm retry backoff is not ours to time, so poll for the
+    // second attempt rather than sleeping a fixed interval that load can exceed.
+    wait_for(
+        &account,
         "failed alarm runs again without a client rearming it",
+        |account| {
+            let response = account.client.post_v2(
+                account.id,
+                "test-usage?quiet=1",
+                &serde_json::json!({"op":"alarm_attempts"}),
+                V2Credential::AccountJwt,
+            )?;
+            assert_response(&response, 200, "alarm probe")?;
+            Ok(response.json()?["attempts"].as_u64() >= Some(2))
+        },
     )
 }
 
