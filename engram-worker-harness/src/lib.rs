@@ -9,7 +9,7 @@
 //!
 //! The test binary also runs as part of `cargo test -p engram-worker`. If the
 //! pinned `engram-worker/node_modules/.bin/wrangler` executable is absent or is
-//! not version 4.145.0, every named test is reported as ignored with a `SKIPPED`
+//! not version 4.151.3, every named test is reported as ignored with a `SKIPPED`
 //! reason that names the missing prerequisite. Once Wrangler is present, a
 //! startup or Worker-build failure is a test failure; there is no simulated
 //! fallback. The pinned Wrangler resolves configuration and manages local R2;
@@ -211,7 +211,7 @@ impl<T> Drop for ScenarioGuard<'_, T> {
 /// other failed request is answered with a 500 while the dev server keeps
 /// running (workers-sdk pull requests 15207 and 15252).
 /// `engram-worker/tests/proxy-idle-race.sh` reproduces it against any Wrangler.
-const WRANGLER_VERSION: &str = "4.145.0";
+const WRANGLER_VERSION: &str = "4.151.3";
 const JWT_KID: &str = "engram-real-worker-e2e";
 const JWT_SEED: [u8; 32] = [0xA5; 32];
 const WORKER_TOKEN_SEED: [u8; 32] = [0xC7; 32];

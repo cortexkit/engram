@@ -531,7 +531,7 @@ impl Transport for CloudTransport<'_> {
             .load()
             .map_err(|_| refusal("unavailable"))?
             .ok_or_else(|| refusal("unavailable"))?;
-        crate::sync_chain_settling(self.target()?, &current, self.kf, None)
+        crate::sync_chain_settling(self.target()?, &current, self.kf)
             .map_err(|_| refusal("unavailable"))?;
         self.kf
             .load()

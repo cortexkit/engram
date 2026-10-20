@@ -2275,6 +2275,14 @@ pub struct PublicationClaimBatchRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationProgressRow {
+    pub generation_seq: u64,
+    pub expires_at: u64,
+    pub claimed_batches: u64,
+    pub uploaded_batches: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionProtectedUnionRow {
     pub session_ref: [u8; 16],
     pub token_object_id: [u8; 16],
@@ -4910,6 +4918,37 @@ impl EngramStore {
                     },
                 )
                 .optional()
+            })
+            .map_err(Into::into)
+    }
+
+    /// Read live unpublished publication progress in one aggregate query.
+    /// Claim payloads are intentionally not selected: status only needs row counts.
+    pub fn publication_progress(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<PublicationProgressRow>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT g.device_seq, r.expires_at, COUNT(c.batch_seq), COUNT(c.uploaded_at)
+                     FROM generations AS g
+                     LEFT JOIN publication_attempts AS a ON a.generation_seq=g.device_seq
+                     JOIN publication_reservations AS r ON r.pub_id=COALESCE(a.pub_id,g.pub_id)
+                     LEFT JOIN publication_claim_batches AS c ON c.pub_id=r.pub_id
+                     WHERE g.published=0 AND r.expires_at>?1
+                     GROUP BY g.device_seq,r.expires_at
+                     ORDER BY g.device_seq",
+                )?;
+                let rows = statement.query_map(params![sql_u64(now_ms)?], |row| {
+                    Ok(PublicationProgressRow {
+                        generation_seq: row.get::<_, i64>(0)? as u64,
+                        expires_at: row.get::<_, i64>(1)? as u64,
+                        claimed_batches: row.get::<_, i64>(2)? as u64,
+                        uploaded_batches: row.get::<_, i64>(3)? as u64,
+                    })
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()
             })
             .map_err(Into::into)
     }
@@ -10265,6 +10304,51 @@ mod tests {
         .unwrap();
         s.put_publication_claim_batch(&claim_batch([id; 16], 0))
             .unwrap();
+    }
+
+    #[test]
+    fn publication_progress_uses_one_select_for_many_generations() {
+        let (_dir, store) = store();
+        for id in 1..=16 {
+            let seq = seed_generation(&store, id);
+            seed_publication(&store, seq, id);
+            for batch_seq in 1..4 {
+                store
+                    .put_publication_claim_batch(&claim_batch([id; 16], batch_seq))
+                    .unwrap();
+            }
+            store
+                .mark_publication_claim_batch_uploaded([id; 16], 0, 1)
+                .unwrap();
+            store
+                .mark_publication_claim_batch_uploaded([id; 16], 1, 1)
+                .unwrap();
+        }
+
+        let select_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = select_count.clone();
+        store
+            .inner
+            .with_conn(|conn| {
+                conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+                    if matches!(context.action, rusqlite::hooks::AuthAction::Select) {
+                        observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    rusqlite::hooks::Authorization::Allow
+                }));
+                Ok(())
+            })
+            .unwrap();
+
+        let progress = store.publication_progress(10).unwrap();
+        assert_eq!(progress.len(), 16);
+        assert!(progress.iter().all(|row| row.claimed_batches == 4));
+        assert!(progress.iter().all(|row| row.uploaded_batches == 2));
+        assert_eq!(
+            select_count.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "publication progress should be derived by one SELECT regardless of generation count"
+        );
     }
 
     #[test]
