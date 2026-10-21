@@ -14450,15 +14450,16 @@ impl EngramState {
             }
             None => &mut no_published_head,
         };
-        // Three passes over the fleet. The unbudgeted entries are captured
-        // first, so their closure is known exactly; then each filetree entry and
-        // then each PageDb entry, each under its share of what is left (cap
-        // escalation, `CLOUD_PLANE_V2_PAGEMAP.md` §4 and `FILETREE_PACKING.md`,
-        // apportioned by `PageDbClosureBudget`).
+        // Fleet pass order is declared once in staging. The unbudgeted entries
+        // establish the exact initial closure; all remaining passes share the
+        // closure budget (`CLOUD_PLANE_V2_PAGEMAP.md` §4 and
+        // `FILETREE_PACKING.md`, apportioned by `PageDbClosureBudget`).
         let mut capture_pass = |pass: engram_core::staging::CapturePass,
                                 head_maps: &mut dyn engram_core::staging::PageDbHeadMaps,
                                 journal: &mut engram_core::staging::Journal|
          -> Result<(), (String, String)> {
+            #[cfg(test)]
+            capture_pass_test_hook::notify(pass, false, journal);
             for (module_id, plan, source_root) in &capture_set {
                 let roots =
                     engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
@@ -14500,6 +14501,8 @@ impl EngramState {
                             format!("capture {module_id}: {e:?}"),
                         ),
                     })?;
+                #[cfg(test)]
+                capture_pass_test_hook::notify(pass, true, &one);
                 for (entry_id, items) in one.entries {
                     journal.entries.insert(entry_id, items);
                 }
@@ -14531,11 +14534,12 @@ impl EngramState {
             }
             Ok(())
         };
-        capture_pass(
-            engram_core::staging::CapturePass::Unbudgeted,
-            &mut *head_maps,
-            &mut journal,
-        )?;
+        let mut fleet_passes = engram_core::staging::FLEET_CAPTURE_PASSES.into_iter();
+        let unbudgeted = fleet_passes
+            .next()
+            .expect("fleet capture sequence starts with its unbudgeted pass");
+        debug_assert_eq!(unbudgeted, engram_core::staging::CapturePass::Unbudgeted);
+        capture_pass(unbudgeted, &mut *head_maps, &mut journal)?;
         // Charge the closure of every entry captured so far, counted exactly as
         // the gate below counts it, and reserve every budgeted entry's minimum
         // closure before any of them is captured.
@@ -14549,13 +14553,9 @@ impl EngramState {
             head_maps: &mut *head_maps,
             budget,
         };
-        // Filetrees before PageDb: a filetree's large-file chunks are charged
-        // exactly as they are sealed, and PageDb entries are captured against
-        // what is left.
-        for pass in [
-            engram_core::staging::CapturePass::FiletreeOnly,
-            engram_core::staging::CapturePass::PageDbOnly,
-        ] {
+        // The named sequence's remaining passes include ordinary filetrees,
+        // PageDb, and finally filetrees that declare `capture=after_databases`.
+        for pass in fleet_passes {
             capture_pass(pass, &mut budgeted, &mut journal)?;
         }
         // A PageDb entry whose exclude_tables could not be emptied in this
@@ -19771,6 +19771,34 @@ mod test_support;
 
 #[cfg(test)]
 mod health_detail_tests;
+
+#[cfg(test)]
+mod capture_pass_test_hook {
+    use engram_core::staging::{CapturePass, Journal};
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut(CapturePass, bool, &Journal)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    pub fn set(hook: impl FnMut(CapturePass, bool, &Journal) + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub fn clear() {
+        HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    pub fn notify(pass: CapturePass, completed: bool, journal: &Journal) {
+        HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(pass, completed, journal);
+            }
+        });
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -27502,6 +27530,242 @@ mod tests {
             "captureOnly": true,
         });
         (connection, params)
+    }
+
+    struct CapturedPageObjects(std::collections::HashMap<[u8; 16], Vec<u8>>);
+
+    impl engram_core::restore::ChunkSource for CapturedPageObjects {
+        fn fetch(
+            &self,
+            object: &engram_core::commit::ObjRef,
+            _object_type: engram_core::envelope::ObjectType,
+        ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
+            self.0.get(&object.object_id).cloned().ok_or(
+                engram_core::restore::RestoreError::ObjectCorrupt(object.object_id),
+            )
+        }
+    }
+
+    struct ClearCapturePassHook;
+
+    impl Drop for ClearCapturePassHook {
+        fn drop(&mut self) {
+            capture_pass_test_hook::clear();
+        }
+    }
+
+    #[test]
+    fn removal_journal_captures_after_the_database_snapshot_it_describes() {
+        use std::io::Write as _;
+        use std::time::SystemTime;
+
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let source = data_home.join("removal-source");
+        std::fs::create_dir_all(&source).unwrap();
+
+        let store_path = source.join("store.db");
+        let store_connection = rusqlite::Connection::open(&store_path).unwrap();
+        store_connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE records (id INTEGER PRIMARY KEY);
+                 INSERT INTO records VALUES (1), (2);",
+            )
+            .unwrap();
+
+        let whole_db = source.join("whole.db");
+        rusqlite::Connection::open(&whole_db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE archive (id INTEGER PRIMARY KEY); INSERT INTO archive VALUES (1);",
+            )
+            .unwrap();
+
+        std::fs::create_dir_all(source.join("ordinary")).unwrap();
+        std::fs::write(source.join("ordinary/info.txt"), b"ordinary filetree\n").unwrap();
+        std::fs::create_dir_all(source.join("removals")).unwrap();
+        let journal_path = source.join("removals/journal");
+        let initial_journal = b"initial\n";
+        std::fs::write(&journal_path, initial_journal).unwrap();
+
+        let descriptor = data_home.join("removal-catalog.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"removal-test","entries":[
+                {"entry_id":"removal-test/store","class":"portable","mechanism":"page-db","path":"store.db","writer_interaction":"read-transaction-live"},
+                {"entry_id":"removal-test/whole","class":"portable","mechanism":"whole-db","path":"whole.db"},
+                {"entry_id":"removal-test/ordinary","class":"portable","mechanism":"filetree","path":"ordinary"},
+                {"entry_id":"removal-test/removals","class":"portable","mechanism":"filetree","path":"removals/journal","capture":"after_databases"}
+            ]}"#,
+        )
+        .unwrap();
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+
+        let passes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let captured_entries = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let removal_committed_at = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let page_db_read_ended = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let late_pass_started_at = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let passes_for_hook = passes.clone();
+        let entries_for_hook = captured_entries.clone();
+        let mutation_time_for_hook = removal_committed_at.clone();
+        let read_end_for_hook = page_db_read_ended.clone();
+        let late_start_for_hook = late_pass_started_at.clone();
+        let journal_for_hook = journal_path.clone();
+        capture_pass_test_hook::set(move |pass, completed, journal| {
+            if completed {
+                entries_for_hook
+                    .borrow_mut()
+                    .extend(journal.entries.keys().cloned());
+                return;
+            }
+            passes_for_hook.borrow_mut().push(pass);
+            if pass == engram_core::staging::CapturePass::PageDbOnly {
+                let transaction = store_connection.unchecked_transaction().unwrap();
+                let mut removal_journal = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&journal_for_hook)
+                    .unwrap();
+                removal_journal.write_all(b"removed=1\n").unwrap();
+                removal_journal.sync_all().unwrap();
+                transaction
+                    .execute("DELETE FROM records WHERE id = 1", [])
+                    .unwrap();
+                transaction.commit().unwrap();
+                *mutation_time_for_hook.borrow_mut() = Some(SystemTime::now());
+            }
+            if pass == engram_core::staging::CapturePass::AfterDatabasesFiletreeOnly {
+                *read_end_for_hook.borrow_mut() = journal
+                    .page_db
+                    .get("removal-test/store")
+                    .and_then(|status| status.read_ended);
+                *late_start_for_hook.borrow_mut() = Some(SystemTime::now());
+            }
+        });
+        let hook_guard = ClearCapturePassHook;
+        let mut capture_cost = None;
+        let run_result = state.backup_run_inner(&params, &mut capture_cost);
+        drop(hook_guard);
+        let run = run_result.unwrap();
+
+        assert_eq!(
+            *passes.borrow(),
+            [
+                engram_core::staging::CapturePass::Unbudgeted,
+                engram_core::staging::CapturePass::FiletreeOnly,
+                engram_core::staging::CapturePass::PageDbOnly,
+                engram_core::staging::CapturePass::AfterDatabasesFiletreeOnly,
+            ],
+            "after_databases must follow every database pass"
+        );
+        assert_eq!(
+            *captured_entries.borrow(),
+            [
+                "removal-test/whole",
+                "removal-test/ordinary",
+                "removal-test/store",
+                "removal-test/removals",
+            ]
+        );
+        let mutation_time = removal_committed_at
+            .borrow()
+            .expect("the database and its removal journal changed between passes");
+        let read_ended = page_db_read_ended
+            .borrow()
+            .expect("the PageDb pass completed before the late filetree began");
+        let late_started_at = late_pass_started_at
+            .borrow()
+            .expect("the late filetree pass ran");
+        assert!(mutation_time <= read_ended);
+        assert!(read_ended <= late_started_at);
+
+        let captured = run_journal(&state, &run);
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(Some(run["generation"].as_u64().unwrap()))
+            .unwrap()
+            .unwrap();
+        let ks = state.enrollment().unwrap();
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            chunker_bmk_epoch0: &ks.bmk_for_epoch(0).unwrap(),
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: generation.key_epoch,
+            dir: state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging")
+                .join(hex16(&generation.pub_id)),
+        };
+
+        let journal_item = &captured.entries["removal-test/removals"][0];
+        let journal_ref = &journal_item.chunks[0];
+        let journal_pack = staging.read_chunk(journal_ref).unwrap();
+        let journal_slice = journal_ref
+            .slice
+            .expect("filetree entries name pack ranges");
+        let journal_start = journal_slice.offset as usize;
+        let journal_end = journal_start + journal_slice.len as usize;
+        let captured_journal = &journal_pack[journal_start..journal_end];
+        assert_eq!(
+            captured_journal, b"initial\nremoved=1\n",
+            "the late filetree includes the fsynced removal evidence"
+        );
+        assert_eq!(
+            journal_item.digest,
+            *blake3::hash(captured_journal).as_bytes()
+        );
+
+        let page_items = &captured.entries["removal-test/store"];
+        let mut objects = std::collections::HashMap::new();
+        for reference in engram_core::staging::entry_closure(page_items) {
+            objects.insert(reference.object_id, staging.read_chunk(reference).unwrap());
+        }
+        let object_ref = |reference: &engram_core::staging::ChunkRef| engram_core::commit::ObjRef {
+            object_id: reference.object_id,
+            digest: reference.digest,
+            encoding_id: reference.encoding_id,
+            key_epoch: reference.key_epoch,
+            raw_len: reference.raw_len,
+            wire_len: reference.wire_len.expect("new capture records wire length"),
+            wire_b3: reference.wire_b3.expect("new capture records wire digest"),
+        };
+        let page_map_tip = object_ref(&page_items[0].chunks[0]);
+        let restored_store = data_home.join("restored-store.db");
+        engram_core::restore::restore_page_db(
+            &CapturedPageObjects(objects),
+            &page_map_tip,
+            &restored_store,
+        )
+        .unwrap();
+        let restored = rusqlite::Connection::open(restored_store).unwrap();
+        let remaining_rows: i64 = restored
+            .query_row("SELECT COUNT(*) FROM records", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            remaining_rows, 1,
+            "the captured PageDb reflects the removal"
+        );
+        let removed_row: i64 = restored
+            .query_row("SELECT COUNT(*) FROM records WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(removed_row, 0);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
     }
 
     /// Change a few rows, touching only a handful of the ~150 pages.

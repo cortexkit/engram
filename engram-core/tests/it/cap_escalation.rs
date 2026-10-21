@@ -217,6 +217,7 @@ fn planned(entry_id: &str, mechanism: CaptureMechanism, rel_path: &str) -> Plann
         export_contract: None,
         validate_hook: None,
         exclude_tables: Vec::new(),
+        capture: None,
     }
 }
 

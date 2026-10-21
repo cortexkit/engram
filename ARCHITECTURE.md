@@ -122,6 +122,16 @@ Sealed objects, the manifest and an encrypted staging journal land in a
 staging directory behind one fsync barrier. The generation is then recorded in
 engram-store.
 
+Catalog entries may opt a portable filetree into a later read with
+`"capture": "after_databases"`. It is valid only for a filetree entry in the
+captured (`portable`) class; unknown values and other mechanisms reject that
+module's descriptor. Fleet capture runs the unbudgeted mechanisms, ordinary
+filetrees, PageDb entries, and then these late filetrees. Therefore the late
+entry's source walk starts only after every WholeDb and PageDb entry in that
+generation has finished reading its source. A missing source still follows the
+normal carry-forward and skip-report behavior. This field is capture timing,
+not a cross-entry restore transaction.
+
 **Publish** (`cloud.rs::publish`, `rows_sql.rs::process_publish`). Every request
 is `POST /a/:id/publish` with a worker token and a JSON `PublishEnvelope` that
 carries the expected control head. A mismatch refuses with

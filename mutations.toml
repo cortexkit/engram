@@ -7078,3 +7078,22 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["health_detail_tests::persisted_publish_failure_survives_restart_and_suppresses_uploading"]
 expect_message = "right: Degraded"
+
+
+[[control]]
+id = "after-databases-filetree-pass-follows-page-db"
+guards = "An after_databases filetree starts after the generation's PageDb sources have finished reading"
+file = "engram-core/src/staging.rs"
+old = '''    CapturePass::PageDbOnly,
+    CapturePass::AfterDatabasesFiletreeOnly,
+'''
+new = '''    CapturePass::AfterDatabasesFiletreeOnly, // NON-VACUITY BREAK: run late filetrees before PageDb
+    CapturePass::PageDbOnly,
+'''
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::removal_journal_captures_after_the_database_snapshot_it_describes"]
+expect_message = "after_databases must follow every database pass"

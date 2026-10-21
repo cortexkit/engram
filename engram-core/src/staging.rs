@@ -454,29 +454,44 @@ impl PageDbHeadMaps for BudgetedHeadMaps<'_> {
 
 /// Which of a plan's entries one capture pass walks.
 ///
-/// A fleet capture walks the unbudgeted entries first (whole databases and
-/// the mechanisms that only record a skip), so their closures are known
-/// exactly. Filetree entries come next, each under its share of what is left;
-/// their large-file chunks are charged exactly as they are sealed. PageDb
-/// entries come last, against what remains (`PageDbClosureBudget`).
+/// A fleet capture uses [`FLEET_CAPTURE_PASSES`]: unbudgeted entries first,
+/// ordinary filetrees next, PageDb entries after those, then filetrees marked
+/// `after_databases`. The named sequence documents the late filetree guarantee.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapturePass {
     All,
     Unbudgeted,
     FiletreeOnly,
     PageDbOnly,
+    AfterDatabasesFiletreeOnly,
 }
 
+/// The fleet's capture-pass order. Promise: an after_databases filetree
+/// entry's capture starts after every WholeDb and PageDb entry of the
+/// generation has finished reading its source.
+pub const FLEET_CAPTURE_PASSES: [CapturePass; 4] = [
+    CapturePass::Unbudgeted,
+    CapturePass::FiletreeOnly,
+    CapturePass::PageDbOnly,
+    CapturePass::AfterDatabasesFiletreeOnly,
+];
+
 impl CapturePass {
-    fn walks(self, mechanism: CaptureMechanism) -> bool {
+    fn walks(self, entry: &crate::catalog::PlannedEntry) -> bool {
         match self {
             CapturePass::All => true,
             CapturePass::Unbudgeted => !matches!(
-                mechanism,
+                entry.mechanism,
                 CaptureMechanism::Filetree | CaptureMechanism::PageDb
             ),
-            CapturePass::FiletreeOnly => mechanism == CaptureMechanism::Filetree,
-            CapturePass::PageDbOnly => mechanism == CaptureMechanism::PageDb,
+            CapturePass::FiletreeOnly => {
+                entry.mechanism == CaptureMechanism::Filetree && entry.capture.is_none()
+            }
+            CapturePass::PageDbOnly => entry.mechanism == CaptureMechanism::PageDb,
+            CapturePass::AfterDatabasesFiletreeOnly => {
+                entry.mechanism == CaptureMechanism::Filetree
+                    && entry.capture == Some(crate::catalog::CaptureOrder::AfterDatabases)
+            }
         }
     }
 }
@@ -1229,11 +1244,7 @@ impl Staging<'_> {
             Self::record_excluded_skips(plan, roots, &mut journal)?;
         }
 
-        for entry in plan
-            .include
-            .iter()
-            .filter(|entry| pass.walks(entry.mechanism))
-        {
+        for entry in plan.include.iter().filter(|entry| pass.walks(entry)) {
             // A quiesce-required entry is read only inside an owner-granted
             // hold: taken here, immediately before the walk, and released after
             // it on every exit. Every entry in `include` is portable (device-
@@ -4007,6 +4018,7 @@ mod sweep_tests {
                 export_contract: None,
                 validate_hook: None,
                 exclude_tables: Vec::new(),
+                capture: None,
             }],
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
@@ -5031,6 +5043,7 @@ mod capture_hold_tests {
                 export_contract: None,
                 validate_hook: None,
                 exclude_tables: Vec::new(),
+                capture: None,
             }],
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),

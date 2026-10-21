@@ -732,13 +732,20 @@ impl Preflight {
                         } else {
                             "UNCAPTURABLE".to_string()
                         };
+                        let capture = match entry.capture {
+                            Some(crate::catalog::CaptureOrder::AfterDatabases) => {
+                                " capture: after_databases"
+                            }
+                            None => "",
+                        };
                         let _ = writeln!(
                             out,
-                            "  {:<34} {:<12} {:<22} {}",
+                            "  {:<34} {:<12} {:<22} {}{}",
                             entry.entry_id,
                             format!("{:?}", entry.mechanism),
                             format!("{:?}", entry.writer_interaction),
-                            status
+                            status,
+                            capture
                         );
                         if let Some(check) = directory
                             .table_exclusions
@@ -1158,6 +1165,35 @@ mod tests {
         );
         assert!(report.contains("missing portable entries  : 1"), "{report}");
         assert!(report.contains("ENTRY NOT CAPTURED"), "{report}");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preflight_reports_after_databases_filetree_capture() {
+        let root = tempdir();
+        let module_dir = root.join("owner");
+        std::fs::create_dir_all(module_dir.join("removals")).unwrap();
+        std::fs::write(module_dir.join("removals/journal"), b"\n").unwrap();
+        std::fs::write(
+            module_dir.join(DESCRIPTOR_FILENAME),
+            r#"{"schema_version":1,"module_id":"owner","entries":[
+                {"entry_id":"owner/removals-journal","class":"portable","mechanism":"filetree","path":"removals/journal","capture":"after_databases"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let preflight = preflight(&root, ScanCoverage::WholeFleet).unwrap();
+        let report = preflight.report();
+        let entry_line = report
+            .lines()
+            .find(|line| line.contains("owner/removals-journal"))
+            .expect("the descriptor entry is listed");
+        assert!(
+            entry_line.contains("capture: after_databases"),
+            "{entry_line}"
+        );
+        assert_eq!(preflight.exit_code(), 0, "{report}");
 
         let _ = std::fs::remove_dir_all(root);
     }

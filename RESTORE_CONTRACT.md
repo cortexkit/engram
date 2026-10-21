@@ -182,6 +182,10 @@ offline/disaster path; stage-2 is the live path.
 
 ## Per-module restore pins (fleet channel, 2026-09-06)
 
+Removal evidence journals beside a database declare a filetree catalog entry
+with `"capture": "after_databases"`. This keeps the journal's capture no
+earlier than the database snapshot it must describe.
+
 Capture is `whole-db` for every store below: the online backup API is what
 makes the snapshot consistent, and that stays. RESTORE is not whole-file
 placement for any of them. The orchestrator places the unit at the module's

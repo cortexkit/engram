@@ -57,6 +57,14 @@ pub enum CaptureMechanism {
     LogStream,
 }
 
+/// Requested timing for a capture mechanism within a fleet generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureOrder {
+    /// Start this filetree entry only after every WholeDb and PageDb source has
+    /// finished being read for the generation.
+    AfterDatabases,
+}
+
 impl CaptureMechanism {
     /// Whether a capture path for this mechanism EXISTS.
     ///
@@ -191,11 +199,27 @@ pub struct EntryDecl {
     /// mistake than a request.
     #[serde(default)]
     pub exclude_tables: Option<Vec<String>>,
+    /// Optional capture timing. `after_databases` is supported only for a
+    /// captured filetree entry and runs after every WholeDb and PageDb entry.
+    #[serde(default, deserialize_with = "deserialize_capture")]
+    pub capture: Option<String>,
     /// Every key this build does not know, by name. Capture ignores them, as
     /// it always has; the catalog pre-flight warns about each one, because a
     /// misspelled key is otherwise invisible.
     #[serde(flatten)]
     pub unknown_keys: BTreeMap<String, serde_json::Value>,
+}
+
+fn deserialize_capture<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(value) => Ok(Some(value)),
+        _ => Err(<D::Error as serde::de::Error>::custom(
+            "capture must be a string; expected \"after_databases\"",
+        )),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -222,6 +246,12 @@ pub enum CatalogError {
     /// than page-db, empty, holding a duplicate, or naming something that is
     /// not a plain SQLite identifier.
     InvalidExcludeTables {
+        entry_id: String,
+        reason: String,
+    },
+    /// An entry's `capture` value is unknown or is not valid for its class and
+    /// mechanism.
+    InvalidCapture {
         entry_id: String,
         reason: String,
     },
@@ -270,6 +300,8 @@ pub struct PlannedEntry {
     /// Tables a page-db capture empties in the backed-up image (see
     /// `EntryDecl::exclude_tables`); empty for every other entry.
     pub exclude_tables: Vec<String>,
+    /// Requested timing for a captured filetree entry.
+    pub capture: Option<CaptureOrder>,
 }
 
 /// Parse and validate a descriptor into a capture plan (fail-closed).
@@ -303,6 +335,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
             )));
         }
         validate_exclude_tables(&e)?;
+        let capture = validate_capture(&e)?;
         match e.class {
             Class::Portable => {
                 let Some(mechanism) = e.mechanism else {
@@ -336,6 +369,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
                     export_contract: e.export_contract,
                     validate_hook: e.validate_hook,
                     exclude_tables: e.exclude_tables.unwrap_or_default(),
+                    capture,
                 });
             }
             c @ (Class::DeviceLocal | Class::Rebuild | Class::Excluded) => {
@@ -404,6 +438,32 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
         excluded,
         excluded_filetrees,
     })
+}
+
+/// Validate the opt-in capture timing without letting an unknown value become
+/// an ignored descriptor key.
+fn validate_capture(entry: &EntryDecl) -> Result<Option<CaptureOrder>, CatalogError> {
+    let Some(capture) = entry.capture.as_deref() else {
+        return Ok(None);
+    };
+    let invalid = |reason: String| CatalogError::InvalidCapture {
+        entry_id: entry.entry_id.clone(),
+        reason,
+    };
+    match capture {
+        "after_databases"
+            if entry.class == Class::Portable
+                && entry.mechanism == Some(CaptureMechanism::Filetree) =>
+        {
+            Ok(Some(CaptureOrder::AfterDatabases))
+        }
+        "after_databases" => Err(invalid(
+            "capture=after_databases is only valid on captured portable filetree entries".into(),
+        )),
+        other => Err(invalid(format!(
+            "unknown capture value {other:?}; expected \"after_databases\""
+        ))),
+    }
 }
 
 /// Every (entry id, key) pair in a descriptor whose key this build does not
@@ -667,6 +727,53 @@ mod tests {
                 "{name:?}: {reason}"
             );
         }
+    }
+
+    #[test]
+    fn after_databases_capture_is_limited_to_captured_filetrees() {
+        let filetree = base(
+            r#"{"entry_id":"journal","class":"portable","mechanism":"filetree","path":"removals/journal","capture":"after_databases"}"#,
+        );
+        assert_eq!(
+            plan(&filetree).unwrap().include[0].capture,
+            Some(CaptureOrder::AfterDatabases)
+        );
+
+        for (mechanism, extra) in [
+            ("whole-db", ""),
+            (
+                "page-db",
+                r#", "writer_interaction":"read-transaction-live""#,
+            ),
+        ] {
+            let json = base(&format!(
+                r#"{{"entry_id":"journal","class":"portable","mechanism":"{mechanism}","path":"state.db"{extra},"capture":"after_databases"}}"#
+            ));
+            assert!(matches!(
+                plan(&json),
+                Err(CatalogError::InvalidCapture { entry_id, reason })
+                    if entry_id == "journal"
+                        && reason.contains("only valid on captured portable filetree entries")
+            ));
+        }
+
+        let unknown = base(
+            r#"{"entry_id":"journal","class":"portable","mechanism":"filetree","path":"removals/journal","capture":"before_databases"}"#,
+        );
+        assert!(matches!(
+            plan(&unknown),
+            Err(CatalogError::InvalidCapture { entry_id, reason })
+                if entry_id == "journal"
+                    && reason.contains("unknown capture value \"before_databases\"")
+        ));
+
+        let null = base(
+            r#"{"entry_id":"journal","class":"portable","mechanism":"filetree","path":"removals/journal","capture":null}"#,
+        );
+        assert!(matches!(
+            plan(&null),
+            Err(CatalogError::Malformed(reason)) if reason.contains("capture must be a string")
+        ));
     }
 
     #[test]

@@ -261,6 +261,7 @@ pub fn discover(result: RootReply) -> Discovery {
                     export_contract: None,
                     validate_hook: None,
                     exclude_tables: Vec::new(),
+                    capture: None,
                 });
             }
             Ok(entries)
