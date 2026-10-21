@@ -7077,4 +7077,4 @@ package = "engram-module"
 target = "--bin ck-engram"
 select = "expected"
 expect_red = ["health_detail_tests::persisted_publish_failure_survives_restart_and_suppresses_uploading"]
-expect_message = "Cloud backup paused"
+expect_message = "right: Degraded"
