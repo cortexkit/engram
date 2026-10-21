@@ -1212,6 +1212,20 @@ const MIGRATIONS: &[Migration] = &[
         ALTER TABLE capture_refusal_modules RENAME TO descriptor_rejection_modules;
         "#,
     },
+    Migration {
+        version: 53,
+        // A failed cloud publish must remain visible after a daemon restart.
+        statements: r#"
+        CREATE TABLE last_publish_failure (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            generation_seq INTEGER NOT NULL CHECK(generation_seq > 0),
+            code TEXT NOT NULL CHECK(length(code) > 0),
+            at_unix INTEGER NOT NULL CHECK(at_unix >= 0),
+            used_bytes INTEGER CHECK(used_bytes IS NULL OR used_bytes >= 0),
+            quota_bytes INTEGER CHECK(quota_bytes IS NULL OR quota_bytes >= 0)
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -2280,6 +2294,15 @@ pub struct PublicationProgressRow {
     pub expires_at: u64,
     pub claimed_batches: u64,
     pub uploaded_batches: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastPublishFailureRow {
+    pub generation_seq: u64,
+    pub code: String,
+    pub at: u64,
+    pub used_bytes: Option<u64>,
+    pub quota_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4977,6 +5000,63 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    pub fn put_last_publish_failure(
+        &self,
+        failure: &LastPublishFailureRow,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO last_publish_failure(id,generation_seq,code,at_unix,used_bytes,quota_bytes)
+                 VALUES(1,?1,?2,?3,?4,?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                     generation_seq=excluded.generation_seq,
+                     code=excluded.code,
+                     at_unix=excluded.at_unix,
+                     used_bytes=excluded.used_bytes,
+                     quota_bytes=excluded.quota_bytes",
+                params![
+                    sql_u64(failure.generation_seq)?,
+                    failure.code,
+                    sql_u64(failure.at)?,
+                    failure.used_bytes.map(sql_u64).transpose()?,
+                    failure.quota_bytes.map(sql_u64).transpose()?,
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn last_publish_failure(&self) -> Result<Option<LastPublishFailureRow>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT generation_seq,code,at_unix,used_bytes,quota_bytes
+                     FROM last_publish_failure WHERE id=1",
+                    [],
+                    |row| {
+                        Ok(LastPublishFailureRow {
+                            generation_seq: row.get::<_, i64>(0)? as u64,
+                            code: row.get(1)?,
+                            at: row.get::<_, i64>(2)? as u64,
+                            used_bytes: row.get::<_, Option<i64>>(3)?.map(|value| value as u64),
+                            quota_bytes: row.get::<_, Option<i64>>(4)?.map(|value| value as u64),
+                        })
+                    },
+                )
+                .optional()
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn clear_last_publish_failure(&self) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM last_publish_failure WHERE id=1", [])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub fn put_publication_attempt(
         &self,
         attempt: &PublicationAttemptRow,
@@ -7380,6 +7460,53 @@ mod tests {
                 .staged,
             1
         );
+    }
+
+    #[test]
+    fn last_publish_failure_migrates_from_schema_52_and_survives_reopen() {
+        let dir = store_dir();
+        let descriptor = descriptor_at(&dir);
+        {
+            let previous = open_sqlite(&descriptor).unwrap();
+            previous.migrate(NS, migrations_before(53)).unwrap();
+            previous
+                .with_conn(|conn| {
+                    let version = conn.query_row(
+                        "SELECT MAX(version) FROM cortexkit_schema_version WHERE namespace=?1",
+                        params![NS],
+                        |row| row.get::<_, i64>(0),
+                    )?;
+                    assert_eq!(version, 52);
+                    let exists = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='last_publish_failure')",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                    assert!(!exists);
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let store = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(store.schema_head().unwrap(), 53);
+        let failure = LastPublishFailureRow {
+            generation_seq: 7,
+            code: "publish_storage_ceiling_exceeded".into(),
+            at: 123,
+            used_bytes: Some(456),
+            quota_bytes: Some(789),
+        };
+        store.put_last_publish_failure(&failure).unwrap();
+        assert_eq!(store.last_publish_failure().unwrap(), Some(failure.clone()));
+        drop(store);
+
+        let reopened = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(reopened.last_publish_failure().unwrap(), Some(failure));
+        reopened.clear_last_publish_failure().unwrap();
+        assert_eq!(reopened.last_publish_failure().unwrap(), None);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

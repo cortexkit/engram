@@ -7064,3 +7064,17 @@ target = "--lib"
 select = "expected"
 expect_red = ["tests::publication_progress_uses_one_select_for_many_generations"]
 expect_message = "one SELECT regardless of generation count"
+
+[[control]]
+id = "publish-failure-restart-health-cache"
+guards = "A publish refusal is loaded from the store before the first health report after restart"
+file = "engram-module/src/main.rs"
+old = "        let last_publish_failure = if startup_refresh {"
+new = "        let last_publish_failure = if false { // NON-VACUITY BREAK"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["health_detail_tests::persisted_publish_failure_survives_restart_and_suppresses_uploading"]
+expect_message = "Cloud backup paused"

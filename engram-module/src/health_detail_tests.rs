@@ -2,6 +2,84 @@ use super::*;
 
 const NOW: u64 = 2_000_000_000;
 
+fn publish_failure_store() -> (
+    crate::session::TestDirectory,
+    cortexkit_store_types::StorageDescriptor,
+    engram_store::EngramStore,
+) {
+    use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = format!(
+        "health-publish-failure-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let dir = crate::session::TestDirectory(std::env::temp_dir().join(format!("engram-{id}")));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let descriptor = StorageDescriptor {
+        module_id: id,
+        storage_namespace: "engram".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: dir.0.join("store.db").to_string_lossy().into_owned(),
+        },
+    };
+    let store = engram_store::EngramStore::open(&descriptor).unwrap();
+    (dir, descriptor, store)
+}
+
+fn state_with_store(store: engram_store::EngramStore) -> EngramState {
+    EngramState {
+        store: Some(store),
+        ..Default::default()
+    }
+}
+
+fn unpublished_generation_with_reservation(store: &engram_store::EngramStore) -> u64 {
+    let pub_id = [0x31; 16];
+    let seq = store
+        .record_generation_full(
+            store.reserve_generation().unwrap(),
+            pub_id,
+            [0x32; 32],
+            [0x33; 16],
+            0,
+            engram_store::ChunkPolicy::ContentDefined,
+            1,
+            1,
+            &[],
+            None,
+        )
+        .unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    store
+        .put_publication_reservation(&engram_store::PublicationReservationRow {
+            pub_id,
+            bytes: 1,
+            expires_at: now_ms + 60_000,
+        })
+        .unwrap();
+    store
+        .put_publication_attempt(&engram_store::PublicationAttemptRow {
+            generation_seq: seq,
+            pub_id,
+            attempt: 1,
+        })
+        .unwrap();
+    seq
+}
+
+fn refused_publish() -> Result<Option<serde_json::Value>, (String, String)> {
+    Err((
+        "publish_storage_ceiling_exceeded".into(),
+        "account quota reached".into(),
+    ))
+}
+
 fn summary(backup: &HealthSnapshot) -> String {
     health_detail(&HealthDetailSnapshot {
         backup,
@@ -288,6 +366,7 @@ fn metrics_preserve_values_removed_from_detail() {
 
 fn storage_failure() -> PublishFailure {
     PublishFailure {
+        generation_seq: 45,
         code: "publish_storage_ceiling_exceeded".into(),
         at: NOW,
         used_bytes: Some(102_700_000_000),
@@ -331,7 +410,14 @@ fn refresh_preserves_failure_until_later_publish_progress() {
     backup.publish = uploading();
     backup.last_publish_failure = Some(storage_failure());
     *state.health_cache.write().unwrap() = backup.clone();
-    install_health_refresh(&state.health_cache, backup.publish, backed_up(3600));
+    let mut refreshed = backed_up(3600);
+    refreshed.last_publish_failure = backup.last_publish_failure.clone();
+    install_health_refresh(
+        &state.health_cache,
+        backup.publish,
+        backup.last_publish_failure.clone(),
+        refreshed,
+    );
     assert!(state
         .health_cache
         .read()
@@ -352,10 +438,195 @@ fn refresh_preserves_failure_until_later_publish_progress() {
 }
 
 #[test]
+fn persisted_publish_failure_survives_restart_and_suppresses_uploading() {
+    let (_dir, descriptor, store) = publish_failure_store();
+    let generation = unpublished_generation_with_reservation(&store);
+    let before_restart = state_with_store(store);
+    before_restart.record_publish_outcome(
+        generation,
+        &refused_publish(),
+        Some((102_700_000_000, 103_100_000_000)),
+    );
+    drop(before_restart);
+
+    let reopened = engram_store::EngramStore::open(&descriptor).unwrap();
+    let after_restart = state_with_store(reopened);
+    after_restart.refresh_health_cache();
+
+    let (status, detail, metrics) = after_restart.health_report();
+    assert_eq!(status, HealthStatus::Degraded);
+    assert_eq!(
+        detail,
+        "Cloud backup paused: account storage limit reached (102.7 of 103.1 GB)."
+    );
+    assert!(!detail.contains("uploading"));
+    assert_eq!(metrics["publishing"]["state"], "in_flight");
+    assert_eq!(
+        metrics["lastPublishFailure"]["code"],
+        "publish_storage_ceiling_exceeded"
+    );
+    assert!(metrics["lastPublishFailure"]["at"].as_u64().is_some());
+    assert_eq!(
+        metrics["lastPublishFailure"]["usedBytes"],
+        json!(102_700_000_000u64)
+    );
+    assert_eq!(
+        metrics["lastPublishFailure"]["quotaBytes"],
+        json!(103_100_000_000u64)
+    );
+}
+
+#[test]
+fn successful_publish_clears_failure_across_restart() {
+    let (_dir, descriptor, store) = publish_failure_store();
+    let generation = unpublished_generation_with_reservation(&store);
+    let state = state_with_store(store);
+    state.record_publish_outcome(generation, &refused_publish(), Some((456, 789)));
+    state
+        .store
+        .as_ref()
+        .unwrap()
+        .complete_publication(generation, 1, 1, 2, [0x44; 16])
+        .unwrap();
+    state.record_publish_outcome(generation, &Ok(Some(json!({}))), None);
+    assert_eq!(
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .last_publish_failure()
+            .unwrap(),
+        None
+    );
+    drop(state);
+
+    let reopened = engram_store::EngramStore::open(&descriptor).unwrap();
+    assert_eq!(reopened.last_publish_failure().unwrap(), None);
+    let restarted = state_with_store(reopened);
+    restarted.refresh_health_cache();
+    assert!(restarted
+        .health_cache
+        .read()
+        .unwrap()
+        .last_publish_failure
+        .is_none());
+}
+
+#[test]
+fn publish_progress_events_clear_failure_durably_for_the_current_generation() {
+    let (_dir, descriptor, store) = publish_failure_store();
+    let generation = unpublished_generation_with_reservation(&store);
+    let state = state_with_store(store);
+
+    state.record_publish_outcome(generation, &refused_publish(), None);
+    state.record_publish_progress(cloud::PublishProgress::Reserved {
+        generation,
+        expires_at_ms: NOW * 1000,
+        total_batches: 3,
+    });
+    assert_eq!(
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .last_publish_failure()
+            .unwrap(),
+        None
+    );
+
+    state.record_publish_outcome(generation, &refused_publish(), None);
+    state.record_publish_progress(cloud::PublishProgress::Claimed {
+        generation: generation + 1,
+        claimed: 1,
+    });
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .last_publish_failure()
+        .unwrap()
+        .is_some());
+    state.record_publish_progress(cloud::PublishProgress::Claimed {
+        generation,
+        claimed: 1,
+    });
+    assert_eq!(
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .last_publish_failure()
+            .unwrap(),
+        None
+    );
+
+    state.record_publish_outcome(generation, &refused_publish(), None);
+    state.record_publish_progress(cloud::PublishProgress::Uploaded {
+        generation,
+        uploaded: 1,
+    });
+    assert_eq!(
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .last_publish_failure()
+            .unwrap(),
+        None
+    );
+    drop(state);
+
+    let reopened = engram_store::EngramStore::open(&descriptor).unwrap();
+    assert_eq!(reopened.last_publish_failure().unwrap(), None);
+}
+
+#[test]
+fn startup_discards_failure_for_a_published_generation() {
+    let (_dir, descriptor, store) = publish_failure_store();
+    let generation = unpublished_generation_with_reservation(&store);
+    let state = state_with_store(store);
+    state.record_publish_outcome(generation, &refused_publish(), None);
+    state
+        .store
+        .as_ref()
+        .unwrap()
+        .complete_publication(generation, 1, 1, 2, [0x44; 16])
+        .unwrap();
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .last_publish_failure()
+        .unwrap()
+        .is_some());
+    drop(state);
+
+    let reopened = engram_store::EngramStore::open(&descriptor).unwrap();
+    let restarted = state_with_store(reopened);
+    restarted.refresh_health_cache();
+    assert!(restarted
+        .health_cache
+        .read()
+        .unwrap()
+        .last_publish_failure
+        .is_none());
+    assert_eq!(
+        restarted
+            .store
+            .as_ref()
+            .unwrap()
+            .last_publish_failure()
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
 fn unknown_publish_failures_do_not_expose_internal_codes() {
     let mut backup = backed_up(3600);
     backup.publish = uploading();
     backup.last_publish_failure = Some(PublishFailure {
+        generation_seq: 45,
         code: "publish_new_internal_code".into(),
         at: NOW,
         used_bytes: None,

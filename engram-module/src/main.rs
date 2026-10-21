@@ -1262,9 +1262,11 @@ struct PublishHealth {
     reservation_expires_at_ms: Option<u64>,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PublishFailure {
+    #[serde(skip)]
+    generation_seq: u64,
     code: String,
     /// Unix seconds when the attempt returned a failure.
     at: u64,
@@ -3855,52 +3857,143 @@ impl EngramState {
         (status, detail, metrics)
     }
 
-    /// Fold one durable publish transition into the health snapshot. This
-    /// is the publish loop's only window into the health lane: it runs on
-    /// the publish thread after the corresponding store write, so the probe
-    /// path still performs no I/O and the numbers it reports can never run
-    /// ahead of the durable rows a reader might cross-check.
+    /// Fold one durable publish transition into the health snapshot. The publish
+    /// loop calls this after its store write, so the probe stays free of I/O and
+    /// reported progress never runs ahead of the persisted rows.
     fn record_publish_progress(&self, event: cloud::PublishProgress) {
         use cloud::PublishProgress as P;
-        let Ok(mut snap) = self.health_cache.write() else {
+        let mut clear_failure = false;
+        {
+            let Ok(mut snap) = self.health_cache.write() else {
+                return;
+            };
+            match event {
+                // A fresh reservation (initial, replayed, or rotated) restarts
+                // the batch counters; the loop re-emits every already-durable
+                // batch as it walks, so the prefix counts rebuild immediately.
+                P::Reserved {
+                    generation,
+                    expires_at_ms,
+                    total_batches,
+                } => {
+                    clear_failure = true;
+                    snap.last_publish_failure = None;
+                    snap.publish = PublishHealth {
+                        in_flight: true,
+                        generation: Some(generation),
+                        claimed_batches: 0,
+                        uploaded_batches: 0,
+                        total_batches: Some(total_batches),
+                        reservation_expires_at_ms: Some(expires_at_ms),
+                    };
+                }
+                // Events from a superseded publication (an older generation
+                // resumed late) must not scribble over the current one.
+                P::Claimed {
+                    generation,
+                    claimed,
+                } if snap.publish.generation == Some(generation) => {
+                    clear_failure = true;
+                    snap.last_publish_failure = None;
+                    snap.publish.claimed_batches = claimed;
+                }
+                P::Uploaded {
+                    generation,
+                    uploaded,
+                } if snap.publish.generation == Some(generation) => {
+                    clear_failure = true;
+                    snap.last_publish_failure = None;
+                    snap.publish.uploaded_batches = uploaded;
+                }
+                _ => {}
+            }
+        }
+        if clear_failure {
+            self.persist_last_publish_failure(None);
+        }
+    }
+
+    fn persist_last_publish_failure(&self, failure: Option<&PublishFailure>) {
+        let Some(store) = self.store.as_ref() else {
             return;
         };
-        match event {
-            // A fresh reservation (initial, replayed, or rotated) restarts
-            // the batch counters; the loop re-emits every already-durable
-            // batch as it walks, so the prefix counts rebuild immediately.
-            P::Reserved {
-                generation,
-                expires_at_ms,
-                total_batches,
-            } => {
-                snap.last_publish_failure = None;
-                snap.publish = PublishHealth {
-                    in_flight: true,
-                    generation: Some(generation),
-                    claimed_batches: 0,
-                    uploaded_batches: 0,
-                    total_batches: Some(total_batches),
-                    reservation_expires_at_ms: Some(expires_at_ms),
-                };
+        let result = match failure {
+            Some(failure) => store.put_last_publish_failure(&engram_store::LastPublishFailureRow {
+                generation_seq: failure.generation_seq,
+                code: failure.code.clone(),
+                at: failure.at,
+                used_bytes: failure.used_bytes,
+                quota_bytes: failure.quota_bytes,
+            }),
+            None => store.clear_last_publish_failure(),
+        };
+        if let Err(error) = result {
+            eprintln!("engram: could not persist last publish failure: {error}");
+        }
+    }
+
+    fn update_last_publish_failure(&self, failure: Option<PublishFailure>) {
+        if let Ok(mut snap) = self.health_cache.write() {
+            snap.last_publish_failure = failure.clone();
+        }
+        self.persist_last_publish_failure(failure.as_ref());
+    }
+
+    fn load_last_publish_failure(&self) -> Option<PublishFailure> {
+        let store = self.store.as_ref()?;
+        let failure = match store.last_publish_failure() {
+            Ok(Some(failure)) => failure,
+            Ok(None) => return None,
+            Err(error) => {
+                eprintln!("engram: startup could not read last publish failure: {error}");
+                return None;
             }
-            // Events from a superseded publication (an older generation
-            // resumed late) must not scribble over the current one.
-            P::Claimed {
-                generation,
-                claimed,
-            } if snap.publish.generation == Some(generation) => {
-                snap.last_publish_failure = None;
-                snap.publish.claimed_batches = claimed;
+        };
+        match store.unpublished_generation(Some(failure.generation_seq)) {
+            Ok(Some(_)) => Some(PublishFailure {
+                generation_seq: failure.generation_seq,
+                code: failure.code,
+                at: failure.at,
+                used_bytes: failure.used_bytes,
+                quota_bytes: failure.quota_bytes,
+            }),
+            Ok(None) => {
+                if let Err(error) = store.clear_last_publish_failure() {
+                    eprintln!("engram: could not clear obsolete last publish failure: {error}");
+                }
+                None
             }
-            P::Uploaded {
-                generation,
-                uploaded,
-            } if snap.publish.generation == Some(generation) => {
-                snap.last_publish_failure = None;
-                snap.publish.uploaded_batches = uploaded;
+            Err(error) => {
+                eprintln!("engram: startup could not validate last publish failure: {error}");
+                Some(PublishFailure {
+                    generation_seq: failure.generation_seq,
+                    code: failure.code,
+                    at: failure.at,
+                    used_bytes: failure.used_bytes,
+                    quota_bytes: failure.quota_bytes,
+                })
             }
-            _ => {}
+        }
+    }
+
+    fn record_publish_outcome(
+        &self,
+        generation_seq: u64,
+        result: &Result<Option<serde_json::Value>, (String, String)>,
+        quota: Option<(u64, u64)>,
+    ) {
+        match result {
+            Err(error) => {
+                self.update_last_publish_failure(Some(PublishFailure {
+                    generation_seq,
+                    code: publish_phase_error(error.clone()).0,
+                    at: unix_now_secs().max(0) as u64,
+                    used_bytes: quota.map(|(used, _)| used),
+                    quota_bytes: quota.map(|(_, quota)| quota),
+                }));
+            }
+            Ok(Some(_)) => self.update_last_publish_failure(None),
+            Ok(None) => {}
         }
     }
 
@@ -3980,10 +4073,16 @@ impl EngramState {
     /// (or orphaned) across a process restart: the rows survive, so the
     /// derivation does.
     fn refresh_health_cache(&self) {
-        let prior_publish = self
+        let (prior_publish, prior_publish_failure, startup_refresh) = self
             .health_cache
             .read()
-            .map(|cache| cache.publish)
+            .map(|cache| {
+                (
+                    cache.publish,
+                    cache.last_publish_failure.clone(),
+                    cache.computed_at.is_none(),
+                )
+            })
             .unwrap_or_default();
         let (enrolled, keystore_error) = match self.enrollment_checked() {
             Ok(enrollment) => (enrollment.is_some(), None),
@@ -4163,6 +4262,11 @@ impl EngramState {
                         .unwrap_or_default()
                 }
             };
+        let last_publish_failure = if startup_refresh {
+            self.load_last_publish_failure()
+        } else {
+            prior_publish_failure.clone()
+        };
         let snapshot = HealthSnapshot {
             last_journal,
             session_history_errors: self.session_history_errors(),
@@ -4182,14 +4286,19 @@ impl EngramState {
             capture_outcome_code,
             computed_at: Some(std::time::Instant::now()),
             publish,
-            last_publish_failure: None,
+            last_publish_failure,
             last_verify,
             last_verify_run,
             descriptor_rejections,
             absent_sources,
             refused_exclusions,
         };
-        install_health_refresh(&self.health_cache, prior_publish, snapshot);
+        install_health_refresh(
+            &self.health_cache,
+            prior_publish,
+            prior_publish_failure,
+            snapshot,
+        );
     }
 
     fn resume_generation_journal(
@@ -15109,20 +15218,7 @@ impl EngramState {
     ) -> Result<Option<serde_json::Value>, (String, String)> {
         let mut quota = None;
         let result = self.publish_generation_inner(params, generation, &mut quota);
-        if let Ok(mut snap) = self.health_cache.write() {
-            match &result {
-                Err(error) => {
-                    snap.last_publish_failure = Some(PublishFailure {
-                        code: publish_phase_error(error.clone()).0,
-                        at: unix_now_secs().max(0) as u64,
-                        used_bytes: quota.map(|(used, _)| used),
-                        quota_bytes: quota.map(|(_, quota)| quota),
-                    });
-                }
-                Ok(Some(_)) => snap.last_publish_failure = None,
-                Ok(None) => {}
-            }
-        }
+        self.record_publish_outcome(generation.device_seq, &result, quota);
         result
     }
 
@@ -19651,6 +19747,7 @@ fn manifest_seal_refusal(error: engram_core::envelope::EnvelopeError) -> (String
 fn install_health_refresh(
     cache: &std::sync::RwLock<HealthSnapshot>,
     prior_publish: PublishHealth,
+    prior_publish_failure: Option<PublishFailure>,
     mut snapshot: HealthSnapshot,
 ) {
     if let Ok(mut guard) = cache.write() {
@@ -19659,7 +19756,9 @@ fn install_health_refresh(
         if guard.publish != prior_publish {
             snapshot.publish = guard.publish;
         }
-        snapshot.last_publish_failure = guard.last_publish_failure.clone();
+        if guard.last_publish_failure != prior_publish_failure {
+            snapshot.last_publish_failure = guard.last_publish_failure.clone();
+        }
         snapshot
             .session_history_errors
             .extend(guard.session_history_errors.clone());
@@ -39502,6 +39601,7 @@ mod health_refresh_race_tests {
         install_health_refresh(
             &cache,
             old,
+            None,
             HealthSnapshot {
                 publish: old,
                 ..Default::default()
