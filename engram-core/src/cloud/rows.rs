@@ -4507,11 +4507,11 @@ mod session_settle_tests {
         }
     }
 
-    /// The T0/T1 sequence: a committed head names an uploaded, still-claimed
-    /// object, and the same holder's next head drops it before the first
-    /// head's settlement lands. Readers of the first head may still fetch the
-    /// object, so once its claim lapses it waits out the grace. A claim no
-    /// head ever named is still taken as soon as its claim has expired.
+    /// A holder commits a head naming an uploaded, still-claimed object, then
+    /// a newer head that drops it before the first head's settlement lands.
+    /// Readers of the first head may still fetch the object, so once its
+    /// claim lapses it waits out the grace. A claim no head ever named is
+    /// still taken as soon as its claim has expired.
     #[test]
     fn a_claim_only_a_superseded_head_named_waits_out_grace() {
         let mut rows = account();

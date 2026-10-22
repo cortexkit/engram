@@ -537,9 +537,9 @@ fn reclamation_row(
         .ok_or_else(|| format!("object {} has no row", hex(&id)))
 }
 
-/// The T0/T1 sequence. A holder commits head 1 naming an uploaded, still
-/// claimed tail, then head 2 that drops it, while head 1's settlement is
-/// still queued in the session object's outbox. Head 2's promotion replaces
+/// A holder commits head 1 naming an uploaded, still claimed tail, then head
+/// 2 that drops it, while head 1's settlement is still queued in the session
+/// object's outbox. Head 2's promotion replaces
 /// head 1's settlement hold, so nothing holds the tail any more, and once its
 /// claim expires the account alarm's sweep makes it `DeletePending`. A reader
 /// that fetched head 1 just before head 2 committed may still fetch the tail,
