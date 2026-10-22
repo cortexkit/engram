@@ -3488,6 +3488,75 @@ select = "expected"
 expect_red = ["session_door::tests::byte_ranges_ignore_record_boundaries_and_other_principals"]
 
 [[control]]
+id = "session-door-admit-skips-upload-lane"
+guards = "A door admit on an active lease never waits for a writer pass holding the session's upload lane"
+file = "engram-module/src/session_door.rs"
+old = "let fence = state.session_handoff_fence_for(session_ref);"
+new = "let upload = state.session_lane_for(session_ref); let _held = upload.lock().unwrap(); let fence = state.session_handoff_fence_for(session_ref); // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::admit_does_not_wait_for_a_writer_pass_holding_the_upload_lane"]
+expect_message = "an admit on an active lease waited for the upload lane"
+
+[[control]]
+id = "session-door-offsets-skips-upload-lane"
+guards = "Door session.offsets answers from local reads without waiting for a writer pass"
+file = "engram-module/src/session_door.rs"
+old = '"session.offsets" => offsets(state, session_ref, stream),'
+new = '"session.offsets" => { let upload = state.session_lane_for(session_ref); let _held = upload.lock().unwrap(); offsets(state, session_ref, stream) } // NON-VACUITY BREAK'
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::offsets_answer_while_a_writer_pass_holds_the_upload_lane"]
+expect_message = "session.offsets waited for the upload lane"
+
+[[control]]
+id = "session-door-append-requires-writable-lease"
+guards = "The door append checks for an Active or Uncertain lease inside its own transaction"
+file = "engram-store/src/lib.rs"
+old = "if !matches!(lease, Some(LeaseState::Active | LeaseState::Uncertain)) {"
+new = "if false && !matches!(lease, Some(LeaseState::Active | LeaseState::Uncertain)) { // NON-VACUITY BREAK"
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::door_append_admits_only_a_writable_lease_in_its_transaction"]
+
+[[control]]
+id = "session-handoff-fence-held-by-handoff"
+guards = "An operator handoff holds the session's handoff fence from its final WAL read through its lease release"
+file = "engram-module/src/main.rs"
+old = "let fence = self.session_handoff_fence_for(session_ref);"
+new = "let fence = std::sync::Arc::new(std::sync::Mutex::new(())); // NON-VACUITY BREAK"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::door_admit_racing_a_session_handoff_is_covered_or_refused_real_worker"]
+expect_message = "an acknowledged admit was left out of the released head"
+
+[[control]]
+id = "session-handoff-fence-held-by-admit"
+guards = "A door admit appends only while holding the session's handoff fence"
+file = "engram-module/src/session_door.rs"
+old = "let fence = state.session_handoff_fence_for(session_ref);"
+new = "let fence = std::sync::Arc::new(std::sync::Mutex::new(())); // NON-VACUITY BREAK"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::door_admit_racing_a_session_handoff_is_covered_or_refused_real_worker"]
+expect_message = "an acknowledged admit was left out of the released head"
+
+[[control]]
 id = "session-operator-reserved-label-refused"
 guards = "The operator route cannot append to principal-named participant streams"
 file = "engram-module/src/main.rs"

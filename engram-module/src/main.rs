@@ -2734,7 +2734,36 @@ struct EngramState {
     /// instead of being discovered by a waiting client. Microsecond
     /// lock discipline: insert/remove/scan only, never held across work.
     in_flight_ops: std::sync::Mutex<std::collections::HashMap<u64, (String, std::time::Instant)>>,
+    /// Per-session upload lane (`session_lane_for`). It serializes the
+    /// session's cloud-facing work: writer passes (the scheduler, door
+    /// `session.cover`, cut coverage), lease drivers that acquire, recover,
+    /// verify or release (operator `session.*` mutations, the door admit's
+    /// slow acquire path, cut handoff and takeover), and takeover
+    /// verification's import of cloud records. Holders keep it across network
+    /// I/O, often for longer than a minute while a writer uploads.
+    ///
+    /// A door `session.admit` on an `Active` or `Uncertain` lease does not
+    /// take it, and `session.offsets` never does. Admission is local work:
+    /// the cut fence, the stream offset and the writable lease state are all
+    /// checked inside the store transaction that appends
+    /// (`append_session_door_record`). A writer pass that is mid-upload
+    /// therefore never delays an admit. The writer cannot miss or repeat
+    /// records appended under it, because it uploads and folds only through
+    /// the WAL watermark it read at its barrier; later records get higher
+    /// sequence numbers and go in the next pass.
     session_lane: std::sync::Mutex<std::collections::HashMap<[u8; 16], Arc<std::sync::Mutex<()>>>>,
+    /// Per-session handoff fence (`session_handoff_fence_for`). Its single
+    /// purpose is to keep door admits out of a handoff's final window: from
+    /// the handoff's last read of the local WAL end, which it compares with
+    /// the cloud token's coverage, until its lease release has persisted
+    /// `Handoff`. On a first handoff attempt the lease is still `Active`
+    /// during that window, so the store's transaction check alone would
+    /// accept an admit that the released head never covers. (A retried
+    /// handoff already starts in `Handoff` or `Ambiguous`, which the store
+    /// refuses.) A door admit holds it only for its local checks and append.
+    /// See `session_handoff_in_store` for how long a handoff can hold it.
+    session_handoff_fence:
+        std::sync::Mutex<std::collections::HashMap<[u8; 16], Arc<std::sync::Mutex<()>>>>,
     agent_sync_chain: agent_sync::ChainCache,
     agent_records: agent_sync::LocalRecords,
     agent_routes: std::sync::Mutex<std::collections::HashMap<u16, agent_sync::Binding>>,
@@ -2769,6 +2798,7 @@ impl Default for EngramState {
             consecutive_stale_dedup_self_heals: std::sync::atomic::AtomicU32::new(0),
             in_flight_ops: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_lane: Default::default(),
+            session_handoff_fence: Default::default(),
             agent_sync_chain: Default::default(),
             agent_records: Default::default(),
             agent_routes: Default::default(),
@@ -8679,12 +8709,42 @@ impl EngramState {
         // Recheck coverage even on release retries. An earlier compaction
         // snapshot does not prove that subsequently admitted records reached
         // the cloud; releasing without them would abandon local data.
+        //
+        // Door admits do not take the upload lane this handoff holds, so a
+        // record can still be admitted while the final fold uploads. Read the
+        // cloud token's coverage first, without the fence: its last_seq only
+        // grows, so an earlier read is the conservative one. Then take the
+        // handoff fence, read the local WAL end and release while holding it,
+        // so no admit lands between that read and the persisted Handoff state
+        // (the store refuses admits once the lease is Handoff). A record that
+        // was admitted before the read and is not covered makes this handoff
+        // refuse with handoff_not_covered; the lease stays Active and the
+        // writer uploads that record, so nothing is stranded.
+        //
+        // While this handoff holds the fence, a door admit for this session
+        // waits for one `driver.release()` call. From `Active` that is a lease
+        // read, the release request (its attempts and readback share a
+        // 30-second budget, see `session_lease_mutation` in cloud.rs), and
+        // after a failed send one more lease read; a retry from `Handoff` or
+        // `Ambiguous` adds one reconciling lease read first. Each of those
+        // requests carries the cloud client's request timeout, so the wait is
+        // bounded by that one release step.
+        // No upload or coverage pass runs while the fence is held.
+        let covered_seq = read_session_token_fields(&target, &ks, session_ref)
+            .ok()
+            .map(|(_, last_seq)| last_seq);
+        let fence = self.session_handoff_fence_for(session_ref);
+        let _fence = fence.lock().unwrap_or_else(|error| {
+            eprintln!("engram: recovering poisoned session handoff fence");
+            fence.clear_poison();
+            error.into_inner()
+        });
         let local_end = store
             .session_wal_watermark(session_ref)
             .map_err(store_error)?;
-        if !read_session_token_fields(&target, &ks, session_ref)
-            .is_ok_and(|(_, last_seq)| last_seq >= local_end)
-        {
+        #[cfg(test)]
+        handoff_fence_test_point();
+        if !covered_seq.is_some_and(|last_seq| last_seq >= local_end) {
             return Err((
                 "handoff_not_covered".into(),
                 "cloud token does not cover locally admitted records".into(),
@@ -9430,6 +9490,21 @@ impl EngramState {
             error.into_inner()
         });
         Arc::clone(lanes.entry(session_ref).or_default())
+    }
+
+    /// The session's handoff fence; see the `session_handoff_fence` field for
+    /// the window it protects. Lock order: a caller that also holds the
+    /// session's upload lane takes that lane first.
+    pub(crate) fn session_handoff_fence_for(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Arc<std::sync::Mutex<()>> {
+        let mut fences = self.session_handoff_fence.lock().unwrap_or_else(|error| {
+            eprintln!("engram: recovering poisoned session handoff fence registry");
+            self.session_handoff_fence.clear_poison();
+            error.into_inner()
+        });
+        Arc::clone(fences.entry(session_ref).or_default())
     }
 
     fn session_writer_scheduler_tick(
@@ -11227,6 +11302,22 @@ fn writer_fold_crash_point(point: &str) -> Result<(), (String, String)> {
     }
     let _ = point;
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs on the handoff's thread inside `session_handoff_in_store`, after
+    /// it has read the local WAL end under the handoff fence and before it
+    /// compares that end with cloud coverage and releases the lease.
+    static HANDOFF_FENCE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn handoff_fence_test_point() {
+    if let Some(hook) = HANDOFF_FENCE_TEST_HOOK.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
 }
 const CLAIM_REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000;
 const CLAIM_LIFETIME_MS: u64 = 10 * 60 * 1000;
@@ -17753,6 +17844,7 @@ where
         capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
         session_lane: Default::default(),
+        session_handoff_fence: Default::default(),
         agent_sync_chain: Default::default(),
         agent_records: Default::default(),
         agent_routes: Default::default(),
@@ -30843,6 +30935,7 @@ mod tests {
                 capture_failure_gate: Default::default(),
                 in_flight_ops: Default::default(),
                 session_lane: Default::default(),
+                session_handoff_fence: Default::default(),
                 agent_sync_chain: Default::default(),
                 agent_records: Default::default(),
                 agent_routes: Default::default(),
@@ -35147,6 +35240,219 @@ mod tests {
                 .1,
             2
         );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Door `session.offsets` as the `reserved:mc` participant.
+    fn door_offsets(
+        state: &EngramState,
+        session_ref: [u8; 16],
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        session_door::execute(
+            state,
+            "reserved:mc",
+            "session.offsets",
+            &json!({"sessionRef": hex16(&session_ref)}),
+        )
+    }
+
+    /// The scheduler's writer pass holds the session's upload lane for its
+    /// whole cloud upload. A door admit and a door offsets read for the same
+    /// session must answer while that upload is stalled, and the records
+    /// admitted meanwhile must reach the cloud on a later pass with no gap or
+    /// duplicate in the uploaded stream.
+    #[test]
+    fn door_admit_answers_during_a_scheduler_upload_and_a_later_pass_uploads_it_real_worker() {
+        use engram_worker_harness::proxy::RecordingProxy;
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"session-fix-0005";
+        let Some((worker, path, state, target, params)) = session_fix_worker(marker) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, marker);
+        session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+        door_admit(&state, marker, 0, b"aa").unwrap();
+        // Stall the first object PUT, which is the writer's tail upload, until
+        // the test lets it continue. The proxy holds every other request
+        // behind it too, so the whole pass waits inside its cloud I/O.
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        let (reached_tx, reached) = std::sync::mpsc::channel::<()>();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let mut gate = Some((reached_tx, release_rx));
+        proxy.set_fault(Some(Box::new(move |request| {
+            if request.method == "PUT" {
+                if let Some((reached, release)) = gate.take() {
+                    let _ = reached.send(());
+                    let _ = release.recv_timeout(std::time::Duration::from_secs(120));
+                }
+            }
+            None
+        })));
+        let slow = cloud::CloudTarget::new(
+            proxy.url(),
+            params["accountJwt"].as_str().unwrap().to_owned(),
+            None,
+        );
+        let (during, stalled_pass_last_seq) = std::thread::scope(|scope| {
+            let state = &state;
+            let writer = scope.spawn(move || {
+                state.session_writer_scheduler_tick(&slow, &mut SessionWriterScheduler::default())
+            });
+            reached
+                .recv_timeout(std::time::Duration::from_secs(120))
+                .expect("the scheduler's writer pass must reach its tail upload");
+            let (done, answered) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let first = door_admit(state, marker, 2, b"bb");
+                let second = door_admit(state, marker, 4, b"cc");
+                let offsets = door_offsets(state, marker);
+                let _ = done.send((first, second, offsets));
+            });
+            // Let the stalled upload continue before asserting, so a failure
+            // does not leave the writer thread blocked.
+            let during = answered.recv_timeout(std::time::Duration::from_secs(20));
+            let _ = release.send(());
+            writer.join().unwrap();
+            let token_last_seq =
+                read_session_token_fields(&target, &state.enrollment().unwrap(), marker)
+                    .unwrap()
+                    .1;
+            (during, token_last_seq)
+        });
+        let (first, second, offsets) =
+            during.expect("door admit or offsets waited behind the writer's upload");
+        assert_eq!(first.unwrap()["durableOffset"], 4);
+        assert_eq!(second.unwrap()["durableOffset"], 6);
+        assert_eq!(offsets.unwrap()["durableOffset"], 6);
+        assert_eq!(
+            stalled_pass_last_seq, 1,
+            "the stalled pass uploads only through the WAL end it read before uploading"
+        );
+        drop(proxy);
+        // Later writer passes run against the Worker directly. A fold
+        // publication awaiting settlement can make a pass upload nothing, so
+        // allow a few passes.
+        let ks = state.enrollment().unwrap();
+        let mut offsets = json!(null);
+        for _ in 0..8 {
+            let _ = state.drive_session_writer(&target, &ks, marker, false);
+            offsets = door_offsets(&state, marker).unwrap();
+            if offsets["cloudOffset"] == 6 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        assert_eq!(offsets, json!({"durableOffset": 6, "cloudOffset": 6}));
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(store.session_wal_watermark(marker).unwrap(), 3);
+        assert_eq!(
+            read_session_token_fields(&target, &state.enrollment().unwrap(), marker)
+                .unwrap()
+                .1,
+            3
+        );
+        let mut read_params = params.clone();
+        read_params["stream"] = json!("reserved:mc");
+        let records = state.session_read(&read_params).unwrap()["records"].clone();
+        assert_eq!(
+            records,
+            json!([
+                {"stream": "reserved:mc", "offset": 0, "walBytes": hex_bytes(b"aa")},
+                {"stream": "reserved:mc", "offset": 2, "walBytes": hex_bytes(b"bb")},
+                {"stream": "reserved:mc", "offset": 4, "walBytes": hex_bytes(b"cc")},
+            ]),
+            "the cloud stream holds each admitted record once, in order"
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// A door admit that races an operator session.handoff must never be
+    /// acknowledged and then left out of the released head. The handoff reads
+    /// the local WAL end under the handoff fence and releases while holding
+    /// it; the hook pauses the handoff exactly there and an admit arrives.
+    /// The admit waits on the fence (at most for the handoff's one lease
+    /// release step; see `session_handoff_in_store` for that bound), then
+    /// finds the lease no longer writable and is refused. Without the fence
+    /// it would land inside the window and be stranded.
+    #[test]
+    fn door_admit_racing_a_session_handoff_is_covered_or_refused_real_worker() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"session-fix-0006";
+        let Some((_worker, path, state, target, params)) = session_fix_worker(marker) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, marker);
+        session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+        door_admit(&state, marker, 0, b"aa").unwrap();
+        state
+            .drive_session_writer(&target, &state.enrollment().unwrap(), marker, true)
+            .unwrap()
+            .require_upload()
+            .unwrap();
+        let (at_window_tx, at_window) = std::sync::mpsc::channel::<()>();
+        let (resume, resume_rx) = std::sync::mpsc::channel::<()>();
+        let (handed, early, admitted) = std::thread::scope(|scope| {
+            let state = &state;
+            let params = &params;
+            let handoff = scope.spawn(move || {
+                HANDOFF_FENCE_TEST_HOOK.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        let _ = at_window_tx.send(());
+                        let _ = resume_rx.recv_timeout(std::time::Duration::from_secs(120));
+                    }))
+                });
+                session_mutation(state, SESSION_HANDOFF_OP, params)
+            });
+            at_window
+                .recv_timeout(std::time::Duration::from_secs(120))
+                .expect("the handoff must reach its final local WAL read");
+            let (done, answered) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let _ = done.send(door_admit(state, marker, 2, b"bb"));
+            });
+            let early = answered
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .ok();
+            let _ = resume.send(());
+            let handed = handoff.join().unwrap();
+            let admitted = match early.clone() {
+                Some(admitted) => admitted,
+                None => answered
+                    .recv_timeout(std::time::Duration::from_secs(120))
+                    .expect("the admit must answer once the handoff has released"),
+            };
+            (handed, early, admitted)
+        });
+        let token_last_seq =
+            read_session_token_fields(&target, &state.enrollment().unwrap(), marker)
+                .unwrap()
+                .1;
+        let wal_end = state
+            .store
+            .as_ref()
+            .unwrap()
+            .session_wal_watermark(marker)
+            .unwrap();
+        assert!(
+            !(admitted.is_ok() && handed.is_ok() && token_last_seq < wal_end),
+            "an acknowledged admit was left out of the released head: admit {admitted:?}, handoff {handed:?}, token last_seq {token_last_seq}, local WAL end {wal_end}"
+        );
+        assert!(
+            early.is_none(),
+            "the admit landed inside the handoff's final window: {early:?}"
+        );
+        assert_eq!(handed.unwrap()["leaseState"], "inactive");
+        assert!(admitted.is_err(), "{admitted:?}");
+        assert_eq!(wal_end, 1);
+        assert_eq!(token_last_seq, 1);
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }

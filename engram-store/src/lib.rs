@@ -1327,7 +1327,14 @@ impl CutOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoorAppend {
     Record(SessionRecordAppend),
-    Fenced { cut_id: [u8; 16], handed_off: bool },
+    Fenced {
+        cut_id: [u8; 16],
+        handed_off: bool,
+    },
+    /// The session's lease row, read in the append transaction, is not
+    /// `Active` or `Uncertain`; `None` means the session has no lease row.
+    /// Nothing was appended.
+    LeaseNotWritable(Option<LeaseState>),
 }
 
 fn append_record_conn(
@@ -4366,10 +4373,17 @@ impl EngramStore {
         })
     }
 
-    /// Check whether a cut or earlier handoff blocks writes, and append the WAL
-    /// record with its index and stream end updates in one transaction. Cut
-    /// sealing cannot interleave these steps, so an append cannot slip past the
-    /// end fixed by a cut.
+    /// Check whether a cut or earlier handoff blocks writes and whether the
+    /// session's lease is writable, and append the WAL record with its index
+    /// and stream end updates in one transaction. Cut sealing cannot interleave
+    /// these steps, so an append cannot slip past the end fixed by a cut.
+    ///
+    /// Only an `Active` or `Uncertain` lease admits a record. The door appends
+    /// without the per-session upload lane, so this in-transaction check is
+    /// what keeps an admit out of lease transitions made by other lane
+    /// holders: takeover verification imports cloud records only while the
+    /// lease is `TakeoverVerify`, and a handoff persists `Handoff` before its
+    /// release request.
     pub fn append_session_door_record(
         &self,
         session_ref: [u8; 16],
@@ -4387,6 +4401,21 @@ impl EngramStore {
         self.with_conn_fenced(|conn| {
             if let Some((cut_id, handed_off)) = cut_fence(conn, session_ref)? {
                 return Ok(DoorAppend::Fenced { cut_id, handed_off });
+            }
+            let lease = conn
+                .query_row(
+                    "SELECT state FROM lease_state WHERE session_ref=?1",
+                    params![session_ref],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .map(|state| {
+                    LeaseState::parse(&state)
+                        .ok_or_else(|| index_error(&format!("unknown lease state {state}")))
+                })
+                .transpose()?;
+            if !matches!(lease, Some(LeaseState::Active | LeaseState::Uncertain)) {
+                return Ok(DoorAppend::LeaseNotWritable(lease));
             }
             append_record_conn(
                 conn,
@@ -6524,6 +6553,23 @@ mod tests {
             digest: one_pass_sha256(b"abc"),
         }
     }
+    /// Record the session's lease in `state`, the lease column the door
+    /// append reads inside its transaction.
+    fn lease_in(s: &EngramStore, session: [u8; 16], state: LeaseState) {
+        s.put_lease_state(&LeaseRow {
+            session_ref: session,
+            state,
+            classification_term: Some(1),
+            classification_token_hash: Some([0; 32]),
+            classification_cloud_durable: Some(false),
+            last_token_hash: None,
+            acquire_id: None,
+            pub_ok: LeasePubOk::Ok,
+            renewal_deadline_unix_ms: None,
+            ack_through_seq: 0,
+        })
+        .unwrap();
+    }
     fn cut_row(outcome: CutOutcome) -> CutRow {
         let CutOutcome::Row(row) = outcome else {
             panic!("expected cut row: {outcome:?}")
@@ -6655,6 +6701,7 @@ mod tests {
         }
         let (dir, s) = store();
         let item = cut_fixture(&s, [1; 16]);
+        lease_in(&s, [1; 16], LeaseState::Active);
         assert!(matches!(
             s.append_session_door_record([1; 16], "reserved:mc", 3, 1, esr("reserved:mc", b"d"))
                 .unwrap(),
@@ -6668,6 +6715,66 @@ mod tests {
         let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
         assert_eq!(s.session_stream_offsets([1; 16]).unwrap()["reserved:mc"], 4);
         assert!(s.session_cut([9; 16]).unwrap().is_none());
+    }
+
+    #[test]
+    fn door_append_admits_only_a_writable_lease_in_its_transaction() {
+        let (dir, s) = store();
+        let session = [3; 16];
+        let append = |from: u64| {
+            s.append_session_door_record(session, "reserved:mc", from, 1, esr("reserved:mc", b"d"))
+                .unwrap()
+        };
+        assert_eq!(append(0), DoorAppend::LeaseNotWritable(None));
+        for state in [
+            LeaseState::Inactive,
+            LeaseState::LocalOnly,
+            LeaseState::Handoff,
+            LeaseState::TakeoverVerify,
+            LeaseState::Ambiguous,
+            LeaseState::AcquireAmbiguous,
+            LeaseState::Parked,
+            LeaseState::Forked,
+        ] {
+            lease_in(&s, session, state);
+            assert_eq!(append(0), DoorAppend::LeaseNotWritable(Some(state)));
+        }
+        assert_eq!(s.session_wal_watermark(session).unwrap(), 0);
+        assert!(s.session_stream_offsets(session).unwrap().is_empty());
+        // The door checks the lease before it calls the store. A lease that
+        // moves to takeover verification after that check, here inside the
+        // pre-transaction hook, must still refuse the append.
+        lease_in(&s, session, LeaseState::Active);
+        let s = std::sync::Arc::new(s);
+        let flipping = std::sync::Arc::clone(&s);
+        CUT_ADMISSION_INTERLEAVE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                lease_in(&flipping, session, LeaseState::TakeoverVerify)
+            }))
+        });
+        assert_eq!(
+            s.append_session_door_record(session, "reserved:mc", 0, 1, esr("reserved:mc", b"d"))
+                .unwrap(),
+            DoorAppend::LeaseNotWritable(Some(LeaseState::TakeoverVerify))
+        );
+        assert_eq!(s.session_wal_watermark(session).unwrap(), 0);
+        for (from, state) in [(0, LeaseState::Active), (1, LeaseState::Uncertain)] {
+            lease_in(&s, session, state);
+            assert!(matches!(
+                s.append_session_door_record(
+                    session,
+                    "reserved:mc",
+                    from,
+                    1,
+                    esr("reserved:mc", b"d")
+                )
+                .unwrap(),
+                DoorAppend::Record(SessionRecordAppend::Appended { .. })
+            ));
+        }
+        assert_eq!(s.session_wal_watermark(session).unwrap(), 2);
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -7027,6 +7134,7 @@ mod tests {
         assert_eq!(s.session_cut_fence([2; 16]).unwrap(), None);
         // The stream starts again at offset 0 and is indexed afresh, so the
         // same cut id seals as a new cut rather than answering id_reused.
+        lease_in(&s, [1; 16], LeaseState::Active);
         assert_eq!(
             s.append_session_door_record([1; 16], "reserved:mc", 0, 3, esr("reserved:mc", b"abc"))
                 .unwrap(),
@@ -7074,6 +7182,7 @@ mod tests {
             assert_eq!(after[table], before[table], "{table} is local data");
         }
         assert_eq!(s.session_cut_fence([1; 16]).unwrap(), None);
+        lease_in(&s, [1; 16], LeaseState::Active);
         assert_eq!(
             s.append_session_door_record([1; 16], "reserved:mc", 3, 1, esr("reserved:mc", b"d"))
                 .unwrap(),

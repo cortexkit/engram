@@ -350,6 +350,40 @@ The independent stored-record ceiling remains 3 MiB including engram's framing
 refused `offset_mismatch` with the current end as `expectedOffset`, and nothing
 is appended.
 
+Admission is local work. On an `Active` or `Uncertain` lease an admit never
+waits for the session's writer: a writer pass, including one uploading tens of
+megabytes for the same session, holds the per-session upload lane, and the
+admit does not take that lane. The cut fence, the `fromOffset` check and the
+writable lease state are checked in the same store transaction that appends
+the record, so an admit refused by any of them appends nothing. The writer
+uploads and folds only through the WAL end it read before it started
+uploading; a record admitted during an upload is left for the next pass, which
+uploads it once and in order. Only an admit whose lease must first be acquired
+or resumed from the cloud (`Inactive`, `LocalOnly`, `AcquireAmbiguous`) takes
+the upload lane, since that is cloud work on the lease. An operator
+`session.handoff` holds a per-session handoff fence from its last read of the
+local WAL end until its lease release has persisted `Handoff`; an admit
+arriving then waits for that one release step and is then refused, because
+the lease is no longer writable. An admit that lands before that read and is
+not yet in the cloud makes the handoff refuse `handoff_not_covered` instead of
+releasing.
+
+Door `session.cover {sessionRef}` flushes and waits: it drives one writer pass
+for the session, queuing behind any pass already holding the upload lane, and
+then returns `{durableOffset, cloudOffset}` for the caller's stream. Its
+latency is cloud upload time, which can exceed a minute for a large backlog.
+The pass it drives continues from what the earlier pass uploaded and does not
+upload those records again.
+
+Door `session.offsets {sessionRef}` returns the same
+`{durableOffset, cloudOffset}` for the caller's stream from local store reads
+only. It never runs the writer and never takes the upload lane, so it answers
+at once while an upload of the session is in flight; it does not flush, and
+`cloudOffset` is whatever coverage this device has confirmed so far. Use it to
+read offsets, and `session.cover` only when the caller must wait for cloud
+coverage. Its callers are admitted and refused exactly as for the other door
+methods.
+
 Door `session.read {sessionRef, fromOffset, limit, cutId?}` returns
 `{bytes, fromOffset, endOffset, streamEnd}`: a flat byte range of the caller's
 own stream, not a list of records. A read may start or stop inside a record,

@@ -23,6 +23,7 @@ pub const METHODS: &[&str] = &[
     "session.admit",
     "session.read",
     "session.cover",
+    "session.offsets",
     "cut.seal",
     "cut.abort",
     "cut.handoff",
@@ -130,11 +131,8 @@ pub(crate) fn writable(state: &EngramState, session_ref: [u8; 16]) -> Result<()>
         .get_lease_state(session_ref)
         .map_err(storage)?
         .map_or(LeaseState::Inactive, |row| row.state);
-    match lease {
-        LeaseState::Active | LeaseState::Uncertain => return Ok(()),
-        LeaseState::TakeoverVerify => return Err(refusal("lease_acquiring")),
-        LeaseState::Inactive | LeaseState::LocalOnly | LeaseState::AcquireAmbiguous => {}
-        _ => return Err(json!({"error":"lease_not_writable","state":format!("{lease:?}")})),
+    if lease_admits(lease)? {
+        return Ok(());
     }
     let ks = state
         .enrollment()
@@ -198,6 +196,87 @@ pub(crate) fn writable(state: &EngramState, session_ref: [u8; 16]) -> Result<()>
     }
 }
 
+/// Whether a session in `lease` admits records now (`true`), needs its lease
+/// acquired or resumed from the cloud first (`false`), or refuses.
+fn lease_admits(lease: LeaseState) -> Result<bool> {
+    match lease {
+        LeaseState::Active | LeaseState::Uncertain => Ok(true),
+        LeaseState::TakeoverVerify => Err(refusal("lease_acquiring")),
+        LeaseState::Inactive | LeaseState::LocalOnly | LeaseState::AcquireAmbiguous => Ok(false),
+        _ => Err(json!({"error":"lease_not_writable","state":format!("{lease:?}")})),
+    }
+}
+
+/// Admit one record using local store work only, under the session's handoff
+/// fence and without the upload lane, so an admit never waits for a writer
+/// pass. The cut fence, the stream offset and the writable lease are checked
+/// first for the error a caller sees, then again inside the append
+/// transaction, which is what makes them binding. Returns `None`, having
+/// appended nothing, when the lease must first be acquired or resumed from
+/// the cloud.
+fn admit_locally(
+    state: &EngramState,
+    session_ref: [u8; 16],
+    stream: &str,
+    from: u64,
+    bytes: &[u8],
+) -> Result<Option<Value>> {
+    let fence = state.session_handoff_fence_for(session_ref);
+    let _fence = fence.lock().unwrap_or_else(|error| {
+        eprintln!("engram: recovering poisoned session handoff fence");
+        fence.clear_poison();
+        error.into_inner()
+    });
+    let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+    if let Some((id, handed_off)) = store.session_cut_fence(session_ref).map_err(storage)? {
+        return Err(
+            json!({"error":if handed_off {"container_handed_off"} else {"cut_pending_handoff"},"cutId":crate::hex16(&id)}),
+        );
+    }
+    let end = store
+        .session_stream_offsets(session_ref)
+        .map_err(storage)?
+        .get(stream)
+        .copied()
+        .unwrap_or(0);
+    if from != end {
+        return Err(json!({"error":"offset_mismatch","expectedOffset":end}));
+    }
+    let lease = store
+        .get_lease_state(session_ref)
+        .map_err(storage)?
+        .map_or(LeaseState::Inactive, |row| row.state);
+    if !lease_admits(lease)? {
+        return Ok(None);
+    }
+    match store
+        .append_session_door_record(session_ref, stream, from, bytes.len() as u64, |offset| {
+            session::records::encode(&session::records::Record {
+                stream: stream.into(),
+                offset,
+                bytes: bytes.to_vec(),
+            })
+        })
+        .map_err(storage)?
+    {
+        DoorAppend::Record(SessionRecordAppend::Appended { .. }) => {
+            offsets(state, session_ref, stream).map(Some)
+        }
+        DoorAppend::Record(SessionRecordAppend::OffsetMismatch { expected_offset }) => {
+            Err(json!({"error":"offset_mismatch","expectedOffset":expected_offset}))
+        }
+        DoorAppend::Fenced { cut_id, handed_off } => Err(
+            json!({"error":if handed_off {"container_handed_off"} else {"cut_pending_handoff"},"cutId":crate::hex16(&cut_id)}),
+        ),
+        // The lease changed after the read above. The store returns this
+        // only for a lease that is not Active or Uncertain, so this either
+        // refuses or sends the caller to acquire the lease.
+        DoorAppend::LeaseNotWritable(lease) => {
+            lease_admits(lease.unwrap_or(LeaseState::Inactive)).map(|_| None)
+        }
+    }
+}
+
 pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) -> Result<Value> {
     // An unknown method is refused before any parameter is read, so a call
     // sent to the wrong service is named as such rather than as a missing
@@ -222,51 +301,22 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
                 return Err(json!({"error":"record_too_large","cap":stored_payload_cap(stream)}));
             }
             let bytes = crate::hex_decode(encoded).ok_or_else(|| invalid_field("bytes"))?;
+            if let Some(reply) = admit_locally(state, session_ref, stream, from, &bytes)? {
+                return Ok(reply);
+            }
+            // Acquiring or resuming the lease is cloud work on the lease, so
+            // it takes the upload lane like every other lease driver and may
+            // wait for a writer pass. Only this path can.
             let lane = state.session_lane_for(session_ref);
             let _lane = lane.lock().map_err(storage)?;
-            let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
-            if let Some((id, handed_off)) = store.session_cut_fence(session_ref).map_err(storage)? {
-                return Err(
-                    json!({"error":if handed_off {"container_handed_off"} else {"cut_pending_handoff"},"cutId":crate::hex16(&id)}),
-                );
-            }
-            let end = store
-                .session_stream_offsets(session_ref)
-                .map_err(storage)?
-                .get(stream)
-                .copied()
-                .unwrap_or(0);
-            if from != end {
-                return Err(json!({"error":"offset_mismatch","expectedOffset":end}));
-            }
             writable(state, session_ref)?;
-            match store
-                .append_session_door_record(
-                    session_ref,
-                    stream,
-                    from,
-                    bytes.len() as u64,
-                    |offset| {
-                        session::records::encode(&session::records::Record {
-                            stream: stream.into(),
-                            offset,
-                            bytes: bytes.clone(),
-                        })
-                    },
-                )
-                .map_err(storage)?
-            {
-                DoorAppend::Record(SessionRecordAppend::Appended { .. }) => {
-                    offsets(state, session_ref, stream)
-                }
-                DoorAppend::Record(SessionRecordAppend::OffsetMismatch { expected_offset }) => {
-                    Err(json!({"error":"offset_mismatch","expectedOffset":expected_offset}))
-                }
-                DoorAppend::Fenced { cut_id, handed_off } => Err(
-                    json!({"error":if handed_off {"container_handed_off"} else {"cut_pending_handoff"},"cutId":crate::hex16(&cut_id)}),
-                ),
-            }
+            admit_locally(state, session_ref, stream, from, &bytes)?
+                .ok_or_else(|| refusal("lease_unavailable"))
         }
+        // Local store reads only: never the writer, never the upload lane, so
+        // it answers while an upload of this session is in flight. Unlike
+        // session.cover, it does not flush.
+        "session.offsets" => offsets(state, session_ref, stream),
         "session.cover" => {
             let lane = state.session_lane_for(session_ref);
             let _lane = lane.lock().map_err(storage)?;
@@ -739,6 +789,97 @@ mod tests {
         );
     }
 
+    /// Run `call` on another thread while this thread holds the session's
+    /// upload lane, as a writer pass does for its whole cloud upload, and
+    /// return what the call answered within ten seconds (`None` if it waited).
+    fn answered_while_lane_held(
+        state: &EngramState,
+        id: [u8; 16],
+        call: impl FnOnce(&EngramState) -> Result<Value> + Send,
+    ) -> Option<Result<Value>> {
+        let lane = state.session_lane_for(id);
+        let held = lane.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (done, answered) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let _ = done.send(call(state));
+            });
+            let outcome = answered
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .ok();
+            drop(held);
+            outcome
+        })
+    }
+
+    #[test]
+    fn admit_does_not_wait_for_a_writer_pass_holding_the_upload_lane() {
+        let (_dir, state) = fixture();
+        let id = [5; 16];
+        active(&state, id);
+        execute(
+            &state,
+            "reserved:mc",
+            "session.admit",
+            &params(id, 0, b"abc"),
+        )
+        .unwrap();
+        let admitted = answered_while_lane_held(&state, id, |state| {
+            execute(state, "reserved:mc", "session.admit", &params(id, 3, b"de"))
+        })
+        .expect("an admit on an active lease waited for the upload lane");
+        assert_eq!(
+            admitted.unwrap(),
+            json!({"durableOffset":5,"cloudOffset":0})
+        );
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .session_wal_watermark(id)
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn offsets_answer_while_a_writer_pass_holds_the_upload_lane() {
+        let (_dir, state) = fixture();
+        let id = [6; 16];
+        active(&state, id);
+        execute(
+            &state,
+            "reserved:mc",
+            "session.admit",
+            &params(id, 0, b"abc"),
+        )
+        .unwrap();
+        execute(
+            &state,
+            "reserved:broca",
+            "session.admit",
+            &params(id, 0, b"z"),
+        )
+        .unwrap();
+        crate::confirm_session_coverage(state.store.as_ref().unwrap(), id, 1).unwrap();
+        let request = json!({"sessionRef":crate::hex16(&id)});
+        let offsets = answered_while_lane_held(&state, id, |state| {
+            execute(state, "reserved:mc", "session.offsets", &request)
+        })
+        .expect("session.offsets waited for the upload lane");
+        assert_eq!(offsets.unwrap(), json!({"durableOffset":3,"cloudOffset":3}));
+        assert_eq!(
+            execute(&state, "reserved:broca", "session.offsets", &request).unwrap(),
+            json!({"durableOffset":1,"cloudOffset":0}),
+            "each caller sees only its own stream"
+        );
+        assert_eq!(
+            execute(&state, "reserved:other", "session.offsets", &request).unwrap(),
+            json!({"durableOffset":0,"cloudOffset":0})
+        );
+    }
+
     #[test]
     fn operator_admission_refuses_reserved_labels_without_advancing_end() {
         let (_dir, state) = fixture();
@@ -815,6 +956,59 @@ mod tests {
         )
         .await;
         assert_eq!(error.detail, Some(json!({"field":"fromOffset"})));
+    }
+
+    #[tokio::test]
+    async fn offsets_refuse_callers_like_the_other_door_methods() {
+        async fn refused(
+            principal: Principal,
+            scoped: bool,
+            params: Value,
+        ) -> subc_protocol::ErrorBody {
+            let state = std::sync::Arc::new(EngramState::default());
+            state.agent_routes.lock().unwrap().insert(
+                1,
+                crate::agent_sync::Binding {
+                    epoch: 1,
+                    principal: Some(principal),
+                    scoped,
+                    kind: crate::agent_sync::BindingKind::SessionDoor,
+                },
+            );
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let frame = subc_protocol::Frame::build(
+                subc_protocol::FrameType::Request,
+                crate::control_flags(),
+                1,
+                1,
+                1,
+                serde_json::to_vec(&json!({"method":"session.offsets","params":params})).unwrap(),
+            )
+            .unwrap();
+            serve(frame, &tx, &state).await.unwrap();
+            let reply = rx.recv().await.unwrap();
+            assert_eq!(reply.header.ty, subc_protocol::FrameType::Error);
+            serde_json::from_slice(&reply.body).unwrap()
+        }
+        let session = json!({"sessionRef":"00".repeat(16)});
+        assert_eq!(
+            refused(Principal::Direct, false, session.clone())
+                .await
+                .code,
+            "caller_forbidden"
+        );
+        let module = Principal::Reserved {
+            module_id: "mc".into(),
+        };
+        assert_eq!(
+            refused(module.clone(), true, session).await.code,
+            "caller_forbidden",
+            "a session-scoped caller is refused"
+        );
+        let missing = refused(module, false, json!({})).await;
+        assert_eq!(missing.code, "invalid_request");
+        assert_eq!(missing.detail, Some(json!({"field":"sessionRef"})));
+        assert!(METHODS.contains(&"session.offsets"));
     }
 
     #[tokio::test]

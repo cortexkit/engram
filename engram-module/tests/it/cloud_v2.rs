@@ -8817,6 +8817,12 @@ fn cut_reads_use_published_bytes_after_two_device_divergence_real_worker() {
             assert!(tokio::time::Instant::now()<deadline,"prefix not covered: {covered}");
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+        // With no upload running, session.offsets reports what session.cover
+        // reports, through the same participant route.
+        let covered=rpc(&mut a_stream,a_stream_route,110,"session.cover",json!({"sessionRef":hex(&session)})).await;
+        let offsets=rpc(&mut a_stream,a_stream_route,111,"session.offsets",json!({"sessionRef":hex(&session)})).await;
+        assert_eq!(offsets["result"],covered["result"]);
+        assert_eq!(offsets["result"],json!({"durableOffset":3,"cloudOffset":3}));
         // A keeps an offline suffix while B replaces the writer from the shared prefix.
         proxy.set_refusal(Some(Box::new(|_|true)));
         rpc(&mut a_stream,a_stream_route,12,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":3,"bytes":hex(b"XXXX")})).await;
