@@ -3172,9 +3172,15 @@ impl<B: SqlBackend> SqlRows<B> {
     /// Give `v2_objects` its `session_claim_fate` column (see
     /// `SessionClaimFate`) and build the index of the abandoned-session lane
     /// on it. An account created before the column existed gets it by
-    /// `ALTER TABLE`, before the index that names it; its rows start with no
-    /// fate, so none of them is taken without grace. The column is probed
-    /// with a `LIMIT 0` read, as in `ensure_declaration_paging_schema`.
+    /// `ALTER TABLE`, before the index that names it. Its settled and lapsed
+    /// rows start with no fate, so none of them is taken without grace. Its
+    /// still-`Claimed` session rows are marked `HeadNamed` in the same step:
+    /// before the column existed nothing recorded whether a superseded head
+    /// had named one, so each waits out the grace if it lapses rather than
+    /// risk deleting bytes a reader of an older head may still fetch. This
+    /// runs once per account, with the `ALTER`, inside the schema step's
+    /// transaction. The column is probed with a `LIMIT 0` read, as in
+    /// `ensure_declaration_paging_schema`.
     fn ensure_session_claim_fate_schema(&self) -> R<()> {
         match self.counting.query_typed::<V2CountSqlRow>(
             "SELECT 0 AS count FROM v2_objects WHERE session_claim_fate IS NULL LIMIT 0",
@@ -3186,6 +3192,16 @@ impl<B: SqlBackend> SqlRows<B> {
                     .exec_direct(
                         "ALTER TABLE v2_objects ADD COLUMN session_claim_fate INTEGER NOT NULL DEFAULT 0",
                         &[],
+                    )
+                    .map_err(RowsError::Storage)?;
+                // Claims live at most a day, so this touches a bounded set,
+                // found through the claim-expiry index without a table scan.
+                self.counting
+                    .exec_direct(
+                        "UPDATE v2_objects INDEXED BY v2_objects_session_claim_expiry SET session_claim_fate=? WHERE state=0 AND session_provenance IS NOT NULL",
+                        &[SqlParam::Integer(SessionClaimFate::code(Some(
+                            SessionClaimFate::HeadNamed,
+                        )))],
                     )
                     .map_err(RowsError::Storage)?;
             }

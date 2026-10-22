@@ -1172,6 +1172,19 @@ expect_red = ["reclamation_scheduler::an_account_older_than_the_session_claim_fa
 expect_message = "the upgrade must add the column before the lane index"
 
 [[control]]
+id = "session-claim-fate-upgrade-marks-claimed-head-named"
+guards = "The upgrade that adds session_claim_fate marks every still-Claimed session row HeadNamed, so a claim a superseded head may have named before the upgrade waits out the grace"
+file = "engram-worker/src/rows_sql.rs"
+old = '''                        "UPDATE v2_objects INDEXED BY v2_objects_session_claim_expiry SET session_claim_fate=? WHERE state=0 AND session_provenance IS NOT NULL",'''
+new = '''                        "UPDATE v2_objects SET session_claim_fate=? WHERE 0", // NON-VACUITY BREAK: skip the backfill'''
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::an_account_older_than_the_session_claim_fate_upgrades_conservatively"]
+expect_message = "stored fate of"
+
+[[control]]
 id = "session-hold-confirm-delete"
 guards = "Delete confirmation rechecks account-side accepted-head holds"
 file = "engram-core/src/cloud/reclamation.rs"

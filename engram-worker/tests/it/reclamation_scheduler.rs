@@ -3605,7 +3605,9 @@ fn an_account_older_than_the_session_claim_fate_upgrades_conservatively() {
     })])
     .unwrap();
 
-    // (1) The column exists and every existing row has no fate.
+    // (1) The column exists. The still-Claimed session row is marked
+    // head-named, since nothing recorded before the upgrade whether a
+    // superseded head named it; every other pre-existing row has no fate.
     let columns = object_columns(&backend);
     assert_eq!(
         columns
@@ -3616,9 +3618,17 @@ fn an_account_older_than_the_session_claim_fate_upgrades_conservatively() {
     );
     let stored = fates(&backend);
     assert_eq!(stored.len(), 7, "every pre-existing row survives");
-    assert!(stored.iter().all(|(_, fate)| *fate == 0), "{stored:?}");
+    for (id, fate) in &stored {
+        let expected = if id.as_slice() == claimed_before {
+            1
+        } else {
+            0
+        };
+        assert_eq!(*fate, expected, "stored fate of {id:02x?}");
+    }
     for (id, ..) in &seeded {
-        assert_eq!(rows.session_claim_fate(id).unwrap(), None);
+        let expected = (*id == claimed_before).then_some(SessionClaimFate::HeadNamed);
+        assert_eq!(rows.session_claim_fate(id).unwrap(), expected);
     }
 
     // (2) The lane index exists with the abandoned-fate predicate.
@@ -3656,28 +3666,39 @@ fn an_account_older_than_the_session_claim_fate_upgrades_conservatively() {
         Err(RowsError::Conflict("delete_grace_not_elapsed".into()))
     );
 
-    // (4) The schema step runs again on every new instance and changes nothing.
-    assert!(
-        backend
-            .executed
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|sql| sql.starts_with("ALTER TABLE v2_objects ADD COLUMN session_claim_fate")),
-        "the first schema step on the old account adds the column"
+    // (4) The schema step runs again on every new instance and changes
+    // nothing: neither the column nor the backfill of Claimed rows repeats.
+    let upgrade_statements = |backend: &Sqlite| {
+        let executed = backend.executed.lock().unwrap();
+        let count = |prefix: &str| {
+            executed
+                .iter()
+                .filter(|sql| sql.starts_with(prefix))
+                .count()
+        };
+        (
+            count("ALTER TABLE v2_objects"),
+            count("UPDATE v2_objects INDEXED BY v2_objects_session_claim_expiry SET session_claim_fate"),
+        )
+    };
+    assert_eq!(
+        upgrade_statements(&backend),
+        (1, 1),
+        "the first schema step on the old account adds the column and backfills once"
     );
     rows.prepare_publish_schema().unwrap();
+    assert_eq!(
+        upgrade_statements(&backend),
+        (1, 1),
+        "the same instance must not alter or backfill again"
+    );
     backend.executed.lock().unwrap().clear();
     let mut again = new_instance_rows(&backend, now);
     again.prepare_publish_schema().unwrap();
-    assert!(
-        !backend
-            .executed
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|sql| sql.starts_with("ALTER TABLE v2_objects")),
-        "an upgraded account must not be altered again"
+    assert_eq!(
+        upgrade_statements(&backend),
+        (0, 0),
+        "a new instance must not alter or backfill an upgraded account again"
     );
     assert_eq!(object_columns(&backend), columns);
     assert_eq!(fates(&backend), stored);
@@ -3708,7 +3729,43 @@ fn an_account_older_than_the_session_claim_fate_upgrades_conservatively() {
         "the post-upgrade abandoned claim is taken at once; the pre-upgrade one is not"
     );
 
-    // The pre-upgrade claim is taken once its own grace has run out.
+    // The pre-upgrade Claimed row lapses later: the sweep keeps its
+    // head-named record, the abandoned lane does not hold it, and core makes
+    // it wait out the grace.
+    let lapsed = now + 12 * 60 * 60 * 1000;
+    assert!(sweep_reservations_page(&mut again, lapsed).unwrap());
+    assert_eq!(
+        state_of_id(&again, &claimed_before),
+        ObjectState::DeletePending
+    );
+    assert_eq!(
+        again.session_claim_fate(&claimed_before).unwrap(),
+        Some(SessionClaimFate::HeadNamed)
+    );
+    let in_lane: Vec<Vec<u8>> = {
+        let connection = backend.connection.lock().unwrap();
+        let mut statement = connection
+            .prepare("SELECT object_id FROM v2_objects INDEXED BY v2_objects_session_abandoned WHERE state=2 AND session_claim_fate=2 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND unreferenced_since IS NOT NULL AND refcount=0")
+            .unwrap();
+        let ids = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        ids
+    };
+    assert_eq!(
+        in_lane,
+        vec![fresh.object_id.to_vec()],
+        "only the post-upgrade abandoned claim is in the lane"
+    );
+    assert!(worker_claimed(&mut again, &[claimed_before], lapsed).is_empty());
+    assert_eq!(
+        engram_core::cloud::reclamation::claim_delete(&again, claimed_before, lapsed),
+        Err(RowsError::Conflict("delete_grace_not_elapsed".into()))
+    );
+
+    // The pre-upgrade swept claim is taken once its own grace has run out.
     let after_grace = now - DAY + RECLAMATION_GRACE_MS;
     assert!(worker_claimed(&mut again, &[swept_before], after_grace).contains(&swept_before));
 }

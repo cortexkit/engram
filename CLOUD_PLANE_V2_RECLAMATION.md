@@ -141,7 +141,11 @@ and SQL cutoff derives from it.
   cancellation or an occupied sequence) leaves no record, since no reader
   saw it. A token whose settlement landed has no roots left, so ordinary head
   movement writes nothing. `InsertObject` starts a row with no record; the
-  writer's re-claim of an object carries a `HeadNamed` record forward.
+  writer's re-claim of an object carries a `HeadNamed` record forward. An
+  account older than the record gains it with every existing row unrecorded,
+  except its still-`Claimed` session rows, which are recorded `HeadNamed`
+  once, in the same schema step: whether a superseded head named them was
+  never kept, so they wait out the grace if they lapse.
 - **Delete episodes never share a sequence.** The `episode_seq` in a delete
   token and in the intent key `{account}/retired/{account_generation}/
   {episode_seq}` is allocated from a per-account MONOTONE, NEVER-REUSED
