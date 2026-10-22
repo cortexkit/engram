@@ -4971,7 +4971,7 @@ fn abandoned_session_tail_is_deleted_without_waiting_for_grace(
         &account.client.put_object_with_domain(
             &real_worker::hex(&tail_id),
             &wire,
-            Some((&receipt, &[tail.clone()])),
+            Some((&receipt, std::slice::from_ref(&tail))),
             Some("session"),
         )?,
         200,

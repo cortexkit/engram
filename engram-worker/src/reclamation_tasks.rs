@@ -1072,8 +1072,9 @@ const ABANDONED_SESSION_EARLIEST: &str = concat!(
 /// selecting it. Both lanes are only a pre-filter: every candidate is decided
 /// by `claim_delete` itself, which alone mints a delete token. The lanes
 /// overlap (an abandoned row past grace) and `UNION` keeps one copy. Each lane
-/// reads its own index in order and the merge stops at the `LIMIT`, so a page
-/// reads about `CLAIM_PAGE_ROWS` rows per lane however long either lane is.
+/// is a range read of its own index in stamp order and the merge stops at the
+/// `LIMIT`, so a lane reads past a page only for rows its residual tests skip
+/// (in the abandoned lane, a claim whose `claim_expiry` is still ahead).
 const CLAIM_CANDIDATES: &str = concat!(
     "SELECT object_id,unreferenced_since FROM v2_objects WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3) AND refcount=0 AND unreferenced_since<=?",
     " UNION SELECT object_id,unreferenced_since FROM v2_objects WHERE ",

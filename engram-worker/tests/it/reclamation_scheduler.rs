@@ -3373,7 +3373,7 @@ fn deadline_repair_pulls_the_delete_claim_walk_to_the_oldest_abandoned_session_c
 
 /// The abandoned-session lane reads its own index: a claim page's work does
 /// not grow with the number of ordinary objects still inside grace, which
-/// interleave with abandoned claims in stamp order but are not candidates.
+/// sort before the abandoned claims by stamp but are not candidates.
 #[test]
 fn abandoned_session_lane_does_not_walk_objects_still_inside_grace() {
     use std::sync::atomic::Ordering;
