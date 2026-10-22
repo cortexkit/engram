@@ -1159,6 +1159,19 @@ expect_red = ["reclamation_scheduler::an_expired_session_claim_wakes_the_delete_
 expect_message = "assertion `left == right` failed"
 
 [[control]]
+id = "session-claim-fate-column-added-on-upgrade"
+guards = "An account whose v2_objects predates session_claim_fate gets the column by ALTER TABLE before the abandoned-session lane index that names it"
+file = "engram-worker/src/rows_sql.rs"
+old = '''                        "ALTER TABLE v2_objects ADD COLUMN session_claim_fate INTEGER NOT NULL DEFAULT 0",'''
+new = '''                        "SELECT 1", // NON-VACUITY BREAK: skip the column upgrade'''
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::an_account_older_than_the_session_claim_fate_upgrades_conservatively"]
+expect_message = "the upgrade must add the column before the lane index"
+
+[[control]]
 id = "session-hold-confirm-delete"
 guards = "Delete confirmation rechecks account-side accepted-head holds"
 file = "engram-core/src/cloud/reclamation.rs"
