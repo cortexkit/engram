@@ -3459,6 +3459,10 @@ const PRE_FATE_OBJECT_SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS v2_objects_session_claim_expiry ON v2_objects(claim_expiry, object_id) WHERE state=0 AND session_provenance IS NOT NULL",
 ];
 
+/// One seeded pre-upgrade object: `(object_id, state, refcount,
+/// unreferenced_since, session_provenance, claim_expiry)`.
+type PreFateRow = ([u8; 16], i64, i64, Option<i64>, Option<String>, Option<i64>);
+
 /// A request-scoped `SqlRows` as a fresh account Durable Object instance builds
 /// one: its own publish-schema state, so the first request runs the schema step.
 fn new_instance_rows(backend: &Arc<Sqlite>, now: u64) -> SqlRows<Sqlite> {
@@ -3516,8 +3520,7 @@ fn an_account_older_than_the_session_claim_fate_upgrades_conservatively() {
     };
     let swept_before = [0xf1; 16];
     let claimed_before = [0xf2; 16];
-    // (object_id, state, refcount, unreferenced_since, session_provenance, claim_expiry)
-    let seeded: [([u8; 16], i64, i64, Option<i64>, Option<String>, Option<i64>); 6] = [
+    let seeded: [PreFateRow; 6] = [
         // Swept before the upgrade: DeletePending, claim long expired, no fate.
         (
             swept_before,
