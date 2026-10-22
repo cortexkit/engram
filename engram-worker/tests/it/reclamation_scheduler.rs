@@ -3318,6 +3318,11 @@ fn an_expired_session_claim_wakes_the_delete_claim_walk_and_is_deleted_in_one_cy
         ObjectState::DeletePending
     );
     assert_eq!(
+        rows.registers().unwrap().used_bytes,
+        tail.wire_len + in_grace.wire_len,
+        "the expiry sweep refunds nothing: only delete-confirm charges the bytes off"
+    );
+    assert_eq!(
         rows.task(TaskKind::DeleteClaim).unwrap().unwrap().deadline,
         now,
         "an expired session claim must pull the delete-claim walk forward to now"
