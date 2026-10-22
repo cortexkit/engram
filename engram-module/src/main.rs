@@ -8124,6 +8124,12 @@ impl EngramState {
         );
         let base = read_current_session_token(target, ks, session_ref)
             .map_err(|error| ("writer_token_failed".into(), error))?;
+        let head_last_seq = base.as_ref().map_or(0, |(_, token)| token.body.last_seq);
+        let no_completed_tails = !store
+            .completed_tail_uploads(session_ref)
+            .map_err(store_error)?
+            .iter()
+            .any(|row| row.claim.last_seq > head_last_seq);
         writer
             .begin_lease_term(
                 store,
@@ -8135,16 +8141,28 @@ impl EngramState {
             .barrier()
             .map_err(|error| ("writer_barrier_failed".into(), error.to_string()))?;
         writer.persist_watermark(store).map_err(store_error)?;
-        let uploaded = writer
-            .upload_after_barrier(store, std::time::Instant::now())
-            .map_err(|error| session_writer_error(error, "writer_upload_failed"))?;
+        let pending_tail = store.pending_tail_claim(session_ref).map_err(store_error)?;
+        let local_backlog = if no_completed_tails
+            && !pending_tail.is_some_and(|claim| claim.last_seq > head_last_seq)
+        {
+            writer.local_backlog()
+        } else {
+            None
+        };
+        let uploaded = if local_backlog.is_some() {
+            0
+        } else {
+            writer
+                .upload_after_barrier(store, std::time::Instant::now())
+                .map_err(|error| session_writer_error(error, "writer_upload_failed"))?
+        };
         let completed = writer.take_completed_uploads();
         if !completed.is_empty() {
             writer_fold_crash_point("after_tail")?;
         }
         refresh_writer_claims(store, target, ks, session_ref, session_wall_now_ms())
             .map_err(|error| ("writer_claim_failed".into(), error))?;
-        if completed.is_empty() && !force_fold && !writer.fold_due(now) {
+        if local_backlog.is_none() && completed.is_empty() && !force_fold && !writer.fold_due(now) {
             writer.persist_fold_state(store).map_err(store_error)?;
             return Ok(session::WriterOutcome::Uploaded(uploaded));
         }
@@ -8220,12 +8238,13 @@ impl EngramState {
             bmk,
             predecessor_header_hash,
         };
-        let fold_due = writer.fold_due(now) || force_fold;
+        let fold_due = local_backlog.is_some() || writer.fold_due(now) || force_fold;
         if fold_due {
-            // `fold_last_seq` bounds this fold to what one fold may carry, not
-            // the barrier's durable WAL watermark; any further backlog folds in
-            // a later round.
-            body.last_seq = writer.fold_last_seq();
+            // A direct local fold covers its bounded durable suffix, whereas a
+            // tail-backed fold must stop at the uploaded-through position.
+            body.last_seq = local_backlog
+                .as_ref()
+                .map_or_else(|| writer.fold_last_seq(), |input| input.last_seq);
             let header_interval = read_session_header_interval(target, ks.account_id, session_ref)
                 .map_err(|error| ("writer_fold_failed".into(), error))?;
             let archive = if header_interval.is_empty() {
@@ -8256,6 +8275,10 @@ impl EngramState {
                 store,
                 &archive_refs,
                 session::state::FoldLimits::production(),
+                local_backlog.map_or(
+                    session::state::FoldInput::UploadedTails,
+                    session::state::FoldInput::LocalBacklog,
+                ),
             )
             .map_err(session_fold_error)?;
             body.folded_commit = Some(incremental.commit_ref.clone());
@@ -31389,6 +31412,102 @@ mod tests {
         }
 
         #[test]
+        fn direct_fold_crash_resume_reuses_plan_objects_without_tail_uploads() {
+            let _kdf_slot = crate::test_support::kdf();
+            for point in ["after_plan", "mid_upload", "after_cas"] {
+                let mut f = Fixture::new();
+                let payloads: Vec<_> = (0..6).map(|byte| vec![byte; 800_000]).collect();
+                for payload in &payloads {
+                    f.append(payload);
+                }
+                if point == "mid_upload" {
+                    f.server.remote.lock().unwrap().fail_put_after = Some(2);
+                    assert!(f.drive(false).is_err());
+                } else {
+                    f.crash(point);
+                }
+                let plan = f.pending();
+                let expected = reproduce_fold_uploads(f.store(), &f.ks, SESSION, &plan).unwrap();
+                assert!(
+                    plan.objects.iter().any(|object| object.first_seq > 0),
+                    "direct fold must contain slabs"
+                );
+                assert_eq!(plan.last_seq, payloads.len() as u64);
+                {
+                    let remote = f.server.remote.lock().unwrap();
+                    assert!(
+                        remote
+                            .claims
+                            .keys()
+                            .all(|id| plan.objects.iter().any(|object| object.object_id == *id)),
+                        "direct fold must not claim tails"
+                    );
+                    assert_eq!(
+                        remote.puts,
+                        remote.objects.len(),
+                        "each successful upload is unique before restart"
+                    );
+                }
+                f.restart();
+                f.server.remote.lock().unwrap().fail_put_after = None;
+                // New WAL input cannot change the already persisted publication.
+                f.append(b"later");
+                if point == "after_cas" {
+                    reconcile_pending_fold(f.store(), &f.server.target, &f.ks, SESSION).unwrap();
+                } else {
+                    f.drive(false).unwrap();
+                }
+                assert!(f
+                    .store()
+                    .pending_writer_fold_plan(SESSION)
+                    .unwrap()
+                    .is_none());
+                assert_eq!(
+                    f.store().writer_uploaded_through(SESSION).unwrap(),
+                    Some(plan.last_seq)
+                );
+                assert_eq!(
+                    f.replay()
+                        .into_iter()
+                        .map(|record| record.bytes)
+                        .collect::<Vec<_>>(),
+                    payloads
+                );
+                let remote = f.server.remote.lock().unwrap();
+                assert_eq!(
+                    remote.objects.len(),
+                    expected.len(),
+                    "resume must use exactly the persisted object set"
+                );
+                // An interrupted batch replays its PUTs using the same object IDs;
+                // plan-only and post-CAS recovery transfer no object twice.
+                let replayed = if point == "mid_upload" { 2 } else { 0 };
+                assert_eq!(
+                    remote.puts,
+                    expected.len() + replayed,
+                    "resume must not allocate or upload replacement objects"
+                );
+                for upload in expected {
+                    assert_eq!(
+                        remote.objects[&format!("/o/{}", hex16(&upload.object_id))],
+                        upload.bytes
+                    );
+                }
+                assert_eq!(
+                    remote
+                        .requests
+                        .iter()
+                        .filter(
+                            |(_, _, body)| serde_json::from_slice::<serde_json::Value>(body)
+                                .is_ok_and(|value| value["operation"] == "token_head_cas")
+                        )
+                        .count(),
+                    1
+                );
+            }
+        }
+
+        #[test]
         fn fold_recovery_before_plan_and_after_completed_tail_keep_exact_records() {
             let _kdf_slot = crate::test_support::kdf();
             for point in ["before_plan", "after_tail"] {
@@ -35843,6 +35962,7 @@ mod tests {
                 store,
                 std::slice::from_ref(&archive_ref),
                 limits,
+                session::state::FoldInput::UploadedTails,
             )
             .unwrap();
             let commit_plaintext = engram_core::commit::SignedSessionCommit::build(

@@ -503,6 +503,12 @@ fn rollover(
     Ok(true)
 }
 
+pub enum FoldInput {
+    UploadedTails,
+    /// Preflighted durable records with no cloud copy to fall back to.
+    LocalBacklog(super::writer::SealedIncrement),
+}
+
 /// Plan over the local open slab and records after the previous commit's
 /// folded sequence through the input token's last sequence. On an empty or
 /// partial WAL only the open slab and current tails are fetched; immutable
@@ -516,6 +522,7 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
     store: &engram_store::EngramStore,
     archives: &[ObjRef],
     limits: FoldLimits,
+    source: FoldInput,
 ) -> Result<IncrementalFoldPlan, FoldError> {
     if body.tails.len() > engram_core::cloud::token::MAX_TOKEN_TAILS || archives.len() > 1 {
         return Err("session_fold_input_exceeded".into());
@@ -571,10 +578,21 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
         });
     }
     if state.folded_seq < body.last_seq {
-        let local = store
-            .read_session_wal(body.session_ref, state.folded_seq + 1, body.last_seq)
-            .ok()
-            .filter(|raw| tails_match(raw, &body.tails));
+        let local = match source {
+            FoldInput::LocalBacklog(increment) => {
+                if !body.tails.is_empty()
+                    || increment.first_seq != state.folded_seq + 1
+                    || increment.last_seq != body.last_seq
+                {
+                    return Err("session_fold_sequence_invalid".into());
+                }
+                Some(increment.bytes)
+            }
+            FoldInput::UploadedTails => store
+                .read_session_wal(body.session_ref, state.folded_seq + 1, body.last_seq)
+                .ok()
+                .filter(|raw| tails_match(raw, &body.tails)),
+        };
         match local {
             Some(raw) => input.extend(raw),
             None => {
@@ -596,7 +614,7 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
         return Err("session_fold_record_count_invalid".into());
     }
     let slabs = repack(&records, first_seq, limits.tail_byte_budget)?;
-    if slabs.len() > engram_core::cloud::token::MAX_TOKEN_TAILS + 1 {
+    if slabs.len() > engram_core::cloud::token::MAX_FOLD_RECORD_OBJECTS {
         return Err("session_fold_input_exceeded".into());
     }
     let full_count = slabs.len().saturating_sub(1);
@@ -770,6 +788,7 @@ pub fn compact<W: WalSource, U: TailUploader>(
         store,
         &[],
         FoldLimits::production(),
+        FoldInput::UploadedTails,
     )?;
     upload_fold_plan(target, ks, body.session_ref, body.account_generation, &plan)?;
     let ids = commit_roots(&plan.state)
@@ -903,7 +922,8 @@ pub(crate) mod tests {
             &mut writer,
             &store,
             &[],
-            FoldLimits::production()
+            FoldLimits::production(),
+            FoldInput::UploadedTails,
         )
         .is_err());
         assert_eq!(store.writer_claim_seq(body.session_ref).unwrap(), None);
@@ -936,6 +956,7 @@ pub(crate) mod tests {
             &store,
             &[],
             FoldLimits::production(),
+            FoldInput::UploadedTails,
         )
         .unwrap();
         let last = plan
@@ -1015,6 +1036,7 @@ pub(crate) mod tests {
             &store,
             &[],
             FoldLimits::production(),
+            FoldInput::UploadedTails,
         )
         .unwrap();
         assert_eq!(plan.previous_folded_seq, 8);
@@ -1142,6 +1164,7 @@ pub(crate) mod tests {
             &empty_store,
             &[],
             FoldLimits::production(),
+            FoldInput::UploadedTails,
         )
         .unwrap();
         assert_eq!(

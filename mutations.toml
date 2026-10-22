@@ -18,6 +18,46 @@ prebuild = [
 ]
 
 [[control]]
+id = "session-first-copy-direct-fold"
+guards = "A large first copy claims slabs without uploading superseded tails and replays exact bytes"
+file = "engram-module/src/session/writer.rs"
+old = "        if self.tail_count != 0 || self.pending_tail.is_some() {"
+new = "        if true || self.tail_count != 0 || self.pending_tail.is_some() { // NON-VACUITY BREAK"
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::session_first_copy_large_backlog_claims_only_slabs_real_worker"]
+expect_message = "large first copy must not claim tails"
+
+[[control]]
+id = "session-first-copy-resume"
+guards = "A direct fold resumes the persisted object set with no tails or duplicate uploads across plan, upload and CAS interruptions"
+file = "engram-module/src/session/writer.rs"
+old = "        if self.tail_count != 0 || self.pending_tail.is_some() {"
+new = "        if true || self.tail_count != 0 || self.pending_tail.is_some() { // NON-VACUITY BREAK"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::fold_recovery_tests::direct_fold_crash_resume_reuses_plan_objects_without_tail_uploads"]
+expect_message = "direct fold must not claim tails"
+
+[[control]]
+id = "session-first-copy-small-backlog"
+guards = "The small first copy still claims tails while a threshold-sized first copy takes the direct path"
+file = "engram-module/src/session/writer.rs"
+old = "        if self.tail_count != 0 || self.pending_tail.is_some() {"
+new = "        if true || self.tail_count != 0 || self.pending_tail.is_some() { // NON-VACUITY BREAK"
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::session_first_copy_small_backlog_keeps_tails_real_worker"]
+expect_message = "large first copy must not claim tails"
+
+[[control]]
 id = "enrollment-completion-device-token"
 guards = "A newly approved device reads the cloud chain with its own worker token, never an account JWT"
 file = "engram-module/src/main.rs"
