@@ -549,8 +549,8 @@ fn reclamation_row(
 /// tail. A full grace later the dropped tail is deleted too.
 pub(super) fn superseded_head_claim(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0x3e, 1_000_000)?;
-    let session = [0x3e; 16];
+    let account = V2Account::create(&harness, 0x3f, 1_000_000)?;
+    let session = [0x3f; 16];
     let dropped = [0x6a; 16];
     let current = [0x6b; 16];
     let unnamed = [0x6c; 16];
