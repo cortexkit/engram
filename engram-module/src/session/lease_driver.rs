@@ -1474,6 +1474,12 @@ mod tests {
                 id: claim.object_id,
                 at: Some(0),
             },
+            // The record the expiry sweep writes for a claim no head named;
+            // only such a claim may be deleted without the grace window.
+            Effect::SetSessionClaimFate {
+                id: claim.object_id,
+                fate: engram_core::cloud::rows::SessionClaimFate::Abandoned,
+            },
         ])
         .unwrap();
         rows.apply(&claim_delete(&rows, claim.object_id, 200_000).unwrap())
