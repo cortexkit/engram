@@ -304,7 +304,7 @@ fn shorter_grace_pulls_reclamation_deadlines_earlier_and_claims_at_the_new_due_t
     // The old index contains a long prefix of referenced objects. Neither
     // that prefix nor retained entries may turn deadline repair into a scan.
     rows.counting().exec_direct(
-        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096) INSERT INTO v2_objects SELECT CAST(printf('%016d',i) AS BLOB),1,1,1,zeroblob(32),0,1,1,NULL,NULL FROM n",
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096) INSERT INTO v2_objects SELECT CAST(printf('%016d',i) AS BLOB),1,1,1,zeroblob(32),0,1,1,NULL,NULL,0 FROM n",
         &[],
     ).unwrap();
     rows.counting().exec_direct(
@@ -3083,7 +3083,8 @@ const AFTER_GRACE: u64 = T0 + PAST_GRACE;
 const ABANDONED_SESSION: SessionRef = [0x93; 16];
 
 /// A session claim that lapsed unsettled, as the expiry sweep leaves it:
-/// `DeletePending`, stamped at the moment it expired, provenance kept.
+/// `DeletePending`, stamped at the moment it expired, provenance kept. Insert
+/// it with [`insert_abandoned`] to give it the sweep's abandoned record too.
 fn abandoned_session_object(marker: u8, expired_at: u64) -> ObjectRow {
     ObjectRow {
         object_id: [marker; 16],
@@ -3104,6 +3105,18 @@ fn abandoned_session_object(marker: u8, expired_at: u64) -> ObjectRow {
             key_epoch: 0,
         }),
     }
+}
+
+/// Insert a lapsed session claim with the record the expiry sweep writes when
+/// no head ever named it.
+fn insert_abandoned(object: &ObjectRow) -> [Effect; 2] {
+    [
+        Effect::InsertObject(object.clone()),
+        Effect::SetSessionClaimFate {
+            id: object.object_id,
+            fate: SessionClaimFate::Abandoned,
+        },
+    ]
 }
 
 /// An ordinary (non-session) object that lost its last reference at `since`.
@@ -3167,28 +3180,42 @@ fn worker_claimed(
 
 /// The Worker's SQL candidate walk and core `claim_delete` agree on the same
 /// rows: a never-named session claim that lapsed is claimable as soon as its
-/// claim expired, an ordinary object only after grace.
+/// claim expired, an ordinary object only after grace. A lapsed claim a
+/// superseded head named, and one with no record from the sweep (a row this
+/// fixture writes directly), are claimable only after grace as well: neither
+/// was abandoned by the sweep.
 #[test]
 fn the_delete_claim_walk_tokens_exactly_what_core_claim_delete_accepts() {
     let now = AFTER_GRACE;
     let abandoned = abandoned_session_object(0xa1, now - DAY);
     let in_grace = unreferenced_live_object(0xa2, now - DAY);
     let past_grace = unreferenced_live_object(0xa3, T0);
+    let head_named = abandoned_session_object(0xa4, now - DAY);
+    let unrecorded = abandoned_session_object(0xa5, now - DAY);
     let ids = [
         abandoned.object_id,
         in_grace.object_id,
         past_grace.object_id,
+        head_named.object_id,
+        unrecorded.object_id,
     ];
-    let (mem, mut sql) = paired_reclamation_stores(&[
-        Effect::InsertObject(abandoned.clone()),
+    let mut effects = insert_abandoned(&abandoned).to_vec();
+    effects.extend([
         Effect::InsertObject(in_grace.clone()),
         Effect::InsertObject(past_grace.clone()),
+        Effect::InsertObject(head_named.clone()),
+        Effect::SetSessionClaimFate {
+            id: head_named.object_id,
+            fate: SessionClaimFate::HeadNamed,
+        },
+        Effect::InsertObject(unrecorded.clone()),
     ]);
+    let (mem, mut sql) = paired_reclamation_stores(&effects);
     let core = core_claimable(&mem, &ids, now);
     assert_eq!(
         core,
         [abandoned.object_id, past_grace.object_id].into(),
-        "core claims the lapsed session claim without grace and the old object after it"
+        "core claims the lapsed never-named session claim without grace and the old object after it"
     );
     assert_eq!(
         worker_claimed(&mut sql, &ids, now),
@@ -3215,7 +3242,7 @@ fn protected_or_settled_session_objects_are_never_claimed_early() {
     let ids = objects.map(|object| object.object_id);
     let mut effects: Vec<Effect> = objects
         .iter()
-        .map(|object| Effect::InsertObject((*object).clone()))
+        .flat_map(|object| insert_abandoned(object))
         .collect();
     effects.extend([
         Effect::SetSessionSettleHold(SessionSettleHold {
@@ -3355,15 +3382,13 @@ fn state_of_id(rows: &SqlRows<Sqlite>, id: &ObjectId) -> ObjectState {
 #[test]
 fn deadline_repair_pulls_the_delete_claim_walk_to_the_oldest_abandoned_session_claim() {
     let mut rows = account_rows();
-    rows.apply(&[
-        Effect::InsertObject(abandoned_session_object(0xd1, T0)),
-        Effect::SetTask(TaskRow {
-            kind: TaskKind::DeleteClaim,
-            cursor: None,
-            deadline: T0 + RECLAMATION_GRACE_MS,
-        }),
-    ])
-    .unwrap();
+    let mut effects = insert_abandoned(&abandoned_session_object(0xd1, T0)).to_vec();
+    effects.push(Effect::SetTask(TaskRow {
+        kind: TaskKind::DeleteClaim,
+        cursor: None,
+        deadline: T0 + RECLAMATION_GRACE_MS,
+    }));
+    rows.apply(&effects).unwrap();
     tasks::ensure_reclamation_tasks(&rows, T0 + 1).unwrap();
     assert_eq!(
         rows.task(TaskKind::DeleteClaim).unwrap().unwrap().deadline,
@@ -3396,7 +3421,7 @@ fn abandoned_session_lane_does_not_walk_objects_still_inside_grace() {
         // Stamped after every in-grace object, so a walk in stamp order
         // over all unreferenced rows would pass each of them first.
         effects.extend(
-            (0..3u8).map(|n| Effect::InsertObject(abandoned_session_object(0xe2 + n, now - 1))),
+            (0..3u8).flat_map(|n| insert_abandoned(&abandoned_session_object(0xe2 + n, now - 1))),
         );
         for batch in effects.chunks(1_000) {
             rows.apply(batch).unwrap();

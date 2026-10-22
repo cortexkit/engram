@@ -272,9 +272,15 @@ pub fn claim_delete<S: AccountRows>(
     if rows.protective_reference(&object_id)? {
         return Err(RowsError::Conflict("object_protectively_referenced".into()));
     }
-    // Only abandoned session claims bypass grace. A settled Live tail can
-    // have been referenced by other devices and must wait like other Live data.
-    if !(object.session_provenance.is_some() && object.state == ObjectState::DeletePending)
+    // Only abandoned session claims bypass grace: ones the expiry sweep found
+    // no head had named (see `SessionClaimFate`). A settled Live tail, and a
+    // claim a superseded head named, may still be fetched by a reader of an
+    // older head and must wait like other Live data.
+    let abandoned = object.session_provenance.is_some()
+        && object.state == ObjectState::DeletePending
+        && rows.session_claim_fate(&object_id)?
+            == Some(crate::cloud::rows::SessionClaimFate::Abandoned);
+    if !abandoned
         && object
             .unreferenced_since
             .is_none_or(|since| since.saturating_add(RECLAMATION_GRACE_MS) > now_ms)

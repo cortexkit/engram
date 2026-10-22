@@ -532,6 +532,12 @@ fn session_reclaim_respects_episode_boundary_and_shared_quota() {
             id: claim.object_id,
             at: Some(4),
         },
+        // The expiry sweep's record for a lapsed claim no head named, which
+        // lets `claim_delete` take it without grace once the claim expired.
+        Effect::SetSessionClaimFate {
+            id: claim.object_id,
+            fate: engram_core::cloud::rows::SessionClaimFate::Abandoned,
+        },
     ])
     .unwrap();
     assert!(claim_delete(&rows, claim.object_id, 99).is_err());

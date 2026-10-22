@@ -648,6 +648,155 @@ impl SessionSettleHold {
     }
 }
 
+/// What the account knows about why a session claim lost its protection, kept
+/// on the object row because the settlement holds that carried the evidence
+/// are replaced as the session's head moves on. An object without a fate has
+/// no such record.
+///
+/// The grace window is waived only for [`SessionClaimFate::Abandoned`] (see
+/// `claim_delete`). The reason is the session readers: every reader resolves
+/// session bytes through the session's CURRENT head (`session.read`, cut reads,
+/// takeover), but a reader that fetched a head just before the next one
+/// committed still fetches that head's objects afterwards. A settled object a
+/// later head drops keeps its session root until the next attestation and
+/// then waits out the full grace, so such a reader finds it. A claim no head
+/// ever named was never reachable from any head, so no reader can be fetching
+/// it, and deleting it as soon as its claim expires loses nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SessionClaimFate {
+    /// A token that the session object committed, or may have committed,
+    /// named the claim (directly or through a finalized index) while it was
+    /// still `Claimed`, and either that token's settlement hold was then
+    /// replaced by a later head before settlement made the claim `Live`
+    /// ([`replace_session_settle_hold`]), or settlement of that token refused
+    /// the claim as expired. Readers of that head may still fetch it, so it
+    /// waits out the grace like settled data.
+    HeadNamed,
+    /// The expiry sweep moved the claim `Claimed -> DeletePending` with no
+    /// head-named record: no head ever named it, so it may be deleted as soon
+    /// as its claim has expired. Only the sweep writes this fate.
+    Abandoned,
+}
+
+impl SessionClaimFate {
+    /// The stored code: `0` is "no fate", which every new object row starts
+    /// with, so a re-inserted row loses any fate it had.
+    pub fn code(fate: Option<Self>) -> i64 {
+        match fate {
+            None => 0,
+            Some(Self::HeadNamed) => 1,
+            Some(Self::Abandoned) => 2,
+        }
+    }
+
+    pub fn from_code(code: i64) -> R<Option<Self>> {
+        match code {
+            0 => Ok(None),
+            1 => Ok(Some(Self::HeadNamed)),
+            2 => Ok(Some(Self::Abandoned)),
+            _ => Err(RowsError::Storage(format!(
+                "unknown session claim fate {code}"
+            ))),
+        }
+    }
+}
+
+/// The effects that store `after` as a holder's settlement hold in place of
+/// `before`, marking [`SessionClaimFate::HeadNamed`] on every claim that loses
+/// its last protection from this holder's tokens by the change.
+///
+/// A token leaves the hold here only because the session head moved to or
+/// past it: the token committed and was replaced by a later one, or (for a
+/// provisional token dropped when the head is already past its sequence) it
+/// may have committed. Either way readers may have seen a head naming its
+/// roots, so a root that is still `Claimed` is marked. The marked set is the
+/// dropped tokens' roots and their finalized index children (the protection
+/// `session_hold_protected` gave them) minus those the remaining tokens still
+/// cover. A token whose settlement completed has no roots left (see
+/// `clear_settled_session_hold`), so ordinary head movement marks nothing.
+///
+/// Callers that drop a provisional token because the session object proved
+/// it never committed (a durable cancellation, an occupied sequence) store
+/// the hold directly instead: no reader could have seen that token.
+pub fn replace_session_settle_hold<S: AccountRows>(
+    rows: &S,
+    before: Option<&SessionSettleHold>,
+    after: SessionSettleHold,
+) -> R<Vec<Effect>> {
+    let kept = |token: &SessionHoldToken| {
+        after
+            .committed
+            .iter()
+            .chain(&after.provisional)
+            .any(|other| (other.seq, other.blob_b3) == (token.seq, token.blob_b3))
+    };
+    let before_tokens = || {
+        before
+            .into_iter()
+            .flat_map(|hold| hold.committed.iter().chain(&hold.provisional))
+    };
+    let dropped: BTreeSet<ObjectId> = before_tokens()
+        .filter(|token| !kept(token))
+        .flat_map(|token| token.roots.iter().copied())
+        .collect();
+    let mut effects = Vec::new();
+    if !dropped.is_empty() {
+        // A kept token counts with the roots it had before as well: settlement
+        // clears a token's roots in the same batch that makes them `Live`.
+        let still_covered = session_hold_coverage(
+            rows,
+            after
+                .committed
+                .iter()
+                .chain(&after.provisional)
+                .chain(before_tokens().filter(|token| kept(token)))
+                .flat_map(|token| token.roots.iter().copied()),
+        )?;
+        let lost = session_hold_coverage(rows, dropped)?;
+        for id in lost.difference(&still_covered) {
+            let Some(object) = rows.object(id)? else {
+                continue;
+            };
+            if object.state == ObjectState::Claimed
+                && object.session_provenance.is_some()
+                && rows.session_claim_fate(id)? != Some(SessionClaimFate::HeadNamed)
+            {
+                effects.push(Effect::SetSessionClaimFate {
+                    id: *id,
+                    fate: SessionClaimFate::HeadNamed,
+                });
+            }
+        }
+    }
+    effects.push(Effect::SetSessionSettleHold(after));
+    Ok(effects)
+}
+
+/// The objects a set of hold roots protects: each root and, when it is a
+/// finalized index, its children at both levels, as `session_hold_protected`
+/// follows them. A root whose index listing is not usable protects only
+/// itself here, so a broken listing cannot make a hold change fail.
+fn session_hold_coverage<S: AccountRows>(
+    rows: &S,
+    roots: impl IntoIterator<Item = ObjectId>,
+) -> R<BTreeSet<ObjectId>> {
+    let mut covered = BTreeSet::new();
+    for root in roots.into_iter().collect::<BTreeSet<_>>() {
+        let mut reached = Vec::new();
+        match visit_settlement_ids(rows, &[root], |id| {
+            reached.push(*id);
+            Ok(())
+        }) {
+            Ok(()) => covered.extend(reached),
+            Err(RowsError::Conflict(code)) if code == "index_membership_unrecorded" => {
+                covered.insert(root);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(covered)
+}
+
 pub fn prepare_session_settle_hold<S: AccountRows>(
     rows: &S,
     session: SessionRef,
@@ -778,6 +927,7 @@ pub fn clear_settled_session_hold<S: AccountRows>(
             "session_settle_candidate_mismatch".into(),
         ));
     }
+    let before = Some(hold.clone());
     for token in hold.committed.iter_mut().chain(&mut hold.provisional) {
         if settled_candidate_matches(token, candidate) {
             token.roots.clear();
@@ -799,7 +949,7 @@ pub fn clear_settled_session_hold<S: AccountRows>(
         // be checked against its sequence.
         hold.committed = hold.provisional.take();
     }
-    Ok(vec![Effect::SetSessionSettleHold(hold)])
+    replace_session_settle_hold(rows, before.as_ref(), hold)
 }
 
 fn settled_candidate_matches(token: &SessionHoldToken, candidate: (u64, [u8; 32])) -> bool {
@@ -857,11 +1007,14 @@ pub fn clear_refused_session_hold<S: AccountRows>(
         .is_some_and(|token| (token.seq, token.blob_b3) == candidate)
     {
         if head == Some(candidate) {
+            let before = hold.clone();
             hold.resolve(session, head)?;
+            return replace_session_settle_hold(rows, Some(&before), hold);
         } else if cancelled || head.is_some_and(|head| head.0 >= candidate.0) {
             // An occupied sequence or a durable cancellation cannot accept
             // this candidate. A lower head alone proves nothing: an earlier
-            // forward might still be delivered.
+            // forward might still be delivered. No reader saw a head naming
+            // it, so its roots get no head-named record.
             hold.provisional = None;
         } else {
             return Ok(vec![]);
@@ -1173,6 +1326,12 @@ pub enum Effect {
     SetObjectRefunded {
         id: ObjectId,
         refunded: bool,
+    },
+    /// Record a session claim's [`SessionClaimFate`]. A missing object is
+    /// left alone. `InsertObject` starts the row again with no fate.
+    SetSessionClaimFate {
+        id: ObjectId,
+        fate: SessionClaimFate,
     },
     /// Queue an R2 delete of a delete-intent object (`pending_revokes`, §7.3),
     /// keyed by its full R2 key. Drained by the `intent_revoke` task.
@@ -1869,6 +2028,11 @@ pub trait AccountRows {
     fn object_refunded(&self, _id: &ObjectId) -> R<bool> {
         Err(RowsError::Unimplemented("object_refunded"))
     }
+    /// The session claim fate recorded on the object, `None` when it has none
+    /// or the object does not exist (see [`SessionClaimFate`]).
+    fn session_claim_fate(&self, _id: &ObjectId) -> R<Option<SessionClaimFate>> {
+        Err(RowsError::Unimplemented("session_claim_fate"))
+    }
     /// True when a row in the PROTECTIVE SET (CLOUD_PLANE_V2.md §2) references
     /// the object: an entry in {Retained, Quarantined, Retiring, Rescuing} of a
     /// generation in {Staged, Retained} that lists it in `entry_support`, or a
@@ -1955,6 +2119,8 @@ pub struct MemRows {
     /// Objects whose bytes were refunded when their publication expired; see
     /// [`Effect::SetObjectRefunded`].
     pub refunded_objects: BTreeSet<ObjectId>,
+    /// See [`Effect::SetSessionClaimFate`].
+    pub session_claim_fates: BTreeMap<ObjectId, SessionClaimFate>,
     pub pending_revokes: BTreeSet<String>,
 }
 
@@ -2640,6 +2806,10 @@ impl AccountRows for MemRows {
         Ok(self.refunded_objects.contains(id))
     }
 
+    fn session_claim_fate(&self, id: &ObjectId) -> R<Option<SessionClaimFate>> {
+        Ok(self.session_claim_fates.get(id).copied())
+    }
+
     fn protective_reference(&self, id: &ObjectId) -> R<bool> {
         let generation_protective = |dev: &Pseudonym, rank: u64| {
             self.generations.get(&(*dev, rank)).is_some_and(|row| {
@@ -2764,6 +2934,7 @@ impl MemRows {
                 }
                 Effect::InsertObject(obj) => {
                     self.objects.insert(obj.object_id, obj.clone());
+                    self.session_claim_fates.remove(&obj.object_id);
                 }
                 Effect::UpsertAgentRecord(row) => {
                     self.agent_records.insert(row.row_key, row.clone());
@@ -3270,6 +3441,11 @@ impl MemRows {
                         self.refunded_objects.remove(id);
                     }
                 }
+                Effect::SetSessionClaimFate { id, fate } => {
+                    if self.objects.contains_key(id) {
+                        self.session_claim_fates.insert(*id, *fate);
+                    }
+                }
                 Effect::QueueIntentRevoke(key) => {
                     self.pending_revokes.insert(key.clone());
                 }
@@ -3364,10 +3540,22 @@ fn session_claim_inner<S: AccountRows>(
         } else {
             None
         };
-        let mut effects = Vec::with_capacity(2);
+        let mut effects = Vec::with_capacity(3);
         if arm_sweep && claim.state == ObjectState::Claimed {
             // A re-adopted claim carries a fresh expiry the sweep must meet.
             effects.extend(arm_session_claim_sweep(rows, claim.claim_expiry)?);
+        }
+        // The new row starts with no fate. A head-named record stays, since
+        // readers of that head may still fetch the object; an abandoned one
+        // is decided again by the sweep if this claim lapses as well.
+        if rows.session_claim_fate(&claim.object_id)? == Some(SessionClaimFate::HeadNamed) {
+            effects.insert(
+                0,
+                Effect::SetSessionClaimFate {
+                    id: claim.object_id,
+                    fate: SessionClaimFate::HeadNamed,
+                },
+            );
         }
         effects.insert(0, Effect::InsertObject(claim));
         return Ok(effects);
@@ -3493,6 +3681,15 @@ pub fn sweep_expired_session_claims<S: AccountRows>(
             sweep.held_seen = true;
         } else {
             effects.extend(session_claim_expiry_effects(*id, now_ms));
+            // No head-named record means no head ever named this claim, so
+            // `claim_delete` may take it without grace. One a superseded head
+            // named keeps its record and waits out the grace.
+            if rows.session_claim_fate(id)?.is_none() {
+                effects.push(Effect::SetSessionClaimFate {
+                    id: *id,
+                    fate: SessionClaimFate::Abandoned,
+                });
+            }
         }
         sweep.after = Some((*expiry, *id));
     }
@@ -3915,6 +4112,14 @@ fn session_settle_inner<S: AccountRows>(
             SettleDecision::Refuse { code, expire } => {
                 if expire {
                     effects.extend(session_claim_expiry_effects(*object_id, now_ms));
+                    // The token being settled names this claim, so readers of
+                    // its head may fetch it: it must wait out the grace.
+                    if rows.session_claim_fate(object_id)? != Some(SessionClaimFate::HeadNamed) {
+                        effects.push(Effect::SetSessionClaimFate {
+                            id: *object_id,
+                            fate: SessionClaimFate::HeadNamed,
+                        });
+                    }
                 }
                 report.refused.push(SessionSettleRefusal {
                     object_id: *object_id,
@@ -4085,9 +4290,12 @@ mod session_settle_tests {
     }
 
     /// Drive a retired claim through the delete executor's claim and confirm,
-    /// the only place its bytes leave `used_bytes`.
+    /// the only place its bytes leave `used_bytes`. It runs a full grace past
+    /// the expiry: a claim settlement refused was named by the head being
+    /// settled and waits out the grace, so only the sweep's abandoned claims
+    /// could go sooner.
     fn delete_through_reclamation(rows: &mut MemRows) {
-        let now = EXPIRY + 200_000;
+        let now = EXPIRY + crate::cloud::reclamation::RECLAMATION_GRACE_MS + 200_000;
         rows.apply(&claim_delete(rows, TAIL, now).unwrap()).unwrap();
         let token = rows.delete_claim(&TAIL).unwrap().unwrap().token;
         rows.apply(&confirm_delete(rows, &token, now).unwrap())
@@ -4290,6 +4498,144 @@ mod session_settle_tests {
         assert!(later.committed.is_none() && later.provisional.is_none());
     }
 
+    fn token(seq: u8, roots: Vec<ObjectId>) -> SessionHoldToken {
+        SessionHoldToken {
+            candidate_generation: u64::from(seq),
+            seq: u64::from(seq),
+            blob_b3: [seq; 32],
+            roots,
+        }
+    }
+
+    /// The T0/T1 sequence: a committed head names an uploaded, still-claimed
+    /// object, and the same holder's next head drops it before the first
+    /// head's settlement lands. Readers of the first head may still fetch the
+    /// object, so once its claim lapses it waits out the grace. A claim no
+    /// head ever named is still taken as soon as its claim has expired.
+    #[test]
+    fn a_claim_only_a_superseded_head_named_waits_out_grace() {
+        let mut rows = account();
+        let named = [0x71; 16];
+        let current = [0x72; 16];
+        let unnamed = [0x73; 16];
+        claim(&mut rows, named, 1);
+        claim(&mut rows, current, 2);
+        claim(&mut rows, unnamed, 3);
+        let before = SessionSettleHold {
+            session_ref: SESSION,
+            holder: HOLDER,
+            committed: Some(token(1, vec![named])),
+            provisional: Some(token(2, vec![current])),
+        };
+        rows.apply(&[Effect::SetSessionSettleHold(before.clone())])
+            .unwrap();
+        let mut after = before.clone();
+        after.resolve(&SESSION, Some((2, [2; 32]))).unwrap();
+        rows.apply(&replace_session_settle_hold(&rows, Some(&before), after).unwrap())
+            .unwrap();
+        assert_eq!(
+            rows.session_claim_fate(&named).unwrap(),
+            Some(SessionClaimFate::HeadNamed),
+            "the superseded head's claim must keep a head-named record"
+        );
+        assert_eq!(rows.session_claim_fate(&current).unwrap(), None);
+        assert_eq!(rows.session_claim_fate(&unnamed).unwrap(), None);
+
+        rows.apply(
+            &sweep_expired_session_claims(&rows, EXPIRY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        for id in [named, unnamed] {
+            assert_eq!(
+                rows.object(&id).unwrap().unwrap().state,
+                ObjectState::DeletePending
+            );
+        }
+        assert_eq!(
+            rows.object(&current).unwrap().unwrap().state,
+            ObjectState::Claimed,
+            "the current head's claim stays held"
+        );
+        assert_eq!(
+            rows.session_claim_fate(&unnamed).unwrap(),
+            Some(SessionClaimFate::Abandoned)
+        );
+        assert_eq!(
+            rows.session_claim_fate(&named).unwrap(),
+            Some(SessionClaimFate::HeadNamed),
+            "the sweep must not overwrite a head-named record"
+        );
+
+        let now = EXPIRY + 1;
+        assert!(claim_delete(&rows, unnamed, now).is_ok());
+        assert_eq!(
+            claim_delete(&rows, named, now),
+            Err(RowsError::Conflict("delete_grace_not_elapsed".into()))
+        );
+        assert!(claim_delete(
+            &rows,
+            named,
+            EXPIRY + crate::cloud::reclamation::RECLAMATION_GRACE_MS
+        )
+        .is_ok());
+
+        // The writer's own re-claim of the same object starts a new row, which
+        // keeps the head-named record.
+        let mut again = rows.object(&named).unwrap().unwrap();
+        again.claim_expiry = Some(EXPIRY * 3);
+        rows.apply(&session_claim(&rows, again, EXPIRY + 2).unwrap())
+            .unwrap();
+        assert_eq!(
+            rows.object(&named).unwrap().unwrap().state,
+            ObjectState::Claimed
+        );
+        assert_eq!(
+            rows.session_claim_fate(&named).unwrap(),
+            Some(SessionClaimFate::HeadNamed)
+        );
+    }
+
+    /// In the ordinary order a head's settlement lands before the next head
+    /// replaces it: settlement empties the token's roots, so the replacement
+    /// marks nothing and costs no object writes.
+    #[test]
+    fn replacing_a_settled_head_marks_nothing() {
+        let mut rows = account();
+        claim(&mut rows, TAIL, 1);
+        let next = [0x74; 16];
+        claim(&mut rows, next, 2);
+        rows.apply(&[Effect::SetSessionSettleHold(SessionSettleHold {
+            session_ref: SESSION,
+            holder: HOLDER,
+            committed: Some(token(1, vec![TAIL])),
+            provisional: None,
+        })])
+        .unwrap();
+        let observed = heads(&rows, &[TAIL], 2, true);
+        let (mut effects, report) =
+            session_settle(&rows, &SESSION, &HOLDER, &[TAIL], &observed, 2).unwrap();
+        assert_eq!(report.settled, vec![TAIL]);
+        effects.extend(clear_settled_session_hold(&rows, &SESSION, &HOLDER, (1, [1; 32])).unwrap());
+        rows.apply(&effects).unwrap();
+        let before = rows
+            .session_settle_hold(&SESSION, &HOLDER)
+            .unwrap()
+            .unwrap();
+        let mut after = before.clone();
+        after.provisional = Some(token(2, vec![next]));
+        after.resolve(&SESSION, Some((2, [2; 32]))).unwrap();
+        let effects = replace_session_settle_hold(&rows, Some(&before), after).unwrap();
+        assert!(
+            effects
+                .iter()
+                .all(|effect| matches!(effect, Effect::SetSessionSettleHold(_))),
+            "a settled head leaves no claim to mark: {effects:?}"
+        );
+        assert_eq!(rows.session_claim_fate(&TAIL).unwrap(), None);
+    }
+
     #[test]
     fn older_settlement_cannot_regress_a_newer_committed_hold() {
         let mut rows = account();
@@ -4385,7 +4731,7 @@ mod session_settle_tests {
         let mut rows = account();
         claim(&mut rows, TAIL, 1);
         let now = EXPIRY + 180_001;
-        rows.apply(&session_claim_expiry_effects(TAIL, now))
+        rows.apply(&sweep_expired_session_claims(&rows, now).unwrap().unwrap())
             .unwrap();
         rows.apply(&claim_delete(&rows, TAIL, now).unwrap())
             .unwrap();
@@ -4743,6 +5089,15 @@ mod session_settle_tests {
             "no refund at refusal"
         );
         assert!(!rows.object_refunded(&TAIL).unwrap());
+        assert_eq!(
+            rows.session_claim_fate(&TAIL).unwrap(),
+            Some(SessionClaimFate::HeadNamed),
+            "a claim the settled head named is never abandoned"
+        );
+        assert_eq!(
+            claim_delete(&rows, TAIL, EXPIRY + 200_000),
+            Err(RowsError::Conflict("delete_grace_not_elapsed".into()))
+        );
 
         // A later delivery naming the same tail is refused again and still
         // refunds nothing.

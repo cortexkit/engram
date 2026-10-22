@@ -519,6 +519,142 @@ pub(super) fn lost_forward(harness: &ScenarioMutex<WorkerHarness>) -> Result<(),
     Ok(())
 }
 
+/// One object's `(state, session_claim_fate, delete rows)` as stored.
+fn reclamation_row(
+    harness: &mut WorkerHarness,
+    account: &V2Account,
+    id: [u8; 16],
+) -> Result<Vec<Option<String>>, String> {
+    let rows = harness.account_rows(
+        account.id,
+        &format!(
+            "SELECT o.state,o.session_claim_fate,(SELECT COUNT(*) FROM v2_deletes d WHERE d.object_id=o.object_id) FROM v2_objects o WHERE o.object_id=x'{}'",
+            hex(&id)
+        ),
+    )?;
+    rows.into_iter()
+        .next()
+        .ok_or_else(|| format!("object {} has no row", hex(&id)))
+}
+
+/// The T0/T1 sequence. A holder commits head 1 naming an uploaded, still
+/// claimed tail, then head 2 that drops it, while head 1's settlement is
+/// still queued in the session object's outbox. Head 2's promotion replaces
+/// head 1's settlement hold, so nothing holds the tail any more, and once its
+/// claim expires the account alarm's sweep makes it `DeletePending`. A reader
+/// that fetched head 1 just before head 2 committed may still fetch the tail,
+/// so it waits out the full grace like settled data, while a claim no head
+/// ever named lapses beside it and is deleted at once. Head 1's late delivery
+/// is refused as superseded and settles nothing; head 2's settles its own
+/// tail. A full grace later the dropped tail is deleted too.
+pub(super) fn superseded_head_claim(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0x3e, 1_000_000)?;
+    let session = [0x3e; 16];
+    let dropped = [0x6a; 16];
+    let current = [0x6b; 16];
+    let unnamed = [0x6c; 16];
+    for (n, id) in [dropped, current, unnamed].into_iter().enumerate() {
+        claim_upload(&account, session, id, n as u64 + 1)?;
+    }
+    let charged = account.used_bytes()?;
+    // Park the session object's delivery alarm so head 1's settlement stays
+    // queued until head 2 has replaced its hold.
+    alarm(&account, session, true, false)?;
+    let term = acquire(&account, session)?;
+    assert_response(
+        &send_cas(
+            &account,
+            &cas(&account, session, term, 1, vec![dropped]),
+            false,
+        )?,
+        200,
+        "head 1 names the tail",
+    )?;
+    assert_response(
+        &send_cas(
+            &account,
+            &cas(&account, session, term, 2, vec![current]),
+            false,
+        )?,
+        200,
+        "head 2 drops the tail",
+    )?;
+    let row = |cells: [&str; 3]| cells.map(|cell| Some(cell.to_owned())).to_vec();
+    assert_equal(
+        reclamation_row(&mut harness, &account, dropped)?,
+        row(["0", "1", "0"]),
+        "the tail only the superseded head named is Claimed with a head-named record",
+    )?;
+
+    // Past the ten-minute claims and the edge upload window behind them, but
+    // nowhere near the seven-day grace.
+    harness.age_account_clock(account.id, 20 * 60 * 1000)?;
+    test_usage(&account, serde_json::json!({"op":"account_alarm"}))?;
+    wait_for(&account, "the never-named claim to leave R2", |account| {
+        Ok(account.r2_object(&unnamed)?.is_none())
+    })?;
+    wait_for(
+        &account,
+        "the never-named claim's delete to be confirmed",
+        |account| Ok(account.used_bytes()? < charged),
+    )?;
+    let after_unnamed = account.used_bytes()?;
+    assert_equal(
+        reclamation_row(&mut harness, &account, unnamed)?,
+        row(["4", "2", "0"]),
+        "the claim no head named was abandoned and deleted without grace",
+    )?;
+    assert_equal(
+        reclamation_row(&mut harness, &account, dropped)?,
+        row(["2", "1", "0"]),
+        "the superseded head's tail is DeletePending, unclaimed, inside its grace",
+    )?;
+    assert!(
+        account.r2_object(&dropped)?.is_some(),
+        "a reader of the superseded head can still fetch its tail"
+    );
+    assert_equal(
+        reclamation_row(&mut harness, &account, current)?,
+        row(["0", "0", "0"]),
+        "the current head's tail stays held",
+    )?;
+
+    alarm(&account, session, false, true)?;
+    wait_settled(&account, session, 2)?;
+    assert_equal(
+        reclamation_row(&mut harness, &account, current)?[0].clone(),
+        Some("1".to_owned()),
+        "head 2's delivery settles its tail",
+    )?;
+    assert_equal(
+        reclamation_row(&mut harness, &account, dropped)?,
+        row(["2", "1", "0"]),
+        "head 1's superseded delivery settles nothing",
+    )?;
+
+    harness.age_account_clock(
+        account.id,
+        engram_core::cloud::reclamation::RECLAMATION_GRACE_MS,
+    )?;
+    test_usage(&account, serde_json::json!({"op":"account_alarm"}))?;
+    wait_for(
+        &account,
+        "the dropped tail to leave R2 after its grace",
+        |account| Ok(account.r2_object(&dropped)?.is_none()),
+    )?;
+    wait_for(
+        &account,
+        "the dropped tail's delete to be confirmed",
+        |account| Ok(account.used_bytes()? < after_unnamed),
+    )?;
+    assert_equal(
+        reclamation_row(&mut harness, &account, dropped)?[0].clone(),
+        Some("4".to_owned()),
+        "after a full grace the dropped tail is deleted",
+    )
+}
+
 pub(super) fn batch_floor_fresh(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let mut harness = harness.lock()?;
     let account = V2Account::create(&harness, 0x3a, 1_000_000)?;

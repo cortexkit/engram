@@ -3071,7 +3071,7 @@ impl<B: SqlBackend> SqlRows<B> {
 
     fn ensure_publish_schema(&self) -> R<()> {
         const SCHEMA: &[&str] = &[
-            "CREATE TABLE IF NOT EXISTS v2_objects (object_id BLOB PRIMARY KEY, object_type INTEGER NOT NULL, state INTEGER NOT NULL, wire_len INTEGER NOT NULL, wire_b3 BLOB NOT NULL, upload_seq INTEGER NOT NULL, refcount INTEGER NOT NULL, unreferenced_since INTEGER, session_provenance TEXT, claim_expiry INTEGER)",
+            "CREATE TABLE IF NOT EXISTS v2_objects (object_id BLOB PRIMARY KEY, object_type INTEGER NOT NULL, state INTEGER NOT NULL, wire_len INTEGER NOT NULL, wire_b3 BLOB NOT NULL, upload_seq INTEGER NOT NULL, refcount INTEGER NOT NULL, unreferenced_since INTEGER, session_provenance TEXT, claim_expiry INTEGER, session_claim_fate INTEGER NOT NULL DEFAULT 0)",
             "CREATE TABLE IF NOT EXISTS v2_pending (object_id BLOB PRIMARY KEY, pub_id BLOB NOT NULL, object_type INTEGER NOT NULL, wire_len INTEGER NOT NULL, wire_b3 BLOB NOT NULL, state INTEGER NOT NULL, in_closure INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS v2_pending_pub_id ON v2_pending(pub_id, object_id)",
             "CREATE TABLE IF NOT EXISTS v2_reservation_holds (pub_id BLOB NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, PRIMARY KEY(pub_id, object_id))",
@@ -3152,20 +3152,13 @@ impl<B: SqlBackend> SqlRows<B> {
             // Session claims still Claimed, by expiry: the sweep of expired,
             // never-settled claims and its re-arm (the earliest expiry).
             "CREATE INDEX IF NOT EXISTS v2_objects_session_claim_expiry ON v2_objects(claim_expiry, object_id) WHERE state=0 AND session_provenance IS NOT NULL",
-            // Abandoned session claims (lapsed unsettled, now DeletePending),
-            // which the delete-claim walk takes without grace once the claim
-            // has expired. Its own index keeps that lane a bounded in-order
-            // read instead of a walk past every object still inside grace;
-            // `claim_expiry` rides along so the expiry test needs no row
-            // lookup. The predicate is `abandoned_session_lane!` in
-            // reclamation_tasks.rs.
-            "CREATE INDEX IF NOT EXISTS v2_objects_session_abandoned ON v2_objects(unreferenced_since, object_id, claim_expiry) WHERE state=2 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND unreferenced_since IS NOT NULL AND refcount=0",
         ];
         for statement in SCHEMA {
             self.counting
                 .exec_direct(statement, &[])
                 .map_err(RowsError::Storage)?;
         }
+        self.ensure_session_claim_fate_schema()?;
         // The usage buffer's schema is metering bookkeeping: metered, but
         // kept out of the per-route row budgets like the buffer's other rows.
         for statement in usage_rows::USAGE_SCHEMA {
@@ -3173,6 +3166,44 @@ impl<B: SqlBackend> SqlRows<B> {
                 .exec_usage(statement, &[])
                 .map_err(RowsError::Storage)?;
         }
+        Ok(())
+    }
+
+    /// Give `v2_objects` its `session_claim_fate` column (see
+    /// `SessionClaimFate`) and build the index of the abandoned-session lane
+    /// on it. An account created before the column existed gets it by
+    /// `ALTER TABLE`, before the index that names it; its rows start with no
+    /// fate, so none of them is taken without grace. The column is probed
+    /// with a `LIMIT 0` read, as in `ensure_declaration_paging_schema`.
+    fn ensure_session_claim_fate_schema(&self) -> R<()> {
+        match self.counting.query_typed::<V2CountSqlRow>(
+            "SELECT 0 AS count FROM v2_objects WHERE session_claim_fate IS NULL LIMIT 0",
+            &[],
+        ) {
+            Ok(_) => {}
+            Err(error) if error.contains("session_claim_fate") => {
+                self.counting
+                    .exec_direct(
+                        "ALTER TABLE v2_objects ADD COLUMN session_claim_fate INTEGER NOT NULL DEFAULT 0",
+                        &[],
+                    )
+                    .map_err(RowsError::Storage)?;
+            }
+            Err(error) => return Err(RowsError::Storage(error)),
+        }
+        // Abandoned session claims (lapsed unsettled with no head ever naming
+        // them, now DeletePending), which the delete-claim walk takes without
+        // grace once the claim has expired. Its own index keeps that lane a
+        // bounded in-order read instead of a walk past every object still
+        // inside grace; `claim_expiry` rides along so the expiry test needs
+        // no row lookup. The predicate is `abandoned_session_lane!` in
+        // reclamation_tasks.rs.
+        self.counting
+            .exec_direct(
+                "CREATE INDEX IF NOT EXISTS v2_objects_session_abandoned ON v2_objects(unreferenced_since, object_id, claim_expiry) WHERE state=2 AND session_claim_fate=2 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND unreferenced_since IS NOT NULL AND refcount=0",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
         Ok(())
     }
 
@@ -3709,6 +3740,7 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::InsertDelete(row) => ("INSERT OR REPLACE INTO v2_deletes (object_id,scheduled_at,token) VALUES (?,?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(sql_i64(row.scheduled_at)?), SqlParam::Text(serde_json::to_string(&row.token).map_err(|e| RowsError::InvalidInput(e.to_string()))?)]),
             Effect::RemoveDelete(id) => ("DELETE FROM v2_deletes WHERE object_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::RecordRetired(row) => ("INSERT OR REPLACE INTO v2_retired (object_id,retired_at) VALUES (?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(sql_i64(row.retired_at)?)]),
+            Effect::SetSessionClaimFate { id, fate } => ("UPDATE v2_objects SET session_claim_fate=? WHERE object_id=?", vec![SqlParam::Integer(SessionClaimFate::code(Some(*fate))), SqlParam::Blob(id.to_vec())]),
             Effect::SetTask(row) => {
                 let task_key = publication_task_key_from_cursor(row.kind, row.cursor.as_deref())?;
                 // Unchanged obligations must not rewrite secondary indexes for every claim in a batch.
@@ -4669,6 +4701,20 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Ok(!rows.is_empty())
     }
 
+    fn session_claim_fate(&self, id: &ObjectId) -> R<Option<SessionClaimFate>> {
+        let code = self
+            .counting
+            .query_typed::<V2CountSqlRow>(
+                "SELECT session_claim_fate AS count FROM v2_objects WHERE object_id=?",
+                &[SqlParam::Blob(id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?
+            .first()
+            .and_then(|row| row.count)
+            .unwrap_or(0);
+        SessionClaimFate::from_code(code)
+    }
+
     fn protective_reference(&self, id: &ObjectId) -> R<bool> {
         let by_entry = self
             .counting
@@ -5585,10 +5631,11 @@ pub fn sweep_reservations_page<S: AccountRows>(rows: &mut S, now: u64) -> R<bool
     let swept = if let Some(mut effects) =
         engram_core::cloud::rows::sweep_expired_session_claims(&*rows, now)?
     {
-        // A claim the sweep expires is `DeletePending` and claimable at once:
-        // core `claim_delete` waives the grace window for it. The delete-claim
-        // task may already be armed for a grace end days away, and arming it
-        // only when absent would leave it there, so pull it forward to now.
+        // A claim the sweep expires is `DeletePending`, and one no head ever
+        // named is claimable at once: core `claim_delete` waives the grace
+        // window for it. The delete-claim task may already be armed for a
+        // grace end days away, and arming it only when absent would leave it
+        // there, so pull it forward to now.
         if effects.iter().any(|effect| {
             matches!(
                 effect,

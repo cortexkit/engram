@@ -1419,8 +1419,10 @@ fn promote_forwarded_hold<S: AccountRows>(
 ) -> std::result::Result<(), RowsError> {
     require_admitted_incarnation(&*page, incarnation, "session_hold_incarnation_mismatch")?;
     if let Some(mut hold) = page.session_settle_hold(session_ref, holder)? {
+        let before = hold.clone();
         hold.resolve(session_ref, Some(candidate))?;
-        page.apply(&[rows_sql::Effect::SetSessionSettleHold(hold)])?;
+        let effects = rows_sql::replace_session_settle_hold(&*page, Some(&before), hold)?;
+        page.apply(&effects)?;
     }
     Ok(())
 }
@@ -1451,6 +1453,7 @@ fn resolve_cancelled_candidate<S: AccountRows>(
     if Some(&hold) != current {
         return Err(RowsError::Conflict("session_hold_head_unresolved".into()));
     }
+    let before = hold.clone();
     if outcome == "committed" {
         hold.resolve(session_ref, Some(cancelled_candidate))?;
     } else {
@@ -1458,7 +1461,14 @@ fn resolve_cancelled_candidate<S: AccountRows>(
         // this exact candidate against late delivery.
         hold.provisional = None;
     }
-    page.apply(&[rows_sql::Effect::SetSessionSettleHold(hold)])
+    if outcome == "cancelled" {
+        // Fenced before it could commit: no reader saw a head naming its
+        // roots. "superseded" proves less, since the head may have moved past
+        // this candidate after it committed.
+        return page.apply(&[rows_sql::Effect::SetSessionSettleHold(hold)]);
+    }
+    let effects = rows_sql::replace_session_settle_hold(&*page, Some(&before), hold)?;
+    page.apply(&effects)
 }
 
 /// Releases the forwarded candidate from the holder's settlement hold after

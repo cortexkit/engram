@@ -1038,15 +1038,17 @@ pub fn retirement_page<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<Page
 // ------------------------------------------------------------- delete claim
 
 /// The abandoned-session lane of the delete-claim walk, as one SQL predicate:
-/// objects a session claimed that went `Claimed -> DeletePending` (state 2)
-/// when the claim lapsed unsettled, still unreferenced. Core `claim_delete`
-/// lets exactly these skip the grace window once `claim_expiry` has passed
-/// (an unsettled claim was never visible to any reader, so there is nothing
-/// to undo), while a settled, `Live` session object waits like any other.
+/// objects a session claimed that the expiry sweep moved `Claimed ->
+/// DeletePending` (state 2) when the claim lapsed unsettled with no head ever
+/// naming it (`session_claim_fate=2`, `SessionClaimFate::Abandoned`), still
+/// unreferenced. Core `claim_delete` lets exactly these skip the grace window
+/// once `claim_expiry` has passed: no head could lead a reader to them, so
+/// there is nothing to wait for. A settled, `Live` session object, and a claim
+/// a superseded head named, wait like any other.
 /// The partial index `v2_objects_session_abandoned` has the same predicate.
 macro_rules! abandoned_session_lane {
     () => {
-        "state=2 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND unreferenced_since IS NOT NULL AND refcount=0"
+        "state=2 AND session_claim_fate=2 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND unreferenced_since IS NOT NULL AND refcount=0"
     };
 }
 

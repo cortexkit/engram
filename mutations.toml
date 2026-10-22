@@ -1114,6 +1114,51 @@ expect_red = ["reclamation_scheduler::deadline_repair_pulls_the_delete_claim_wal
 expect_message = "deadline repair must make an abandoned session claim due at its own stamp"
 
 [[control]]
+id = "superseded-head-claim-recorded-head-named"
+guards = "Replacing a settlement hold records every still-Claimed object a superseded head named, so the expiry sweep never abandons it and it waits out the grace"
+file = "engram-core/src/cloud/rows.rs"
+old = '''    if !dropped.is_empty() {
+        // A kept token counts'''
+new = '''    if false && !dropped.is_empty() { // NON-VACUITY BREAK: record nothing for superseded heads
+        // A kept token counts'''
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["session_claim_a_superseded_head_named_waits_out_grace"]
+expect_message = "the tail only the superseded head named is Claimed with a head-named record"
+
+[[control]]
+id = "claim-delete-waiver-requires-abandoned-record"
+guards = "Core claim_delete waives grace only for a session claim the expiry sweep recorded as abandoned, never for one a superseded head named"
+file = "engram-core/src/cloud/reclamation.rs"
+old = '''        && rows.session_claim_fate(&object_id)?
+            == Some(crate::cloud::rows::SessionClaimFate::Abandoned);'''
+new = '''        && rows.session_claim_fate(&object_id)?
+            == Some(crate::cloud::rows::SessionClaimFate::Abandoned);
+    let abandoned = object.session_provenance.is_some() && object.state == ObjectState::DeletePending; // NON-VACUITY BREAK: waive grace for every lapsed session row'''
+test_file = "engram-core/src/cloud/rows.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::rows::session_settle_tests::a_claim_only_a_superseded_head_named_waits_out_grace"]
+expect_message = "delete_grace_not_elapsed"
+
+[[control]]
+id = "session-claim-expiry-sweep-records-abandoned"
+guards = "The expiry sweep records a never-named lapsed claim as abandoned, which alone lets the delete-claim walk take it without grace"
+file = "engram-core/src/cloud/rows.rs"
+old = "            if rows.session_claim_fate(id)?.is_none() {"
+new = "            if false && rows.session_claim_fate(id)?.is_none() { // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::an_expired_session_claim_wakes_the_delete_claim_walk_and_is_deleted_in_one_cycle"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
 id = "session-hold-confirm-delete"
 guards = "Delete confirmation rechecks account-side accepted-head holds"
 file = "engram-core/src/cloud/reclamation.rs"

@@ -98,8 +98,9 @@ and SQL cutoff derives from it.
   pin or a protective entry → `Live` if any entry in the protective set
   references it, else `ProtectedUnknown`. The walk is TOTAL over unclaimed
   rows and driven to completion by §7.4; no row waits for a client. Session
-  rows are the one exception to grace: an unclaimed SESSION row is eligible
-  for a token as soon as its claim expiry has passed, because nothing but
+  rows are the one exception to grace: an unclaimed SESSION row the
+  session-expiry sweep ABANDONED is eligible for a token as soon as its claim
+  expiry has passed, because no session head ever named it and nothing but
   the writer's own re-claim (§5.8) can ever reference it — with one fence:
   an edge receipt admitted before expiry may still be WRITING. Delete-
   confirm for any row therefore waits until `expiry + MAX_EDGE_UPLOAD_MS`
@@ -117,13 +118,30 @@ and SQL cutoff derives from it.
   written over bytes still in R2. The same rule closes the corresponding
   publish-plane race for abandoned reservation claims.
   The `delete_claim` walk selects these session rows (`DeletePending`, session
-  provenance, `refcount == 0`, `claim_expiry ≤ now`) in a lane of their own
-  with no grace cutoff, merged in `unreferenced_since` order with the
-  past-grace lane; the session-expiry sweep that makes such a row wakes
-  `delete_claim` at once instead of leaving it armed for a later grace end.
-  Both lanes only nominate: every candidate is still decided by the one
-  `claim_delete` predicate, which alone issues a token. A settled (`Live`)
-  session row waits out the grace like any other.
+  provenance, `session_claim_fate = Abandoned`, `refcount == 0`,
+  `claim_expiry ≤ now`) in a lane of their own with no grace cutoff, merged in
+  `unreferenced_since` order with the past-grace lane; the session-expiry sweep
+  that makes such a row wakes `delete_claim` at once instead of leaving it
+  armed for a later grace end. Both lanes only nominate: every candidate is
+  still decided by the one `claim_delete` predicate, which alone issues a
+  token. A settled (`Live`) session row waits out the grace like any other.
+  So does a claim a superseded head named. Every session reader resolves
+  bytes through the CURRENT head, but a reader that fetched head N just
+  before head N+1 committed still fetches head N's objects afterwards. When
+  a settlement hold is replaced because the head moved past one of its
+  tokens (`replace_session_settle_hold`), every still-`Claimed` object that
+  token covered (directly or through a finalized index) and the remaining
+  tokens do not cover is recorded `HeadNamed`, as is a claim settlement of a
+  committed token refuses as expired. The sweep records `Abandoned`
+  only on a claim with no record, and only `Abandoned` waives grace; rows that
+  reach `DeletePending` any other way (a human `ReclaimUnknown`) wait for
+  grace from their stamp, and a voided token
+  leaves the row's record as it was. A
+  provisional token the session object proved never committed (a durable
+  cancellation or an occupied sequence) leaves no record, since no reader
+  saw it. A token whose settlement landed has no roots left, so ordinary head
+  movement writes nothing. `InsertObject` starts a row with no record; the
+  writer's re-claim of an object carries a `HeadNamed` record forward.
 - **Delete episodes never share a sequence.** The `episode_seq` in a delete
   token and in the intent key `{account}/retired/{account_generation}/
   {episode_seq}` is allocated from a per-account MONOTONE, NEVER-REUSED

@@ -107,6 +107,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["session", "reclamation"],
     ),
     (
+        "session_claim_a_superseded_head_named_waits_out_grace",
+        session_deletion_safety::superseded_head_claim,
+        &["session", "reclamation", "object", "state"],
+    ),
+    (
         "session_lost_forward_keeps_both_heads_until_resolved",
         session_deletion_safety::lost_forward,
         &["session"],
@@ -767,6 +772,7 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
         | "session_crash_before_arm_replay_repairs_delivery"
         | "session_unsettled_head_survives_claim_expiry"
         | "session_lost_forward_keeps_both_heads_until_resolved"
+        | "session_claim_a_superseded_head_named_waits_out_grace"
         | "nonexistent_accounts_leave_no_rows_or_alarm"
         | "abandoned_index_alarm_removes_old_pages_and_preserves_finalized"
         | "edge_unauthenticated_sync_is_unbilled"
