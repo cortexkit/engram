@@ -354,6 +354,44 @@ fn copy_range(
     }
 }
 
+/// Copy `stream`'s bytes from `from` into `out`, up to `limit`, out of every WAL
+/// seq this device still holds through `through` (zero reads nothing).
+///
+/// A seq the store does not hold contributes nothing and is never an error: a
+/// completed fold deletes the seqs below its retention floor, and the WAL
+/// watermark also counts seqs uploaded from elsewhere. `copy_range` only
+/// extends `out` contiguously, so a missing seq leaves `out` short and the
+/// caller reads the rest from the cloud. WAL reads are slab-bounded: no read
+/// allocates the container's backlog.
+fn copy_held_wal(
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+    through: u64,
+    stream: &str,
+    from: u64,
+    limit: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let Some((first, last)) = store.session_wal_held_range(session_ref).map_err(storage)? else {
+        return Ok(());
+    };
+    for seq in first..=last.min(through) {
+        let Some(raw) = store
+            .read_held_session_wal(session_ref, seq)
+            .map_err(storage)?
+        else {
+            continue;
+        };
+        for record in session::records::decode(&raw).map_err(storage)? {
+            copy_range(&record, stream, from, limit, out);
+        }
+        if out.len() == limit {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value) -> Result<Value> {
     let from = number(params, "fromOffset")?;
     let limit = usize::try_from(number(params, "limit")?).map_err(|_| invalid_field("limit"))?;
@@ -410,18 +448,15 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
         None => true,
     };
     let local_read_end = if cut_verified { local_end } else { 0 };
-    // WAL reads are slab-bounded too: no read allocates the container's backlog.
-    for seq in 1..=local_read_end {
-        let raw = store
-            .read_session_wal(session_ref, seq, seq)
-            .map_err(storage)?;
-        for record in session::records::decode(&raw).map_err(storage)? {
-            copy_range(&record, stream, from, limit, &mut bytes);
-        }
-        if bytes.len() == limit {
-            break;
-        }
-    }
+    copy_held_wal(
+        store,
+        session_ref,
+        local_read_end,
+        stream,
+        from,
+        limit,
+        &mut bytes,
+    )?;
     let requested = end.saturating_sub(from).min(limit as u64) as usize;
     if !cut_verified
         || bytes.len() != requested
@@ -474,17 +509,15 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
             // Unbound reads may include offline appends. Cut reads use only the
             // cloud prefix just checked against the manifest, never a local suffix.
             let stitch_end = if cut_end.is_none() { local_end } else { 0 };
-            for seq in 1..=stitch_end {
-                let raw = store
-                    .read_session_wal(session_ref, seq, seq)
-                    .map_err(storage)?;
-                for record in session::records::decode(&raw).map_err(storage)? {
-                    copy_range(&record, stream, from, limit, &mut cloud_bytes);
-                }
-                if cloud_bytes.len() == limit {
-                    break;
-                }
-            }
+            copy_held_wal(
+                store,
+                session_ref,
+                stitch_end,
+                stream,
+                from,
+                limit,
+                &mut cloud_bytes,
+            )?;
             bytes = cloud_bytes;
         }
     }
@@ -787,6 +820,74 @@ mod tests {
             offsets(&state, id, "reserved:mc").unwrap()["cloudOffset"],
             14
         );
+    }
+
+    /// Delete WAL seqs below `floor` the way a completed fold does.
+    fn prune_wal_below(state: &EngramState, id: [u8; 16], floor: u64, last_seq: u64) {
+        let store = state.store.as_ref().unwrap();
+        let plan = engram_store::WriterFoldPlan {
+            covered_through: 0,
+            last_seq,
+            retention_floor: floor,
+            lease_term: 1,
+            account_generation: 1,
+            token_seq: 1,
+            token_header_hash: [0x51; 32],
+            signed_token_header: Vec::new(),
+            objects: Vec::new(),
+            memberships: Vec::new(),
+        };
+        store.put_writer_fold_plan(id, &plan, &[]).unwrap();
+        store
+            .complete_writer_fold_plan(id, plan.token_header_hash)
+            .unwrap();
+        assert_eq!(
+            store.session_wal_held_range(id).unwrap(),
+            Some((floor, last_seq))
+        );
+    }
+
+    #[test]
+    fn read_after_fold_pruning_serves_held_seqs_and_sends_pruned_ones_to_the_cloud() {
+        let (_dir, state) = fixture();
+        let id = [10; 16];
+        active(&state, id);
+        for (at, record) in [b"aaa", b"bbb", b"ccc", b"ddd"].into_iter().enumerate() {
+            execute(
+                &state,
+                "reserved:mc",
+                "session.admit",
+                &params(id, at as u64 * 3, record),
+            )
+            .unwrap();
+        }
+        prune_wal_below(&state, id, 3, 4);
+        let read = |from: u64, limit: u64| {
+            execute(
+                &state,
+                "reserved:mc",
+                "session.read",
+                &json!({"sessionRef":crate::hex16(&id),"fromOffset":from,"limit":limit}),
+            )
+        };
+        // Bytes in pruned seqs go to the cloud path. This fixture is not
+        // enrolled, so that path answers `lease_unavailable`. A seq missing
+        // from the local WAL must never surface as a storage error.
+        for (from, limit) in [(0, 64), (4, 1), (5, 4)] {
+            let error = read(from, limit).unwrap_err();
+            assert_eq!(
+                error,
+                json!({"error":"lease_unavailable"}),
+                "read from {from} must fall back to the cloud, not fail on a pruned seq"
+            );
+        }
+        // Bytes wholly inside seqs still held are served from the local WAL.
+        assert_eq!(
+            read(6, 64).unwrap(),
+            json!({"bytes":crate::hex_bytes(b"cccddd"),"fromOffset":6,"endOffset":12,"streamEnd":12})
+        );
+        assert_eq!(read(7, 4).unwrap()["bytes"], crate::hex_bytes(b"ccdd"));
+        assert_eq!(read(12, 6).unwrap()["bytes"], "");
     }
 
     /// Run `call` on another thread while this thread holds the session's

@@ -4891,6 +4891,50 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// The lowest and highest WAL seqs this store still holds for the session,
+    /// or `None` when it holds none. A completed fold deletes the seqs below
+    /// its retention floor, and `session_wal_watermark` also counts seqs that
+    /// were uploaded but are not stored here, so `1..=watermark` can name seqs
+    /// with no row. A reader of local bytes walks this range instead.
+    pub fn session_wal_held_range(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<(u64, u64)>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT MIN(seq),MAX(seq) FROM session_wal_records WHERE session_ref=?1",
+                    params![session_ref],
+                    |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+                )
+            })
+            .map(|range| match range {
+                (Some(first), Some(last)) => Some((first as u64, last as u64)),
+                _ => None,
+            })
+            .map_err(Into::into)
+    }
+
+    /// One WAL seq's bytes, or `None` when this store does not hold that seq
+    /// (a fold pruned it, or it was never stored on this device). Unlike
+    /// `read_session_wal`, a missing seq is an answer, not an error.
+    pub fn read_held_session_wal(
+        &self,
+        session_ref: [u8; 16],
+        seq: u64,
+    ) -> Result<Option<Vec<u8>>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT bytes FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
+                    params![session_ref, sql_u64(seq)?],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()
+            })
+            .map_err(Into::into)
+    }
+
     pub fn put_writer_uploaded_through(
         &self,
         session_ref: [u8; 16],
@@ -7313,6 +7357,42 @@ mod tests {
         let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
         assert_eq!(s.session_wal_watermark(session).unwrap(), 5);
         assert_eq!(s.append_session_wal(session, b"next").unwrap(), 6);
+    }
+
+    #[test]
+    fn held_wal_range_and_reads_skip_seqs_a_fold_pruned() {
+        let (_dir, s) = store();
+        let session = [6; 16];
+        assert_eq!(s.session_wal_held_range(session).unwrap(), None);
+        assert_eq!(s.read_held_session_wal(session, 1).unwrap(), None);
+        for record in [b"one", b"two", b"six", b"ten"] {
+            s.append_session_wal(session, record).unwrap();
+        }
+        // A completed fold with retention floor 3 deletes seqs 1 and 2.
+        let mut plan = sample_fold_plan();
+        plan.covered_through = 0;
+        plan.last_seq = 4;
+        plan.retention_floor = 3;
+        s.put_writer_fold_plan(session, &plan, &[]).unwrap();
+        s.complete_writer_fold_plan(session, plan.token_header_hash)
+            .unwrap();
+        assert_eq!(s.session_wal_held_range(session).unwrap(), Some((3, 4)));
+        assert_eq!(s.read_held_session_wal(session, 1).unwrap(), None);
+        assert_eq!(s.read_held_session_wal(session, 2).unwrap(), None);
+        assert_eq!(
+            s.read_held_session_wal(session, 3).unwrap().as_deref(),
+            Some(&b"six"[..])
+        );
+        assert_eq!(
+            s.read_held_session_wal(session, 4).unwrap().as_deref(),
+            Some(&b"ten"[..])
+        );
+        assert_eq!(s.read_held_session_wal(session, 5).unwrap(), None);
+        assert!(
+            s.read_session_wal(session, 1, 1).is_err(),
+            "the strict range reader still refuses a pruned seq"
+        );
+        assert_eq!(s.session_wal_held_range([7; 16]).unwrap(), None);
     }
 
     #[test]

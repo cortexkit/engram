@@ -3447,6 +3447,20 @@ expect_red = ["session_door::tests::largest_door_calls_fit_daemon_json_body"]
 expect_message = "admit JSON exceeds daemon body limit"
 
 [[control]]
+id = "session-door-read-skips-pruned-wal-seqs"
+guards = "A WAL seq a completed fold pruned sends session.read to the cloud path instead of failing with a storage error"
+file = "engram-module/src/session_door.rs"
+old = "    for seq in first..=last.min(through) {"
+new = "    for seq in 1..=last.min(through) { if store.read_held_session_wal(session_ref, seq).map_err(storage)?.is_none() { return Err(storage(\"session WAL range is incomplete\")); } // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::read_after_fold_pruning_serves_held_seqs_and_sends_pruned_ones_to_the_cloud"]
+expect_message = "must fall back to the cloud, not fail on a pruned seq"
+
+[[control]]
 id = "reply-serialized-body-budget"
 guards = "Reply JSON including wrappers and escaping is refused above the daemon body budget"
 file = "engram-module/src/reply.rs"

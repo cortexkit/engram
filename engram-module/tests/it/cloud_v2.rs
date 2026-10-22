@@ -6708,6 +6708,123 @@ fn session_door_two_principals_replay_and_cache_from_real_worker() {
     });
 }
 
+/// Decode a `session.read` reply's hex `bytes`.
+fn read_bytes(reply: &Value) -> Vec<u8> {
+    let encoded = reply["result"]["bytes"].as_str().unwrap();
+    (0..encoded.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&encoded[at..at + 2], 16).unwrap())
+        .collect()
+}
+
+/// The session's holder reads its own stream back after a completed fold has
+/// deleted the oldest WAL seqs from its local store. Bytes in the pruned seqs
+/// come from the cloud, bytes in seqs still held come from the local WAL, and
+/// a cut-bound read still checks what it serves against the manifest digest.
+#[test]
+fn session_door_holder_reads_back_after_fold_prunes_its_wal_from_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf_slot = support::kdf();
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account = [0xE6; 16];
+    let mut client = worker.client_for_account(account).unwrap();
+    let jwt = client.account_jwt().to_owned();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let url = proxy.url();
+    tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
+        let (a,a_module,mut operator,a_route,a_handle) = open_supervised_engram_for_door().await;
+        enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
+        configure_door_cloud(&a,&url,&jwt);
+        let (mc,mut mc_stream,mc_route) = open_door_participant(&a,&a_handle,"mc").await;
+        let (ent,mut cut_stream,cut_route) = open_door_participant(&a,&a_handle,"entorhinal").await;
+        let session = [0x6a;16]; let id = hex(&session);
+        // Eight 1 MiB admissions, one WAL seq each, pass the writer's 4 MiB
+        // tail-byte fold trigger. The fold packs them into 3 MiB slabs and keeps
+        // only the last, open slab's seqs locally. No two chunks share a byte
+        // pattern, so a misplaced range cannot compare equal.
+        const CHUNK: usize = 1_048_576;
+        let mut payload = Vec::new();
+        for chunk in 0..8u64 {
+            let bytes: Vec<u8> = (0..CHUNK as u64).map(|at| ((at * 7 + chunk * 13) % 251) as u8).collect();
+            let reply = rpc(&mut mc_stream,mc_route,10+chunk,"session.admit",json!({"sessionRef":id,"fromOffset":payload.len(),"bytes":hex(&bytes)})).await;
+            payload.extend_from_slice(&bytes);
+            assert_eq!(reply["result"]["durableOffset"],payload.len());
+        }
+        let db = rusqlite::Connection::open(a.temp_dir.join("data/cortexkit/engram/store.db")).unwrap();
+        let deadline = tokio::time::Instant::now()+std::time::Duration::from_secs(180);
+        let floor = loop {
+            let frame = route_request_with(&mut mc_stream,mc_route,30,json!({"method":"session.cover","params":{"sessionRef":id}}),CLOUD_WORK_TIMEOUT).await;
+            let value: Value = serde_json::from_slice(&frame.body).unwrap();
+            let first: Option<u64> = db.query_row("SELECT MIN(seq) FROM session_wal_records WHERE session_ref=?1",rusqlite::params![session.as_slice()],|r| r.get(0)).unwrap();
+            if value["result"]["cloudOffset"].as_u64()==Some(payload.len() as u64) && first.is_some_and(|seq| seq>1) { break first.unwrap(); }
+            assert!(tokio::time::Instant::now()<deadline,"no completed fold pruned the holder's WAL: {value}, first held seq {first:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        assert!(floor<=8,"the open slab's seqs stay local: first held seq {floor}");
+        // Seq n holds offsets [(n-1) MiB, n MiB), so the local WAL starts here.
+        let held_from = (floor as usize-1)*CHUNK;
+        let read = |from: usize, limit: usize, cut: Option<[u8;16]>| {
+            let mut params = json!({"sessionRef":id,"fromOffset":from,"limit":limit});
+            if let Some(cut) = cut { params["cutId"] = json!(hex(&cut)); }
+            params
+        };
+        // Unbound, from offset 0 to the end, in chunks that cross every seq
+        // boundary including the pruned one.
+        let mut replay = Vec::new();
+        while replay.len()<payload.len() {
+            let reply = rpc(&mut mc_stream,mc_route,40,"session.read",read(replay.len(),777777,None)).await;
+            assert_eq!(reply["result"]["streamEnd"],payload.len());
+            replay.extend(read_bytes(&reply));
+        }
+        assert!(replay==payload,"an unbound read from offset 0 after pruning returns the exact stream");
+        // Partial local hold: a range inside the held seqs, and ranges that
+        // straddle the pruned/held boundary, each return exactly their bytes.
+        for (from,limit) in [(held_from,1000),(held_from-100,1000),(held_from-CHUNK/2,CHUNK),(0,CHUNK)] {
+            let reply = rpc(&mut mc_stream,mc_route,41,"session.read",read(from,limit,None)).await;
+            assert!(read_bytes(&reply)==payload[from..from+limit],"unbound read [{from}, +{limit}) after pruning below {held_from}");
+            assert_eq!(reply["result"]["endOffset"],from+limit);
+        }
+        // A cut over the whole stream, sealed after pruning.
+        let cut_id = [0x6b;16];
+        let item = cut_item(session,"reserved:mc",&payload);
+        rpc(&mut cut_stream,cut_route,50,"cut.seal",json!({"cutId":hex(&cut_id),"items":[item.clone()]})).await;
+        await_cut(&mut cut_stream,cut_route,cut_id,"state","published").await;
+        let mut replay = Vec::new();
+        while replay.len()<payload.len() {
+            let reply = rpc(&mut mc_stream,mc_route,51,"session.read",read(replay.len(),777777,Some(cut_id))).await;
+            assert_eq!(reply["result"]["streamEnd"],payload.len());
+            assert_eq!(reply["result"]["digest"],item["digest"],"cut-bound reads carry the sealed stream digest");
+            replay.extend(read_bytes(&reply));
+        }
+        assert!(replay==payload,"a cut-bound read from offset 0 after pruning returns the exact prefix");
+        let reply = rpc(&mut mc_stream,mc_route,52,"session.read",read(held_from-100,1000,Some(cut_id))).await;
+        assert!(read_bytes(&reply)==payload[held_from-100..held_from+900]);
+        // A validly signed manifest naming the wrong digest for the same stream:
+        // whatever part of the range is still held locally, the read is refused.
+        let wrong_cut = [0x6c;16];
+        let mut wrong_item = item.clone(); wrong_item["digest"] = json!("00".repeat(32));
+        let a_keys: Value = serde_json::from_slice(&std::fs::read(a.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
+        tokio::task::block_in_place(|| {
+            client.mint_worker_token(account,&SigningKey::from_bytes(&bytes::<32>(&a_keys,"device_seed")),bytes::<32>(&a_keys,"control_head"),a_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
+            let reply = reqwest::blocking::Client::builder().pool_max_idle_per_host(0).build().unwrap()
+                .put(format!("{}/a/{}/cut/{}",worker.base_url(),hex(&account),hex(&wrong_cut)))
+                .bearer_auth(client.worker_token().unwrap()).body(cut_wire(&a_keys,wrong_cut,wrong_item)).send().unwrap();
+            assert_eq!(reply.status(),200);
+        });
+        for (from,limit) in [(0,1000),(held_from,1000),(held_from-100,1000)] {
+            let error = rpc_error(&mut mc_stream,mc_route,53,"session.read",read(from,limit,Some(wrong_cut))).await;
+            assert_eq!(error["code"],"unavailable","a cut-bound read must match the manifest digest after pruning: [{from}, +{limit}): {error}");
+        }
+        drop((mc,ent,a_module));
+    });
+}
+
 fn cut_item(session: [u8; 16], stream: &str, payload: &[u8]) -> Value {
     use sha2::{Digest, Sha256};
     json!({"sessionRef":hex(&session),"stream":stream,"endOffset":payload.len(),"digest":hex(&Sha256::digest(payload))})
