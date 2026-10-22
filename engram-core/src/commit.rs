@@ -21,6 +21,9 @@ use std::collections::BTreeMap;
 
 use crate::control::{ChainError, ControlRecord, RosterFold};
 
+mod session_v2;
+pub use session_v2::*;
+
 pub const CTX_COMMIT: &str = "engram/v1/commit";
 pub const CTX_ENTRIES: &str = "engram/v1/entries";
 pub const CTX_ROOT_LEAF: &str = "engram/v1/state-root/leaf";
@@ -194,16 +197,20 @@ impl SessionCommit {
         }
         let mut e = Enc::default();
         e.bytes_fixed(&SESSION_COMMIT_MAGIC);
+        self.encode_fields(&mut e);
+        Ok(e.0)
+    }
+
+    fn encode_fields(&self, e: &mut Enc) {
         e.u64(self.folded_seq);
         e.u64(self.retention_floor);
         e.u32(self.closed_super_indexes.len() as u32);
         for obj in &self.closed_super_indexes {
-            enc_objref(&mut e, obj);
+            enc_objref(e, obj);
         }
-        enc_optional_objref(&mut e, &self.open_super_index);
-        enc_optional_objref(&mut e, &self.open_leaf);
-        enc_optional_objref(&mut e, &self.open_slab);
-        Ok(e.0)
+        enc_optional_objref(e, &self.open_super_index);
+        enc_optional_objref(e, &self.open_leaf);
+        enc_optional_objref(e, &self.open_slab);
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
@@ -212,6 +219,15 @@ impl SessionCommit {
         if c.fixed::<4>() != Some(SESSION_COMMIT_MAGIC) {
             return Err(malformed);
         }
+        let body = Self::decode_fields(&mut c)?;
+        if !c.done() {
+            return Err(malformed);
+        }
+        Ok(body)
+    }
+
+    fn decode_fields(c: &mut decode::Cursor<'_>) -> Result<Self, &'static str> {
+        let malformed = "session_commit_malformed";
         let folded_seq = c.u64().ok_or(malformed)?;
         let retention_floor = c.u64().ok_or(malformed)?;
         let count = c.u32().ok_or(malformed)? as usize;
@@ -220,14 +236,11 @@ impl SessionCommit {
         }
         let mut closed_super_indexes = Vec::with_capacity(count);
         for _ in 0..count {
-            closed_super_indexes.push(decode::objref(&mut c).ok_or(malformed)?);
+            closed_super_indexes.push(decode::objref(c).ok_or(malformed)?);
         }
-        let open_super_index = dec_optional_objref(&mut c).ok_or(malformed)?;
-        let open_leaf = dec_optional_objref(&mut c).ok_or(malformed)?;
-        let open_slab = dec_optional_objref(&mut c).ok_or(malformed)?;
-        if !c.done() {
-            return Err(malformed);
-        }
+        let open_super_index = dec_optional_objref(c).ok_or(malformed)?;
+        let open_leaf = dec_optional_objref(c).ok_or(malformed)?;
+        let open_slab = dec_optional_objref(c).ok_or(malformed)?;
         Ok(Self {
             closed_super_indexes,
             open_super_index,

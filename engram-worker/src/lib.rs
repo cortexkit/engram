@@ -41,6 +41,45 @@ pub use account_do::rows_sql::metering;
 pub use account_do::EngramAccountDo;
 pub use session_do::EngramSessionDo;
 
+const CLOUD_PLANE_VERSION_BINDING: &str = "ENGRAM_CLOUD_PLANE_VERSION";
+
+/// One deployment-wide operator switch, never account or device state. Set
+/// ENGRAM_CLOUD_PLANE_VERSION=3 only after every roster device reads the new
+/// formats and no unfinished move still depends on a cut sealed at plane 2.
+/// An absent switch keeps the existing plane; invalid settings fail closed.
+fn cloud_plane_version(setting: Option<&str>) -> std::result::Result<u64, &'static str> {
+    match setting {
+        None | Some("2") => Ok(2),
+        Some("3") => Ok(3),
+        _ => Err("invalid_cloud_plane_version"),
+    }
+}
+
+fn health_body(setting: Option<&str>) -> std::result::Result<serde_json::Value, &'static str> {
+    Ok(serde_json::json!({"status": "ok", "version": cloud_plane_version(setting)?}))
+}
+
+#[cfg(test)]
+mod plane_version_tests {
+    use super::*;
+
+    #[test]
+    fn health_keeps_plane_two_until_operator_enables_three() {
+        assert_eq!(
+            health_body(None).unwrap(),
+            serde_json::json!({"status": "ok", "version": 2})
+        );
+        assert_eq!(health_body(Some("2")).unwrap()["version"], 2);
+        assert_eq!(health_body(Some("3")).unwrap()["version"], 3);
+        for setting in ["", "1", "4", "03", "true", " 3"] {
+            assert_eq!(
+                health_body(Some(setting)),
+                Err("invalid_cloud_plane_version")
+            );
+        }
+    }
+}
+
 /// Wire caps re-exported for the fetch handler's early body-size
 /// rejection (before any buffering) — same constants the clients pin.
 pub(crate) fn wire_cap_for_type(object_type: u8) -> Option<u64> {
@@ -1219,10 +1258,14 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
         }
     }
     match classify_edge_route(&req.method(), &segments) {
-        EdgeRoute::Health => Response::from_json(&serde_json::json!({
-            "status": "ok",
-            "version": 2,
-        })),
+        EdgeRoute::Health => {
+            let setting = env
+                .var(CLOUD_PLANE_VERSION_BINDING)
+                .ok()
+                .map(|value| value.to_string());
+            let body = health_body(setting.as_deref()).map_err(Error::from)?;
+            Response::from_json(&body)
+        }
         EdgeRoute::Jwks => match auth::jwks_json(&env) {
             Ok(body) => Response::from_json(&serde_json::from_str::<serde_json::Value>(&body)?),
             Err(why) => {

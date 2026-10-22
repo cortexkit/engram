@@ -7290,3 +7290,88 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::removal_journal_captures_after_the_database_snapshot_it_describes"]
 expect_message = "after_databases must follow every database pass"
+
+[[control]]
+id = "session-stream-table-cap"
+guards = "ESC2 decoders refuse a 33rd stream slot"
+file = "engram-core/src/commit/session_v2.rs"
+old = 'pub const SESSION_STREAM_SLOTS: usize = 32;'
+new = 'pub const SESSION_STREAM_SLOTS: usize = 33; // NON-VACUITY BREAK'
+test_file = "engram-core/src/commit/session_v2/tests.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["commit::session_v2::tests::commit_decoders_reject_overfull_tables"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "session-reservation-table-cap"
+guards = "ESC2 decoders refuse a 17th cut reservation"
+file = "engram-core/src/commit/session_v2.rs"
+old = 'pub const SESSION_CUT_RESERVATIONS: usize = 16;'
+new = 'pub const SESSION_CUT_RESERVATIONS: usize = 17; // NON-VACUITY BREAK'
+test_file = "engram-core/src/commit/session_v2/tests.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["commit::session_v2::tests::commit_decoders_reject_overfull_tables"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "session-index-unique-stream-ranges"
+guards = "ESI2 slab summaries contain at most one range per stream slot"
+file = "engram-core/src/commit/session_v2.rs"
+old = 'if !seen.insert(range.stream_slot) {'
+new = 'if false && !seen.insert(range.stream_slot) { // NON-VACUITY BREAK'
+test_file = "engram-core/src/commit/session_v2/tests.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["commit::session_v2::tests::index_decoder_rejects_duplicate_stream_ranges"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "session-retention-plane-three-gate"
+guards = "New session format writes refuse plane two"
+file = "engram-core/src/session_plane.rs"
+old = 'if version < SESSION_RETENTION_PLANE_VERSION {'
+new = 'if version + 1 < SESSION_RETENTION_PLANE_VERSION { // NON-VACUITY BREAK'
+test_file = "engram-core/src/commit/session_v2/tests.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["commit::session_v2::tests::retention_formats_refuse_writing_before_plane_three"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "session-retention-health-probe-gate"
+guards = "The module refuses retention on plane two while permitting legacy publication preflight"
+file = "engram-module/src/cloud.rs"
+old = '''        engram_core::session_plane::require_session_retention_plane(version)
+            .map_err(|code| CloudError::Rejected(409, code.to_owned()))?;'''
+new = '''        let _ = version; // NON-VACUITY BREAK'''
+test_file = "engram-module/src/cloud.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cloud::tests::retention_probe_refuses_plane_two_but_keeps_legacy_preflight"]
+expect_message = "assertion failed: matches!"
+
+[[control]]
+id = "session-worker-plane-default"
+guards = "Worker health stays at plane two until the deployment-wide operator switch is enabled"
+file = "engram-worker/src/lib.rs"
+old = 'None | Some("2") => Ok(2),'
+new = 'None | Some("2") => Ok(3), // NON-VACUITY BREAK'
+test_file = "engram-worker/src/lib.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["plane_version_tests::health_keeps_plane_two_until_operator_enables_three"]
+expect_message = "assertion `left == right` failed"
