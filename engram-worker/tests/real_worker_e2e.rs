@@ -1289,8 +1289,9 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
     let created = client.post_v2(account, "lifecycle", &request, V2Credential::AccountJwt)?;
     assert_response(&created, 200, "lifecycle genesis")?;
     // Genesis also initializes the enrollment-incarnation row used to fence
-    // delayed settlement across purge. Its schema and row writes add fixed work.
-    assert_bounded(created.row_counters(), 32, 132, "lifecycle genesis")?;
+    // delayed settlement across purge. Its schema and row writes add fixed work,
+    // as does each schema index created on first use (one row apiece).
+    assert_bounded(created.row_counters(), 32, 133, "lifecycle genesis")?;
 
     let state = client.state(account)?;
     assert_response(&state, 200, "state after genesis")?;
