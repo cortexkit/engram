@@ -6982,7 +6982,7 @@ async fn await_cut(
             tokio::time::Instant::now() < deadline,
             "cut never reached {field}={wanted}: {reply}"
         );
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 async fn stop_supervised_door(

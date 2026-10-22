@@ -3557,7 +3557,9 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
     )?;
     // A receipt is a hard upload deadline: one that has not yet expired is
     // admitted, so wait until this one has.
-    std::thread::sleep(std::time::Duration::from_millis(1_500));
+    wait_for(&account, "upload receipt expiry", |_| {
+        Ok(now_ms() > expiring_receipt.expires_at)
+    })?;
     let expired = account.client.put_object(
         &real_worker::hex(&expiring_id),
         &expiring_wire,
@@ -9849,7 +9851,12 @@ fn alarm_retry_uses_runtime_exponential_backoff(
     let harness = harness.lock()?;
     let account = V2Account::create(&harness, 0xef, 1_000_000)?;
     test_usage(&account, serde_json::json!({"op":"alarm_fail_once"}))?;
-    std::thread::sleep(std::time::Duration::from_millis(3500));
+    wait_for(&account, "runtime alarm retry", |account| {
+        let result = test_usage(account, serde_json::json!({"op":"alarm_attempts"}))?;
+        Ok(result["attempts"]
+            .as_u64()
+            .is_some_and(|attempts| attempts >= 2))
+    })?;
     let result = test_usage(&account, serde_json::json!({"op":"alarm_attempts"}))?;
     assert_equal(
         result["attempts"].as_u64(),
