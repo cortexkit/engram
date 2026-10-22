@@ -131,8 +131,9 @@ and SQL cutoff derives from it.
   a settlement hold is replaced because the head moved past one of its
   tokens (`replace_session_settle_hold`), every still-`Claimed` object that
   token covered (directly or through a finalized index) and the remaining
-  tokens do not cover is recorded `HeadNamed`, as is a claim settlement of a
-  committed token refuses as expired. The sweep records `Abandoned`
+  tokens do not cover is recorded `HeadNamed`. A claim is also recorded
+  `HeadNamed` when settling a committed token that names it is refused
+  because the claim has expired. The sweep records `Abandoned`
   only on a claim with no record, and only `Abandoned` waives grace; rows that
   reach `DeletePending` any other way (a human `ReclaimUnknown`) wait for
   grace from their stamp, and a voided token
