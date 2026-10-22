@@ -980,8 +980,12 @@ fn an_expired_session_claim_is_refused_at_settlement_and_refunded_only_at_delete
     let session_ref = [0xE5u8; 16];
     let tail = [0xE1u8; 16];
     let len = claim_tail(&worker, account, session_ref, tail, 1, true);
-    // Past the ten-minute claim expiry, with the edge's upload window closed.
-    harness.age_account_clock(account, 20 * 60 * 1000).unwrap();
+    // Past the ten-minute claim expiry but still inside the edge's 180 s
+    // upload window behind it. The account alarm expires the claim and, since
+    // an abandoned session claim waits for no grace, claims it for deletion
+    // at once; the executor must still wait out the upload window, so the
+    // row stays DeletePending (and charged) long enough to observe.
+    harness.age_account_clock(account, 11 * 60 * 1000).unwrap();
 
     acquire_lease(&worker, account, session_ref, holder);
     let (payload, object_id, blob_b3, header_hash) =
@@ -999,9 +1003,13 @@ fn an_expired_session_claim_is_refused_at_settlement_and_refunded_only_at_delete
         )
         .unwrap();
     assert_eq!(refused.status, 409, "{}", refused.text());
-    assert_eq!(
-        refused.json().unwrap()["code"],
-        "session_root_delete_pending"
+    // Refused either as DeletePending or, once the alarm has tokened it for
+    // deletion, as delete-claimed: both mean the expired claim cannot become
+    // a root.
+    let code = refused.json().unwrap()["code"].clone();
+    assert!(
+        code == "session_root_delete_pending" || code == "session_root_delete_claimed",
+        "{code}"
     );
     let status = worker
         .post_v2(
@@ -1026,17 +1034,10 @@ fn an_expired_session_claim_is_refused_at_settlement_and_refunded_only_at_delete
     assert_eq!(object_totals(&state, "DeletePending"), (1, len), "{state}");
     assert_eq!(object_totals(&state, "Live").0, 0, "{state}");
 
-    // The refused claim leaves through the delete executor, which charges
-    // its bytes off exactly once.
-    let claimed = worker
-        .post_v2(
-            account,
-            "reclamation",
-            &serde_json::json!({"operation": "delete_claim", "object_id": tail}),
-            V2Credential::WorkerToken,
-        )
-        .unwrap();
-    assert_eq!(claimed.status, 200, "{}", claimed.text());
+    // The refused claim leaves through the delete executor once the upload
+    // window has closed, with no client action, and its bytes are charged
+    // off exactly once.
+    harness.age_account_clock(account, 10 * 60 * 1000).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     loop {
         let state = worker.state(account).unwrap().json().unwrap();
@@ -1071,10 +1072,14 @@ fn an_unsettled_session_claim_is_swept_by_the_account_alarm_and_charged_off_once
     assert_eq!(object_totals(&state, "Claimed"), (1, len), "{state}");
     assert_eq!(state["used_bytes"], len);
 
-    // Past its ten-minute expiry. The claim armed the account's reservation
-    // sweep, whose deadline ages with the rest of the stored times; the next
-    // request re-arms the alarm, which retires the claim.
-    harness.age_account_clock(account, 20 * 60 * 1000).unwrap();
+    // Past its ten-minute expiry but inside the edge's 180 s upload window
+    // behind it. The claim armed the account's reservation sweep, whose
+    // deadline ages with the rest of the stored times; the next request
+    // re-arms the alarm, which retires the claim. An abandoned session claim
+    // waits for no grace, so the alarm also tokens it for deletion at once,
+    // but the executor waits out the upload window: the row stays
+    // DeletePending, still charged, long enough to observe.
+    harness.age_account_clock(account, 11 * 60 * 1000).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let state = worker.state(account).unwrap().json().unwrap();
@@ -1090,15 +1095,9 @@ fn an_unsettled_session_claim_is_swept_by_the_account_alarm_and_charged_off_once
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 
-    let claimed = worker
-        .post_v2(
-            account,
-            "reclamation",
-            &serde_json::json!({"operation": "delete_claim", "object_id": tail}),
-            V2Credential::WorkerToken,
-        )
-        .unwrap();
-    assert_eq!(claimed.status, 200, "{}", claimed.text());
+    // Once the upload window has closed, the executor deletes it with no
+    // client action and charges its bytes off exactly once.
+    harness.age_account_clock(account, 10 * 60 * 1000).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     loop {
         let state = worker.state(account).unwrap().json().unwrap();

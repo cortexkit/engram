@@ -3075,3 +3075,349 @@ fn a_30k_object_backlog_released_by_a_shorter_grace_drains_in_bounded_pages() {
     assert_eq!(counts["object_states"]["Deleted"]["objects"], BACKLOG);
     assert_eq!(counts["object_states"]["Live"]["objects"], INSIDE_GRACE);
 }
+
+// ------------------------------------------ abandoned session claims, no grace
+
+/// Past one grace window, so a fixture can hold objects on both sides of it.
+const AFTER_GRACE: u64 = T0 + PAST_GRACE;
+const ABANDONED_SESSION: SessionRef = [0x93; 16];
+
+/// A session claim that lapsed unsettled, as the expiry sweep leaves it:
+/// `DeletePending`, stamped at the moment it expired, provenance kept.
+fn abandoned_session_object(marker: u8, expired_at: u64) -> ObjectRow {
+    ObjectRow {
+        object_id: [marker; 16],
+        object_type: engram_core::envelope::ObjectType::Slab as u8,
+        state: ObjectState::DeletePending,
+        wire_len: 40,
+        wire_b3: [marker; 32],
+        upload_seq: 0,
+        refcount: 0,
+        unreferenced_since: Some(expired_at),
+        claim_expiry: Some(expired_at),
+        session_provenance: Some(SessionProvenance {
+            session_ref: ABANDONED_SESSION,
+            claim_seq: u64::from(marker),
+            first_seq: 1,
+            last_seq: 1,
+            account_generation: 1,
+            key_epoch: 0,
+        }),
+    }
+}
+
+/// An ordinary (non-session) object that lost its last reference at `since`.
+fn unreferenced_live_object(marker: u8, since: u64) -> ObjectRow {
+    ObjectRow {
+        object_id: [marker; 16],
+        object_type: engram_core::envelope::ObjectType::Chunk as u8,
+        state: ObjectState::Live,
+        wire_len: 1,
+        wire_b3: [marker; 32],
+        upload_seq: 0,
+        refcount: 0,
+        unreferenced_since: Some(since),
+        claim_expiry: None,
+        session_provenance: None,
+    }
+}
+
+/// The same fixture in a MemRows and a SqlRows with the same registers.
+fn paired_reclamation_stores(effects: &[Effect]) -> (MemRows, SqlRows<Sqlite>) {
+    let mut sql = account_rows();
+    let mut mem = MemRows::new();
+    mem.set_request_time(T0);
+    mem.apply(&[Effect::UpdateRegisters(sql.registers().unwrap())])
+        .unwrap();
+    sql.apply(effects).unwrap();
+    mem.apply(effects).unwrap();
+    (mem, sql)
+}
+
+/// What core `claim_delete` accepts at `now`, asked object by object.
+fn core_claimable(
+    mem: &MemRows,
+    ids: &[ObjectId],
+    now: u64,
+) -> std::collections::BTreeSet<ObjectId> {
+    ids.iter()
+        .copied()
+        .filter(|id| engram_core::cloud::reclamation::claim_delete(mem, *id, now).is_ok())
+        .collect()
+}
+
+/// What the Worker's delete-claim walk tokens at `now`, run to completion.
+fn worker_claimed(
+    sql: &mut SqlRows<Sqlite>,
+    ids: &[ObjectId],
+    now: u64,
+) -> std::collections::BTreeSet<ObjectId> {
+    sql.apply(&[Effect::SetTask(TaskRow {
+        kind: TaskKind::DeleteClaim,
+        cursor: None,
+        deadline: now,
+    })])
+    .unwrap();
+    while !tasks::delete_claim_page(sql, now).unwrap().complete {}
+    ids.iter()
+        .copied()
+        .filter(|id| sql.delete_claim(id).unwrap().is_some())
+        .collect()
+}
+
+/// The Worker's SQL candidate walk and core `claim_delete` agree on the same
+/// rows: a never-named session claim that lapsed is claimable as soon as its
+/// claim expired, an ordinary object only after grace.
+#[test]
+fn the_delete_claim_walk_tokens_exactly_what_core_claim_delete_accepts() {
+    let now = AFTER_GRACE;
+    let abandoned = abandoned_session_object(0xa1, now - DAY);
+    let in_grace = unreferenced_live_object(0xa2, now - DAY);
+    let past_grace = unreferenced_live_object(0xa3, T0);
+    let ids = [
+        abandoned.object_id,
+        in_grace.object_id,
+        past_grace.object_id,
+    ];
+    let (mem, mut sql) = paired_reclamation_stores(&[
+        Effect::InsertObject(abandoned.clone()),
+        Effect::InsertObject(in_grace.clone()),
+        Effect::InsertObject(past_grace.clone()),
+    ]);
+    let core = core_claimable(&mem, &ids, now);
+    assert_eq!(
+        core,
+        [abandoned.object_id, past_grace.object_id].into(),
+        "core claims the lapsed session claim without grace and the old object after it"
+    );
+    assert_eq!(
+        worker_claimed(&mut sql, &ids, now),
+        core,
+        "the SQL candidate walk must select every row core claim_delete accepts, and only those get tokens"
+    );
+}
+
+/// Waiving grace is for abandoned session claims only. A session object a
+/// head hold names, one an open reservation holds, one attested as a session
+/// root, one whose claim has not yet expired, and a settled `Live` session
+/// object inside grace are never tokened early, by core or by the walk.
+#[test]
+fn protected_or_settled_session_objects_are_never_claimed_early() {
+    let now = AFTER_GRACE;
+    let head_held = abandoned_session_object(0xb1, now - DAY);
+    let reserved = abandoned_session_object(0xb2, now - DAY);
+    let rooted = abandoned_session_object(0xb3, now - DAY);
+    let mut unexpired = abandoned_session_object(0xb4, now - DAY);
+    unexpired.claim_expiry = Some(now + 1);
+    let mut settled = abandoned_session_object(0xb5, now - DAY);
+    settled.state = ObjectState::Live;
+    let objects = [&head_held, &reserved, &rooted, &unexpired, &settled];
+    let ids = objects.map(|object| object.object_id);
+    let mut effects: Vec<Effect> = objects
+        .iter()
+        .map(|object| Effect::InsertObject((*object).clone()))
+        .collect();
+    effects.extend([
+        Effect::SetSessionSettleHold(SessionSettleHold {
+            session_ref: ABANDONED_SESSION,
+            holder: DEVICE,
+            committed: Some(SessionHoldToken {
+                candidate_generation: 1,
+                seq: 1,
+                blob_b3: [1; 32],
+                roots: vec![head_held.object_id],
+            }),
+            provisional: None,
+        }),
+        Effect::InsertReservationHold(ReservationHoldRow {
+            pub_id: [0xbb; 16],
+            object_id: reserved.object_id,
+            kind: ReservationHoldKind::Reuse,
+        }),
+        Effect::InsertSessionRoot {
+            session_ref: ABANDONED_SESSION,
+            device: DEVICE,
+            object_id: rooted.object_id,
+        },
+    ]);
+    let (mem, mut sql) = paired_reclamation_stores(&effects);
+    for (object, code) in [
+        (&head_held, "session_settle_held"),
+        (&reserved, "object_has_open_hold"),
+        (&rooted, "session_root_protected"),
+        (&unexpired, "session_claim_unexpired"),
+        (&settled, "delete_grace_not_elapsed"),
+    ] {
+        match engram_core::cloud::reclamation::claim_delete(&mem, object.object_id, now) {
+            Err(RowsError::Conflict(refusal)) => assert_eq!(
+                refusal, code,
+                "core refusal for {:02x}",
+                object.object_id[0]
+            ),
+            other => panic!(
+                "core must refuse {:02x} with {code}, got {other:?}",
+                object.object_id[0]
+            ),
+        }
+    }
+    assert!(core_claimable(&mem, &ids, now).is_empty());
+    assert!(
+        worker_claimed(&mut sql, &ids, now).is_empty(),
+        "no protected or settled session object may be tokened early"
+    );
+    // The walk is total over unclaimed DeletePending rows: the rooted one is
+    // referenced, so it returns to Live; the others stay as they were.
+    assert_eq!(
+        sql.object(&rooted.object_id).unwrap().unwrap().state,
+        ObjectState::Live
+    );
+    for object in [&head_held, &reserved, &unexpired, &settled] {
+        assert_eq!(
+            sql.object(&object.object_id).unwrap().as_ref(),
+            Some(object)
+        );
+    }
+}
+
+/// The expiry sweep turns a lapsed session claim into a claimable
+/// `DeletePending` row and must wake the delete-claim walk now, even when the
+/// task already waits for an ordinary object's grace end days away. One alarm
+/// cycle at that moment then deletes it and charges its bytes off, and leaves
+/// the object still inside grace alone.
+#[test]
+fn an_expired_session_claim_wakes_the_delete_claim_walk_and_is_deleted_in_one_cycle() {
+    let mut rows = account_rows();
+    let expiry = T0 + 1;
+    let mut tail = abandoned_session_object(0xc1, expiry);
+    tail.state = ObjectState::Claimed;
+    tail.unreferenced_since = None;
+    let in_grace = unreferenced_live_object(0xc2, T0);
+    let mut registers = rows.registers().unwrap();
+    registers.used_bytes = tail.wire_len + in_grace.wire_len;
+    rows.apply(&[
+        Effect::UpdateRegisters(registers),
+        Effect::InsertObject(tail.clone()),
+        Effect::InsertObject(in_grace.clone()),
+        Effect::SetTask(TaskRow {
+            kind: TaskKind::DeleteClaim,
+            cursor: None,
+            deadline: T0 + RECLAMATION_GRACE_MS,
+        }),
+        Effect::SetTask(TaskRow {
+            kind: TaskKind::ReservationSweep,
+            cursor: None,
+            deadline: expiry,
+        }),
+    ])
+    .unwrap();
+    // Past the edge upload window too, so delete-confirm may run at once.
+    let now = expiry + engram_core::cloud::reclamation::EDGE_UPLOAD_WINDOW_MS;
+    assert!(sweep_reservations_page(&mut rows, now).unwrap());
+    assert_eq!(
+        state_of_id(&rows, &tail.object_id),
+        ObjectState::DeletePending
+    );
+    assert_eq!(
+        rows.registers().unwrap().used_bytes,
+        tail.wire_len + in_grace.wire_len,
+        "the expiry sweep refunds nothing: only delete-confirm charges the bytes off"
+    );
+    assert_eq!(
+        rows.task(TaskKind::DeleteClaim).unwrap().unwrap().deadline,
+        now,
+        "an expired session claim must pull the delete-claim walk forward to now"
+    );
+    drive(&mut rows, now);
+    assert_eq!(state_of_id(&rows, &tail.object_id), ObjectState::Deleted);
+    assert_eq!(
+        rows.registers().unwrap().used_bytes,
+        in_grace.wire_len,
+        "the deleted tail's bytes are charged off exactly once"
+    );
+    assert_eq!(
+        rows.object(&in_grace.object_id).unwrap().as_ref(),
+        Some(&in_grace)
+    );
+    assert!(rows.delete_claim(&in_grace.object_id).unwrap().is_none());
+    assert!(
+        rows.task(TaskKind::DeleteClaim).unwrap().unwrap().deadline > now,
+        "a finished claim walk sleeps instead of spinning"
+    );
+}
+
+fn state_of_id(rows: &SqlRows<Sqlite>, id: &ObjectId) -> ObjectState {
+    rows.object(id).unwrap().unwrap().state
+}
+
+/// The first alarm after a deploy reconciles stored deadlines: an abandoned
+/// session claim already waiting behind a grace-based deadline is due at its
+/// own stamp, not a week later.
+#[test]
+fn deadline_repair_pulls_the_delete_claim_walk_to_the_oldest_abandoned_session_claim() {
+    let mut rows = account_rows();
+    rows.apply(&[
+        Effect::InsertObject(abandoned_session_object(0xd1, T0)),
+        Effect::SetTask(TaskRow {
+            kind: TaskKind::DeleteClaim,
+            cursor: None,
+            deadline: T0 + RECLAMATION_GRACE_MS,
+        }),
+    ])
+    .unwrap();
+    tasks::ensure_reclamation_tasks(&rows, T0 + 1).unwrap();
+    assert_eq!(
+        rows.task(TaskKind::DeleteClaim).unwrap().unwrap().deadline,
+        T0,
+        "deadline repair must make an abandoned session claim due at its own stamp"
+    );
+    assert_eq!(
+        tasks::due_reclamation_task(&rows, T0 + 1).unwrap(),
+        Some(TaskKind::DeleteClaim)
+    );
+}
+
+/// The abandoned-session lane reads its own index: a claim page's work does
+/// not grow with the number of ordinary objects still inside grace, which
+/// sort before the abandoned claims by stamp but are not candidates.
+#[test]
+fn abandoned_session_lane_does_not_walk_objects_still_inside_grace() {
+    use std::sync::atomic::Ordering;
+    let now = AFTER_GRACE;
+    let page_steps = |in_grace: u32| {
+        let backend = Arc::new(Sqlite::new());
+        let mut rows = account_rows_on(Arc::clone(&backend));
+        let mut effects: Vec<Effect> = (0..in_grace)
+            .map(|index| {
+                let mut object = unreferenced_live_object(0xe1, now - DAY + u64::from(index));
+                object.object_id[1..5].copy_from_slice(&index.to_be_bytes());
+                Effect::InsertObject(object)
+            })
+            .collect();
+        // Stamped after every in-grace object, so a walk in stamp order
+        // over all unreferenced rows would pass each of them first.
+        effects.extend(
+            (0..3u8).map(|n| Effect::InsertObject(abandoned_session_object(0xe2 + n, now - 1))),
+        );
+        for batch in effects.chunks(1_000) {
+            rows.apply(batch).unwrap();
+        }
+        rows.apply(&[Effect::SetTask(TaskRow {
+            kind: TaskKind::DeleteClaim,
+            cursor: None,
+            deadline: now,
+        })])
+        .unwrap();
+        let before = backend.query_vm_steps.load(Ordering::Relaxed);
+        let report = tasks::delete_claim_page(&mut rows, now).unwrap();
+        let steps = backend.query_vm_steps.load(Ordering::Relaxed) - before;
+        assert_eq!(report.changed, 3, "the three abandoned claims are tokened");
+        steps
+    };
+    let small = page_steps(0);
+    let large = page_steps(4_000);
+    eprintln!("claim page vm steps: in_grace=0 -> {small}, in_grace=4000 -> {large}");
+    assert!(
+        large < small + 1_000,
+        "a claim page must not walk objects inside grace: {small} vs {large} VM steps"
+    );
+}

@@ -107,7 +107,11 @@ fn decode_cursor<T: for<'de> Deserialize<'de>>(cursor: Option<&str>) -> R<Option
 }
 
 /// Move a task's deadline to `deadline` unless it is already due sooner.
-fn arm_effect<S: AccountRows>(rows: &S, kind: TaskKind, deadline: u64) -> R<Option<Effect>> {
+pub(super) fn arm_effect<S: AccountRows>(
+    rows: &S,
+    kind: TaskKind,
+    deadline: u64,
+) -> R<Option<Effect>> {
     match rows.task(kind)? {
         Some(task) if task.deadline <= deadline => Ok(None),
         Some(task) => Ok(Some(Effect::SetTask(TaskRow {
@@ -246,21 +250,26 @@ impl<B: SqlBackend> SqlRows<B> {
 }
 
 /// Reconcile grace-based deadlines with the current grace, preserving cursors
-/// and any earlier wake. Both minima seek the first eligible index entry;
+/// and any earlier wake. Every minimum seeks the first eligible index entry;
 /// pending and unknown objects remain candidates just as in the claim walk.
+/// Abandoned session claims wait for no grace, so their earliest stamp is a
+/// deadline as it stands (see [`delete_claim_page`]).
 fn pull_reclamation_deadlines_earlier<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
-    for (kind, query) in [
+    for (kind, query, grace) in [
         (
             TaskKind::Retirement,
             "SELECT MIN(state_at) AS value FROM v2_generation_entries WHERE entry_state=1",
+            RECLAMATION_GRACE_MS,
         ),
         (
             TaskKind::DeleteClaim,
             "SELECT MIN(unreferenced_since) AS value FROM v2_objects INDEXED BY v2_objects_reclamation_due WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3) AND refcount=0",
+            RECLAMATION_GRACE_MS,
         ),
+        (TaskKind::DeleteClaim, ABANDONED_SESSION_EARLIEST, 0),
     ] {
         if let Some(oldest) = rows.scalar(query, &[])? {
-            let deadline = (oldest as u64).saturating_add(RECLAMATION_GRACE_MS);
+            let deadline = (oldest as u64).saturating_add(grace);
             rows.counting.exec_direct(
                 "INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES (?,'',NULL,?) ON CONFLICT(kind,task_key) DO UPDATE SET deadline=excluded.deadline WHERE v2_tasks.deadline>excluded.deadline",
                 &[SqlParam::Integer(task_kind_code(kind)), int(deadline)],
@@ -1028,6 +1037,63 @@ pub fn retirement_page<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<Page
 
 // ------------------------------------------------------------- delete claim
 
+/// The abandoned-session lane of the delete-claim walk, as one SQL predicate:
+/// objects a session claimed that went `Claimed -> DeletePending` (state 2)
+/// when the claim lapsed unsettled, still unreferenced. Core `claim_delete`
+/// lets exactly these skip the grace window once `claim_expiry` has passed
+/// (an unsettled claim was never visible to any reader, so there is nothing
+/// to undo), while a settled, `Live` session object waits like any other.
+/// The partial index `v2_objects_session_abandoned` has the same predicate.
+macro_rules! abandoned_session_lane {
+    () => {
+        "state=2 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND unreferenced_since IS NOT NULL AND refcount=0"
+    };
+}
+
+/// The oldest `unreferenced_since` in the abandoned-session lane. Each such
+/// row also waits for its own `claim_expiry`, so this is a lower bound on
+/// when the next one becomes claimable: waking at it is never late, and a
+/// wake that finds nothing claimable costs one empty page.
+const ABANDONED_SESSION_EARLIEST: &str = concat!(
+    "SELECT MIN(unreferenced_since) AS value FROM v2_objects INDEXED BY v2_objects_session_abandoned WHERE ",
+    abandoned_session_lane!()
+);
+
+/// Delete-claim candidates in `(unreferenced_since, object_id)` order, from
+/// two lanes merged under one cursor:
+/// - grace lane: refcount-zero, not-yet-deleted objects (`Live`,
+///   `DeletePending`, `ProtectedUnknown`) unreferenced for at least
+///   `RECLAMATION_GRACE_MS` (bind 1 is `now - grace`);
+/// - abandoned-session lane: `abandoned_session_lane!` rows whose stamp and
+///   claim expiry are both at or before `now` (binds 2 and 3), with no grace.
+///
+/// Together they are the rows core `claim_delete` can accept on its grace and
+/// claim-expiry tests, so the walk never misses a claimable object for want of
+/// selecting it. Both lanes are only a pre-filter: every candidate is decided
+/// by `claim_delete` itself, which alone mints a delete token. The lanes
+/// overlap (an abandoned row past grace) and `UNION` keeps one copy. Each lane
+/// is a range read of its own index in stamp order and the merge stops at the
+/// `LIMIT`, so a lane reads past a page only for rows its residual tests skip
+/// (in the abandoned lane, a claim whose `claim_expiry` is still ahead).
+const CLAIM_CANDIDATES: &str = concat!(
+    "SELECT object_id,unreferenced_since FROM v2_objects WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3) AND refcount=0 AND unreferenced_since<=?",
+    " UNION SELECT object_id,unreferenced_since FROM v2_objects WHERE ",
+    abandoned_session_lane!(),
+    " AND unreferenced_since<=? AND claim_expiry<=?",
+    " ORDER BY unreferenced_since,object_id LIMIT ?"
+);
+
+/// [`CLAIM_CANDIDATES`] continuing after a cursor: each lane also takes
+/// `(unreferenced_since, object_id) > (since, object)` right after its own
+/// bounds.
+const CLAIM_CANDIDATES_AFTER: &str = concat!(
+    "SELECT object_id,unreferenced_since FROM v2_objects WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3) AND refcount=0 AND unreferenced_since<=? AND (unreferenced_since,object_id)>(?,?)",
+    " UNION SELECT object_id,unreferenced_since FROM v2_objects WHERE ",
+    abandoned_session_lane!(),
+    " AND unreferenced_since<=? AND claim_expiry<=? AND (unreferenced_since,object_id)>(?,?)",
+    " ORDER BY unreferenced_since,object_id LIMIT ?"
+);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ClaimCursor {
     since: u64,
@@ -1036,11 +1102,13 @@ struct ClaimCursor {
 
 /// One delete-claim page (§7.3).
 ///
-/// Walks unreferenced, not-yet-deleted objects whose `unreferenced_since` is
-/// past grace, oldest first, and hands each to the core `claim_delete`
-/// (refcount zero, no open hold, no pin and no protective-set entry on any
-/// referencing generation, not a session root). A claimed object gets its
-/// delete token in the same batch.
+/// Walks the [`CLAIM_CANDIDATES`]: unreferenced, not-yet-deleted objects past
+/// grace, and abandoned session claims whose claim has expired, oldest stamp
+/// first. Each goes to the core `claim_delete` (refcount zero, no open hold,
+/// no pin and no protective-set entry on any referencing generation, not a
+/// session root, no session settle hold, grace elapsed unless it is an
+/// abandoned session claim). A claimed object gets its delete token in the
+/// same batch.
 ///
 /// The walk is total over unclaimed `DeletePending` rows: one that turns out
 /// to be protected leaves `DeletePending` for `Live` when a protective entry
@@ -1069,13 +1137,26 @@ pub fn delete_claim_page<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<Pa
             .and_then(|task| task.cursor.as_deref()),
     )?;
     let page = match &cursor {
-        Some(after) => rows.counting.query_typed::<CandidateRow>(
-            "SELECT object_id,unreferenced_since FROM v2_objects WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3) AND refcount=0 AND unreferenced_since<=? AND (unreferenced_since,object_id)>(?,?) ORDER BY unreferenced_since,object_id LIMIT ?",
-            &[int(cutoff), int(after.since), blob(&unhex::<16>(&after.object)?), int(CLAIM_PAGE_ROWS as u64)],
-        ),
+        Some(after) => {
+            let since = int(after.since);
+            let object = blob(&unhex::<16>(&after.object)?);
+            rows.counting.query_typed::<CandidateRow>(
+                CLAIM_CANDIDATES_AFTER,
+                &[
+                    int(cutoff),
+                    since.clone(),
+                    object.clone(),
+                    int(now),
+                    int(now),
+                    since,
+                    object,
+                    int(CLAIM_PAGE_ROWS as u64),
+                ],
+            )
+        }
         None => rows.counting.query_typed::<CandidateRow>(
-            "SELECT object_id,unreferenced_since FROM v2_objects WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3) AND refcount=0 AND unreferenced_since<=? ORDER BY unreferenced_since,object_id LIMIT ?",
-            &[int(cutoff), int(CLAIM_PAGE_ROWS as u64)],
+            CLAIM_CANDIDATES,
+            &[int(cutoff), int(now), int(now), int(CLAIM_PAGE_ROWS as u64)],
         ),
     }
     .map_err(storage)?;
@@ -1154,19 +1235,27 @@ pub fn delete_claim_page<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<Pa
         ));
     } else {
         report.complete = true;
-        let next = rows
+        // Next due: the earlier of the grace lane's oldest grace end and the
+        // abandoned-session lane's oldest stamp (it waits for no grace). A
+        // time already past means only refused or already-claimed rows are
+        // left there, so look again after one period instead of spinning.
+        let after_pass = |due: u64| {
+            if due <= now {
+                now.saturating_add(RECLAMATION_PERIOD_MS)
+            } else {
+                due
+            }
+        };
+        let grace_due = rows
             .scalar(
                 "SELECT MIN(unreferenced_since) AS value FROM v2_objects WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3) AND refcount=0",
                 &[],
             )?
-            .map(|oldest| {
-                let due = (oldest as u64).saturating_add(RECLAMATION_GRACE_MS);
-                if due <= now {
-                    now.saturating_add(RECLAMATION_PERIOD_MS)
-                } else {
-                    due
-                }
-            });
+            .map(|oldest| after_pass((oldest as u64).saturating_add(RECLAMATION_GRACE_MS)));
+        let abandoned_due = rows
+            .scalar(ABANDONED_SESSION_EARLIEST, &[])?
+            .map(|oldest| after_pass(oldest as u64));
+        let next = grace_due.into_iter().chain(abandoned_due).min();
         effects.push(finish_effect(kind, next));
     }
     rows.apply(&effects)?;

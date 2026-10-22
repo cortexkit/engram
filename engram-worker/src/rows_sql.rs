@@ -3152,6 +3152,14 @@ impl<B: SqlBackend> SqlRows<B> {
             // Session claims still Claimed, by expiry: the sweep of expired,
             // never-settled claims and its re-arm (the earliest expiry).
             "CREATE INDEX IF NOT EXISTS v2_objects_session_claim_expiry ON v2_objects(claim_expiry, object_id) WHERE state=0 AND session_provenance IS NOT NULL",
+            // Abandoned session claims (lapsed unsettled, now DeletePending),
+            // which the delete-claim walk takes without grace once the claim
+            // has expired. Its own index keeps that lane a bounded in-order
+            // read instead of a walk past every object still inside grace;
+            // `claim_expiry` rides along so the expiry test needs no row
+            // lookup. The predicate is `abandoned_session_lane!` in
+            // reclamation_tasks.rs.
+            "CREATE INDEX IF NOT EXISTS v2_objects_session_abandoned ON v2_objects(unreferenced_since, object_id, claim_expiry) WHERE state=2 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND unreferenced_since IS NOT NULL AND refcount=0",
         ];
         for statement in SCHEMA {
             self.counting
@@ -5574,9 +5582,25 @@ pub fn sweep_reservations_page<S: AccountRows>(rows: &mut S, now: u64) -> R<bool
     }
     // Session claims that were never settled leave through the same task:
     // one page per alarm, like a reservation above.
-    let swept = if let Some(effects) =
+    let swept = if let Some(mut effects) =
         engram_core::cloud::rows::sweep_expired_session_claims(&*rows, now)?
     {
+        // A claim the sweep expires is `DeletePending` and claimable at once:
+        // core `claim_delete` waives the grace window for it. The delete-claim
+        // task may already be armed for a grace end days away, and arming it
+        // only when absent would leave it there, so pull it forward to now.
+        if effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::UpdateObjectState {
+                    state: ObjectState::DeletePending,
+                    ..
+                }
+            )
+        }) {
+            let wake_now = reclamation_tasks::arm_effect(&*rows, TaskKind::DeleteClaim, now)?;
+            effects.extend(wake_now);
+        }
         rows.apply(&effects)?;
         true
     } else {

@@ -592,6 +592,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["publish", "object", "state"],
     ),
     (
+        "abandoned_session_tail_is_deleted_without_waiting_for_grace",
+        abandoned_session_tail_is_deleted_without_waiting_for_grace,
+        &["session", "publish", "lifecycle", "object", "state"],
+    ),
+    (
         "pinned_generation_and_last_entry_copy_survive_retention",
         pinned_generation_and_last_entry_copy_survive_retention,
         &["publish", "restore", "lifecycle", "object"],
@@ -786,6 +791,7 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
         | "reserve_abandon_alarm_refunds_without_head_cas"
         | "retention_scheduler_retires_generations_and_deletes_unshared_objects"
         | "abandoned_publication_uploads_are_deleted_and_not_charged"
+        | "abandoned_session_tail_is_deleted_without_waiting_for_grace"
         | "pinned_generation_and_last_entry_copy_survive_retention"
         | "lapsed_restore_pin_is_swept_by_the_alarm_and_frees_its_object"
         | "state_capture_for_the_module_gc_status_matches_its_fixture"
@@ -1283,8 +1289,9 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
     let created = client.post_v2(account, "lifecycle", &request, V2Credential::AccountJwt)?;
     assert_response(&created, 200, "lifecycle genesis")?;
     // Genesis also initializes the enrollment-incarnation row used to fence
-    // delayed settlement across purge. Its schema and row writes add fixed work.
-    assert_bounded(created.row_counters(), 32, 132, "lifecycle genesis")?;
+    // delayed settlement across purge. Its schema and row writes add fixed work,
+    // as does each schema index created on first use (one row apiece).
+    assert_bounded(created.row_counters(), 32, 133, "lifecycle genesis")?;
 
     let state = client.state(account)?;
     assert_response(&state, 200, "state after genesis")?;
@@ -4909,6 +4916,101 @@ fn abandoned_publication_uploads_are_deleted_and_not_charged(
         state["refunded_uploads"]["objects"].as_u64(),
         Some(0),
         "refund marker cleared at delete-confirm",
+    )
+}
+
+/// A session tail that was claimed and uploaded but never named by a token
+/// head lapses with its claim: the account alarm's expiry sweep makes it
+/// `DeletePending`, and the alarms that follow delete it from R2 and charge
+/// its bytes off with no further clock advance, because core `claim_delete`
+/// waives the grace window for an abandoned session claim. A `Live` object
+/// that lost its last reference inside the same window still waits out its
+/// full grace.
+fn abandoned_session_tail_is_deleted_without_waiting_for_grace(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0x87, 10_000_000)?;
+    // The Live object inside grace: generation 1 supports it alone, and
+    // retention keeping one generation demotes generation 1, which drops its
+    // last reference and stamps `unreferenced_since`.
+    let entry = [0x87; 16];
+    let in_grace = gen_object(account.id, 0x87, 1);
+    let kept = gen_object(account.id, 0x87, 2);
+    let captured = PublicationDisposition::Captured;
+    let first = account.publish_roster_generation(
+        1,
+        None,
+        0x97,
+        &[(entry, captured.clone(), vec![&in_grace])],
+    )?;
+    account.publish_roster_generation(
+        2,
+        Some(first.id),
+        0x98,
+        &[(entry, captured, vec![&kept])],
+    )?;
+    account.set_retention(1)?;
+    wait_for(&account, "the demotion walk", demotion_walk_finished)?;
+
+    // The session tail: claimed for ten minutes, as the module's writer
+    // does, and uploaded under the receipt, but never named by a head.
+    let before_tail = account.used_bytes()?;
+    let tail_id = [0x8a; 16];
+    let wire = object_wire(account.id, tail_id, 0x8a, ObjectType::Slab);
+    let tail = claim_for(tail_id, ObjectType::Slab, &wire);
+    let claimed = account.client.post_v2(account.id, "session", &session_claim_request(serde_json::json!({ "operation": "session_claim_batch", "claim": {
+        "object_id": tail_id, "object_type": tail.object_type, "state": "Claimed",
+        "wire_len": tail.wire_len, "wire_b3": tail.wire_b3, "upload_seq": 1, "refcount": 0,
+        "unreferenced_since": null, "claim_expiry": now_ms() + 10 * 60 * 1000,
+        "session_provenance": {"session_ref": ([0x8b; 16]), "claim_seq": 1, "first_seq": 1, "last_seq": 1, "account_generation": 1, "key_epoch": 0}
+    } })), V2Credential::WorkerToken)?;
+    assert_response(&claimed, 200, "session tail claim")?;
+    let receipt: ClaimReceipt = serde_json::from_value(claimed.json()?["claim_receipt"].clone())
+        .map_err(|error| error.to_string())?;
+    assert_response(
+        &account.client.put_object_with_domain(
+            &real_worker::hex(&tail_id),
+            &wire,
+            Some((&receipt, std::slice::from_ref(&tail))),
+            Some("session"),
+        )?,
+        200,
+        "session tail PUT",
+    )?;
+    assert_equal(
+        account.used_bytes()?,
+        before_tail + tail.wire_len,
+        "the claim charges the tail",
+    )?;
+
+    // Past the claim expiry and the edge upload window behind it, but nowhere
+    // near the seven-day grace.
+    harness.age_account_clock(account.id, 20 * 60 * 1000)?;
+    wait_for(&account, "the lapsed tail to leave R2", |account| {
+        Ok(account.r2_object(&tail_id)?.is_none())
+    })?;
+    wait_for(&account, "the tail delete to be confirmed", |account| {
+        Ok(account.used_bytes()? == before_tail)
+    })?;
+    assert_equal(
+        account.r2_object(&in_grace.id)?,
+        Some(in_grace.wire.clone()),
+        "an object inside its grace window stays in R2",
+    )?;
+    let rows = harness.account_rows(
+        account.id,
+        &format!(
+            "SELECT o.state,o.refcount,o.unreferenced_since IS NOT NULL,(SELECT COUNT(*) FROM v2_deletes d WHERE d.object_id=o.object_id) FROM v2_objects o WHERE o.object_id IN (x'{}',x'{}') ORDER BY o.object_id",
+            hex(&in_grace.id),
+            hex(&tail_id)
+        ),
+    )?;
+    let row = |cells: [&str; 4]| cells.map(|cell| Some(cell.to_owned())).to_vec();
+    assert_equal(
+        rows,
+        vec![row(["1", "0", "1", "0"]), row(["4", "0", "1", "0"])],
+        "the in-grace object is Live, unreferenced and unclaimed; the tail is Deleted",
     )
 }
 

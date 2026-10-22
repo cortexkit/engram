@@ -116,6 +116,14 @@ and SQL cutoff derives from it.
   that landed late is deleted again before confirm, so `Deleted` is never
   written over bytes still in R2. The same rule closes the corresponding
   publish-plane race for abandoned reservation claims.
+  The `delete_claim` walk selects these session rows (`DeletePending`, session
+  provenance, `refcount == 0`, `claim_expiry ≤ now`) in a lane of their own
+  with no grace cutoff, merged in `unreferenced_since` order with the
+  past-grace lane; the session-expiry sweep that makes such a row wakes
+  `delete_claim` at once instead of leaving it armed for a later grace end.
+  Both lanes only nominate: every candidate is still decided by the one
+  `claim_delete` predicate, which alone issues a token. A settled (`Live`)
+  session row waits out the grace like any other.
 - **Delete episodes never share a sequence.** The `episode_seq` in a delete
   token and in the intent key `{account}/retired/{account_generation}/
   {episode_seq}` is allocated from a per-account MONOTONE, NEVER-REUSED
