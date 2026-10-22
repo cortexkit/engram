@@ -628,6 +628,7 @@ impl CloudTarget {
     /// Probe at the point of a retention operation, rather than caching a
     /// capability across targets or assuming every v2 Worker has been upgraded.
     /// Callers surface the shared refusal code before any local or cloud write.
+    #[allow(dead_code)] // Shared preflight for the not-yet-registered checkpoint, trim and release methods.
     pub fn ensure_session_retention_plane(&self) -> Result<u64, CloudError> {
         let version = self.ensure_cloud_plane_version()?;
         engram_core::session_plane::require_session_retention_plane(version)
