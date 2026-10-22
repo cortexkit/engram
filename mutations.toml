@@ -1075,6 +1075,45 @@ expect_red = ["reclamation_scheduler::shorter_grace_pulls_reclamation_deadlines_
 expect_message = "a shorter grace must pull the persisted deadline to the current grace end"
 
 [[control]]
+id = "abandoned-session-claims-selected-without-grace"
+guards = "The delete-claim walk selects abandoned session claims whose claim expired without the grace cutoff, as core claim_delete accepts them"
+file = "engram-worker/src/reclamation_tasks.rs"
+old = '''    " AND unreferenced_since<=? AND claim_expiry<=?",'''
+new = '''    " AND unreferenced_since<=?-604800000 AND claim_expiry<=?", // NON-VACUITY BREAK: restore the grace cutoff on the abandoned lane'''
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::the_delete_claim_walk_tokens_exactly_what_core_claim_delete_accepts"]
+expect_message = "the SQL candidate walk must select every row core claim_delete accepts"
+
+[[control]]
+id = "session-claim-expiry-wakes-delete-claim"
+guards = "The session-claim expiry sweep pulls an already-armed delete-claim task forward to now"
+file = "engram-worker/src/rows_sql.rs"
+old = '''            let wake_now = reclamation_tasks::arm_effect(&*rows, TaskKind::DeleteClaim, now)?;'''
+new = '''            let wake_now: Option<Effect> = None; // NON-VACUITY BREAK: keep the later grace deadline'''
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::an_expired_session_claim_wakes_the_delete_claim_walk_and_is_deleted_in_one_cycle"]
+expect_message = "an expired session claim must pull the delete-claim walk forward to now"
+
+[[control]]
+id = "abandoned-session-deadline-repair"
+guards = "Deadline repair before the first alarm makes the oldest abandoned session claim due at its own stamp, not a grace end later"
+file = "engram-worker/src/reclamation_tasks.rs"
+old = '''        (TaskKind::DeleteClaim, ABANDONED_SESSION_EARLIEST, 0),'''
+new = '''        // NON-VACUITY BREAK: omit the abandoned-session deadline repair.'''
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::deadline_repair_pulls_the_delete_claim_walk_to_the_oldest_abandoned_session_claim"]
+expect_message = "deadline repair must make an abandoned session claim due at its own stamp"
+
+[[control]]
 id = "session-hold-confirm-delete"
 guards = "Delete confirmation rechecks account-side accepted-head holds"
 file = "engram-core/src/cloud/reclamation.rs"

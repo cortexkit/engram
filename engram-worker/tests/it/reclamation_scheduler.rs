@@ -3362,7 +3362,8 @@ fn deadline_repair_pulls_the_delete_claim_walk_to_the_oldest_abandoned_session_c
     tasks::ensure_reclamation_tasks(&rows, T0 + 1).unwrap();
     assert_eq!(
         rows.task(TaskKind::DeleteClaim).unwrap().unwrap().deadline,
-        T0
+        T0,
+        "deadline repair must make an abandoned session claim due at its own stamp"
     );
     assert_eq!(
         tasks::due_reclamation_task(&rows, T0 + 1).unwrap(),
