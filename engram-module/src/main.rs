@@ -11621,6 +11621,13 @@ fn persistable_writer_fold(
         .collect::<Result<Vec<_>, String>>()?;
     Ok((
         engram_store::WriterFoldPlan {
+            kind: engram_store::WriterFoldKind::Fold,
+            plane_version: 2,
+            confirmed_state: None,
+            dropped_entries: Vec::new(),
+            written_summaries: Vec::new(),
+            bytes_verified: Default::default(),
+            next_compaction_seq: None,
             covered_through: incremental.previous_folded_seq,
             last_seq: incremental.state.folded_seq,
             retention_floor: incremental.state.retention_floor,
@@ -32509,6 +32516,9 @@ mod tests {
                         "../../engram-store/src/session_fold_plan_cutover.sql"
                     ))
                     .unwrap();
+                // The fixture replays migration 46 directly, so add the later migrations' columns too.
+                connection.execute_batch("ALTER TABLE writer_fold_state ADD COLUMN cas_sent INTEGER NOT NULL DEFAULT 0 CHECK(cas_sent IN (0,1));
+                    ALTER TABLE writer_fold_state ADD COLUMN compaction_cursor INTEGER CHECK(compaction_cursor>0);").unwrap();
             }
             f.restart();
             assert!(f

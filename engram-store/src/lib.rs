@@ -34,6 +34,9 @@ use cortexkit_store_types::StorageDescriptor;
 use rusqlite::{params, types::Type, OptionalExtension};
 use std::collections::BTreeMap;
 
+mod retention;
+pub use retention::*;
+
 const NS: &str = "engram";
 // Published generation manifests use the v1 whole-object encoding on the wire.
 const GENERATION_ENCODING_ID: u8 = 1;
@@ -91,7 +94,9 @@ fn put_fold_bytes(
 ) -> Result<(), rusqlite::Error> {
     let changed = conn.execute(
         "INSERT INTO writer_fold_state(session_ref,pending_fold) VALUES(?1,?2)
-         ON CONFLICT(session_ref) DO UPDATE SET pending_fold=excluded.pending_fold
+         ON CONFLICT(session_ref) DO UPDATE SET
+         cas_sent=CASE WHEN pending_fold IS NULL THEN 0 ELSE cas_sent END,
+         pending_fold=excluded.pending_fold
          WHERE pending_fold IS NULL OR pending_fold=excluded.pending_fold",
         params![session_ref, bytes],
     )?;
@@ -189,7 +194,9 @@ const UNENROLL_FLOORED_TABLE: &str = "generation_seq_watermark";
 /// Tables holding session-cut state that is only meaningful while the cloud
 /// account exists, cleared when a purge completes. Listed child-first:
 /// `session_cut_containers` references `session_cuts`.
-const CUT_COORDINATION_TABLES: [&str; 3] = [
+const CUT_COORDINATION_TABLES: [&str; 5] = [
+    "session_cut_cancelled_floors",
+    "session_released_cuts",
     "session_cut_containers",
     "session_handed_off",
     "session_cuts",
@@ -1226,6 +1233,41 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 54,
+        statements: r#"
+        CREATE TABLE session_confirmed_state (
+            session_ref BLOB PRIMARY KEY CHECK(length(session_ref)=16), data BLOB NOT NULL
+        ) STRICT;
+        CREATE TABLE session_stream_floors (
+            session_ref BLOB NOT NULL CHECK(length(session_ref)=16), stream TEXT NOT NULL,
+            floor INTEGER NOT NULL CHECK(floor>=0),
+            sha_chaining BLOB NOT NULL CHECK(length(sha_chaining)=32),
+            sha_tail BLOB NOT NULL CHECK(length(sha_tail)=floor%64),
+            PRIMARY KEY(session_ref,stream)
+        ) STRICT;
+        CREATE TABLE session_checkpoints (
+            session_ref BLOB NOT NULL CHECK(length(session_ref)=16), stream TEXT NOT NULL,
+            start_offset INTEGER NOT NULL CHECK(start_offset>=0),
+            end_offset INTEGER NOT NULL CHECK(end_offset>start_offset),
+            PRIMARY KEY(session_ref,stream,start_offset)
+        ) STRICT;
+        CREATE TABLE session_trim_requests (
+            session_ref BLOB NOT NULL CHECK(length(session_ref)=16), stream TEXT NOT NULL,
+            requested_floor INTEGER NOT NULL CHECK(requested_floor>=0),
+            PRIMARY KEY(session_ref,stream)
+        ) STRICT;
+        CREATE TABLE session_released_cuts (
+            cut_id BLOB PRIMARY KEY CHECK(length(cut_id)=16),
+            outcome TEXT NOT NULL CHECK(outcome IN ('aborted','published'))
+        ) STRICT;
+        CREATE TABLE session_cut_cancelled_floors (
+            cut_id BLOB PRIMARY KEY REFERENCES session_cuts(cut_id), data BLOB NOT NULL
+        ) STRICT;
+        ALTER TABLE writer_fold_state ADD COLUMN cas_sent INTEGER NOT NULL DEFAULT 0 CHECK(cas_sent IN (0,1));
+        ALTER TABLE writer_fold_state ADD COLUMN compaction_cursor INTEGER CHECK(compaction_cursor>0);
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1262,8 +1304,8 @@ impl From<rusqlite::Error> for EngramStoreError {
 /// from the running state stored in the per-record index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionStreamDigest {
-    /// WAL sequence number of the first record of the stream that ends at the
-    /// digest's end offset.
+    /// WAL sequence number of the first record ending at this offset, or zero
+    /// when the digest comes from the separately stored signed floor.
     pub seq: u64,
     pub digest: [u8; 32],
 }
@@ -1345,6 +1387,7 @@ fn append_record_conn(
     payload_len: u64,
     frame: &impl Fn(u64) -> Result<Vec<u8>, String>,
 ) -> rusqlite::Result<SessionRecordAppend> {
+    retention::check_stream_capacity(conn, session_ref, stream)?;
     let offset = conn
         .query_row(
             "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
@@ -1458,7 +1501,7 @@ fn index_error(message: &str) -> rusqlite::Error {
 /// Write one WAL record's index row inside the caller's transaction, carrying
 /// the stream's running SHA-256 state forward from its previous row.
 ///
-/// A stream is indexed only from offset 0. A record that does not continue
+/// A stream is indexed from offset 0 or its authenticated floor. A record that does not continue
 /// the stream's last indexed end (a stream whose earlier records predate the
 /// index, or whose earlier records were never stored here) gets no row, and
 /// no later record of that stream can chain onto a stale state, because a
@@ -1470,11 +1513,26 @@ fn index_session_record(
     seq: u64,
     frame: &engram_core::session_index::RecordFrame<'_>,
 ) -> Result<(), rusqlite::Error> {
-    let previous = conn
+    let floor = retention::floor_state(conn, session_ref, frame.stream)?;
+    let floor_offset = floor.as_ref().map_or(0, |(offset, _, _)| *offset);
+    let end = frame
+        .offset
+        .checked_add(frame.payload.len() as u64)
+        .ok_or_else(|| index_error("session stream offset overflow"))?;
+    if frame.offset < floor_offset && end > floor_offset {
+        return Err(store_conflict("record_straddles_floor"));
+    }
+    if floor.is_some() && end <= floor_offset {
+        return Ok(());
+    }
+    let previous = if frame.offset == floor_offset && floor.is_some() {
+        floor
+    } else {
+        conn
         .query_row(
             "SELECT end_offset,sha_chaining,sha_tail FROM session_record_index
-             WHERE session_ref=?1 AND stream=?2 ORDER BY seq DESC LIMIT 1",
-            params![session_ref, frame.stream],
+             WHERE session_ref=?1 AND stream=?2 AND end_offset>?3 AND seq<?4 ORDER BY seq DESC LIMIT 1",
+            params![session_ref, frame.stream, if floor.is_some() { sql_u64(floor_offset)? } else { -1 }, sql_u64(seq)?],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)? as u64,
@@ -1483,7 +1541,8 @@ fn index_session_record(
                 ))
             },
         )
-        .optional()?;
+        .optional()?
+    };
     let mut running = match previous {
         None if frame.offset == 0 => engram_core::session_index::RunningSha256::new(),
         None => return Ok(()),
@@ -2379,6 +2438,20 @@ pub struct WriterFoldMembership {
 /// The database row's session_ref supplies the session id for every claim.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WriterFoldPlan {
+    #[serde(default)]
+    pub kind: WriterFoldKind,
+    #[serde(default = "retention::legacy_plane_version")]
+    pub plane_version: u64,
+    #[serde(default)]
+    pub confirmed_state: Option<SessionConfirmedState>,
+    #[serde(default)]
+    pub dropped_entries: Vec<engram_core::commit::SessionIndexEntryV2>,
+    #[serde(default)]
+    pub written_summaries: Vec<engram_core::commit::SessionIndexEntryV2>,
+    #[serde(default)]
+    pub bytes_verified: std::collections::BTreeSet<[u8; 16]>,
+    #[serde(default)]
+    pub next_compaction_seq: Option<u64>,
     pub covered_through: u64,
     pub last_seq: u64,
     pub retention_floor: u64,
@@ -4483,26 +4556,66 @@ impl EngramStore {
         items: &[engram_core::cut::CutItem],
         author: [u8; 16],
     ) -> Result<CutOutcome, EngramStoreError> {
+        Ok(self
+            .seal_session_cut_with_cancelled_floors(id, items, author)?
+            .outcome)
+    }
+
+    /// Seal and return the unplanned trim requests cancelled by the reservation.
+    /// Cancellations are saved with the cut so an identical retry returns them too.
+    pub fn seal_session_cut_with_cancelled_floors(
+        &self,
+        id: [u8; 16],
+        items: &[engram_core::cut::CutItem],
+        author: [u8; 16],
+    ) -> Result<SealSessionCut, EngramStoreError> {
         let encoded = engram_core::cut::encode_items(items)
             .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
         let digest = engram_core::cut::items_digest(items)
             .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
-        self.with_conn_fenced(|conn| {
+        let mut cancelled_floors = Vec::new();
+        let outcome = self.with_conn_fenced(|conn| {
             if let Some(row) = cut_load(conn, id)? { return Ok(if row.digest == digest && row.local { CutOutcome::Row(row) } else { CutOutcome::refused("id_reused") }); }
+            for session in items.iter().map(|item| item.session_ref).collect::<std::collections::BTreeSet<_>>() {
+                if retention::has_compaction_plan(conn, session)? { return Ok(CutOutcome::refused("cut_trim_in_flight")); }
+                if retention::reserving_cuts(conn, session)?.len() >= 16 { return Ok(CutOutcome::refused("cut_reservations_full")); }
+            }
             for item in items {
                 let end: Option<i64> = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2", params![item.session_ref, item.stream], |r| r.get(0)).optional()?;
                 let fail = |code: &str| CutOutcome::Refused { code: code.into(), session_ref: Some(item.session_ref), stream: Some(item.stream.clone()), end: end.map(|v| v as u64) };
                 let Some(end) = end else { return Ok(fail("cut_item_unknown")); };
                 if end as u64 != item.end_offset { return Ok(fail("cut_end_mismatch")); }
-                let state: Option<(Vec<u8>,Vec<u8>)> = conn.query_row("SELECT sha_chaining,sha_tail FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset=?3 ORDER BY seq LIMIT 1", params![item.session_ref, item.stream, end], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-                let Some((chaining,tail)) = state else { return Ok(fail("cut_item_unknown")); };
+                let Some((_,chaining,tail)) = retention::indexed_state(conn,item.session_ref,&item.stream,item.end_offset)? else { return Ok(fail("cut_item_unknown")); };
                 let running = engram_core::session_index::RunningSha256::from_parts(chaining.try_into().map_err(|_| index_error("bad chaining"))?, &tail, item.end_offset).ok_or_else(|| index_error("bad running hash"))?;
                 if running.finish() != item.digest { return Ok(fail("cut_digest_mismatch")); }
             }
             let row = CutRow { cut_id: id, items: encoded.clone(), digest, author, local: true, state: CutState::Pending, publish_sent: false, fenced: true, abort_requested: false, failure: None, handoff: BTreeMap::new(), takeover: BTreeMap::new(), handoff_started: false };
             cut_save(conn, &row)?;
             for item in items { conn.execute("INSERT OR IGNORE INTO session_cut_containers(cut_id,session_ref) VALUES(?1,?2)", params![id,item.session_ref])?; }
+            cancelled_floors = retention::cancel_unplanned_floors(conn, items)?;
+            conn.execute("INSERT INTO session_cut_cancelled_floors(cut_id,data) VALUES(?1,?2)", params![id,serde_json::to_vec(&cancelled_floors).map_err(|e| index_error(&e.to_string()))?])?;
             Ok(CutOutcome::Row(row))
+        })?;
+        if matches!(outcome, CutOutcome::Row(_)) && cancelled_floors.is_empty() {
+            cancelled_floors = self.inner.with_conn(|conn| {
+                let bytes: Option<Vec<u8>> = conn
+                    .query_row(
+                        "SELECT data FROM session_cut_cancelled_floors WHERE cut_id=?1",
+                        params![id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                bytes
+                    .map(|bytes| {
+                        serde_json::from_slice(&bytes).map_err(|e| index_error(&e.to_string()))
+                    })
+                    .transpose()
+                    .map(|v| v.unwrap_or_default())
+            })?;
+        }
+        Ok(SealSessionCut {
+            outcome,
+            cancelled_floors,
         })
     }
 
@@ -4525,7 +4638,14 @@ impl EngramStore {
                     cut_save(conn,&row)?; return Ok(CutOutcome::Row(row));
                 }
             }
-            if publish { row.publish_sent = true; cut_save(conn,&row)?; }
+            if publish {
+                for item in cut_items(&row)? {
+                    if let Some(mirror) = retention::confirmed_state(conn, item.session_ref)? {
+                        if !mirror.reservations.contains(&id) { return Ok(CutOutcome::Row(row)); }
+                    }
+                }
+                row.publish_sent = true; cut_save(conn,&row)?;
+            }
             Ok(CutOutcome::Row(row))
         })
     }
@@ -4549,6 +4669,9 @@ impl EngramStore {
                     row.fenced = false;
                 }
                 cut_save(conn, &row)?;
+                if state == CutState::Aborted {
+                    retention::save_released_cut(conn, id, ReleasedCutOutcome::Aborted)?;
+                }
             }
             Ok(CutOutcome::Row(row))
         })
@@ -4722,28 +4845,16 @@ impl EngramStore {
     /// SHA-256 over `stream`'s bytes `[0, end_offset)`, finished from the
     /// running state stored with the first record that ends at `end_offset`.
     /// Reads no WAL payload, so it answers after payloads are pruned. `None`
-    /// means the index has no record ending exactly there.
+    /// means there is no indexed boundary there, or it is below the signed floor.
     pub fn session_stream_digest(
         &self,
         session_ref: [u8; 16],
         stream: &str,
         end_offset: u64,
     ) -> Result<Option<SessionStreamDigest>, EngramStoreError> {
-        let row = self.inner.with_conn(|conn| {
-            conn.query_row(
-                "SELECT seq,sha_chaining,sha_tail FROM session_record_index
-                 WHERE session_ref=?1 AND stream=?2 AND end_offset=?3 ORDER BY seq LIMIT 1",
-                params![session_ref, stream, sql_u64(end_offset)?],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)? as u64,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                    ))
-                },
-            )
-            .optional()
-        })?;
+        let row = self
+            .inner
+            .with_conn(|conn| retention::indexed_state(conn, session_ref, stream, end_offset))?;
         let Some((seq, chaining, tail)) = row else {
             return Ok(None);
         };
@@ -4772,13 +4883,9 @@ impl EngramStore {
         stream: &str,
         last_seq: u64,
     ) -> Result<Option<u64>, EngramStoreError> {
-        self.inner.with_conn(|conn| {
-            conn.query_row(
-                "SELECT MAX(end_offset) FROM session_record_index INDEXED BY session_record_index_stream WHERE session_ref=?1 AND stream=?2 AND seq<=?3",
-                params![session_ref, stream, sql_u64(last_seq)?],
-                |row| Ok(row.get::<_, Option<i64>>(0)?.map(|end| end as u64)),
-            )
-        }).map_err(Into::into)
+        self.inner
+            .with_conn(|conn| retention::covered_offset(conn, session_ref, stream, last_seq))
+            .map_err(Into::into)
     }
 
     pub fn session_stream_offsets(
@@ -5590,6 +5697,12 @@ impl EngramStore {
         plan: &WriterFoldPlan,
         fallback_records: &[(u64, Vec<u8>)],
     ) -> Result<(), EngramStoreError> {
+        retention::validate_plan(plan)?;
+        if plan.kind == WriterFoldKind::Compaction {
+            return Err(EngramStoreError::Conflict(StoreConflict {
+                reason: "compaction_requires_atomic_publication",
+            }));
+        }
         if plan.covered_through > plan.last_seq
             || plan.last_seq >= i64::MAX as u64
             || plan.retention_floor == 0
@@ -5603,6 +5716,7 @@ impl EngramStore {
         let bytes = serde_json::to_vec(&StoredWriterFold::Plan(plan.clone()))
             .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
         self.with_conn_fenced(|conn| {
+            retention::check_plan_mirror(conn, session_ref, plan)?;
             put_fold_bytes(conn, session_ref, &bytes)?;
             let mut insert = conn.prepare("INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)
                 ON CONFLICT(session_ref,seq) DO UPDATE SET bytes=excluded.bytes WHERE bytes=excluded.bytes")?;
@@ -5648,16 +5762,24 @@ impl EngramStore {
             let stored: StoredWriterFold = serde_json::from_slice(&bytes).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(e)))?;
             let StoredWriterFold::Plan(plan) = stored;
             if plan.token_header_hash != token_header_hash { return Err(store_conflict("fold header hash mismatch")); }
+            let (covered_through, retention_floor) = if plan.kind == WriterFoldKind::Compaction {
+                conn.query_row("SELECT covered_through,retention_floor FROM writer_fold_watermarks WHERE session_ref=?1",params![session_ref],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64))).optional()?.unwrap_or((plan.covered_through,plan.retention_floor))
+            } else { (plan.last_seq,plan.retention_floor) };
             let changed = conn.execute(
                 "INSERT INTO writer_fold_watermarks(session_ref,covered_through,retention_floor,completed_token_seq,completed_header_hash) VALUES(?1,?2,?3,?4,?5)
                  ON CONFLICT(session_ref) DO UPDATE SET covered_through=excluded.covered_through,retention_floor=excluded.retention_floor,completed_token_seq=excluded.completed_token_seq,completed_header_hash=excluded.completed_header_hash
                  WHERE excluded.covered_through >= covered_through AND excluded.retention_floor >= retention_floor AND excluded.completed_token_seq > completed_token_seq",
-                params![session_ref, sql_u64(plan.last_seq)?, sql_u64(plan.retention_floor)?, sql_u64(plan.token_seq)?, token_header_hash],
+                params![session_ref, sql_u64(covered_through)?, sql_u64(retention_floor)?, sql_u64(plan.token_seq)?, token_header_hash],
             )?;
             if changed != 1 { return Err(store_conflict("fold watermarks would regress")); }
             conn.execute("INSERT INTO writer_upload_watermarks(session_ref,uploaded_through) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET uploaded_through=MAX(uploaded_through,excluded.uploaded_through)", params![session_ref, sql_u64(plan.last_seq)?])?;
-            conn.execute("DELETE FROM session_wal_records WHERE session_ref=?1 AND seq < ?2", params![session_ref, sql_u64(plan.retention_floor)?])?;
-            conn.execute("UPDATE writer_fold_state SET pending_fold=NULL,barrier_count=0,tail_bytes=0 WHERE session_ref=?1", params![session_ref])?;
+            if let Some(state) = &plan.confirmed_state { retention::write_confirmed_state(conn, session_ref, state)?; }
+            if plan.kind == WriterFoldKind::Compaction {
+                conn.execute("UPDATE writer_fold_state SET pending_fold=NULL,cas_sent=0,barrier_count=barrier_count+1,compaction_cursor=?2 WHERE session_ref=?1", params![session_ref,plan.next_compaction_seq.map(sql_u64).transpose()?])?;
+            } else {
+                conn.execute("DELETE FROM session_wal_records WHERE session_ref=?1 AND seq < ?2", params![session_ref, sql_u64(plan.retention_floor)?])?;
+                conn.execute("UPDATE writer_fold_state SET pending_fold=NULL,cas_sent=0,barrier_count=0,tail_bytes=0 WHERE session_ref=?1", params![session_ref])?;
+            }
             Ok(())
         })?;
         Ok(())
@@ -5684,7 +5806,7 @@ impl EngramStore {
                 return Err(store_conflict("fold header hash mismatch"));
             }
             conn.execute(
-                "UPDATE writer_fold_state SET pending_fold=NULL WHERE session_ref=?1",
+                "UPDATE writer_fold_state SET pending_fold=NULL,cas_sent=0 WHERE session_ref=?1",
                 params![session_ref],
             )?;
             Ok(())
@@ -7111,6 +7233,8 @@ mod tests {
             "session_cuts",
             "session_cut_containers",
             "session_handed_off",
+            "session_cut_cancelled_floors",
+            "session_released_cuts",
         ]
         .into_iter()
         .map(|table| {
@@ -7145,6 +7269,10 @@ mod tests {
         assert!(cut_row(s.prepare_session_cut([7; 16], true).unwrap()).publish_sent);
         s.start_cut_takeover([8; 16], std::slice::from_ref(&first), [4; 16])
             .unwrap();
+        s.with_conn_fenced(|conn| {
+            retention::save_released_cut(conn, [99; 16], ReleasedCutOutcome::Aborted)
+        })
+        .unwrap();
         let counts = session_door_counts(s);
         assert!(
             counts.values().all(|n| *n > 0),
@@ -7678,7 +7806,10 @@ mod tests {
         }
 
         let store = EngramStore::open(&descriptor).unwrap();
-        assert_eq!(store.schema_head().unwrap(), 53);
+        assert_eq!(
+            store.schema_head().unwrap(),
+            EngramStore::binary_schema_head()
+        );
         let failure = LastPublishFailureRow {
             generation_seq: 7,
             code: "publish_storage_ceiling_exceeded".into(),
@@ -9868,6 +9999,13 @@ mod tests {
 
     fn sample_fold_plan() -> WriterFoldPlan {
         WriterFoldPlan {
+            kind: WriterFoldKind::Fold,
+            plane_version: 2,
+            confirmed_state: None,
+            dropped_entries: Vec::new(),
+            written_summaries: Vec::new(),
+            bytes_verified: Default::default(),
+            next_compaction_seq: None,
             covered_through: 1,
             last_seq: 4,
             retention_floor: 3,

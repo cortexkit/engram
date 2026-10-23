@@ -7473,3 +7473,78 @@ target = "--lib"
 select = "expected"
 expect_red = ["account_do::rows_sql::index_membership_tests::settled_sequence_register_is_monotonic_transactional_and_session_scoped"]
 expect_message = "late settlement must not lower the settled register"
+
+[[control]]
+id = "session-trim-reservation-has-no-offset-exemption"
+guards = "Every unreleased reservation blocks trim even when its cut ends below the requested floor"
+file = "engram-store/src/retention.rs"
+old = '''    let end = checkpoint_end(conn, session, stream, floor)?;
+    if !reserving_cuts(conn, session)?.is_empty() {'''
+new = '''    let end = checkpoint_end(conn, session, stream, floor)?;
+    if reserving_cuts(conn, session)?.into_iter().any(|id| cut_load(conn,id).ok().flatten().is_none_or(|row| cut_items(&row).unwrap().iter().any(|item| item.end_offset >= floor))) { // NON-VACUITY BREAK'''
+test_file = "engram-store/src/retention/tests.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["retention::tests::trim_reserved_cut_blocks_below_equal_and_above_its_end_offline"]
+expect_message = "expected trim_cut_reserved"
+
+[[control]]
+id = "session-seal-refuses-persisted-compaction"
+guards = "A sealed cut cannot race a frozen compaction CAS payload"
+file = "engram-store/src/lib.rs"
+old = '''                if retention::has_compaction_plan(conn, session)? { return Ok(CutOutcome::refused("cut_trim_in_flight")); }'''
+new = '''                if false && retention::has_compaction_plan(conn, session)? { return Ok(CutOutcome::refused("cut_trim_in_flight")); } // NON-VACUITY BREAK'''
+test_file = "engram-store/src/retention/tests.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["retention::tests::seal_cancels_unplanned_floors_and_refuses_a_persisted_compaction"]
+expect_message = "expected cut_trim_in_flight"
+
+[[control]]
+id = "session-compaction-journal-and-plan-atomic"
+guards = "A seal winning the plan race leaves neither a compaction plan nor a journal publication"
+file = "engram-store/src/retention.rs"
+old = '''        self.with_conn_fenced(|conn| {
+            recheck_compaction(conn,session,plan)?;'''
+new = '''        self.put_writer_fold_recovery_journal(session,journal)?; // NON-VACUITY BREAK
+        self.with_conn_fenced(|conn| {
+            recheck_compaction(conn,session,plan)?;'''
+test_file = "engram-store/src/retention/tests.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["retention::tests::compaction_plan_rechecks_seal_atomically_without_orphan_publication"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "session-store-stream-cap-at-append"
+guards = "The append transaction refuses a 33rd stream before a fold can fail"
+file = "engram-store/src/retention.rs"
+old = '''        if !labels.contains(stream) && labels.len() >= SESSION_STREAM_SLOTS {'''
+new = '''        if false && !labels.contains(stream) && labels.len() >= SESSION_STREAM_SLOTS { // NON-VACUITY BREAK'''
+test_file = "engram-store/src/retention/tests.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["retention::tests::caps_refuse_33rd_stream_and_17th_reserving_cut_at_admission"]
+expect_message = "expected stream_table_full"
+
+[[control]]
+id = "session-store-reservation-cap-at-seal"
+guards = "Confirmed reservations count toward the 16-cut seal admission limit"
+file = "engram-store/src/lib.rs"
+old = '''                if retention::reserving_cuts(conn, session)?.len() >= 16 { return Ok(CutOutcome::refused("cut_reservations_full")); }'''
+new = '''                if false && retention::reserving_cuts(conn, session)?.len() >= 16 { return Ok(CutOutcome::refused("cut_reservations_full")); } // NON-VACUITY BREAK'''
+test_file = "engram-store/src/retention/tests.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["retention::tests::confirmed_reservations_count_toward_the_seal_cap"]
+expect_message = "expected cut_reservations_full"

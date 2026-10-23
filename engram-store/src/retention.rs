@@ -1,0 +1,827 @@
+//! Local, fenced retention decisions. Callers authenticate cloud commits before
+//! supplying their stream tables; no decision here needs a cloud round trip.
+
+use super::*;
+use engram_core::commit::{SessionStream, SESSION_CUT_RESERVATIONS, SESSION_STREAM_SLOTS};
+use engram_core::session_index::RunningSha256;
+use std::collections::BTreeSet;
+
+pub(crate) fn legacy_plane_version() -> u64 {
+    2
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriterFoldKind {
+    #[default]
+    Fold,
+    Compaction,
+}
+
+/// The authenticated commit's stable stream slots and reservations, together
+/// with the confirmed token's coverage (which can include unfolded tails).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionConfirmedState {
+    pub last_seq: u64,
+    pub streams: Vec<SessionStream>,
+    pub reservations: Vec<[u8; 16]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CancelledSessionFloor {
+    pub session_ref: [u8; 16],
+    pub stream: String,
+    pub requested_floor: u64,
+    pub committed_floor: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealSessionCut {
+    pub outcome: CutOutcome,
+    pub cancelled_floors: Vec<CancelledSessionFloor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionTrimStatus {
+    pub requested_floor: u64,
+    pub committed_floor: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleasedCutOutcome {
+    Aborted,
+    Published,
+}
+
+impl ReleasedCutOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Aborted => "aborted",
+            Self::Published => "published",
+        }
+    }
+}
+
+fn plane(version: u64) -> rusqlite::Result<()> {
+    engram_core::session_plane::require_session_retention_plane(version).map_err(store_conflict)
+}
+
+pub(crate) fn confirmed_state(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<Option<SessionConfirmedState>> {
+    let bytes: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT data FROM session_confirmed_state WHERE session_ref=?1",
+            params![session],
+            |r| r.get(0),
+        )
+        .optional()?;
+    bytes
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|e| index_error(&e.to_string())))
+        .transpose()
+}
+
+type FloorState = (u64, Vec<u8>, Vec<u8>);
+type IndexedState = (u64, Vec<u8>, Vec<u8>);
+
+pub(crate) fn floor_state(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+) -> rusqlite::Result<Option<FloorState>> {
+    conn.query_row("SELECT floor,sha_chaining,sha_tail FROM session_stream_floors WHERE session_ref=?1 AND stream=?2", params![session,stream], |r| Ok((r.get::<_,i64>(0)? as u64,r.get(1)?,r.get(2)?))).optional()
+}
+
+pub(crate) fn indexed_state(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+    end: u64,
+) -> rusqlite::Result<Option<IndexedState>> {
+    let floor = floor_state(conn, session, stream)?;
+    if let Some((offset, chaining, tail)) = floor {
+        if end < offset {
+            return Ok(None);
+        }
+        // A signed floor is not a WAL record. Sequence zero makes it covered
+        // without colliding with an imported record's original sequence.
+        if end == offset {
+            return Ok(Some((0, chaining, tail)));
+        }
+    }
+    conn.query_row("SELECT seq,sha_chaining,sha_tail FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset=?3 ORDER BY seq LIMIT 1",params![session,stream,sql_u64(end)?],|r| Ok((r.get::<_,i64>(0)? as u64,r.get(1)?,r.get(2)?))).optional()
+}
+
+pub(crate) fn covered_offset(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+    seq: u64,
+) -> rusqlite::Result<Option<u64>> {
+    let floor = floor_state(conn, session, stream)?.map(|v| v.0);
+    let end: Option<i64> = conn.query_row("SELECT MAX(end_offset) FROM session_record_index INDEXED BY session_record_index_stream WHERE session_ref=?1 AND stream=?2 AND seq<=?3 AND end_offset>?4",params![session,stream,sql_u64(seq)?,floor.map(sql_u64).transpose()?.unwrap_or(-1)],|r| r.get(0))?;
+    Ok(end.map(|v| v as u64).into_iter().chain(floor).max())
+}
+
+fn validate_state(state: &SessionConfirmedState) -> rusqlite::Result<()> {
+    sql_u64(state.last_seq)?;
+    if state.streams.len() > SESSION_STREAM_SLOTS {
+        return Err(store_conflict("stream_table_full"));
+    }
+    if state.reservations.len() > SESSION_CUT_RESERVATIONS {
+        return Err(store_conflict("cut_reservations_full"));
+    }
+    let mut labels = BTreeSet::new();
+    for s in &state.streams {
+        if s.label.is_empty()
+            || s.label.len() > 64
+            || !labels.insert(&s.label)
+            || s.floor > s.end
+            || RunningSha256::from_parts(s.sha_chaining, &s.sha_tail, s.floor).is_none()
+            || (s.floor == 0 && s.sha_chaining != RunningSha256::new().chaining_value())
+        {
+            return Err(store_conflict("session_stream_state_invalid"));
+        }
+        sql_u64(s.end)?;
+    }
+    if state.reservations.iter().collect::<BTreeSet<_>>().len() != state.reservations.len() {
+        return Err(store_conflict("session_cut_reservation_duplicate"));
+    }
+    Ok(())
+}
+
+fn validate_successor(
+    new: &SessionConfirmedState,
+    old: &SessionConfirmedState,
+) -> rusqlite::Result<()> {
+    if new.last_seq < old.last_seq || new.streams.len() < old.streams.len() {
+        return Err(store_conflict("confirmed_state_regressed"));
+    }
+    for (a, b) in old.streams.iter().zip(&new.streams) {
+        if a.label != b.label
+            || b.floor < a.floor
+            || b.end < a.end
+            || (a.floor == b.floor
+                && (a.sha_chaining != b.sha_chaining || a.sha_tail != b.sha_tail))
+        {
+            return Err(store_conflict("confirmed_state_regressed"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn save_released_cut(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+    outcome: ReleasedCutOutcome,
+) -> rusqlite::Result<()> {
+    let changed = conn.execute("INSERT INTO session_released_cuts(cut_id,outcome) VALUES(?1,?2) ON CONFLICT(cut_id) DO UPDATE SET outcome=excluded.outcome WHERE outcome=excluded.outcome",params![id,outcome.as_str()])?;
+    if changed != 1 {
+        return Err(store_conflict("cut_release_outcome_conflict"));
+    }
+    Ok(())
+}
+
+pub(crate) fn write_confirmed_state(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    state: &SessionConfirmedState,
+) -> rusqlite::Result<()> {
+    validate_state(state)?;
+    if let Some(old) = confirmed_state(conn, session)? {
+        validate_successor(state, &old)?;
+        for id in old
+            .reservations
+            .iter()
+            .filter(|id| !state.reservations.contains(id))
+        {
+            if let Some(mut row) = cut_load(conn, *id)? {
+                save_released_cut(
+                    conn,
+                    *id,
+                    if row.state == CutState::Published {
+                        ReleasedCutOutcome::Published
+                    } else {
+                        ReleasedCutOutcome::Aborted
+                    },
+                )?;
+                if row.state == CutState::Pending {
+                    row.state = CutState::Aborted;
+                    row.fenced = false;
+                    cut_save(conn, &row)?;
+                }
+            }
+        }
+    }
+    for s in &state.streams {
+        conn.execute("INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail", params![session,s.label,sql_u64(s.floor)?,s.sha_chaining,s.sha_tail])?;
+        conn.execute("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)",params![session,s.label,sql_u64(s.end)?])?;
+        conn.execute("INSERT INTO session_trim_requests(session_ref,stream,requested_floor) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET requested_floor=MAX(requested_floor,excluded.requested_floor)",params![session,s.label,sql_u64(s.floor)?])?;
+    }
+    let bytes = serde_json::to_vec(state).map_err(|e| index_error(&e.to_string()))?;
+    conn.execute("INSERT INTO session_confirmed_state(session_ref,data) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET data=excluded.data",params![session,bytes])?;
+    Ok(())
+}
+
+/// Pending cut rows and confirmed reservations, minus released cut IDs.
+/// A published local row alone never re-adds a reservation after its release.
+pub(crate) fn reserving_cuts(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<BTreeSet<[u8; 16]>> {
+    let mut ids: BTreeSet<_> = confirmed_state(conn, session)?
+        .map(|v| v.reservations.into_iter().collect())
+        .unwrap_or_default();
+    let mut q = conn.prepare("SELECT c.data FROM session_cuts c JOIN session_cut_containers i ON c.cut_id=i.cut_id WHERE i.session_ref=?1")?;
+    for bytes in q.query_map(params![session], |r| r.get::<_, Vec<u8>>(0))? {
+        let row: CutRow =
+            serde_json::from_slice(&bytes?).map_err(|e| index_error(&e.to_string()))?;
+        if row.state == CutState::Pending {
+            ids.insert(row.cut_id);
+        }
+    }
+    let mut released = conn.prepare("SELECT cut_id FROM session_released_cuts")?;
+    for id in released.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+        ids.remove(&fixed_bytes::<16>(id?, "bad released cut id")?);
+    }
+    Ok(ids)
+}
+
+pub(crate) fn check_stream_capacity(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+) -> rusqlite::Result<()> {
+    if let Some(state) = confirmed_state(conn, session)? {
+        let mut labels: BTreeSet<String> = state.streams.into_iter().map(|v| v.label).collect();
+        let mut q =
+            conn.prepare("SELECT stream FROM session_stream_offsets WHERE session_ref=?1")?;
+        labels.extend(
+            q.query_map(params![session], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+        if !labels.contains(stream) && labels.len() >= SESSION_STREAM_SLOTS {
+            return Err(store_conflict("stream_table_full"));
+        }
+    }
+    Ok(())
+}
+
+fn active_unfenced(conn: &rusqlite::Connection, session: [u8; 16]) -> rusqlite::Result<()> {
+    if let Some((_, handed_off)) = cut_fence(conn, session)? {
+        return Err(store_conflict(if handed_off {
+            "container_handed_off"
+        } else {
+            "cut_pending_handoff"
+        }));
+    }
+    let state: Option<String> = conn
+        .query_row(
+            "SELECT state FROM lease_state WHERE session_ref=?1",
+            params![session],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if state.as_deref() != Some("active") {
+        return Err(store_conflict("lease_not_active"));
+    }
+    Ok(())
+}
+
+fn trim_status(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+) -> rusqlite::Result<SessionTrimStatus> {
+    let committed_floor = floor_state(conn, session, stream)?.map_or(0, |v| v.0);
+    let requested: Option<i64> = conn
+        .query_row(
+            "SELECT requested_floor FROM session_trim_requests WHERE session_ref=?1 AND stream=?2",
+            params![session, stream],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(SessionTrimStatus {
+        committed_floor,
+        requested_floor: requested.map_or(committed_floor, |v| v as u64),
+    })
+}
+
+fn checkpoint_end(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+    floor: u64,
+) -> rusqlite::Result<u64> {
+    conn.query_row("SELECT end_offset FROM session_checkpoints WHERE session_ref=?1 AND stream=?2 AND start_offset=?3",params![session,stream,sql_u64(floor)?],|r| r.get::<_,i64>(0)).optional()?.map(|v| v as u64).ok_or_else(|| store_conflict("trim_checkpoint_unknown"))
+}
+
+fn check_trim(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+    floor: u64,
+) -> rusqlite::Result<u64> {
+    let end = checkpoint_end(conn, session, stream, floor)?;
+    if !reserving_cuts(conn, session)?.is_empty() {
+        return Err(store_conflict("trim_cut_reserved"));
+    }
+    active_unfenced(conn, session)?;
+    let mirror =
+        confirmed_state(conn, session)?.ok_or_else(|| store_conflict("trim_unavailable_legacy"))?;
+    if !mirror.streams.iter().any(|s| s.label == stream) {
+        return Err(store_conflict("trim_unavailable_legacy"));
+    }
+    if end > covered_offset(conn, session, stream, mirror.last_seq)?.unwrap_or(0) {
+        return Err(store_conflict("trim_checkpoint_uncovered"));
+    }
+    Ok(end)
+}
+
+pub(crate) fn has_compaction_plan(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<bool> {
+    Ok(load_plan(conn, session)?.is_some_and(|p| p.kind == WriterFoldKind::Compaction))
+}
+
+fn load_plan(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<Option<WriterFoldPlan>> {
+    let bytes: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT pending_fold FROM writer_fold_state WHERE session_ref=?1",
+            params![session],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    bytes
+        .map(|bytes| {
+            let StoredWriterFold::Plan(plan) =
+                serde_json::from_slice(&bytes).map_err(|e| index_error(&e.to_string()))?;
+            Ok(plan)
+        })
+        .transpose()
+}
+
+pub(crate) fn cancel_unplanned_floors(
+    conn: &rusqlite::Connection,
+    items: &[engram_core::cut::CutItem],
+) -> rusqlite::Result<Vec<CancelledSessionFloor>> {
+    let mut cancelled = Vec::new();
+    for session in items.iter().map(|v| v.session_ref).collect::<BTreeSet<_>>() {
+        let mut q = conn.prepare("SELECT stream,requested_floor FROM session_trim_requests WHERE session_ref=?1 ORDER BY stream")?;
+        let requests = q
+            .query_map(params![session], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (stream, requested_floor) in requests {
+            let committed_floor = floor_state(conn, session, &stream)?.map_or(0, |v| v.0);
+            if requested_floor > committed_floor {
+                cancelled.push(CancelledSessionFloor {
+                    session_ref: session,
+                    stream: stream.clone(),
+                    requested_floor,
+                    committed_floor,
+                });
+                conn.execute("UPDATE session_trim_requests SET requested_floor=?3 WHERE session_ref=?1 AND stream=?2",params![session,stream,sql_u64(committed_floor)?])?;
+            }
+        }
+    }
+    Ok(cancelled)
+}
+
+pub(crate) fn validate_plan(plan: &WriterFoldPlan) -> Result<(), EngramStoreError> {
+    if plan.confirmed_state.is_some() || plan.kind == WriterFoldKind::Compaction {
+        plane(plan.plane_version)?;
+    }
+    if let Some(state) = &plan.confirmed_state {
+        validate_state(state)?;
+        if state.last_seq < plan.last_seq {
+            return Err(store_conflict("fold_coverage_mismatch").into());
+        }
+    }
+    if plan.kind == WriterFoldKind::Compaction
+        && (plan.confirmed_state.is_none() || plan.covered_through != plan.last_seq)
+    {
+        return Err(store_conflict("invalid_compaction_plan").into());
+    }
+    if plan.retention_floor == 0
+        || plan.last_seq >= i64::MAX as u64
+        || plan.retention_floor > plan.last_seq + 1
+        || plan.covered_through > plan.last_seq
+        || plan.next_compaction_seq == Some(0)
+    {
+        return Err(store_conflict("invalid_fold_range").into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_plan_mirror(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    plan: &WriterFoldPlan,
+) -> rusqlite::Result<()> {
+    if let Some(old) = confirmed_state(conn, session)? {
+        let new = plan
+            .confirmed_state
+            .as_ref()
+            .ok_or_else(|| store_conflict("confirmed_state_missing"))?;
+        validate_successor(new, &old)?;
+    }
+    Ok(())
+}
+
+fn recheck_compaction(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    plan: &WriterFoldPlan,
+) -> rusqlite::Result<()> {
+    if !reserving_cuts(conn, session)?.is_empty() {
+        return Err(store_conflict("trim_cut_reserved"));
+    }
+    active_unfenced(conn, session)?;
+    check_plan_mirror(conn, session, plan)?;
+    let old =
+        confirmed_state(conn, session)?.ok_or_else(|| store_conflict("trim_unavailable_legacy"))?;
+    let new = plan
+        .confirmed_state
+        .as_ref()
+        .ok_or_else(|| store_conflict("confirmed_state_missing"))?;
+    if new.last_seq != old.last_seq
+        || new.streams.len() != old.streams.len()
+        || !new.reservations.is_empty()
+    {
+        return Err(store_conflict("compaction_changes_coverage"));
+    }
+    for (before, after) in old.streams.iter().zip(&new.streams) {
+        if before.end != after.end {
+            return Err(store_conflict("compaction_changes_coverage"));
+        }
+        if after.floor > before.floor {
+            let end = check_trim(conn, session, &after.label, after.floor)?;
+            if after.floor > trim_status(conn, session, &after.label)?.requested_floor {
+                return Err(store_conflict("trim_floor_not_requested"));
+            }
+            // A checkpoint covered only by tails is not yet part of the signed
+            // folded stream. An ordinary fold must authenticate its end first.
+            if end > before.end {
+                return Err(store_conflict("trim_checkpoint_unfolded"));
+            }
+            let (_, chaining, tail) = indexed_state(conn, session, &after.label, after.floor)?
+                .ok_or_else(|| store_conflict("checkpoint_unindexed"))?;
+            if chaining.as_slice() != after.sha_chaining || tail != after.sha_tail {
+                return Err(store_conflict("trim_midstate_mismatch"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! { static COMPACTION_PLAN_INTERLEAVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None); }
+#[cfg(test)]
+thread_local! { static COMPACTION_CHECKED_INTERLEAVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None); }
+
+impl EngramStore {
+    pub fn session_confirmed_state(
+        &self,
+        session: [u8; 16],
+    ) -> Result<Option<SessionConfirmedState>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| confirmed_state(conn, session))
+            .map_err(Into::into)
+    }
+
+    /// Persist an authenticated takeover snapshot before activating the lease or
+    /// importing its suffix. Checkpoints are deliberately not imported.
+    pub fn put_takeover_confirmed_state(
+        &self,
+        session: [u8; 16],
+        state: &SessionConfirmedState,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let lease: Option<String> = conn.query_row("SELECT state FROM lease_state WHERE session_ref=?1",params![session],|r|r.get(0)).optional()?;
+            if lease.as_deref()!=Some("takeover_verify") { return Err(store_conflict("lease_not_takeover_verify")); }
+            write_confirmed_state(conn,session,state)?;
+            conn.execute("INSERT INTO writer_fold_state(session_ref,compaction_cursor) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET compaction_cursor=excluded.compaction_cursor",params![session,if state.streams.iter().any(|s|s.floor>0) {Some(1i64)} else {None}])?;
+            Ok(())
+        })
+    }
+
+    /// Import a visited cloud record at its original sequence, including gaps.
+    /// Held bytes must agree. The index and durable stream end commit with it.
+    pub fn import_session_record(
+        &self,
+        session: [u8; 16],
+        seq: u64,
+        bytes: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        let frame = engram_core::session_index::parse_record_frame(bytes)
+            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        self.with_conn_fenced(|conn| {
+            if seq==0 { return Err(store_conflict("invalid_import_sequence")); }
+            let held: Option<Vec<u8>> = conn.query_row("SELECT bytes FROM session_wal_records WHERE session_ref=?1 AND seq=?2",params![session,sql_u64(seq)?],|r|r.get(0)).optional()?;
+            if held.as_deref().is_some_and(|v|v!=bytes) { return Err(store_conflict("import WAL bytes conflict")); }
+            conn.execute("INSERT OR IGNORE INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",params![session,sql_u64(seq)?,bytes])?;
+            // Rebuild even an existing index row: a returning holder may have
+            // chained it from a stale prefix instead of the signed floor.
+            conn.execute("DELETE FROM session_record_index WHERE session_ref=?1 AND seq=?2",params![session,sql_u64(seq)?])?;
+            index_session_record(conn,session,seq,&frame)?;
+            let end = frame.offset.checked_add(frame.payload.len() as u64).ok_or_else(||index_error("session stream offset overflow"))?;
+            conn.execute("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)",params![session,frame.stream,sql_u64(end)?])?;
+            Ok(())
+        })
+    }
+
+    pub fn session_reserving_cuts(
+        &self,
+        session: [u8; 16],
+    ) -> Result<BTreeSet<[u8; 16]>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| reserving_cuts(conn, session))
+            .map_err(Into::into)
+    }
+
+    pub fn declare_session_checkpoint(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        start: u64,
+        end: u64,
+        plane_version: u64,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            plane(plane_version)?;
+            let durable: Option<i64> = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",params![session,stream],|r|r.get(0)).optional()?;
+            if start>=end || durable.is_none_or(|v|end>v as u64) { return Err(store_conflict("checkpoint_invalid_offsets")); }
+            if start>0 && indexed_state(conn,session,stream,start)?.is_none() { return Err(store_conflict("checkpoint_unindexed")); }
+            let floor = floor_state(conn,session,stream)?.map_or(0,|v|v.0);
+            if start<floor { return Err(store_conflict("checkpoint_invalid_offsets")); }
+            let mut start_boundary = false;
+            let mut end_boundary = false;
+            let mut q = conn.prepare("SELECT start_offset,end_offset FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset>?3")?;
+            for row in q.query_map(params![session,stream,sql_u64(floor)?],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64)))? {
+                let (a,b) = row?;
+                start_boundary |= a==start;
+                end_boundary |= b==end;
+            }
+            // Legacy records can have valid boundaries without an index. They
+            // can declare start zero, but cannot provide the running SHA-256
+            // state needed for a nonzero trim floor.
+            if !start_boundary || !end_boundary {
+                let mut wal = conn.prepare("SELECT bytes FROM session_wal_records WHERE session_ref=?1")?;
+                for bytes in wal.query_map(params![session],|r|r.get::<_,Vec<u8>>(0))? {
+                    let bytes = bytes?;
+                    if let Ok(frame) = engram_core::session_index::parse_record_frame(&bytes) {
+                        if frame.stream==stream {
+                            start_boundary |= frame.offset==start;
+                            end_boundary |= frame.offset.checked_add(frame.payload.len() as u64)==Some(end);
+                        }
+                    }
+                }
+            }
+            if !start_boundary || !end_boundary { return Err(store_conflict("checkpoint_invalid_offsets")); }
+            conn.execute("INSERT INTO session_checkpoints(session_ref,stream,start_offset,end_offset) VALUES(?1,?2,?3,?4) ON CONFLICT(session_ref,stream,start_offset) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)",params![session,stream,sql_u64(start)?,sql_u64(end)?])?;
+            Ok(())
+        })
+    }
+
+    pub fn session_trim_status(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+    ) -> Result<SessionTrimStatus, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| trim_status(conn, session, stream))
+            .map_err(Into::into)
+    }
+
+    pub fn request_session_trim(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        floor: u64,
+        plane_version: u64,
+    ) -> Result<SessionTrimStatus, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            plane(plane_version)?;
+            check_trim(conn,session,stream,floor)?;
+            conn.execute("INSERT INTO session_trim_requests(session_ref,stream,requested_floor) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET requested_floor=MAX(requested_floor,excluded.requested_floor)",params![session,stream,sql_u64(floor)?])?;
+            trim_status(conn,session,stream)
+        })
+    }
+
+    /// Save a receipt's immutable result. Without an active lease for a listed
+    /// reservation, changing a local row alone cannot drop the reservation.
+    pub fn record_session_cut_release(
+        &self,
+        id: [u8; 16],
+        outcome: ReleasedCutOutcome,
+        plane_version: u64,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            plane(plane_version)?;
+            if let Some(previous) = released_cut(conn,id)? {
+                return if previous==outcome {Ok(())} else {Err(store_conflict("cut_release_outcome_conflict"))};
+            }
+            let mut row = cut_load(conn,id)?;
+            let mut listed = false;
+            let mut active = false;
+            let mut q = conn.prepare("SELECT c.data,l.state FROM session_confirmed_state c LEFT JOIN lease_state l ON l.session_ref=c.session_ref")?;
+            for pair in q.query_map([],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,Option<String>>(1)?)))? {
+                let (bytes,lease) = pair?;
+                let mirror: SessionConfirmedState = serde_json::from_slice(&bytes).map_err(|e|index_error(&e.to_string()))?;
+                if mirror.reservations.contains(&id) { listed=true; active |= lease.as_deref()==Some("active"); }
+            }
+            if row.is_none() && !active { return Err(store_conflict(if listed {"lease_not_active"} else {"cut_release_unknown"})); }
+            if let Some(row) = &mut row {
+                row.state = match outcome { ReleasedCutOutcome::Aborted=>CutState::Aborted, ReleasedCutOutcome::Published=>CutState::Published };
+                if outcome==ReleasedCutOutcome::Aborted { row.fenced=false; }
+                cut_save(conn,row)?;
+            }
+            if active { save_released_cut(conn,id,outcome)?; }
+            Ok(())
+        })
+    }
+
+    pub fn released_session_cut(
+        &self,
+        id: [u8; 16],
+    ) -> Result<Option<ReleasedCutOutcome>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| released_cut(conn, id))
+            .map_err(Into::into)
+    }
+
+    /// Recheck the serialized decision and write the module-owned journal and
+    /// frozen plan together. Refusals leave no orphan publication to resume.
+    pub fn put_writer_compaction_plan(
+        &self,
+        session: [u8; 16],
+        plan: &WriterFoldPlan,
+        journal: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        validate_plan(plan)?;
+        if plan.kind != WriterFoldKind::Compaction {
+            return Err(store_conflict("not_compaction_plan").into());
+        }
+        #[cfg(test)]
+        COMPACTION_PLAN_INTERLEAVE.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        self.with_conn_fenced(|conn| {
+            recheck_compaction(conn,session,plan)?;
+            #[cfg(test)]
+            COMPACTION_CHECKED_INTERLEAVE.with(|hook| {if let Some(hook)=hook.borrow_mut().take() {hook();}});
+            if let Some(saved) = load_plan(conn,session)? {
+                let previous: Option<Vec<u8>> = conn.query_row("SELECT fold_recovery_journal FROM writer_fold_state WHERE session_ref=?1",params![session],|r|r.get(0))?;
+                if saved!=*plan || previous.as_deref()!=Some(journal) { return Err(store_conflict("pending fold cannot be replaced")); }
+                return Ok(());
+            }
+            let bytes = serde_json::to_vec(&StoredWriterFold::Plan(plan.clone())).map_err(|e|index_error(&e.to_string()))?;
+            put_fold_bytes(conn,session,&bytes)?;
+            conn.execute("UPDATE writer_fold_state SET fold_recovery_journal=?2,cas_sent=0 WHERE session_ref=?1",params![session,journal])?;
+            Ok(())
+        })
+    }
+
+    pub fn recheck_writer_compaction_plan(
+        &self,
+        session: [u8; 16],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let plan =
+                load_plan(conn, session)?.ok_or_else(|| store_conflict("no matching fold plan"))?;
+            if plan.kind != WriterFoldKind::Compaction {
+                return Err(store_conflict("not_compaction_plan"));
+            }
+            recheck_compaction(conn, session, &plan)
+        })
+    }
+
+    /// The caller has proved this frozen CAS cannot land. Remove its publication
+    /// from the module-owned journal and its plan in the same transaction.
+    pub fn discard_writer_compaction_plan(
+        &self,
+        session: [u8; 16],
+        hash: [u8; 32],
+        remaining_journal: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let plan=load_plan(conn,session)?.ok_or_else(||store_conflict("no matching fold plan"))?;
+            if plan.kind!=WriterFoldKind::Compaction || plan.token_header_hash!=hash {return Err(store_conflict("fold header hash mismatch"));}
+            conn.execute("UPDATE writer_fold_state SET pending_fold=NULL,cas_sent=0,fold_recovery_journal=?2 WHERE session_ref=?1",params![session,remaining_journal])?;
+            Ok(())
+        })
+    }
+
+    /// Retrieve the prefix state at an indexed record boundary or signed floor.
+    /// It remains available after WAL payload pruning.
+    pub fn session_stream_midstate(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        offset: u64,
+    ) -> Result<Option<([u8; 32], Vec<u8>)>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                indexed_state(conn, session, stream, offset)?
+                    .map(|(_, chaining, tail)| {
+                        Ok((fixed_bytes::<32>(chaining, "bad chaining")?, tail))
+                    })
+                    .transpose()
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn mark_writer_fold_cas_sent(
+        &self,
+        session: [u8; 16],
+        hash: [u8; 32],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let plan =
+                load_plan(conn, session)?.ok_or_else(|| store_conflict("no matching fold plan"))?;
+            if plan.token_header_hash != hash {
+                return Err(store_conflict("fold header hash mismatch"));
+            }
+            if plan.kind == WriterFoldKind::Compaction {
+                recheck_compaction(conn, session, &plan)?;
+            }
+            conn.execute(
+                "UPDATE writer_fold_state SET cas_sent=1 WHERE session_ref=?1",
+                params![session],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn writer_fold_cas_sent(&self, session: [u8; 16]) -> Result<bool, EngramStoreError> {
+        self.inner.with_conn(|conn|Ok(conn.query_row("SELECT cas_sent FROM writer_fold_state WHERE session_ref=?1 AND pending_fold IS NOT NULL",params![session],|r|r.get::<_,i64>(0)).optional()?.unwrap_or(0)!=0)).map_err(Into::into)
+    }
+
+    pub fn compaction_cursor(&self, session: [u8; 16]) -> Result<Option<u64>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT compaction_cursor FROM writer_fold_state WHERE session_ref=?1",
+                        params![session],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                    .map(|v| v as u64))
+            })
+            .map_err(Into::into)
+    }
+
+    /// Advance a no-CAS sweep step only if it still refers to the same cursor.
+    /// A pending publication owns the cursor until completion or discard.
+    pub fn advance_compaction_cursor(
+        &self,
+        session: [u8; 16],
+        expected: Option<u64>,
+        next: Option<u64>,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            active_unfenced(conn,session)?;
+            if !reserving_cuts(conn,session)?.is_empty() { return Err(store_conflict("trim_cut_reserved")); }
+            if next==Some(0) { return Err(store_conflict("invalid_compaction_cursor")); }
+            let changed = conn.execute("UPDATE writer_fold_state SET compaction_cursor=?3 WHERE session_ref=?1 AND compaction_cursor IS ?2 AND pending_fold IS NULL",params![session,expected.map(sql_u64).transpose()?,next.map(sql_u64).transpose()?])?;
+            if changed!=1 { return Err(store_conflict("compaction_cursor_changed")); }
+            Ok(())
+        })
+    }
+}
+
+fn released_cut(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+) -> rusqlite::Result<Option<ReleasedCutOutcome>> {
+    let outcome: Option<String> = conn
+        .query_row(
+            "SELECT outcome FROM session_released_cuts WHERE cut_id=?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    outcome
+        .map(|v| match v.as_str() {
+            "aborted" => Ok(ReleasedCutOutcome::Aborted),
+            "published" => Ok(ReleasedCutOutcome::Published),
+            _ => Err(index_error("bad release outcome")),
+        })
+        .transpose()
+}
+
+#[cfg(test)]
+mod tests;

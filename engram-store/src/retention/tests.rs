@@ -1,0 +1,901 @@
+use super::*;
+use cortexkit_store_types::{Isolation, StorageBackend};
+
+const SESSION: [u8; 16] = [0x71; 16];
+const STREAM: &str = "reserved:mc";
+
+struct Fixture {
+    dir: std::path::PathBuf,
+    store: EngramStore,
+    keep_dir: bool,
+}
+impl Fixture {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "engram-retention-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = EngramStore::open(&descriptor(&dir)).unwrap();
+        Self {
+            dir,
+            store,
+            keep_dir: false,
+        }
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if !self.keep_dir {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
+    StorageDescriptor {
+        module_id: "engram-test".into(),
+        storage_namespace: "engram".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: dir.join("store.db").to_string_lossy().into(),
+        },
+    }
+}
+fn lease(s: &EngramStore, state: LeaseState) {
+    s.put_lease_state(&LeaseRow {
+        session_ref: SESSION,
+        state,
+        classification_term: Some(1),
+        classification_token_hash: Some([0; 32]),
+        classification_cloud_durable: Some(true),
+        last_token_hash: None,
+        acquire_id: None,
+        pub_ok: LeasePubOk::Ok,
+        renewal_deadline_unix_ms: None,
+        ack_through_seq: 0,
+    })
+    .unwrap();
+}
+fn frame(stream: &str, offset: u64, bytes: &[u8]) -> Vec<u8> {
+    engram_core::session_index::encode_record_frame(stream, offset, bytes).unwrap()
+}
+fn append(s: &EngramStore, stream: &str, bytes: &[u8]) {
+    s.append_session_record(SESSION, stream, None, bytes.len() as u64, |offset| {
+        Ok(frame(stream, offset, bytes))
+    })
+    .unwrap();
+}
+fn running(bytes: &[u8]) -> RunningSha256 {
+    let mut hash = RunningSha256::new();
+    hash.update(bytes);
+    hash
+}
+fn stream(label: &str, prefix: &[u8], end: u64) -> SessionStream {
+    let hash = running(prefix);
+    SessionStream {
+        label: label.into(),
+        floor: prefix.len() as u64,
+        sha_chaining: hash.chaining_value(),
+        sha_tail: hash.tail().to_vec(),
+        end,
+    }
+}
+fn mirror(s: &EngramStore, state: &SessionConfirmedState) {
+    lease(s, LeaseState::TakeoverVerify);
+    s.put_takeover_confirmed_state(SESSION, state).unwrap();
+    lease(s, LeaseState::Active);
+}
+fn state(end: u64, seq: u64) -> SessionConfirmedState {
+    SessionConfirmedState {
+        last_seq: seq,
+        streams: vec![stream(STREAM, b"", end)],
+        reservations: vec![],
+    }
+}
+fn fixture() -> Fixture {
+    let f = Fixture::new();
+    for _ in 0..4 {
+        append(&f.store, STREAM, &[b'a'; 50]);
+    }
+    mirror(&f.store, &state(200, 4));
+    for start in [50, 100, 150] {
+        f.store
+            .declare_session_checkpoint(SESSION, STREAM, start, 200, 3)
+            .unwrap();
+    }
+    f
+}
+fn item(s: &EngramStore) -> engram_core::cut::CutItem {
+    let end = s
+        .session_stream_offsets(SESSION)
+        .unwrap()
+        .into_iter()
+        .find(|v| v.0 == STREAM)
+        .unwrap()
+        .1;
+    engram_core::cut::CutItem {
+        session_ref: SESSION,
+        stream: STREAM.into(),
+        end_offset: end,
+        digest: s
+            .session_stream_digest(SESSION, STREAM, end)
+            .unwrap()
+            .unwrap()
+            .digest,
+    }
+}
+fn assert_code<T: std::fmt::Debug>(result: Result<T, EngramStoreError>, expected: &str) {
+    let Err(EngramStoreError::Conflict(conflict)) = result else {
+        panic!("expected {expected}, got {result:?}")
+    };
+    assert_eq!(conflict.reason, expected);
+}
+fn cut_code(outcome: CutOutcome, expected: &str) {
+    let CutOutcome::Refused { code, .. } = outcome else {
+        panic!("expected {expected}, got {outcome:?}")
+    };
+    assert_eq!(code, expected);
+}
+fn held_seqs(s: &EngramStore) -> Vec<u64> {
+    s.inner
+        .with_conn(|conn| {
+            let mut q = conn
+                .prepare("SELECT seq FROM session_wal_records WHERE session_ref=?1 ORDER BY seq")?;
+            let rows = q
+                .query_map(params![SESSION], |r| Ok(r.get::<_, i64>(0)? as u64))?
+                .collect();
+            rows
+        })
+        .unwrap()
+}
+fn plan(s: &EngramStore, floor: u64) -> WriterFoldPlan {
+    let mut confirmed = s.session_confirmed_state(SESSION).unwrap().unwrap();
+    confirmed.streams[0] = stream(STREAM, &vec![b'a'; floor as usize], 200);
+    WriterFoldPlan {
+        kind: WriterFoldKind::Compaction,
+        plane_version: 3,
+        confirmed_state: Some(confirmed),
+        dropped_entries: vec![],
+        written_summaries: vec![],
+        bytes_verified: BTreeSet::new(),
+        next_compaction_seq: Some(7),
+        covered_through: 4,
+        last_seq: 4,
+        retention_floor: 3,
+        lease_term: 1,
+        account_generation: 1,
+        token_seq: 2,
+        token_header_hash: [9; 32],
+        signed_token_header: vec![7],
+        objects: vec![],
+        memberships: vec![],
+    }
+}
+
+#[test]
+fn trim_reserved_cut_blocks_below_equal_and_above_its_end_offline() {
+    let f = Fixture::new();
+    let s = &f.store;
+    append(s, STREAM, &[b'a'; 50]);
+    append(s, STREAM, &[b'a'; 50]);
+    let cut = item(s);
+    assert!(matches!(
+        s.seal_session_cut([1; 16], &[cut], [2; 16]).unwrap(),
+        CutOutcome::Row(_)
+    ));
+    s.resolve_session_cut([1; 16], CutState::Published, None)
+        .unwrap();
+    s.start_cut_handoff([1; 16]).unwrap();
+    s.accept_cut_containers(&[item(s)]).unwrap();
+    append(s, STREAM, &[b'a'; 50]);
+    append(s, STREAM, &[b'a'; 50]);
+    let mut confirmed = state(200, 4);
+    confirmed.reservations.push([1; 16]);
+    mirror(s, &confirmed);
+    for floor in [50, 100, 150] {
+        s.declare_session_checkpoint(SESSION, STREAM, floor, 200, 3)
+            .unwrap();
+        assert_code(
+            s.request_session_trim(SESSION, STREAM, floor, 3),
+            "trim_cut_reserved",
+        );
+    }
+    s.record_session_cut_release([1; 16], ReleasedCutOutcome::Published, 3)
+        .unwrap();
+    assert_eq!(
+        s.request_session_trim(SESSION, STREAM, 150, 3)
+            .unwrap()
+            .requested_floor,
+        150
+    );
+    assert_eq!(
+        s.request_session_trim(SESSION, STREAM, 50, 3)
+            .unwrap()
+            .requested_floor,
+        150
+    );
+    assert!(s.session_reserving_cuts(SESSION).unwrap().is_empty());
+}
+
+#[test]
+fn seal_cancels_unplanned_floors_and_refuses_a_persisted_compaction() {
+    let f = fixture();
+    let s = &f.store;
+    s.request_session_trim(SESSION, STREAM, 100, 3).unwrap();
+    let reply = s
+        .seal_session_cut_with_cancelled_floors([1; 16], &[item(s)], [2; 16])
+        .unwrap();
+    assert_eq!(
+        reply.cancelled_floors,
+        vec![CancelledSessionFloor {
+            session_ref: SESSION,
+            stream: STREAM.into(),
+            requested_floor: 100,
+            committed_floor: 0
+        }]
+    );
+    assert_eq!(
+        s.session_trim_status(SESSION, STREAM)
+            .unwrap()
+            .requested_floor,
+        0
+    );
+    assert_eq!(
+        s.seal_session_cut_with_cancelled_floors([1; 16], &[item(s)], [2; 16])
+            .unwrap(),
+        reply
+    );
+    assert_code(
+        s.request_session_trim(SESSION, STREAM, 100, 3),
+        "trim_cut_reserved",
+    );
+    let mut ordinary = plan(s, 0);
+    ordinary.kind = WriterFoldKind::Fold;
+    ordinary.covered_through = 0;
+    s.put_writer_fold_plan(SESSION, &ordinary, &[]).unwrap();
+    s.complete_writer_fold_plan(SESSION, ordinary.token_header_hash)
+        .unwrap();
+    assert_eq!(
+        s.session_confirmed_state(SESSION).unwrap().unwrap().streams[0].floor,
+        0
+    );
+    s.record_session_cut_release([1; 16], ReleasedCutOutcome::Aborted, 3)
+        .unwrap();
+    s.request_session_trim(SESSION, STREAM, 100, 3).unwrap();
+    let mut compact = plan(s, 100);
+    compact.token_seq = 3;
+    s.put_writer_compaction_plan(SESSION, &compact, b"publication")
+        .unwrap();
+    cut_code(
+        s.seal_session_cut([3; 16], &[item(s)], [2; 16]).unwrap(),
+        "cut_trim_in_flight",
+    );
+}
+
+#[test]
+fn compaction_plan_rechecks_seal_atomically_without_orphan_publication() {
+    let f = fixture();
+    let s = &f.store;
+    s.request_session_trim(SESSION, STREAM, 100, 3).unwrap();
+    let compact = plan(s, 100);
+    let journal_before = s.writer_fold_recovery_journal(SESSION).unwrap();
+    let concurrent = EngramStore {
+        inner: s.inner.clone(),
+        enrollment_generation: s.enrollment_generation,
+    };
+    COMPACTION_PLAN_INTERLEAVE.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            assert!(matches!(
+                concurrent
+                    .seal_session_cut([3; 16], &[item(&concurrent)], [2; 16])
+                    .unwrap(),
+                CutOutcome::Row(_)
+            ));
+        }))
+    });
+    assert_code(
+        s.put_writer_compaction_plan(SESSION, &compact, b"publication"),
+        "trim_cut_reserved",
+    );
+    assert!(s.pending_writer_fold_plan(SESSION).unwrap().is_none());
+    assert_eq!(
+        s.writer_fold_recovery_journal(SESSION).unwrap(),
+        journal_before
+    );
+    s.record_session_cut_release([3; 16], ReleasedCutOutcome::Aborted, 3)
+        .unwrap();
+    s.request_session_trim(SESSION, STREAM, 100, 3).unwrap();
+    let concurrent = EngramStore {
+        inner: s.inner.clone(),
+        enrollment_generation: s.enrollment_generation,
+    };
+    let (join_tx, join_rx) = std::sync::mpsc::channel();
+    COMPACTION_CHECKED_INTERLEAVE.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let sealer = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                concurrent
+                    .seal_session_cut([4; 16], &[item(&concurrent)], [2; 16])
+                    .unwrap()
+            });
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            join_tx.send(sealer).unwrap();
+        }))
+    });
+    s.put_writer_compaction_plan(SESSION, &compact, b"publication")
+        .unwrap();
+    cut_code(
+        join_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .join()
+            .unwrap(),
+        "cut_trim_in_flight",
+    );
+}
+
+#[test]
+fn checkpoint_validates_boundaries_midstate_and_confirmed_not_durable_coverage() {
+    let f = fixture();
+    let s = &f.store;
+    assert_code(
+        s.declare_session_checkpoint(SESSION, STREAM, 51, 200, 3),
+        "checkpoint_unindexed",
+    );
+    for (start, end) in [(50, 199), (100, 100), (100, 201)] {
+        assert_code(
+            s.declare_session_checkpoint(SESSION, STREAM, start, end, 3),
+            "checkpoint_invalid_offsets",
+        );
+    }
+    s.inner
+        .with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM session_record_index WHERE session_ref=?1 AND end_offset=50",
+                params![SESSION],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_code(
+        s.declare_session_checkpoint(SESSION, STREAM, 50, 200, 3),
+        "checkpoint_unindexed",
+    );
+    let mut confirmed = state(200, 3);
+    confirmed.streams[0].end = 150;
+    s.inner
+        .with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM session_confirmed_state", [])?;
+            Ok(())
+        })
+        .unwrap();
+    mirror(s, &confirmed);
+    assert_code(
+        s.request_session_trim(SESSION, STREAM, 150, 3),
+        "trim_checkpoint_uncovered",
+    );
+    assert_code(
+        s.request_session_trim(SESSION, STREAM, 25, 3),
+        "trim_checkpoint_unknown",
+    );
+    lease(s, LeaseState::Uncertain);
+    assert_code(
+        s.request_session_trim(SESSION, STREAM, 100, 3),
+        "lease_not_active",
+    );
+}
+
+#[test]
+fn tail_only_checkpoint_waits_for_a_fold_and_sweeps_need_no_checkpoint() {
+    let f = fixture();
+    let s = &f.store;
+    s.inner
+        .with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM session_confirmed_state", [])?;
+            Ok(())
+        })
+        .unwrap();
+    mirror(s, &state(100, 4));
+    s.request_session_trim(SESSION, STREAM, 150, 3).unwrap();
+    let mut compact = plan(s, 150);
+    compact.confirmed_state.as_mut().unwrap().streams[0].end = 100;
+    assert_code(
+        s.put_writer_compaction_plan(SESSION, &compact, b"publication"),
+        "session_stream_state_invalid",
+    );
+    compact = plan(s, 100);
+    compact.confirmed_state.as_mut().unwrap().streams[0].end = 100;
+    assert_code(
+        s.put_writer_compaction_plan(SESSION, &compact, b"publication"),
+        "trim_checkpoint_unfolded",
+    );
+    mirror(s, &state(200, 4));
+    compact = plan(s, 150);
+    s.put_writer_compaction_plan(SESSION, &compact, b"publication")
+        .unwrap();
+    s.complete_writer_fold_plan(SESSION, compact.token_header_hash)
+        .unwrap();
+    s.inner
+        .with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM session_checkpoints", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let mut sweep = compact;
+    sweep.token_seq += 1;
+    sweep.token_header_hash = [10; 32];
+    sweep.next_compaction_seq = None;
+    s.put_writer_compaction_plan(SESSION, &sweep, b"sweep")
+        .unwrap();
+}
+
+#[test]
+fn caps_refuse_33rd_stream_and_17th_reserving_cut_at_admission() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let mut confirmed = SessionConfirmedState {
+        last_seq: 32,
+        streams: vec![],
+        reservations: vec![],
+    };
+    for n in 0..32 {
+        let label = format!("s{n}");
+        append(s, &label, b"x");
+        confirmed.streams.push(stream(&label, b"", 1));
+    }
+    mirror(s, &confirmed);
+    assert_code(
+        s.append_session_record(SESSION, "s32", None, 1, |offset| {
+            Ok(frame("s32", offset, b"x"))
+        }),
+        "stream_table_full",
+    );
+    append(s, "s0", b"y");
+    let cut = engram_core::cut::CutItem {
+        session_ref: SESSION,
+        stream: "s0".into(),
+        end_offset: 2,
+        digest: running(b"xy").finish(),
+    };
+    for n in 0..16 {
+        assert!(matches!(
+            s.seal_session_cut([n; 16], std::slice::from_ref(&cut), [99; 16])
+                .unwrap(),
+            CutOutcome::Row(_)
+        ));
+    }
+    cut_code(
+        s.seal_session_cut([16; 16], &[cut], [99; 16]).unwrap(),
+        "cut_reservations_full",
+    );
+}
+
+#[test]
+fn pending_and_confirmed_reservations_share_one_predicate_but_published_rows_do_not() {
+    let f = fixture();
+    let s = &f.store;
+    for n in 0..2 {
+        s.seal_session_cut([n; 16], &[item(s)], [99; 16]).unwrap();
+    }
+    s.inner
+        .with_conn_fenced(|conn| {
+            let mut foreign = cut_load(conn, [0; 16])?.unwrap();
+            foreign.local = false;
+            cut_save(conn, &foreign)
+        })
+        .unwrap();
+    s.resolve_session_cut([1; 16], CutState::Published, None)
+        .unwrap();
+    let mut confirmed = state(200, 4);
+    confirmed.reservations = vec![[2; 16]];
+    mirror(s, &confirmed);
+    assert_eq!(
+        s.session_reserving_cuts(SESSION).unwrap(),
+        BTreeSet::from([[0; 16], [2; 16]])
+    );
+    s.record_session_cut_release([2; 16], ReleasedCutOutcome::Aborted, 3)
+        .unwrap();
+    assert_eq!(
+        s.session_reserving_cuts(SESSION).unwrap(),
+        BTreeSet::from([[0; 16]])
+    );
+}
+
+#[test]
+fn signed_floor_overrides_stale_prefix_rows_including_an_exact_floor_row() {
+    for stale_len in [100, 200] {
+        let f = Fixture::new();
+        let s = &f.store;
+        append(s, STREAM, &vec![b'x'; stale_len]);
+        let signed = SessionConfirmedState {
+            last_seq: 8,
+            streams: vec![stream(STREAM, &[b'a'; 200], 200)],
+            reservations: vec![],
+        };
+        mirror(s, &signed);
+        assert_eq!(
+            s.session_stream_digest(SESSION, STREAM, 200)
+                .unwrap()
+                .unwrap()
+                .digest,
+            running(&[b'a'; 200]).finish()
+        );
+        assert!(s
+            .session_stream_digest(SESSION, STREAM, 100)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            s.session_stream_covered_offset(SESSION, STREAM, 8).unwrap(),
+            Some(200)
+        );
+        assert!(matches!(
+            s.seal_session_cut([1; 16], &[item(s)], [2; 16]).unwrap(),
+            CutOutcome::Row(_)
+        ));
+        let mut old = item(s);
+        old.end_offset = 100;
+        assert!(matches!(
+            s.seal_session_cut([2; 16], &[old], [2; 16]).unwrap(),
+            CutOutcome::Refused { .. }
+        ));
+        s.import_session_record(SESSION, 9, &frame(STREAM, 200, b"suffix"))
+            .unwrap();
+        let mut bytes = vec![b'a'; 200];
+        bytes.extend(b"suffix");
+        assert_eq!(
+            s.session_stream_digest(SESSION, STREAM, 206)
+                .unwrap()
+                .unwrap()
+                .digest,
+            running(&bytes).finish()
+        );
+        assert_code(
+            s.import_session_record(SESSION, 10, &frame(STREAM, 199, b"bad")),
+            "record_straddles_floor",
+        );
+        assert_eq!(s.session_wal_watermark(SESSION).unwrap(), 9);
+    }
+}
+
+#[test]
+fn import_keeps_visited_sequences_and_indexes_in_the_same_transaction() {
+    let f = Fixture::new();
+    let s = &f.store;
+    s.import_session_record(SESSION, 5, &frame(STREAM, 0, b"abc"))
+        .unwrap();
+    s.import_session_record(SESSION, 8, &frame(STREAM, 3, b"def"))
+        .unwrap();
+    assert_eq!(held_seqs(s), vec![5, 8]);
+    assert_eq!(
+        s.session_stream_digest(SESSION, STREAM, 6)
+            .unwrap()
+            .unwrap()
+            .seq,
+        8
+    );
+    assert_code(
+        s.import_session_record(SESSION, 8, &frame(STREAM, 3, b"xyz")),
+        "import WAL bytes conflict",
+    );
+    s.inner.with_conn(|conn|conn.execute_batch("CREATE TRIGGER fail_import BEFORE INSERT ON session_record_index BEGIN SELECT RAISE(ABORT,'index failure'); END;")).unwrap();
+    assert!(s
+        .import_session_record(SESSION, 12, &frame(STREAM, 6, b"ghi"))
+        .is_err());
+    assert_eq!(s.session_wal_watermark(SESSION).unwrap(), 8);
+    s.inner
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_import;"))
+        .unwrap();
+    append(s, STREAM, b"ghi");
+    assert_eq!(s.session_wal_watermark(SESSION).unwrap(), 9);
+}
+
+#[test]
+fn compaction_completion_preserves_wal_and_index_increments_barriers_and_saves_cursor() {
+    let f = fixture();
+    let s = &f.store;
+    s.request_session_trim(SESSION, STREAM, 100, 3).unwrap();
+    s.put_writer_fold_state(&WriterFoldState {
+        session_ref: SESSION,
+        barrier_count: 3,
+        tail_bytes: 99,
+        last_fold_unix_ms: 10,
+    })
+    .unwrap();
+    let compact = plan(s, 100);
+    s.put_writer_compaction_plan(SESSION, &compact, b"publication")
+        .unwrap();
+    s.mark_writer_fold_cas_sent(SESSION, compact.token_header_hash)
+        .unwrap();
+    assert!(s.writer_fold_cas_sent(SESSION).unwrap());
+    assert_eq!(
+        s.pending_writer_fold_plan(SESSION).unwrap().unwrap(),
+        compact
+    );
+    s.inner.with_conn_fenced(|conn| {
+        conn.execute("INSERT INTO writer_fold_watermarks(session_ref,covered_through,retention_floor,completed_token_seq,completed_header_hash) VALUES(?1,2,1,1,?2)",params![SESSION,[0u8;32]])?;
+        Ok(())
+    }).unwrap();
+    s.complete_writer_fold_plan(SESSION, compact.token_header_hash)
+        .unwrap();
+    assert_eq!(
+        s.writer_fold_watermarks(SESSION)
+            .unwrap()
+            .unwrap()
+            .covered_through,
+        2
+    );
+    assert_eq!(
+        s.writer_fold_watermarks(SESSION)
+            .unwrap()
+            .unwrap()
+            .retention_floor,
+        1
+    );
+    assert_eq!(held_seqs(s), vec![1, 2, 3, 4]);
+    let count = s
+        .inner
+        .with_conn(|conn| {
+            conn.query_row("SELECT count(*) FROM session_record_index", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        })
+        .unwrap();
+    assert_eq!(count, 4);
+    let counters = s.writer_fold_state(SESSION).unwrap().unwrap();
+    assert_eq!(counters.barrier_count, 4);
+    assert_eq!(counters.tail_bytes, 99);
+    assert_eq!(s.compaction_cursor(SESSION).unwrap(), Some(7));
+    assert_eq!(
+        s.session_confirmed_state(SESSION).unwrap().unwrap().streams[0].floor,
+        100
+    );
+    s.complete_writer_fold_plan(SESSION, compact.token_header_hash)
+        .unwrap();
+    assert_eq!(
+        s.writer_fold_state(SESSION).unwrap().unwrap().barrier_count,
+        4
+    );
+    s.advance_compaction_cursor(SESSION, Some(7), None).unwrap();
+    assert_eq!(s.compaction_cursor(SESSION).unwrap(), None);
+}
+
+#[test]
+fn mirror_failure_rolls_back_fold_watermarks_pruning_and_plan_completion() {
+    let f = fixture();
+    let s = &f.store;
+    let mut ordinary = plan(s, 0);
+    ordinary.kind = WriterFoldKind::Fold;
+    ordinary.covered_through = 0;
+    s.put_writer_fold_plan(SESSION, &ordinary, &[]).unwrap();
+    s.inner.with_conn(|conn|conn.execute_batch("CREATE TRIGGER fail_mirror BEFORE INSERT ON session_confirmed_state BEGIN SELECT RAISE(ABORT,'mirror failure'); END;")).unwrap();
+    assert!(s
+        .complete_writer_fold_plan(SESSION, ordinary.token_header_hash)
+        .is_err());
+    assert!(s.writer_fold_watermarks(SESSION).unwrap().is_none());
+    assert_eq!(s.pending_writer_fold_plan(SESSION).unwrap(), Some(ordinary));
+    assert_eq!(held_seqs(s), vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn plan_flag_release_outcome_and_cursor_survive_restart() {
+    let mut f = fixture();
+    f.keep_dir = true;
+    let s = &f.store;
+    s.request_session_trim(SESSION, STREAM, 100, 3).unwrap();
+    let compact = plan(s, 100);
+    s.put_writer_compaction_plan(SESSION, &compact, b"publication")
+        .unwrap();
+    s.mark_writer_fold_cas_sent(SESSION, compact.token_header_hash)
+        .unwrap();
+    s.inner
+        .with_conn_fenced(|conn| save_released_cut(conn, [5; 16], ReleasedCutOutcome::Published))
+        .unwrap();
+    let dir = f.dir.clone();
+    drop(f);
+    let reopened = EngramStore::open(&descriptor(&dir)).unwrap();
+    assert!(reopened.writer_fold_cas_sent(SESSION).unwrap());
+    assert_eq!(
+        reopened.pending_writer_fold_plan(SESSION).unwrap(),
+        Some(compact.clone())
+    );
+    assert_eq!(
+        reopened.released_session_cut([5; 16]).unwrap(),
+        Some(ReleasedCutOutcome::Published)
+    );
+    reopened
+        .complete_writer_fold_plan(SESSION, compact.token_header_hash)
+        .unwrap();
+    assert_eq!(reopened.compaction_cursor(SESSION).unwrap(), Some(7));
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn omission_only_releases_previously_confirmed_reservations() {
+    let f = fixture();
+    let s = &f.store;
+    for id in [[1; 16], [2; 16]] {
+        s.seal_session_cut(id, &[item(s)], [2; 16]).unwrap();
+    }
+    s.resolve_session_cut([1; 16], CutState::Published, None)
+        .unwrap();
+    let mut confirmed = state(200, 4);
+    confirmed.reservations = vec![[1; 16]];
+    mirror(s, &confirmed);
+    mirror(s, &state(200, 4));
+    assert_eq!(
+        s.released_session_cut([1; 16]).unwrap(),
+        Some(ReleasedCutOutcome::Published)
+    );
+    assert_eq!(s.released_session_cut([2; 16]).unwrap(), None);
+    assert_eq!(
+        s.session_reserving_cuts(SESSION).unwrap(),
+        BTreeSet::from([[2; 16]])
+    );
+}
+
+#[test]
+fn version_gate_refuses_every_local_retention_mutation_before_writing() {
+    let f = fixture();
+    let s = &f.store;
+    assert_code(
+        s.declare_session_checkpoint(SESSION, STREAM, 0, 200, 2),
+        "plane_version_unsupported",
+    );
+    assert_code(
+        s.request_session_trim(SESSION, STREAM, 100, 2),
+        "plane_version_unsupported",
+    );
+    assert_code(
+        s.record_session_cut_release([1; 16], ReleasedCutOutcome::Aborted, 2),
+        "plane_version_unsupported",
+    );
+    let mut compact = plan(s, 100);
+    compact.plane_version = 2;
+    assert_code(
+        s.put_writer_compaction_plan(SESSION, &compact, b"publication"),
+        "plane_version_unsupported",
+    );
+    assert!(s.pending_writer_fold_plan(SESSION).unwrap().is_none());
+    assert_eq!(
+        s.session_trim_status(SESSION, STREAM)
+            .unwrap()
+            .requested_floor,
+        0
+    );
+    assert_code(
+        s.put_takeover_confirmed_state(SESSION, &state(200, 4)),
+        "lease_not_takeover_verify",
+    );
+}
+
+#[test]
+fn confirmed_reservations_count_toward_the_seal_cap() {
+    let f = fixture();
+    let s = &f.store;
+    let mut confirmed = state(200, 4);
+    confirmed.reservations = (0..16).map(|n| [n; 16]).collect();
+    mirror(s, &confirmed);
+    cut_code(
+        s.seal_session_cut([17; 16], &[item(s)], [99; 16]).unwrap(),
+        "cut_reservations_full",
+    );
+    s.record_session_cut_release([0; 16], ReleasedCutOutcome::Aborted, 3)
+        .unwrap();
+    assert!(matches!(
+        s.seal_session_cut([17; 16], &[item(s)], [99; 16]).unwrap(),
+        CutOutcome::Row(_)
+    ));
+    assert_eq!(s.session_reserving_cuts(SESSION).unwrap().len(), 16);
+}
+
+#[test]
+fn failed_plan_insertion_rolls_back_the_publication_and_discard_keeps_cursor() {
+    let f = fixture();
+    let s = &f.store;
+    s.request_session_trim(SESSION, STREAM, 100, 3).unwrap();
+    let compact = plan(s, 100);
+    let journal_before = s.writer_fold_recovery_journal(SESSION).unwrap();
+    s.inner.with_conn(|conn|conn.execute_batch("CREATE TRIGGER fail_plan BEFORE UPDATE OF pending_fold ON writer_fold_state WHEN NEW.pending_fold IS NOT NULL BEGIN SELECT RAISE(ABORT,'plan failure'); END;")).unwrap();
+    assert!(s
+        .put_writer_compaction_plan(SESSION, &compact, b"publication")
+        .is_err());
+    assert_eq!(
+        s.writer_fold_recovery_journal(SESSION).unwrap(),
+        journal_before
+    );
+    s.inner
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_plan;"))
+        .unwrap();
+    s.put_writer_compaction_plan(SESSION, &compact, b"publication")
+        .unwrap();
+    s.discard_writer_compaction_plan(SESSION, compact.token_header_hash, b"remaining journal")
+        .unwrap();
+    assert_eq!(s.compaction_cursor(SESSION).unwrap(), None);
+    assert_eq!(
+        s.writer_fold_recovery_journal(SESSION).unwrap(),
+        Some(b"remaining journal".to_vec())
+    );
+    assert!(s.pending_writer_fold_plan(SESSION).unwrap().is_none());
+}
+
+#[test]
+fn release_without_a_lease_changes_the_row_but_keeps_the_confirmed_reservation() {
+    let f = fixture();
+    let s = &f.store;
+    s.seal_session_cut([1; 16], &[item(s)], [2; 16]).unwrap();
+    let mut confirmed = state(200, 4);
+    confirmed.reservations = vec![[1; 16]];
+    mirror(s, &confirmed);
+    lease(s, LeaseState::LocalOnly);
+    s.record_session_cut_release([1; 16], ReleasedCutOutcome::Aborted, 3)
+        .unwrap();
+    assert_eq!(s.released_session_cut([1; 16]).unwrap(), None);
+    assert!(s
+        .session_reserving_cuts(SESSION)
+        .unwrap()
+        .contains(&[1; 16]));
+    assert_code(
+        s.record_session_cut_release([9; 16], ReleasedCutOutcome::Aborted, 3),
+        "cut_release_unknown",
+    );
+    lease(s, LeaseState::Active);
+    s.record_session_cut_release([1; 16], ReleasedCutOutcome::Aborted, 3)
+        .unwrap();
+    confirmed.reservations.clear();
+    mirror(s, &confirmed);
+    s.record_session_cut_release([1; 16], ReleasedCutOutcome::Aborted, 3)
+        .unwrap();
+    assert!(s.session_reserving_cuts(SESSION).unwrap().is_empty());
+}
+
+#[test]
+fn all_retention_tables_are_account_scoped_and_checkpoint_rows_are_not_imported() {
+    let f = fixture();
+    let s = &f.store;
+    s.seal_session_cut([1; 16], &[item(s)], [2; 16]).unwrap();
+    s.record_session_cut_release([1; 16], ReleasedCutOutcome::Aborted, 3)
+        .unwrap();
+    s.request_session_trim(SESSION, STREAM, 100, 3).unwrap();
+    s.clear_for_unenroll().unwrap();
+    for table in [
+        "session_confirmed_state",
+        "session_stream_floors",
+        "session_checkpoints",
+        "session_trim_requests",
+        "session_released_cuts",
+        "session_cut_cancelled_floors",
+    ] {
+        assert_eq!(
+            s.inner
+                .with_conn(|conn| conn.query_row(
+                    &format!("SELECT count(*) FROM {table}"),
+                    [],
+                    |r| r.get::<_, i64>(0)
+                ))
+                .unwrap(),
+            0,
+            "{table}"
+        );
+    }
+    mirror(
+        s,
+        &SessionConfirmedState {
+            last_seq: 4,
+            streams: vec![stream(STREAM, &[b'a'; 100], 200)],
+            reservations: vec![],
+        },
+    );
+    assert_eq!(s.compaction_cursor(SESSION).unwrap(), Some(1));
+    assert_code(
+        s.request_session_trim(SESSION, STREAM, 100, 3),
+        "trim_checkpoint_unknown",
+    );
+}

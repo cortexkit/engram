@@ -826,6 +826,13 @@ mod tests {
     fn prune_wal_below(state: &EngramState, id: [u8; 16], floor: u64, last_seq: u64) {
         let store = state.store.as_ref().unwrap();
         let plan = engram_store::WriterFoldPlan {
+            kind: engram_store::WriterFoldKind::Fold,
+            plane_version: 2,
+            confirmed_state: None,
+            dropped_entries: Vec::new(),
+            written_summaries: Vec::new(),
+            bytes_verified: Default::default(),
+            next_compaction_seq: None,
             covered_through: 0,
             last_seq,
             retention_floor: floor,
