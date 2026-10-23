@@ -33,6 +33,7 @@ pub const METHODS: &[&str] = &[
     "cut.accept",
     "cut.status",
     "cut.read",
+    "cut.release",
 ];
 type Result<T> = std::result::Result<T, Value>;
 

@@ -8,7 +8,7 @@ use engram_core::{
     agent_sync::{CutBody, CutKind},
     cut::{self, CutItem},
 };
-use engram_store::{CutOutcome, CutRow, CutState, EngramStore, LeaseState};
+use engram_store::{CutOutcome, CutRow, CutState, EngramStore, LeaseState, ReleasedCutOutcome};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -214,9 +214,31 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
                 .enrollment()
                 .ok_or_else(|| refusal("unavailable"))?
                 .device_pseudonym;
-            Ok(status(&row(store
-                .seal_session_cut(id, &items, author)
-                .map_err(storage)?)?))
+            seal(store, id, &items, author)
+        }
+        "cut.release" => {
+            let ks = state.enrollment().ok_or_else(|| refusal("unavailable"))?;
+            let target = crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+                .ok_or_else(|| refusal("unavailable"))?;
+            // Probe the cloud plane before any local or cloud write. A Worker
+            // below the retention plane answers with its version, which the
+            // release refuses as `plane_version_unsupported`; no answer at
+            // all is retryable.
+            let plane = match target.ensure_cloud_plane_version() {
+                Ok(version) => version,
+                Err(crate::cloud::CloudError::CloudPlaneVersionMismatch { found }) => {
+                    found.unwrap_or(0)
+                }
+                Err(_) => return Err(refusal("unavailable")),
+            };
+            release_with(
+                store,
+                id,
+                plane,
+                ks.device_pseudonym,
+                |author| agent_sync::cut_write(state, id, CutKind::Abort, &[], author),
+                |session| forced_fold(state, &target, &ks, session),
+            )
         }
         "cut.read" => Ok(view(&read(state, id)?)),
         "cut.status" => match store.session_cut(id).map_err(storage)? {
@@ -254,6 +276,222 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
     }
 }
 
+/// Seal a cut and name, in the reply, every trim request the seal cancelled.
+/// The new cut reserves its containers, so a requested floor that no
+/// persisted compaction plan carries yet falls back to the committed floor;
+/// the participant asks again after the cut is released. While a compaction
+/// plan is persisted the store refuses `cut_trim_in_flight` instead, because
+/// that plan's CAS payload is frozen; the caller retries the seal later.
+fn seal(store: &EngramStore, id: [u8; 16], items: &[CutItem], author: [u8; 16]) -> Result<Value> {
+    let sealed = store
+        .seal_session_cut_with_cancelled_floors(id, items, author)
+        .map_err(storage)?;
+    let mut reply = status(&row(sealed.outcome)?);
+    reply["cancelledFloors"] = sealed
+        .cancelled_floors
+        .iter()
+        .map(|floor| {
+            json!({
+                "sessionRef": crate::hex16(&floor.session_ref),
+                "stream": floor.stream,
+                "cancelledFloor": floor.requested_floor,
+                "committedFloor": floor.committed_floor,
+            })
+        })
+        .collect();
+    Ok(reply)
+}
+
+/// The sessions whose confirmed-state mirror on this device lists `id` as a
+/// reservation, each with whether this device holds that session's lease as
+/// `Active`. Every session with a mirror has a lease row: the mirror is
+/// written only by a completed fold or a takeover, both of which run under
+/// the lease.
+fn listing_containers(store: &EngramStore, id: [u8; 16]) -> Result<Vec<([u8; 16], bool)>> {
+    let mut listing = Vec::new();
+    for lease in store.lease_states().map_err(storage)? {
+        if store
+            .session_confirmed_state(lease.session_ref)
+            .map_err(storage)?
+            .is_some_and(|mirror| mirror.reservations.contains(&id))
+        {
+            listing.push((lease.session_ref, lease.state == LeaseState::Active));
+        }
+    }
+    Ok(listing)
+}
+
+/// Pass a store refusal through only when `cut.release` documents it in
+/// `session_door::RETENTION_REFUSALS`; anything else is `unavailable`, so the
+/// method's refusal set stays closed.
+fn release_error(error: engram_store::EngramStoreError) -> Value {
+    match &error {
+        engram_store::EngramStoreError::Conflict(conflict)
+            if crate::session_door::RETENTION_REFUSALS
+                .iter()
+                .any(|r| r.code == conflict.reason && r.methods.contains(&"cut.release")) =>
+        {
+            refusal(conflict.reason)
+        }
+        _ => storage(error),
+    }
+}
+
+/// `cut.release`: the mover tells engram a cut will never be needed again, so
+/// its reservation may leave the signed commit and trim can proceed.
+///
+/// The device serves the call when it holds the `Active` lease of a session
+/// whose confirmed commit lists the cut, when it holds a row for the cut, or
+/// when it already released it. Otherwise it refuses before writing anything:
+/// `lease_not_active` when a confirmed commit lists the cut but the lease is
+/// not `Active`, else `cut_release_unknown`.
+///
+/// Unless already released, the call writes an `Abort` receipt for the cut.
+/// The cloud keeps the first receipt for a cut id forever, so the write is
+/// also the probe: success or an existing abort means the cut is aborted (a
+/// sealer that sends its manifest later gets `id_reused` and reconciles to
+/// aborted), and an existing manifest means it was published. The store then
+/// updates any local row, and, only for a session whose lease is `Active` and
+/// whose commit lists the cut, records the outcome in the released-cut set
+/// that the fold planner subtracts from the reservations it signs.
+///
+/// `drive` then runs a forced fold for each such session, so the next signed
+/// commit omits the cut. `reservationDropped` is true only when no confirmed
+/// commit on this device still lists the cut: a fold that did not land
+/// leaves it false, and the mover retries. A repeat returns the stored
+/// outcome and reads `reservationDropped` the same way.
+fn release_with(
+    store: &EngramStore,
+    id: [u8; 16],
+    plane: u64,
+    author: [u8; 16],
+    write: impl FnOnce([u8; 16]) -> Result<Value>,
+    mut drive: impl FnMut([u8; 16]),
+) -> Result<Value> {
+    engram_core::session_plane::require_session_retention_plane(plane).map_err(refusal)?;
+    let listing = listing_containers(store, id)?;
+    let outcome = match store.released_session_cut(id).map_err(storage)? {
+        Some(outcome) => outcome,
+        None => {
+            let held = store.session_cut(id).map_err(storage)?;
+            if held.is_none() && !listing.iter().any(|(_, active)| *active) {
+                return Err(refusal(if listing.is_empty() {
+                    "cut_release_unknown"
+                } else {
+                    "lease_not_active"
+                }));
+            }
+            // An abort receipt names the cut's sealer when this device knows
+            // it, and this device otherwise.
+            let outcome = match write(held.as_ref().map_or(author, |row| row.author)) {
+                Ok(_) => ReleasedCutOutcome::Aborted,
+                Err(error) if error["error"] == "id_reused" => match error["kind"].as_str() {
+                    Some("abort") => ReleasedCutOutcome::Aborted,
+                    Some("manifest") => ReleasedCutOutcome::Published,
+                    _ => return Err(refusal("unavailable")),
+                },
+                Err(_) => return Err(refusal("unavailable")),
+            };
+            store
+                .record_session_cut_release(id, outcome, plane)
+                .map_err(release_error)?;
+            outcome
+        }
+    };
+    for (session, active) in &listing {
+        if *active {
+            drive(*session);
+        }
+    }
+    let dropped = listing_containers(store, id)?.is_empty();
+    Ok(json!({
+        "outcome": match outcome {
+            ReleasedCutOutcome::Aborted => "aborted",
+            ReleasedCutOutcome::Published => "published",
+        },
+        "reservationDropped": dropped,
+    }))
+}
+
+/// Run one forced writer pass for `session` under its upload lane. Failure is
+/// not an error for the caller: the reservation simply stays listed until a
+/// later fold, which the caller reports as `reservationDropped: false`.
+fn forced_fold(
+    state: &EngramState,
+    target: &crate::cloud::CloudTarget,
+    ks: &crate::keystore::Keystore,
+    session: [u8; 16],
+) {
+    let lane = state.session_lane_for(session);
+    let Ok(_lane) = lane.lock() else {
+        return;
+    };
+    let Some(store) = state.store.as_ref() else {
+        return;
+    };
+    let Ok(store) = store.enrollment_scope() else {
+        return;
+    };
+    if let Err((code, message)) = drive_writer(state, target, ks, session, true, &store) {
+        eprintln!(
+            "cut.release: forced fold of session {} did not land: {code}: {message}",
+            crate::hex16(&session)
+        );
+    }
+}
+
+#[cfg(test)]
+type TestWriter =
+    Box<dyn FnMut([u8; 16], bool) -> std::result::Result<session::WriterOutcome, (String, String)>>;
+#[cfg(test)]
+thread_local! {
+    /// Stands in for the session writer in unit tests. It receives the
+    /// session and the `force_fold` flag, and can change the store the way a
+    /// completed fold would.
+    static TEST_WRITER: std::cell::RefCell<Option<TestWriter>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn drive_writer(
+    state: &EngramState,
+    target: &crate::cloud::CloudTarget,
+    ks: &crate::keystore::Keystore,
+    session: [u8; 16],
+    force_fold: bool,
+    store: &EngramStore,
+) -> std::result::Result<session::WriterOutcome, (String, String)> {
+    #[cfg(test)]
+    if let Some(outcome) = TEST_WRITER.with(|writer| {
+        writer
+            .borrow_mut()
+            .as_mut()
+            .map(|writer| writer(session, force_fold))
+    }) {
+        return outcome;
+    }
+    state.drive_session_writer_in_store(target, ks, session, force_fold, store)
+}
+
+/// Whether coverage must force a fold so that a confirmed commit lists the
+/// cut before its manifest may be sent. That holds for a session whose
+/// confirmed commit already carries a reservation table (it has a
+/// confirmed-state mirror), and for any session once the cloud plane allows
+/// such commits, since the next fold may write the first one. Without a
+/// forced fold the writer returns early when nothing is pending, and the
+/// reservation would never land.
+fn reservation_needs_fold(
+    store: &EngramStore,
+    target: &crate::cloud::CloudTarget,
+    session: [u8; 16],
+) -> Result<bool> {
+    Ok(store
+        .session_confirmed_state(session)
+        .map_err(storage)?
+        .is_some()
+        || crate::session_plane_version(target)
+            >= engram_core::session_plane::SESSION_RETENTION_PLANE_VERSION)
+}
+
 /// A receipt records whether the cloud committed an abort or a cut manifest.
 /// A failed PUT alone cannot distinguish an uncommitted write from a lost reply.
 fn abort_with(
@@ -283,6 +521,10 @@ fn abort_with(
     Ok(current)
 }
 
+/// Resolve a row from the receipt the cloud already holds for its cut id.
+/// An abort receipt resolves the row to `Aborted`, and the store adds every
+/// cut resolved that way to the released-cut set, so the next fold drops its
+/// reservation.
 fn reconcile(
     store: &EngramStore,
     id: [u8; 16],
@@ -428,8 +670,8 @@ fn cover<T: session::lease_driver::LeaseTransport>(
             if lease.pub_ok != engram_store::LeasePubOk::Ok {
                 return fail(store, current, session, "publication_blocked");
             }
-            match state
-                .drive_session_writer_in_store(target, ks, session, false, store)
+            let force_fold = reservation_needs_fold(store, target, session)?;
+            match drive_writer(state, target, ks, session, force_fold, store)
                 .map_err(route)?
                 .require_upload()
             {
@@ -459,10 +701,17 @@ fn cover<T: session::lease_driver::LeaseTransport>(
                 }
             }
         }
+        // The store sets `publish_sent` only when every named session's
+        // confirmed commit lists the cut (a session with no confirmed-state
+        // mirror carries no reservation table and needs none). The writer can
+        // return without folding, for example when it resumed an older
+        // pending plan, so a missing reservation means "try again on a later
+        // pass": the cut stays `Pending` without `publish_sent`, still
+        // reserves its containers locally, and is never failed for this.
         let ready = row(store
             .prepare_session_cut(current.cut_id, true)
             .map_err(storage)?)?;
-        if ready.state != CutState::Pending {
+        if ready.state != CutState::Pending || !ready.publish_sent {
             return Ok(());
         }
     }
@@ -957,5 +1206,611 @@ mod tests {
             crate::session_door::execute(&state, "reserved:mc", "session.read", &params).is_err(),
             "a publication flag alone must not authorize bytes"
         );
+    }
+
+    const SESSION: [u8; 16] = [1; 16];
+    const MC: &str = "reserved:mc";
+
+    /// A store holding `records` records of fifty `a` bytes each on SESSION's
+    /// `reserved:mc` stream, with no lease row and no cut.
+    fn container(records: usize) -> (session::TestDirectory, EngramStore) {
+        let mut unique = [0; 16];
+        getrandom::getrandom(&mut unique).unwrap();
+        let dir = session::TestDirectory(
+            std::env::temp_dir().join(format!("cut-{}", crate::hex16(&unique))),
+        );
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let store = EngramStore::open(&descriptor(&dir.0)).unwrap();
+        for _ in 0..records {
+            store
+                .append_session_record(SESSION, MC, None, 50, |offset| {
+                    session::records::encode(&session::records::Record {
+                        stream: MC.into(),
+                        offset,
+                        bytes: vec![b'a'; 50],
+                    })
+                })
+                .unwrap();
+        }
+        (dir, store)
+    }
+
+    fn lease(store: &EngramStore, state: LeaseState) {
+        store
+            .put_lease_state(&engram_store::LeaseRow {
+                session_ref: SESSION,
+                state,
+                classification_term: Some(1),
+                classification_token_hash: Some([0; 32]),
+                classification_cloud_durable: Some(true),
+                last_token_hash: None,
+                acquire_id: None,
+                pub_ok: engram_store::LeasePubOk::Ok,
+                renewal_deadline_unix_ms: None,
+                ack_through_seq: 0,
+            })
+            .unwrap();
+    }
+
+    /// Record a confirmed commit for SESSION that signs `end` bytes of the
+    /// stream at floor 0, covers `last_seq` records and lists `reservations`,
+    /// the way a takeover writes it, then leave the lease in `after`. Tests
+    /// use it to stand in for a fold that has just completed.
+    fn confirm(
+        store: &EngramStore,
+        last_seq: u64,
+        end: u64,
+        reservations: &[[u8; 16]],
+        after: LeaseState,
+    ) {
+        lease(store, LeaseState::TakeoverVerify);
+        let empty = engram_core::session_index::RunningSha256::new();
+        store
+            .put_takeover_confirmed_state(
+                SESSION,
+                &engram_store::SessionConfirmedState {
+                    last_seq,
+                    streams: vec![engram_core::commit::SessionStream {
+                        label: MC.into(),
+                        floor: 0,
+                        sha_chaining: empty.chaining_value(),
+                        sha_tail: empty.tail().to_vec(),
+                        end,
+                    }],
+                    reservations: reservations.to_vec(),
+                },
+            )
+            .unwrap();
+        lease(store, after);
+    }
+
+    fn item(store: &EngramStore) -> CutItem {
+        let end = store.session_stream_offsets(SESSION).unwrap()[MC];
+        CutItem {
+            session_ref: SESSION,
+            stream: MC.into(),
+            end_offset: end,
+            digest: store
+                .session_stream_digest(SESSION, MC, end)
+                .unwrap()
+                .unwrap()
+                .digest,
+        }
+    }
+
+    fn code(result: Result<Value>) -> String {
+        result.unwrap_err()["error"].as_str().unwrap().to_string()
+    }
+
+    fn listed(store: &EngramStore) -> Vec<[u8; 16]> {
+        store
+            .session_confirmed_state(SESSION)
+            .unwrap()
+            .map(|mirror| mirror.reservations)
+            .unwrap_or_default()
+    }
+
+    /// A receipt write that a refused release must never reach.
+    fn no_receipt(_: [u8; 16]) -> Result<Value> {
+        panic!("a refused or repeated release must not write a receipt")
+    }
+
+    #[test]
+    fn release_refusals_are_documented_and_write_no_receipt() {
+        let (_dir, store) = container(1);
+        let mut codes = vec![
+            code(release_with(&store, ID, 2, [2; 16], no_receipt, |_| {})),
+            code(release_with(&store, ID, 3, [2; 16], no_receipt, |_| {})),
+        ];
+        // A confirmed commit lists the cut, but this device neither holds
+        // the lease as Active nor a row for the cut.
+        confirm(&store, 1, 50, &[ID], LeaseState::LocalOnly);
+        codes.push(code(release_with(
+            &store,
+            ID,
+            3,
+            [2; 16],
+            no_receipt,
+            |_| {},
+        )));
+        lease(&store, LeaseState::Active);
+        codes.push(code(release_with(
+            &store,
+            ID,
+            3,
+            [2; 16],
+            |_| Err(refusal("unavailable")),
+            |_| panic!("no fold after an unanswered receipt"),
+        )));
+        codes.push(code(release_with(
+            &store,
+            ID,
+            3,
+            [2; 16],
+            |_| Err(json!({"error":"id_reused"})),
+            |_| panic!("no fold after an unreadable receipt"),
+        )));
+        assert_eq!(
+            codes,
+            [
+                "plane_version_unsupported",
+                "cut_release_unknown",
+                "lease_not_active",
+                "unavailable",
+                "unavailable",
+            ]
+        );
+        for code in &codes {
+            assert!(
+                crate::session_door::RETENTION_REFUSALS
+                    .iter()
+                    .any(|r| r.code == code.as_str() && r.methods.contains(&"cut.release")),
+                "{code} is not documented for cut.release"
+            );
+        }
+        assert!(store.released_session_cut(ID).unwrap().is_none());
+        assert!(store.session_cut(ID).unwrap().is_none());
+        assert_eq!(listed(&store), vec![ID]);
+    }
+
+    #[test]
+    fn release_without_a_row_aborts_and_the_forced_fold_drops_the_reservation() {
+        let (_dir, store) = container(1);
+        confirm(&store, 1, 50, &[ID], LeaseState::Active);
+        let mut driven = Vec::new();
+        let reply = release_with(
+            &store,
+            ID,
+            3,
+            [2; 16],
+            |author| {
+                assert_eq!(author, [2; 16], "with no row the receipt names this device");
+                Ok(json!({}))
+            },
+            |session| {
+                driven.push(session);
+                confirm(&store, 1, 50, &[], LeaseState::Active);
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reply,
+            json!({"outcome":"aborted","reservationDropped":true})
+        );
+        assert_eq!(driven, vec![SESSION]);
+        assert_eq!(
+            store.released_session_cut(ID).unwrap(),
+            Some(ReleasedCutOutcome::Aborted)
+        );
+        assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
+        // A repeat after the dropping fold, still with no row, answers from
+        // the released-cut set.
+        assert_eq!(
+            release_with(&store, ID, 3, [2; 16], no_receipt, |_| panic!(
+                "nothing left to fold"
+            ))
+            .unwrap(),
+            reply
+        );
+    }
+
+    #[test]
+    fn release_reports_the_reservation_kept_until_a_fold_omits_it() {
+        let (_dir, store) = container(1);
+        confirm(&store, 1, 50, &[ID], LeaseState::Active);
+        // The forced fold does not land, as when the cloud is unreachable.
+        let reply = release_with(&store, ID, 3, [2; 16], |_| Ok(json!({})), |_| {}).unwrap();
+        assert_eq!(
+            reply,
+            json!({"outcome":"aborted","reservationDropped":false}),
+            "a stored release is not a dropped reservation"
+        );
+        assert_eq!(
+            store.released_session_cut(ID).unwrap(),
+            Some(ReleasedCutOutcome::Aborted)
+        );
+        assert_eq!(listed(&store), vec![ID]);
+        // The retry writes no second receipt and forces another fold.
+        let reply = release_with(&store, ID, 3, [2; 16], no_receipt, |_| {
+            confirm(&store, 1, 50, &[], LeaseState::Active)
+        })
+        .unwrap();
+        assert_eq!(
+            reply,
+            json!({"outcome":"aborted","reservationDropped":true})
+        );
+    }
+
+    #[test]
+    fn release_of_a_published_cut_keeps_publication_and_drops_its_reservation() {
+        let (_dir, store) = container(1);
+        let sealed = row(store
+            .seal_session_cut(ID, &[item(&store)], [2; 16])
+            .unwrap())
+        .unwrap();
+        store
+            .resolve_session_cut(ID, CutState::Published, None)
+            .unwrap();
+        confirm(&store, 1, 50, &[ID], LeaseState::Active);
+        let manifest = json!({"error":"id_reused","kind":"manifest","digest":crate::hex_bytes(&sealed.digest)});
+        let reply = release_with(
+            &store,
+            ID,
+            3,
+            [7; 16],
+            |author| {
+                assert_eq!(author, [2; 16], "the receipt names the cut's sealer");
+                Err(manifest)
+            },
+            |_| confirm(&store, 1, 50, &[], LeaseState::Active),
+        )
+        .unwrap();
+        assert_eq!(
+            reply,
+            json!({"outcome":"published","reservationDropped":true})
+        );
+        assert_eq!(
+            store.session_cut(ID).unwrap().unwrap().state,
+            CutState::Published
+        );
+        assert_eq!(
+            store.released_session_cut(ID).unwrap(),
+            Some(ReleasedCutOutcome::Published)
+        );
+        assert_eq!(
+            release_with(&store, ID, 3, [7; 16], no_receipt, |_| {}).unwrap(),
+            reply
+        );
+    }
+
+    #[test]
+    fn release_by_a_row_holder_without_the_lease_changes_only_the_row() {
+        let (_dir, store) = container(1);
+        store
+            .seal_session_cut(ID, &[item(&store)], [2; 16])
+            .unwrap();
+        confirm(&store, 1, 50, &[ID], LeaseState::LocalOnly);
+        for _ in 0..2 {
+            assert_eq!(
+                release_with(
+                    &store,
+                    ID,
+                    3,
+                    [7; 16],
+                    |_| Ok(json!({})),
+                    |_| panic!("no forced fold without the active lease"),
+                )
+                .unwrap(),
+                json!({"outcome":"aborted","reservationDropped":false})
+            );
+        }
+        assert_eq!(
+            store.session_cut(ID).unwrap().unwrap().state,
+            CutState::Aborted
+        );
+        assert!(store.released_session_cut(ID).unwrap().is_none());
+        assert!(store.session_reserving_cuts(SESSION).unwrap().contains(&ID));
+    }
+
+    #[test]
+    fn abort_receipt_reconciliation_enters_the_released_set() {
+        let (_dir, store, current) = fixture();
+        assert!(store.released_session_cut(ID).unwrap().is_none());
+        reconcile(
+            &store,
+            ID,
+            &current,
+            &json!({"error":"id_reused","kind":"abort"}),
+        )
+        .unwrap();
+        assert_eq!(
+            store.released_session_cut(ID).unwrap(),
+            Some(ReleasedCutOutcome::Aborted)
+        );
+    }
+
+    #[test]
+    fn cut_release_is_a_declared_door_operation_served_only_to_entorhinal() {
+        let _kdf_slot = crate::test_support::kdf();
+        fn find_service<'a>(value: &'a Value, service: &str) -> Option<&'a Value> {
+            match value {
+                Value::Object(map) if map.get("service_id") == Some(&json!(service)) => Some(value),
+                Value::Object(map) => map.values().find_map(|v| find_service(v, service)),
+                Value::Array(items) => items.iter().find_map(|v| find_service(v, service)),
+                _ => None,
+            }
+        }
+        let wire = serde_json::to_value(crate::manifest(crate::DEFAULT_MODULE_ID)).unwrap();
+        let door = find_service(&wire, crate::session_door::SERVICE_ID).unwrap();
+        assert!(
+            door["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|op| op == "cut.release" || op["name"] == "cut.release"),
+            "the manifest declares cut.release: {door}"
+        );
+        let (_dir, store) = container(0);
+        let state = EngramState {
+            store: Some(store),
+            ..Default::default()
+        };
+        let cut = json!({"cutId":crate::hex16(&ID)});
+        let door = |stream: &str, params: &Value| {
+            code(crate::session_door::execute(
+                &state,
+                stream,
+                "cut.release",
+                params,
+            ))
+        };
+        assert_eq!(door("reserved:mc", &cut), "caller_forbidden");
+        assert_eq!(door("reserved:entorhinal", &json!({})), "invalid_request");
+        assert_eq!(
+            door("reserved:entorhinal", &cut),
+            "unavailable",
+            "an unenrolled device cannot reach the cloud"
+        );
+    }
+
+    #[test]
+    fn seal_reply_names_cancelled_floors_and_refuses_while_a_compaction_is_planned() {
+        let (_dir, store) = container(4);
+        confirm(&store, 4, 200, &[], LeaseState::Active);
+        store
+            .declare_session_checkpoint(SESSION, MC, 100, 200, 3)
+            .unwrap();
+        store.request_session_trim(SESSION, MC, 100, 3).unwrap();
+        let reply = seal(&store, ID, &[item(&store)], [2; 16]).unwrap();
+        assert_eq!(reply["state"], "pending");
+        let cancelled = json!([{"sessionRef":crate::hex16(&SESSION),"stream":MC,"cancelledFloor":100,"committedFloor":0}]);
+        assert_eq!(reply["cancelledFloors"], cancelled);
+        let trim = store.session_trim_status(SESSION, MC).unwrap();
+        assert_eq!((trim.requested_floor, trim.committed_floor), (0, 0));
+        assert_eq!(
+            seal(&store, ID, &[item(&store)], [2; 16]).unwrap()["cancelledFloors"],
+            cancelled,
+            "an identical retry names the same cancellations"
+        );
+
+        store
+            .record_session_cut_release(ID, ReleasedCutOutcome::Aborted, 3)
+            .unwrap();
+        store.request_session_trim(SESSION, MC, 100, 3).unwrap();
+        let mut confirmed = store.session_confirmed_state(SESSION).unwrap().unwrap();
+        let mut prefix = engram_core::session_index::RunningSha256::new();
+        prefix.update(&[b'a'; 100]);
+        confirmed.streams[0].floor = 100;
+        confirmed.streams[0].sha_chaining = prefix.chaining_value();
+        confirmed.streams[0].sha_tail = prefix.tail().to_vec();
+        store
+            .put_writer_compaction_plan(
+                SESSION,
+                &engram_store::WriterFoldPlan {
+                    kind: engram_store::WriterFoldKind::Compaction,
+                    plane_version: 3,
+                    confirmed_state: Some(confirmed),
+                    dropped_entries: vec![],
+                    written_summaries: vec![],
+                    bytes_verified: Default::default(),
+                    next_compaction_seq: Some(7),
+                    covered_through: 4,
+                    last_seq: 4,
+                    retention_floor: 3,
+                    lease_term: 1,
+                    account_generation: 1,
+                    token_seq: 3,
+                    token_header_hash: [9; 32],
+                    signed_token_header: vec![7],
+                    objects: vec![],
+                    memberships: vec![],
+                },
+                b"publication",
+            )
+            .unwrap();
+        assert_eq!(
+            code(seal(&store, [3; 16], &[item(&store)], [2; 16])),
+            "cut_trim_in_flight"
+        );
+        assert!(store.session_cut([3; 16]).unwrap().is_none());
+        assert_eq!(
+            store
+                .session_trim_status(SESSION, MC)
+                .unwrap()
+                .requested_floor,
+            100,
+            "a refused seal cancels nothing"
+        );
+    }
+
+    /// A lease transport whose signed read shows `holder` holding an
+    /// unexpired lease at term 1; coverage needs nothing else from it.
+    struct HeldLease([u8; 16]);
+    impl session::lease_driver::LeaseTransport for HeldLease {
+        fn holder(&self) -> [u8; 16] {
+            self.0
+        }
+        fn acquire(
+            &mut self,
+            _: [u8; 16],
+            _: [u8; 16],
+            _: bool,
+        ) -> std::result::Result<
+            session::lease_driver::AcquireReply,
+            session::lease_driver::TransportError,
+        > {
+            panic!("coverage of a held lease does not acquire")
+        }
+        fn renew(
+            &mut self,
+            _: [u8; 16],
+            _: u64,
+        ) -> std::result::Result<
+            session::lease_driver::RenewReply,
+            session::lease_driver::TransportError,
+        > {
+            panic!("coverage does not renew")
+        }
+        fn release(
+            &mut self,
+            _: [u8; 16],
+            _: u64,
+        ) -> std::result::Result<(), session::lease_driver::TransportError> {
+            panic!("coverage does not release")
+        }
+        fn signed_read(
+            &mut self,
+            _: [u8; 16],
+        ) -> std::result::Result<
+            session::lease_driver::LeaseRead,
+            session::lease_driver::TransportError,
+        > {
+            Ok(session::lease_driver::LeaseRead {
+                term: 1,
+                acquire_id: None,
+                holder: self.0,
+                unexpired: true,
+                expiry_do_ms: u64::MAX,
+                now_do_ms: 0,
+                token_seq: 0,
+                token_hash: [0; 32],
+            })
+        }
+    }
+
+    /// Replace the session writer with one that reports an upload and records
+    /// each `force_fold` flag it was given.
+    fn stub_writer() -> std::rc::Rc<std::cell::RefCell<Vec<bool>>> {
+        let forced = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = forced.clone();
+        TEST_WRITER.with(|writer| {
+            *writer.borrow_mut() = Some(Box::new(move |session, force| {
+                assert_eq!(session, SESSION);
+                seen.borrow_mut().push(force);
+                Ok(session::WriterOutcome::Uploaded(0))
+            }))
+        });
+        forced
+    }
+
+    /// A sealed, pending cut over one 50-byte record whose lease is Active and
+    /// whose fold journal confirms that record in the cloud.
+    fn covered_cut(with_mirror: bool) -> (session::TestDirectory, EngramState) {
+        let (dir, store) = container(1);
+        if with_mirror {
+            confirm(&store, 1, 50, &[], LeaseState::Active);
+        } else {
+            lease(&store, LeaseState::Active);
+        }
+        crate::write_fold_journal(
+            &store,
+            SESSION,
+            &crate::FoldRecoveryJournal {
+                confirmed_last_seq: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store
+            .seal_session_cut(ID, &[item(&store)], [2; 16])
+            .unwrap();
+        let state = EngramState {
+            store: Some(store),
+            ..Default::default()
+        };
+        (dir, state)
+    }
+
+    fn cover_pass(state: &EngramState, target: &crate::cloud::CloudTarget) -> CutRow {
+        let store = state.store.as_ref().unwrap();
+        let ks = session::state::tests::keystore();
+        let current = store.session_cut(ID).unwrap().unwrap();
+        cover(
+            state,
+            target,
+            &ks,
+            store,
+            &current,
+            &mut |_: &crate::cloud::CloudTarget, ks: &crate::keystore::Keystore, _: [u8; 16]| {
+                HeldLease(ks.device_pseudonym)
+            },
+        )
+        .unwrap();
+        store.session_cut(ID).unwrap().unwrap()
+    }
+
+    #[test]
+    fn cover_publishes_only_after_a_forced_fold_lists_the_cut() {
+        let (_dir, state) = covered_cut(true);
+        let store = state.store.as_ref().unwrap();
+        let server = crate::cloud::fold_test_server::Server::new();
+        let forced = stub_writer();
+        // The writer reports a pass, but the confirmed commit still omits the
+        // cut, as when it completed a fold planned before the seal.
+        let current = cover_pass(&state, &server.target);
+        assert_eq!(*forced.borrow(), vec![true]);
+        assert_eq!(current.state, CutState::Pending, "retried, never failed");
+        assert!(!current.publish_sent && current.failure.is_none());
+        assert!(
+            store.released_session_cut(ID).unwrap().is_none(),
+            "a cut no confirmed commit ever listed is not released by its omission"
+        );
+        assert!(store.session_reserving_cuts(SESSION).unwrap().contains(&ID));
+
+        // The next fold lands the reservation, so coverage reserves the
+        // manifest write. That write needs an enrolled device, so the cut
+        // stays pending with publish_sent set.
+        confirm(store, 1, 50, &[ID], LeaseState::Active);
+        let current = cover_pass(&state, &server.target);
+        assert_eq!(*forced.borrow(), vec![true, true]);
+        assert_eq!(current.state, CutState::Pending);
+        assert!(current.publish_sent);
+
+        // Once a commit has listed the cut, a later commit omitting it
+        // releases it.
+        confirm(store, 1, 50, &[], LeaseState::Active);
+        assert_eq!(
+            store.released_session_cut(ID).unwrap(),
+            Some(ReleasedCutOutcome::Aborted)
+        );
+    }
+
+    #[test]
+    fn cover_forces_a_fold_only_where_a_commit_can_carry_reservations() {
+        for (plane, force) in [(2u64, false), (3, true)] {
+            let (_dir, state) = covered_cut(false);
+            let server = crate::cloud::fold_test_server::Server::new();
+            server.objects.lock().unwrap().insert(
+                "/health".into(),
+                serde_json::to_vec(&json!({"status":"ok","version":plane})).unwrap(),
+            );
+            let forced = stub_writer();
+            let current = cover_pass(&state, &server.target);
+            assert_eq!(*forced.borrow(), vec![force], "plane {plane}");
+            assert!(
+                current.publish_sent,
+                "a session without a confirmed reservation table publishes once covered"
+            );
+        }
     }
 }
