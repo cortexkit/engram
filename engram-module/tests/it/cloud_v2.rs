@@ -6185,6 +6185,131 @@ fn assert_session_fold_transfer(
 }
 
 #[test]
+fn session_first_copy_large_backlog_claims_only_slabs_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
+    session_first_copy_backlogs(&[16 * 1024 * 1024]);
+}
+
+#[test]
+fn session_first_copy_small_backlog_keeps_tails_real_worker() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
+    // Check both sides of the threshold so a writer that always uses tails
+    // cannot pass the small-backlog compatibility check on its own.
+    session_first_copy_backlogs(&[256 * 1024, 4 * 1024 * 1024]);
+}
+
+fn is_session_tail_claim(claim: &engram_core::cloud::rows::SessionClaimWire) -> bool {
+    // Tails and folded record slabs share the Slab envelope type. The writer
+    // gives tails a separate identity domain, so count those claims even when
+    // a later fold has removed every tail from the published token.
+    let provenance = &claim.session_provenance;
+    let mut material = b"engram/v1/tail".to_vec();
+    material.extend(provenance.session_ref);
+    for value in [
+        provenance.claim_seq,
+        provenance.first_seq,
+        provenance.last_seq,
+    ] {
+        material.extend(value.to_le_bytes());
+    }
+    let digest = blake3::hash(&material);
+    let id = &digest.as_bytes()[..16];
+    claim.object_id == id
+}
+
+fn session_first_copy_backlogs(sizes: &[usize]) {
+    let _kdf_slot = crate::support::kdf();
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).unwrap();
+    let account = [0xDC; 16];
+    let mut client = worker.client_for_account(account).unwrap();
+    let jwt = client.account_jwt().to_owned();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let url = proxy.url();
+    tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
+        let (daemon, _module, mut stream, route, _log) = open_engram_route_with_storage_logged().await;
+        let (_, keys) = enroll_and_publish_for_recovery(&mut stream, route, &daemon.temp_dir, &url, &jwt).await;
+        for (case, &size) in sizes.iter().enumerate() {
+            let id = [0xA0 + case as u8; 16];
+            let params = json!({"sessionRef": hex(&id), "workerUrl": url, "accountJwt": jwt});
+            rpc(&mut stream, route, 40, "session.register", params.clone()).await;
+            let mut expected = Vec::new();
+            let mut offset = 0usize;
+            // Admit before acquiring a lease: all bytes must be durable locally
+            // before the first writer pass, rather than trickling into tails.
+            while offset < size {
+                let raw = packed_fixture_bytes((size - offset).min(700_000), offset as u64 + 1);
+                let encoded = hex(&raw);
+                let label = format!("copy-{}", expected.len() / 2);
+                let stream_offset = (expected.len() % 2) * 700_000;
+                let admitted = rpc(&mut stream, route, 100 + expected.len() as u64, "session.admit", json!({"sessionRef": hex(&id), "stream": label, "fromOffset": stream_offset, "walBytes": encoded})).await;
+                offset += raw.len();
+                assert_eq!(admitted["result"]["durableOffset"], stream_offset + raw.len());
+                expected.push(json!({"stream": label, "offset": stream_offset, "walBytes": encoded}));
+            }
+            proxy.take_requests();
+            let mut take = params.clone(); take["confirm"] = true.into();
+            let taken = rpc(&mut stream, route, 200, "session.force_take", take).await;
+            assert_eq!(taken["result"]["leaseState"], "active", "{taken}");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+            loop {
+                let progress = rpc(&mut stream, route, 201, "session.admit", params.clone()).await;
+                assert!(progress["result"]["writerUpload"]["error"].is_null(), "{progress}");
+                if progress["result"]["classification"]["cloudDurable"] == true { break; }
+                assert!(tokio::time::Instant::now() < deadline, "first copy never became durable: {progress}");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let requests = proxy.take_requests();
+            let claims: Vec<engram_core::cloud::rows::SessionClaimWire> = requests.iter().filter_map(|request| request.json_body.as_ref())
+                .filter(|body| body["operation"] == "session_claim_batch")
+                .flat_map(|body| body["claims"].as_array().unwrap()).map(|claim| serde_json::from_value(claim.clone()).unwrap()).collect();
+            let tails = claims.iter().filter(|claim| is_session_tail_claim(claim)).count();
+            let slabs = claims.iter().filter(|claim| claim.object_type == engram_core::envelope::ObjectType::Slab as u8 && claim.session_provenance.first_seq > 0).count();
+            if size >= 4 * 1024 * 1024 {
+                assert_eq!(tails, 0, "large first copy must not claim tails");
+                assert!(slabs > 0, "large first copy must claim at least one record slab");
+                tokio::task::block_in_place(|| {
+                    client.mint_worker_token(account, &SigningKey::from_bytes(&bytes(&keys, "device_seed")), bytes(&keys, "control_head"), keys["account_generation"].as_u64().unwrap() as u32).unwrap();
+                    let (token, state, indexes) = session_fixture_state(&client, &keys, id);
+                    assert!(token.tails.is_empty());
+                    assert_eq!(state.folded_seq, expected.len() as u64);
+                    assert!(state.open_slab.is_some());
+                    let slab_ids: BTreeSet<_> = indexes.iter().flat_map(|(_, index)| &index.entries)
+                        .filter(|entry| entry.kind == engram_core::commit::SessionIndexChildKind::Slab)
+                        .map(|entry| entry.obj.object_id).chain(state.open_slab.iter().map(|reference| reference.object_id)).collect();
+                    let claimed_ids: BTreeSet<_> = claims.iter().filter(|claim| claim.session_provenance.first_seq > 0)
+                        .map(|claim| claim.object_id).collect();
+                    assert_eq!(claimed_ids, slab_ids, "every claimed record object must be a final slab, with no superseded tails");
+                });
+            } else {
+                assert!(tails > 0, "small first copy must still claim tails");
+            }
+            assert_eq!(requests.iter().filter(|request| request.json_body.as_ref().is_some_and(|body| body["operation"] == "token_head_cas")).count(), 1, "first copy needs one CAS");
+            // Read each complete stream, keeping its hex-encoded response under
+            // the daemon's 4 MiB frame cap while checking the entire backlog.
+            let mut read_bytes = 0usize;
+            for records in expected.chunks(2) {
+                let mut read_params = params.clone();
+                read_params["stream"] = records[0]["stream"].clone();
+                let read = rpc(&mut stream, route, 202, "session.read", read_params).await;
+                let returned = read["result"]["records"].as_array().unwrap();
+                assert!(!returned.is_empty());
+                assert_eq!(returned, records, "cloud replay must return every first-copy byte exactly");
+                read_bytes += returned.iter().map(|record| record["walBytes"].as_str().unwrap().len() / 2).sum::<usize>();
+            }
+            assert_eq!(read_bytes, size);
+        }
+    });
+}
+
+#[test]
 fn session_full_wal_64_and_256_mib_fold_transfer_is_delta_bounded_real_worker() {
     if crate::support::run_as_ckdev_test() {
         return;
