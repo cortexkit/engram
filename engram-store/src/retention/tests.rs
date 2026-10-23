@@ -899,3 +899,114 @@ fn all_retention_tables_are_account_scoped_and_checkpoint_rows_are_not_imported(
         "trim_checkpoint_unknown",
     );
 }
+
+#[test]
+fn prune_below_floor_waits_for_settled_attested_unreserved_head_and_keeps_straddler() {
+    let f = Fixture::new();
+    let s = &f.store;
+    const OTHER_SESSION: [u8; 16] = [0x72; 16];
+    append(s, STREAM, &[b'a'; 50]); // seq 1 [0,50): wholly below the floor
+    append(s, "other", &[b'o'; 10]); // seq 2: a stream with no floor
+    append(s, STREAM, &[b'a'; 50]); // seq 3 [50,100): crosses floor 75
+    append(s, STREAM, &[b'a'; 50]); // seq 4 [100,150)
+    append(s, STREAM, &[b'a'; 50]); // seq 5 [150,200): at the retention floor
+    s.append_session_record(OTHER_SESSION, STREAM, None, 50, |offset| {
+        Ok(frame(STREAM, offset, &[b'a'; 50]))
+    })
+    .unwrap();
+    mirror(
+        s,
+        &SessionConfirmedState {
+            last_seq: 5,
+            streams: vec![stream(STREAM, &[b'a'; 75], 200), stream("other", b"", 10)],
+            reservations: vec![],
+        },
+    );
+    s.inner.with_conn_fenced(|conn| {
+        conn.execute("INSERT INTO writer_fold_watermarks(session_ref,covered_through,retention_floor,completed_token_seq,completed_header_hash) VALUES(?1,5,5,3,?2)",params![SESSION,[0u8;32]])?;
+        Ok(())
+    }).unwrap();
+    let digest = |s: &EngramStore| {
+        s.session_stream_digest(SESSION, STREAM, 200)
+            .unwrap()
+            .unwrap()
+            .digest
+    };
+    let snapshot = |s: &EngramStore| {
+        (
+            held_seqs(s),
+            (3..=5)
+                .map(|seq| s.read_held_session_wal(SESSION, seq).unwrap())
+                .collect::<Vec<_>>(),
+            s.session_wal_held_range(OTHER_SESSION).unwrap(),
+            s.inner
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT count(*) FROM session_record_index WHERE session_ref=?1",
+                        params![SESSION],
+                        |r| r.get::<_, i64>(0),
+                    )
+                })
+                .unwrap(),
+        )
+    };
+    assert_eq!(digest(s), running(&[b'a'; 200]).finish());
+    let before = snapshot(s);
+    assert_eq!(before.0, vec![1, 2, 3, 4, 5]);
+    assert_eq!(before.3, 5);
+    // The head that signed the floor is not settled yet.
+    assert_code(
+        s.prune_session_below_floors(SESSION, 2),
+        "prune_head_unsettled",
+    );
+    assert_eq!(snapshot(s), before);
+    // Settled, but this device has not re-attested its roots at that head.
+    assert_code(
+        s.prune_session_below_floors(SESSION, 3),
+        "prune_head_unattested",
+    );
+    assert_eq!(snapshot(s), before);
+    s.put_session_root(&SessionRootRow {
+        session_ref: SESSION,
+        last_verified_token_hash: [4; 32],
+        token_seq: 3,
+    })
+    .unwrap();
+    // An unreleased cut names the whole prefix, including below-floor bytes.
+    let cut = [0x31; 16];
+    assert!(matches!(
+        s.seal_session_cut(cut, &[item(s)], [2; 16]).unwrap(),
+        CutOutcome::Row(_)
+    ));
+    assert_code(
+        s.prune_session_below_floors(SESSION, 3),
+        "trim_cut_reserved",
+    );
+    assert_eq!(snapshot(s), before);
+    s.record_session_cut_release(cut, ReleasedCutOutcome::Aborted, 3)
+        .unwrap();
+    assert!(s.session_reserving_cuts(SESSION).unwrap().is_empty());
+    // One index row (seq 1, ending at 50) and one WAL row (seq 1).
+    assert_eq!(s.prune_session_below_floors(SESSION, 3).unwrap(), 2);
+    let after = snapshot(s);
+    assert_eq!(
+        after.0,
+        vec![2, 3, 4, 5],
+        "the floor-crossing record, other streams and the retention suffix stay"
+    );
+    assert_eq!(
+        after.1, before.1,
+        "bytes from the floor onward are unchanged"
+    );
+    assert_eq!(after.2, before.2, "another session is untouched");
+    assert_eq!(after.3, 4);
+    assert_eq!(digest(s), running(&[b'a'; 200]).finish());
+    assert_eq!(
+        s.session_stream_digest(SESSION, "other", 10)
+            .unwrap()
+            .unwrap()
+            .digest,
+        running(&[b'o'; 10]).finish()
+    );
+    assert_eq!(s.prune_session_below_floors(SESSION, 3).unwrap(), 0);
+}

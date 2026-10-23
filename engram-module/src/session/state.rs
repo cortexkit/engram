@@ -16,8 +16,7 @@ use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 pub const SESSION_ARCHIVE_OBJECT_TYPE: ObjectType = ObjectType::TokenHeaderArchive;
 
 mod replay;
-// The legacy entry point remains the production default; the lease driver does
-// not yet use the retention planner.
+// Some planner items are used only by tests.
 #[allow(dead_code)]
 pub mod retention;
 
@@ -523,7 +522,9 @@ impl std::ops::Deref for RetentionFoldPlan {
 /// Plan over the local open slab and records after the previous commit's
 /// folded sequence through the input token's last sequence. On an empty or
 /// partial WAL only the open slab and current tails are fetched; immutable
-/// carried slabs are never part of this input.
+/// carried slabs are never part of this input. This fixed plane-2 form is kept
+/// for fixtures; the writer passes the probed plane to the function below.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
     target: &CloudTarget,
@@ -539,8 +540,8 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
         .map(|plan| plan.fold)
 }
 
-/// The lease driver supplies the probed cloud-plane version. The legacy entry
-/// point deliberately remains plane 2 until that driver opts into retention.
+/// The writer supplies the probed cloud-plane version; below the retention
+/// plane this writes the legacy ESC1/ESI1 formats.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
     target: &CloudTarget,

@@ -7983,6 +7983,8 @@ impl EngramState {
         }
         reconcile_pending_fold(store, target, ks, session_ref)
             .map_err(|error| ("writer_fold_failed".into(), error))?;
+        let compaction_sendable = compaction_may_resume(store, session_ref)
+            .map_err(|error| ("writer_fold_failed".into(), error))?;
         if let Some(reason) = session::WriterDeferral::for_row(&row) {
             return Ok(session::WriterOutcome::Deferred(reason));
         }
@@ -7990,7 +7992,9 @@ impl EngramState {
             .pending_writer_fold_plan(session_ref)
             .map_err(store_error)?
         {
-            resume_writer_fold(store, target, ks, session_ref, &pending)?;
+            if compaction_sendable {
+                resume_writer_fold(store, target, ks, session_ref, &pending)?;
+            }
             return Ok(session::WriterOutcome::Uploaded(0));
         }
         refresh_writer_claims(store, target, ks, session_ref, session_wall_now_ms())
@@ -8037,6 +8041,7 @@ impl EngramState {
                                 )?,
                             })
                             .map_err(store_error)?;
+                        prune_settled_session_floors(store, target, ks, session_ref)?;
                     }
                 }
             }
@@ -8164,6 +8169,18 @@ impl EngramState {
             .map_err(|error| ("writer_claim_failed".into(), error))?;
         if local_backlog.is_none() && completed.is_empty() && !force_fold && !writer.fold_due(now) {
             writer.persist_fold_state(store).map_err(store_error)?;
+            // Nothing else is due, so this pass may take one bounded
+            // compaction step. Ordinary folds always take precedence: they
+            // return above, and a step's barrier increment eventually makes
+            // the next ordinary fold due even without new appends.
+            writer_compaction_step(
+                store,
+                target,
+                ks,
+                session_ref,
+                &mut writer,
+                account_generation,
+            )?;
             return Ok(session::WriterOutcome::Uploaded(uploaded));
         }
 
@@ -8267,18 +8284,23 @@ impl EngramState {
                 .iter()
                 .map(|(_, reference)| reference.clone())
                 .collect();
-            let incremental = session::state::plan_incremental_fold(
+            // ESC2/ESI2 objects are written only once the operator has set
+            // the cloud plane to the retention version; until then the fold
+            // stays ESC1 exactly as before.
+            let plane_version = session_plane_version(target);
+            let incremental = session::state::plan_incremental_fold_with_plane(
                 target,
                 ks,
                 &body,
                 &mut writer,
                 store,
                 &archive_refs,
-                session::state::FoldLimits::production(),
+                writer_fold_limits(),
                 local_backlog.map_or(
                     session::state::FoldInput::UploadedTails,
                     session::state::FoldInput::LocalBacklog,
                 ),
+                plane_version,
             )
             .map_err(session_fold_error)?;
             body.folded_commit = Some(incremental.commit_ref.clone());
@@ -8320,14 +8342,23 @@ impl EngramState {
                 session::writer::token_cas_request(term, expected_blob_b3, token, marker, union);
             let token_claim_seq = writer.consume_claim_seq();
             writer.persist_claim_seq(store).map_err(store_error)?;
-            let (plan, fallback) = persistable_writer_fold(
+            let (mut plan, fallback) = persistable_writer_fold(
                 ks,
-                &incremental,
+                &incremental.fold,
                 archive.as_ref().map(|(upload, _)| upload),
                 &request,
                 token_claim_seq,
             )
             .map_err(|error| ("writer_fold_failed".into(), error))?;
+            if let Some(retention) = &incremental.retention {
+                // Completion writes this signed state as the local confirmed
+                // mirror (floors, ends, reservations) in the same transaction.
+                plan.plane_version = plane_version;
+                plan.confirmed_state = Some(confirmed_session_state(
+                    retention,
+                    incremental.state.folded_seq,
+                ));
+            }
             let mut index_ids: Vec<_> = incremental
                 .state
                 .closed_super_indexes
@@ -9119,102 +9150,15 @@ impl EngramState {
                                 "signed head header disagrees with token body".into(),
                             ));
                         }
-                        let local_end = store
-                            .session_wal_watermark(session_ref)
-                            .map_err(store_error)?;
-                        let floor = store
-                            .writer_uploaded_through(session_ref)
-                            .map_err(store_error)?
-                            .unwrap_or(0);
-                        if floor > token.body.last_seq {
-                            return Err((
-                                "takeover_verification_failed".into(),
-                                "cloud session coverage regressed".into(),
-                            ));
-                        }
-                        let offsets = session::state::visit_records(
+                        import_verified_session_head(
+                            store,
                             target,
                             ks,
-                            &token.body,
-                            Some(&cache),
-                            |seq, record| {
-                                if store
-                                    .get_lease_state(session_ref)
-                                    .map_err(|error| error.to_string())?
-                                    .is_none_or(|row| {
-                                        row.state != engram_store::LeaseState::TakeoverVerify
-                                    })
-                                {
-                                    return Err("session verification lost its lease".into());
-                                }
-                                let encoded = session::records::encode(&record)
-                                    .map_err(|error| error.to_string())?;
-                                if seq <= floor {
-                                    return Ok(());
-                                }
-                                if seq <= local_end {
-                                    if store
-                                        .read_session_wal(session_ref, seq, seq)
-                                        .map_err(|error| error.to_string())?
-                                        != encoded
-                                    {
-                                        return Err(
-                                            "local session records diverge from cloud".into()
-                                        );
-                                    }
-                                } else {
-                                    store
-                                        .append_session_wal(session_ref, &encoded)
-                                        .map_err(|error| error.to_string())?;
-                                }
-                                Ok(())
-                            },
-                        )
-                        .map_err(|error| ("takeover_verification_failed".into(), error))?;
-                        store
-                            .import_session_stream_offsets(session_ref, &offsets)
-                            .map_err(store_error)?;
-                        store
-                            .put_writer_uploaded_through(session_ref, token.body.last_seq)
-                            .map_err(store_error)?;
-                        let status = target
-                            .session_status(ks.account_id, session_ref)
-                            .map_err(cloud_route_error)?;
-                        let mut union =
-                        engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
-                            &token.body,
-                            None,
-                        )
-                        .map_err(|error| {
-                            ("takeover_verification_failed".into(), format!("{error:?}"))
-                        })?;
-                        union.push(blob.object_id);
-                        union.extend(
-                            session_archive_ids(&status)
-                                .map_err(|error| ("takeover_verification_failed".into(), error))?,
-                        );
-                        if let Some(reference) = &token.body.folded_commit {
-                            union.extend(
-                                session::state::fold_refs_cached(target, ks, reference, &cache)
-                                    .map_err(|error| {
-                                        ("takeover_verification_failed".into(), error)
-                                    })?
-                                    .iter()
-                                    .map(|reference| reference.object_id),
-                            );
-                        }
-                        union.sort_unstable();
-                        union.dedup();
-                        store
-                            .put_session_protected_union(
-                                session_ref,
-                                blob.object_id,
-                                token.body.token_seq,
-                                &union,
-                            )
-                            .map_err(store_error)?;
-                        confirm_session_coverage(store, session_ref, token.body.last_seq)
-                            .map_err(|error| ("takeover_verification_failed".into(), error))?;
+                            session_ref,
+                            &blob,
+                            &token,
+                            &cache,
+                        )?;
                         true
                     } else {
                         false
@@ -11101,6 +11045,139 @@ fn session_archive_ids(status: &serde_json::Value) -> Result<Vec<[u8; 16]>, Stri
         .collect()
 }
 
+/// Takeover import of an authenticated cloud head into the local store, run
+/// while the lease is in `TakeoverVerify`. For an ESC2 head the signed
+/// confirmed state (stream floors, ends, reservations) is saved first as the
+/// local mirror and floor rows, then every visited record is imported at its
+/// original cloud sequence; an ESC1 head keeps the dense append import.
+fn import_verified_session_head(
+    store: &engram_store::EngramStore,
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+    blob: &engram_core::cloud::token::TokenBlob,
+    token: &engram_core::cloud::token::SignedToken,
+    cache: &session::read_cache::ReadCache,
+) -> Result<(), (String, String)> {
+    let local_end = store
+        .session_wal_watermark(session_ref)
+        .map_err(store_error)?;
+    let floor = store
+        .writer_uploaded_through(session_ref)
+        .map_err(store_error)?
+        .unwrap_or(0);
+    if floor > token.body.last_seq {
+        return Err((
+            "takeover_verification_failed".into(),
+            "cloud session coverage regressed".into(),
+        ));
+    }
+    // An ESC2 head carries signed stream floors and cut reservations. Save
+    // them as the confirmed mirror and floor rows before importing, so
+    // imported records chain from the signed floor state and trim refusals
+    // work offline from the moment the lease is active.
+    let retention = match &token.body.folded_commit {
+        Some(reference) => {
+            match session::state::read_authenticated_commit(target, ks, reference, Some(cache))
+                .map_err(|error| ("takeover_verification_failed".into(), error))?
+            {
+                engram_core::commit::DecodedSessionCommit::V2(commit) => Some(commit.body),
+                engram_core::commit::DecodedSessionCommit::V1(_) => None,
+            }
+        }
+        None => None,
+    };
+    if let Some(state) = &retention {
+        store
+            .put_takeover_confirmed_state(
+                session_ref,
+                &confirmed_session_state(state, token.body.last_seq),
+            )
+            .map_err(store_error)?;
+    }
+    let offsets =
+        session::state::visit_records(target, ks, &token.body, Some(cache), |seq, record| {
+            if store
+                .get_lease_state(session_ref)
+                .map_err(|error| error.to_string())?
+                .is_none_or(|row| row.state != engram_store::LeaseState::TakeoverVerify)
+            {
+                return Err("session verification lost its lease".into());
+            }
+            let encoded = session::records::encode(&record).map_err(|error| error.to_string())?;
+            if retention.is_some() {
+                // Compaction may have dropped whole slabs, so the history can
+                // have sequence gaps: import each record at its original seq.
+                // Bytes this store still holds must agree.
+                if seq <= local_end {
+                    if let Some(held) = store
+                        .read_held_session_wal(session_ref, seq)
+                        .map_err(|error| error.to_string())?
+                    {
+                        if held != encoded {
+                            return Err("local session records diverge from cloud".into());
+                        }
+                    }
+                }
+                return store
+                    .import_session_record(session_ref, seq, &encoded)
+                    .map_err(|error| error.to_string());
+            }
+            if seq <= floor {
+                return Ok(());
+            }
+            if seq <= local_end {
+                if store
+                    .read_session_wal(session_ref, seq, seq)
+                    .map_err(|error| error.to_string())?
+                    != encoded
+                {
+                    return Err("local session records diverge from cloud".into());
+                }
+            } else {
+                store
+                    .append_session_wal(session_ref, &encoded)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        })
+        .map_err(|error| ("takeover_verification_failed".into(), error))?;
+    store
+        .import_session_stream_offsets(session_ref, &offsets)
+        .map_err(store_error)?;
+    store
+        .put_writer_uploaded_through(session_ref, token.body.last_seq)
+        .map_err(store_error)?;
+    let status = target
+        .session_status(ks.account_id, session_ref)
+        .map_err(cloud_route_error)?;
+    let mut union = engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
+        &token.body,
+        None,
+    )
+    .map_err(|error| ("takeover_verification_failed".into(), format!("{error:?}")))?;
+    union.push(blob.object_id);
+    union.extend(
+        session_archive_ids(&status)
+            .map_err(|error| ("takeover_verification_failed".into(), error))?,
+    );
+    if let Some(reference) = &token.body.folded_commit {
+        union.extend(
+            session::state::fold_refs_cached(target, ks, reference, cache)
+                .map_err(|error| ("takeover_verification_failed".into(), error))?
+                .iter()
+                .map(|reference| reference.object_id),
+        );
+    }
+    union.sort_unstable();
+    union.dedup();
+    store
+        .put_session_protected_union(session_ref, blob.object_id, token.body.token_seq, &union)
+        .map_err(store_error)?;
+    confirm_session_coverage(store, session_ref, token.body.last_seq)
+        .map_err(|error| ("takeover_verification_failed".into(), error))
+}
+
 fn read_session_header_interval(
     target: &cloud::CloudTarget,
     account_id: [u8; 16],
@@ -11518,6 +11595,69 @@ fn persistable_writer_fold(
     token_claim_seq: u64,
 ) -> Result<(engram_store::WriterFoldPlan, SequencedWalRecords), String> {
     let header = &request.ancestry_header;
+    let (objects, memberships) = persistable_publication(
+        ks,
+        incremental.uploads.iter().chain(archive),
+        &incremental.indexes,
+        request,
+        token_claim_seq,
+    )?;
+    let fallback = incremental
+        .input_records
+        .iter()
+        .enumerate()
+        .map(|(at, record)| {
+            Ok((
+                incremental.input_first_seq + at as u64,
+                session::records::encode(record)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((
+        engram_store::WriterFoldPlan {
+            kind: engram_store::WriterFoldKind::Fold,
+            plane_version: 2,
+            confirmed_state: None,
+            dropped_entries: Vec::new(),
+            written_summaries: Vec::new(),
+            bytes_verified: Default::default(),
+            next_compaction_seq: None,
+            covered_through: incremental.previous_folded_seq,
+            last_seq: incremental.state.folded_seq,
+            retention_floor: incremental.state.retention_floor,
+            lease_term: header.body.term,
+            account_generation: u64::from(header.body.account_generation),
+            token_seq: header.body.token_seq,
+            token_header_hash: header.hash().map_err(|e| format!("plan header: {e:?}"))?,
+            signed_token_header: header
+                .canonical_bytes()
+                .map_err(|e| format!("plan header: {e:?}"))?,
+            objects,
+            memberships,
+        },
+        fallback,
+    ))
+}
+
+/// The exact objects (with the token blob last) and index registration rows
+/// a saved plan needs so that a resume publishes byte-identical requests.
+fn persistable_publication<'a>(
+    ks: &keystore::Keystore,
+    uploads: impl Iterator<Item = &'a session::writer::TailUpload>,
+    indexes: &[(
+        engram_core::commit::ObjRef,
+        engram_core::commit::SessionIndex,
+    )],
+    request: &engram_core::cloud::session_gateway::TokenCasRequest,
+    token_claim_seq: u64,
+) -> Result<
+    (
+        Vec<engram_store::WriterFoldObject>,
+        Vec<engram_store::WriterFoldMembership>,
+    ),
+    String,
+> {
+    let header = &request.ancestry_header;
     let token_upload = session::writer::TailUpload {
         session_ref: header.body.session_ref,
         object_id: request.new_blob.object_id,
@@ -11527,12 +11667,9 @@ fn persistable_writer_fold(
         bytes: request.new_blob.wire.clone(),
     };
     let mut objects = Vec::new();
-    for upload in incremental
-        .uploads
-        .iter()
-        .chain(archive)
-        .chain(std::iter::once(&token_upload))
-    {
+    let mut all: Vec<&session::writer::TailUpload> = uploads.collect();
+    all.push(&token_upload);
+    for upload in all {
         let envelope_header = engram_core::envelope::parse_header(&upload.bytes)
             .map_err(|e| format!("plan envelope: {e:?}"))?;
         let context = engram_core::envelope::ObjectContext {
@@ -11567,7 +11704,7 @@ fn persistable_writer_fold(
         });
     }
     let mut memberships = Vec::new();
-    for (reference, index) in &incremental.indexes {
+    for (reference, index) in indexes {
         let mut ids: Vec<_> = index.entries.iter().map(|e| e.obj.object_id).collect();
         ids.sort_unstable();
         let mut digest = blake3::Hasher::new();
@@ -11608,41 +11745,7 @@ fn persistable_writer_fold(
             rows,
         });
     }
-    let fallback = incremental
-        .input_records
-        .iter()
-        .enumerate()
-        .map(|(at, record)| {
-            Ok((
-                incremental.input_first_seq + at as u64,
-                session::records::encode(record)?,
-            ))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok((
-        engram_store::WriterFoldPlan {
-            kind: engram_store::WriterFoldKind::Fold,
-            plane_version: 2,
-            confirmed_state: None,
-            dropped_entries: Vec::new(),
-            written_summaries: Vec::new(),
-            bytes_verified: Default::default(),
-            next_compaction_seq: None,
-            covered_through: incremental.previous_folded_seq,
-            last_seq: incremental.state.folded_seq,
-            retention_floor: incremental.state.retention_floor,
-            lease_term: header.body.term,
-            account_generation: u64::from(header.body.account_generation),
-            token_seq: header.body.token_seq,
-            token_header_hash: header.hash().map_err(|e| format!("plan header: {e:?}"))?,
-            signed_token_header: header
-                .canonical_bytes()
-                .map_err(|e| format!("plan header: {e:?}"))?,
-            objects,
-            memberships,
-        },
-        fallback,
-    ))
+    Ok((objects, memberships))
 }
 
 fn reproduce_fold_uploads(
@@ -11745,7 +11848,20 @@ fn fold_plan_indexes(
             wire,
         )
         .map_err(|e| format!("index open: {e:?}"))?;
-        let index = engram_core::commit::SessionIndex::decode(&raw).map_err(str::to_owned)?;
+        // ESC2 folds and compactions write ESI2 indexes; registration only
+        // concerns each child's id and kind, never the record summaries.
+        let decoded = engram_core::commit::SessionIndexV2::decode(&raw).map_err(str::to_owned)?;
+        let index = engram_core::commit::SessionIndex {
+            level: decoded.level,
+            entries: decoded
+                .entries
+                .into_iter()
+                .map(|entry| engram_core::commit::SessionIndexEntry {
+                    kind: entry.kind,
+                    obj: entry.obj,
+                })
+                .collect(),
+        };
         let mut ids: Vec<_> = index.entries.iter().map(|e| e.obj.object_id).collect();
         ids.sort_unstable();
         let mut digest = blake3::Hasher::new();
@@ -12013,6 +12129,27 @@ fn resume_writer_fold(
             "outbox_payload": payload });
         #[cfg(test)]
         session::lease_driver::token_cas_test_hook();
+        // Record, beside the frozen plan, that this exact request may now be
+        // in flight. For a compaction the same fenced write rechecks the
+        // cut, lease and trim conditions; if they fail before anything was
+        // ever sent, the plan and its publication are dropped unsent.
+        match store.mark_writer_fold_cas_sent(session_ref, plan.token_header_hash) {
+            Ok(()) => {}
+            Err(engram_store::EngramStoreError::Conflict(conflict))
+                if plan.kind == engram_store::WriterFoldKind::Compaction =>
+            {
+                if !store
+                    .writer_fold_cas_sent(session_ref)
+                    .map_err(|e| e.to_string())?
+                {
+                    discard_compaction_publication(store, session_ref, plan, false)?;
+                    return Ok(());
+                }
+                return Err(format!("compaction recheck failed: {}", conflict.reason));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+        writer_fold_crash_point("after_cas_sent").map_err(|(_, message)| message)?;
         let mut mutation = target.session_request(ks.account_id, &cas);
         for attempt in 0..2 {
             let delay = match &mutation {
@@ -12048,6 +12185,19 @@ fn resume_writer_fold(
             // request; registering the indexes again would mint duplicates.
             std::thread::sleep(std::time::Duration::from_millis(delay.min(30_000) + 1));
             mutation = target.session_request(ks.account_id, &cas);
+        }
+        if plan.kind == engram_store::WriterFoldKind::Compaction {
+            if let Err(cloud::CloudError::Rejected(_, body)) = &mutation {
+                if body.contains("header_interval_requires_fold") {
+                    // The Session DO gives this refusal only while its head is
+                    // still at the plan's expected sequence, and the interval
+                    // shrinks only through a fold that moves the head past it.
+                    // This request can therefore never land: drop it even if
+                    // an earlier attempt was sent.
+                    discard_compaction_publication(store, session_ref, plan, false)?;
+                    return Ok(());
+                }
+            }
         }
         if let Err(cloud::CloudError::Rejected(status, body)) = &mutation {
             match session::writer::UploadError::from_status_body(*status, body) {
@@ -12224,6 +12374,353 @@ fn verified_session_headers_cached(
     Ok(chain)
 }
 
+/// The cloud plane version decides whether folds may write ESC2/ESI2 and
+/// whether compaction runs. A failed probe keeps the legacy plane: an ESC1
+/// head stays ESC1, and an ESC2 head refuses to fold until a later pass.
+fn session_plane_version(target: &cloud::CloudTarget) -> u64 {
+    target.ensure_cloud_plane_version().unwrap_or(2)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Small fold layouts let a test close index leaves in a few folds
+    /// through the production writer path.
+    static WRITER_FOLD_LIMITS: std::cell::Cell<Option<session::state::FoldLimits>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn writer_fold_limits() -> session::state::FoldLimits {
+    #[cfg(test)]
+    if let Some(limits) = WRITER_FOLD_LIMITS.with(std::cell::Cell::get) {
+        return limits;
+    }
+    session::state::FoldLimits::production()
+}
+
+fn confirmed_session_state(
+    state: &engram_core::commit::SessionCommitV2,
+    last_seq: u64,
+) -> engram_store::SessionConfirmedState {
+    engram_store::SessionConfirmedState {
+        last_seq,
+        streams: state.streams.clone(),
+        reservations: state.reservations.iter().map(|r| r.cut_id).collect(),
+    }
+}
+
+/// Delete local bytes below the committed floors once the head that signed
+/// them is settled and this device has just re-attested its roots. The store
+/// re-checks settlement, attestation and cut reservations in its own fenced
+/// transaction and refuses otherwise; a refusal leaves pruning to a later
+/// attestation.
+fn prune_settled_session_floors(
+    store: &engram_store::EngramStore,
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+) -> Result<(), (String, String)> {
+    let floored = store
+        .session_confirmed_state(session_ref)
+        .map_err(store_error)?
+        .is_some_and(|mirror| mirror.streams.iter().any(|stream| stream.floor > 0));
+    if !floored {
+        return Ok(());
+    }
+    let status = target
+        .session_status(ks.account_id, session_ref)
+        .map_err(cloud_route_error)?;
+    let settled = status["lastSettledTokenSeq"].as_u64().unwrap_or(0);
+    match store.prune_session_below_floors(session_ref, settled) {
+        Ok(_) | Err(engram_store::EngramStoreError::Conflict(_)) => Ok(()),
+        Err(error) => Err(store_error(error)),
+    }
+}
+
+/// One bounded compaction step (at most four closed leaves under one super)
+/// for a session whose confirmed head is ESC2 and that has a requested floor
+/// above its committed floor or an unfinished sweep cursor. Steps are planned
+/// only at the retention plane, with no reserving cut, and while the header
+/// interval is below the limit, because a compaction CAS carries no fold
+/// marker. A step that changes nothing it must sign advances the cursor
+/// without a CAS.
+fn writer_compaction_step<W: session::writer::WalSource, U: session::writer::TailUploader>(
+    store: &engram_store::EngramStore,
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+    writer: &mut session::writer::WriterLoop<W, U>,
+    account_generation: u32,
+) -> Result<(), (String, String)> {
+    use session::state::retention::{plan_compaction_step, CompactionRequest, FloorProposal};
+    let failed = |error: String| ("writer_compaction_failed".to_string(), error);
+    let Some(mirror) = store
+        .session_confirmed_state(session_ref)
+        .map_err(store_error)?
+    else {
+        return Ok(());
+    };
+    let cursor = store.compaction_cursor(session_ref).map_err(store_error)?;
+    let mut floors = Vec::new();
+    for stream in &mirror.streams {
+        let requested = store
+            .session_trim_status(session_ref, &stream.label)
+            .map_err(store_error)?
+            .requested_floor;
+        if requested <= stream.floor || requested >= stream.end {
+            continue;
+        }
+        let Some(checkpoint_end) = store
+            .session_checkpoint_end(session_ref, &stream.label, requested)
+            .map_err(store_error)?
+        else {
+            continue;
+        };
+        // A checkpoint ending above the signed stream end is covered only by
+        // tails. Its floor waits until an ordinary fold signs that end, so
+        // every signed floor stays at or below its signed end.
+        if checkpoint_end > stream.end {
+            continue;
+        }
+        let Some(midstate) = store
+            .session_stream_midstate(session_ref, &stream.label, requested)
+            .map_err(store_error)?
+        else {
+            continue;
+        };
+        floors.push(FloorProposal {
+            stream: stream.label.clone(),
+            floor: requested,
+            checkpoint_end,
+            sha_chaining: midstate.sha_chaining,
+            sha_tail: midstate.sha_tail,
+        });
+    }
+    if floors.is_empty() && cursor.is_none() {
+        return Ok(());
+    }
+    if !store
+        .session_reserving_cuts(session_ref)
+        .map_err(store_error)?
+        .is_empty()
+    {
+        return Ok(());
+    }
+    let plane_version = session_plane_version(target);
+    if engram_core::session_plane::require_session_retention_plane(plane_version).is_err() {
+        return Ok(());
+    }
+    let status = target
+        .session_status(ks.account_id, session_ref)
+        .map_err(cloud_route_error)?;
+    let header_interval = read_session_header_interval(target, ks.account_id, session_ref)
+        .map_err(failed)?
+        .len();
+    // The Session DO refuses a marker-less CAS once the interval reaches the
+    // limit; only an ordinary fold's marker can archive it.
+    if header_interval >= engram_core::cloud::token::HEADER_INTERVAL_LIMIT {
+        return Ok(());
+    }
+    let Some((blob, token)) =
+        read_current_session_token(target, ks, session_ref).map_err(failed)?
+    else {
+        return Ok(());
+    };
+    let request = CompactionRequest {
+        plane_version,
+        header_interval,
+        cursor,
+        floors,
+    };
+    let Some(step) = plan_compaction_step(target, ks, &token.body, writer, store, &request)
+        .map_err(session_fold_error)?
+    else {
+        return Ok(());
+    };
+    let Some(commit_ref) = step.commit_ref.clone() else {
+        // Every decided entry already carried a summary and none was dropped.
+        return match store.advance_compaction_cursor(session_ref, cursor, step.next_compaction_seq)
+        {
+            Ok(()) | Err(engram_store::EngramStoreError::Conflict(_)) => Ok(()),
+            Err(error) => Err(store_error(error)),
+        };
+    };
+    let term = status["term"].as_u64().ok_or((
+        "writer_cloud_failed".into(),
+        "session status has no term".into(),
+    ))?;
+    let predecessor_header_hash = status["currentHeaderHash"]
+        .as_str()
+        .and_then(hex_to_32)
+        .ok_or((
+            "writer_cloud_failed".into(),
+            "session status has no current header hash".into(),
+        ))?;
+    let (key_epoch, bmk) = ks
+        .write_key()
+        .ok_or(("keystore_corrupt".into(), "no BMK".into()))?;
+    // Tails and coverage are carried unchanged; only the folded commit moves.
+    let mut body = token.body.clone();
+    body.predecessor_token_hash = body
+        .plaintext_hash()
+        .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
+    body.token_seq = body.token_seq.saturating_add(1);
+    body.term = term;
+    body.account_generation = account_generation;
+    body.holder = ks.device_pseudonym;
+    body.control_head = ks.control_head;
+    body.folded_commit = Some(commit_ref);
+    let built = session::writer::build_checkpoint_token(
+        &session::writer::TokenBuildContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch,
+            bmk,
+            predecessor_header_hash,
+        },
+        body,
+        &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+        None,
+    )
+    .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
+    let mut union = engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
+        &built.body,
+        None,
+    )
+    .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
+    union.extend(
+        session::state::commit_roots(&step.state.history)
+            .iter()
+            .map(|reference| reference.object_id),
+    );
+    union.extend(session_archive_ids(&status).map_err(failed)?);
+    union.push(built.blob.object_id);
+    union.sort_unstable();
+    union.dedup();
+    let request = session::writer::token_cas_request(term, blob.wire_b3(), built, None, union);
+    let token_claim_seq = writer.consume_claim_seq();
+    writer.persist_claim_seq(store).map_err(store_error)?;
+    let (objects, memberships) = persistable_publication(
+        ks,
+        step.uploads.iter(),
+        &step.indexes,
+        &request,
+        token_claim_seq,
+    )
+    .map_err(failed)?;
+    // Every top-level index of the new commit is listed, so the Session DO
+    // requires each one to be registered and finalized.
+    let payload = request
+        .encode_with_index_ids(&step.index_ids)
+        .map_err(|error| failed(format!("{error:?}")))?;
+    let header = &request.ancestry_header;
+    let plan = engram_store::WriterFoldPlan {
+        kind: engram_store::WriterFoldKind::Compaction,
+        plane_version,
+        // Coverage is unchanged; only floors move. Reservations are empty
+        // because a compaction is planned only with no reserving cut.
+        confirmed_state: Some(engram_store::SessionConfirmedState {
+            last_seq: mirror.last_seq,
+            streams: step.state.streams.clone(),
+            reservations: Vec::new(),
+        }),
+        dropped_entries: step.dropped_entries,
+        written_summaries: step.written_summaries,
+        bytes_verified: step.bytes_verified,
+        next_compaction_seq: step.next_compaction_seq,
+        covered_through: step.state.history.folded_seq,
+        last_seq: step.state.history.folded_seq,
+        retention_floor: step.state.history.retention_floor,
+        lease_term: header.body.term,
+        account_generation: u64::from(header.body.account_generation),
+        token_seq: header.body.token_seq,
+        token_header_hash: header
+            .hash()
+            .map_err(|error| failed(format!("plan header: {error:?}")))?,
+        signed_token_header: header
+            .canonical_bytes()
+            .map_err(|error| failed(format!("plan header: {error:?}")))?,
+        objects,
+        memberships,
+    };
+    {
+        let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
+        let mut journal = read_fold_journal(store, session_ref).map_err(failed)?;
+        journal.publications.push(FoldPublication {
+            plan: plan.clone(),
+            cas_payload: payload,
+        });
+        let journal = serde_json::to_vec(&journal).map_err(|error| failed(error.to_string()))?;
+        // One fenced transaction re-checks reservations, the lease, handoff
+        // fences and every raised floor, then writes the publication and the
+        // plan together. A refusal (for example a seal that won the race)
+        // leaves neither behind.
+        match store.put_writer_compaction_plan(session_ref, &plan, &journal) {
+            Ok(()) => {}
+            Err(engram_store::EngramStoreError::Conflict(_)) => return Ok(()),
+            Err(error) => return Err(store_error(error)),
+        }
+    }
+    writer_fold_crash_point("after_compaction_plan")?;
+    resume_writer_fold(store, target, ks, session_ref, &plan)
+}
+
+/// Drop a compaction plan and its journal publication in one store
+/// transaction. Callers have proved the frozen request cannot land, or that it
+/// was never sent and its serialized decision no longer holds.
+fn discard_compaction_publication(
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+    plan: &engram_store::WriterFoldPlan,
+    lease_lost: bool,
+) -> Result<(), String> {
+    let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
+    let mut journal = read_fold_journal(store, session_ref)?;
+    journal
+        .publications
+        .retain(|p| p.plan.token_header_hash != plan.token_header_hash);
+    if lease_lost {
+        // As for ordinary folds: a lost lease ends the wait for claim expiry.
+        journal.refresh_failed = false;
+    }
+    let remaining = serde_json::to_vec(&journal).map_err(|e| e.to_string())?;
+    store
+        .discard_writer_compaction_plan(session_ref, plan.token_header_hash, &remaining)
+        .map_err(|e| e.to_string())
+}
+
+/// Re-check a pending compaction's serialized decision (cut reservations,
+/// lease, handoff fences and any floor it signs) before resuming it. Returns
+/// whether the frozen request may be sent. A failed re-check discards a plan
+/// that was never sent; a plan whose request may already be in flight is
+/// kept unsent until reconciliation completes or supersedes it.
+fn compaction_may_resume(
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+) -> Result<bool, String> {
+    let Some(pending) = store
+        .pending_writer_fold_plan(session_ref)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(true);
+    };
+    if pending.kind != engram_store::WriterFoldKind::Compaction {
+        return Ok(true);
+    }
+    match store.recheck_writer_compaction_plan(session_ref) {
+        Ok(()) => Ok(true),
+        Err(engram_store::EngramStoreError::Conflict(_)) => {
+            if !store
+                .writer_fold_cas_sent(session_ref)
+                .map_err(|e| e.to_string())?
+            {
+                discard_compaction_publication(store, session_ref, &pending, false)?;
+            }
+            Ok(false)
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn reconcile_pending_fold(
     store: &engram_store::EngramStore,
     target: &cloud::CloudTarget,
@@ -12264,7 +12761,19 @@ fn reconcile_pending_fold(
                 .current_generation(&ks.account_id)
                 .map_err(|e| format!("generation: {e:?}"))? as u64
                 == pending.account_generation;
-        if !held {
+        let compaction = pending.kind == engram_store::WriterFoldKind::Compaction;
+        // A compaction whose request may still be in flight is kept while the
+        // lease is held: absence from the signed chain does not fence a
+        // delayed request. It is dropped only once another header occupies
+        // its sequence, because the request's expected sequence can then
+        // never match.
+        let superseded = compaction
+            && status["tokenSeq"]
+                .as_u64()
+                .is_some_and(|seq| seq >= pending.token_seq);
+        if (!held && compaction) || superseded {
+            discard_compaction_publication(store, session_ref, &pending, !held)?;
+        } else if !held {
             store
                 .discard_writer_fold_plan(session_ref, pending.token_header_hash)
                 .map_err(|e| e.to_string())?;
@@ -12282,6 +12791,13 @@ fn reconcile_pending_fold(
     store
         .complete_writer_fold_plan(session_ref, pending.token_header_hash)
         .map_err(|e| e.to_string())?;
+    if pending.kind == engram_store::WriterFoldKind::Compaction {
+        // Completion counted this compaction toward the barrier count that
+        // makes the next ordinary fold due, so it must not be reset here;
+        // tails and the fold timer are untouched by a compaction.
+        clear_session_root_rebuild(store, session_ref)?;
+        return Ok(());
+    }
     for tail in store
         .completed_tail_uploads(session_ref)
         .map_err(|e| e.to_string())?
@@ -31109,6 +31625,14 @@ mod tests {
             fail_claim: bool,
             lose_cas_reply: bool,
             claim_seq: u64,
+            /// Cloud plane version reported by `/health`.
+            plane: u64,
+            /// Refuse every token CAS with this error code, installing nothing.
+            refuse_cas: Option<&'static str>,
+            /// Hold the next token CAS without installing it and lose the
+            /// reply, so a test can land it later as a delayed request.
+            delay_cas: bool,
+            delayed: Option<TokenCasRequest>,
         }
         impl Remote {
             fn status(&self) -> serde_json::Value {
@@ -31172,6 +31696,10 @@ mod tests {
                     fail_claim: false,
                     lose_cas_reply: false,
                     claim_seq: 0,
+                    plane: 2,
+                    refuse_cas: None,
+                    delay_cas: false,
+                    delayed: None,
                 }));
                 let stop = Arc::new(AtomicBool::new(false));
                 let (data, stopping) = (remote.clone(), stop.clone());
@@ -31198,6 +31726,14 @@ mod tests {
                                 .map_or((404, vec![]), |b| (200, b))
                         } else if method == "GET" && path.ends_with("/state") {
                             (200, serde_json::to_vec(&json!({"account_generation": 1, "used_bytes": 0, "quota_bytes": 1 << 30})).unwrap())
+                        } else if method == "GET" && path == "/health" {
+                            (
+                                200,
+                                serde_json::to_vec(
+                                    &json!({"status": "ok", "version": remote.plane}),
+                                )
+                                .unwrap(),
+                            )
                         } else if method == "PUT" {
                             if remote.fail_put_after.is_some_and(|n| remote.puts >= n) {
                                 (
@@ -31270,6 +31806,24 @@ mod tests {
                                         serde_json::to_vec(&json!({"claim_receipt": receipt}))
                                             .unwrap(),
                                     )
+                                }
+                                "token_head_cas" if remote.refuse_cas.is_some() => (
+                                    409,
+                                    serde_json::to_vec(
+                                        &json!({"code": remote.refuse_cas, "error": remote.refuse_cas}),
+                                    )
+                                    .unwrap(),
+                                ),
+                                "token_head_cas" if remote.delay_cas => {
+                                    let payload: Vec<u8> =
+                                        serde_json::from_value(value["outbox_payload"].clone())
+                                            .unwrap();
+                                    remote.delayed = Some(
+                                        TokenCasRequest::decode_with_optional_ack(&payload)
+                                            .unwrap(),
+                                    );
+                                    remote.delay_cas = false;
+                                    (409, br#"{"error":"lost_response"}"#.to_vec())
                                 }
                                 "token_head_cas" => {
                                     let payload: Vec<u8> =
@@ -32635,6 +33189,767 @@ mod tests {
             for (offset, record) in records.iter().enumerate() {
                 assert_eq!(record.offset, offset as u64);
                 assert_eq!(record.bytes, b"x");
+            }
+        }
+
+        /// The writer and takeover halves of session trim, driven through the
+        /// production writer pass against the in-process session double.
+        mod retention_writer {
+            use super::*;
+            use engram_core::commit::{
+                DecodedSessionCommit, SessionIndexChildKind, SessionIndexLevel,
+            };
+            use engram_store::{EngramStoreError, LeaseState, WriterFoldKind};
+
+            const STREAM: &str = "events";
+            const RECORD: usize = 40;
+
+            fn plane3(f: &Fixture) {
+                f.server.remote.lock().unwrap().plane = 3;
+            }
+
+            /// One record per slab and a fanout of three close index leaves and
+            /// supers after a few folds, so compaction has closed history.
+            fn small_folds() {
+                WRITER_FOLD_LIMITS.with(|limits| {
+                    limits.set(Some(session::state::FoldLimits {
+                        tail_byte_budget: 64,
+                        fanout: 3,
+                        slots: 128,
+                    }))
+                });
+            }
+
+            fn payload(at: usize) -> Vec<u8> {
+                vec![at as u8 + 1; RECORD]
+            }
+
+            fn prefix(records: usize) -> Vec<u8> {
+                (0..records).flat_map(payload).collect()
+            }
+
+            fn sha(bytes: &[u8]) -> [u8; 32] {
+                let mut running = engram_core::session_index::RunningSha256::new();
+                running.update(bytes);
+                running.finish()
+            }
+
+            /// Records `from..to`, each published by its own ordinary fold.
+            fn history(f: &Fixture, from: usize, to: usize) {
+                for at in from..to {
+                    f.append(&payload(at));
+                    f.drive(true).unwrap();
+                }
+            }
+
+            fn drive_on(
+                f: &Fixture,
+                cloud: &Fixture,
+                fold: bool,
+            ) -> Result<session::WriterOutcome, (String, String)> {
+                f.state
+                    .drive_session_writer_once(&cloud.server.target, &f.ks, SESSION, fold)
+            }
+
+            fn token(cloud: &Fixture) -> engram_core::cloud::token::SignedToken {
+                read_current_session_token(&cloud.server.target, &cloud.ks, SESSION)
+                    .unwrap()
+                    .unwrap()
+                    .1
+            }
+
+            fn head(cloud: &Fixture) -> engram_core::commit::SessionCommitV2 {
+                match session::state::read_authenticated_commit(
+                    &cloud.server.target,
+                    &cloud.ks,
+                    token(cloud).body.folded_commit.as_ref().unwrap(),
+                    None,
+                )
+                .unwrap()
+                {
+                    DecodedSessionCommit::V2(commit) => commit.body,
+                    DecodedSessionCommit::V1(_) => panic!("expected an ESC2 head"),
+                }
+            }
+
+            fn closed_slabs(cloud: &Fixture) -> usize {
+                let history = head(cloud).history;
+                let mut count = 0;
+                for reference in history
+                    .closed_super_indexes
+                    .iter()
+                    .chain(history.open_super_index.iter())
+                {
+                    for leaf in session::state::read_index(
+                        &cloud.server.target,
+                        &cloud.ks,
+                        reference,
+                        SessionIndexLevel::Super,
+                    )
+                    .unwrap()
+                    .entries
+                    {
+                        count += session::state::read_index(
+                            &cloud.server.target,
+                            &cloud.ks,
+                            &leaf.obj,
+                            SessionIndexLevel::Leaf,
+                        )
+                        .unwrap()
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.kind == SessionIndexChildKind::Slab)
+                        .count();
+                    }
+                }
+                count
+            }
+
+            /// Declare a checkpoint starting after `records` records and request
+            /// that floor.
+            fn trim(f: &Fixture, records: usize) -> u64 {
+                let floor = (records * RECORD) as u64;
+                f.store()
+                    .declare_session_checkpoint(SESSION, STREAM, floor, floor + RECORD as u64, 3)
+                    .unwrap();
+                f.store()
+                    .request_session_trim(SESSION, STREAM, floor, 3)
+                    .unwrap();
+                floor
+            }
+
+            fn cas_requests(cloud: &Fixture) -> Vec<serde_json::Value> {
+                cloud
+                    .server
+                    .remote
+                    .lock()
+                    .unwrap()
+                    .requests
+                    .iter()
+                    .filter_map(|(_, _, body)| {
+                        serde_json::from_slice::<serde_json::Value>(body).ok()
+                    })
+                    .filter(|value| value["operation"] == "token_head_cas")
+                    .collect()
+            }
+
+            fn set_lease(f: &Fixture, state: LeaseState) {
+                let mut row = f.store().get_lease_state(SESSION).unwrap().unwrap();
+                row.state = state;
+                f.store().put_lease_state(&row).unwrap();
+            }
+
+            fn refusal<T: std::fmt::Debug>(result: Result<T, EngramStoreError>) -> &'static str {
+                match result {
+                    Err(EngramStoreError::Conflict(conflict)) => conflict.reason,
+                    other => panic!("expected a store refusal, got {other:?}"),
+                }
+            }
+
+            fn committed_floor(f: &Fixture) -> u64 {
+                f.store()
+                    .session_confirmed_state(SESSION)
+                    .unwrap()
+                    .unwrap()
+                    .streams[0]
+                    .floor
+            }
+
+            fn crash_idle(f: &Fixture, point: &'static str) {
+                WRITER_FOLD_CRASH.with(|crash| crash.set(Some(point)));
+                assert!(
+                    f.drive(false).is_err(),
+                    "crash point {point} was not reached"
+                );
+                WRITER_FOLD_CRASH.with(|crash| crash.set(None));
+            }
+
+            fn cut_item(f: &Fixture, end_offset: u64) -> engram_core::cut::CutItem {
+                engram_core::cut::CutItem {
+                    session_ref: SESSION,
+                    stream: STREAM.into(),
+                    end_offset,
+                    digest: f
+                        .store()
+                        .session_stream_digest(SESSION, STREAM, end_offset)
+                        .unwrap()
+                        .unwrap()
+                        .digest,
+                }
+            }
+
+            /// Run takeover import of the cloud head into `to`'s store while its
+            /// lease is in TakeoverVerify, then mark the lease active as the
+            /// verified takeover does.
+            fn takeover(cloud: &Fixture, to: &Fixture) -> Result<(), (String, String)> {
+                set_lease(to, LeaseState::TakeoverVerify);
+                let cache = session_door::read_cache(&to.state, &to.ks, SESSION)?;
+                let (blob, token) =
+                    read_current_session_token(&cloud.server.target, &to.ks, SESSION)
+                        .unwrap()
+                        .unwrap();
+                let imported = import_verified_session_head(
+                    to.store(),
+                    &cloud.server.target,
+                    &to.ks,
+                    SESSION,
+                    &blob,
+                    &token,
+                    &cache,
+                );
+                set_lease(to, LeaseState::Active);
+                imported
+            }
+
+            #[test]
+            fn retention_writer_plane_two_writes_esc1_and_refuses_trim() {
+                let _kdf_slot = crate::test_support::kdf();
+                let f = Fixture::new();
+                small_folds();
+                history(&f, 0, 3);
+                assert!(matches!(
+                    session::state::read_authenticated_commit(
+                        &f.server.target,
+                        &f.ks,
+                        token(&f).body.folded_commit.as_ref().unwrap(),
+                        None,
+                    )
+                    .unwrap(),
+                    DecodedSessionCommit::V1(_)
+                ));
+                assert!(f
+                    .store()
+                    .session_confirmed_state(SESSION)
+                    .unwrap()
+                    .is_none());
+                assert_eq!(
+                    refusal(
+                        f.store()
+                            .declare_session_checkpoint(SESSION, STREAM, 40, 80, 2)
+                    ),
+                    "plane_version_unsupported"
+                );
+                assert_eq!(
+                    refusal(f.store().request_session_trim(SESSION, STREAM, 40, 2)),
+                    "plane_version_unsupported"
+                );
+                let sent = cas_requests(&f).len();
+                f.drive(false).unwrap();
+                assert_eq!(cas_requests(&f).len(), sent, "no compaction below plane 3");
+            }
+
+            #[test]
+            fn retention_writer_idle_pass_compacts_counts_barrier_and_prunes_after_settlement() {
+                let _kdf_slot = crate::test_support::kdf();
+                let f = Fixture::new();
+                plane3(&f);
+                small_folds();
+                history(&f, 0, 12);
+                assert!(head(&f).reservations.is_empty());
+                let floor = trim(&f, 6);
+                let slabs = closed_slabs(&f);
+                let sent = cas_requests(&f).len();
+                f.drive(false).unwrap();
+                assert_eq!(cas_requests(&f).len(), sent + 1, "one compaction CAS");
+                assert!(f
+                    .store()
+                    .pending_writer_fold_plan(SESSION)
+                    .unwrap()
+                    .is_none());
+                assert!(
+                    f.server
+                        .remote
+                        .lock()
+                        .unwrap()
+                        .current
+                        .as_ref()
+                        .unwrap()
+                        .fold_marker
+                        .is_none(),
+                    "a compaction CAS carries no fold marker"
+                );
+                assert_eq!(head(&f).streams[0].floor, floor);
+                assert_eq!(committed_floor(&f), floor);
+                assert!(
+                    closed_slabs(&f) < slabs,
+                    "slabs below the floor are dropped"
+                );
+                // The pass's own barrier plus one for the completed compaction:
+                // completion must not reset the count that makes a fold due.
+                assert_eq!(
+                    f.store()
+                        .writer_fold_state(SESSION)
+                        .unwrap()
+                        .unwrap()
+                        .barrier_count,
+                    2,
+                    "compaction completion counts toward the next ordinary fold"
+                );
+                let mut visited = Vec::new();
+                session::state::visit_records(
+                    &f.server.target,
+                    &f.ks,
+                    &token(&f).body,
+                    None,
+                    |seq, record| {
+                        visited.push((seq, record.offset));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    visited,
+                    (6..12)
+                        .map(|at| (at as u64 + 1, (at * RECORD) as u64))
+                        .collect::<Vec<_>>()
+                );
+                // Finish the sweep, then let the next pass attest the settled
+                // head: the writer itself prunes local rows below the floor.
+                for _ in 0..10 {
+                    if f.store().compaction_cursor(SESSION).unwrap().is_none() {
+                        break;
+                    }
+                    f.drive(false).unwrap();
+                }
+                assert_eq!(f.store().compaction_cursor(SESSION).unwrap(), None);
+                f.drive(false).unwrap();
+                assert_eq!(
+                    f.store()
+                        .prune_session_below_floors(SESSION, u64::MAX)
+                        .unwrap(),
+                    0,
+                    "the writer pruned below the floor after settlement and attestation"
+                );
+                // An ordinary fold still lands after compaction.
+                f.append(&payload(12));
+                f.drive(true).unwrap();
+                assert!(f
+                    .server
+                    .remote
+                    .lock()
+                    .unwrap()
+                    .current
+                    .as_ref()
+                    .unwrap()
+                    .fold_marker
+                    .is_some());
+                assert_eq!(
+                    f.replay().last().map(|record| record.bytes.clone()),
+                    Some(payload(12))
+                );
+            }
+
+            #[test]
+            fn retention_writer_compaction_before_settlement_keeps_local_rows_and_root_rebuild() {
+                let _kdf_slot = crate::test_support::kdf();
+                let f = Fixture::new();
+                plane3(&f);
+                small_folds();
+                history(&f, 0, 12);
+                let floor = trim(&f, 6);
+                let held = f.store().session_wal_held_range(SESSION).unwrap();
+                f.server.remote.lock().unwrap().auto_settle = false;
+                crash_idle(&f, "after_cas");
+                assert_eq!(f.pending().kind, WriterFoldKind::Compaction);
+                assert!(f
+                    .store()
+                    .session_stream_digest(SESSION, STREAM, RECORD as u64)
+                    .unwrap()
+                    .is_some());
+                reconcile_pending_fold(f.store(), &f.server.target, &f.ks, SESSION).unwrap();
+                assert!(f
+                    .store()
+                    .pending_writer_fold_plan(SESSION)
+                    .unwrap()
+                    .is_none());
+                assert_eq!(committed_floor(&f), floor);
+                assert_eq!(f.store().session_wal_held_range(SESSION).unwrap(), held);
+                // A writer pass before settlement prunes nothing.
+                f.drive(false).unwrap();
+                assert_eq!(f.store().session_wal_held_range(SESSION).unwrap(), held);
+                prepare_session_root_rebuild(f.store(), &f.server.target, &f.ks, SESSION).unwrap();
+                assert_eq!(f.store().session_wal_held_range(SESSION).unwrap(), held);
+                // Stand in for the attestation the writer would make once the
+                // head settles: rows below the floor are still there to prune.
+                let head_token = token(&f);
+                f.store()
+                    .put_session_root(&engram_store::SessionRootRow {
+                        session_ref: SESSION,
+                        token_seq: head_token.body.token_seq,
+                        last_verified_token_hash: head_token.body.plaintext_hash().unwrap(),
+                    })
+                    .unwrap();
+                assert!(
+                    f.store()
+                        .prune_session_below_floors(SESSION, u64::MAX)
+                        .unwrap()
+                        > 0,
+                    "index rows below the floor stay until the head settles"
+                );
+            }
+
+            #[test]
+            fn retention_writer_header_interval_gates_planning_and_its_refusal_discards() {
+                let _kdf_slot = crate::test_support::kdf();
+                let limit = engram_core::cloud::token::HEADER_INTERVAL_LIMIT;
+                let pad = |f: &Fixture, len: usize| {
+                    let mut remote = f.server.remote.lock().unwrap();
+                    let first = remote.interval[0].clone();
+                    remote.interval.resize(len, first);
+                };
+                let f = Fixture::new();
+                plane3(&f);
+                small_folds();
+                history(&f, 0, 8);
+                let floor = trim(&f, 4);
+                pad(&f, limit);
+                let sent = cas_requests(&f).len();
+                f.drive(false).unwrap();
+                assert_eq!(cas_requests(&f).len(), sent, "no compaction at the limit");
+                assert!(f
+                    .store()
+                    .pending_writer_fold_plan(SESSION)
+                    .unwrap()
+                    .is_none());
+                assert_eq!(committed_floor(&f), 0);
+                pad(&f, limit - 1);
+                f.drive(false).unwrap();
+                assert_eq!(committed_floor(&f), floor);
+                f.append(&payload(8));
+                f.drive(true).unwrap();
+                assert!(f
+                    .server
+                    .remote
+                    .lock()
+                    .unwrap()
+                    .current
+                    .as_ref()
+                    .unwrap()
+                    .fold_marker
+                    .is_some());
+
+                // A resumed request the Session DO refuses for the interval can
+                // never land, so it is discarded even though it was sent.
+                let g = Fixture::new();
+                plane3(&g);
+                history(&g, 0, 8);
+                trim(&g, 4);
+                g.server.remote.lock().unwrap().refuse_cas = Some("header_interval_requires_fold");
+                let before = token(&g).body.token_seq;
+                let sent = cas_requests(&g).len();
+                g.drive(false).unwrap();
+                assert_eq!(cas_requests(&g).len(), sent + 1);
+                assert!(g
+                    .store()
+                    .pending_writer_fold_plan(SESSION)
+                    .unwrap()
+                    .is_none());
+                assert!(read_fold_journal(g.store(), SESSION)
+                    .unwrap()
+                    .publications
+                    .is_empty());
+                assert_eq!(committed_floor(&g), 0);
+                assert_eq!(token(&g).body.token_seq, before);
+            }
+
+            #[test]
+            fn retention_writer_cas_sent_fences_a_delayed_compaction() {
+                let _kdf_slot = crate::test_support::kdf();
+                let mut f = Fixture::new();
+                plane3(&f);
+                small_folds();
+                history(&f, 0, 8);
+                let first = trim(&f, 4);
+                // Sent with its reply lost: the plan stays and fences seal.
+                f.server.remote.lock().unwrap().delay_cas = true;
+                assert!(f.drive(false).is_err());
+                let plan = f.pending();
+                assert_eq!(plan.kind, WriterFoldKind::Compaction);
+                assert!(f.store().writer_fold_cas_sent(SESSION).unwrap());
+                let sent = cas_requests(&f).len();
+                let engram_store::CutOutcome::Refused { code, .. } = f
+                    .store()
+                    .seal_session_cut([0x41; 16], &[cut_item(&f, 8 * RECORD as u64)], [2; 16])
+                    .unwrap()
+                else {
+                    panic!("seal must be refused while a compaction plan exists");
+                };
+                assert_eq!(code, "cut_trim_in_flight");
+                // The re-check now fails, but the lease is still held in the
+                // cloud: the sent request is neither resent nor discarded.
+                set_lease(&f, LeaseState::Uncertain);
+                let _ = f.drive(false);
+                assert_eq!(f.pending(), plan, "a possibly in-flight request is kept");
+                assert_eq!(cas_requests(&f).len(), sent, "and not resent");
+                {
+                    let mut remote = f.server.remote.lock().unwrap();
+                    let delayed = remote.delayed.take().unwrap();
+                    remote.install(delayed);
+                }
+                let _ = f.drive(false);
+                assert!(f
+                    .store()
+                    .pending_writer_fold_plan(SESSION)
+                    .unwrap()
+                    .is_none());
+                assert_eq!(committed_floor(&f), first);
+
+                // Never sent: the same re-check failure discards plan and journal.
+                set_lease(&f, LeaseState::Active);
+                let second = trim(&f, 6);
+                crash_idle(&f, "after_compaction_plan");
+                let unsent = f.pending();
+                assert!(!f.store().writer_fold_cas_sent(SESSION).unwrap());
+                set_lease(&f, LeaseState::Uncertain);
+                let _ = f.drive(false);
+                assert!(f
+                    .store()
+                    .pending_writer_fold_plan(SESSION)
+                    .unwrap()
+                    .is_none());
+                assert!(!read_fold_journal(f.store(), SESSION)
+                    .unwrap()
+                    .publications
+                    .iter()
+                    .any(|p| p.plan.token_header_hash == unsent.token_header_hash));
+                assert_eq!(cas_requests(&f).len(), sent);
+
+                // A restart after cas_sent is durable but before any transport
+                // call resends exactly the saved request.
+                set_lease(&f, LeaseState::Active);
+                crash_idle(&f, "after_cas_sent");
+                assert!(f.store().writer_fold_cas_sent(SESSION).unwrap());
+                assert_eq!(cas_requests(&f).len(), sent);
+                let saved = f.pending();
+                let payload = read_fold_journal(f.store(), SESSION)
+                    .unwrap()
+                    .publications
+                    .into_iter()
+                    .find(|p| p.plan == saved)
+                    .unwrap()
+                    .cas_payload;
+                f.restart();
+                f.drive(false).unwrap();
+                let requests = cas_requests(&f);
+                assert_eq!(requests.len(), sent + 1);
+                assert_eq!(
+                    serde_json::from_value::<Vec<u8>>(
+                        requests.last().unwrap()["outbox_payload"].clone()
+                    )
+                    .unwrap(),
+                    payload
+                );
+                assert!(f
+                    .store()
+                    .pending_writer_fold_plan(SESSION)
+                    .unwrap()
+                    .is_none());
+                assert_eq!(committed_floor(&f), second);
+            }
+
+            #[test]
+            fn retention_takeover_imports_original_sequences_and_finishes_the_sweep() {
+                let _kdf_slot = crate::test_support::kdf();
+                let a = Fixture::new();
+                plane3(&a);
+                small_folds();
+                history(&a, 0, 16);
+                let floor = trim(&a, 8);
+                a.drive(false).unwrap();
+                assert_eq!(committed_floor(&a), floor);
+                assert!(
+                    a.store().compaction_cursor(SESSION).unwrap().is_some(),
+                    "the floor spans more than one compaction step"
+                );
+                let after_first_step = closed_slabs(&a);
+
+                // A fresh device takes over mid-sweep.
+                let b = Fixture::new();
+                takeover(&a, &b).unwrap();
+                assert_eq!(committed_floor(&b), floor);
+                assert_eq!(b.store().compaction_cursor(SESSION).unwrap(), Some(1));
+                let cloud = token(&a);
+                let mut first_seq = None;
+                session::state::visit_records(
+                    &a.server.target,
+                    &a.ks,
+                    &cloud.body,
+                    None,
+                    |seq, record| {
+                        first_seq.get_or_insert(seq);
+                        assert_eq!(
+                            b.store().read_held_session_wal(SESSION, seq).unwrap(),
+                            Some(session::records::encode(&record).unwrap()),
+                            "each record is held at its cloud sequence"
+                        );
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(first_seq, Some(9));
+                assert_eq!(
+                    b.store().session_wal_held_range(SESSION).unwrap(),
+                    Some((9, 16))
+                );
+                assert_eq!(
+                    b.store()
+                        .session_stream_digest(SESSION, STREAM, floor)
+                        .unwrap()
+                        .unwrap()
+                        .digest,
+                    sha(&prefix(8)),
+                    "the floor digest finishes the signed midstate"
+                );
+                assert_eq!(
+                    b.store()
+                        .session_stream_digest(SESSION, STREAM, 16 * RECORD as u64)
+                        .unwrap()
+                        .unwrap()
+                        .digest,
+                    sha(&prefix(16)),
+                    "the retained suffix chains from the floor row"
+                );
+                assert_eq!(
+                    b.store()
+                        .session_stream_covered_offset(SESSION, STREAM, cloud.body.last_seq)
+                        .unwrap(),
+                    Some(16 * RECORD as u64)
+                );
+
+                // B finishes the sweep with no trim request or checkpoint.
+                for _ in 0..10 {
+                    if b.store().compaction_cursor(SESSION).unwrap().is_none() {
+                        break;
+                    }
+                    drive_on(&b, &a, false).unwrap();
+                }
+                assert_eq!(b.store().compaction_cursor(SESSION).unwrap(), None);
+                assert!(closed_slabs(&a) < after_first_step);
+                assert!(matches!(
+                    b.store()
+                        .seal_session_cut([0x42; 16], &[cut_item(&b, 16 * RECORD as u64)], [2; 16])
+                        .unwrap(),
+                    engram_store::CutOutcome::Row(_)
+                ));
+                assert!(
+                    b.store()
+                        .session_stream_digest(SESSION, STREAM, 4 * RECORD as u64)
+                        .unwrap()
+                        .is_none(),
+                    "no seal can name an end below the floor"
+                );
+
+                // The original holder returns: its own rows below and at the
+                // floor are ignored and its suffix chains from the floor row.
+                takeover(&a, &a).unwrap();
+                assert_eq!(
+                    a.store()
+                        .session_stream_digest(SESSION, STREAM, floor)
+                        .unwrap()
+                        .unwrap()
+                        .seq,
+                    0,
+                    "the signed floor row answers at the floor"
+                );
+                assert_eq!(
+                    a.store()
+                        .session_stream_digest(SESSION, STREAM, 16 * RECORD as u64)
+                        .unwrap()
+                        .unwrap()
+                        .digest,
+                    sha(&prefix(16))
+                );
+            }
+
+            #[test]
+            fn retention_takeover_mirror_reservations_refuse_trim_until_release_and_survive_move_back(
+            ) {
+                let _kdf_slot = crate::test_support::kdf();
+                let a = Fixture::new();
+                small_folds();
+                history(&a, 0, 2);
+                let end = 2 * RECORD as u64;
+                // Twenty moves finished at plane 2: sealed, published, handed
+                // off and accepted back. Then one cut is sealed and left pending.
+                for n in 0..20u8 {
+                    let id = [0x50 + n; 16];
+                    let item = cut_item(&a, end);
+                    assert!(matches!(
+                        a.store()
+                            .seal_session_cut(id, &[item.clone()], [2; 16])
+                            .unwrap(),
+                        engram_store::CutOutcome::Row(_)
+                    ));
+                    a.store()
+                        .resolve_session_cut(id, engram_store::CutState::Published, None)
+                        .unwrap();
+                    a.store().start_cut_handoff(id).unwrap();
+                    a.store().accept_cut_containers(&[item]).unwrap();
+                }
+                let pending = [0x7A; 16];
+                assert!(matches!(
+                    a.store()
+                        .seal_session_cut(pending, &[cut_item(&a, end)], [2; 16])
+                        .unwrap(),
+                    engram_store::CutOutcome::Row(_)
+                ));
+                plane3(&a);
+                a.drive(true).unwrap();
+                assert_eq!(
+                    head(&a)
+                        .reservations
+                        .iter()
+                        .map(|r| r.cut_id)
+                        .collect::<Vec<_>>(),
+                    vec![pending],
+                    "the first ESC2 commit lists only the pending cut"
+                );
+
+                // B takes over and refuses trim from its local mirror alone.
+                let b = Fixture::new();
+                takeover(&a, &b).unwrap();
+                b.store()
+                    .declare_session_checkpoint(SESSION, STREAM, RECORD as u64, end, 3)
+                    .unwrap();
+                assert_eq!(
+                    refusal(
+                        b.store()
+                            .request_session_trim(SESSION, STREAM, RECORD as u64, 3)
+                    ),
+                    "trim_cut_reserved"
+                );
+                // B holds no row for the cut but holds the active lease of a
+                // container whose confirmed commit lists it, so it releases it.
+                assert!(b.store().session_cut(pending).unwrap().is_none());
+                b.store()
+                    .record_session_cut_release(
+                        pending,
+                        engram_store::ReleasedCutOutcome::Aborted,
+                        3,
+                    )
+                    .unwrap();
+                b.store()
+                    .request_session_trim(SESSION, STREAM, RECORD as u64, 3)
+                    .unwrap();
+                drive_on(&b, &a, true).unwrap();
+                assert!(head(&a).reservations.is_empty());
+
+                // The session moves back to A: the omission from a commit its
+                // previous mirror listed releases A's own row.
+                takeover(&a, &a).unwrap();
+                assert!(a
+                    .store()
+                    .session_reserving_cuts(SESSION)
+                    .unwrap()
+                    .is_empty());
+                a.store()
+                    .declare_session_checkpoint(SESSION, STREAM, RECORD as u64, end, 3)
+                    .unwrap();
+                a.store()
+                    .request_session_trim(SESSION, STREAM, RECORD as u64, 3)
+                    .unwrap();
+                a.drive(true).unwrap();
+                assert!(head(&a).reservations.is_empty());
             }
         }
     }
