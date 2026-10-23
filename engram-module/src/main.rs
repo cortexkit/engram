@@ -33886,7 +33886,7 @@ mod tests {
                     let item = cut_item(&a, end);
                     assert!(matches!(
                         a.store()
-                            .seal_session_cut(id, &[item.clone()], [2; 16])
+                            .seal_session_cut(id, std::slice::from_ref(&item), [2; 16])
                             .unwrap(),
                         engram_store::CutOutcome::Row(_)
                     ));
