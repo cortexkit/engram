@@ -24,6 +24,8 @@ pub const METHODS: &[&str] = &[
     "session.read",
     "session.cover",
     "session.offsets",
+    "session.checkpoint",
+    "session.trim",
     "cut.seal",
     "cut.abort",
     "cut.handoff",
@@ -33,6 +35,169 @@ pub const METHODS: &[&str] = &[
     "cut.read",
 ];
 type Result<T> = std::result::Result<T, Value>;
+
+/// What a participant should do after a refusal from a retention method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalNext {
+    /// The condition can clear without the caller changing the request; send
+    /// it again later. The meaning says what clears it.
+    Retry,
+    /// Sending the same request again cannot succeed; fix the request or give
+    /// up on it.
+    Stop,
+    /// Retention is switched off on this cloud; treat the call as a no-op.
+    NoOp,
+}
+
+/// One refusal code a retention method can return.
+#[derive(Debug)]
+// `meaning` and `next` are documentation that tests check is complete; the
+// door itself sends only the code.
+#[allow(dead_code)]
+pub struct RetentionRefusal {
+    pub code: &'static str,
+    pub methods: &'static [&'static str],
+    pub meaning: &'static str,
+    pub next: RefusalNext,
+}
+
+const CHECKPOINT: &str = "session.checkpoint";
+const TRIM: &str = "session.trim";
+const RELEASE: &str = "cut.release";
+
+/// The complete set of refusal codes `session.checkpoint`, `session.trim` and
+/// `cut.release` can return, so a participant can classify each by code
+/// alone. A store refusal outside this list is reported as `unavailable`
+/// rather than leaking an undocumented code.
+///
+/// `cut.release` is served by the cut operations, not by this file; its rows
+/// record that method's contract so every retention code lives in one list.
+pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
+    RetentionRefusal {
+        code: "invalid_request",
+        methods: &[CHECKPOINT, TRIM, RELEASE],
+        meaning: "A parameter is missing, malformed or out of range; `detail.field` names it.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "caller_forbidden",
+        methods: &[CHECKPOINT, TRIM, RELEASE],
+        meaning: "The caller is not a daemon-attested module on an unscoped door binding \
+                  (cut.release additionally admits only Entorhinal).",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "stream_label_too_long",
+        methods: &[CHECKPOINT, TRIM],
+        meaning: "The caller's module ID makes a stream label longer than 64 bytes.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "unavailable",
+        methods: &[CHECKPOINT, TRIM, RELEASE],
+        meaning: "Local storage failed, or the cloud is unreachable and nothing local proves \
+                  the retention plane is enabled.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "plane_version_unsupported",
+        methods: &[CHECKPOINT, TRIM, RELEASE],
+        meaning: "The cloud plane version is below the one that enables retention; the \
+                  operator has not switched it on.",
+        next: RefusalNext::NoOp,
+    },
+    RetentionRefusal {
+        code: "checkpoint_invalid_offsets",
+        methods: &[CHECKPOINT],
+        meaning: "`start` is not a record start or `end` not a record end of the caller's \
+                  stream, `start >= end`, `end` is above the durable end, or `start` is below \
+                  the committed floor.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "checkpoint_unindexed",
+        methods: &[CHECKPOINT],
+        meaning: "No record index row (or signed floor) ends exactly at a nonzero `start`, so \
+                  the SHA-256 state there is unknown; declare a later checkpoint.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "trim_checkpoint_unknown",
+        methods: &[TRIM],
+        meaning: "`floor` is not the `start` of a checkpoint declared on this device; declare \
+                  it with session.checkpoint first (declarations do not move with the session).",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "trim_cut_reserved",
+        methods: &[TRIM],
+        meaning: "An unreleased cut names this container, whatever its end offset; clears \
+                  once the mover releases it with cut.release.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "trim_checkpoint_uncovered",
+        methods: &[TRIM],
+        meaning: "The checkpoint's `end` is above `cloudOffset`; clears once session.cover \
+                  reports a `cloudOffset` at or above it.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "cut_pending_handoff",
+        methods: &[TRIM],
+        meaning: "A published cut of this container awaits handoff; clears if the move is \
+                  abandoned.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "container_handed_off",
+        methods: &[TRIM],
+        meaning: "This device handed the container to another device; trim on the new holder.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "lease_not_active",
+        methods: &[TRIM, RELEASE],
+        meaning: "This device does not hold the session's lease as Active (for cut.release: \
+                  the confirmed commit lists the cut and this device holds no row for it); \
+                  clears once the lease is reacquired, or call the current holder.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "trim_unavailable_legacy",
+        methods: &[TRIM],
+        meaning: "The confirmed head does not carry this stream in a retention-aware commit; \
+                  can clear after a later fold, but a session whose history predates the \
+                  record index stays untrimmable.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "cut_release_unknown",
+        methods: &[RELEASE],
+        meaning: "This device neither holds the Active lease of a container whose confirmed \
+                  commit lists the cut, nor a row for it, nor a stored release of it.",
+        next: RefusalNext::Stop,
+    },
+];
+
+fn documented(method: &str, code: &str) -> bool {
+    RETENTION_REFUSALS
+        .iter()
+        .any(|r| r.code == code && r.methods.contains(&method))
+}
+
+/// Pass a store refusal through only when it is documented for `method`.
+fn retention_error(method: &str, error: engram_store::EngramStoreError) -> Value {
+    match &error {
+        engram_store::EngramStoreError::Conflict(conflict)
+            if documented(method, conflict.reason) =>
+        {
+            refusal(conflict.reason)
+        }
+        _ => storage(error),
+    }
+}
+
 fn refusal(code: &str) -> Value {
     json!({"error":code})
 }
@@ -44,6 +209,10 @@ fn route_error((code, message): (String, String)) -> Value {
 }
 fn number(params: &Value, name: &str) -> Result<u64> {
     params[name].as_u64().ok_or_else(|| invalid_field(name))
+}
+/// A stream offset the store can hold; SQLite integers are signed.
+fn stored_offset(params: &Value, name: &str) -> Result<u64> {
+    number(params, name).and_then(|v| i64::try_from(v).map(|_| v).map_err(|_| invalid_field(name)))
 }
 
 pub fn stream(principal: Option<&Principal>, scoped: bool) -> Result<String> {
@@ -116,6 +285,105 @@ fn offsets(state: &EngramState, session_ref: [u8; 16], stream: &str) -> Result<V
         .map_err(storage)?
         .unwrap_or(0);
     Ok(json!({"durableOffset":end,"cloudOffset":cloud}))
+}
+
+#[cfg(test)]
+type TestCloud = Box<
+    dyn Fn() -> (
+        crate::cloud::CloudTarget,
+        crate::keystore::Keystore,
+        Option<engram_core::cloud::token::TokenBody>,
+    ),
+>;
+#[cfg(test)]
+thread_local! {
+    /// Stands in for the enrolled cloud in unit tests: the target to probe and
+    /// read objects from, the keys, and the current head token (`None` for a
+    /// session with no cloud head).
+    static TEST_CLOUD: std::cell::RefCell<Option<TestCloud>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The cloud target this device would probe, or `None` when no cloud is
+/// configured.
+fn plane_target(state: &EngramState) -> Option<crate::cloud::CloudTarget> {
+    #[cfg(test)]
+    if let Some(target) = TEST_CLOUD.with(|c| c.borrow().as_ref().map(|c| c().0)) {
+        return Some(target);
+    }
+    let ks = state.enrollment()?;
+    crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+}
+
+/// The cloud plane version that gates `session.checkpoint` and `session.trim`.
+///
+/// The Worker's answer decides whenever it gives one. When it cannot be asked
+/// (no cloud configured, or unreachable), a local confirmed-state mirror
+/// stands in: that mirror holds a retention-aware commit, which can only have
+/// been written after the operator raised the plane, and the plane is never
+/// lowered. This keeps trim refusals answerable offline from local state.
+/// Without either, the version is unknown and the call is retryable.
+fn retention_plane(
+    state: &EngramState,
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+) -> Result<u64> {
+    let version = match plane_target(state).map(|t| t.ensure_cloud_plane_version()) {
+        Some(Ok(version)) => version,
+        Some(Err(crate::cloud::CloudError::CloudPlaneVersionMismatch { found })) => {
+            found.unwrap_or(0)
+        }
+        _ if store
+            .session_confirmed_state(session_ref)
+            .map_err(storage)?
+            .is_some() =>
+        {
+            engram_core::session_plane::SESSION_RETENTION_PLANE_VERSION
+        }
+        _ => return Err(refusal("unavailable")),
+    };
+    engram_core::session_plane::require_session_retention_plane(version).map_err(refusal)?;
+    Ok(version)
+}
+
+/// Declare that the caller's own stream rebuilds from `start`, through at
+/// least `end`. The row stays on this device; a new holder needs its own.
+fn checkpoint(
+    state: &EngramState,
+    session_ref: [u8; 16],
+    stream: &str,
+    params: &Value,
+) -> Result<Value> {
+    let start = stored_offset(params, "start")?;
+    let end = stored_offset(params, "end")?;
+    let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+    let plane = retention_plane(state, store, session_ref)?;
+    store
+        .declare_session_checkpoint(session_ref, stream, start, end, plane)
+        .map_err(|e| retention_error(CHECKPOINT, e))?;
+    // A repeated declaration at the same start keeps the larger end.
+    let end = store
+        .session_checkpoint_end(session_ref, stream, start)
+        .map_err(storage)?
+        .unwrap_or(end);
+    Ok(json!({"start":start,"end":end}))
+}
+
+/// Ask for the caller's stream to be trimmed below `floor`. The store checks
+/// every condition again in the transaction that records the request, from
+/// the local confirmed-state mirror only, so this answers offline. The reply
+/// separates the floor requested so far from the floor a signed commit holds.
+fn trim(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value) -> Result<Value> {
+    let floor = stored_offset(params, "floor")?;
+    let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+    let plane = retention_plane(state, store, session_ref)?;
+    let status = store
+        .request_session_trim(session_ref, stream, floor, plane)
+        .map_err(|e| retention_error(TRIM, e))?;
+    Ok(json!({
+        "requestedFloor": status.requested_floor,
+        "committedFloor": status.committed_floor,
+    }))
 }
 
 /// Acquire or resume `Inactive`, `LocalOnly` and `AcquireAmbiguous` leases;
@@ -331,6 +599,8 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
             offsets(state, session_ref, stream)
         }
         "session.read" => read(state, session_ref, stream, params),
+        "session.checkpoint" => checkpoint(state, session_ref, stream, params),
+        "session.trim" => trim(state, session_ref, stream, params),
         _ => Err(unknown_method(SERVICE_ID, method)),
     }
 }
@@ -398,7 +668,7 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     if limit > MAX_CALL_BYTES {
         return Err(json!({"error":"record_too_large","cap":MAX_CALL_BYTES}));
     }
-    let cut_end = if let Some(id) = params.get("cutId") {
+    let cut = if let Some(id) = params.get("cutId") {
         let id = id
             .as_str()
             .and_then(engram_core::wire_hex::decode)
@@ -413,12 +683,124 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
             .iter()
             .find(|i| i.session_ref == session_ref && i.stream == stream)
             .ok_or_else(|| refusal("cut_item_missing"))?;
-        Some((item.end_offset, item.digest))
+        Some(CutBound {
+            end: item.end_offset,
+            digest: item.digest,
+        })
     } else {
         None
     };
-    let cut_digest = cut_end.map(|(_, digest)| digest);
-    let cut_end = cut_end.map(|(end, _)| end);
+    read_range(state, session_ref, stream, from, limit, cut)
+}
+
+/// A cut-bound read's sealed stream end and the SHA-256 over `[0, end)` its
+/// verified manifest names.
+#[derive(Clone, Copy)]
+struct CutBound {
+    end: u64,
+    digest: [u8; 32],
+}
+
+/// A stream's committed floor and the SHA-256 state after its bytes
+/// `[0, floor)`. Bytes below the floor may no longer exist anywhere.
+struct Floor {
+    offset: u64,
+    prefix: engram_core::session_index::RunningSha256,
+}
+
+impl Floor {
+    fn zero() -> Self {
+        Self {
+            offset: 0,
+            prefix: engram_core::session_index::RunningSha256::new(),
+        }
+    }
+
+    fn of(streams: &[engram_core::commit::SessionStream], stream: &str) -> Result<Self> {
+        let Some(signed) = streams.iter().find(|s| s.label == stream) else {
+            return Ok(Self::zero());
+        };
+        let prefix = engram_core::session_index::RunningSha256::from_parts(
+            signed.sha_chaining,
+            &signed.sha_tail,
+            signed.floor,
+        )
+        .ok_or_else(|| storage("signed stream floor state is inconsistent"))?;
+        Ok(Self {
+            offset: signed.floor,
+            prefix,
+        })
+    }
+
+    fn refuse_below(&self, from: u64) -> Result<()> {
+        if from < self.offset {
+            return Err(json!({"error":"below_floor","floor":self.offset}));
+        }
+        Ok(())
+    }
+}
+
+/// The floor this device's confirmed-state mirror records for `stream`; zero
+/// when the device has no mirror or the mirror does not list the stream.
+fn mirror_floor(
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+    stream: &str,
+) -> Result<Floor> {
+    match store
+        .session_confirmed_state(session_ref)
+        .map_err(storage)?
+    {
+        Some(mirror) => Floor::of(&mirror.streams, stream),
+        None => Ok(Floor::zero()),
+    }
+}
+
+/// Where a cloud read fetches from, with which keys, and the head it reads.
+struct CloudHead {
+    target: crate::cloud::CloudTarget,
+    ks: crate::keystore::Keystore,
+    cache: Option<session::read_cache::ReadCache>,
+    body: engram_core::cloud::token::TokenBody,
+}
+
+/// The session's current cloud head, or `None` when it has none.
+fn cloud_head(state: &EngramState, session_ref: [u8; 16]) -> Result<Option<CloudHead>> {
+    #[cfg(test)]
+    if let Some((target, ks, body)) = TEST_CLOUD.with(|c| c.borrow().as_ref().map(|c| c())) {
+        return Ok(body.map(|body| CloudHead {
+            target,
+            ks,
+            cache: None,
+            body,
+        }));
+    }
+    let ks = state
+        .enrollment()
+        .ok_or_else(|| refusal("lease_unavailable"))?;
+    let target = crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+        .ok_or_else(|| refusal("lease_unavailable"))?;
+    let cache = read_cache(state, &ks, session_ref).map_err(route_error)?;
+    let token = crate::read_current_session_token_cached(&target, &ks, session_ref, Some(&cache))
+        .map_err(storage)?;
+    Ok(token.map(|(_, token)| CloudHead {
+        target,
+        ks,
+        cache: Some(cache),
+        body: token.body,
+    }))
+}
+
+fn read_range(
+    state: &EngramState,
+    session_ref: [u8; 16],
+    stream: &str,
+    from: u64,
+    limit: usize,
+    cut: Option<CutBound>,
+) -> Result<Value> {
+    let cut_digest = cut.map(|c| c.digest);
+    let cut_end = cut.map(|c| c.end);
     if let Some(end) = cut_end {
         if from > end {
             return Err(json!({"error":"offset_out_of_range","streamEnd":end}));
@@ -426,6 +808,11 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     }
     let limit = cut_end.map_or(limit, |end| limit.min(end.saturating_sub(from) as usize));
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+    // Bytes below the committed floor are refused even when this device still
+    // holds them. A local read takes the floor from the confirmed-state
+    // mirror; a cloud read below replaces it with the floor its commit signs.
+    let mut floor = mirror_floor(store, session_ref, stream)?;
+    floor.refuse_below(from)?;
     let mut end = store
         .session_stream_offsets(session_ref)
         .map_err(storage)?
@@ -463,23 +850,41 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
         || (local_end == 0 && end == 0)
         || (from > end && state.enrollment().is_some())
     {
-        let ks = state
-            .enrollment()
-            .ok_or_else(|| refusal("lease_unavailable"))?;
-        let target = crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
-            .ok_or_else(|| refusal("lease_unavailable"))?;
-        let cache = read_cache(state, &ks, session_ref).map_err(route_error)?;
-        if let Some((_, token)) =
-            crate::read_current_session_token_cached(&target, &ks, session_ref, Some(&cache))
-                .map_err(storage)?
-        {
+        if let Some(head) = cloud_head(state, session_ref)? {
+            // The floor check, the replay and the prefix hash all use this one
+            // commit: `visit_records` reads the same reference again, and
+            // authenticating it against the token's commit hash makes it the
+            // same snapshot.
+            let commit = head
+                .body
+                .folded_commit
+                .as_ref()
+                .map(|reference| {
+                    session::state::read_authenticated_commit(
+                        &head.target,
+                        &head.ks,
+                        reference,
+                        head.cache.as_ref(),
+                    )
+                })
+                .transpose()
+                .map_err(storage)?;
+            floor = match &commit {
+                Some(engram_core::commit::DecodedSessionCommit::V2(signed)) => {
+                    Floor::of(&signed.body.streams, stream)?
+                }
+                _ => Floor::zero(),
+            };
+            floor.refuse_below(from)?;
             let mut cloud_bytes = Vec::new();
-            let mut prefix = engram_core::session_index::RunningSha256::new();
+            // Replay withholds records below the floor, so the prefix hash
+            // resumes from the signed state at the floor instead of offset 0.
+            let mut prefix = floor.prefix.clone();
             let ends = session::state::visit_records(
-                &target,
-                &ks,
-                &token.body,
-                Some(&cache),
+                &head.target,
+                &head.ks,
+                &head.body,
+                head.cache.as_ref(),
                 |_, record| {
                     if let Some(bound) = cut_end {
                         if record.stream == stream && record.offset < bound {
@@ -529,9 +934,16 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     }
     let mut reply = json!({"bytes":crate::hex_bytes(&bytes),"fromOffset":from,"endOffset":from+bytes.len() as u64,"streamEnd":end});
     // A cut-bound read also carries the stream's sealed SHA-256 over
-    // [0, streamEnd), so an importer can check what it read against it.
+    // [0, streamEnd), so an importer can check what it read against it. The
+    // floor and the SHA-256 state after [0, floor) let an importer that
+    // reads only from the floor still finish that digest.
     if let Some(digest) = cut_digest {
         reply["digest"] = json!(crate::hex_bytes(&digest));
+        reply["floor"] = json!(floor.offset);
+        reply["midstate"] = json!({
+            "chaining": crate::hex_bytes(&floor.prefix.chaining_value()),
+            "tail": crate::hex_bytes(floor.prefix.tail()),
+        });
     }
     Ok(reply)
 }
@@ -719,6 +1131,9 @@ mod tests {
         assert_eq!(reply["bytes"].as_str().unwrap().len(), MAX_CALL_BYTES * 2);
         // Include the optional cut digest and maximum-width numeric fields.
         reply["digest"] = json!("f".repeat(64));
+        reply["floor"] = json!(u64::MAX);
+        // A SHA-256 tail is shorter than one 64-byte block.
+        reply["midstate"] = json!({"chaining":"f".repeat(64),"tail":"f".repeat(126)});
         for field in ["fromOffset", "endOffset", "streamEnd"] {
             reply[field] = json!(u64::MAX);
         }
@@ -1145,5 +1560,563 @@ mod tests {
         let reply = rx.recv().await.unwrap();
         let error: subc_protocol::ErrorBody = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(error.code, "caller_forbidden");
+    }
+
+    // Fixtures for the retention methods and for reads after a trim.
+
+    const S: &str = "reserved:mc";
+    const T: &str = "reserved:broca";
+
+    fn lease(state: &EngramState, id: [u8; 16], lease: LeaseState) {
+        let store = state.store.as_ref().unwrap();
+        let mut row = store.get_lease_state(id).unwrap().unwrap();
+        row.state = lease;
+        store.put_lease_state(&row).unwrap();
+    }
+
+    fn admit(state: &EngramState, id: [u8; 16], stream: &str, from: u64, bytes: &[u8]) {
+        execute(state, stream, "session.admit", &params(id, from, bytes)).unwrap();
+    }
+
+    fn signed_stream(label: &str, prefix: &[u8], end: u64) -> engram_core::commit::SessionStream {
+        let mut hash = engram_core::session_index::RunningSha256::new();
+        hash.update(prefix);
+        engram_core::commit::SessionStream {
+            label: label.into(),
+            floor: prefix.len() as u64,
+            sha_chaining: hash.chaining_value(),
+            sha_tail: hash.tail().to_vec(),
+            end,
+        }
+    }
+
+    /// Write the confirmed-state mirror the way a takeover does.
+    fn mirror(
+        state: &EngramState,
+        id: [u8; 16],
+        last_seq: u64,
+        streams: Vec<engram_core::commit::SessionStream>,
+    ) {
+        lease(state, id, LeaseState::TakeoverVerify);
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .put_takeover_confirmed_state(
+                id,
+                &engram_store::SessionConfirmedState {
+                    last_seq,
+                    streams,
+                    reservations: vec![],
+                },
+            )
+            .unwrap();
+        lease(state, id, LeaseState::Active);
+    }
+
+    /// Clears the stand-in cloud when a test ends, even on panic.
+    struct CloudGuard;
+    impl Drop for CloudGuard {
+        fn drop(&mut self) {
+            TEST_CLOUD.with(|c| c.borrow_mut().take());
+        }
+    }
+
+    /// Answer cloud probes and reads from `server`, with `body` as the head.
+    fn use_cloud(
+        server: &crate::cloud::fold_test_server::Server,
+        body: Option<engram_core::cloud::token::TokenBody>,
+    ) -> CloudGuard {
+        let target = server.target.clone();
+        TEST_CLOUD.with(|c| {
+            *c.borrow_mut() = Some(Box::new(move || {
+                (
+                    target.clone(),
+                    session::state::tests::keystore(),
+                    body.clone(),
+                )
+            }))
+        });
+        CloudGuard
+    }
+
+    fn report_plane(server: &crate::cloud::fold_test_server::Server, version: u64) {
+        server.objects.lock().unwrap().insert(
+            "/health".into(),
+            serde_json::to_vec(&json!({"status":"ok","version":version})).unwrap(),
+        );
+    }
+
+    /// Seal `raw` as object `n` on `server`, as the writer would upload it.
+    fn put_object(
+        server: &crate::cloud::fold_test_server::Server,
+        n: u8,
+        raw: &[u8],
+    ) -> engram_core::commit::ObjRef {
+        use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
+        let ks = session::state::tests::keystore();
+        let mut id = [0x5d; 16];
+        id[0] = n;
+        let context = ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: id,
+            object_type: ObjectType::Slab,
+            key_epoch: 0,
+            encoding: Encoding::Raw,
+        };
+        let wire = envelope::seal(&ks.bmks[0].1, &context, &[n; 24], raw).unwrap();
+        server
+            .objects
+            .lock()
+            .unwrap()
+            .insert(format!("/o/{}", crate::hex16(&id)), wire.clone());
+        engram_core::commit::ObjRef {
+            object_id: id,
+            digest: *blake3::hash(raw).as_bytes(),
+            encoding_id: 0,
+            key_epoch: 0,
+            raw_len: raw.len() as u64,
+            wire_len: wire.len() as u64,
+            wire_b3: *blake3::hash(&wire).as_bytes(),
+        }
+    }
+
+    /// A signed retention-aware head for a container whose stream `S` held
+    /// `aaaa bbbb cccc` and was trimmed below offset 8, beside an untrimmed
+    /// stream `T` holding `ttuu`. Sequences 1 and 2 (S below the floor) are
+    /// gone; the open slab holds sequences 3 to 5: T@0, S@8 and T@2.
+    fn trimmed_head(
+        server: &crate::cloud::fold_test_server::Server,
+        id: [u8; 16],
+    ) -> engram_core::cloud::token::TokenBody {
+        use engram_core::commit::{
+            CommitRef, SessionCommit, SessionCommitV2, SignedSessionCommitV2,
+        };
+        let records = [(T, 0, &b"tt"[..]), (S, 8, b"cccc"), (T, 2, b"uu")];
+        let raw: Vec<u8> = records
+            .iter()
+            .flat_map(|(stream, offset, bytes)| {
+                session::records::encode(&session::records::Record {
+                    stream: (*stream).into(),
+                    offset: *offset,
+                    bytes: bytes.to_vec(),
+                })
+                .unwrap()
+            })
+            .collect();
+        let commit = SessionCommitV2 {
+            history: SessionCommit {
+                closed_super_indexes: vec![],
+                open_super_index: None,
+                open_leaf: None,
+                open_slab: Some(put_object(server, 1, &raw)),
+                folded_seq: 5,
+                retention_floor: 3,
+            },
+            streams: vec![signed_stream(S, b"aaaabbbb", 12), signed_stream(T, b"", 4)],
+            reservations: vec![],
+        };
+        let ks = session::state::tests::keystore();
+        let signed = SignedSessionCommitV2::build(
+            commit,
+            &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+            3,
+        )
+        .unwrap();
+        let object = put_object(server, 2, &signed.to_plaintext(3).unwrap());
+        let mut body = session::state::tests::body();
+        body.session_ref = id;
+        body.last_seq = 5;
+        body.folded_commit = Some(CommitRef {
+            object_id: object.object_id,
+            commit_hash: signed.commit_hash().unwrap(),
+            key_epoch: 0,
+            encoding_id: 0,
+        });
+        body
+    }
+
+    fn sha256(bytes: &[u8]) -> [u8; 32] {
+        let mut hash = engram_core::session_index::RunningSha256::new();
+        hash.update(bytes);
+        hash.finish()
+    }
+
+    fn read_s(
+        state: &EngramState,
+        id: [u8; 16],
+        from: u64,
+        cut: Option<CutBound>,
+    ) -> Result<Value> {
+        read_range(state, id, S, from, 64, cut)
+    }
+
+    /// The refusal's code, after checking it is listed for `method`.
+    fn documented_code(method: &str, error: Value) -> String {
+        let code = error["error"].as_str().unwrap().to_owned();
+        assert!(
+            documented(method, &code),
+            "{method} returned undocumented refusal {code}: {error}"
+        );
+        code
+    }
+
+    #[test]
+    fn retention_refusal_list_is_complete_and_hides_undocumented_store_codes() {
+        for method in [CHECKPOINT, TRIM, RELEASE] {
+            for code in [
+                "invalid_request",
+                "caller_forbidden",
+                "unavailable",
+                "plane_version_unsupported",
+            ] {
+                assert!(documented(method, code), "{method} {code}");
+            }
+        }
+        for row in RETENTION_REFUSALS {
+            assert!(
+                !row.meaning.is_empty() && !row.methods.is_empty(),
+                "{row:?}"
+            );
+            assert_eq!(
+                RETENTION_REFUSALS
+                    .iter()
+                    .filter(|r| r.code == row.code)
+                    .count(),
+                1,
+                "{} is listed once",
+                row.code
+            );
+        }
+        assert_eq!(
+            RETENTION_REFUSALS
+                .iter()
+                .find(|r| r.code == "trim_cut_reserved")
+                .unwrap()
+                .next,
+            RefusalNext::Retry
+        );
+        // A store refusal no retention method documents is reported as
+        // `unavailable` rather than leaked.
+        let (_dir, state) = fixture();
+        let id = [21; 16];
+        active(&state, id);
+        let error = retention_error(
+            TRIM,
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .put_takeover_confirmed_state(
+                    id,
+                    &engram_store::SessionConfirmedState {
+                        last_seq: 0,
+                        streams: vec![],
+                        reservations: vec![],
+                    },
+                )
+                .unwrap_err(),
+        );
+        assert_eq!(error["error"], "unavailable");
+    }
+
+    #[test]
+    fn checkpoint_and_trim_refuse_until_the_cloud_plane_enables_retention() {
+        let (_dir, state) = fixture();
+        let id = [22; 16];
+        active(&state, id);
+        admit(&state, id, S, 0, b"aaaa");
+        admit(&state, id, S, 4, b"bbbb");
+        let store = state.store.as_ref().unwrap();
+        let declare = json!({"sessionRef":crate::hex16(&id),"start":4,"end":8});
+        let request = json!({"sessionRef":crate::hex16(&id),"floor":4});
+        // No cloud and no confirmed-state mirror: the plane version is unknown.
+        for (method, call) in [(CHECKPOINT, &declare), (TRIM, &request)] {
+            let error = execute(&state, S, method, call).unwrap_err();
+            assert_eq!(documented_code(method, error), "unavailable", "{method}");
+        }
+        let server = crate::cloud::fold_test_server::Server::new();
+        let _cloud = use_cloud(&server, None);
+        report_plane(&server, 2);
+        for (method, call) in [(CHECKPOINT, &declare), (TRIM, &request)] {
+            let error = execute(&state, S, method, call).unwrap_err();
+            assert_eq!(
+                documented_code(method, error),
+                "plane_version_unsupported",
+                "{method} at plane 2"
+            );
+        }
+        assert_eq!(store.session_checkpoint_end(id, S, 4).unwrap(), None);
+        assert_eq!(store.session_trim_status(id, S).unwrap().requested_floor, 0);
+        report_plane(&server, 3);
+        assert_eq!(
+            execute(&state, S, CHECKPOINT, &declare).unwrap(),
+            json!({"start":4,"end":8})
+        );
+        // At plane 3 trim gets past the version gate to the mirror's refusal.
+        let error = execute(&state, S, TRIM, &request).unwrap_err();
+        assert_eq!(documented_code(TRIM, error), "trim_unavailable_legacy");
+    }
+
+    #[test]
+    fn checkpoint_declares_only_the_callers_stream_and_refuses_bad_offsets() {
+        let (_dir, state) = fixture();
+        let id = [23; 16];
+        active(&state, id);
+        admit(&state, id, S, 0, b"aaaa");
+        admit(&state, id, S, 4, b"bbbb");
+        admit(&state, id, T, 0, b"zz");
+        let server = crate::cloud::fold_test_server::Server::new();
+        let _cloud = use_cloud(&server, None);
+        report_plane(&server, 3);
+        let store = state.store.as_ref().unwrap();
+        let declare = |stream: &str, start: u64, end: u64| {
+            execute(
+                &state,
+                stream,
+                CHECKPOINT,
+                &json!({"sessionRef":crate::hex16(&id),"start":start,"end":end,"stream":T}),
+            )
+        };
+        // A supplied stream is ignored: the attested caller names the stream.
+        assert_eq!(declare(S, 4, 8).unwrap(), json!({"start":4,"end":8}));
+        assert_eq!(store.session_checkpoint_end(id, S, 4).unwrap(), Some(8));
+        assert_eq!(store.session_checkpoint_end(id, T, 4).unwrap(), None);
+        assert_eq!(declare(S, 0, 4).unwrap(), json!({"start":0,"end":4}));
+        let code = |result: Result<Value>| documented_code(CHECKPOINT, result.unwrap_err());
+        assert_eq!(code(declare(S, 2, 8)), "checkpoint_unindexed");
+        for (start, end) in [(4, 6), (4, 4), (4, 12), (8, 4)] {
+            assert_eq!(
+                code(declare(S, start, end)),
+                "checkpoint_invalid_offsets",
+                "[{start}, {end})"
+            );
+        }
+        // The other caller's stream holds two bytes, so S's offsets are not its own.
+        for (start, end) in [(4, 8), (0, 4)] {
+            assert_eq!(
+                code(declare(T, start, end)),
+                "checkpoint_invalid_offsets",
+                "T [{start}, {end})"
+            );
+        }
+        assert_eq!(declare(T, 0, 2).unwrap(), json!({"start":0,"end":2}));
+        for (field, value) in [("start", json!(-1)), ("end", json!(u64::MAX))] {
+            let mut call = json!({"sessionRef":crate::hex16(&id),"start":0,"end":4});
+            call[field] = value;
+            let error = execute(&state, S, CHECKPOINT, &call).unwrap_err();
+            assert_eq!(error["field"], field);
+            assert_eq!(documented_code(CHECKPOINT, error), "invalid_request");
+        }
+    }
+
+    #[test]
+    fn trim_reports_both_floors_and_every_refusal_from_the_mirror_offline() {
+        let (_dir, state) = fixture();
+        let id = [24; 16];
+        active(&state, id);
+        admit(&state, id, S, 0, b"aaaa");
+        admit(&state, id, S, 4, b"bbbb");
+        let store = state.store.as_ref().unwrap();
+        // No cloud is configured in this test: every answer below comes from
+        // local state, with the mirror standing in for the plane probe.
+        mirror(&state, id, 1, vec![signed_stream(T, b"", 0)]);
+        let trim = |floor: u64| {
+            execute(
+                &state,
+                S,
+                TRIM,
+                &json!({"sessionRef":crate::hex16(&id),"floor":floor}),
+            )
+        };
+        let code = |result: Result<Value>| documented_code(TRIM, result.unwrap_err());
+        assert_eq!(code(trim(4)), "trim_checkpoint_unknown");
+        execute(
+            &state,
+            S,
+            CHECKPOINT,
+            &json!({"sessionRef":crate::hex16(&id),"start":4,"end":8}),
+        )
+        .unwrap();
+        assert_eq!(code(trim(4)), "trim_unavailable_legacy");
+        mirror(
+            &state,
+            id,
+            1,
+            vec![signed_stream(T, b"", 0), signed_stream(S, b"", 8)],
+        );
+        // The confirmed head covers sequence 1, offsets [0, 4) only.
+        assert_eq!(code(trim(4)), "trim_checkpoint_uncovered");
+        mirror(
+            &state,
+            id,
+            2,
+            vec![signed_stream(T, b"", 0), signed_stream(S, b"", 8)],
+        );
+        assert_eq!(
+            trim(4).unwrap(),
+            json!({"requestedFloor":4,"committedFloor":0})
+        );
+        execute(
+            &state,
+            S,
+            CHECKPOINT,
+            &json!({"sessionRef":crate::hex16(&id),"start":0,"end":4}),
+        )
+        .unwrap();
+        assert_eq!(
+            trim(0).unwrap(),
+            json!({"requestedFloor":4,"committedFloor":0}),
+            "the requested floor only rises"
+        );
+        lease(&state, id, LeaseState::Uncertain);
+        assert_eq!(code(trim(4)), "lease_not_active");
+        lease(&state, id, LeaseState::Active);
+        let item = engram_core::cut::CutItem {
+            session_ref: id,
+            stream: S.into(),
+            end_offset: 8,
+            digest: sha256(b"aaaabbbb"),
+        };
+        assert!(matches!(
+            store.seal_session_cut([7; 16], &[item], [2; 16]).unwrap(),
+            engram_store::CutOutcome::Row(_)
+        ));
+        assert_eq!(code(trim(4)), "trim_cut_reserved");
+        store
+            .resolve_session_cut([7; 16], engram_store::CutState::Published, None)
+            .unwrap();
+        assert_eq!(code(trim(4)), "cut_pending_handoff");
+        store.start_cut_handoff([7; 16]).unwrap();
+        assert_eq!(code(trim(4)), "container_handed_off");
+    }
+
+    #[test]
+    fn local_read_below_the_mirror_floor_refuses_with_the_floor() {
+        let (_dir, state) = fixture();
+        let id = [25; 16];
+        active(&state, id);
+        for (at, record) in [b"aaaa", b"bbbb", b"cccc"].into_iter().enumerate() {
+            admit(&state, id, S, at as u64 * 4, record);
+        }
+        mirror(&state, id, 3, vec![signed_stream(S, b"aaaabbbb", 12)]);
+        // This device still holds every byte, and no cloud is configured, so
+        // only the mirror's floor can refuse.
+        for from in [0, 4, 7] {
+            let error = read_s(&state, id, from, None).unwrap_err();
+            assert_eq!(
+                error,
+                json!({"error":"below_floor","floor":8}),
+                "from {from}"
+            );
+        }
+        let body: subc_protocol::ErrorBody = serde_json::from_value(crate::agent_sync::error_body(
+            read_s(&state, id, 0, None).unwrap_err(),
+        ))
+        .unwrap();
+        assert_eq!(body.code, "below_floor");
+        assert_eq!(body.detail, Some(json!({"floor":8})));
+        assert_eq!(
+            read_s(&state, id, 8, None).unwrap(),
+            json!({"bytes":crate::hex_bytes(b"cccc"),"fromOffset":8,"endOffset":12,"streamEnd":12})
+        );
+        // A cut-bound read served locally names the mirror's floor and the
+        // SHA-256 state there, which finishes to the sealed digest.
+        let cut = CutBound {
+            end: 12,
+            digest: sha256(b"aaaabbbbcccc"),
+        };
+        let reply = read_s(&state, id, 8, Some(cut)).unwrap();
+        assert_eq!(reply["bytes"], crate::hex_bytes(b"cccc"));
+        assert_eq!(reply["floor"], 8);
+        let mut prefix = engram_core::session_index::RunningSha256::new();
+        prefix.update(b"aaaabbbb");
+        assert_eq!(
+            reply["midstate"],
+            json!({"chaining":crate::hex_bytes(&prefix.chaining_value()),"tail":crate::hex_bytes(prefix.tail())})
+        );
+        assert_eq!(
+            read_s(&state, id, 4, Some(cut)).unwrap_err(),
+            json!({"error":"below_floor","floor":8})
+        );
+    }
+
+    #[test]
+    fn cloud_read_takes_the_floor_and_midstate_from_the_signed_commit() {
+        let server = crate::cloud::fold_test_server::Server::new();
+        let id = [26; 16];
+        let _cloud = use_cloud(&server, Some(trimmed_head(&server, id)));
+        let cut = CutBound {
+            end: 12,
+            digest: sha256(b"aaaabbbbcccc"),
+        };
+        let mut prefix = engram_core::session_index::RunningSha256::new();
+        prefix.update(b"aaaabbbb");
+        let midstate = json!({"chaining":crate::hex_bytes(&prefix.chaining_value()),"tail":crate::hex_bytes(prefix.tail())});
+        // A device with no mirror and no local bytes, then one whose mirror
+        // predates the trim another holder made.
+        for stale_mirror in [false, true] {
+            let (_dir, state) = fixture();
+            if stale_mirror {
+                active(&state, id);
+                mirror(&state, id, 0, vec![signed_stream(S, b"", 12)]);
+            }
+            for from in [0, 4] {
+                assert_eq!(
+                    read_s(&state, id, from, None).unwrap_err(),
+                    json!({"error":"below_floor","floor":8}),
+                    "unbound read from {from}, stale mirror {stale_mirror}"
+                );
+                assert_eq!(
+                    read_s(&state, id, from, Some(cut)).unwrap_err(),
+                    json!({"error":"below_floor","floor":8}),
+                    "cut-bound read from {from}, stale mirror {stale_mirror}"
+                );
+            }
+            let reply = read_s(&state, id, 8, Some(cut)).unwrap();
+            assert_eq!(
+                reply,
+                json!({"bytes":crate::hex_bytes(b"cccc"),"fromOffset":8,"endOffset":12,"streamEnd":12,
+                    "digest":crate::hex_bytes(&cut.digest),"floor":8,"midstate":midstate}),
+                "stale mirror {stale_mirror}"
+            );
+            assert_eq!(
+                read_s(&state, id, 8, None).unwrap()["bytes"],
+                crate::hex_bytes(b"cccc")
+            );
+            let untrimmed = read_range(&state, id, T, 0, 64, None).unwrap();
+            assert_eq!(untrimmed["bytes"], crate::hex_bytes(b"ttuu"));
+        }
+    }
+
+    #[test]
+    fn reads_across_missing_local_seqs_stitch_held_appends_and_refuse_the_trimmed_stream() {
+        let (_dir, state) = fixture();
+        let id = [27; 16];
+        active(&state, id);
+        // The same history the cloud head below holds, admitted locally first.
+        admit(&state, id, S, 0, b"aaaa");
+        admit(&state, id, S, 4, b"bbbb");
+        admit(&state, id, T, 0, b"tt");
+        admit(&state, id, S, 8, b"cccc");
+        admit(&state, id, T, 2, b"uu");
+        // A completed fold deletes sequences 1 to 3, then the device appends
+        // offline.
+        prune_wal_below(&state, id, 4, 5);
+        admit(&state, id, T, 4, b"vv");
+        let server = crate::cloud::fold_test_server::Server::new();
+        let _cloud = use_cloud(&server, Some(trimmed_head(&server, id)));
+        // T's first bytes are only in the cloud. The read walks the local WAL
+        // twice, once before and once after the cloud bytes; neither walk may
+        // fail on the deleted sequences.
+        assert_eq!(
+            read_range(&state, id, T, 0, 64, None).unwrap(),
+            json!({"bytes":crate::hex_bytes(b"ttuuvv"),"fromOffset":0,"endOffset":6,"streamEnd":6})
+        );
+        assert_eq!(
+            read_s(&state, id, 0, None).unwrap_err(),
+            json!({"error":"below_floor","floor":8})
+        );
     }
 }
