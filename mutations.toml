@@ -7786,3 +7786,141 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["session::state::retention::tests::compaction_keeps_gap_anchor_before_untouched_legacy_open_leaf"]
 expect_message = "legacy successor needs a sequence anchor"
+
+[[control]]
+id = "session-writer-compaction-keeps-barrier-count"
+guards = "Completing a compaction counts toward the next ordinary fold instead of resetting the barrier count"
+file = "engram-module/src/main.rs"
+old = '''    if pending.kind == engram_store::WriterFoldKind::Compaction {
+        // Completion counted'''
+new = '''    if false && pending.kind == engram_store::WriterFoldKind::Compaction { // NON-VACUITY BREAK
+        // Completion counted'''
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::fold_recovery_tests::retention_writer::retention_writer_idle_pass_compacts_counts_barrier_and_prunes_after_settlement"]
+expect_message = "compaction completion counts toward the next ordinary fold"
+
+[[control]]
+id = "session-writer-sent-compaction-kept-while-held"
+guards = "A sent compaction absent from the signed chain is kept while the lease is held"
+file = "engram-module/src/main.rs"
+old = '''        let superseded = compaction
+'''
+new = '''        let superseded = compaction || compaction // NON-VACUITY BREAK
+'''
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::fold_recovery_tests::retention_writer::retention_writer_cas_sent_fences_a_delayed_compaction"]
+expect_message = "assertion failed: f.drive(false).is_err()"
+
+[[control]]
+id = "session-writer-cas-sent-before-transport"
+guards = "The writer records cas_sent in a fenced write before the first token CAS"
+file = "engram-module/src/main.rs"
+old = "        match store.mark_writer_fold_cas_sent(session_ref, plan.token_header_hash) {"
+new = "        match Ok::<(), engram_store::EngramStoreError>(()) { // NON-VACUITY BREAK"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::fold_recovery_tests::retention_writer::retention_writer_cas_sent_fences_a_delayed_compaction"]
+expect_message = "cas_sent is durable before the request is sent"
+
+[[control]]
+id = "session-writer-compaction-header-interval-limit"
+guards = "No compaction is planned once the header interval reaches the limit"
+file = "engram-module/src/main.rs"
+old = '''        .map_err(failed)?
+        .len();
+'''
+new = '''        .map_err(failed)?
+        .len() * 0; // NON-VACUITY BREAK
+'''
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::fold_recovery_tests::retention_writer::retention_writer_header_interval_gates_planning_and_its_refusal_discards"]
+expect_message = "no compaction at the limit"
+
+[[control]]
+id = "session-writer-interval-refusal-discards-compaction"
+guards = "A header_interval_requires_fold refusal discards the compaction plan even after it was sent"
+file = "engram-module/src/main.rs"
+old = '''                if body.contains("header_interval_requires_fold") {'''
+new = '''                if false && body.contains("header_interval_requires_fold") { // NON-VACUITY BREAK'''
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::fold_recovery_tests::retention_writer::retention_writer_header_interval_gates_planning_and_its_refusal_discards"]
+expect_message = "an interval refusal discards the plan even after it was sent"
+
+[[control]]
+id = "session-takeover-imports-original-sequences"
+guards = "ESC2 takeover imports each record at its cloud sequence instead of appending from the local head"
+file = "engram-module/src/main.rs"
+old = '''            if retention.is_some() {
+                // Compaction may have dropped'''
+new = '''            if false && retention.is_some() { // NON-VACUITY BREAK
+                // Compaction may have dropped'''
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::fold_recovery_tests::retention_writer::retention_takeover_imports_original_sequences_and_finishes_the_sweep"]
+expect_message = "each record is held at its cloud sequence"
+
+[[control]]
+id = "session-writer-prunes-after-settled-attestation"
+guards = "The writer prunes local rows below the committed floor after the signing head settles and is re-attested"
+file = "engram-module/src/main.rs"
+old = '''    if !floored {
+'''
+new = '''    if true || !floored { // NON-VACUITY BREAK
+'''
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::fold_recovery_tests::retention_writer::retention_writer_idle_pass_compacts_counts_barrier_and_prunes_after_settlement"]
+expect_message = "the writer pruned below the floor after settlement and attestation"
+
+[[control]]
+id = "session-store-prune-requires-settled-head"
+guards = "Local below-floor pruning refuses until the head that signed the floor is settled"
+file = "engram-store/src/retention.rs"
+old = "            if settled_token_seq < completed {"
+new = "            if false && settled_token_seq < completed { // NON-VACUITY BREAK"
+test_file = "engram-store/src/retention/tests.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["retention::tests::prune_below_floor_waits_for_settled_attested_unreserved_head_and_keeps_straddler"]
+expect_message = "prune_head_unsettled"
+
+[[control]]
+id = "session-store-prune-keeps-floor-crossing-record"
+guards = "Pruning removes only WAL records ending at or below the floor; a record crossing it stays"
+file = "engram-store/src/retention.rs"
+old = "                if end.is_some_and(|end| end <= *floor) {"
+new = "                if end.is_some() && frame.offset <= *floor { // NON-VACUITY BREAK"
+test_file = "engram-store/src/retention/tests.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["retention::tests::prune_below_floor_waits_for_settled_attested_unreserved_head_and_keeps_straddler"]
+expect_message = "only rows wholly below the floor are removed"

@@ -987,7 +987,11 @@ fn prune_below_floor_waits_for_settled_attested_unreserved_head_and_keeps_stradd
         .unwrap();
     assert!(s.session_reserving_cuts(SESSION).unwrap().is_empty());
     // One index row (seq 1, ending at 50) and one WAL row (seq 1).
-    assert_eq!(s.prune_session_below_floors(SESSION, 3).unwrap(), 2);
+    assert_eq!(
+        s.prune_session_below_floors(SESSION, 3).unwrap(),
+        2,
+        "only rows wholly below the floor are removed"
+    );
     let after = snapshot(s);
     assert_eq!(
         after.0,
