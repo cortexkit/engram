@@ -370,9 +370,11 @@ fn checkpoint(
 }
 
 /// Ask for the caller's stream to be trimmed below `floor`. The store checks
-/// every condition again in the transaction that records the request, from
-/// the local confirmed-state mirror only, so this answers offline. The reply
-/// separates the floor requested so far from the floor a signed commit holds.
+/// every condition again in the transaction that records the request, using
+/// only local state (declared checkpoints, cut rows, the lease and the
+/// confirmed-state mirror), never the cloud; with a mirror this answers
+/// offline. The reply separates the floor requested so far from the floor a
+/// signed commit holds.
 fn trim(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value) -> Result<Value> {
     let floor = stored_offset(params, "floor")?;
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
@@ -1855,7 +1857,8 @@ mod tests {
             execute(&state, S, CHECKPOINT, &declare).unwrap(),
             json!({"start":4,"end":8})
         );
-        // At plane 3 trim gets past the version gate to the mirror's refusal.
+        // At plane 3 trim passes the version gate and reaches the store's
+        // refusal for a session with no retention-aware confirmed head.
         let error = execute(&state, S, TRIM, &request).unwrap_err();
         assert_eq!(documented_code(TRIM, error), "trim_unavailable_legacy");
     }
@@ -1897,7 +1900,8 @@ mod tests {
                 "[{start}, {end})"
             );
         }
-        // The other caller's stream holds two bytes, so S's offsets are not its own.
+        // The other caller's stream has only two bytes, so S's ranges [0, 4)
+        // and [4, 8) are not valid checkpoints of it.
         for (start, end) in [(4, 8), (0, 4)] {
             assert_eq!(
                 code(declare(T, start, end)),
