@@ -598,6 +598,103 @@ impl EngramStore {
         })
     }
 
+    /// The `end` of the checkpoint declared on this device at exactly `start`.
+    /// The compaction planner defers a requested floor whose checkpoint end
+    /// lies above the stream end signed by the head, so it needs the end
+    /// before planning; the fenced plan insertion still rechecks it.
+    pub fn session_checkpoint_end(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        start: u64,
+    ) -> Result<Option<u64>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row("SELECT end_offset FROM session_checkpoints WHERE session_ref=?1 AND stream=?2 AND start_offset=?3",params![session,stream,sql_u64(start)?],|r| r.get::<_, i64>(0))
+                    .optional()?
+                    .map(|v| v as u64))
+            })
+            .map_err(Into::into)
+    }
+
+    /// Delete local copies of bytes below each stream's committed floor once
+    /// the head that signed those floors is settled in the cloud and this
+    /// device has re-attested its roots at or after it. Removed: index rows
+    /// ending at or below the floor, and WAL records that end at or below
+    /// their stream's floor and lie below the fold retention floor. The WAL
+    /// at and above the retention floor is what a root rebuild re-uploads, so
+    /// it is never touched; a record crossing the floor is also kept. Returns
+    /// the number of rows removed.
+    pub fn prune_session_below_floors(
+        &self,
+        session: [u8; 16],
+        settled_token_seq: u64,
+    ) -> Result<u64, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let floors = {
+                let mut q = conn.prepare("SELECT stream,floor FROM session_stream_floors WHERE session_ref=?1 AND floor>0")?;
+                let rows = q
+                    .query_map(params![session], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+                    })?
+                    .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
+                rows
+            };
+            if floors.is_empty() {
+                return Ok(0);
+            }
+            let (completed, retention_floor) = conn
+                .query_row("SELECT completed_token_seq,retention_floor FROM writer_fold_watermarks WHERE session_ref=?1",params![session],|r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)))
+                .optional()?
+                .ok_or_else(|| store_conflict("prune_head_unsettled"))?;
+            if settled_token_seq < completed {
+                return Err(store_conflict("prune_head_unsettled"));
+            }
+            let attested: Option<i64> = conn
+                .query_row(
+                    "SELECT token_seq FROM session_roots WHERE session_ref=?1",
+                    params![session],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if attested.is_none_or(|seq| (seq as u64) < completed) {
+                return Err(store_conflict("prune_head_unattested"));
+            }
+            // Every cut names the stream prefix [0, end), so any unreleased
+            // reservation still needs the bytes below the floor locally.
+            if !reserving_cuts(conn, session)?.is_empty() {
+                return Err(store_conflict("trim_cut_reserved"));
+            }
+            let mut removed = 0u64;
+            for (stream, floor) in &floors {
+                removed += conn.execute("DELETE FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3",params![session,stream,sql_u64(*floor)?])? as u64;
+            }
+            let below = {
+                let mut q = conn.prepare("SELECT seq,bytes FROM session_wal_records WHERE session_ref=?1 AND seq<?2")?;
+                let rows = q
+                    .query_map(params![session, sql_u64(retention_floor)?], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            for (seq, bytes) in below {
+                let Ok(frame) = engram_core::session_index::parse_record_frame(&bytes) else {
+                    continue;
+                };
+                let Some(floor) = floors.get(frame.stream) else {
+                    continue;
+                };
+                let end = frame.offset.checked_add(frame.payload.len() as u64);
+                if end.is_some_and(|end| end <= *floor) {
+                    removed += conn.execute("DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=?2",params![session,seq])? as u64;
+                }
+            }
+            Ok(removed)
+        })
+    }
+
     pub fn session_trim_status(
         &self,
         session: [u8; 16],
