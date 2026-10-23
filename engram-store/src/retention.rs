@@ -47,6 +47,12 @@ pub struct SessionTrimStatus {
     pub committed_floor: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionStreamMidstate {
+    pub sha_chaining: [u8; 32],
+    pub sha_tail: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReleasedCutOutcome {
@@ -730,12 +736,15 @@ impl EngramStore {
         session: [u8; 16],
         stream: &str,
         offset: u64,
-    ) -> Result<Option<([u8; 32], Vec<u8>)>, EngramStoreError> {
+    ) -> Result<Option<SessionStreamMidstate>, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
                 indexed_state(conn, session, stream, offset)?
                     .map(|(_, chaining, tail)| {
-                        Ok((fixed_bytes::<32>(chaining, "bad chaining")?, tail))
+                        Ok(SessionStreamMidstate {
+                            sha_chaining: fixed_bytes::<32>(chaining, "bad chaining")?,
+                            sha_tail: tail,
+                        })
                     })
                     .transpose()
             })
