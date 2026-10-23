@@ -694,9 +694,15 @@ fn build_worker_once() -> Result<WorkerBuild, String> {
         // lock and this process then reads only its private copy.
         let _lock = BuildLock::acquire(&manifest_dir)?;
         let output = manifest_dir.join("build");
-        clear_build_output(&output)?;
-        run_worker_build(&manifest_dir)?;
-        copy_build_output(&output, &dir.join("build"))?;
+        // A gate may supply a fresh, invocation-private cache directory. All
+        // shards test the same sources, so reuse the first completed build,
+        // including wasm-opt, while keeping each process's serving copy private.
+        // Do not reuse this directory across gate runs or source edits.
+        let cache = std::env::var_os("ENGRAM_TEST_WORKER_BUILD_CACHE").map(PathBuf::from);
+        snapshot_worker_build(&output, &dir.join("build"), cache.as_deref(), || {
+            clear_build_output(&output)?;
+            run_worker_build(&manifest_dir)
+        })?;
     }
     let config = dir.join("wrangler.toml");
     fs::write(
@@ -851,6 +857,30 @@ fn clear_build_output(output: &Path) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("clear {}: {error}", output.display())),
+    }
+}
+
+/// Build and snapshot once, optionally sharing a completed gate-local build.
+fn snapshot_worker_build(
+    output: &Path,
+    snapshot: &Path,
+    cache: Option<&Path>,
+    build: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(cache) = cache {
+        let ready = cache.join("ready");
+        if !ready.is_dir() {
+            build()?;
+            let pending = cache.join("pending");
+            clear_build_output(&pending)?;
+            copy_build_output(output, &pending)?;
+            fs::rename(&pending, &ready)
+                .map_err(|error| format!("publish Worker cache: {error}"))?;
+        }
+        copy_build_output(&ready, snapshot)
+    } else {
+        build()?;
+        copy_build_output(output, snapshot)
     }
 }
 
@@ -4387,6 +4417,48 @@ fn health_is_ready(status: u16, body: &str, pgid: i32, port: u16) -> bool {
 #[cfg(test)]
 mod worker_build_tests {
     use super::*;
+
+    #[test]
+    fn gate_cache_builds_once_and_keeps_serving_snapshots_private() {
+        let dir = unique_temp_dir().unwrap();
+        let output = dir.join("output");
+        let cache = dir.join("cache");
+        let first = dir.join("first");
+        let second = dir.join("second");
+        snapshot_worker_build(&output, &first, Some(&cache), || {
+            fs::create_dir_all(output.join("worker")).unwrap();
+            fs::write(output.join("worker/shim.mjs"), "fresh").unwrap();
+            Ok(())
+        })
+        .unwrap();
+        fs::write(first.join("worker/shim.mjs"), "changed private copy").unwrap();
+        fs::write(output.join("worker/shim.mjs"), "changed build output").unwrap();
+        snapshot_worker_build(&output, &second, Some(&cache), || {
+            panic!("completed gate cache must not rebuild")
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(second.join("worker/shim.mjs")).unwrap(),
+            "fresh"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_gate_build_is_not_cached() {
+        let dir = unique_temp_dir().unwrap();
+        let cache = dir.join("cache");
+        let result = snapshot_worker_build(
+            &dir.join("output"),
+            &dir.join("snapshot"),
+            Some(&cache),
+            || Err("deliberate build failure".into()),
+        );
+        assert_eq!(result.unwrap_err(), "deliberate build failure");
+        assert!(!cache.join("ready").exists());
+        assert!(!dir.join("snapshot").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn locked_package_version_comes_from_the_exact_lockfile_entry() {

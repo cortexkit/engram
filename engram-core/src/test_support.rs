@@ -1,5 +1,7 @@
 //! Test scheduling only: production-strength KDFs share one memory slot across
 //! test processes. The file lock is released even when a test panics or exits.
+//! A resource-budgeted gate can assign independent slot directories to shards;
+//! children inherit their shard's slot without isolating the Worker build lock.
 use std::{fs::File, sync::Arc};
 
 thread_local! {
@@ -7,7 +9,10 @@ thread_local! {
 }
 
 pub(crate) fn lock_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("engram-production-kdf-test.lock")
+    std::env::var_os("ENGRAM_TEST_KDF_SLOT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("engram-production-kdf-test.lock")
 }
 
 pub(crate) fn kdf() -> Arc<File> {
