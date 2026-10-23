@@ -1653,6 +1653,7 @@ pub fn session_roots_attest_effects<S: AccountRows>(
         .session_settle_hold(session_ref, device)?
         .and_then(|hold| hold.committed)
         .map_or(0, |token| token.seq);
+    let max_settled = rows.session_max_settled_seq(session_ref)?;
     if token_seq < last.max(committed) {
         return Err(RowsError::Conflict("session_attestation_stale".into()));
     }
@@ -1695,6 +1696,40 @@ pub fn session_roots_attest_effects<S: AccountRows>(
             device: *device,
             object_id: *object_id,
         });
+    }
+    // Read the settled register in the same transaction as this replacement.
+    // A lagging attestation cannot supersede another device's protection; the
+    // current settled head can, but only after its own roots have been inserted.
+    if max_settled == Some(token_seq) {
+        let mut after = None;
+        loop {
+            let devices = rows.session_root_devices(session_ref, after)?;
+            for other in devices.iter().filter(|other| *other != device) {
+                if rows.session_attested_seq(session_ref, other)?.unwrap_or(0) >= token_seq {
+                    continue;
+                }
+                if let Some(previous) = rows.session_roots(session_ref, other)? {
+                    for object_id in previous.roots {
+                        effects.push(Effect::RemoveSessionRoot {
+                            session_ref: *session_ref,
+                            device: *other,
+                            object_id,
+                        });
+                    }
+                    // Fence a delayed attestation before it can restore the
+                    // roots just released by the newer settled head.
+                    effects.push(Effect::SetSessionAttestedSeq {
+                        session_ref: *session_ref,
+                        device: *other,
+                        seq: token_seq,
+                    });
+                }
+            }
+            if devices.len() < PAGE_CAP {
+                break;
+            }
+            after = devices.last().copied();
+        }
     }
     effects.push(Effect::SetSessionAttestedSeq {
         session_ref: *session_ref,

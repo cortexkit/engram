@@ -2128,6 +2128,12 @@ struct V2SessionRootSqlRow {
     object_id: Vec<u8>,
 }
 
+#[derive(serde::Deserialize)]
+struct SessionRootDeviceSqlRow {
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
+}
+
 #[derive(Deserialize)]
 struct SessionHoldSqlRow {
     value: String,
@@ -3579,6 +3585,11 @@ impl<B: SqlBackend> SqlRows<B> {
             )?;
             return Ok(());
         }
+        if let Effect::SetSessionMaxSettledSeq { session_ref, seq } = effect {
+            self.counting.exec_direct("CREATE TABLE IF NOT EXISTS v2_session_max_settled_seq(session_ref BLOB PRIMARY KEY,seq INTEGER NOT NULL)", &[]).map_err(RowsError::Storage)?;
+            self.counting.exec_direct("INSERT INTO v2_session_max_settled_seq(session_ref,seq) VALUES(?,?) ON CONFLICT(session_ref) DO UPDATE SET seq=MAX(seq,excluded.seq)", &[SqlParam::Blob(session_ref.to_vec()),SqlParam::Integer(sql_i64(*seq)?)]).map_err(RowsError::Storage)?;
+            return Ok(());
+        }
         if let Effect::SetSessionAttestedSeq {
             session_ref,
             device,
@@ -3753,6 +3764,7 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::SetSessionSettleHold(_) => unreachable!("handled above"),
             Effect::SetSessionCandidateGeneration(..) => unreachable!("handled above"),
             Effect::SetSessionAttestedSeq { .. } => unreachable!("handled above"),
+            Effect::SetSessionMaxSettledSeq { .. } => unreachable!("handled above"),
             Effect::InsertDelete(row) => ("INSERT OR REPLACE INTO v2_deletes (object_id,scheduled_at,token) VALUES (?,?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(sql_i64(row.scheduled_at)?), SqlParam::Text(serde_json::to_string(&row.token).map_err(|e| RowsError::InvalidInput(e.to_string()))?)]),
             Effect::RemoveDelete(id) => ("DELETE FROM v2_deletes WHERE object_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::RecordRetired(row) => ("INSERT OR REPLACE INTO v2_retired (object_id,retired_at) VALUES (?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(sql_i64(row.retired_at)?)]),
@@ -5143,6 +5155,40 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .map(|row| row.value.value as u64))
     }
 
+    fn session_max_settled_seq(&self, session: &SessionRef) -> R<Option<u64>> {
+        match self.counting.query_typed::<V2BoolSqlRow>(
+            "SELECT seq AS value FROM v2_session_max_settled_seq WHERE session_ref=?",
+            &[SqlParam::Blob(session.to_vec())],
+        ) {
+            Ok(rows) => rows
+                .first()
+                .map(|row| {
+                    u64::try_from(row.value.value)
+                        .map_err(|_| RowsError::Storage("negative settled sequence".into()))
+                })
+                .transpose(),
+            Err(error) if error.contains("no such table: v2_session_max_settled_seq") => Ok(None),
+            Err(error) => Err(RowsError::Storage(error)),
+        }
+    }
+
+    fn session_root_devices(
+        &self,
+        session: &SessionRef,
+        after: Option<Pseudonym>,
+    ) -> R<Vec<Pseudonym>> {
+        let (sql, params) = match after {
+            Some(after) => ("SELECT DISTINCT device FROM v2_session_roots WHERE session_ref=? AND device>? ORDER BY device LIMIT ?", vec![SqlParam::Blob(session.to_vec()), SqlParam::Blob(after.to_vec()), SqlParam::Integer(PAGE_CAP as i64)]),
+            None => ("SELECT DISTINCT device FROM v2_session_roots WHERE session_ref=? ORDER BY device LIMIT ?", vec![SqlParam::Blob(session.to_vec()), SqlParam::Integer(PAGE_CAP as i64)]),
+        };
+        self.counting
+            .query_typed::<SessionRootDeviceSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?
+            .iter()
+            .map(|row| fixed(row.device.clone(), "device"))
+            .collect()
+    }
+
     fn generation_has_delete_claim(&self, dev: &Pseudonym, rank: u64) -> R<bool> {
         // Start with the outstanding deletes, then probe keyed support rows.
         // A generation with a large closure and no delete claims costs no
@@ -6480,6 +6526,348 @@ mod index_membership_tests {
             session_provenance: None,
             claim_expiry: None,
         }
+    }
+
+    const ROOT_SESSION: SessionRef = [0x51; 16];
+    const FORMER_HOLDER: Pseudonym = [1; 16];
+    const CURRENT_HOLDER: Pseudonym = [2; 16];
+
+    fn roots_object(id: u8) -> ObjectRow {
+        ObjectRow {
+            object_id: [id; 16],
+            object_type: engram_core::envelope::ObjectType::Slab as u8,
+            session_provenance: Some(SessionProvenance {
+                session_ref: ROOT_SESSION,
+                claim_seq: 1,
+                first_seq: 1,
+                last_seq: 1,
+                account_generation: 0,
+                key_epoch: 0,
+            }),
+            ..regression_object()
+        }
+    }
+
+    fn install_roots_history<S: AccountRows>(rows: &mut S) {
+        let mut effects: Vec<_> = [3, 4, 8, 9, 10]
+            .into_iter()
+            .map(|id| Effect::InsertObject(roots_object(id)))
+            .collect();
+        for (index, level, children) in [
+            (8, IndexLevel::Super, vec![(9, IndexChildKind::LeafIndex)]),
+            (
+                9,
+                IndexLevel::Leaf,
+                vec![(3, IndexChildKind::Slab), (4, IndexChildKind::Slab)],
+            ),
+            (10, IndexLevel::Leaf, vec![(4, IndexChildKind::Slab)]),
+        ] {
+            effects.push(Effect::UpsertIndexRegistration(IndexRegistration {
+                index_id: [index; 16],
+                level,
+                child_count: children.len() as u64,
+                set_digest: [0; 32],
+                finalized: true,
+                declared_at: 0,
+                declared_by: FORMER_HOLDER,
+            }));
+            for (child, kind) in children {
+                effects.push(Effect::InsertIndexChild {
+                    index_id: [index; 16],
+                    child: IndexChild {
+                        child_id: [child; 16],
+                        kind,
+                    },
+                });
+            }
+        }
+        rows.apply(&effects).unwrap();
+        attest_roots(rows, FORMER_HOLDER, &[8], 1);
+        // Handoff prepares a successor's hold without releasing the source's
+        // roots. Only the successor's settled-head attestation may release them.
+        rows.apply(&[Effect::SetSessionSettleHold(SessionSettleHold {
+            session_ref: ROOT_SESSION,
+            holder: CURRENT_HOLDER,
+            committed: None,
+            provisional: Some(SessionHoldToken {
+                candidate_generation: 0,
+                seq: 2,
+                blob_b3: [2; 32],
+                roots: vec![[10; 16]],
+            }),
+        })])
+        .unwrap();
+    }
+
+    fn attest_roots<S: AccountRows>(rows: &mut S, device: Pseudonym, ids: &[u8], seq: u64) {
+        let roots: Vec<_> = ids.iter().map(|id| [*id; 16]).collect();
+        let effects = reclamation_tasks::session_roots_attest_effects(
+            rows,
+            &ROOT_SESSION,
+            &device,
+            &roots,
+            seq,
+        )
+        .unwrap();
+        rows.apply(&effects).unwrap();
+    }
+
+    fn settle_roots_hold<S: AccountRows>(rows: &mut S, device: Pseudonym, seq: u64) {
+        rows.apply(&[Effect::SetSessionSettleHold(SessionSettleHold {
+            session_ref: ROOT_SESSION,
+            holder: device,
+            committed: Some(SessionHoldToken {
+                candidate_generation: 0,
+                seq,
+                blob_b3: [seq as u8; 32],
+                roots: vec![],
+            }),
+            provisional: None,
+        })])
+        .unwrap();
+        let effects =
+            clear_settled_session_hold(rows, &ROOT_SESSION, &device, (seq, [seq as u8; 32]))
+                .unwrap();
+        rows.apply(&effects).unwrap();
+    }
+
+    fn check_released_roots<S: AccountRows>(rows: &mut S) {
+        install_roots_history(rows);
+        assert!(rows.session_root_protected(&[3; 16]).unwrap());
+        assert_eq!(
+            rows.session_roots(&ROOT_SESSION, &FORMER_HOLDER)
+                .unwrap()
+                .unwrap()
+                .roots,
+            vec![[8; 16]]
+        );
+        let effects =
+            clear_settled_session_hold(rows, &ROOT_SESSION, &CURRENT_HOLDER, (2, [2; 32])).unwrap();
+        rows.apply(&effects).unwrap();
+        assert!(
+            rows.session_root_protected(&[3; 16]).unwrap(),
+            "settlement alone must retain former roots"
+        );
+        attest_roots(rows, CURRENT_HOLDER, &[10], 2);
+        assert_eq!(
+            rows.object(&[3; 16]).unwrap().unwrap().unreferenced_since,
+            Some(rows.request_time()),
+            "former-only slab must start grace at supersession"
+        );
+        assert!(rows
+            .session_roots(&ROOT_SESSION, &FORMER_HOLDER)
+            .unwrap()
+            .is_none());
+        for id in [8, 9, 3] {
+            assert!(!rows.session_root_protected(&[id; 16]).unwrap());
+            assert_eq!(
+                rows.object(&[id; 16]).unwrap().unwrap().unreferenced_since,
+                Some(rows.request_time())
+            );
+        }
+        assert!(rows.session_root_protected(&[4; 16]).unwrap());
+        assert_eq!(
+            rows.object(&[4; 16]).unwrap().unwrap().unreferenced_since,
+            Some(1),
+            "shared slab must not restart grace while the new root protects it"
+        );
+        assert_eq!(
+            rows.session_roots(&ROOT_SESSION, &CURRENT_HOLDER)
+                .unwrap()
+                .unwrap()
+                .roots,
+            vec![[10; 16]]
+        );
+    }
+
+    #[test]
+    fn settled_head_attestation_releases_only_superseded_roots() {
+        let mut sql = regression_rows();
+        sql.set_request_time(100);
+        check_released_roots(&mut sql);
+        let mut mem = MemRows::new();
+        mem.set_request_time(100);
+        check_released_roots(&mut mem);
+    }
+
+    fn check_late_attestation<S: AccountRows>(rows: &mut S) {
+        install_roots_history(rows);
+        settle_roots_hold(rows, CURRENT_HOLDER, 2);
+        attest_roots(rows, CURRENT_HOLDER, &[10], 2);
+        assert_eq!(
+            rows.session_attested_seq(&ROOT_SESSION, &FORMER_HOLDER)
+                .unwrap(),
+            Some(2),
+            "superseded holder must inherit the newer attestation fence"
+        );
+        assert!(matches!(reclamation_tasks::session_roots_attest_effects(
+            rows, &ROOT_SESSION, &FORMER_HOLDER, &[[8; 16]], 1,
+        ), Err(RowsError::Conflict(code)) if code == "session_attestation_stale"));
+        assert!(rows
+            .session_roots(&ROOT_SESSION, &FORMER_HOLDER)
+            .unwrap()
+            .is_none());
+        assert!(rows.session_root_protected(&[4; 16]).unwrap());
+    }
+
+    #[test]
+    fn superseded_holder_cannot_restore_roots_with_late_attestation() {
+        check_late_attestation(&mut regression_rows());
+        check_late_attestation(&mut MemRows::new());
+    }
+
+    fn check_off_register_attestation<S: AccountRows>(rows: &mut S) {
+        install_roots_history(rows);
+        // Drop the uncommitted successor hold as a cancelled candidate, not a
+        // settlement: it must not advance the settled-head register.
+        rows.apply(&[Effect::SetSessionSettleHold(SessionSettleHold {
+            session_ref: ROOT_SESSION,
+            holder: CURRENT_HOLDER,
+            committed: None,
+            provisional: None,
+        })])
+        .unwrap();
+        assert_eq!(rows.session_max_settled_seq(&ROOT_SESSION).unwrap(), None);
+        attest_roots(rows, CURRENT_HOLDER, &[10], 1);
+        assert!(rows.session_root_protected(&[3; 16]).unwrap());
+        settle_roots_hold(rows, [3; 16], 3);
+        // Below and above the settled register are both insufficient evidence
+        // to release another holder, even when they exceed its attested seq.
+        for seq in [2, 4] {
+            attest_roots(rows, CURRENT_HOLDER, &[10], seq);
+            assert_eq!(
+                rows.session_roots(&ROOT_SESSION, &FORMER_HOLDER)
+                    .unwrap()
+                    .map(|row| row.roots),
+                Some(vec![[8; 16]]),
+                "off-register attestation must retain former roots"
+            );
+            assert_eq!(
+                rows.session_attested_seq(&ROOT_SESSION, &FORMER_HOLDER)
+                    .unwrap(),
+                Some(1)
+            );
+            assert_eq!(
+                rows.object(&[3; 16]).unwrap().unwrap().unreferenced_since,
+                Some(1)
+            );
+        }
+    }
+
+    #[test]
+    fn attestation_off_settled_sequence_preserves_other_devices_roots() {
+        check_off_register_attestation(&mut regression_rows());
+        check_off_register_attestation(&mut MemRows::new());
+    }
+
+    fn check_settled_register<S: AccountRows>(rows: &mut S) {
+        assert_eq!(rows.session_max_settled_seq(&ROOT_SESSION).unwrap(), None);
+        settle_roots_hold(rows, FORMER_HOLDER, 10);
+        settle_roots_hold(rows, CURRENT_HOLDER, 8);
+        assert_eq!(
+            rows.session_max_settled_seq(&ROOT_SESSION).unwrap(),
+            Some(10),
+            "late settlement must not lower the settled register"
+        );
+        assert_eq!(rows.session_max_settled_seq(&[0xff; 16]).unwrap(), None);
+        assert!(rows
+            .apply(&[
+                Effect::SetSessionMaxSettledSeq {
+                    session_ref: ROOT_SESSION,
+                    seq: 11
+                },
+                Effect::SetSessionMaxSettledSeq {
+                    session_ref: ROOT_SESSION,
+                    seq: u64::MAX
+                },
+            ])
+            .is_err());
+        assert_eq!(
+            rows.session_max_settled_seq(&ROOT_SESSION).unwrap(),
+            Some(10),
+            "failed settlement must roll back its register write"
+        );
+    }
+
+    #[test]
+    fn settled_sequence_register_is_monotonic_transactional_and_session_scoped() {
+        check_settled_register(&mut regression_rows());
+        check_settled_register(&mut MemRows::new());
+    }
+
+    fn check_root_device_pages<S: AccountRows>(rows: &mut S) {
+        let device = |n: u16| {
+            let mut id = [0; 16];
+            id[..2].copy_from_slice(&n.to_be_bytes());
+            id
+        };
+        let mut effects = vec![Effect::InsertObject(roots_object(10))];
+        for n in 0..259 {
+            for id in [3, 8] {
+                effects.push(Effect::InsertSessionRoot {
+                    session_ref: ROOT_SESSION,
+                    device: device(n),
+                    object_id: [id; 16],
+                });
+            }
+            effects.push(Effect::SetSessionAttestedSeq {
+                session_ref: ROOT_SESSION,
+                device: device(n),
+                seq: if n == 257 {
+                    5
+                } else if n == 258 {
+                    6
+                } else {
+                    1
+                },
+            });
+        }
+        effects.push(Effect::InsertSessionRoot {
+            session_ref: [0xff; 16],
+            device: FORMER_HOLDER,
+            object_id: [3; 16],
+        });
+        effects.push(Effect::SetSessionMaxSettledSeq {
+            session_ref: ROOT_SESSION,
+            seq: 5,
+        });
+        rows.apply(&effects).unwrap();
+        let first = rows.session_root_devices(&ROOT_SESSION, None).unwrap();
+        assert_eq!(first, (0..256).map(device).collect::<Vec<_>>());
+        let second = rows
+            .session_root_devices(&ROOT_SESSION, first.last().copied())
+            .unwrap();
+        assert_eq!(second, vec![device(256), device(257), device(258)]);
+        assert!(rows
+            .session_root_devices(&ROOT_SESSION, second.last().copied())
+            .unwrap()
+            .is_empty());
+        attest_roots(rows, CURRENT_HOLDER, &[10], 5);
+        assert!(
+            rows.session_roots(&ROOT_SESSION, &device(256))
+                .unwrap()
+                .is_none(),
+            "supersession must reach the second device page"
+        );
+        assert_eq!(
+            rows.session_attested_seq(&ROOT_SESSION, &device(256))
+                .unwrap(),
+            Some(5)
+        );
+        assert_eq!(
+            rows.session_root_devices(&ROOT_SESSION, None).unwrap(),
+            vec![device(257), device(258), CURRENT_HOLDER]
+        );
+        assert!(rows
+            .session_roots(&[0xff; 16], &FORMER_HOLDER)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn session_root_devices_are_keyset_paged_across_all_holders() {
+        check_root_device_pages(&mut regression_rows());
+        check_root_device_pages(&mut MemRows::new());
     }
     #[test]
     fn sql_earliest_session_claim_expiry_skips_null_rows() {

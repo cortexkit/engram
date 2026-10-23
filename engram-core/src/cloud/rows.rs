@@ -949,7 +949,14 @@ pub fn clear_settled_session_hold<S: AccountRows>(
         // be checked against its sequence.
         hold.committed = hold.provisional.take();
     }
-    replace_session_settle_hold(rows, before.as_ref(), hold)
+    let mut effects = replace_session_settle_hold(rows, before.as_ref(), hold)?;
+    // Only a fully settled delivery advances the register. Keep the write in
+    // the batch that clears its hold so attestations never observe it early.
+    effects.push(Effect::SetSessionMaxSettledSeq {
+        session_ref: *session,
+        seq: candidate.0,
+    });
+    Ok(effects)
 }
 
 fn settled_candidate_matches(token: &SessionHoldToken, candidate: (u64, [u8; 32])) -> bool {
@@ -1303,6 +1310,12 @@ pub enum Effect {
     SetSessionAttestedSeq {
         session_ref: SessionRef,
         device: Pseudonym,
+        seq: u64,
+    },
+    /// Raise a session's settled-head register without allowing late deliveries
+    /// to lower it. Applied with the settlement's object, root and hold effects.
+    SetSessionMaxSettledSeq {
+        session_ref: SessionRef,
         seq: u64,
     },
     RemoveSessionRoot {
@@ -1986,6 +1999,15 @@ pub trait AccountRows {
     fn session_hold_protected(&self, object_id: &ObjectId) -> R<bool>;
     fn session_candidate_generation(&self, session: &SessionRef) -> R<u64>;
     fn session_attested_seq(&self, session: &SessionRef, device: &Pseudonym) -> R<Option<u64>>;
+    /// Highest fully settled token sequence, or None before any settlement.
+    fn session_max_settled_seq(&self, session: &SessionRef) -> R<Option<u64>>;
+    /// Root-owning devices for one session, sorted and strictly after `after`.
+    /// Returns at most PAGE_CAP devices; a full page may have a successor.
+    fn session_root_devices(
+        &self,
+        session: &SessionRef,
+        after: Option<Pseudonym>,
+    ) -> R<Vec<Pseudonym>>;
     /// True if a current delete claim covers this generation's manifest or
     /// any supported object, including inactive support retained for pins.
     fn generation_has_delete_claim(&self, dev: &Pseudonym, rank: u64) -> R<bool>;
@@ -2107,6 +2129,7 @@ pub struct MemRows {
     pub session_settle_holds: BTreeMap<(SessionRef, Pseudonym), SessionSettleHold>,
     pub session_candidate_generations: BTreeMap<SessionRef, u64>,
     pub session_attested_seqs: BTreeMap<(SessionRef, Pseudonym), u64>,
+    pub session_max_settled_seqs: BTreeMap<SessionRef, u64>,
     pub support_rows: BTreeMap<(Pseudonym, u64, ObjectId), SupportRow>,
     pub entry_supports: BTreeMap<(Pseudonym, u64, EntryPseudonym), Vec<ObjectId>>,
     /// Digest of each installed page of a staged publication.
@@ -2632,6 +2655,26 @@ impl AccountRows for MemRows {
             .session_attested_seqs
             .get(&(*session, *device))
             .copied())
+    }
+
+    fn session_max_settled_seq(&self, session: &SessionRef) -> R<Option<u64>> {
+        Ok(self.session_max_settled_seqs.get(session).copied())
+    }
+
+    fn session_root_devices(
+        &self,
+        session: &SessionRef,
+        after: Option<Pseudonym>,
+    ) -> R<Vec<Pseudonym>> {
+        Ok(self
+            .session_roots_rows
+            .range((*session, [0; 16])..=(*session, [255; 16]))
+            .filter(|((_, device), row)| {
+                after.is_none_or(|after| *device > after) && !row.roots.is_empty()
+            })
+            .map(|((_, device), _)| *device)
+            .take(PAGE_CAP)
+            .collect())
     }
 
     fn session_hold_protected(&self, object_id: &ObjectId) -> R<bool> {
@@ -3396,6 +3439,14 @@ impl MemRows {
                         .session_attested_seqs
                         .entry((*session_ref, *device))
                         .or_insert(*seq);
+                    *previous = (*previous).max(*seq);
+                }
+                Effect::SetSessionMaxSettledSeq { session_ref, seq } => {
+                    require_sql_integer("token_seq", *seq)?;
+                    let previous = self
+                        .session_max_settled_seqs
+                        .entry(*session_ref)
+                        .or_default();
                     *previous = (*previous).max(*seq);
                 }
                 Effect::InsertDelete(del) => {
