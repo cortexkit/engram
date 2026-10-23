@@ -620,13 +620,21 @@ fn compaction_preserves_mixed_slabs_archives_open_history_and_exact_index_ids() 
         obj: f.object(b"signed headers", SESSION_ARCHIVE_OBJECT_TYPE),
         summary: None,
     };
+    let archive2 = SessionIndexEntryV2 {
+        obj: f.object(b"next signed interval", SESSION_ARCHIVE_OBJECT_TYPE),
+        ..archive.clone()
+    };
+    let open_archive = SessionIndexEntryV2 {
+        obj: f.object(b"open signed interval", SESSION_ARCHIVE_OBJECT_TYPE),
+        ..archive.clone()
+    };
     let drop2 = f.slab(&[record("S", 2, b"x")], Some(4), &s.streams);
     let closed = f.leaf(
         vec![
             archive.clone(),
             drop.clone(),
             mixed.clone(),
-            archive.clone(),
+            archive2.clone(),
             drop2.clone(),
         ],
         true,
@@ -634,7 +642,7 @@ fn compaction_preserves_mixed_slabs_archives_open_history_and_exact_index_ids() 
     s.history
         .closed_super_indexes
         .push(f.super_index(vec![closed]));
-    s.history.open_leaf = Some(f.leaf(vec![archive.clone()], false));
+    s.history.open_leaf = Some(f.leaf(vec![open_archive.clone()], false));
     s.history.open_slab = Some(f.slab(&[record("S", 3, b"b")], None, &s.streams).obj);
     s.history.retention_floor = 5;
     s.history.folded_seq = 5;
@@ -679,7 +687,7 @@ fn compaction_preserves_mixed_slabs_archives_open_history_and_exact_index_ids() 
             f.body.folded_commit.as_ref().unwrap()
         )
         .unwrap(),
-        [archive.obj.clone(), archive.obj.clone(), archive.obj]
+        [archive.obj, archive2.obj, open_archive.obj]
     );
     assert_eq!(
         f.replay()
