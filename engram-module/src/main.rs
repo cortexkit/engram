@@ -33637,13 +33637,16 @@ mod tests {
                 g.server.remote.lock().unwrap().refuse_cas = Some("header_interval_requires_fold");
                 let before = token(&g).body.token_seq;
                 let sent = cas_requests(&g).len();
-                g.drive(false).unwrap();
+                let driven = g.drive(false);
                 assert_eq!(cas_requests(&g).len(), sent + 1);
-                assert!(g
-                    .store()
-                    .pending_writer_fold_plan(SESSION)
-                    .unwrap()
-                    .is_none());
+                assert!(
+                    g.store()
+                        .pending_writer_fold_plan(SESSION)
+                        .unwrap()
+                        .is_none(),
+                    "an interval refusal discards the plan even after it was sent"
+                );
+                driven.unwrap();
                 assert!(read_fold_journal(g.store(), SESSION)
                     .unwrap()
                     .publications
@@ -33663,9 +33666,16 @@ mod tests {
                 // Sent with its reply lost: the plan stays and fences seal.
                 f.server.remote.lock().unwrap().delay_cas = true;
                 assert!(f.drive(false).is_err());
-                let plan = f.pending();
+                let plan = f
+                    .store()
+                    .pending_writer_fold_plan(SESSION)
+                    .unwrap()
+                    .expect("a sent compaction whose reply was lost stays pending");
                 assert_eq!(plan.kind, WriterFoldKind::Compaction);
-                assert!(f.store().writer_fold_cas_sent(SESSION).unwrap());
+                assert!(
+                    f.store().writer_fold_cas_sent(SESSION).unwrap(),
+                    "cas_sent is durable before the request is sent"
+                );
                 let sent = cas_requests(&f).len();
                 let engram_store::CutOutcome::Refused { code, .. } = f
                     .store()
