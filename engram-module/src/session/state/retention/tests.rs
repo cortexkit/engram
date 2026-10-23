@@ -248,7 +248,8 @@ fn replay_checks_signed_ends_and_complete_stream_table() {
     s.history.retention_floor = 3;
     f.install(&s);
     assert_eq!(
-        f.replay().unwrap_err(),
+        f.replay()
+            .expect_err("missing stream suffix must fail signed-end check"),
         "session_stream_signed_end_mismatch",
         "missing stream suffix must fail signed-end check"
     );
