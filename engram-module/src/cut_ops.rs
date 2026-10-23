@@ -350,7 +350,9 @@ fn release_error(error: engram_store::EngramStoreError) -> Value {
 /// The cloud keeps the first receipt for a cut id forever, so the write is
 /// also the probe: success or an existing abort means the cut is aborted (a
 /// sealer that sends its manifest later gets `id_reused` and reconciles to
-/// aborted), and an existing manifest means it was published. The store then
+/// aborted), and an existing manifest receipt for the cut id gives the
+/// `published` outcome. Its digest is not compared with a local row: a
+/// manifest under this id is published, whoever's items it holds. The store then
 /// updates any local row, and, only for a session whose lease is `Active` and
 /// whose commit lists the cut, records the outcome in the released-cut set
 /// that the fold planner subtracts from the reservations it signs.
