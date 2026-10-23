@@ -443,6 +443,42 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         self.uploaded_through()
     }
 
+    /// Read a large, unpublished suffix without claiming tails first. Reserve
+    /// one slab slot for the previous fold's open slab; greedy packing of the
+    /// concatenated records cannot need more slots than these packed chunks.
+    /// Missing local rows leave the ordinary tail recovery path in charge.
+    pub fn local_backlog(&self) -> Option<SealedIncrement> {
+        if self.tail_count != 0 || self.pending_tail.is_some() {
+            return None;
+        }
+        let first_seq = self.next_upload_seq;
+        let mut last_seq = first_seq.checked_sub(1)?;
+        let mut bytes = Vec::new();
+        for _ in 0..engram_core::cloud::token::MAX_FOLD_RECORD_OBJECTS - 1 {
+            if last_seq >= self.durable_watermark {
+                break;
+            }
+            let increment = self
+                .wal
+                .read_packed(last_seq + 1, self.durable_watermark, self.tail_byte_budget)
+                .ok()?;
+            if increment.first_seq != last_seq + 1
+                || increment.last_seq < increment.first_seq
+                || increment.last_seq > self.durable_watermark
+                || increment.bytes.len() > self.tail_byte_budget
+            {
+                return None;
+            }
+            last_seq = increment.last_seq;
+            bytes.extend(increment.bytes);
+        }
+        (bytes.len() as u64 >= FOLD_TAIL_BYTES).then_some(SealedIncrement {
+            first_seq,
+            last_seq,
+            bytes,
+        })
+    }
+
     pub fn load_pending_tail_claim(
         store: &engram_store::EngramStore,
         session_ref: [u8; 16],
@@ -1006,6 +1042,78 @@ mod tests {
                 bytes: vec![1; self.record_bytes],
             })
         }
+    }
+
+    #[test]
+    fn local_backlog_bounds_slabs_and_leaves_upload_cursor_for_completion() {
+        let mut writer = WriterLoop::new_with_fold_state(
+            [1; 16],
+            SizedWal {
+                watermark: 600,
+                record_bytes: 16 * 1024,
+            },
+            Upload {
+                calls: 0,
+                floor: false,
+            },
+            Instant::now(),
+            0,
+            0,
+            PersistedFoldState {
+                barrier_count: 0,
+                tail_bytes: 0,
+                last_fold_unix_ms: 0,
+            },
+            16 * 1024,
+        );
+        writer.barrier().unwrap();
+        let input = writer.local_backlog().unwrap();
+        assert_eq!((input.first_seq, input.last_seq), (1, 256));
+        assert_eq!(input.bytes.len(), FOLD_TAIL_BYTES as usize);
+        assert_eq!(writer.uploaded_through(), 0);
+        writer.tail_count = 1;
+        assert!(
+            writer.local_backlog().is_none(),
+            "completed tails must be reused"
+        );
+    }
+
+    #[test]
+    fn local_backlog_missing_rows_falls_back_before_any_claim() {
+        let (_dir, store) = test_store();
+        let id = [0xBC; 16];
+        for _ in 0..3 {
+            store
+                .append_session_record(id, "events", None, 2 * 1024 * 1024, |offset| {
+                    super::super::records::encode(&super::super::records::Record {
+                        stream: "events".into(),
+                        offset,
+                        bytes: vec![1; 2 * 1024 * 1024],
+                    })
+                })
+                .unwrap();
+        }
+        let mut writer = WriterLoop::new(
+            id,
+            StoreWalSource::new(&store, id),
+            Upload {
+                calls: 0,
+                floor: false,
+            },
+            Instant::now(),
+        );
+        writer.barrier().unwrap();
+        assert!(writer.local_backlog().is_some());
+        rusqlite::Connection::open(_dir.0.join("writer.db"))
+            .unwrap()
+            .execute(
+                "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=2",
+                [id],
+            )
+            .unwrap();
+        assert!(writer.local_backlog().is_none());
+        assert!(store.pending_tail_claim(id).unwrap().is_none());
+        assert_eq!(writer.uploader.calls, 0);
     }
 
     struct Upload {
