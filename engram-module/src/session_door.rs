@@ -1840,7 +1840,8 @@ mod tests {
         let _cloud = use_cloud(&server, None);
         report_plane(&server, 2);
         for (method, call) in [(CHECKPOINT, &declare), (TRIM, &request)] {
-            let error = execute(&state, S, method, call).unwrap_err();
+            let error =
+                execute(&state, S, method, call).expect_err("plane 2 refuses checkpoint and trim");
             assert_eq!(
                 documented_code(method, error),
                 "plane_version_unsupported",
@@ -1880,7 +1881,10 @@ mod tests {
             )
         };
         // A supplied stream is ignored: the attested caller names the stream.
-        assert_eq!(declare(S, 4, 8).unwrap(), json!({"start":4,"end":8}));
+        assert_eq!(
+            declare(S, 4, 8).expect("the caller's own stream accepts the checkpoint"),
+            json!({"start":4,"end":8})
+        );
         assert_eq!(store.session_checkpoint_end(id, S, 4).unwrap(), Some(8));
         assert_eq!(store.session_checkpoint_end(id, T, 4).unwrap(), None);
         assert_eq!(declare(S, 0, 4).unwrap(), json!({"start":0,"end":4}));
@@ -2004,7 +2008,8 @@ mod tests {
         // This device still holds every byte, and no cloud is configured, so
         // only the mirror's floor can refuse.
         for from in [0, 4, 7] {
-            let error = read_s(&state, id, from, None).unwrap_err();
+            let error = read_s(&state, id, from, None)
+                .expect_err("a held byte below the mirror floor is refused");
             assert_eq!(
                 error,
                 json!({"error":"below_floor","floor":8}),

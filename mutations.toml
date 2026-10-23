@@ -7924,3 +7924,137 @@ target = "--lib"
 select = "expected"
 expect_red = ["retention::tests::prune_below_floor_waits_for_settled_attested_unreserved_head_and_keeps_straddler"]
 expect_message = "only rows wholly below the floor are removed"
+
+[[control]]
+id = "session-door-retention-plane-gate"
+guards = "session.checkpoint and session.trim refuse plane_version_unsupported until the Worker reports the retention plane"
+file = "engram-module/src/session_door.rs"
+old = '''    engram_core::session_plane::require_session_retention_plane(version).map_err(refusal)?;
+    Ok(version)'''
+new = '''    let _ = version;
+    Ok(engram_core::session_plane::SESSION_RETENTION_PLANE_VERSION) // NON-VACUITY BREAK'''
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::checkpoint_and_trim_refuse_until_the_cloud_plane_enables_retention"]
+expect_message = "plane 2 refuses checkpoint and trim"
+
+[[control]]
+id = "session-door-trim-answers-offline-from-the-mirror"
+guards = "With the cloud unreachable, a confirmed-state mirror stands in for the plane probe so trim refusals come from local state"
+file = "engram-module/src/session_door.rs"
+old = '''        _ if store
+            .session_confirmed_state(session_ref)'''
+new = '''        _ if false && store // NON-VACUITY BREAK
+            .session_confirmed_state(session_ref)'''
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::trim_reports_both_floors_and_every_refusal_from_the_mirror_offline"]
+expect_message = "trim_checkpoint_unknown"
+
+[[control]]
+id = "session-door-trim-reply-separates-floors"
+guards = "The session.trim reply reports the requested floor and the committed floor separately"
+file = "engram-module/src/session_door.rs"
+old = '''        "committedFloor": status.committed_floor,'''
+new = '''        "committedFloor": status.requested_floor, // NON-VACUITY BREAK'''
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::trim_reports_both_floors_and_every_refusal_from_the_mirror_offline"]
+expect_message = "committedFloor"
+
+[[control]]
+id = "session-door-retention-refusals-are-closed"
+guards = "Store refusals not documented for a retention method are reported as unavailable instead of leaking"
+file = "engram-module/src/session_door.rs"
+old = "            if documented(method, conflict.reason) =>"
+new = "            if true || documented(method, conflict.reason) => // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::retention_refusal_list_is_complete_and_hides_undocumented_store_codes"]
+expect_message = "unavailable"
+
+[[control]]
+id = "session-door-checkpoint-own-stream-only"
+guards = "session.checkpoint declares the attested caller's stream and ignores a supplied stream"
+file = "engram-module/src/session_door.rs"
+old = "        .declare_session_checkpoint(session_ref, stream, start, end, plane)"
+new = "        .declare_session_checkpoint(session_ref, params[\"stream\"].as_str().unwrap_or(stream), start, end, plane) // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::checkpoint_declares_only_the_callers_stream_and_refuses_bad_offsets"]
+expect_message = "the caller's own stream accepts the checkpoint"
+
+[[control]]
+id = "session-door-local-read-refuses-below-mirror-floor"
+guards = "A local session.read below the mirror's committed floor refuses below_floor even when the bytes are still held"
+file = "engram-module/src/session_door.rs"
+old = '''    let mut floor = mirror_floor(store, session_ref, stream)?;
+    floor.refuse_below(from)?;'''
+new = '''    let mut floor = mirror_floor(store, session_ref, stream)?; // NON-VACUITY BREAK'''
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::local_read_below_the_mirror_floor_refuses_with_the_floor"]
+expect_message = "a held byte below the mirror floor is refused"
+
+[[control]]
+id = "session-door-cloud-read-floor-from-signed-commit"
+guards = "A cloud-path read takes its floor from the authenticated commit, so a device with no or a stale mirror still refuses below_floor"
+file = "engram-module/src/session_door.rs"
+old = "            floor = match &commit {"
+new = "            let _signed_floor = match &commit { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = [
+  "session_door::tests::cloud_read_takes_the_floor_and_midstate_from_the_signed_commit",
+  "session_door::tests::reads_across_missing_local_seqs_stitch_held_appends_and_refuse_the_trimmed_stream",
+]
+expect_message = "below_floor"
+
+[[control]]
+id = "session-door-cloud-prefix-hash-starts-at-floor"
+guards = "A cut-bound cloud read resumes the prefix SHA-256 from the signed state at the floor, not from offset 0"
+file = "engram-module/src/session_door.rs"
+old = "            let mut prefix = floor.prefix.clone();"
+new = "            let mut prefix = engram_core::session_index::RunningSha256::new(); // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::cloud_read_takes_the_floor_and_midstate_from_the_signed_commit"]
+expect_message = "cut stream prefix is not contiguous"
+
+[[control]]
+id = "session-door-stitch-skips-missing-wal-seqs"
+guards = "The cloud read's local stitch treats a WAL seq the store no longer holds as not held, never as a storage error"
+file = "engram-module/src/session_door.rs"
+old = "            let stitch_end = if cut_end.is_none() { local_end } else { 0 };"
+new = "            let stitch_end = if cut_end.is_none() { local_end } else { 0 }; if stitch_end > 0 && store.session_wal_held_range(session_ref).map_err(storage)?.is_some_and(|(first, _)| first > 1) { return Err(storage(\"session WAL range is incomplete\")); } // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::reads_across_missing_local_seqs_stitch_held_appends_and_refuse_the_trimmed_stream"]
+expect_message = "session WAL range is incomplete"
