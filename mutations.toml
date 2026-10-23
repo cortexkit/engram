@@ -7290,3 +7290,61 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::removal_journal_captures_after_the_database_snapshot_it_describes"]
 expect_message = "after_databases must follow every database pass"
+
+[[control]]
+id = "session-roots-release-superseded-holders"
+guards = "An attestation at the settled head releases former holders' roots and starts grace for their exclusive objects"
+file = "engram-worker/src/reclamation_tasks.rs"
+old = "    if max_settled == Some(token_seq) {"
+new = "    if false && max_settled == Some(token_seq) { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::settled_head_attestation_releases_only_superseded_roots"]
+expect_message = "former-only slab must start grace at supersession"
+
+[[control]]
+id = "session-roots-fence-superseded-attestations"
+guards = "A former holder cannot restore roots with an attestation older than the head that superseded it"
+file = "engram-worker/src/reclamation_tasks.rs"
+old = '''                        device: *other,
+                        seq: token_seq,'''
+new = '''                        device: *other,
+                        seq: 0, // NON-VACUITY BREAK'''
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::superseded_holder_cannot_restore_roots_with_late_attestation"]
+expect_message = "superseded holder must inherit the newer attestation fence"
+
+[[control]]
+id = "session-roots-supersession-needs-settled-sequence"
+guards = "An attestation below the settled-head register cannot release another holder's roots"
+file = "engram-worker/src/reclamation_tasks.rs"
+old = "    if max_settled == Some(token_seq) {"
+new = "    if max_settled.is_some_and(|settled| token_seq <= settled) { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::attestation_off_settled_sequence_preserves_other_devices_roots"]
+expect_message = "off-register attestation must retain former roots"
+
+[[control]]
+id = "session-settled-sequence-is-monotonic"
+guards = "Late settlement deliveries cannot lower the Account DO's per-session settled-head register"
+file = "engram-worker/src/rows_sql.rs"
+old = "ON CONFLICT(session_ref) DO UPDATE SET seq=MAX(seq,excluded.seq)"
+new = "ON CONFLICT(session_ref) DO UPDATE SET seq=excluded.seq /* NON-VACUITY BREAK */"
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::settled_sequence_register_is_monotonic_transactional_and_session_scoped"]
+expect_message = "late settlement must not lower the settled register"
