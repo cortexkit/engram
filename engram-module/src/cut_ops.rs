@@ -1358,7 +1358,8 @@ mod tests {
                 "lease_not_active",
                 "unavailable",
                 "unavailable",
-            ]
+            ],
+            "release refusals in order"
         );
         for code in &codes {
             assert!(
@@ -1395,7 +1396,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             reply,
-            json!({"outcome":"aborted","reservationDropped":true})
+            json!({"outcome":"aborted","reservationDropped":true}),
+            "the forced fold dropped the reservation"
         );
         assert_eq!(driven, vec![SESSION]);
         assert_eq!(
@@ -1437,7 +1439,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             reply,
-            json!({"outcome":"aborted","reservationDropped":true})
+            json!({"outcome":"aborted","reservationDropped":true}),
+            "the forced fold dropped the reservation"
         );
     }
 
@@ -1467,7 +1470,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             reply,
-            json!({"outcome":"published","reservationDropped":true})
+            json!({"outcome":"published","reservationDropped":true}),
+            "the forced fold dropped the reservation"
         );
         assert_eq!(
             store.session_cut(ID).unwrap().unwrap().state,
@@ -1584,7 +1588,10 @@ mod tests {
         let reply = seal(&store, ID, &[item(&store)], [2; 16]).unwrap();
         assert_eq!(reply["state"], "pending");
         let cancelled = json!([{"sessionRef":crate::hex16(&SESSION),"stream":MC,"cancelledFloor":100,"committedFloor":0}]);
-        assert_eq!(reply["cancelledFloors"], cancelled);
+        assert_eq!(
+            reply["cancelledFloors"], cancelled,
+            "the seal reply names the cancelled floor"
+        );
         let trim = store.session_trim_status(SESSION, MC).unwrap();
         assert_eq!((trim.requested_floor, trim.committed_floor), (0, 0));
         assert_eq!(
@@ -1768,7 +1775,11 @@ mod tests {
         // The writer reports a pass, but the confirmed commit still omits the
         // cut, as when it completed a fold planned before the seal.
         let current = cover_pass(&state, &server.target);
-        assert_eq!(*forced.borrow(), vec![true]);
+        assert_eq!(
+            *forced.borrow(),
+            vec![true],
+            "coverage forces a fold exactly where a commit can carry reservations"
+        );
         assert_eq!(current.state, CutState::Pending, "retried, never failed");
         assert!(!current.publish_sent && current.failure.is_none());
         assert!(
@@ -1806,7 +1817,11 @@ mod tests {
             );
             let forced = stub_writer();
             let current = cover_pass(&state, &server.target);
-            assert_eq!(*forced.borrow(), vec![force], "plane {plane}");
+            assert_eq!(
+                *forced.borrow(),
+                vec![force],
+                "coverage forces a fold exactly where a commit can carry reservations (plane {plane})"
+            );
             assert!(
                 current.publish_sent,
                 "a session without a confirmed reservation table publishes once covered"

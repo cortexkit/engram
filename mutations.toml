@@ -8058,3 +8058,145 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["session_door::tests::reads_across_missing_local_seqs_stitch_held_appends_and_refuse_the_trimmed_stream"]
 expect_message = "session WAL range is incomplete"
+
+[[control]]
+id = "cut-ops-cover-missing-reservation-retries"
+guards = "Coverage leaves a cut Pending without publish_sent when the confirmed commit does not list it yet, and never fails the cut for that"
+file = "engram-module/src/cut_ops.rs"
+old = '''        if ready.state != CutState::Pending || !ready.publish_sent {
+            return Ok(());
+        }'''
+new = '''        if ready.state != CutState::Pending { return Ok(()); } if !ready.publish_sent { return fail(store, current, named[0].session_ref, "reservation_missing"); } // NON-VACUITY BREAK'''
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::cover_publishes_only_after_a_forced_fold_lists_the_cut"]
+expect_message = "retried, never failed"
+
+[[control]]
+id = "cut-ops-cover-forces-fold-for-reservations"
+guards = "Coverage drives the writer with force_fold for a session whose confirmed commit can carry reservations, so the reservation lands even with nothing pending"
+file = "engram-module/src/cut_ops.rs"
+old = "            let force_fold = reservation_needs_fold(store, target, session)?;"
+new = "            let force_fold = false; // NON-VACUITY BREAK"
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = [
+  "cut_ops::tests::cover_publishes_only_after_a_forced_fold_lists_the_cut",
+  "cut_ops::tests::cover_forces_a_fold_only_where_a_commit_can_carry_reservations",
+]
+expect_message = "coverage forces a fold exactly where a commit can carry reservations"
+
+[[control]]
+id = "cut-ops-release-refuses-before-any-receipt"
+guards = "cut.release refuses cut_release_unknown or lease_not_active before writing an Abort receipt, so an unrelated device cannot abort another device's cut"
+file = "engram-module/src/cut_ops.rs"
+old = "            if held.is_none() && !listing.iter().any(|(_, active)| *active) {"
+new = "            if false && held.is_none() { // NON-VACUITY BREAK"
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::release_refusals_are_documented_and_write_no_receipt"]
+expect_message = "a refused or repeated release must not write a receipt"
+
+[[control]]
+id = "cut-ops-release-serves-devices-without-a-row"
+guards = "cut.release is served from the active lease and confirmed commit alone, not routed through the sealer-only abort path that answers not_found without a row"
+file = "engram-module/src/cut_ops.rs"
+old = "            let held = store.session_cut(id).map_err(storage)?;"
+new = "            let held = Some(row(store.abort_session_cut(id).map_err(storage)?)?); // NON-VACUITY BREAK"
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = [
+  "cut_ops::tests::release_refusals_are_documented_and_write_no_receipt",
+  "cut_ops::tests::release_without_a_row_aborts_and_the_forced_fold_drops_the_reservation",
+  "cut_ops::tests::release_reports_the_reservation_kept_until_a_fold_omits_it",
+]
+expect_message = "not_found"
+
+[[control]]
+id = "cut-ops-release-dropped-reads-the-mirror"
+guards = "reservationDropped is true only when no confirmed commit on the device lists the cut, never merely because the released-cut entry was written"
+file = "engram-module/src/cut_ops.rs"
+old = "    let dropped = listing_containers(store, id)?.is_empty();"
+new = "    let dropped = store.released_session_cut(id).map_err(storage)?.is_some(); // NON-VACUITY BREAK"
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::release_reports_the_reservation_kept_until_a_fold_omits_it"]
+expect_message = "a stored release is not a dropped reservation"
+
+[[control]]
+id = "cut-ops-release-drives-a-forced-fold"
+guards = "cut.release under an active lease drives a forced fold so the next signed commit omits the released cut"
+file = "engram-module/src/cut_ops.rs"
+old = "            drive(*session);"
+new = "            let _ = session; // NON-VACUITY BREAK"
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = [
+  "cut_ops::tests::release_without_a_row_aborts_and_the_forced_fold_drops_the_reservation",
+  "cut_ops::tests::release_reports_the_reservation_kept_until_a_fold_omits_it",
+  "cut_ops::tests::release_of_a_published_cut_keeps_publication_and_drops_its_reservation",
+]
+expect_message = "the forced fold dropped the reservation"
+
+[[control]]
+id = "cut-ops-release-plane-gate"
+guards = "cut.release refuses plane_version_unsupported below the retention plane before any other check"
+file = "engram-module/src/cut_ops.rs"
+old = "    engram_core::session_plane::require_session_retention_plane(plane).map_err(refusal)?;"
+new = "    // NON-VACUITY BREAK"
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::release_refusals_are_documented_and_write_no_receipt"]
+expect_message = "release refusals in order"
+
+[[control]]
+id = "cut-ops-seal-reply-names-cancelled-floor"
+guards = "The cut.seal reply names each trim floor the seal cancelled"
+file = "engram-module/src/cut_ops.rs"
+old = "                \"cancelledFloor\": floor.requested_floor,"
+new = "                \"cancelledFloor\": floor.committed_floor, // NON-VACUITY BREAK"
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::seal_reply_names_cancelled_floors_and_refuses_while_a_compaction_is_planned"]
+expect_message = "the seal reply names the cancelled floor"
+
+[[control]]
+id = "session-door-declares-cut-release"
+guards = "The session door declares cut.release in its manifest operations and routes it, so Entorhinal can reach it"
+file = "engram-module/src/session_door.rs"
+old = '''    "cut.read",
+    "cut.release",
+];'''
+new = '''    "cut.read", // NON-VACUITY BREAK
+];'''
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::cut_release_is_a_declared_door_operation_served_only_to_entorhinal"]
+expect_message = "the manifest declares cut.release"
