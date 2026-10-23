@@ -8169,10 +8169,10 @@ impl EngramState {
             .map_err(|error| ("writer_claim_failed".into(), error))?;
         if local_backlog.is_none() && completed.is_empty() && !force_fold && !writer.fold_due(now) {
             writer.persist_fold_state(store).map_err(store_error)?;
-            // Nothing else is due, so this pass may take one bounded
-            // compaction step. Ordinary folds always take precedence: they
-            // return above, and a step's barrier increment eventually makes
-            // the next ordinary fold due even without new appends.
+            // No ordinary fold is due (folds take precedence and are
+            // published below), so this pass may take one bounded compaction
+            // step. Each completed step raises the barrier count, which
+            // eventually makes an ordinary fold due even without new appends.
             writer_compaction_step(
                 store,
                 target,
