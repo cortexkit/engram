@@ -31,7 +31,8 @@ seven before building and signing a release, in a separate target directory.
 
 The pinned 0.12.0 Cargo runner provides strict named-test and executed-count
 accounting. A whole-target serial baseline of the engram-module bin
-(--test-threads=1, about 437 tests) exceeded the default deadline on this Mac.
+(--test-threads=1, about 437 tests) exceeded the default deadline on the
+maintainer's machine.
 Its inline guards use `select = "expected"`: only the exact `expect_red` names run
 on both the baseline and the mutant. Core restore rows also select exact guards
 rather than repeat unrelated large capture fixtures. Store and Worker unit rows

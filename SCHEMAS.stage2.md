@@ -16,7 +16,8 @@ or a smaller page) before retrying; do not blindly repeat a mutation.
 ## Operator approval
 
 Destructive and secret-bearing management requests require a fresh approval
-from the person at the Mac through the daemon's Touch ID prompt. Arguments
+from the person at the machine through the daemon's operator confirmation
+(Touch ID on macOS). Arguments
 are validated before confirmation, and a refusal never enters the operation.
 `confirm:true` and confirmation phrases remain required where documented;
 they do not replace operator presence. Callers must allow **at least 300 s**

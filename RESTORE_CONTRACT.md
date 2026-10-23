@@ -215,8 +215,8 @@ before a `restore.run` install; stopping the owner is the caller's job.
 **Fenced stores on another machine.** A module whose store uses
 cortexkit-store fenced writes must be built with cortexkit-store 0.2.5 or
 later on the 0.2 line, or 0.3.3 or later on the 0.3 line (both with
-cortexkit-lease 0.1.4), before its store is restored onto another Mac, or
-onto the same Mac after its `.lease` files were lost. Lease files are
+cortexkit-lease 0.1.4), before its store is restored onto another machine, or
+onto the same machine after its `.lease` files were lost. Lease files are
 machine-local and engram never captures them. On older versions the new
 lease starts at epoch 1 while the database still records the old writer's
 higher epoch, so every fenced write is refused. From those versions on, the
