@@ -7548,3 +7548,241 @@ target = "--lib"
 select = "expected"
 expect_red = ["retention::tests::confirmed_reservations_count_toward_the_seal_cap"]
 expect_message = "expected cut_reservations_full"
+
+[[control]]
+id = "session-replay-signed-stream-end"
+guards = "Replay detects a missing stream suffix even when the final WAL sequence is present"
+file = "engram-module/src/session/state/replay.rs"
+old = "if replay.offsets.get(&stream.label) != Some(&stream.end) {"
+new = "if false && replay.offsets.get(&stream.label) != Some(&stream.end) { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::replay_checks_signed_ends_and_complete_stream_table"]
+expect_message = "missing stream suffix must fail signed-end check"
+
+[[control]]
+id = "session-replay-floor-straddle"
+guards = "Replay rejects records crossing the signed stream floor"
+file = "engram-module/src/session/state/replay.rs"
+old = "if record.offset < floor && end > floor {"
+new = "if false && record.offset < floor && end > floor { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::replay_refuses_straddles_and_summary_or_open_slab_count_mismatches"]
+expect_message = "session_record_straddles_floor"
+
+[[control]]
+id = "session-replay-open-slab-sequence"
+guards = "The open slab keeps its original sequence after closed-history gaps"
+file = "engram-module/src/session/state/replay.rs"
+old = "replay.slab(&raw, streams.map(|_| commit.retention_floor), None, true)?;"
+new = "replay.slab(&raw, None, None, true)?; // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::replay_checks_signed_ends_and_complete_stream_table"]
+expect_message = "session_fold_record_count_invalid"
+
+[[control]]
+id = "session-replay-below-floor-contiguity"
+guards = "Retained below-floor records do not impose contiguity or reach read callbacks"
+file = "engram-module/src/session/state/replay.rs"
+old = "if end <= floor {"
+new = "if false && end <= floor { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::replay_keeps_original_sequences_across_legacy_entries_and_below_floor_records"]
+expect_message = "session stream offset is discontinuous"
+
+[[control]]
+id = "session-first-retention-fold-end"
+guards = "The first retention fold signs only the indexed end at its folded sequence"
+file = "engram-module/src/session/state/retention.rs"
+old = ".session_stream_covered_offset(body.session_ref, &label, body.last_seq)"
+new = ".session_stream_covered_offset(body.session_ref, &label, u64::MAX) // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::first_esc2_fold_requires_every_index_and_signs_only_the_folded_end"]
+expect_message = "folded end, not durable end"
+
+[[control]]
+id = "session-first-retention-fold-reservation-cap"
+guards = "Too many reserving cuts keep the first retention fold on ESC1"
+file = "engram-module/src/session/state/retention.rs"
+old = "if cuts.len() > SESSION_CUT_RESERVATIONS {"
+new = "if false && cuts.len() > SESSION_CUT_RESERVATIONS { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::first_esc2_fold_refuses_broken_index_chain_and_excess_reservations"]
+expect_message = "cut_reservations_full"
+
+[[control]]
+id = "session-retention-stable-stream-slots"
+guards = "New streams append slots without changing existing ESI2 range identities"
+file = "engram-module/src/session/state/retention.rs"
+old = "    let state = SessionCommitV2 {"
+new = "    streams.sort_by(|a, b| a.label.cmp(&b.label)); // NON-VACUITY BREAK\n    let state = SessionCommitV2 {"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::fold_appends_stream_slots_without_resorting_esi2_ranges"]
+expect_message = "session_stream_table_not_append_only"
+
+[[control]]
+id = "session-compaction-mixed-stream-evidence"
+guards = "A mixed slab remains reachable when any stream range is untrimmed"
+file = "engram-module/src/session/state/retention.rs"
+old = ".all(|v| v);"
+new = ".any(|v| v); // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::compaction_preserves_mixed_slabs_archives_open_history_and_exact_index_ids"]
+expect_message = "mixed slabs must stay reachable"
+
+[[control]]
+id = "session-compaction-preserves-header-archives"
+guards = "Rewritten closed leaves preserve header archives and their order"
+file = "engram-module/src/session/state/retention.rs"
+old = "        let leaf = &leaves[*l];"
+new = "        let mut leaf = leaves[*l].clone();\n        leaf.index.entries.retain(|e| e.kind == ChildKind::Slab); // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::compaction_preserves_mixed_slabs_archives_open_history_and_exact_index_ids"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "session-compaction-fresh-index-ids"
+guards = "Compaction CAS indexes include every fresh top-level super"
+file = "engram-module/src/session/state/retention.rs"
+old = "    step.index_ids = index_ids(&step.state.history);"
+new = "    step.index_ids.clear(); // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::compaction_preserves_mixed_slabs_archives_open_history_and_exact_index_ids"]
+expect_message = "CAS index_ids must exactly name new top-level indexes"
+
+[[control]]
+id = "session-compaction-four-leaf-cap"
+guards = "Idle compaction steps decide at most four leaves under one super"
+file = "engram-module/src/session/state/retention.rs"
+old = "pub const MAX_COMPACTION_LEAVES: usize = 4;"
+new = "pub const MAX_COMPACTION_LEAVES: usize = 5; // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::compaction_idle_sweep_crosses_sixty_four_steps_and_removes_empty_indexes"]
+expect_message = "compaction leaf cap"
+
+[[control]]
+id = "session-compaction-verify-byte-cap"
+guards = "Legacy slab downloads stop at the byte budget within a leaf"
+file = "engram-module/src/session/state/retention.rs"
+old = ".is_none_or(|v| v > verify_budget)"
+new = ".is_none_or(|v| v > u64::MAX) // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::compaction_partial_leaf_budget_and_discard_preserve_sequence_cursor_progress"]
+expect_message = "verification byte cap"
+
+[[control]]
+id = "session-compaction-defers-tail-only-floor"
+guards = "A checkpoint above the signed folded end cannot raise a floor"
+file = "engram-module/src/session/state/retention.rs"
+old = "if floor.checkpoint_end > stream.end {"
+new = "if false && floor.checkpoint_end > stream.end { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::compaction_defers_tail_only_checkpoint_and_respects_header_interval"]
+expect_message = "tail-only checkpoint must wait for an ordinary fold"
+
+[[control]]
+id = "session-compaction-partial-leaf-cursor"
+guards = "A budget stop resumes at the undecided sequence in the same leaf"
+file = "engram-module/src/session/state/retention.rs"
+old = "next = Some(entry.summary.as_ref().unwrap().first_seq);"
+new = "next = Some(entry.summary.as_ref().unwrap().last_seq + 1); // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::compaction_partial_leaf_budget_and_discard_preserve_sequence_cursor_progress"]
+expect_message = "partial leaf must resume at an entry sequence, not the next leaf"
+
+[[control]]
+id = "session-compaction-removes-empty-leaves"
+guards = "Idle sweeps remove emptied leaves instead of declaring empty indexes"
+file = "engram-module/src/session/state/retention.rs"
+old = "if leaf.index.entries.is_empty() {"
+new = "if false && leaf.index.entries.is_empty() { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::compaction_idle_sweep_crosses_sixty_four_steps_and_removes_empty_indexes"]
+expect_message = "empty indexes must be removed"
+
+[[control]]
+id = "session-first-retention-fold-complete-index"
+guards = "A durable stream without any indexed records blocks first ESC2 migration"
+file = "engram-module/src/session/state/retention.rs"
+old = "                .is_none()"
+new = "                .is_some_and(|_| false) // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::first_esc2_fold_requires_every_index_and_signs_only_the_folded_end"]
+expect_message = "a stream with no index rows must block ESC2"
+
+[[control]]
+id = "session-compaction-legacy-successor-anchor"
+guards = "An untouched legacy open-leaf slab cannot follow a newly dropped sequence gap"
+file = "engram-module/src/session/state/retention.rs"
+old = ".map_or(state.history.open_slab.is_some(), |e| e.summary.is_some())"
+new = ".map_or(state.history.open_slab.is_some(), |_e| true) // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::compaction_keeps_gap_anchor_before_untouched_legacy_open_leaf"]
+expect_message = "legacy successor needs a sequence anchor"

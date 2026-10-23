@@ -7,13 +7,19 @@
 use super::writer::{TailUpload, TailUploader, WalSource, WriterLoop, TAIL_BYTE_BUDGET};
 use crate::{cloud::CloudTarget, keystore::Keystore};
 use engram_core::commit::{
-    CommitRef, ObjRef, SessionCommit, SessionIndex, SessionIndexChildKind as ChildKind,
-    SessionIndexEntry, SessionIndexLevel as Level, SignedSessionCommit, SESSION_INDEX_FANOUT,
-    SESSION_SUPER_SLOTS,
+    CommitRef, DecodedSessionCommit, ObjRef, SessionCommit, SessionIndex,
+    SessionIndexChildKind as ChildKind, SessionIndexEntry, SessionIndexLevel as Level,
+    SignedSessionCommit, SESSION_INDEX_FANOUT, SESSION_SUPER_SLOTS,
 };
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 
 pub const SESSION_ARCHIVE_OBJECT_TYPE: ObjectType = ObjectType::TokenHeaderArchive;
+
+mod replay;
+// The legacy entry point remains the production default; the lease driver does
+// not yet use the retention planner.
+#[allow(dead_code)]
+pub mod retention;
 
 fn object_error(code: &str, id: &[u8; 16]) -> String {
     let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -114,6 +120,18 @@ fn read_commit_cached(
     reference: &CommitRef,
     cache: Option<&super::read_cache::ReadCache>,
 ) -> Result<SessionCommit, String> {
+    Ok(read_authenticated_commit(target, ks, reference, cache)?
+        .history()
+        .clone())
+}
+
+/// Authenticate either commit generation without discarding signed stream state.
+pub fn read_authenticated_commit(
+    target: &CloudTarget,
+    ks: &Keystore,
+    reference: &CommitRef,
+    cache: Option<&super::read_cache::ReadCache>,
+) -> Result<DecodedSessionCommit, String> {
     let (raw, _) = open_object(
         target,
         ks,
@@ -123,9 +141,14 @@ fn read_commit_cached(
         ObjectType::Slab,
         cache,
     )?;
-    let commit = SignedSessionCommit::decode_plaintext(&raw)
+    let commit = DecodedSessionCommit::decode_plaintext(&raw)
         .map_err(|_| object_error("session_commit_malformed", &reference.object_id))?;
-    if commit.commit_hash().map_err(str::to_owned)? != reference.commit_hash
+    let hash = match &commit {
+        DecodedSessionCommit::V1(commit) => commit.commit_hash(),
+        DecodedSessionCommit::V2(commit) => commit.commit_hash(),
+    }
+    .map_err(str::to_owned)?;
+    if hash != reference.commit_hash
         || !ks.roster_devices.iter().any(|(key, _)| {
             ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| commit.verify(&key))
         })
@@ -135,7 +158,7 @@ fn read_commit_cached(
             &reference.object_id,
         ));
     }
-    Ok(commit.body)
+    Ok(commit)
 }
 
 pub fn read_index(
@@ -154,8 +177,20 @@ fn read_index_cached(
     level: Level,
     cache: Option<&super::read_cache::ReadCache>,
 ) -> Result<SessionIndex, String> {
+    Ok(retention::membership(&read_index_with_summaries(
+        target, ks, reference, level, cache,
+    )?))
+}
+
+fn read_index_with_summaries(
+    target: &CloudTarget,
+    ks: &Keystore,
+    reference: &ObjRef,
+    level: Level,
+    cache: Option<&super::read_cache::ReadCache>,
+) -> Result<engram_core::commit::SessionIndexV2, String> {
     let raw = read_reference_cached(target, ks, reference, ObjectType::Slab, cache)?;
-    let index = SessionIndex::decode(&raw)
+    let index = engram_core::commit::SessionIndexV2::decode(&raw)
         .map_err(|_| object_error("session_index_malformed", &reference.object_id))?;
     if index.level != level {
         return Err(object_error(
@@ -296,49 +331,9 @@ pub fn visit_records(
     ks: &Keystore,
     body: &engram_core::cloud::token::TokenBody,
     cache: Option<&super::read_cache::ReadCache>,
-    mut visit: impl FnMut(u64, super::records::Record) -> Result<(), String>,
+    visit: impl FnMut(u64, super::records::Record) -> Result<(), String>,
 ) -> Result<std::collections::BTreeMap<String, u64>, String> {
-    let mut offsets = std::collections::BTreeMap::<String, u64>::new();
-    let mut seq = 0;
-    let mut slab = |reference: &ObjRef| -> Result<(), String> {
-        let raw = read_reference_cached(target, ks, reference, ObjectType::Slab, cache)?;
-        for record in super::records::decode(&raw)? {
-            let end = offsets.entry(record.stream.clone()).or_default();
-            if record.offset != *end {
-                return Err("session stream offset is discontinuous".into());
-            }
-            *end = end
-                .checked_add(record.bytes.len() as u64)
-                .ok_or("session stream offset overflow")?;
-            seq += 1;
-            visit(seq, record)?;
-        }
-        Ok(())
-    };
-    if let Some(reference) = &body.folded_commit {
-        let commit = read_commit_cached(target, ks, reference, cache)?;
-        if commit.folded_seq > body.last_seq {
-            return Err("session_fold_sequence_invalid".into());
-        }
-        history_entries_cached(target, ks, &commit, cache, |entry| match entry.kind {
-            ChildKind::Slab => slab(&entry.obj),
-            ChildKind::HeaderArchive => {
-                read_reference_cached(target, ks, &entry.obj, SESSION_ARCHIVE_OBJECT_TYPE, cache)
-                    .map(|_| ())
-            }
-            ChildKind::LeafIndex => Err("session_index_child_kind_invalid".into()),
-        })?;
-        if let Some(reference) = &commit.open_slab {
-            slab(reference)?;
-        }
-    }
-    for reference in &body.tails {
-        slab(reference)?;
-    }
-    if seq != body.last_seq {
-        return Err("cloud record count disagrees with token".into());
-    }
-    Ok(offsets)
+    replay::visit_records(target, ks, body, cache, visit)
 }
 
 #[derive(Debug)]
@@ -509,6 +504,22 @@ pub enum FoldInput {
     LocalBacklog(super::writer::SealedIncrement),
 }
 
+/// Preserve the existing fold result and also carry authenticated stream floors,
+/// ends and reservations for the driver to persist alongside the confirmed head.
+#[derive(Debug)]
+pub struct RetentionFoldPlan {
+    pub fold: IncrementalFoldPlan,
+    #[allow(dead_code)]
+    pub retention: Option<engram_core::commit::SessionCommitV2>,
+}
+
+impl std::ops::Deref for RetentionFoldPlan {
+    type Target = IncrementalFoldPlan;
+    fn deref(&self) -> &Self::Target {
+        &self.fold
+    }
+}
+
 /// Plan over the local open slab and records after the previous commit's
 /// folded sequence through the input token's last sequence. On an empty or
 /// partial WAL only the open slab and current tails are fetched; immutable
@@ -524,28 +535,55 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
     limits: FoldLimits,
     source: FoldInput,
 ) -> Result<IncrementalFoldPlan, FoldError> {
+    plan_incremental_fold_with_plane(target, ks, body, writer, store, archives, limits, source, 2)
+        .map(|plan| plan.fold)
+}
+
+/// The lease driver supplies the probed cloud-plane version. The legacy entry
+/// point deliberately remains plane 2 until that driver opts into retention.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
+    target: &CloudTarget,
+    ks: &Keystore,
+    body: &engram_core::cloud::token::TokenBody,
+    writer: &mut WriterLoop<W, U>,
+    store: &engram_store::EngramStore,
+    archives: &[ObjRef],
+    limits: FoldLimits,
+    source: FoldInput,
+    plane_version: u64,
+) -> Result<RetentionFoldPlan, FoldError> {
     if body.tails.len() > engram_core::cloud::token::MAX_TOKEN_TAILS || archives.len() > 1 {
         return Err("session_fold_input_exceeded".into());
     }
-    let mut state = body
+    let previous = body
         .folded_commit
         .as_ref()
-        .map(|reference| read_commit(target, ks, reference))
-        .transpose()?
+        .map(|reference| read_authenticated_commit(target, ks, reference, None))
+        .transpose()?;
+    let mut state = previous
+        .as_ref()
+        .map(|c| c.history().clone())
         .unwrap_or_else(empty_state);
     let previous_folded_seq = state.folded_seq;
     if state.folded_seq > body.last_seq {
         return Err("session_fold_sequence_invalid".into());
     }
-    let mut leaf = state
+    let leaf_v2 = state
         .open_leaf
         .as_ref()
-        .map(|reference| read_index(target, ks, reference, Level::Leaf))
+        .map(|reference| read_index_with_summaries(target, ks, reference, Level::Leaf, None))
         .transpose()?
-        .unwrap_or(SessionIndex {
+        .unwrap_or(engram_core::commit::SessionIndexV2 {
             level: Level::Leaf,
             entries: vec![],
         });
+    let mut summaries = leaf_v2
+        .entries
+        .iter()
+        .filter_map(|e| e.summary.clone().map(|s| (e.obj.object_id, s)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut leaf = retention::membership(&leaf_v2);
     let mut super_index = state
         .open_super_index
         .as_ref()
@@ -613,6 +651,14 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
     if records.len() as u64 != expected_count {
         return Err("session_fold_record_count_invalid".into());
     }
+    let mut retention = retention::fold_state(
+        store,
+        body,
+        previous.as_ref(),
+        &records,
+        first_seq,
+        plane_version,
+    )?;
     let slabs = repack(&records, first_seq, limits.tail_byte_budget)?;
     if slabs.len() > engram_core::cloud::token::MAX_FOLD_RECORD_OBJECTS {
         return Err("session_fold_input_exceeded".into());
@@ -683,6 +729,16 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
             state.open_slab = Some(reference);
             state.retention_floor = first;
         } else {
+            if let Some(state) = &retention {
+                let start =
+                    usize::try_from(first - first_seq).map_err(|_| "session_sequence_overflow")?;
+                let end = usize::try_from(last - first_seq + 1)
+                    .map_err(|_| "session_sequence_overflow")?;
+                summaries.insert(
+                    reference.object_id,
+                    retention::summarize(&records[start..end], first, &state.streams)?,
+                );
+            }
             leaf.entries.push(SessionIndexEntry {
                 kind: ChildKind::Slab,
                 obj: reference,
@@ -697,7 +753,7 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
     }
     let mut indexes = Vec::new();
     let leaf_ref = seal(
-        &leaf.encode()?,
+        &retention::encode_index(&leaf, &summaries, retention.is_some(), plane_version)?,
         0,
         body.last_seq,
         b"engram/fold-leaf",
@@ -707,7 +763,7 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
     indexes.push((leaf_ref, leaf));
     if changed_super {
         let super_ref = seal(
-            &super_index.encode()?,
+            &retention::encode_index(&super_index, &summaries, retention.is_some(), plane_version)?,
             0,
             body.last_seq,
             b"engram/fold-super",
@@ -717,12 +773,13 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
         indexes.push((super_ref, super_index));
     }
     state.folded_seq = body.last_seq;
-    let signed = SignedSessionCommit::build(
-        state.clone(),
-        &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
-    )?;
+    if let Some(retention) = &mut retention {
+        retention.history = state.clone();
+    }
+    let (plaintext, commit_hash) =
+        retention::sign_commit(&state, retention.as_ref(), ks, plane_version)?;
     let reference = seal(
-        &signed.to_plaintext()?,
+        &plaintext,
         0,
         body.last_seq,
         b"engram/fold-commit",
@@ -730,7 +787,7 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
     )?;
     let commit_ref = CommitRef {
         object_id: reference.object_id,
-        commit_hash: signed.commit_hash()?,
+        commit_hash,
         key_epoch: epoch,
         encoding_id: Encoding::Raw as u8,
     };
@@ -740,14 +797,17 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
     writer
         .persist_claim_seq(store)
         .map_err(|error| error.to_string())?;
-    Ok(IncrementalFoldPlan {
-        previous_folded_seq,
-        state,
-        commit_ref,
-        uploads,
-        indexes,
-        input_first_seq: first_seq,
-        input_records: records,
+    Ok(RetentionFoldPlan {
+        retention,
+        fold: IncrementalFoldPlan {
+            previous_folded_seq,
+            state,
+            commit_ref,
+            uploads,
+            indexes,
+            input_first_seq: first_seq,
+            input_records: records,
+        },
     })
 }
 
@@ -829,13 +889,13 @@ pub(crate) mod tests {
             unknown: Default::default(),
         }
     }
-    struct NoUpload;
+    pub(crate) struct NoUpload;
     impl TailUploader for NoUpload {
         fn put_tail(&mut self, _: TailUpload) -> Result<(), UploadError> {
             panic!("folds must use the batched uploader")
         }
     }
-    fn store() -> (crate::session::TestDirectory, engram_store::EngramStore) {
+    pub(crate) fn store() -> (crate::session::TestDirectory, engram_store::EngramStore) {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "engram-fold-{}-{}-{}",
@@ -858,7 +918,7 @@ pub(crate) mod tests {
         .unwrap();
         (crate::session::TestDirectory(dir), store)
     }
-    fn body() -> engram_core::cloud::token::TokenBody {
+    pub(crate) fn body() -> engram_core::cloud::token::TokenBody {
         use engram_core::cloud::token::{TokenBody, TokenHints, TOKEN_FMT};
         TokenBody {
             fmt: TOKEN_FMT,

@@ -1,0 +1,170 @@
+use super::*;
+use engram_core::commit::{SessionIndexEntryV2, SessionSlabSummary, SessionStream};
+use std::collections::BTreeMap;
+
+struct Replay<'a, F> {
+    seq: u64,
+    offsets: BTreeMap<String, u64>,
+    streams: Option<&'a [SessionStream]>,
+    visit: F,
+}
+
+impl<F: FnMut(u64, super::super::records::Record) -> Result<(), String>> Replay<'_, F> {
+    fn slab(
+        &mut self,
+        raw: &[u8],
+        first: Option<u64>,
+        summary: Option<&SessionSlabSummary>,
+        folded: bool,
+    ) -> Result<(), String> {
+        let records = super::super::records::decode(raw)?;
+        let first = first.unwrap_or(self.seq.checked_add(1).ok_or("session_sequence_overflow")?);
+        if first <= self.seq {
+            return Err("session_fold_sequence_invalid".into());
+        }
+        let last = first
+            .checked_add(records.len() as u64)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or("session_sequence_overflow")?;
+        if let Some(summary) = summary {
+            if last != summary.last_seq {
+                return Err("session_summary_record_count_invalid".into());
+            }
+            if let Some(streams) = self.streams {
+                let mut expected = summary.clone();
+                expected.ranges.sort_by_key(|r| r.stream_slot);
+                if retention::summarize(&records, first, streams)? != expected {
+                    return Err("session_summary_ranges_invalid".into());
+                }
+            }
+        }
+        for (at, record) in records.into_iter().enumerate() {
+            self.seq = first + at as u64;
+            let signed = self
+                .streams
+                .and_then(|streams| streams.iter().find(|s| s.label == record.stream));
+            if folded && self.streams.is_some() && signed.is_none() {
+                return Err("session_stream_table_incomplete".into());
+            }
+            let floor = signed.map_or(0, |s| s.floor);
+            let end = record
+                .offset
+                .checked_add(record.bytes.len() as u64)
+                .ok_or("session stream offset overflow")?;
+            if record.offset < floor && end > floor {
+                return Err("session_record_straddles_floor".into());
+            }
+            if end <= floor {
+                continue;
+            }
+            let expected = self.offsets.entry(record.stream.clone()).or_insert(floor);
+            if record.offset != *expected {
+                return Err("session stream offset is discontinuous".into());
+            }
+            *expected = end;
+            (self.visit)(self.seq, record)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn visit_records(
+    target: &CloudTarget,
+    ks: &Keystore,
+    body: &engram_core::cloud::token::TokenBody,
+    cache: Option<&super::super::read_cache::ReadCache>,
+    visit: impl FnMut(u64, super::super::records::Record) -> Result<(), String>,
+) -> Result<BTreeMap<String, u64>, String> {
+    let decoded = body
+        .folded_commit
+        .as_ref()
+        .map(|r| read_authenticated_commit(target, ks, r, cache))
+        .transpose()?;
+    let streams = match &decoded {
+        Some(DecodedSessionCommit::V2(c)) => Some(c.body.streams.as_slice()),
+        _ => None,
+    };
+    let mut replay = Replay {
+        seq: 0,
+        offsets: streams
+            .into_iter()
+            .flatten()
+            .map(|s| (s.label.clone(), s.floor))
+            .collect(),
+        streams,
+        visit,
+    };
+    if let Some(decoded) = &decoded {
+        let commit = decoded.history();
+        if commit.folded_seq > body.last_seq {
+            return Err("session_fold_sequence_invalid".into());
+        }
+        let mut entry = |entry: SessionIndexEntryV2| -> Result<(), String> {
+            match entry.kind {
+                ChildKind::Slab => {
+                    let raw =
+                        read_reference_cached(target, ks, &entry.obj, ObjectType::Slab, cache)?;
+                    replay.slab(
+                        &raw,
+                        entry.summary.as_ref().map(|s| s.first_seq),
+                        entry.summary.as_ref(),
+                        true,
+                    )
+                }
+                ChildKind::HeaderArchive => read_reference_cached(
+                    target,
+                    ks,
+                    &entry.obj,
+                    SESSION_ARCHIVE_OBJECT_TYPE,
+                    cache,
+                )
+                .map(|_| ()),
+                ChildKind::LeafIndex => Err("session_index_child_kind_invalid".into()),
+            }
+        };
+        for reference in commit
+            .closed_super_indexes
+            .iter()
+            .chain(commit.open_super_index.iter())
+        {
+            for leaf in
+                read_index_with_summaries(target, ks, reference, Level::Super, cache)?.entries
+            {
+                for child in
+                    read_index_with_summaries(target, ks, &leaf.obj, Level::Leaf, cache)?.entries
+                {
+                    entry(child)?;
+                }
+            }
+        }
+        if let Some(reference) = &commit.open_leaf {
+            for child in
+                read_index_with_summaries(target, ks, reference, Level::Leaf, cache)?.entries
+            {
+                entry(child)?;
+            }
+        }
+        if let Some(reference) = &commit.open_slab {
+            let raw = read_reference_cached(target, ks, reference, ObjectType::Slab, cache)?;
+            replay.slab(&raw, streams.map(|_| commit.retention_floor), None, true)?;
+        }
+        if replay.seq != commit.folded_seq {
+            return Err("session_fold_record_count_invalid".into());
+        }
+        if let Some(streams) = streams {
+            for stream in streams {
+                if replay.offsets.get(&stream.label) != Some(&stream.end) {
+                    return Err("session_stream_signed_end_mismatch".into());
+                }
+            }
+        }
+    }
+    for reference in &body.tails {
+        let raw = read_reference_cached(target, ks, reference, ObjectType::Slab, cache)?;
+        replay.slab(&raw, None, None, false)?;
+    }
+    if replay.seq != body.last_seq {
+        return Err("cloud record count disagrees with token".into());
+    }
+    Ok(replay.offsets)
+}
