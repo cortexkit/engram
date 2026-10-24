@@ -118,11 +118,17 @@ expect_message = "plane two must refuse"
 id = "session-trim-real-cut-release"
 guards = "A signed cut reservation prevents trim until cut.release drops it"
 file = "engram-store/src/retention.rs"
-old = '''    if !reserving_cuts(conn, session)?.is_empty() {
+old = '''    if cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off) {
+        return Err(store_conflict("container_handed_off"));
+    }
+    if !reserving_cuts(conn, session)?.is_empty() {
         return Err(store_conflict("trim_cut_reserved"));
     }
     active_unfenced(conn, session)?;'''
-new = '''    if false && !reserving_cuts(conn, session)?.is_empty() { // NON-VACUITY BREAK
+new = '''    if cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off) {
+        return Err(store_conflict("container_handed_off"));
+    }
+    if false && !reserving_cuts(conn, session)?.is_empty() { // NON-VACUITY BREAK
         return Err(store_conflict("trim_cut_reserved"));
     }
     active_unfenced(conn, session)?;'''
@@ -137,11 +143,17 @@ expect_message = "reservation blocks trim before release"
 id = "session-trim-real-moved-cut-release"
 guards = "After a published two-device move only the receiver can release the reservation and trim"
 file = "engram-store/src/retention.rs"
-old = '''    if !reserving_cuts(conn, session)?.is_empty() {
+old = '''    if cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off) {
+        return Err(store_conflict("container_handed_off"));
+    }
+    if !reserving_cuts(conn, session)?.is_empty() {
         return Err(store_conflict("trim_cut_reserved"));
     }
     active_unfenced(conn, session)?;'''
-new = '''    if false && !reserving_cuts(conn, session)?.is_empty() { // NON-VACUITY BREAK
+new = '''    if cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off) {
+        return Err(store_conflict("container_handed_off"));
+    }
+    if false && !reserving_cuts(conn, session)?.is_empty() { // NON-VACUITY BREAK
         return Err(store_conflict("trim_cut_reserved"));
     }
     active_unfenced(conn, session)?;'''
@@ -7613,9 +7625,13 @@ expect_message = "late settlement must not lower the settled register"
 id = "session-trim-reservation-has-no-offset-exemption"
 guards = "Every unreleased reservation blocks trim even when its cut ends below the requested floor"
 file = "engram-store/src/retention.rs"
-old = '''    let end = checkpoint_end(conn, session, stream, floor)?;
+old = '''    if cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off) {
+        return Err(store_conflict("container_handed_off"));
+    }
     if !reserving_cuts(conn, session)?.is_empty() {'''
-new = '''    let end = checkpoint_end(conn, session, stream, floor)?;
+new = '''    if cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off) {
+        return Err(store_conflict("container_handed_off"));
+    }
     if reserving_cuts(conn, session)?.into_iter().any(|id| cut_load(conn,id).ok().flatten().is_none_or(|row| cut_items(&row).unwrap().iter().any(|item| item.end_offset >= floor))) { // NON-VACUITY BREAK'''
 test_file = "engram-store/src/retention/tests.rs"
 runner = "cargo"
