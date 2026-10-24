@@ -5765,7 +5765,8 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
             let status = client.post_v2(account, "session", &json!({"operation": "lease_read", "session_ref": vec![0x73u8; 16], "device": bytes::<16>(&a_keys, "device_pseudonym")}), V2Credential::WorkerToken).unwrap().json().unwrap();
             assert_eq!(status["cumulativeArchiveIndex"].as_array().unwrap().len(), 1, "only newest archive stays direct: {status}");
             let roots = status["attestedRoots"].as_array().expect("each CAS must attest the current holder's roots");
-            assert!(!roots.is_empty() && roots.len() < 64, "obsolete roots must not accumulate during the original writer's life: {status}");
+            eprintln!("session-root-observation holder=original count={} tokenSeq={} lastSettledTokenSeq={} status={status}",roots.len(),status["tokenSeq"],status["lastSettledTokenSeq"]);
+            assert!(!roots.is_empty() && roots.len() < 64, "obsolete roots must not accumulate during the original writer's life: root_count={} tokenSeq={} lastSettledTokenSeq={}; status={status}", roots.len(),status["tokenSeq"],status["lastSettledTokenSeq"]);
             assert_eq!(status["outboxRefused"], json!([]), "{status}");
         });
         let handed = rpc(&mut a_stream, a_route, 402, "session.handoff", params.clone()).await;
@@ -5806,7 +5807,8 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
             let status = status.json().unwrap();
             assert_eq!(status["cumulativeArchiveIndex"].as_array().unwrap().len(), 1, "only newest archive stays direct: {status}");
             assert_eq!(status["outboxRefused"], json!([]), "settlement must not hit the root bound: {status}");
-            assert!(status["attestedRoots"].as_array().unwrap().len() < 64, "folds must compact the protected closure: {status}");
+            eprintln!("session-root-observation holder=receiver count={} tokenSeq={} lastSettledTokenSeq={} status={status}",status["attestedRoots"].as_array().unwrap().len(),status["tokenSeq"],status["lastSettledTokenSeq"]);
+            assert!(status["attestedRoots"].as_array().unwrap().len() < 64, "folds must compact the protected closure: root_count={} tokenSeq={} lastSettledTokenSeq={}; status={status}",status["attestedRoots"].as_array().unwrap().len(),status["tokenSeq"],status["lastSettledTokenSeq"]);
         });
     });
 }

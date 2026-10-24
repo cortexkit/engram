@@ -8,7 +8,8 @@ use engram_worker_harness::HarnessBindings;
 
 const SESSION: [u8; 16] = [0xa1; 16];
 
-struct RetentionDevice {
+struct RetentionDevice<'a> {
+    worker: &'a WorkerHarness,
     daemon: support::TestDaemon,
     _module: subc_daemon::SupervisedModule,
     operator: tokio::net::TcpStream,
@@ -23,12 +24,12 @@ struct RetentionDevice {
     recovery_code: String,
 }
 
-impl RetentionDevice {
-    async fn enroll(worker: &WorkerHarness, jwt: &str) -> Self {
-        Self::enroll_at(&worker.base_url(), jwt).await
+impl<'a> RetentionDevice<'a> {
+    async fn enroll(worker: &'a WorkerHarness, jwt: &str) -> Self {
+        Self::enroll_at(worker, &worker.base_url(), jwt).await
     }
 
-    async fn enroll_at(url: &str, jwt: &str) -> Self {
+    async fn enroll_at(worker: &'a WorkerHarness, url: &str, jwt: &str) -> Self {
         let (daemon, module, mut operator, operator_route, handle) =
             open_supervised_engram_for_door().await;
         let (recovery_code, keys) = enroll_and_publish_for_recovery(
@@ -44,6 +45,7 @@ impl RetentionDevice {
         let (entorhinal, cuts, cut_route) =
             open_door_participant(&daemon, &handle, "entorhinal").await;
         Self {
+            worker,
             daemon,
             _module: module,
             operator,
@@ -59,7 +61,7 @@ impl RetentionDevice {
         }
     }
 
-    async fn recover(worker: &WorkerHarness, jwt: &str, account: [u8; 16], code: &str) -> Self {
+    async fn recover(worker: &'a WorkerHarness, jwt: &str, account: [u8; 16], code: &str) -> Self {
         let (daemon, module, mut operator, operator_route, handle) =
             open_supervised_engram_for_door().await;
         recover_on_fresh_machine(
@@ -77,6 +79,7 @@ impl RetentionDevice {
             open_door_participant(&daemon, &handle, "entorhinal").await;
         let keys = read_keystore(&daemon.temp_dir);
         Self {
+            worker,
             daemon,
             _module: module,
             operator,
@@ -93,7 +96,146 @@ impl RetentionDevice {
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Value {
-        rpc(&mut self.stream, self.stream_route, 100, method, params).await["result"].clone()
+        self.door_rpc(false, 100, method, params).await["result"].clone()
+    }
+
+    fn lease_snapshot(&self) -> Value {
+        let read_local = || -> rusqlite::Result<Value> {
+            use rusqlite::OptionalExtension;
+            let db = rusqlite::Connection::open_with_flags(
+                self.daemon.temp_dir.join("data/cortexkit/engram/store.db"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            db.busy_timeout(std::time::Duration::from_millis(250))?;
+            db.query_row(
+                "SELECT state,classification_term,pub_ok,acquire_id,ack_through_seq,renewal_deadline_unix_ms,loss_cause FROM lease_state WHERE session_ref=?1",
+                rusqlite::params![SESSION.as_slice()],
+                |row| Ok(json!({
+                    "state":row.get::<_,String>(0)?,
+                    "term":row.get::<_,Option<i64>>(1)?,
+                    "pubOk":row.get::<_,String>(2)?,
+                    "acquireId":row.get::<_,Option<Vec<u8>>>(3)?.map(|id|hex(&id)),
+                    "ackThroughSeq":row.get::<_,i64>(4)?,
+                    "renewalDeadlineUnixMs":row.get::<_,Option<i64>>(5)?,
+                    "lossCause":row.get::<_,Option<String>>(6)?,
+                })),
+            ).optional().map(|row|row.unwrap_or(Value::Null))
+        };
+        let local = read_local().unwrap_or_else(|error| json!({"readError":error.to_string()}));
+        let cloud = tokio::task::block_in_place(|| -> Result<Value,String> {
+            let keys = read_keystore(&self.daemon.temp_dir);
+            let account = bytes::<16>(&keys,"account_id");
+            let mut client = self.worker.client_for_account(account)?;
+            client.mint_worker_token(account,&SigningKey::from_bytes(&bytes::<32>(&keys,"device_seed")),bytes::<32>(&keys,"control_head"),keys["account_generation"].as_u64().unwrap() as u32)?;
+            let response = client.post_v2(account,"session",&json!({"operation":"lease_read","session_ref":SESSION,"device":bytes::<16>(&keys,"device_pseudonym")}),V2Credential::WorkerToken)?;
+            let body = response.json()?;
+            Ok(json!({"status":response.status,"body":body,"device":hex(&bytes::<16>(&keys,"device_pseudonym"))}))
+        }).unwrap_or_else(|error|json!({"readError":error}));
+        json!({"local":local,"cloud":cloud})
+    }
+
+    async fn door_rpc(&mut self, cuts: bool, corr: u64, method: &str, params: Value) -> Value {
+        let started = tokio::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(60);
+        let mut attempts = 0;
+        let mut last_refusal = None;
+        loop {
+            let (stream, route) = if cuts {
+                (&mut self.cuts, self.cut_route)
+            } else {
+                (&mut self.stream, self.stream_route)
+            };
+            let frame = route_request_with(
+                stream,
+                route,
+                corr,
+                json!({"method":method,"params":params}),
+                deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(CLOUD_WORK_TIMEOUT),
+            )
+            .await;
+            let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+            if frame.header.ty == FrameType::Response {
+                if attempts > 0 {
+                    eprintln!("retention-door recovered method={method} attempts={attempts} elapsed_ms={} snapshot={}",started.elapsed().as_millis(),self.lease_snapshot());
+                }
+                return reply;
+            }
+            assert_eq!(
+                frame.header.ty,
+                FrameType::Error,
+                "unexpected door frame: {reply}"
+            );
+            let code = reply["code"].as_str().unwrap_or("");
+            let snapshot = self.lease_snapshot();
+            let observation = json!({"code":code,"local":snapshot["local"]});
+            if last_refusal.as_ref() != Some(&observation) {
+                eprintln!("retention-door refused method={method} attempt={attempts} elapsed_ms={} error={reply} snapshot={snapshot}",started.elapsed().as_millis());
+                last_refusal = Some(observation);
+            }
+            // A Retry refusal is not evidence of a lost lease. Observe the
+            // existing holder and let the daemon's renewal finish; never force
+            // acquisition or admit extra records to make a test recover.
+            if code == "lease_not_active" {
+                assert!(
+                    snapshot["local"]["state"].is_string(),
+                    "missing lease evidence: {snapshot}"
+                );
+                assert_ne!(
+                    snapshot["local"]["state"], "local_only",
+                    "lease was lost instead of renewing: {snapshot}"
+                );
+                assert_eq!(
+                    snapshot["cloud"]["status"], 200,
+                    "cannot verify cloud lease: {snapshot}"
+                );
+                assert_eq!(
+                    snapshot["cloud"]["body"]["holder"], snapshot["cloud"]["device"],
+                    "lease belongs to another device: {snapshot}"
+                );
+                assert_eq!(
+                    snapshot["cloud"]["body"]["unexpired"], true,
+                    "cloud lease expired: {snapshot}"
+                );
+            }
+            assert!(
+                door_retryable(method, code) && tokio::time::Instant::now() < deadline,
+                "{method} failed after {attempts} retries: {reply}; lease={snapshot}"
+            );
+            attempts += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn cut_rpc(&mut self, corr: u64, method: &str, params: Value) -> Value {
+        self.door_rpc(true, corr, method, params).await
+    }
+
+    async fn wait_cut(&mut self, id: [u8; 16], field: &str, wanted: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            let reply = self
+                .cut_rpc(900, "cut.status", json!({"cutId":hex(&id)}))
+                .await;
+            let actual = if field == "state" {
+                &reply["result"]["state"]
+            } else {
+                &reply["result"][field]["state"]
+            };
+            if actual == wanted {
+                return reply["result"].clone();
+            }
+            assert!(
+                actual != "failed" && reply["result"]["state"] != "failed",
+                "cut failed instead of {wanted}: {reply}"
+            );
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cut never reached {field}={wanted}: {reply}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
     }
 
     async fn admit(&mut self, from: usize, payload: &[u8]) {
@@ -222,6 +364,33 @@ impl RetentionDevice {
     }
 }
 
+fn door_retryable(method: &str, code: &str) -> bool {
+    matches!(
+        (method, code),
+        (
+            "session.checkpoint" | "session.trim" | "cut.release",
+            "unavailable"
+        ) | (
+            "session.trim",
+            "trim_cut_reserved"
+                | "trim_checkpoint_uncovered"
+                | "cut_pending_handoff"
+                | "trim_unavailable_legacy"
+        ) | ("session.trim" | "cut.release", "lease_not_active")
+            | ("session.admit", "lease_acquiring" | "unavailable")
+            | ("session.read" | "session.cover", "unavailable")
+            | (
+                "cut.seal"
+                    | "cut.abort"
+                    | "cut.handoff"
+                    | "cut.takeover"
+                    | "cut.read"
+                    | "cut.status",
+                "unavailable"
+            )
+    )
+}
+
 fn retention_worker(plane: u64) -> Option<WorkerHarness> {
     let wrangler = required_runtime()?;
     Some(
@@ -284,12 +453,12 @@ fn session_trim_checkpoint_floor_and_cut_digest_real_worker() {
             assert_eq!(below["code"], "below_floor");
             assert_eq!(below["detail"]["floor"], floor);
             let cut = [0xa2; 16];
-            rpc(&mut device.cuts, device.cut_route, 102, "cut.seal", json!({"cutId":hex(&cut),"items":[cut_item(SESSION,"reserved:mc",&payload)]})).await;
-            await_cut(&mut device.cuts, device.cut_route, cut, "state", "published").await;
+            device.cut_rpc(102, "cut.seal", json!({"cutId":hex(&cut),"items":[cut_item(SESSION,"reserved:mc",&payload)]})).await;
+            device.wait_cut(cut, "state", "published").await;
             let mut suffix = Vec::new();
             let mut digest = None;
             while floor + suffix.len() < payload.len() {
-                let reply = rpc(&mut device.stream, device.stream_route, 103, "session.read", json!({"sessionRef":hex(&SESSION),"fromOffset":floor+suffix.len(),"limit":777777,"cutId":hex(&cut)})).await;
+                let reply = device.door_rpc(false, 103, "session.read", json!({"sessionRef":hex(&SESSION),"fromOffset":floor+suffix.len(),"limit":777777,"cutId":hex(&cut)})).await;
                 let result = &reply["result"];
                 assert_eq!(result["floor"], floor);
                 assert_eq!(result["streamEnd"], payload.len());
@@ -442,7 +611,7 @@ fn session_trim_cut_reservation_blocks_until_release_real_worker() {
         .build()
         .unwrap()
         .block_on(async {
-            let mut device = RetentionDevice::enroll_at(&proxy.url(), &jwt).await;
+            let mut device = RetentionDevice::enroll_at(&worker, &proxy.url(), &jwt).await;
             let payload = packed_fixture_bytes(8 * 1_048_576, 72);
             let floor = 1_048_576;
             device.admit(0, &payload).await;
@@ -463,14 +632,13 @@ fn session_trim_cut_reservation_blocks_until_release_real_worker() {
                     && request.request_body_bytes > ABORT_WIRE_LEN)
                     .then_some(ProxyFault::DropRequest)
             })));
-            rpc(
-                &mut device.cuts,
-                device.cut_route,
-                120,
-                "cut.seal",
-                json!({"cutId":hex(&cut),"items":[cut_item(SESSION,"reserved:mc",&payload)]}),
-            )
-            .await;
+            device
+                .cut_rpc(
+                    120,
+                    "cut.seal",
+                    json!({"cutId":hex(&cut),"items":[cut_item(SESSION,"reserved:mc",&payload)]}),
+                )
+                .await;
             wait_manifest_attempt(&proxy, cut).await;
             let head = tokio::task::block_in_place(|| device.signed_head(&worker, account));
             assert!(
@@ -489,24 +657,14 @@ fn session_trim_cut_reservation_blocks_until_release_real_worker() {
                 refused["code"], "trim_cut_reserved",
                 "reservation blocks trim before release"
             );
-            let aborted = rpc(
-                &mut device.cuts,
-                device.cut_route,
-                125,
-                "cut.abort",
-                json!({"cutId":hex(&cut)}),
-            )
-            .await;
+            let aborted = device
+                .cut_rpc(125, "cut.abort", json!({"cutId":hex(&cut)}))
+                .await;
             assert_eq!(aborted["result"]["state"], "aborted");
             proxy.set_fault(None);
-            let released = rpc(
-                &mut device.cuts,
-                device.cut_route,
-                122,
-                "cut.release",
-                json!({"cutId":hex(&cut)}),
-            )
-            .await;
+            let released = device
+                .cut_rpc(122, "cut.release", json!({"cutId":hex(&cut)}))
+                .await;
             assert_eq!(released["result"]["outcome"], "aborted");
             assert_eq!(
                 released["result"]["reservationDropped"], true,
@@ -556,15 +714,13 @@ fn session_trim_moved_cut_release_unblocks_receiver_real_worker() {
             )
             .await;
             let cut = [0xa4; 16];
-            rpc(
-                &mut a.cuts,
-                a.cut_route,
+            a.cut_rpc(
                 130,
                 "cut.seal",
                 json!({"cutId":hex(&cut),"items":[cut_item(SESSION,"reserved:mc",&payload)]}),
             )
             .await;
-            await_cut(&mut a.cuts, a.cut_route, cut, "state", "published").await;
+            a.wait_cut(cut, "state", "published").await;
             let refused = rpc_error(
                 &mut a.stream,
                 a.stream_route,
@@ -579,32 +735,13 @@ fn session_trim_moved_cut_release_unblocks_receiver_real_worker() {
             );
             let mut b = RetentionDevice::recover(&worker, &jwt, account, &a.recovery_code).await;
             let _diagnostics = CutModuleDiagnostics(vec![a._module.clone(), b._module.clone()]);
-            rpc(
-                &mut b.cuts,
-                b.cut_route,
-                138,
-                "cut.read",
-                json!({"cutId":hex(&cut)}),
-            )
-            .await;
-            rpc(
-                &mut a.cuts,
-                a.cut_route,
-                132,
-                "cut.handoff",
-                json!({"cutId":hex(&cut)}),
-            )
-            .await;
-            await_cut(&mut a.cuts, a.cut_route, cut, "handoff", "released").await;
-            rpc(
-                &mut b.cuts,
-                b.cut_route,
-                133,
-                "cut.takeover",
-                json!({"cutId":hex(&cut)}),
-            )
-            .await;
-            await_cut(&mut b.cuts, b.cut_route, cut, "takeover", "taken").await;
+            b.cut_rpc(138, "cut.read", json!({"cutId":hex(&cut)})).await;
+            a.cut_rpc(132, "cut.handoff", json!({"cutId":hex(&cut)}))
+                .await;
+            a.wait_cut(cut, "handoff", "released").await;
+            b.cut_rpc(133, "cut.takeover", json!({"cutId":hex(&cut)}))
+                .await;
+            b.wait_cut(cut, "takeover", "taken").await;
             b.cover(payload.len()).await;
             b.call(
                 "session.checkpoint",
@@ -623,14 +760,9 @@ fn session_trim_moved_cut_release_unblocks_receiver_real_worker() {
                 refused["code"], "trim_cut_reserved",
                 "the receiver inherits the signed reservation"
             );
-            let release = rpc(
-                &mut b.cuts,
-                b.cut_route,
-                136,
-                "cut.release",
-                json!({"cutId":hex(&cut)}),
-            )
-            .await;
+            let release = b
+                .cut_rpc(136, "cut.release", json!({"cutId":hex(&cut)}))
+                .await;
             assert_eq!(release["result"]["outcome"], "published");
             assert_eq!(
                 release["result"]["reservationDropped"], true,
