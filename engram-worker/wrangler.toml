@@ -71,6 +71,12 @@ ENGRAM_ENFORCE_ATTESTATION = "1"
 # (METERING.md, "Product activation and coverage"). Keep this set in the
 # committed config: dropping it on a later deploy stops product reporting.
 ENGRAM_PRODUCT_METERS = "1"
+# Session plane 3: signed checkpoints and trim floors, so a module can drop
+# session history it no longer needs. Set only once every enrolled device
+# runs a build that reads plane-3 formats and no unfinished move depends on
+# a cut sealed at plane 2. Going back to 2 is not a safe rollback once
+# plane-3 commits exist. Keep this in the committed config.
+ENGRAM_CLOUD_PLANE_VERSION = "3"
 # Usage metering operator inputs, deliberately unset (METERING.md, "Accounts
 # metered before metered_since"). Set for a single deploy only, then remove:
 #   USAGE_METERED_SINCE_OVERRIDE = "YYYY-MM-DDTHH:MM:SSZ"  exact metered_since
