@@ -8550,3 +8550,187 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["cut_ops::tests::cover_publishes_only_after_a_forced_fold_lists_the_cut"]
 expect_message = "assertion failed: !current.publish_sent && current.failure.is_none()"
+
+[[control]]
+id = "session-door-digest-defaults-to-durable-end"
+guards = "An omitted digest end selects the caller's local durable end"
+file = "engram-module/src/session_door.rs"
+old = "let end = requested.unwrap_or(durable);"
+new = "let end = requested.unwrap_or(0);"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::digest_matches_read_bytes_at_durable_and_intermediate_record_ends"]
+
+[[control]]
+id = "session-door-digest-exact-indexed-end"
+guards = "Digest reads the running-hash index at the requested record end, not always the durable end"
+file = "engram-module/src/session_door.rs"
+old = ".session_stream_digest(session_ref, stream, end)"
+new = ".session_stream_digest(session_ref, stream, durable)"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::digest_matches_read_bytes_at_durable_and_intermediate_record_ends"]
+
+[[control]]
+id = "session-door-digest-committed-floor-midstate"
+guards = "Digest supplies the committed trim floor and its resumable SHA-256 state"
+file = "engram-module/src/session_door.rs"
+old = "let floor = mirror_floor(store, session_ref, stream)?;"
+new = "let floor = Floor::zero();"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::digest_after_checkpoint_and_trim_verifies_only_the_retained_suffix"]
+
+[[control]]
+id = "session-door-digest-validates-end"
+guards = "A malformed optional end is invalid_request rather than silently using the durable end"
+file = "engram-module/src/session_door.rs"
+old = '.map(|_| number(params, "end"))'
+new = '.map(|_| Ok::<u64, Value>(0))'
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::digest_refuses_invalid_ranges_and_unindexed_history"]
+
+[[control]]
+id = "session-door-digest-refuses-past-end"
+guards = "Digest refuses end above the durable end with offset_out_of_range and streamEnd"
+file = "engram-module/src/session_door.rs"
+old = "if end > durable {"
+new = "if false && end > durable {"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::digest_refuses_invalid_ranges_and_unindexed_history"]
+
+[[control]]
+id = "session-door-digest-refuses-below-floor"
+guards = "Digest refuses an end below the committed floor even if an index row remains"
+file = "engram-module/src/session_door.rs"
+old = "floor.refuse_below(end)?;"
+new = "let _ = &floor;"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::digest_after_checkpoint_and_trim_verifies_only_the_retained_suffix"]
+
+[[control]]
+id = "session-door-digest-unindexed-is-stop"
+guards = "An exact end without an established hash index refuses digest_unindexed, not retryable unavailable"
+file = "engram-module/src/session_door.rs"
+old = '.ok_or_else(|| refusal("digest_unindexed"))?'
+new = '.ok_or_else(|| refusal("unavailable"))?'
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::digest_refuses_invalid_ranges_and_unindexed_history"]
+
+[[control]]
+id = "session-door-digest-skips-upload-lane"
+guards = "Digest answers from the local index while a writer upload holds the session lane"
+file = "engram-module/src/session_door.rs"
+old = '"session.digest" => digest(state, session_ref, stream, params),'
+new = '"session.digest" => { let lane = state.session_lane_for(session_ref); let _held = lane.lock().unwrap(); digest(state, session_ref, stream, params) }'
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::digest_answers_without_a_lease_while_the_upload_lane_is_held"]
+expect_message = "session.digest waited for the upload lane"
+
+[[control]]
+id = "session-door-digest-needs-no-lease"
+guards = "Digest does not acquire or check a writer lease"
+file = "engram-module/src/session_door.rs"
+old = '"session.digest" => digest(state, session_ref, stream, params),'
+new = '"session.digest" => { writable(state, session_ref)?; digest(state, session_ref, stream, params) }'
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::digest_answers_without_a_lease_while_the_upload_lane_is_held"]
+expect_message = "session.digest must not require a lease"
+
+[[control]]
+id = "session-door-digest-daemon-method-registration"
+guards = "The daemon-routed session.digest method reaches caller authorization rather than unknown-method rejection"
+file = "engram-module/src/session_door.rs"
+old = '    "session.digest",'
+new = ''
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--test it"
+select = "expected"
+expect_red = ["cloud_v2::session_door_digest_daemon_dispatch_refuses_a_direct_caller"]
+expect_message = "caller_forbidden"
+
+[[control]]
+id = "session-door-digest-malformed-state-is-unindexed"
+guards = "A malformed indexed running state is digest_unindexed rather than a retryable storage failure"
+file = "engram-module/src/session_door.rs"
+old = 'engram_store::EngramStoreError::InvalidData(_) => refusal("digest_unindexed"),'
+new = 'engram_store::EngramStoreError::InvalidData(_) => refusal("unavailable"),'
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::digest_refuses_invalid_ranges_and_unindexed_history"]
+
+[[control]]
+id = "session-door-digest-signed-floor-after-pruning"
+guards = "Digest at the signed floor succeeds after all record index rows through that floor have been pruned"
+file = "engram-module/src/session_door.rs"
+old = "let hash = if end == 0 {"
+new = 'if end > 0 && end == floor.offset { return Err(refusal("digest_unindexed")); } let hash = if end == 0 {'
+test_file = "engram-module/tests/it/session_retention.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::session_retention::session_trim_prunes_local_wal_and_index_only_below_floor_real_worker"]
+
+[[control]]
+id = "session-door-digest-plane-three-retained-verifier"
+guards = "After a real plane-three checkpoint and trim the digest midstate lets a verifier read only the retained suffix"
+file = "engram-module/src/session_door.rs"
+old = '"midstate":floor.midstate()'
+new = '"midstate":Floor::zero().midstate()'
+test_file = "engram-module/tests/it/session_retention.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::session_retention::session_trim_checkpoint_floor_and_cut_digest_real_worker"]
+expect_message = "digest midstate verifies the retained suffix without a cut"
+
+[[control]]
+id = "session-door-digest-answers-during-real-upload"
+guards = "Digest returns the locally durable stream hash while an actual Worker upload is stalled"
+file = "engram-module/src/session_door.rs"
+old = '"session.digest" => digest(state, session_ref, stream, params),'
+new = '"session.digest" => { let lane = state.session_lane_for(session_ref); let _held = lane.lock().unwrap(); digest(state, session_ref, stream, params) }'
+test_file = "engram-module/src/main.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--bin", "ck-engram", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["tests::door_admit_answers_during_a_scheduler_upload_and_a_later_pass_uploads_it_real_worker"]
+expect_message = "door admit, offsets or digest waited behind the writer's upload"

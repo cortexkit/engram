@@ -6729,6 +6729,36 @@ fn configure_door_cloud(daemon: &support::TestDaemon, url: &str, jwt: &str) {
 }
 
 #[test]
+fn session_door_digest_daemon_dispatch_refuses_a_direct_caller() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (daemon, module, operator, _, _) = open_supervised_engram_for_door().await;
+            let mut direct = support::connect_consumer(&daemon.connection_file_path).await;
+            let route = open_door_route(&mut direct, &daemon.temp_dir, None).await;
+            let error = rpc_error(
+                &mut direct,
+                route,
+                2,
+                "session.digest",
+                json!({"sessionRef":"00".repeat(16)}),
+            )
+            .await;
+            assert_eq!(error["code"], "caller_forbidden");
+            drop(direct);
+            drop(operator);
+            drop(module);
+            drop(daemon);
+        });
+}
+
+#[test]
 fn session_door_two_principals_replay_and_cache_from_real_worker() {
     if crate::support::run_as_ckdev_test() {
         return;
