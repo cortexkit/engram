@@ -8805,7 +8805,7 @@ fn edge_test_controls_require_binding(_: &ScenarioMutex<WorkerHarness>) -> Resul
         ..Default::default()
     })?;
     let account = V2Account::create(&harness, 0xF8, 1000)?;
-    for operation in ["test-usage", "test-retain-row"] {
+    for operation in ["test-usage", "test-retain-row", "test-session-state"] {
         assert_response(
             &account.client.post_v2(
                 account.id,

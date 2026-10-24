@@ -35380,6 +35380,13 @@ mod tests {
     );
 
     fn session_fix_worker(marker: [u8; 16]) -> Option<SessionFixFixture> {
+        session_fix_worker_with_bindings(marker, Default::default())
+    }
+
+    fn session_fix_worker_with_bindings(
+        marker: [u8; 16],
+        bindings: engram_worker_harness::HarnessBindings,
+    ) -> Option<SessionFixFixture> {
         use engram_worker_harness::{runtime_availability, RuntimeAvailability, WorkerHarness};
         let runtime = match runtime_availability() {
             RuntimeAvailability::Available(path) => path,
@@ -35392,7 +35399,7 @@ mod tests {
                 return None;
             }
         };
-        let worker = WorkerHarness::start(runtime, &[]).unwrap();
+        let worker = WorkerHarness::start_with_bindings(runtime, &[], bindings).unwrap();
         let client = worker.client_for_account(marker).unwrap();
         let jwt = client.account_jwt().to_owned();
         let (path, state) = ceremony_test_state();
@@ -36940,6 +36947,7 @@ mod tests {
     // publication, reconciliation and replay use the production implementations.
     mod fold_scale_worker {
         use super::*;
+        mod session_retention;
         use engram_core::commit::{SessionIndexChildKind as Kind, SessionIndexLevel as Level};
         use engram_worker_harness::proxy::{ProxiedRequest, RecordingProxy};
         use session::state::{FoldLimits, IncrementalFoldPlan};

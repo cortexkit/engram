@@ -222,6 +222,38 @@ fn trim_reserved_cut_blocks_below_equal_and_above_its_end_offline() {
 }
 
 #[test]
+fn trim_handed_off_source_stops_before_stale_cut_reservation() {
+    let f = fixture();
+    let s = &f.store;
+    let id = [0x31; 16];
+    assert!(matches!(
+        s.seal_session_cut(id, &[item(s)], [2; 16]).unwrap(),
+        CutOutcome::Row(_)
+    ));
+    s.resolve_session_cut(id, CutState::Published, None)
+        .unwrap();
+    let mut confirmed = state(200, 4);
+    confirmed.reservations.push(id);
+    mirror(s, &confirmed);
+    assert_code(
+        s.request_session_trim(SESSION, STREAM, 50, 3),
+        "trim_cut_reserved",
+    );
+    s.start_cut_handoff(id).unwrap();
+    assert_eq!(
+        s.session_reserving_cuts(SESSION).unwrap(),
+        std::collections::BTreeSet::from([id]),
+        "the source still has a stale signed reservation"
+    );
+    for floor in [50, 100, 150] {
+        assert_code(
+            s.request_session_trim(SESSION, STREAM, floor, 3),
+            "container_handed_off",
+        );
+    }
+}
+
+#[test]
 fn seal_cancels_unplanned_floors_and_refuses_a_persisted_compaction() {
     let f = fixture();
     let s = &f.store;

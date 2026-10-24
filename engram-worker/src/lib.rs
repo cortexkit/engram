@@ -1177,7 +1177,7 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
             Method::Post,
             ["a", account_id, route @ ("lifecycle" | "roster" | "recovery" | "publish" | "restore" | "session"
             | "sync" | "reclamation" | "test-retain-row" | "test-usage"
-            | "test-stream-row")],
+            | "test-stream-row" | "test-session-state")],
         ) => EdgeRoute::AccountDo {
             account_id,
             route,
