@@ -8200,3 +8200,202 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["cut_ops::tests::cut_release_is_a_declared_door_operation_served_only_to_entorhinal"]
 expect_message = "the manifest declares cut.release"
+
+[[control]]
+id = "session-compaction-idle-sweep-keeps-next-step"
+guards = "An idle sweep keeps its continuation until every closed entry has been decided"
+file = "engram-module/src/session/state/retention.rs"
+old = "        next_compaction_seq: next,"
+new = "        next_compaction_seq: None, // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/state/retention/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::state::retention::tests::compaction_idle_sweep_crosses_sixty_four_steps_and_removes_empty_indexes"]
+expect_message = "empty supers must be removed"
+
+[[control]]
+id = "session-trim-reservations-come-from-confirmed-mirror"
+guards = "A takeover holder with no local cut row still refuses trim from the mirrored reservation while offline"
+file = "engram-store/src/retention.rs"
+old = '''    let mut ids: BTreeSet<_> = confirmed_state(conn, session)?
+        .map(|v| v.reservations.into_iter().collect())
+        .unwrap_or_default();'''
+new = "    let mut ids: BTreeSet<_> = BTreeSet::new(); // NON-VACUITY BREAK"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::fold_recovery_tests::retention_writer::retention_takeover_mirror_reservations_refuse_trim_until_release_and_survive_move_back"]
+expect_message = "expected a store refusal"
+
+[[control]]
+id = "session-release-omission-needs-previous-reservation"
+guards = "A fold omitting a newly sealed cut never releases a reservation it has not yet confirmed"
+file = "engram-store/src/retention.rs"
+old = '''        for id in old
+            .reservations
+            .iter()
+            .filter(|id| !state.reservations.contains(id))'''
+new = '''        let mut old = old; // NON-VACUITY BREAK
+        let mut rows = conn.prepare("SELECT c.cut_id FROM session_cuts c JOIN session_cut_containers i ON c.cut_id=i.cut_id WHERE i.session_ref=?1")?;
+        old.reservations = rows.query_map(params![session], |r| r.get::<_, Vec<u8>>(0))?.map(|id| fixed_bytes::<16>(id?, "bad cut id")).collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in old
+            .reservations
+            .iter()
+            .filter(|id| !state.reservations.contains(id))'''
+test_file = "engram-store/src/retention/tests.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["retention::tests::omission_only_releases_previously_confirmed_reservations"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "session-released-published-rows-never-reenter-reservations"
+guards = "Plane-two Published rows and a returning sealer's released Published rows never reserve by themselves"
+file = "engram-store/src/retention.rs"
+old = '''        ids.remove(&fixed_bytes::<16>(id?, "bad released cut id")?);
+    }
+    Ok(ids)'''
+new = '''        ids.remove(&fixed_bytes::<16>(id?, "bad released cut id")?);
+    }
+    for bytes in q.query_map(params![session], |r| r.get::<_, Vec<u8>>(0))? { // NON-VACUITY BREAK
+        let row: CutRow = serde_json::from_slice(&bytes?).map_err(|e| index_error(&e.to_string()))?;
+        if row.local && row.state == CutState::Published { ids.insert(row.cut_id); }
+    }
+    Ok(ids)'''
+test_file = "engram-store/src/retention/tests.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["retention::tests::pending_and_confirmed_reservations_share_one_predicate_but_published_rows_do_not", "retention::tests::omission_only_releases_previously_confirmed_reservations"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "session-trim-requires-confirmed-checkpoint-coverage"
+guards = "A durable checkpoint cannot authorize trim until the confirmed cloud sequence covers its end"
+file = "engram-store/src/retention.rs"
+old = "    if end > covered_offset(conn, session, stream, mirror.last_seq)?.unwrap_or(0) {"
+new = "    if end > covered_offset(conn, session, stream, i64::MAX as u64)?.unwrap_or(0) { // NON-VACUITY BREAK"
+test_file = "engram-store/src/retention/tests.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["retention::tests::checkpoint_validates_boundaries_midstate_and_confirmed_not_durable_coverage"]
+expect_message = "expected trim_checkpoint_uncovered"
+
+[[control]]
+id = "session-floor-chaining-overrides-stale-prefix"
+guards = "A returning holder chains from the signed floor even when stale prefix index rows remain"
+file = "engram-store/src/lib.rs"
+old = "    let previous = if frame.offset == floor_offset && floor.is_some() {"
+new = '''    let stale: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM session_record_index WHERE session_ref=?1 AND stream=?2)", params![session_ref, frame.stream], |row| row.get(0))?; // NON-VACUITY BREAK
+    let previous = if frame.offset == floor_offset && floor.is_some() && !stale {'''
+test_file = "engram-store/src/retention/tests.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["retention::tests::signed_floor_overrides_stale_prefix_rows_including_an_exact_floor_row"]
+expect_message = "called `Option::unwrap()` on a `None` value"
+
+[[control]]
+id = "session-floor-chaining-overrides-exact-prefix-row"
+guards = "A stale ordinary row ending exactly at the floor cannot replace the signed midstate"
+file = "engram-store/src/lib.rs"
+old = '''    let previous = if frame.offset == floor_offset && floor.is_some() {
+        floor'''
+new = '''    let previous = if frame.offset == floor_offset && floor.is_some() {
+        conn.query_row("SELECT end_offset,sha_chaining,sha_tail FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset=?3 ORDER BY seq DESC LIMIT 1", params![session_ref, frame.stream, sql_u64(floor_offset)?], |row| Ok((row.get::<_, i64>(0)? as u64, row.get(1)?, row.get(2)?))).optional()?.or(floor) // NON-VACUITY BREAK'''
+test_file = "engram-store/src/retention/tests.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["retention::tests::signed_floor_overrides_stale_prefix_rows_including_an_exact_floor_row"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "session-compaction-sweep-needs-no-local-checkpoint"
+guards = "Takeover can continue a sweep under committed floors without importing device-local checkpoint declarations"
+file = "engram-store/src/retention.rs"
+old = "        if after.floor > before.floor {"
+new = "        if after.floor >= before.floor { // NON-VACUITY BREAK"
+test_file = "engram-store/src/retention/tests.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["retention::tests::tail_only_checkpoint_waits_for_a_fold_and_sweeps_need_no_checkpoint"]
+expect_message = "trim_checkpoint_unknown"
+
+[[control]]
+id = "session-takeover-persists-signed-floor-row"
+guards = "A fresh takeover holder can finish the signed floor digest without possessing prefix records"
+file = "engram-store/src/retention.rs"
+old = '''        conn.execute("INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail", params![session,s.label,sql_u64(s.floor)?,s.sha_chaining,s.sha_tail])?;'''
+new = "        let _ = &s.sha_chaining; // NON-VACUITY BREAK: omit the signed floor row"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::fold_recovery_tests::retention_writer::retention_takeover_imports_original_sequences_and_finishes_the_sweep"]
+expect_message = "called `Option::unwrap()` on a `None` value"
+
+[[control]]
+id = "session-compaction-completion-never-prunes-unsettled-wal"
+guards = "Compaction CAS completion retains below-floor WAL records until settlement and root re-attestation"
+file = "engram-store/src/lib.rs"
+old = '''            if plan.kind == WriterFoldKind::Compaction {
+                conn.execute("UPDATE writer_fold_state SET pending_fold=NULL,cas_sent=0,barrier_count=barrier_count+1,compaction_cursor=?2 WHERE session_ref=?1", params![session_ref,plan.next_compaction_seq.map(sql_u64).transpose()?])?;'''
+new = '''            if plan.kind == WriterFoldKind::Compaction {
+                conn.execute("DELETE FROM session_wal_records WHERE session_ref=?1 AND seq IN (SELECT i.seq FROM session_record_index i JOIN session_stream_floors f ON i.session_ref=f.session_ref AND i.stream=f.stream WHERE i.session_ref=?1 AND i.end_offset<=f.floor)", params![session_ref])?; // NON-VACUITY BREAK
+                conn.execute("UPDATE writer_fold_state SET pending_fold=NULL,cas_sent=0,barrier_count=barrier_count+1,compaction_cursor=?2 WHERE session_ref=?1", params![session_ref,plan.next_compaction_seq.map(sql_u64).transpose()?])?;'''
+test_file = "engram-store/src/retention/tests.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["retention::tests::compaction_completion_preserves_wal_and_index_increments_barriers_and_saves_cursor"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "session-cas-sent-preserves-serialized-plan-identity"
+guards = "Persisting cas_sent beside the plan leaves its serialized journal identity unchanged across restart"
+file = "engram-store/src/retention.rs"
+old = '''            conn.execute(
+                "UPDATE writer_fold_state SET cas_sent=1 WHERE session_ref=?1",'''
+new = '''            let mut altered = plan.clone(); // NON-VACUITY BREAK: encode sent state by mutating the serialized plan
+            altered.next_compaction_seq = Some(0);
+            let bytes = serde_json::to_vec(&StoredWriterFold::Plan(altered)).map_err(|e| index_error(&e.to_string()))?;
+            conn.execute("UPDATE writer_fold_state SET pending_fold=?2 WHERE session_ref=?1", params![session,bytes])?;
+            conn.execute(
+                "UPDATE writer_fold_state SET cas_sent=1 WHERE session_ref=?1",'''
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::fold_recovery_tests::retention_writer::retention_writer_cas_sent_fences_a_delayed_compaction"]
+expect_message = "assertion failed: f.store().pending_writer_fold_plan(SESSION).unwrap().is_none()"
+
+[[control]]
+id = "session-cut-publish-sent-needs-confirmed-reservation"
+guards = "A sealer cannot persist publish_sent before the confirmed commit carries its takeover-visible reservation"
+file = "engram-store/src/lib.rs"
+old = "                        if !mirror.reservations.contains(&id) { return Ok(CutOutcome::Row(row)); }"
+new = "                        if false && !mirror.reservations.contains(&id) { return Ok(CutOutcome::Row(row)); } // NON-VACUITY BREAK"
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::cover_publishes_only_after_a_forced_fold_lists_the_cut"]
+expect_message = "assertion failed: !current.publish_sent && current.failure.is_none()"

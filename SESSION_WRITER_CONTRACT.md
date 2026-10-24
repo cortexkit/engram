@@ -1,6 +1,6 @@
 # Session Writer Contract
 
-This file is the review gate for the Cloud Plane v2 session writer. The Rust enum, HTTP decoder, and Broca harness scenario matrix must change together.
+This file is the review gate for the session writer, including the plane-3 opt-in retention extension to Cloud Plane v2. The Rust enum, HTTP decoder, and Broca harness scenario matrix must change together.
 
 ## Closed `UploadError` set
 
@@ -214,6 +214,16 @@ union is validated without adding the old set against replacement capacity, so
 even a disjoint attestation can shrink a full set. Repeated attestations do not
 accumulate roots.
 
+Settlement also maintains a per-session monotonic max-settled-seq register.
+When an attestation's `token_seq` equals that register, the same Account DO
+transaction replaces the attester's roots, removes other devices' roots with
+lower attested seqs, and raises those devices' attestation watermarks to fence
+late requests (`session_attestation_stale`). An attestation below the register
+removes no other holder's roots. Handoff alone releases no roots: the new
+holder must first attest the full inherited union. Objects no current head
+reaches receive `unreferenced_since` when their last protection is removed,
+then follow the existing seven-day reclamation grace and rechecks.
+
 Finalized index registrations are immutable and survive unfinished-index TTL
 cleanup; only purge wipes them, after fencing settlement and purging session
 stores. `index_membership_unrecorded` during settlement therefore remains a
@@ -412,33 +422,68 @@ verification clears a container's entries once it has imported them. A range
 that cannot be produced in full is refused `unavailable`, never returned
 partially. Reads never acquire, check or wait on a lease.
 
+With retention enabled, every read below its stream's committed floor refuses
+`below_floor`, carrying `floor` in `detail`. Local reads use the confirmed-state
+mirror; cloud reads take floor, midstate and replay from one authenticated
+commit snapshot, never a possibly missing or stale local mirror. Cut-bound
+replies add `floor` and `midstate: {chaining, tail}` as hex. Their SHA-256 prefix
+verification resumes from that state at the floor, so the digest remains over
+the original `[0, cut end)`, not just the retained suffix. Both the local loop
+and cloud/local stitch skip absent local WAL seqs as "not held locally".
+
+Door `session.checkpoint {sessionRef, start, end}` and `session.trim
+{sessionRef, floor}` are participant opt-ins on the caller's principal-named
+stream. Checkpoint ranges are declared locally, not inferred or transferred by
+takeover; `start` must be a record start, `end` a record end, and a nonzero
+start needs an indexed digest state there (`checkpoint_unindexed` otherwise).
+Trim accepts only a declared start with a cloud-covered checkpoint end and no
+reserving cut anywhere in the container. Its `{requestedFloor, committedFloor}`
+reply distinguishes the local request from the signed floor. The API's
+refusals, explicit `cut.release` protocol and participant obligations are in
+`AGENT_SYNC.md`, "Checkpoints and opt-in trim" and "Explicit reservation
+release". `RETENTION_REFUSALS` in `session_door.rs` is the closed
+method-specific refusal table; it includes common validation failures as well
+as the retention-specific codes.
+
 ### Per-record index
 
 Every path that appends a session WAL record writes that record's row in
 `session_record_index` in the same store transaction as the append: operator
-and door admission, and takeover verification, which appends the records it
-decodes from the cloud through `append_session_wal`. A row holds the WAL
+and door admission, and takeover verification. ESC1 takeover uses
+`append_session_wal`; ESC2 import inserts at the original visited cloud seq,
+accepting gaps instead of renumbering. A row holds the WAL
 sequence number, the stream, the record's byte range
 `[start_offset, end_offset)`, and the stream's SHA-256 running state at the
 record's end: the 32-byte chaining value and the unprocessed tail (fewer than
 64 bytes). The running state is carried forward from the stream's previous row,
 so the hashed byte count equals `end_offset`. A stream is indexed only from
-offset 0: a record that does not continue the stream's last indexed end gets no
-row, so a stream whose earlier records predate the index has an unknown digest
-rather than a wrong one. Pruning uploaded WAL payloads never removes index
-rows.
+offset 0 or its authenticated floor: a record that does not continue the
+stream's last indexed end gets no row, so an untrimmed stream whose earlier
+records predate the index has an unknown digest rather than a wrong one.
+Ordinary uploaded-WAL pruning preserves index rows; retention-specific pruning
+below the committed floor waits for settlement and re-attestation.
 
 Two readers rely on the index instead of payload bytes. `cloudOffset` is the
 largest indexed `end_offset` of the caller's stream among rows whose sequence
 is at most the `last_seq` of the token this device has confirmed, and `0` when
-no such row exists; it never infers coverage from pruned payloads or another
-stream. `cut.seal` finishes each item's SHA-256 prefix digest from the row of
-the first record ending at that item's `endOffset`, and publish coverage
+no such row or floor row exists; it never infers coverage from pruned payloads
+or another stream. `cut.seal` finishes each item's SHA-256 prefix digest from
+the indexed or floor row ending at that item's `endOffset`, and publish coverage
 compares the confirmed token's `last_seq` with that row's sequence, so sealing
 reads no WAL payload and fetches no cloud object. When no row ends exactly at
 an item's `endOffset` (for example, a stream whose earlier records predate the
 index), the seal refuses that item `cut_item_unknown` rather than guessing a
 digest.
+
+Synthetic floor rows live separately from `session_record_index`, keyed by
+`(session_ref, stream)`, with `{floor, sha_chaining, sha_tail}`. They are written
+from the signed commit with the confirmed-state mirror, before takeover imports
+retained records and when the compacting holder settles. A floor row counts as
+covered and supplies the digest at the floor; seal and digest lookup refuse
+ends below it. It is authoritative even on a returning holder: ignore ordinary
+rows ending at or below the floor, including a conflicting row ending exactly
+there, and always chain a record beginning at the floor from the floor row.
+The pruning path never removes floor rows.
 
 Cloud durability is a separate position from the locally fsynced watermark.
 The checkpoint's `last_seq` advances only through uploaded records, including
@@ -447,6 +492,10 @@ new record cannot report that record already covered by the preceding token.
 Unknown cloud observations never prove durability.
 
 ## Checkpoints, folds, and bounded roots
+
+Here "checkpoint" in the writer's upload state means a confirmed cloud
+position. A participant's `session.checkpoint` declaration is a separate,
+device-local assertion about how that participant rebuilds its own stream.
 
 The writer uploads the token object before replacing its cloud head. Tail
 references retain both plaintext digest/length and sealed-wire digest/length.
@@ -491,7 +540,176 @@ uses server time for lease expiry; it does not replay the control chain or
 re-attest roots on each tick. Slow uploads run in a separate job. Released leases
 retain their fencing term, and the next acquire advances it.
 
-### Backup publication isolation
+## Plane-3 retention formats and replay
+
+### Plane-3 activation
+
+The ordinary cloud preflight still requires plane version 2. Retention has a
+separate **worker-wide plane version 3** gate: no ESC2 commit or ESI2 leaf may
+be written and `session.checkpoint`, `session.trim` and `cut.release` refuse
+`plane_version_unsupported` until the version switch is set to 3. Entorhinal
+treats that release refusal as a no-op, not a failed move. Reader support can
+therefore ship before the operator enables new writers.
+
+The deployment switch is `ENGRAM_CLOUD_PLANE_VERSION=3` on the Worker. An unset
+binding or `"2"` serves plane 2; `"3"` serves plane 3, and any other value fails
+closed with `invalid_cloud_plane_version`. `/health` advertises that version.
+The module probes it before retention calls; if the cloud is unreachable, an
+existing retention-aware confirmed mirror is local proof of plane 3, but a
+reported version below 3 always refuses. Without either proof the call returns
+`unavailable`. Do not confuse the retention refusal
+`plane_version_unsupported` with the ordinary upload preflight's
+`CloudPlaneVersionMismatch` / `cloud_plane_version_mismatch` contract above.
+
+The operator may raise the plane only after confirming both:
+
+1. Every roster device runs a binary that reads ESC2 and ESI2.
+2. No cut sealed at plane 2 belongs to an unfinished move; Entorhinal reports
+   no open move.
+
+These are operator preconditions, not facts engram can check. Raising the plane
+is the explicit release declaration for every plane-2 cut no longer Pending.
+Those old Published rows must not enter the first ESC2 reservation table;
+Pending cuts still reserve. An older binary encountering ESC2 fails closed at
+decode. Plane 3 permits retention; it does not make a legacy or incomplete
+stream index trimmable, nor does it make an offset-0 importer checkpoint-aware.
+
+### ESC2 commits and ESI2 indexes
+
+ESC1 remains readable and contains no per-stream retention data. ESC2 adds a
+signed stream table, capped at **32**, of `{label, floor, sha_chaining,
+sha_tail, end}`. The chaining value and tail are the SHA-256 state after
+`[0, floor)`; `end` is the authenticated stream end at `folded_seq`. Slots are
+append-only and stable for the session's life: a new stream gets the next
+slot, never a label-sorted insertion. Entries are never removed or reordered.
+ESC2 also signs the container's `{cutId}` reservation table, capped at **16**.
+
+The first ESC2 fold requires every stream in `session_stream_offsets`, even
+streams predating the record index, to have an index chain complete from 0 to
+its durable end. For that fold each signed end comes from the latest indexed
+row at `seq <= folded_seq` (0 if none), not the current durable end. Initial
+floors are 0 with empty midstates. An incomplete chain, over 32 streams or
+over 16 reserving cuts keeps the fold ESC1 and trim unavailable. Later folds
+derive signed ends from the previous table and their own records. Adding a
+33rd stream to ESC2 refuses `stream_table_full` in the append transaction;
+seal refuses `cut_reservations_full` before making a 17th reservation.
+
+ESI2 slab entries extend `{kind, ObjRef}` with `{first_seq, last_seq, ranges}`,
+where each range is `(stream_slot, start, end)` and each stream occurs at most
+once. An ESC2 fold writes ESI2 leaves; an ESC1 fold writes ESI1 leaves. ESC2
+may still reference old ESI1 leaves or summary-less slab entries. HeaderArchive
+entries keep their position and order; compaction must not reduce a leaf to
+Slab entries alone.
+
+### Original sequence identities
+
+Local admission still allocates dense session-wide WAL seqs. Compaction never
+renumbers retained records or lowers `last_seq`. For ESC2 replay:
+
+- A summarized closed entry supplies its original `first_seq` and `last_seq`;
+  its decoded count must be `last_seq - first_seq + 1`.
+- A summary-less entry continues densely from the previous visited seq. A gap
+  is legal only before an explicit `first_seq` or before the open slab. Dropping
+  an entry therefore requires a summary on the next kept closed entry, writing
+  one in-plan if necessary.
+- The open slab starts at `retention_floor` and ends at `folded_seq`; tails
+  begin at `folded_seq + 1`. The last visited seq must equal `token.last_seq`.
+  The incremental-fold record count check remains unchanged.
+
+Each stream is contiguous from its signed floor through its signed end. Kept
+mixed or unverified slabs may still contain records ending at or below the
+floor with holes between them: those records are exempt from contiguity and
+are not passed to read callbacks or indexed by takeover. Any record straddling
+its floor fails replay. Missing kept slabs, an omitted stream or a truncated
+suffix fail authentication/replay; per-stream signed-end checks remain required
+even when the session-wide last seq matches.
+
+Takeover imports at original visited seqs, with byte-for-byte comparison for
+already held seqs, writes the signed floor rows, and installs the confirmed
+stream/reservation mirror before making the lease Active. It ignores stale
+prefix index rows on a returning holder. Imported records above the floor
+chain from the authenticated floor row, not an old local midstate. Both fresh
+and returning holders can seal at the floor or retained end and report coverage
+there without possessing the removed prefix.
+
+## Compaction plans and publication fencing
+
+A reserving cut is any local Pending row (either locality) or any reservation
+in the confirmed mirror, minus the persisted released set. A Published row
+alone never reserves: its reservation had to land before publication, and
+release must survive a move back to its sealer. Omitting a previously mirrored
+cut records its release outcome; omitting a cut the mirror never listed does
+not release a newly sealed Pending cut. All trim decisions use that mirror,
+including offline immediately after takeover. There is no offset exemption
+for a reservation.
+
+Compaction is a separate persisted `WriterFoldPlan` kind. Its immutable payload
+includes the floors/midstates it signs, dropped entries, new summaries and
+verified-byte evidence, so resume publishes identical bytes. In one fenced
+transaction planning rechecks reservations, lease, handoff and checkpoint
+conditions and inserts both the journal publication and the plan row. A
+continuation signing no new floor rechecks reservation/lease/handoff fences,
+not device-local checkpoint declarations. Seal cancels only unplanned floor
+requests; while a compaction plan exists it refuses `cut_trim_in_flight`.
+
+`cas_sent` is a durable **separate column on the plan row**, not part of the
+serialized `WriterFoldPlan`: recovery finds the journal publication by
+whole-plan equality. It is set in a fenced write **before** the first
+`token_head_cas` transport call, including when a restart occurs before sending.
+On a failed resume recheck:
+
+- Before `cas_sent`, discard the plan and journal without sending.
+- After `cas_sent`, while the original lease is still held, an absent header
+  does not prove a delayed CAS cannot land. Neither resend nor discard; keep
+  seal fenced until reconciliation finds the header (complete) or a different
+  header at seq >= `token_seq` that supersedes its `expected_seq` (discard).
+- Once term, holder, expiry or account generation proves the lease no longer
+  held, discard plan and journal. The Session DO accepts an exact committed
+  replay before other checks and refuses an uncommitted stale-lease request.
+- `header_interval_requires_fold` discards even a sent plan: that refusal
+  proves the unchanged expected head, and shrinking the interval requires a
+  fold that supersedes the delayed CAS.
+
+### Bounded closed-history sweep
+
+Compaction never rewrites the open slab, open leaf or tails and never repacks
+records. It drops only whole closed slabs whose summaries show **every**
+stream range below the floor signed by that plan, or whose authenticated bytes
+were downloaded and decoded in that plan to prove the same. An untrimmed
+stream in a mixed slab prevents a drop. Unverified ESI1 entries remain
+reachable. Changed leaves and their supers are rewritten; unchanged indexes
+are carried by reference. Empty leaves and then empty supers are removed,
+never declared with zero children. Every top-level index in the resulting
+commit, including every fresh super, must appear in CAS `index_ids`; the client
+checks closure completeness because the cloud cannot interpret encrypted ranges.
+
+A step rewrites at most `MAX_COMPACTION_LEAVES = 4` leaves under one super and
+downloads at most `MAX_COMPACTION_VERIFY_BYTES = 192 MiB` of legacy slabs. The
+persisted cursor is the **first seq of the first undecided closed entry**, not
+a leaf position. It resets to 1 for a raised floor and on takeover when any
+signed floor is positive. Decided summary-less entries receive ESI2 summaries
+whether kept or dropped, so later steps locate the cursor without downloading
+those slabs again. Reaching the byte budget midway through a leaf leaves the
+cursor at the next entry. Discard leaves it unchanged. Successful compaction
+advances it atomically with completion; a no-drop, already-summarized step can
+advance it in a fenced write without CAS. Clear it only when the sweep ends.
+
+Compaction carries no fold marker and is planned only below
+`HEADER_INTERVAL_LIMIT = 64`. Completing a step increments persisted
+`barrier_count` rather than resetting it: ordinary folds take precedence and
+archive the interval even with no new appends, then idle steps resume. The
+30-second scheduler drives idle lease holders, so one trim request can sweep
+the entire closed history across many steps, and takeover needs no new local
+checkpoint declaration to finish it. Compaction is not subject to ordinary
+fold index-object caps; claim-batch and protected-union caps still apply.
+
+Completing a compaction CAS does **not** prune local WAL or index rows. Local
+pruning below committed floors waits until that head is settled and roots are
+re-attested, preserving all WAL/fallback bytes needed by root rebuild. Floor
+rows remain. Dropped cloud objects use existing root reclamation and the
+seven-day grace; trim adds no cloud delete route or early refund.
+
+## Backup publication isolation
 
 Backup generation claims and closure pages refuse any object with session
 provenance with HTTP `409 {"code":"publication_session_object"}`, including
