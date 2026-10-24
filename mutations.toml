@@ -8672,7 +8672,7 @@ expect_message = "session.digest must not require a lease"
 
 [[control]]
 id = "session-door-digest-daemon-method-registration"
-guards = "The daemon-routed session.digest method reaches caller authorization rather than unknown-method rejection"
+guards = "Daemon-routed digest refuses direct callers and dispatches the registered method for an attested caller"
 file = "engram-module/src/session_door.rs"
 old = '    "session.digest",'
 new = ''
@@ -8682,7 +8682,7 @@ package = "engram-module"
 target = "--test it"
 select = "expected"
 expect_red = ["cloud_v2::session_door_digest_daemon_dispatch_refuses_a_direct_caller"]
-expect_message = "caller_forbidden"
+expect_message = "invalid_request"
 
 [[control]]
 id = "session-door-digest-malformed-state-is-unindexed"
@@ -8720,7 +8720,7 @@ runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::session_retention::session_trim_checkpoint_floor_and_cut_digest_real_worker"]
-expect_message = "digest midstate verifies the retained suffix without a cut"
+expect_message = "digest midstate must resume at the committed floor"
 
 [[control]]
 id = "session-door-digest-answers-during-real-upload"
@@ -8729,8 +8729,9 @@ file = "engram-module/src/session_door.rs"
 old = '"session.digest" => digest(state, session_ref, stream, params),'
 new = '"session.digest" => { let lane = state.session_lane_for(session_ref); let _held = lane.lock().unwrap(); digest(state, session_ref, stream, params) }'
 test_file = "engram-module/src/main.rs"
-runner = "command"
-command = ["python3", "scripts/mutation-test.py", "engram-module", "--bin", "ck-engram", "{test}"]
-test_count_pattern = "mutation-test: executed {count} test(s)"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
 expect_red = ["tests::door_admit_answers_during_a_scheduler_upload_and_a_later_pass_uploads_it_real_worker"]
 expect_message = "door admit, offsets or digest waited behind the writer's upload"

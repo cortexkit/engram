@@ -6739,7 +6739,7 @@ fn session_door_digest_daemon_dispatch_refuses_a_direct_caller() {
         .build()
         .unwrap()
         .block_on(async {
-            let (daemon, module, operator, _, _) = open_supervised_engram_for_door().await;
+            let (daemon, module, operator, _, handle) = open_supervised_engram_for_door().await;
             let mut direct = support::connect_consumer(&daemon.connection_file_path).await;
             let route = open_door_route(&mut direct, &daemon.temp_dir, None).await;
             let error = rpc_error(
@@ -6751,6 +6751,24 @@ fn session_door_digest_daemon_dispatch_refuses_a_direct_caller() {
             )
             .await;
             assert_eq!(error["code"], "caller_forbidden");
+            // Authorization rejects direct callers before method lookup. An
+            // attested caller also exercises registration and method dispatch.
+            let (mc, mut stream, route) = open_door_participant(&daemon, &handle, "mc").await;
+            let reply = rpc(
+                &mut stream,
+                route,
+                3,
+                "session.digest",
+                json!({"sessionRef":"00".repeat(16)}),
+            )
+            .await;
+            assert_eq!(reply["result"]["end"], 0);
+            assert_eq!(
+                reply["result"]["digest"],
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            );
+            drop(stream);
+            drop(mc);
             drop(direct);
             drop(operator);
             drop(module);

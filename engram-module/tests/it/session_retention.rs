@@ -288,7 +288,7 @@ fn session_trim_checkpoint_floor_and_cut_digest_real_worker() {
             assert_eq!(summary["floor"], floor);
             let chaining = fixed_hex::<32>(summary["midstate"]["chaining"].as_str().unwrap());
             let tail = decode_hex(summary["midstate"]["tail"].as_str().unwrap());
-            let mut verifier = RunningSha256::from_parts(chaining, &tail, floor as u64).unwrap();
+            let mut verifier = RunningSha256::from_parts(chaining, &tail, floor as u64).expect("digest midstate must resume at the committed floor");
             let mut from = floor;
             while from < payload.len() {
                 let reply = rpc(&mut device.stream, device.stream_route, 104, "session.read", json!({"sessionRef":hex(&SESSION),"fromOffset":from,"limit":777777})).await;
