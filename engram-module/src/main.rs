@@ -36719,7 +36719,7 @@ mod tests {
     }
 
     /// The scheduler's writer pass holds the session's upload lane for its
-    /// whole cloud upload. A door admit and a door offsets read for the same
+    /// whole cloud upload. Door admits, offsets and digests for the same
     /// session must answer while that upload is stalled, and the records
     /// admitted meanwhile must reach the cloud on a later pass with no gap or
     /// duplicate in the uploaded stream.
@@ -36771,7 +36771,13 @@ mod tests {
                 let first = door_admit(state, marker, 2, b"bb");
                 let second = door_admit(state, marker, 4, b"cc");
                 let offsets = door_offsets(state, marker);
-                let _ = done.send((first, second, offsets));
+                let digest = session_door::execute(
+                    state,
+                    "reserved:mc",
+                    "session.digest",
+                    &json!({"sessionRef":hex16(&marker)}),
+                );
+                let _ = done.send((first, second, offsets, digest));
             });
             // Let the stalled upload continue before asserting, so a failure
             // does not leave the writer thread blocked.
@@ -36784,11 +36790,15 @@ mod tests {
                     .1;
             (during, token_last_seq)
         });
-        let (first, second, offsets) =
-            during.expect("door admit or offsets waited behind the writer's upload");
+        let (first, second, offsets, digest) =
+            during.expect("door admit, offsets or digest waited behind the writer's upload");
         assert_eq!(first.unwrap()["durableOffset"], 4);
         assert_eq!(second.unwrap()["durableOffset"], 6);
         assert_eq!(offsets.unwrap()["durableOffset"], 6);
+        let digest = digest.unwrap();
+        assert_eq!(digest["end"], 6);
+        use sha2::{Digest, Sha256};
+        assert_eq!(digest["digest"], hex_bytes(&Sha256::digest(b"aabbcc")));
         assert_eq!(
             stalled_pass_last_seq, 1,
             "the stalled pass uploads only through the WAL end it read before uploading"

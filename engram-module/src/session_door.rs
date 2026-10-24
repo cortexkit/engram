@@ -24,6 +24,7 @@ pub const METHODS: &[&str] = &[
     "session.read",
     "session.cover",
     "session.offsets",
+    "session.digest",
     "session.checkpoint",
     "session.trim",
     "cut.seal",
@@ -65,9 +66,10 @@ pub struct RetentionRefusal {
 const CHECKPOINT: &str = "session.checkpoint";
 const TRIM: &str = "session.trim";
 const RELEASE: &str = "cut.release";
+const DIGEST: &str = "session.digest";
 
-/// The complete set of refusal codes `session.checkpoint`, `session.trim` and
-/// `cut.release` can return, so a participant can classify each by code
+/// The complete set of refusal codes `session.checkpoint`, `session.trim`,
+/// `session.digest` and `cut.release` can return, so a participant can classify each by code
 /// alone. A store refusal outside this list is reported as `unavailable`
 /// rather than leaking an undocumented code.
 ///
@@ -76,29 +78,47 @@ const RELEASE: &str = "cut.release";
 pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "invalid_request",
-        methods: &[CHECKPOINT, TRIM, RELEASE],
+        methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST],
         meaning: "A parameter is missing, malformed or out of range; `detail.field` names it.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "caller_forbidden",
-        methods: &[CHECKPOINT, TRIM, RELEASE],
+        methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST],
         meaning: "The caller is not a daemon-attested module on an unscoped door binding \
                   (cut.release additionally admits only Entorhinal).",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "stream_label_too_long",
-        methods: &[CHECKPOINT, TRIM],
+        methods: &[CHECKPOINT, TRIM, DIGEST],
         meaning: "The caller's module ID makes a stream label longer than 64 bytes.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "unavailable",
-        methods: &[CHECKPOINT, TRIM, RELEASE],
-        meaning: "Local storage failed, or the cloud is unreachable and nothing local proves \
+        methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST],
+        meaning: "Local storage failed, or, for cloud-backed retention methods, the cloud is unreachable and nothing local proves \
                   the retention plane is enabled.",
         next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "offset_out_of_range",
+        methods: &[DIGEST],
+        meaning: "The requested end exceeds the durable end; `detail.streamEnd` names it.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "below_floor",
+        methods: &[DIGEST],
+        meaning: "The requested end precedes the committed trim floor; `detail.floor` names it.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "digest_unindexed",
+        methods: &[DIGEST],
+        meaning: "No running-hash index row ends at the requested end, or its hash chain is unknown; verification is impossible.",
+        next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "plane_version_unsupported",
@@ -286,6 +306,46 @@ fn offsets(state: &EngramState, session_ref: [u8; 16], stream: &str) -> Result<V
         .map_err(storage)?
         .unwrap_or(0);
     Ok(json!({"durableOffset":end,"cloudOffset":cloud}))
+}
+
+fn digest(
+    state: &EngramState,
+    session_ref: [u8; 16],
+    stream: &str,
+    params: &Value,
+) -> Result<Value> {
+    let requested = params
+        .get("end")
+        .map(|_| number(params, "end"))
+        .transpose()?;
+    let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+    let durable = store
+        .session_stream_offsets(session_ref)
+        .map_err(storage)?
+        .get(stream)
+        .copied()
+        .unwrap_or(0);
+    let end = requested.unwrap_or(durable);
+    if end > durable {
+        return Err(json!({"error":"offset_out_of_range","streamEnd":durable}));
+    }
+    let floor = mirror_floor(store, session_ref, stream)?;
+    floor.refuse_below(end)?;
+    let hash = if end == 0 {
+        engram_core::session_index::RunningSha256::new().finish()
+    } else {
+        store
+            .session_stream_digest(session_ref, stream, end)
+            .map_err(|error| match error {
+                engram_store::EngramStoreError::InvalidData(_) => refusal("digest_unindexed"),
+                other => storage(other),
+            })?
+            .ok_or_else(|| refusal("digest_unindexed"))?
+            .digest
+    };
+    Ok(
+        json!({"end":end,"digest":crate::hex_bytes(&hash),"floor":floor.offset,"midstate":floor.midstate()}),
+    )
 }
 
 #[cfg(test)]
@@ -588,6 +648,7 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
         // it answers while an upload of this session is in flight. Unlike
         // session.cover, it does not flush.
         "session.offsets" => offsets(state, session_ref, stream),
+        "session.digest" => digest(state, session_ref, stream, params),
         "session.cover" => {
             let lane = state.session_lane_for(session_ref);
             let _lane = lane.lock().map_err(storage)?;
@@ -712,6 +773,13 @@ struct Floor {
 }
 
 impl Floor {
+    fn midstate(&self) -> Value {
+        json!({
+            "chaining": crate::hex_bytes(&self.prefix.chaining_value()),
+            "tail": crate::hex_bytes(self.prefix.tail()),
+        })
+    }
+
     fn zero() -> Self {
         Self {
             offset: 0,
@@ -943,10 +1011,7 @@ fn read_range(
     if let Some(digest) = cut_digest {
         reply["digest"] = json!(crate::hex_bytes(&digest));
         reply["floor"] = json!(floor.offset);
-        reply["midstate"] = json!({
-            "chaining": crate::hex_bytes(&floor.prefix.chaining_value()),
-            "tail": crate::hex_bytes(floor.prefix.tail()),
-        });
+        reply["midstate"] = floor.midstate();
     }
     Ok(reply)
 }
@@ -1404,6 +1469,164 @@ mod tests {
             execute(&state, "reserved:other", "session.offsets", &request).unwrap(),
             json!({"durableOffset":0,"cloudOffset":0})
         );
+    }
+
+    #[test]
+    fn digest_matches_read_bytes_at_durable_and_intermediate_record_ends() {
+        use sha2::{Digest, Sha256};
+        let (_dir, state) = fixture();
+        let id = [31; 16];
+        active(&state, id);
+        let mut end = 0;
+        for bytes in [vec![0x61; 65], vec![0x62; 73], vec![0x63; 9]] {
+            admit(&state, id, S, end, &bytes);
+            end += bytes.len() as u64;
+        }
+        admit(&state, id, T, 0, b"another stream");
+        let request = json!({"sessionRef":crate::hex16(&id),"stream":T});
+        let durable = execute(&state, S, "session.offsets", &request).unwrap()["durableOffset"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(durable, 147);
+        for bound in [None, Some(65), Some(138), Some(0)] {
+            let mut request = request.clone();
+            if let Some(bound) = bound {
+                request["end"] = json!(bound);
+            }
+            let reply = execute(&state, S, DIGEST, &request).unwrap();
+            let end = bound.unwrap_or(durable);
+            let read = execute(
+                &state,
+                S,
+                "session.read",
+                &json!({"sessionRef":crate::hex16(&id),"fromOffset":0,"limit":end}),
+            )
+            .unwrap();
+            let bytes = crate::hex_decode(read["bytes"].as_str().unwrap()).unwrap();
+            assert_eq!(bytes.len() as u64, end);
+            assert_eq!(reply["end"], end);
+            assert_eq!(reply["digest"], crate::hex_bytes(&Sha256::digest(&bytes)));
+            assert_eq!(reply["floor"], 0);
+            assert_eq!(reply["midstate"], Floor::zero().midstate());
+        }
+        let empty = execute(&state, S, DIGEST, &json!({"sessionRef":"ff".repeat(16)})).unwrap();
+        assert_eq!(
+            empty,
+            json!({"end":0,"digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","floor":0,
+            "midstate":{"chaining":"6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19","tail":""}})
+        );
+        assert_eq!(
+            execute(&state, "reserved:absent", DIGEST, &request).unwrap(),
+            empty
+        );
+    }
+
+    #[test]
+    fn digest_answers_without_a_lease_while_the_upload_lane_is_held() {
+        let (_dir, state) = fixture();
+        let id = [32; 16];
+        active(&state, id);
+        admit(&state, id, S, 0, b"abc");
+        lease(&state, id, LeaseState::Inactive);
+        let reply = answered_while_lane_held(&state, id, |state| {
+            execute(state, S, DIGEST, &json!({"sessionRef":crate::hex16(&id)}))
+        })
+        .expect("session.digest waited for the upload lane")
+        .expect("session.digest must not require a lease");
+        assert_eq!(reply["end"], 3);
+        assert_eq!(
+            reply["digest"],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .get_lease_state(id)
+                .unwrap()
+                .unwrap()
+                .state,
+            LeaseState::Inactive
+        );
+    }
+
+    #[test]
+    fn digest_refuses_invalid_ranges_and_unindexed_history() {
+        let (dir, state) = fixture();
+        let id = [33; 16];
+        active(&state, id);
+        admit(&state, id, S, 0, b"aaaa");
+        admit(&state, id, S, 4, b"bbbb");
+        let call = |params: Value| execute(&state, S, DIGEST, &params);
+        let wire_error = |error: Value| -> subc_protocol::ErrorBody {
+            let code = documented_code(DIGEST, error.clone());
+            let body = serde_json::from_value::<subc_protocol::ErrorBody>(
+                crate::agent_sync::error_body(error),
+            )
+            .unwrap();
+            assert_eq!(body.code, code);
+            body
+        };
+        for (params, field) in [
+            (json!({}), "sessionRef"),
+            (json!({"sessionRef":"bad"}), "sessionRef"),
+            (json!({"sessionRef":crate::hex16(&id),"end":null}), "end"),
+            (json!({"sessionRef":crate::hex16(&id),"end":-1}), "end"),
+            (json!({"sessionRef":crate::hex16(&id),"end":"4"}), "end"),
+            (json!({"sessionRef":crate::hex16(&id),"end":1.5}), "end"),
+        ] {
+            let error = wire_error(call(params).unwrap_err());
+            assert_eq!(error.code, "invalid_request");
+            assert_eq!(error.detail, Some(json!({"field":field})));
+        }
+        for end in [9, u64::MAX] {
+            let error =
+                wire_error(call(json!({"sessionRef":crate::hex16(&id),"end":end})).unwrap_err());
+            assert_eq!(error.code, "offset_out_of_range");
+            assert_eq!(error.detail, Some(json!({"streamEnd":8})));
+        }
+        let error = wire_error(call(json!({"sessionRef":crate::hex16(&id),"end":6})).unwrap_err());
+        assert_eq!(error.code, "digest_unindexed");
+        let conn = rusqlite::Connection::open(dir.0.join("store.db")).unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON;")
+            .unwrap();
+        conn.execute(
+            "UPDATE session_record_index SET sha_tail=X'00' WHERE end_offset=8",
+            [],
+        )
+        .unwrap();
+        let error = wire_error(call(json!({"sessionRef":crate::hex16(&id)})).unwrap_err());
+        assert_eq!(
+            error.code, "digest_unindexed",
+            "a malformed running state cannot prove a digest"
+        );
+        // Legacy history can have durable bytes but no running-hash index.
+        rusqlite::Connection::open(dir.0.join("store.db"))
+            .unwrap()
+            .execute("DELETE FROM session_record_index", [])
+            .unwrap();
+        let error = wire_error(call(json!({"sessionRef":crate::hex16(&id)})).unwrap_err());
+        assert_eq!(error.code, "digest_unindexed");
+        admit(&state, id, S, 8, b"cccc");
+        let error = wire_error(call(json!({"sessionRef":crate::hex16(&id)})).unwrap_err());
+        assert_eq!(
+            error.code, "digest_unindexed",
+            "new records cannot bridge missing hash history"
+        );
+        let row = RETENTION_REFUSALS
+            .iter()
+            .find(|r| r.code == "digest_unindexed")
+            .unwrap();
+        assert_eq!(row.next, RefusalNext::Stop);
+        let unavailable = execute(
+            &EngramState::default(),
+            S,
+            DIGEST,
+            &json!({"sessionRef":crate::hex16(&id)}),
+        )
+        .unwrap_err();
+        assert_eq!(documented_code(DIGEST, unavailable), "unavailable");
     }
 
     #[test]
@@ -1999,6 +2222,98 @@ mod tests {
         assert_eq!(code(trim(4)), "cut_pending_handoff");
         store.start_cut_handoff([7; 16]).unwrap();
         assert_eq!(code(trim(4)), "container_handed_off");
+    }
+
+    #[test]
+    fn digest_after_checkpoint_and_trim_verifies_only_the_retained_suffix() {
+        use sha2::{Digest, Sha256};
+        let (_dir, state) = fixture();
+        let id = [34; 16];
+        active(&state, id);
+        let prefix = vec![0x61; 137];
+        let suffix = b"retained checkpoint";
+        admit(&state, id, S, 0, &prefix[..65]);
+        admit(&state, id, S, 65, &prefix[65..]);
+        admit(&state, id, S, 137, suffix);
+        let end = 137 + suffix.len() as u64;
+        let server = crate::cloud::fold_test_server::Server::new();
+        let _cloud = use_cloud(&server, None);
+        report_plane(&server, 3);
+        mirror(&state, id, 3, vec![signed_stream(S, b"", end)]);
+        let request = json!({"sessionRef":crate::hex16(&id)});
+        execute(
+            &state,
+            S,
+            CHECKPOINT,
+            &json!({"sessionRef":crate::hex16(&id),"start":137,"end":end}),
+        )
+        .unwrap();
+        assert_eq!(
+            execute(
+                &state,
+                S,
+                TRIM,
+                &json!({"sessionRef":crate::hex16(&id),"floor":137})
+            )
+            .unwrap(),
+            json!({"requestedFloor":137,"committedFloor":0})
+        );
+        // A confirmed fold records the requested floor before pruning its prefix.
+        mirror(&state, id, 3, vec![signed_stream(S, &prefix, end)]);
+        lease(&state, id, LeaseState::Inactive);
+        let reply = execute(&state, S, DIGEST, &request).unwrap();
+        assert_eq!(reply["floor"], 137);
+        assert_eq!(reply["end"], end);
+        let cut = read_s(
+            &state,
+            id,
+            137,
+            Some(CutBound {
+                end,
+                digest: Sha256::digest([prefix.as_slice(), suffix].concat()).into(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(reply["midstate"], cut["midstate"]);
+        let read = read_s(&state, id, 137, None).unwrap();
+        let retained = crate::hex_decode(read["bytes"].as_str().unwrap()).unwrap();
+        assert_eq!(retained, suffix);
+        let chaining = crate::hex_decode(reply["midstate"]["chaining"].as_str().unwrap()).unwrap();
+        let tail = crate::hex_decode(reply["midstate"]["tail"].as_str().unwrap()).unwrap();
+        let mut verifier = engram_core::session_index::RunningSha256::from_parts(
+            chaining.try_into().unwrap(),
+            &tail,
+            reply["floor"].as_u64().unwrap(),
+        )
+        .unwrap();
+        verifier.update(&retained);
+        assert_eq!(crate::hex_bytes(&verifier.finish()), reply["digest"]);
+        assert_eq!(
+            reply["digest"],
+            crate::hex_bytes(&Sha256::digest([prefix.as_slice(), suffix].concat()))
+        );
+        let error = execute(
+            &state,
+            S,
+            DIGEST,
+            &json!({"sessionRef":crate::hex16(&id),"end":65}),
+        )
+        .unwrap_err();
+        assert_eq!(documented_code(DIGEST, error.clone()), "below_floor");
+        let body: subc_protocol::ErrorBody =
+            serde_json::from_value(crate::agent_sync::error_body(error)).unwrap();
+        assert_eq!(body.detail, Some(json!({"floor":137})));
+        let at_floor = execute(
+            &state,
+            S,
+            DIGEST,
+            &json!({"sessionRef":crate::hex16(&id),"end":137}),
+        )
+        .unwrap();
+        assert_eq!(
+            at_floor["digest"],
+            crate::hex_bytes(&Sha256::digest(&prefix))
+        );
     }
 
     #[test]

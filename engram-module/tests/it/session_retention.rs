@@ -452,6 +452,23 @@ fn session_trim_checkpoint_floor_and_cut_digest_real_worker() {
             let below = rpc_error(&mut device.stream, device.stream_route, 101, "session.read", json!({"sessionRef":hex(&SESSION),"fromOffset":floor-1,"limit":1})).await;
             assert_eq!(below["code"], "below_floor");
             assert_eq!(below["detail"]["floor"], floor);
+            let summary = device.call("session.digest", json!({"sessionRef":hex(&SESSION)})).await;
+            assert_eq!(summary["end"], payload.len());
+            assert_eq!(summary["floor"], floor);
+            let chaining = fixed_hex::<32>(summary["midstate"]["chaining"].as_str().unwrap());
+            let tail = decode_hex(summary["midstate"]["tail"].as_str().unwrap());
+            let mut verifier = RunningSha256::from_parts(chaining, &tail, floor as u64).expect("digest midstate must resume at the committed floor");
+            let mut from = floor;
+            while from < payload.len() {
+                let reply = rpc(&mut device.stream, device.stream_route, 104, "session.read", json!({"sessionRef":hex(&SESSION),"fromOffset":from,"limit":777777})).await;
+                let chunk = read_bytes(&reply);
+                assert!(!chunk.is_empty(), "retained digest read must make progress");
+                from += chunk.len();
+                verifier.update(&chunk);
+            }
+            assert_eq!(summary["digest"], hex(&verifier.finish()), "digest midstate verifies the retained suffix without a cut");
+            use sha2::{Digest, Sha256};
+            assert_eq!(summary["digest"], hex(&Sha256::digest(&payload)));
             let cut = [0xa2; 16];
             device.cut_rpc(102, "cut.seal", json!({"cutId":hex(&cut),"items":[cut_item(SESSION,"reserved:mc",&payload)]})).await;
             device.wait_cut(cut, "state", "published").await;
@@ -462,6 +479,7 @@ fn session_trim_checkpoint_floor_and_cut_digest_real_worker() {
                 let result = &reply["result"];
                 assert_eq!(result["floor"], floor);
                 assert_eq!(result["streamEnd"], payload.len());
+                assert_eq!(result["midstate"], summary["midstate"]);
                 if digest.is_none() {
                     let chaining = fixed_hex::<32>(result["midstate"]["chaining"].as_str().unwrap());
                     let tail = decode_hex(result["midstate"]["tail"].as_str().unwrap());
@@ -477,7 +495,6 @@ fn session_trim_checkpoint_floor_and_cut_digest_real_worker() {
                 assert_eq!(result["digest"], hex(&Sha256::digest(&payload)));
             }
             assert_eq!(suffix, payload[floor..], "reading from the committed floor returns exact bytes");
-            use sha2::{Digest, Sha256};
             assert_eq!(digest.unwrap().finish().as_slice(), Sha256::digest(&payload).as_slice(), "midstate plus floor suffix reconstructs the cut digest");
         });
 }
@@ -509,6 +526,8 @@ fn session_trim_prunes_local_wal_and_index_only_below_floor_real_worker() {
         let mut device = RetentionDevice::enroll(&worker, &jwt).await;
         let floor = 4 * 1_048_576;
         let payload = packed_fixture_bytes(8 * 1_048_576, 71);
+        use sha2::{Digest, Sha256};
+        let prefix_digest = hex(&Sha256::digest(&payload[..floor]));
         device.admit(0, &payload).await;
         device.cover(payload.len()).await;
         let db = rusqlite::Connection::open(device.daemon.temp_dir.join("data/cortexkit/engram/store.db")).unwrap();
@@ -531,6 +550,10 @@ fn session_trim_prunes_local_wal_and_index_only_below_floor_real_worker() {
         let head = tokio::task::block_in_place(|| device.signed_head(&worker, account));
         assert_eq!(head.body.streams[0].floor, floor as u64);
         assert!(count("SELECT count(*) FROM session_record_index WHERE session_ref=?1 AND start_offset>=?2") > 0, "index rows at and above the floor remain");
+        let summary = device.call("session.digest", json!({"sessionRef":hex(&SESSION),"end":floor})).await;
+        assert_eq!(summary["end"], floor);
+        assert_eq!(summary["floor"], floor);
+        assert_eq!(summary["digest"], prefix_digest, "the signed floor preserves the full-prefix digest after its index rows are pruned");
         let cutoff = head.body.history.retention_floor;
         assert!(cutoff > 1, "prune fixture must advance the WAL sequence floor");
         let below_wal: u64 = db.query_row("SELECT count(*) FROM session_wal_records WHERE session_ref=?1 AND seq<?2", rusqlite::params![SESSION.as_slice(), cutoff], |r| r.get(0)).unwrap();

@@ -394,6 +394,37 @@ read offsets, and `session.cover` only when the caller must wait for cloud
 coverage. Its callers are admitted and refused exactly as for the other door
 methods.
 
+Door `session.digest {sessionRef, end?}` returns
+`{end, digest, floor, midstate: {chaining, tail}}` for the daemon-attested
+caller's own stream. `end` defaults to the local durable end reported by
+`session.offsets`. `digest` is lowercase hex SHA-256 of the original stream
+bytes `[0, end)`, taken from the running-hash index row ending exactly there,
+not computed by reading payloads. At a nonzero `end == floor`, the authenticated
+running state at the signed floor supplies the digest even after prefix index
+rows have been pruned. `floor` is the committed trim floor, and
+`midstate` is the SHA-256 state at that floor in the same hex encoding as a
+cut-bound `session.read`. This call uses only the local store: it makes no cloud
+call and never acquires a lease or the upload lane. An unknown session returns
+end and floor zero, the SHA-256 of empty bytes and the fresh SHA-256 midstate.
+
+An `end` above the durable end refuses `offset_out_of_range` with
+`detail.streamEnd`; one below the floor refuses `below_floor` with
+`detail.floor`. A nonzero end without an exact indexed record end, including
+an unknown running-hash chain, refuses `digest_unindexed`: stop, because
+verification is impossible, rather than retrying later. Malformed parameters
+refuse `invalid_request` with `detail.field`, unauthorized callers refuse
+`caller_forbidden`, and local store failures refuse `unavailable` (retry).
+The shared stream-label limit also applies (`stream_label_too_long`, stop).
+
+After restoring its store, a session writer that lost local state recovers by
+calling `session.offsets`, then `session.digest` at that `durableOffset`, then
+`session.read` from `floor` through `end`. Resume SHA-256 from `midstate` at
+`floor` and verify the retained bytes against `digest` before admitting new
+records at `durableOffset`. Recovery verifies the stream in place without
+sealing a cut for moving the agent's session. The writer must keep
+its own stream stable during recovery; these calls do not reserve a snapshot
+against concurrent admission or trim.
+
 Door `session.read {sessionRef, fromOffset, limit, cutId?}` returns
 `{bytes, fromOffset, endOffset, streamEnd}`: a flat byte range of the caller's
 own stream, not a list of records. A read may start or stop inside a record,
