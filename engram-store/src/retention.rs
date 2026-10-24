@@ -331,6 +331,11 @@ fn check_trim(
     floor: u64,
 ) -> rusqlite::Result<u64> {
     let end = checkpoint_end(conn, session, stream, floor)?;
+    // A handed-off source must stop, not retry a stale cut reservation that
+    // only the receiving holder can remove from its next signed commit.
+    if cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off) {
+        return Err(store_conflict("container_handed_off"));
+    }
     if !reserving_cuts(conn, session)?.is_empty() {
         return Err(store_conflict("trim_cut_reserved"));
     }

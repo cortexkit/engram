@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use subc_protocol::FrameType;
 
+#[path = "session_retention.rs"]
+mod session_retention;
+
 /// Every test here runs a real Worker, a real engram module and an in-process
 /// subc daemon, and drives uploads through them. Run in parallel on one
 /// machine they contend badly enough that a later Worker misses its 240 s

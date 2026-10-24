@@ -43,19 +43,24 @@ fn readiness_requires_worker_body_and_spawned_listener() {
     let port = line.trim().parse().unwrap();
     let pid = server.child.lock().unwrap().id() as i32;
     let health = r#"{"status":"ok","version":2}"#;
-    assert!(health_is_ready(200, health, pid, port));
+    assert_eq!(HarnessBindings::default().cloud_plane_version, 2);
+    assert!(health_is_ready(200, health, 2, pid, port));
+    let retention_health = r#"{"status":"ok","version":3}"#;
+    assert!(health_is_ready(200, retention_health, 3, pid, port));
+    assert!(!health_is_ready(200, health, 3, pid, port));
+    assert!(!health_is_ready(200, retention_health, 2, pid, port));
     for body in [
         "foreign service",
         r#"{"status":"ok","version":1}"#,
         r#"{"status":"ok","version":2,"foreign":true}"#,
     ] {
-        assert!(!health_is_ready(200, body, pid, port), "accepted {body}");
+        assert!(!health_is_ready(200, body, 2, pid, port), "accepted {body}");
     }
-    assert!(!health_is_ready(503, health, pid, port));
+    assert!(!health_is_ready(503, health, 2, pid, port));
     let (unrelated, _) = python("import time; time.sleep(60)");
     let unrelated_pid = unrelated.child.lock().unwrap().id() as i32;
     assert!(
-        !health_is_ready(200, health, unrelated_pid, port),
+        !health_is_ready(200, health, 2, unrelated_pid, port),
         "a foreign listener passed readiness"
     );
 }

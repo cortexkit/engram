@@ -780,6 +780,9 @@ impl EngramAccountDo {
             if path.ends_with("/test-stream-row") {
                 test_response = Some(test_stream_row_route(&mut req, &rows).await);
             }
+            if path.ends_with("/test-session-state") {
+                test_response = Some(test_session_state_route(&mut req, &rows).await);
+            }
             let query = req
                 .url()
                 .ok()
@@ -2174,7 +2177,49 @@ fn refuses_test_route(path: &str, test_binding: bool) -> bool {
     !test_binding
         && (path.ends_with("/test-usage")
             || path.ends_with("/test-retain-row")
+            || path.ends_with("/test-session-state")
             || path.ends_with("/test-stream-row"))
+}
+
+/// Read stored session roots and object deletion state without exposing them
+/// on the production state surface. Only the test binding enables this route.
+async fn test_session_state_route<B: rows_sql::SqlBackend + 'static>(
+    req: &mut Request,
+    rows: &rows_sql::SqlRows<B>,
+) -> Result<Response> {
+    use rows_sql::AccountRows;
+    #[derive(serde::Deserialize)]
+    struct Query {
+        session_ref: [u8; 16],
+        device: [u8; 16],
+        object_ids: Vec<[u8; 16]>,
+    }
+    let query = req.json::<Query>().await?;
+    if query.object_ids.len() > 256 {
+        return Response::error("too many objects", 400);
+    }
+    let storage = |error: rows_sql::RowsError| Error::RustError(error.to_string());
+    let roots = rows
+        .session_roots(&query.session_ref, &query.device)
+        .map_err(storage)?
+        .map_or_else(Vec::new, |row| row.roots);
+    let mut objects = Vec::new();
+    for id in query.object_ids {
+        let object = rows.object(&id).map_err(storage)?;
+        let fate = rows.session_claim_fate(&id).map_err(storage)?;
+        let root_protected = rows.session_root_protected(&id).map_err(storage)?;
+        let hold_protected = rows.session_hold_protected(&id).map_err(storage)?;
+        let delete = rows.delete_claim(&id).map_err(storage)?;
+        objects.push(serde_json::json!({
+            "object_id": id,
+            "object": object,
+            "fate": fate,
+            "root_protected": root_protected,
+            "hold_protected": hold_protected,
+            "scheduled_at": delete.map(|row| row.scheduled_at),
+        }));
+    }
+    Response::from_json(&serde_json::json!({"roots":roots,"objects":objects}))
 }
 
 /// Test-only access to stored device-stream rows, so runtime tests can store

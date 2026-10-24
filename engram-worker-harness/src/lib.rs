@@ -1186,6 +1186,8 @@ pub struct WorkerHarness {
 pub struct HarnessBindings {
     pub test_row_counters: bool,
     pub worker_token_seed: bool,
+    /// Override the local Worker's plane without changing deployment configuration.
+    pub cloud_plane_version: u64,
 }
 
 impl Default for HarnessBindings {
@@ -1193,6 +1195,7 @@ impl Default for HarnessBindings {
         Self {
             test_row_counters: true,
             worker_token_seed: true,
+            cloud_plane_version: 2,
         }
     }
 }
@@ -2111,6 +2114,11 @@ impl WorkerHarness {
                 .arg("--var")
                 .arg("ENGRAM_ENFORCE_ATTESTATION:0")
                 .arg("--var")
+                .arg(format!(
+                    "ENGRAM_CLOUD_PLANE_VERSION:{}",
+                    self.bindings.cloud_plane_version
+                ))
+                .arg("--var")
                 .arg(format!("RECEIPT_KEY:{}", hex(&RECEIPT_KEY)))
                 // `--log-level debug` captures runtime diagnostics for failure bundles:
                 // Wrangler prints workerd's debug and info lines too, not only its
@@ -2134,6 +2142,7 @@ impl WorkerHarness {
             let mut bindings = serde_json::json!({
                 "ACCOUNT_JWKS_URL": jwks_url,
                 "ENGRAM_ENFORCE_ATTESTATION": "0",
+                "ENGRAM_CLOUD_PLANE_VERSION": self.bindings.cloud_plane_version.to_string(),
                 "RECEIPT_KEY": hex(&RECEIPT_KEY),
             });
             if self.bindings.worker_token_seed {
@@ -2252,7 +2261,13 @@ impl WorkerHarness {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .id() as i32;
-                if health_is_ready(status, &body, pgid, self.port) {
+                if health_is_ready(
+                    status,
+                    &body,
+                    self.bindings.cloud_plane_version,
+                    pgid,
+                    self.port,
+                ) {
                     // The /health body and the time to healthy are printed so a
                     // run shows which Worker build answered and how long each
                     // runtime start took.
@@ -4407,10 +4422,10 @@ fn spawn_has_collision(path: &Path, start: u64) -> bool {
     log.read_to_string(&mut output).is_ok() && output.contains("Address already in use")
 }
 
-fn health_is_ready(status: u16, body: &str, pgid: i32, port: u16) -> bool {
+fn health_is_ready(status: u16, body: &str, plane: u64, pgid: i32, port: u16) -> bool {
     status == 200
         && serde_json::from_str::<Value>(body).ok()
-            == Some(serde_json::json!({"status": "ok", "version": 2}))
+            == Some(serde_json::json!({"status": "ok", "version": plane}))
         && processes::owns_listener(pgid, port)
 }
 

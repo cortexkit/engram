@@ -18,6 +18,153 @@ prebuild = [
 ]
 
 [[control]]
+id = "session-trim-handed-off-precedes-reservation"
+guards = "A handed-off source reports Stop rather than retrying its stale cut reservation"
+file = "engram-store/src/retention.rs"
+old = '''    if cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off) {
+        return Err(store_conflict("container_handed_off"));
+    }
+    if !reserving_cuts(conn, session)?.is_empty() {
+        return Err(store_conflict("trim_cut_reserved"));
+    }'''
+new = '''    if !reserving_cuts(conn, session)?.is_empty() { // NON-VACUITY BREAK
+        return Err(store_conflict("trim_cut_reserved"));
+    }
+    if cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off) {
+        return Err(store_conflict("container_handed_off"));
+    }'''
+test_file = "engram-store/src/retention/tests.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["retention::tests::trim_handed_off_source_stops_before_stale_cut_reservation"]
+expect_message = "container_handed_off"
+
+[[control]]
+id = "session-trim-real-floor-digest"
+guards = "A plane-three real Worker cut read resumes SHA-256 from the signed floor midstate"
+file = "engram-module/src/session_door.rs"
+old = "            let mut prefix = floor.prefix.clone();"
+new = "            let mut prefix = engram_core::session_index::RunningSha256::new(); // NON-VACUITY BREAK"
+test_file = "engram-module/tests/it/session_retention.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::session_retention::session_trim_checkpoint_floor_and_cut_digest_real_worker"]
+expect_message = "session.read failed"
+
+[[control]]
+id = "session-trim-real-sweep"
+guards = "The real Worker sweep advances a bounded cursor and releases superseded cloud protection"
+file = "engram-module/src/main.rs"
+old = "    if floors.is_empty() && cursor.is_none() {"
+new = "    if true || floors.is_empty() && cursor.is_none() { // NON-VACUITY BREAK"
+test_file = "engram-module/src/tests/fold_scale_worker/session_retention.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::fold_scale_worker::session_retention::session_trim_sweep_releases_only_superseded_cloud_roots_real_worker"]
+expect_message = "five leaves require a bounded multi-step sweep"
+
+[[control]]
+id = "session-trim-real-takeover"
+guards = "A second device imports retained records at their original cloud sequences while continuing a sweep"
+file = "engram-module/src/main.rs"
+old = '''            if retention.is_some() {
+                // Compaction may have dropped'''
+new = '''            if false && retention.is_some() { // NON-VACUITY BREAK
+                // Compaction may have dropped'''
+test_file = "engram-module/src/tests/fold_scale_worker/session_retention.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::fold_scale_worker::session_retention::session_trim_takeover_imports_floor_and_finishes_sweep_real_worker"]
+expect_message = "original cloud sequence"
+
+[[control]]
+id = "session-trim-real-local-prune"
+guards = "After cloud settlement and attestation the daemon removes local below-floor index and WAL rows"
+file = "engram-module/src/main.rs"
+old = '''    if !floored {
+'''
+new = '''    if true || !floored { // NON-VACUITY BREAK
+'''
+test_file = "engram-module/tests/it/session_retention.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::session_retention::session_trim_prunes_local_wal_and_index_only_below_floor_real_worker"]
+expect_message = "settled and attested floor must prune local index rows"
+
+[[control]]
+id = "session-trim-real-plane-gate"
+guards = "A real plane-two Worker refuses checkpoint and trim without cloud or local retention changes"
+file = "engram-module/src/session_door.rs"
+old = '''    engram_core::session_plane::require_session_retention_plane(version).map_err(refusal)?;
+    Ok(version)'''
+new = '''    let _ = version;
+    Ok(engram_core::session_plane::SESSION_RETENTION_PLANE_VERSION) // NON-VACUITY BREAK'''
+test_file = "engram-module/tests/it/session_retention.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::session_retention::session_trim_plane_two_refuses_without_cloud_changes_real_worker"]
+expect_message = "plane two must refuse"
+
+[[control]]
+id = "session-trim-real-cut-release"
+guards = "A signed cut reservation prevents trim until cut.release drops it"
+file = "engram-store/src/retention.rs"
+old = '''    if cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off) {
+        return Err(store_conflict("container_handed_off"));
+    }
+    if !reserving_cuts(conn, session)?.is_empty() {
+        return Err(store_conflict("trim_cut_reserved"));
+    }
+    active_unfenced(conn, session)?;'''
+new = '''    if cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off) {
+        return Err(store_conflict("container_handed_off"));
+    }
+    if false && !reserving_cuts(conn, session)?.is_empty() { // NON-VACUITY BREAK
+        return Err(store_conflict("trim_cut_reserved"));
+    }
+    active_unfenced(conn, session)?;'''
+test_file = "engram-module/tests/it/session_retention.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::session_retention::session_trim_cut_reservation_blocks_until_release_real_worker"]
+expect_message = "reservation blocks trim before release"
+
+[[control]]
+id = "session-trim-real-moved-cut-release"
+guards = "After a published two-device move only the receiver can release the reservation and trim"
+file = "engram-store/src/retention.rs"
+old = '''    if cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off) {
+        return Err(store_conflict("container_handed_off"));
+    }
+    if !reserving_cuts(conn, session)?.is_empty() {
+        return Err(store_conflict("trim_cut_reserved"));
+    }
+    active_unfenced(conn, session)?;'''
+new = '''    if cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off) {
+        return Err(store_conflict("container_handed_off"));
+    }
+    if false && !reserving_cuts(conn, session)?.is_empty() { // NON-VACUITY BREAK
+        return Err(store_conflict("trim_cut_reserved"));
+    }
+    active_unfenced(conn, session)?;'''
+test_file = "engram-module/tests/it/session_retention.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::session_retention::session_trim_moved_cut_release_unblocks_receiver_real_worker"]
+expect_message = "reservation blocks trim before release"
+
+[[control]]
 id = "session-first-copy-direct-fold"
 guards = "A large first copy claims slabs without uploading superseded tails and replays exact bytes"
 file = "engram-module/src/session/writer.rs"
@@ -7478,9 +7625,13 @@ expect_message = "late settlement must not lower the settled register"
 id = "session-trim-reservation-has-no-offset-exemption"
 guards = "Every unreleased reservation blocks trim even when its cut ends below the requested floor"
 file = "engram-store/src/retention.rs"
-old = '''    let end = checkpoint_end(conn, session, stream, floor)?;
+old = '''    if cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off) {
+        return Err(store_conflict("container_handed_off"));
+    }
     if !reserving_cuts(conn, session)?.is_empty() {'''
-new = '''    let end = checkpoint_end(conn, session, stream, floor)?;
+new = '''    if cut_fence(conn, session)?.is_some_and(|(_, handed_off)| handed_off) {
+        return Err(store_conflict("container_handed_off"));
+    }
     if reserving_cuts(conn, session)?.into_iter().any(|id| cut_load(conn,id).ok().flatten().is_none_or(|row| cut_items(&row).unwrap().iter().any(|item| item.end_offset >= floor))) { // NON-VACUITY BREAK'''
 test_file = "engram-store/src/retention/tests.rs"
 runner = "cargo"
