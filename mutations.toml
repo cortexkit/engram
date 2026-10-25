@@ -8749,3 +8749,46 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::door_admit_answers_during_a_scheduler_upload_and_a_later_pass_uploads_it_real_worker"]
 expect_message = "door admit, offsets or digest waited behind the writer's upload"
+
+
+[[control]]
+id = "native-path-protocol-separators"
+guards = "Native path components are encoded with protocol slashes"
+file = "engram-core/src/native_paths.rs"
+old = 'parts.join("/")'
+new = 'parts.join("\\") /* NON-VACUITY BREAK */'
+test_file = "engram-core/src/native_paths.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["native_paths::tests::native_components_are_protocol_separated"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "portable-device-name-policy"
+guards = "Reserved device names remain unsafe with any case or extension"
+file = "engram-core/src/native_paths.rs"
+old = '''if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL") {'''
+new = '''if false && matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL") { // NON-VACUITY BREAK'''
+test_file = "engram-core/src/native_paths.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["native_paths::tests::windows_component_policy_table"]
+expect_message = "device CON"
+
+[[control]]
+id = "native-literal-backslash-refusal"
+guards = "A Unix literal backslash remains unrepresentable rather than becoming protocol structure"
+file = "engram-core/src/native_paths.rs"
+old = '''if name.contains(['/', '\\']) || name.contains('\0') {'''
+new = '''if name.contains('\0') { // NON-VACUITY BREAK'''
+test_file = "engram-core/src/native_paths.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["native_paths::tests::unix_unrepresentable_components_are_not_split_or_lossy"]
+expect_message = "assertion `left == right` failed"
