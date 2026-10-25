@@ -206,7 +206,7 @@ mod windows {
     #[test]
     fn capture_walk_never_follows_file_directory_symlinks_or_junctions() {
         let base = tempdir();
-        let tree = base.join("one/two/three");
+        let tree = base.join("one").join("two").join("three");
         let outside = base.join("outside");
         fs::create_dir_all(&tree).unwrap();
         fs::create_dir(&outside).unwrap();
@@ -214,13 +214,18 @@ mod windows {
         fs::write(tree.join("keep"), b"inside").unwrap();
         std::os::windows::fs::symlink_file(outside.join("secret"), tree.join("file-link")).unwrap();
         std::os::windows::fs::symlink_dir(&outside, tree.join("dir-link")).unwrap();
-        let status = std::process::Command::new("cmd")
+        let output = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(tree.join("junction"))
             .arg(&outside)
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "junction fixture must be created");
+        assert!(
+            output.status.success(),
+            "junction fixture must be created: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(
             walk_files(&base.join("one")).unwrap().regular,
             vec![tree.join("keep")]

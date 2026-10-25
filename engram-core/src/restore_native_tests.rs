@@ -194,7 +194,23 @@ mod windows {
         assert!(crate::restore_fs::remove_file(&original).is_err());
         drop(held);
         assert!(fs::metadata(&original).unwrap().permissions().readonly());
+        let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed_in_callback = observed.clone();
+        crate::restore_fs::set_remove_observer(Some(Box::new(move |path| {
+            if path.ends_with("original") {
+                assert!(
+                    !fs::symlink_metadata(path).unwrap().permissions().readonly(),
+                    "cleanup must clear read-only before deletion"
+                );
+                observed_in_callback.set(true);
+            }
+        })));
         crate::restore_fs::remove(&base).unwrap();
+        crate::restore_fs::set_remove_observer(None);
+        assert!(
+            observed.get(),
+            "cleanup must inspect the surviving original"
+        );
         assert!(!base.exists());
     }
 }

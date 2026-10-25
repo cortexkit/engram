@@ -43,6 +43,12 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
                 }
                 fs::remove_dir(path)
             } else {
+                #[cfg(test)]
+                BEFORE_REMOVE.with(|observer| {
+                    if let Some(observer) = observer.borrow_mut().as_mut() {
+                        observer(path);
+                    }
+                });
                 fs::remove_file(path)
             }
         })();
@@ -97,4 +103,19 @@ pub(crate) fn set_readonly(path: &Path, readonly: bool) -> io::Result<()> {
     let mut permissions = fs::metadata(path)?.permissions();
     permissions.set_readonly(readonly);
     fs::set_permissions(path, permissions)
+}
+
+// Observe the attribute before std deletion, which can independently remove a
+// read-only file on recent Windows Rust runtimes.
+#[cfg(all(test, windows))]
+type RemoveObserver = Box<dyn FnMut(&Path)>;
+
+#[cfg(all(test, windows))]
+std::thread_local! {
+    static BEFORE_REMOVE: std::cell::RefCell<Option<RemoveObserver>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn set_remove_observer(observer: Option<RemoveObserver>) {
+    BEFORE_REMOVE.with(|slot| *slot.borrow_mut() = observer);
 }
