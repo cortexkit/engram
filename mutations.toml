@@ -5972,10 +5972,10 @@ expect_message = "assertion `left == right` failed"
 
 [[control]]
 id = "module-stream-cloud-unavailable"
-guards = "Cloud HTTP 503 always maps to retryable unavailable"
+guards = "Cloud HTTP 5xx always maps to retryable unavailable"
 file = "engram-module/src/device_streams.rs"
-old = 'crate::cloud::CloudError::Rejected(503, _) => refusal("unavailable"),'
-new = 'crate::cloud::CloudError::Rejected(503, _) => refusal("verify_failed"), // NON-VACUITY BREAK'
+old = 'crate::cloud::CloudError::Rejected(500..=599, _) => refusal("unavailable"),'
+new = 'crate::cloud::CloudError::Rejected(500..=599, _) => refusal("verify_failed"), // NON-VACUITY BREAK'
 test_file = "engram-module/src/device_streams.rs"
 runner = "cargo"
 package = "engram-module"
@@ -6764,6 +6764,50 @@ command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker"]
 expect_message = "heads list every pseudonym the roster ever held, self only for A"
+
+[[control]]
+id = "module-stream-heads-keystore-identity"
+guards = "stream.heads exposes the keystore account and device, with the device equal to its self row"
+file = "engram-module/src/device_streams.rs"
+old = '''                    "account":hex(&self.ks.account_id),
+                    "device":hex(&self.ks.device_pseudonym),'''
+new = '''                    // NON-VACUITY BREAK: omit the caller's identity.
+'''
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::heads_identifies_the_account_and_self_device"]
+expect_message = "heads must expose the keystore account"
+
+[[control]]
+id = "module-stream-revoked-mint-not-member"
+guards = "A revoked device gets not_member from stream heads, append and read, including token recovery at a stale head"
+file = "engram-module/src/device_streams.rs"
+old = ''') => refusal("not_member"),'''
+new = ''') => refusal("unavailable"), // NON-VACUITY BREAK'''
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker"]
+expect_message = "must not retry as unavailable"
+
+[[control]]
+id = "module-stream-unreachable-remains-unavailable"
+guards = "A stopped Worker is unavailable rather than a terminal membership refusal for every stream method"
+file = "engram-module/src/device_streams.rs"
+old = '''                    _ => refusal("unavailable"),
+                })?;'''
+new = '''                    _ => refusal("not_member"), // NON-VACUITY BREAK
+                })?;'''
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::device_streams_stopped_worker_is_unavailable"]
+expect_message = "stopped Worker must remain unavailable"
 
 # Three device-stream rules that no earlier control broke directly: the
 # catalogue could only break them through a neighbouring check, or in one

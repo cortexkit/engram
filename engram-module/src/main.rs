@@ -5085,7 +5085,7 @@ impl EngramState {
         // Set only when a cloud IS configured and the credential could not
         // be minted; "no cloud configured" stays a plain absence.
         let worker_token_failure: Option<String> = match worker_target_or_reason.as_ref() {
-            Some(Err(WorkerTargetUnavailable::MintFailed(detail))) => Some(detail.clone()),
+            Some(Err(WorkerTargetUnavailable::MintFailed(error))) => Some(format!("{error:?}")),
             _ => None,
         };
         // The one `/state` read of this status call. The gc section below
@@ -10862,14 +10862,48 @@ fn sync_chain_settling(
     ks: &keystore::Keystore,
     kf: &keystore::KeystoreFile,
 ) -> Result<[u8; 32], (String, String)> {
+    sync_chain_settling_with_cause(target, ks, kf).map_err(|failure| failure.reason)
+}
+
+struct SyncChainFailure {
+    reason: (String, String),
+    cloud: Option<Box<cloud::CloudError>>,
+}
+
+impl From<(String, String)> for SyncChainFailure {
+    fn from(reason: (String, String)) -> Self {
+        Self {
+            reason,
+            cloud: None,
+        }
+    }
+}
+
+impl SyncChainFailure {
+    fn cloud(code: &str, error: cloud::CloudError) -> Self {
+        Self {
+            reason: (code.into(), format!("{error:?}")),
+            cloud: Some(Box::new(error)),
+        }
+    }
+}
+
+// Token recovery must retain the HTTP refusal: a removed device cannot sync
+// its stale control head, and treating that refusal as a network error retries forever.
+fn sync_chain_settling_with_cause(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    kf: &keystore::KeystoreFile,
+) -> Result<[u8; 32], SyncChainFailure> {
     let synced = target
         .sync_state(ks)
-        .map_err(|error| ("cloud_sync_failed".to_string(), format!("{error:?}")))?;
+        .map_err(|error| SyncChainFailure::cloud("cloud_sync_failed", error))?;
     if synced.chain_tail.last().map(Vec::as_slice) != Some(synced.current_head.as_slice()) {
         return Err((
             "chain_invalid".into(),
             "sealed sync reply did not end at its declared control head".into(),
-        ));
+        )
+            .into());
     }
     let synced_generation = u32::try_from(synced.account_generation).map_err(|_| {
         (
@@ -10884,7 +10918,7 @@ fn sync_chain_settling(
     // fails, and that is what the rollback check below reads as a rollback.
     target
         .mint_with_synced_head(ks, synced.current_head, synced_generation)
-        .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
+        .map_err(|error| SyncChainFailure::cloud("cloud_credential_failed", error))?;
 
     let wires = target.get_chain(&ks.account_id, 0).map_err(|error| {
         (
@@ -10906,7 +10940,8 @@ fn sync_chain_settling(
         return Err((
             "chain_equivocation_detected".into(),
             "paged chain head disagrees with the sealed sync response".into(),
-        ));
+        )
+            .into());
     }
     let roster_read = target.get_roster(&ks.account_id).map_err(|error| {
         (
@@ -10933,7 +10968,8 @@ fn sync_chain_settling(
         return Err((
             "roster_equivocation_detected".into(),
             "sealed sync and /roster authority fences disagree".into(),
-        ));
+        )
+            .into());
     }
     let mut observed_devices = roster_read
         .get("devices")
@@ -10957,7 +10993,8 @@ fn sync_chain_settling(
         return Err((
             "roster_equivocation_detected".into(),
             "paged control chain and /roster disagree".into(),
-        ));
+        )
+            .into());
     }
     let hashes: Vec<[u8; 32]> = chain
         .iter()
@@ -13064,7 +13101,12 @@ fn ensure_worker_token_resyncing(
     let Ok(Some(current)) = kf.load() else {
         return Err(refusal);
     };
-    if let Err((code, detail)) = sync_chain_settling(target, &current, kf) {
+    if let Err(failure) = sync_chain_settling_with_cause(target, &current, kf) {
+        if let Some(error @ cloud::CloudError::Rejected(403, _)) = failure.cloud.map(|error| *error)
+        {
+            return Err(error);
+        }
+        let (code, detail) = failure.reason;
         return Err(cloud::CloudError::Http(format!(
             "worker token mint was refused at a stale control head ({refusal:?}), \
              and the sync that recovers from it failed [{code}]: {detail}"
@@ -13107,13 +13149,13 @@ fn cloud_worker_target_or_reason(
 ) -> Result<cloud::CloudTarget, WorkerTargetUnavailable> {
     let target = cloud_target(params).ok_or(WorkerTargetUnavailable::NotConfigured)?;
     ensure_worker_token_resyncing(&target, keystore, kf)
-        .map_err(|error| WorkerTargetUnavailable::MintFailed(format!("{error:?}")))?;
+        .map_err(WorkerTargetUnavailable::MintFailed)?;
     Ok(target)
 }
 
 enum WorkerTargetUnavailable {
     NotConfigured,
-    MintFailed(String),
+    MintFailed(cloud::CloudError),
 }
 
 /// Read a configured account JWT file. `Ok(None)` when the file does not
@@ -13874,7 +13916,7 @@ impl EngramState {
                     Err(WorkerTargetUnavailable::MintFailed(error)) => {
                         return Err((
                             "cloud_unreachable".into(),
-                            format!("source \"cloud\": the worker token mint failed: {error}"),
+                            format!("source \"cloud\": the worker token mint failed: {error:?}"),
                         ))
                     }
                 }

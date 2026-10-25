@@ -376,7 +376,11 @@ impl Context<'_> {
                         "device":hex(&row.writer), "head":row.head, "self":row.writer == self.ks.device_pseudonym
                     })));
                 }
-                Ok(json!({"devices":devices}))
+                Ok(json!({
+                    "account":hex(&self.ks.account_id),
+                    "device":hex(&self.ks.device_pseudonym),
+                    "devices":devices
+                }))
             }
         }
     }
@@ -444,7 +448,7 @@ fn cloud_refusal(error: Value) -> Value {
 }
 fn cloud_error(error: crate::cloud::CloudError) -> Value {
     match error {
-        crate::cloud::CloudError::Rejected(503, _) => refusal("unavailable"),
+        crate::cloud::CloudError::Rejected(500..=599, _) => refusal("unavailable"),
         crate::cloud::CloudError::Rejected(_, body) => {
             serde_json::from_str(&body).unwrap_or_else(|_| malformed())
         }
@@ -461,7 +465,12 @@ impl CloudTransport<'_> {
     fn target(&self) -> Result<&crate::cloud::CloudTarget> {
         if self.target.get().is_none() {
             let target = crate::cloud_worker_target_or_reason(self.params, self.ks, Some(self.kf))
-                .map_err(|_| refusal("unavailable"))?;
+                .map_err(|error| match error {
+                    crate::WorkerTargetUnavailable::MintFailed(
+                        crate::cloud::CloudError::Rejected(403, _),
+                    ) => refusal("not_member"),
+                    _ => refusal("unavailable"),
+                })?;
             self.target
                 .set(target)
                 .map_err(|_| refusal("unavailable"))?;
@@ -1076,13 +1085,15 @@ mod tests {
                 Err(refusal("unavailable"))
             );
         }
-        assert_eq!(
-            cloud_error(crate::cloud::CloudError::Rejected(
-                503,
-                "bad gateway".into()
-            )),
-            refusal("unavailable")
-        );
+        for status in [500, 502, 503, 504] {
+            assert_eq!(
+                cloud_error(crate::cloud::CloudError::Rejected(
+                    status,
+                    "bad gateway".into()
+                )),
+                refusal("unavailable")
+            );
+        }
         assert_eq!(
             cloud_error(crate::cloud::CloudError::Http("timed out".into())),
             refusal("unavailable")
@@ -1420,6 +1431,42 @@ mod tests {
             json!({"entries":[{"seq":1,"bytes":hex(b"before")},{"seq":2,"bytes":hex(b"after")}],"head":2}),
             "historical entries survive revocation and rekey"
         );
+    }
+
+    #[test]
+    fn heads_identifies_the_account_and_self_device() {
+        let f = Fixture::new();
+        let spy = Spy::new(&f.chain, |_, body| {
+            let request = StreamHeadsRequest::decode(&body.unwrap()).unwrap();
+            StreamHeadsResponse {
+                heads: request
+                    .writers
+                    .iter()
+                    .map(|writer| StreamHead {
+                        writer: *writer,
+                        head: 0,
+                    })
+                    .collect(),
+            }
+            .encode()
+            .map_err(crypto)
+        });
+        let result = Context { ks: &f.ks }
+            .execute(&spy, "stream.heads", &json!({}))
+            .unwrap();
+        assert_eq!(
+            result["account"],
+            hex(&f.ks.account_id),
+            "heads must expose the keystore account"
+        );
+        assert_eq!(
+            result["device"],
+            hex(&f.ks.device_pseudonym),
+            "heads must expose the keystore device"
+        );
+        let devices = result["devices"].as_array().unwrap();
+        let self_row = devices.iter().find(|row| row["self"] == true).unwrap();
+        assert_eq!(result["device"], self_row["device"]);
     }
 
     #[test]

@@ -8022,11 +8022,11 @@ fn stream_page_reply(
     reply
 }
 
-/// The `stream.heads` reply `me` gets for `heads`, in ascending hex.
-fn stream_heads_reply(heads: &[([u8; 16], u64)], me: [u8; 16]) -> Value {
+/// The `stream.heads` reply `me` gets for `account` and `heads`, in ascending hex.
+fn stream_heads_reply(account: [u8; 16], heads: &[([u8; 16], u64)], me: [u8; 16]) -> Value {
     let mut heads = heads.to_vec();
     heads.sort_by_key(|(device, _)| hex(device));
-    json!({"devices": heads
+    json!({"account": hex(&account), "device": hex(&me), "devices": heads
         .iter()
         .map(|(device, head)| json!({"device": hex(device), "head": head, "self": *device == me}))
         .collect::<Vec<_>>()})
@@ -8142,8 +8142,8 @@ fn device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker
         assert_eq!(reply["result"], json!({"seq_end": 1}));
         assert_eq!(stream_read(&mut a_streams, a_streams_route, 112, b_device, 0).await, stream_page_reply(1, std::slice::from_ref(&b_entry), 1, None), "A reads B's bytes back");
         let heads = [(a_device, 5), (b_device, 1), (c_device, 0), (d_device, 1)];
-        assert_eq!(rpc(&mut a_streams, a_streams_route, 113, "stream.heads", json!({})).await["result"], stream_heads_reply(&heads, a_device), "heads list every pseudonym the roster ever held, self only for A");
-        assert_eq!(rpc(&mut b_streams, b_streams_route, 114, "stream.heads", json!({})).await["result"], stream_heads_reply(&heads, b_device), "heads list every pseudonym the roster ever held, self only for B");
+        assert_eq!(rpc(&mut a_streams, a_streams_route, 113, "stream.heads", json!({})).await["result"], stream_heads_reply(account, &heads, a_device), "heads list every pseudonym the roster ever held, self only for A");
+        assert_eq!(rpc(&mut b_streams, b_streams_route, 114, "stream.heads", json!({})).await["result"], stream_heads_reply(account, &heads, b_device), "heads list every pseudonym the roster ever held, self only for B");
         assert_eq!(stream_read(&mut b_streams, b_streams_route, 115, d_device, 0).await, stream_page_reply(1, std::slice::from_ref(&d_entry), 1, None), "a removed device's entry still verifies");
 
         // A canonical pseudonym the roster never held is refused before any
@@ -8239,7 +8239,28 @@ fn device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker
         assert!(revoked["result"].is_object(), "{revoked}");
         assert_eq!(stream_read(&mut b_streams, b_streams_route, 171, a_device, 0).await, stream_page_reply(1, &a_entries, 7, None), "B reads all of the revoked device's entries with no invalid");
         let heads = [(a_device, 7), (b_device, 1), (c_device, 0), (d_device, 1)];
-        assert_eq!(rpc(&mut b_streams, b_streams_route, 172, "stream.heads", json!({})).await["result"], stream_heads_reply(&heads, b_device), "heads still list the revoked device at its head");
+        assert_eq!(rpc(&mut b_streams, b_streams_route, 172, "stream.heads", json!({})).await["result"], stream_heads_reply(account, &heads, b_device), "heads still list the revoked device at its head");
+
+        // A's stale head first triggers sealed sync, which must also preserve
+        // the membership refusal. At the current head the mint refuses directly.
+        for (root, first_corr) in [("stale", 180), ("current", 190)] {
+            if root == "current" {
+                let current = read_keystore(&b.temp_dir);
+                let mut keys = read_keystore(&a.temp_dir);
+                for field in ["control_head", "control_seq", "account_generation"] {
+                    keys[field] = current[field].clone();
+                }
+                std::fs::write(a.temp_dir.join("data/cortexkit/engram/keystore.json"), serde_json::to_vec(&keys).unwrap()).unwrap();
+            }
+            for (corr, (method, params)) in (first_corr..).zip([
+                ("stream.heads", json!({})),
+                ("stream.append", json!({"seq": 8, "entries": ["ff"]})),
+                ("stream.read", json!({"device": hex(&b_device), "after": 0, "limit": 1})),
+            ]) {
+                let refused = rpc_error(&mut a_streams, a_streams_route, corr, method, params).await;
+                assert_eq!(refused["code"], "not_member", "revoked device's {method} must not retry as unavailable at a {root} head: {refused}");
+            }
+        }
 
         // The stored rows: a head row only for each device that appended (none
         // for the stranger or C), each with exactly as many entries as its
@@ -8252,6 +8273,53 @@ fn device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker
         assert_eq!(stored, expected, "one head row per device that appended, each with one entry per seq");
         drop((a_mc, b_mc, a_module, b_module));
     });
+}
+
+#[test]
+fn device_streams_stopped_worker_is_unavailable() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf_slot = support::kdf();
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account = [0x5C; 16];
+    let url = worker.base_url().to_owned();
+    let jwt = worker
+        .client_for_account(account)
+        .unwrap()
+        .account_jwt()
+        .to_owned();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (a, a_module, mut operator, route, handle) =
+                open_supervised_engram_for_door().await;
+            let _diagnostics = CutModuleDiagnostics(vec![a_module.clone()]);
+            let (_, keys) = enroll_and_publish_for_recovery(
+                &mut operator, route, &a.temp_dir, &url, &jwt,
+            ).await;
+            configure_door_cloud(&a, &url, &jwt);
+            let (mc, identity) = spawn_participant(&a, &handle, STREAM_MODULE, None).await;
+            let (mut streams, streams_route) =
+                device_streams_route(&a, Some(identity), DEVICE_STREAMS, None).await;
+            drop(worker);
+            for (corr, (method, params)) in (100..).zip([
+                ("stream.heads", json!({})),
+                ("stream.append", json!({"seq": 1, "entries": ["ff"]})),
+                ("stream.read", json!({"device": hex(&bytes::<16>(&keys, "device_pseudonym")), "after": 0, "limit": 1})),
+            ]) {
+                let refused = rpc_error(&mut streams, streams_route, corr, method, params).await;
+                assert_eq!(refused["code"], "unavailable", "stopped Worker must remain unavailable for {method}: {refused}");
+            }
+            drop((mc, a_module));
+        });
 }
 
 /// Bad stored entries, refused callers and offline behaviour, through the
