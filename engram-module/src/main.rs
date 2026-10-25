@@ -13102,9 +13102,10 @@ fn ensure_worker_token_resyncing(
         return Err(refusal);
     };
     if let Err(failure) = sync_chain_settling_with_cause(target, &current, kf) {
-        if let Some(error @ cloud::CloudError::Rejected(403, _)) = failure.cloud.map(|error| *error)
-        {
-            return Err(error);
+        if let Some(error) = failure.cloud {
+            if error.is_device_not_enrolled_refusal() {
+                return Err(*error);
+            }
         }
         let (code, detail) = failure.reason;
         return Err(cloud::CloudError::Http(format!(

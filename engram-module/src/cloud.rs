@@ -2250,6 +2250,14 @@ impl CloudError {
             if publish_refusal_token(detail, "device_auth_account_mismatch"))
     }
 
+    /// Only the Worker's explicit membership refusal is terminal. An edge can
+    /// also return 403 for unrelated reasons, so status alone cannot prove
+    /// that this device has left the roster.
+    pub fn is_device_not_enrolled_refusal(&self) -> bool {
+        matches!(self, Self::Rejected(403, body)
+            if typed_refusal_code(body).as_deref() == Some("device_not_enrolled"))
+    }
+
     /// True when the Worker refused at the account's storage safety ceiling.
     /// Accepts both the current code and the one older Workers send, so a
     /// daemon and a Worker deployed in either order agree.

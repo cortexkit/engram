@@ -6785,8 +6785,12 @@ expect_message = "heads must expose the keystore account"
 id = "module-stream-revoked-mint-not-member"
 guards = "A revoked device gets not_member from stream heads, append and read, including token recovery at a stale head"
 file = "engram-module/src/device_streams.rs"
-old = ''') => refusal("not_member"),'''
-new = ''') => refusal("unavailable"), // NON-VACUITY BREAK'''
+old = '''            refusal("not_member")
+        }
+        _ => refusal("unavailable"),'''
+new = '''            refusal("unavailable") // NON-VACUITY BREAK
+        }
+        _ => refusal("unavailable"),'''
 test_file = "engram-module/tests/it/cloud_v2.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
@@ -6798,16 +6802,35 @@ expect_message = "must not retry as unavailable"
 id = "module-stream-unreachable-remains-unavailable"
 guards = "A stopped Worker is unavailable rather than a terminal membership refusal for every stream method"
 file = "engram-module/src/device_streams.rs"
-old = '''                    _ => refusal("unavailable"),
-                })?;'''
-new = '''                    _ => refusal("not_member"), // NON-VACUITY BREAK
-                })?;'''
+old = '''        _ => refusal("unavailable"),
+    }
+}
+struct CloudTransport'''
+new = '''        _ => refusal("not_member"), // NON-VACUITY BREAK
+    }
+}
+struct CloudTransport'''
 test_file = "engram-module/tests/it/cloud_v2.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::device_streams_stopped_worker_is_unavailable"]
 expect_message = "stopped Worker must remain unavailable"
+
+[[control]]
+id = "module-stream-unrelated-forbidden-remains-unavailable"
+guards = "Only the explicit device_not_enrolled JSON code makes a forbidden mint or sealed sync a terminal membership refusal"
+file = "engram-module/src/cloud.rs"
+old = '''        matches!(self, Self::Rejected(403, body)
+            if typed_refusal_code(body).as_deref() == Some("device_not_enrolled"))'''
+new = '''        matches!(self, Self::Rejected(403, _)) // NON-VACUITY BREAK'''
+test_file = "engram-module/src/device_streams.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["device_streams::tests::mint_refusals_require_the_explicit_non_member_code"]
+expect_message = "unrelated 403 must remain retryable"
 
 # Three device-stream rules that no earlier control broke directly: the
 # catalogue could only break them through a neighbouring check, or in one

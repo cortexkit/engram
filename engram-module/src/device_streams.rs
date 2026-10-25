@@ -455,6 +455,16 @@ fn cloud_error(error: crate::cloud::CloudError) -> Value {
         _ => refusal("unavailable"),
     }
 }
+fn target_refusal(error: crate::WorkerTargetUnavailable) -> Value {
+    match error {
+        crate::WorkerTargetUnavailable::MintFailed(error)
+            if error.is_device_not_enrolled_refusal() =>
+        {
+            refusal("not_member")
+        }
+        _ => refusal("unavailable"),
+    }
+}
 struct CloudTransport<'a> {
     params: &'a Value,
     ks: &'a crate::keystore::Keystore,
@@ -465,12 +475,7 @@ impl CloudTransport<'_> {
     fn target(&self) -> Result<&crate::cloud::CloudTarget> {
         if self.target.get().is_none() {
             let target = crate::cloud_worker_target_or_reason(self.params, self.ks, Some(self.kf))
-                .map_err(|error| match error {
-                    crate::WorkerTargetUnavailable::MintFailed(
-                        crate::cloud::CloudError::Rejected(403, _),
-                    ) => refusal("not_member"),
-                    _ => refusal("unavailable"),
-                })?;
+                .map_err(target_refusal)?;
             self.target
                 .set(target)
                 .map_err(|_| refusal("unavailable"))?;
@@ -1096,6 +1101,57 @@ mod tests {
         }
         assert_eq!(
             cloud_error(crate::cloud::CloudError::Http("timed out".into())),
+            refusal("unavailable")
+        );
+    }
+
+    #[test]
+    fn mint_refusals_require_the_explicit_non_member_code() {
+        use crate::{cloud::CloudError, WorkerTargetUnavailable};
+
+        for body in [
+            r#"{"code":"access_denied"}"#,
+            r#"{"code":"account_mismatch"}"#,
+            r#"{"code":"sync_verification_failed"}"#,
+            r#"{"code":"access_denied","detail":"device_not_enrolled"}"#,
+            r#"{"error":"device_not_enrolled"}"#,
+            "device_not_enrolled",
+            "<html>Forbidden</html>",
+        ] {
+            assert_eq!(
+                target_refusal(WorkerTargetUnavailable::MintFailed(CloudError::Rejected(
+                    403,
+                    body.into(),
+                ))),
+                refusal("unavailable"),
+                "unrelated 403 must remain retryable: {body}"
+            );
+        }
+        let body = r#"{"code":"device_not_enrolled"}"#;
+        assert_eq!(
+            target_refusal(WorkerTargetUnavailable::MintFailed(CloudError::Rejected(
+                403,
+                body.into(),
+            ))),
+            refusal("not_member")
+        );
+        for status in [401, 409, 500, 503] {
+            assert_eq!(
+                target_refusal(WorkerTargetUnavailable::MintFailed(CloudError::Rejected(
+                    status,
+                    body.into(),
+                ))),
+                refusal("unavailable")
+            );
+        }
+        assert_eq!(
+            target_refusal(WorkerTargetUnavailable::NotConfigured),
+            refusal("unavailable")
+        );
+        assert_eq!(
+            target_refusal(WorkerTargetUnavailable::MintFailed(CloudError::Http(
+                "connection refused".into(),
+            ))),
             refusal("unavailable")
         );
     }

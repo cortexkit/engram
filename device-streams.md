@@ -36,7 +36,10 @@ RPC error's `code`.
 | The cloud refuses this device as no longer a current roster member | `not_member` |
 | Cloud target is not configured, network/transport failure, or HTTP 5xx | `unavailable` |
 
-Membership refusal includes worker-token minting: the Worker returns HTTP 403
-(`device_not_enrolled`) for a removed or revoked device. If the keystore's
-control head is stale, the sealed sync used to recover token minting can make
-the same refusal; it remains `not_member`, not a retryable network failure.
+Membership refusal includes worker-token minting: only HTTP 403 with the JSON
+refusal `{"code":"device_not_enrolled"}` maps to `not_member`. If the keystore's
+control head is stale, the `/sync-challenge` and `/sync` routes used to recover
+token minting return the same HTTP 403 `device_not_enrolled` code for a removed
+or revoked device; that refusal also maps to `not_member`. Other mint or
+sealed-sync refusals, including HTTP 403 with a different or missing JSON
+`code`, remain `unavailable` so an unrelated edge refusal cannot stop retries.
