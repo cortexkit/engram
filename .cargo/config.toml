@@ -44,5 +44,8 @@ lint = "clippy --workspace --all-targets --locked -- -D warnings"
 # the worker crate builds engram-core WITHOUT its client feature, so a core
 # change can pass every host gate and fail only here: a merge went to origin
 # on a `staging` reference from a module the worker also compiles, and CI's
-# wasm step was the first thing to say so. Run all three before a merge.
+# wasm step was the first thing to say so. Run the host and cross-target gates
+# before a merge.
 wasm = "clippy -p engram-worker --target wasm32-unknown-unknown --locked -- -D warnings"
+# Check Windows tests and examples as well as production code from the host.
+wincheck = "clippy --workspace --all-targets --target x86_64-pc-windows-gnu --locked -- -D warnings"

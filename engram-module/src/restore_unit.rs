@@ -1082,6 +1082,7 @@ mod tests {
     #[derive(Clone)]
     enum SimResponse {
         Value(Value),
+        #[cfg(unix)]
         ValueAndObstructCleanup(Value),
         Transport,
         CrashAfterRecord,
@@ -1091,6 +1092,7 @@ mod tests {
         responses: BTreeMap<String, VecDeque<SimResponse>>,
         calls: Vec<(String, Value)>,
         project_roots: Vec<PathBuf>,
+        #[cfg(unix)]
         cleanup_obstruction: Option<PathBuf>,
         require_live_source: bool,
         assert_private_modes: bool,
@@ -1109,6 +1111,7 @@ mod tests {
                 responses: queued,
                 calls: Vec::new(),
                 project_roots: Vec::new(),
+                #[cfg(unix)]
                 cleanup_obstruction: None,
                 require_live_source: true,
                 assert_private_modes: false,
@@ -1174,9 +1177,11 @@ mod tests {
                     }
                 }
             }
+            #[cfg(unix)]
             let source = params["source"].as_str().map(PathBuf::from);
             self.calls.push((module.to_string(), params));
             let response = self.next(module);
+            #[cfg(unix)]
             if matches!(&response, SimResponse::ValueAndObstructCleanup(_)) {
                 let source = source.as_deref().expect("cleanup obstruction needs source");
                 let participant_root = source
@@ -1196,11 +1201,16 @@ mod tests {
                 self.cleanup_obstruction = Some(obstruction);
             }
             match response {
-                SimResponse::Value(value) | SimResponse::ValueAndObstructCleanup(value) => {
+                SimResponse::Value(value) => {
                     parse_owner_response(module, &value).map_err(|error| {
                         OwnerWireError::Transport(format!("owner envelope rejected: {error}"))
                     })
                 }
+                #[cfg(unix)]
+                SimResponse::ValueAndObstructCleanup(value) => parse_owner_response(module, &value)
+                    .map_err(|error| {
+                        OwnerWireError::Transport(format!("owner envelope rejected: {error}"))
+                    }),
                 SimResponse::Transport => {
                     Err(OwnerWireError::Transport("sim connection refused".into()))
                 }

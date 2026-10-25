@@ -3157,7 +3157,9 @@ mod tests {
     use super::*;
     use crate::chunker::FIXED_CHUNK;
     use crate::dedup::{DedupMap, MapRow};
-    use crate::staging::{CaptureRoots, StageError, Staging};
+    #[cfg(unix)]
+    use crate::staging::StageError;
+    use crate::staging::{CaptureRoots, Staging};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,

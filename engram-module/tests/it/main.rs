@@ -3,8 +3,11 @@ mod support;
 
 mod ckdev_names;
 mod cloud_v2;
+#[cfg(unix)]
 mod launch_nonce_e2e;
 mod launch_nonce_source_scan;
+#[cfg(windows)]
+mod launch_nonce_windows;
 mod operator_confirm_e2e;
 mod skeleton_e2e;
 mod startup_readiness_e2e;

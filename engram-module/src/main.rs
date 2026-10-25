@@ -24779,6 +24779,7 @@ mod tests {
         (path, state, generation.device_seq, target_root, live_entry)
     }
 
+    #[cfg(unix)]
     fn empty_restore_safety_fixture() -> (
         std::path::PathBuf,
         EngramState,
@@ -24809,6 +24810,7 @@ mod tests {
         (path, state, generation.device_seq, target_root, live_entry)
     }
 
+    #[cfg(unix)]
     pub(super) struct UnreadablePathGuard {
         path: std::path::PathBuf,
         permissions: Option<std::fs::Permissions>,

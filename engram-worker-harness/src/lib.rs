@@ -237,6 +237,7 @@ const PORT_COLLISION_RETRIES: usize = 3;
 /// and workerd survive their parent on macOS, so without this record a cut
 /// test run leaves a runtime at full CPU until someone notices.
 const OWNER_RECORD: &str = "owner.json";
+#[cfg(unix)]
 const HARNESS_DIR_PREFIX: &str = "engram-real-worker-e2e-";
 
 /// The Worker is compiled once per test process, not by `wrangler dev`.
@@ -4931,6 +4932,7 @@ mod cascade_tests {
 
     /// A request after workerd died fails, unless Wrangler has replaced the
     /// runtime in the meantime.
+    #[cfg(unix)]
     fn client_error_after_kill(harness: &WorkerHarness) -> Option<String> {
         let client = harness.client_for_account([0x9A; 16]).unwrap();
         client.state([0x9A; 16]).err()

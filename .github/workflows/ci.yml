@@ -52,6 +52,11 @@ jobs:
         run: python3 -m unittest scripts/test_audit_tooling.py scripts/test_ci.py -v
       - name: Lock file matches the manifests
         run: cargo metadata --locked --format-version 1 > /dev/null
+      - name: Windows all-targets lint
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+          cargo wincheck
 
   lint:
     needs: preflight

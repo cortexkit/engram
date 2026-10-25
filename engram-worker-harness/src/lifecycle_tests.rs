@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;

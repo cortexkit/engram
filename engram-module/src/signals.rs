@@ -9,11 +9,13 @@
 //! backup.status, never silent).
 
 use std::path::Path;
+#[cfg(unix)]
 use std::time::Duration;
 
 /// How long a signal probe may run. The scheduler samples on every tick, so a
 /// probe that hangs (a wedged `pmset`, a D-Bus broker that never answers)
 /// must cost one Unknown sample, never the tick itself.
+#[cfg(unix)]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +27,7 @@ pub enum Power {
 
 /// Run `command` and return its stdout, or `None` if it fails to start, exits
 /// unsuccessfully, or outlives `timeout` (it is then killed and reaped).
+#[cfg(unix)]
 fn probe_output(command: &mut std::process::Command, timeout: Duration) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut child = command

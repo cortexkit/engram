@@ -19,7 +19,9 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -89,6 +91,7 @@ pub(crate) fn record(root: &Path, event: &str) {
 /// The `workerd` binary Wrangler would run: the one its own `miniflare`
 /// dependency resolves, unless `MINIFLARE_WORKERD_PATH` already overrides it.
 /// Resolved once per process.
+#[cfg(unix)]
 fn real_workerd(wrangler: &Path) -> Result<PathBuf, String> {
     static REAL: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     REAL.get_or_init(|| {
@@ -122,6 +125,7 @@ fn real_workerd(wrangler: &Path) -> Result<PathBuf, String> {
     .clone()
 }
 
+#[cfg(unix)]
 fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
@@ -220,7 +224,7 @@ pub(crate) struct Workerds {
 }
 
 impl Workerds {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn runtime(&self) -> Option<u32> {
         self.runtimes.last().copied()
     }

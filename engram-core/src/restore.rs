@@ -5209,6 +5209,7 @@ mod safety_tests {
         }
     }
 
+    #[cfg(unix)]
     fn simulate_crash_after_install(
         run: &RestoreRun<'_>,
         entries: &[Entry],

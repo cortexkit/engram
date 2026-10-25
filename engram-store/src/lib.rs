@@ -6863,6 +6863,7 @@ mod tests {
             assert_eq!(s.session_stream_offsets(session).unwrap()["reserved:mc"], 3);
             assert_eq!(s.session_wal_watermark(session).unwrap(), 1);
             assert_eq!(index_rows(&s, session).len(), 1);
+            drop(s);
             std::fs::remove_dir_all(dir).unwrap();
         }
         let (dir, s) = store();
@@ -8708,6 +8709,7 @@ mod tests {
             CaptureCaller::Unknown
         );
 
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9682,6 +9684,7 @@ mod tests {
                 .unwrap(),
             None
         );
+        drop(s);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

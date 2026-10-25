@@ -37,11 +37,14 @@ const BMK: [u8; 32] = [0x5a; 32];
 const TARGET_PAGES: i64 = 1_650_000;
 const ENTRY: &str = "probe/context-db";
 
-fn peak_rss_mib() -> f64 {
+#[cfg(unix)]
+fn peak_rss_mib() -> std::io::Result<f64> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: getrusage fills the struct it is given and reads nothing else.
     let usage = unsafe {
-        libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr());
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         usage.assume_init()
     };
     // macOS reports ru_maxrss in bytes, Linux in KiB.
@@ -50,11 +53,46 @@ fn peak_rss_mib() -> f64 {
     } else {
         usage.ru_maxrss as f64 * 1024.0
     };
-    bytes / (1024.0 * 1024.0)
+    Ok(bytes / (1024.0 * 1024.0))
+}
+
+#[cfg(windows)]
+fn peak_rss_mib() -> std::io::Result<f64> {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+
+    let mut counters = std::mem::MaybeUninit::<PROCESS_MEMORY_COUNTERS>::zeroed();
+    // SAFETY: the pseudo-handle refers to this process and the writable buffer
+    // has the size passed to the API. Only a successful call initializes it.
+    let counters = unsafe {
+        if GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            counters.as_mut_ptr(),
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        counters.assume_init()
+    };
+    Ok(counters.PeakWorkingSetSize as f64 / (1024.0 * 1024.0))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn peak_rss_mib() -> std::io::Result<f64> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "peak resident memory measurement is unavailable on this platform",
+    ))
 }
 
 fn report(step: &str) {
-    println!("  peak RSS after {step:<34} {:>8.1} MiB", peak_rss_mib());
+    match peak_rss_mib() {
+        Ok(peak) => println!("  peak RSS after {step:<34} {peak:>8.1} MiB"),
+        Err(error) => println!("  peak RSS after {step:<34} unavailable: {error}"),
+    }
 }
 
 fn staging(dir: &Path) -> Staging<'static> {

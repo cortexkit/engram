@@ -1,6 +1,7 @@
 //! Process identity checks for local test runtimes. Failed probes refuse ownership.
 #[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::process::Command;

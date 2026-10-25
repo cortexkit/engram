@@ -252,7 +252,7 @@ pub(crate) struct ModuleProcess {
 }
 
 enum ModuleChild {
-    Direct(Child),
+    Direct(Box<Child>),
     Supervised(subc_daemon::SupervisedModule),
 }
 
@@ -401,7 +401,7 @@ fn spawn_engram_module_with(subc_connection_file: &Path, log: Option<&ModuleLog>
         log.follow(child.stderr.take().expect("piped module stderr"));
     }
     ModuleProcess {
-        child: ModuleChild::Direct(child),
+        child: ModuleChild::Direct(Box::new(child)),
     }
 }
 
