@@ -72,6 +72,10 @@ pub struct RecordingProxy {
     log: Arc<Mutex<Vec<Arc<Mutex<ProxiedRequest>>>>>,
     rule: Arc<Mutex<Option<RefusalRule>>>,
     fault_rule: Arc<Mutex<Option<FaultRule>>>,
+    /// Lets tests observe that the accept thread released the listening
+    /// socket, without reconnecting to a port another test may have reused.
+    #[cfg(test)]
+    pub(crate) listener: std::sync::Weak<TcpListener>,
 }
 
 impl RecordingProxy {
@@ -88,6 +92,9 @@ impl RecordingProxy {
             .timeout(Duration::from_secs(300))
             .build()
             .map_err(|error| format!("build recording proxy client: {error}"))?;
+        let listener = Arc::new(listener);
+        #[cfg(test)]
+        let listener_probe = Arc::downgrade(&listener);
         let stop = Arc::new(AtomicBool::new(false));
         let log = Arc::new(Mutex::new(Vec::new()));
         let rule: Arc<Mutex<Option<RefusalRule>>> = Arc::new(Mutex::new(None));
@@ -123,6 +130,8 @@ impl RecordingProxy {
             log,
             rule,
             fault_rule,
+            #[cfg(test)]
+            listener: listener_probe,
         })
     }
 

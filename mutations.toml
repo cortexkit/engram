@@ -1812,6 +1812,20 @@ expect_red = ["clock_tests::clock_shift_ages_claim_expiry_progress_and_preserves
 expect_message = "expiry progress wake must age with claims"
 
 [[control]]
+id = "harness-jwks-drop-wakes-idle-accept"
+guards = "Dropping the local JWKS fixture wakes its idle accept loop so the thread exits and the listening socket closes"
+file = "engram-worker-harness/src/lib.rs"
+old = "let _ = TcpStream::connect(self.address);"
+new = "/* NON-VACUITY BREAK */"
+test_file = "engram-worker-harness/src/lifecycle_tests.rs"
+runner = "cargo"
+package = "engram-worker-harness"
+target = "--lib"
+select = "expected"
+expect_red = ["lifecycle_tests::jwks_shutdown_wakes_idle_accept"]
+expect_message = "fixture thread never completed"
+
+[[control]]
 id = "session-expiry-arm-once-per-batch"
 guards = "A maximum session claim batch does not reread and rewrite shared expiry progress for every member"
 file = "engram-worker/src/session_routes.rs"

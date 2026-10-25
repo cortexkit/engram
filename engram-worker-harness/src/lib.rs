@@ -2480,6 +2480,10 @@ struct LocalJwks {
     address: SocketAddr,
     stop: Sender<()>,
     thread: Option<JoinHandle<()>>,
+    /// Lets tests observe that the accept thread released the listening
+    /// socket, without reconnecting to a port another test may have reused.
+    #[cfg(test)]
+    listener: Weak<TcpListener>,
 }
 
 impl LocalJwks {
@@ -2494,6 +2498,9 @@ impl LocalJwks {
             "{{\"keys\":[{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"use\":\"sig\",\"kid\":\"{JWT_KID}\",\"x\":\"{}\"}}]}}",
             engram_core::jwt::b64url_encode(&key.verifying_key().to_bytes())
         );
+        let listener = Arc::new(listener);
+        #[cfg(test)]
+        let listener_probe = Arc::downgrade(&listener);
         let (stop_tx, stop_rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("engram-e2e-jwks".into())
@@ -2519,6 +2526,8 @@ impl LocalJwks {
             address,
             stop: stop_tx,
             thread: Some(thread),
+            #[cfg(test)]
+            listener: listener_probe,
         })
     }
 

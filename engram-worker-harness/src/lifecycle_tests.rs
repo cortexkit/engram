@@ -190,24 +190,33 @@ fn orphan_reaper_accepts_recorded_process_instance_only() {
     fs::remove_dir_all(directory).unwrap();
 }
 
+// Reconnecting to the freed port after Drop proves nothing: a parallel test may
+// already have bound the same ephemeral port. Instead, Drop itself must return,
+// which only happens once the woken accept thread has exited (the join panics
+// with "fixture thread never completed" otherwise), and the listener that thread
+// owned must be gone, which closes the socket.
 #[test]
 fn jwks_shutdown_wakes_idle_accept() {
     let fixture = LocalJwks::start().unwrap();
-    let address = fixture.address;
-    drop(fixture);
+    let listener = fixture.listener.clone();
     assert!(
-        TcpStream::connect(address).is_err(),
-        "JWKS listener survived Drop"
+        listener.upgrade().is_some(),
+        "JWKS listener not yet running"
     );
+    drop(fixture);
+    assert!(listener.upgrade().is_none(), "JWKS listener survived Drop");
 }
 
+// Same reasoning as the JWKS test above: check the listener the accept thread
+// owned, not whatever now answers on its old port.
 #[test]
 fn proxy_shutdown_wakes_idle_accept_without_recording_wakeup() {
     let fixture = proxy::RecordingProxy::start("http://127.0.0.1:1".into()).unwrap();
-    let url = fixture.url();
-    drop(fixture);
+    let listener = fixture.listener.clone();
     assert!(
-        TcpStream::connect(url.trim_start_matches("http://")).is_err(),
-        "proxy listener survived Drop"
+        listener.upgrade().is_some(),
+        "proxy listener not yet running"
     );
+    drop(fixture);
+    assert!(listener.upgrade().is_none(), "proxy listener survived Drop");
 }
