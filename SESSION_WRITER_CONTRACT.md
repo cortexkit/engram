@@ -348,6 +348,18 @@ The `agent-sync` and `device-streams` services name an unknown method the same
 way, with their own service id, so a call sent to the wrong service (such as
 `cut.seal` to `agent-sync`) says so.
 
+The separate [device-streams contract](device-streams.md) describes Magic
+Context's memory streams. `stream.heads` returns `{account, device, devices}`:
+the top-level account ID and this device's pseudonym are lowercase 32-hex
+keystore values, and `device` equals the `self: true` row's device. `stream.read`
+returns `{entries, head, invalid?: {seq, reason}}`. For every device-streams
+method, missing or unreadable keys refuse `key_unavailable`. For worker-token
+minting, only an HTTP 403 response with JSON `{"code":"device_not_enrolled"}`
+maps to `not_member`. The stale-head recovery routes `/sync-challenge`
+and `/sync` use the same HTTP 403 `device_not_enrolled` refusal. Other mint or
+sealed-sync refusals, including HTTP 403 with a different or missing `code`,
+remain `unavailable`, as do network/transport failures and HTTP 5xx.
+
 Door `session.admit {sessionRef, fromOffset, bytes}` appends one record of
 opaque hexadecimal `bytes` and returns `{durableOffset, cloudOffset}`. Each
 call admits at most **1,048,576 raw bytes (1 MiB)**, independent of stream label.
