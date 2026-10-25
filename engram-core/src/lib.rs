@@ -33,6 +33,8 @@ pub mod envelope;
 #[cfg(feature = "client")]
 pub mod filetree_pack;
 pub mod jwt;
+#[cfg(feature = "client")]
+pub mod native_paths;
 #[cfg(feature = "capture-db")]
 pub mod page_exclude;
 pub mod path_identity;
@@ -44,6 +46,8 @@ pub mod reference_budget;
 pub mod repo_backup;
 #[cfg(feature = "client")]
 pub mod restore;
+#[cfg(feature = "client")]
+mod restore_fs;
 pub mod roots;
 pub mod saturation;
 pub mod scheduler;

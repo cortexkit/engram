@@ -174,7 +174,9 @@ pub(crate) fn captured_mode(metadata: &fs::Metadata) -> u16 {
     }
     #[cfg(not(unix))]
     {
-        if metadata.permissions().readonly() {
+        if metadata.is_dir() {
+            0o755
+        } else if metadata.permissions().readonly() {
             0o444
         } else {
             0o644
@@ -1400,7 +1402,7 @@ impl Staging<'_> {
                     let mut candidates = Vec::new();
                     let mut omitted = 0usize;
                     let mut evidence = String::new();
-                    for file in walked.regular {
+                    for file in walked.regular.into_iter().chain(walked.unrepresentable) {
                         let path = filetree_item_path(&root, &file, &declared_basename);
                         match path.filter(|path| crate::restore::validate_restore_path(path)) {
                             Some(path) => candidates.push((file, path)),
@@ -2580,12 +2582,12 @@ fn fresh_nonce() -> [u8; 24] {
 /// Refuse a symlink anywhere from the trusted capture base to the declared root.
 fn refuse_symlink_root(base: &Path, declared_rel_path: &Path) -> Result<PathBuf, StageError> {
     let mut root = base.to_path_buf();
-    if fs::symlink_metadata(&root)?.file_type().is_symlink() {
+    if crate::native_paths::is_link(&fs::symlink_metadata(&root)?) {
         return Err(StageError::SymlinkRoot(root));
     }
     for component in declared_rel_path.components() {
         root.push(component);
-        if fs::symlink_metadata(&root)?.file_type().is_symlink() {
+        if crate::native_paths::is_link(&fs::symlink_metadata(&root)?) {
             return Err(StageError::SymlinkRoot(root));
         }
     }
@@ -2595,8 +2597,7 @@ fn refuse_symlink_root(base: &Path, declared_rel_path: &Path) -> Result<PathBuf,
 fn declared_filetree_basename(declared_rel_path: &Path) -> Result<String, StageError> {
     let basename = declared_rel_path
         .file_name()
-        .and_then(|name| name.to_str())
-        .map(str::to_owned)
+        .and_then(|name| crate::native_paths::protocol_path(Path::new(name)))
         .ok_or_else(|| StageError::InvalidItemPath(declared_rel_path.to_path_buf()))?;
     if !crate::restore::validate_restore_path(&basename) {
         return Err(StageError::InvalidItemPath(declared_rel_path.to_path_buf()));
@@ -2608,7 +2609,7 @@ fn filetree_item_path(root: &Path, file: &Path, declared_basename: &str) -> Opti
     if file == root {
         Some(declared_basename.to_owned())
     } else {
-        file.strip_prefix(root).ok()?.to_str().map(str::to_owned)
+        crate::native_paths::protocol_path(file.strip_prefix(root).ok()?)
     }
 }
 
@@ -2616,6 +2617,7 @@ fn filetree_item_path(root: &Path, file: &Path, declared_basename: &str) -> Opti
 struct WalkedFiles {
     regular: Vec<PathBuf>,
     non_regular: Vec<PathBuf>,
+    unrepresentable: Vec<PathBuf>,
 }
 
 /// Depth-first file walk, symlinks NOT followed (§8.1/F21 rule).
@@ -2633,6 +2635,7 @@ fn walk_files_with_handoff(
 ) -> std::io::Result<WalkedFiles> {
     let mut walked = WalkedFiles::default();
     let root_type = match fs::symlink_metadata(root) {
+        Ok(metadata) if crate::native_paths::is_link(&metadata) => return Ok(walked),
         Ok(metadata) => metadata.file_type(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(walked),
         Err(error) => return Err(error),
@@ -2660,13 +2663,22 @@ fn walk_files_with_handoff(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            let file_type = match entry.file_type() {
-                Ok(kind) => kind,
+            // Inspect the enumerated spelling before any metadata lookup: Win32
+            // may resolve a trailing-dot name to a different, normalized file.
+            if cfg!(windows)
+                && crate::native_paths::protocol_path(Path::new(&entry.file_name())).is_none()
+            {
+                walked.unrepresentable.push(entry.path());
+                continue;
+            }
+            let metadata = match fs::symlink_metadata(entry.path()) {
+                Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            if file_type.is_symlink() {
-                continue; // never followed at capture (§8.1)
+            let file_type = metadata.file_type();
+            if crate::native_paths::is_link(&metadata) {
+                continue; // Links and Windows reparse points are never followed.
             } else if file_type.is_dir() {
                 stack.push(entry.path());
             } else if file_type.is_file() {
@@ -5483,6 +5495,10 @@ mod regression_tests {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "staging_native_tests.rs"]
+mod native_tests;
 
 #[cfg(test)]
 mod regression_walk {

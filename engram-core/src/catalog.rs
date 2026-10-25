@@ -555,6 +555,26 @@ fn validate_rel_path(p: &str) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+mod portable_prefix_tests {
+    #[test]
+    fn catalog_refuses_unc_and_verbatim_prefixes_on_every_host() {
+        for path in [
+            "//server/share",
+            "\\\\server\\share",
+            "\\\\?\\C:\\tree",
+            "\\\\.\\CON",
+            "//?/C:/tree",
+        ] {
+            assert!(super::validate_rel_path(path).is_none(), "{path}");
+        }
+        assert_eq!(
+            super::validate_rel_path("safe/tree"),
+            Some("safe/tree".into())
+        );
+    }
+}
+
+#[cfg(test)]
 mod implemented_tests {
     use super::*;
 

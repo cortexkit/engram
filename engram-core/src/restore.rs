@@ -182,7 +182,12 @@ pub fn restore_entry_key(entry_id: &str) -> Result<String, RestoreError> {
             blake3::hash(entry_id.as_bytes()).to_hex()
         ));
     }
-    Ok(entry_id.replace('/', "_"))
+    let key = entry_id.replace('/', "_");
+    #[cfg(windows)]
+    if !crate::native_paths::windows_component_ok(&key) {
+        return Err(RestoreError::InvalidEntryId(entry_id.to_owned()));
+    }
+    Ok(key)
 }
 
 /// Ensure every entry ID is valid and its derived filesystem path is unique.
@@ -239,6 +244,39 @@ pub(crate) fn validate_restore_item_paths<'a>(
                 });
             }
             prefix = parent;
+        }
+    }
+    Ok(())
+}
+
+fn validate_run_item_paths(entries: &[Entry]) -> Result<(), RestoreError> {
+    // Protocol syntax is host independent and precedes host name restrictions.
+    for entry in entries {
+        for item in &entry.items {
+            if !path_ok(&item.path) || (!cfg!(windows) && item.path.contains('\0')) {
+                return Err(RestoreError::HostilePath(item.path.clone()));
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let offenses: Vec<_> = entries
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        !item
+                            .path
+                            .split('/')
+                            .all(crate::native_paths::windows_component_ok)
+                    })
+                    .map(|item| format!("{}: {}", entry.entry_id, item.path))
+            })
+            .collect();
+        if !offenses.is_empty() {
+            return Err(RestoreError::HostilePath(offenses.join("; ")));
         }
     }
     Ok(())
@@ -344,7 +382,7 @@ struct IncompleteFile<'a> {
 impl Drop for IncompleteFile<'_> {
     fn drop(&mut self) {
         if !self.complete {
-            let _ = fs::remove_file(self.path);
+            let _ = crate::restore_fs::remove_file(self.path);
         }
     }
 }
@@ -656,7 +694,7 @@ fn restore_page_db_with_mode(
     })();
     if result.is_err() {
         drop(file);
-        let _ = fs::remove_file(dest);
+        let _ = crate::restore_fs::remove_file(dest);
     }
     result
 }
@@ -999,6 +1037,14 @@ pub fn materialize_selected(
     source: &dyn ChunkSource,
     destination: &Path,
 ) -> Result<Vec<String>, RestoreError> {
+    validate_run_item_paths(entries)?;
+    if let Some(paths) = selected_paths {
+        for path in paths {
+            if !path_ok(path) || path.contains('\0') {
+                return Err(RestoreError::HostilePath(path.clone()));
+            }
+        }
+    }
     refuse_symlinks_beneath(destination, destination)?;
     match fs::symlink_metadata(destination) {
         Ok(metadata) if !metadata.is_dir() => {
@@ -1022,22 +1068,6 @@ pub fn materialize_selected(
             .map(String::as_str)
             .collect::<std::collections::BTreeSet<_>>()
     });
-    if let Some(paths) = selected_paths {
-        for path in paths {
-            if !path_ok(path) {
-                return Err(RestoreError::HostilePath(path.clone()));
-            }
-        }
-    }
-
-    // Every item path is checked before anything is written: items are
-    // materialised grouped by pack, not in manifest order, and a hostile path
-    // must refuse the run before any other item lands.
-    for item in entries.iter().flat_map(|entry| &entry.items) {
-        if !path_ok(&item.path) {
-            return Err(RestoreError::HostilePath(item.path.clone()));
-        }
-    }
     let mut copied = Vec::new();
     let mut slabs = SlabCache::default();
     for entry in entries {
@@ -1270,7 +1300,7 @@ pub fn remove_pre_restore_copy(
     let Some(copy) = per_run_dir(backup_root, run_name)? else {
         return Ok(None);
     };
-    fs::remove_dir_all(&copy)?;
+    crate::restore_fs::remove(&copy)?;
     Ok(Some(copy))
 }
 
@@ -1579,21 +1609,20 @@ fn set_item_mode(path: &Path, mode: u16) -> std::io::Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(u32::from(mode & 0o777)))?;
     }
     #[cfg(not(unix))]
-    let _ = (path, mode);
+    {
+        crate::restore_fs::set_readonly(path, mode & 0o200 == 0)?;
+    }
     Ok(())
 }
 
 fn fingerprint_key(root: &Path, path: &Path) -> Result<String, RestoreError> {
-    path.strip_prefix(root)
-        .expect("walk stays below root")
-        .to_str()
+    crate::native_paths::protocol_path(path.strip_prefix(root).expect("walk stays below root"))
         .ok_or_else(|| {
             RestoreError::HostilePath(format!(
                 "unrepresentable filesystem path: {}",
                 path.display()
             ))
         })
-        .map(str::to_owned)
 }
 
 fn fingerprint_tree(root: &Path) -> Result<BTreeMap<String, PathFingerprint>, RestoreError> {
@@ -1675,11 +1704,7 @@ fn fingerprint_entry(
 }
 
 fn remove_entry_path(path: &Path) -> std::io::Result<()> {
-    if fs::symlink_metadata(path)?.is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    }
+    crate::restore_fs::remove(path)
 }
 
 fn preimage_mismatches(
@@ -1718,20 +1743,7 @@ fn preimage_mismatches(
             let rel = if let Some(basename) = &file_basename {
                 basename.clone()
             } else {
-                path.strip_prefix(root)
-                    .map_err(|_| {
-                        RestoreError::ValidationFailed(format!(
-                            "{entry_id}: parked preimage escaped its entry root"
-                        ))
-                    })?
-                    .to_str()
-                    .ok_or_else(|| {
-                        RestoreError::HostilePath(format!(
-                            "unrepresentable filesystem path: {}",
-                            path.display()
-                        ))
-                    })?
-                    .to_owned()
+                fingerprint_key(root, &path)?
             };
             let Some(fingerprint) =
                 fingerprint_path(&path).map_err(|source| RestoreError::TargetRead {
@@ -1786,6 +1798,7 @@ impl RestoreRun<'_> {
         journal: &mut dyn RestoreJournal,
     ) -> Result<Vec<String>, RestoreError> {
         validate_restore_entry_ids(entries.iter().map(|entry| entry.entry_id.as_str()))?;
+        validate_run_item_paths(entries)?;
         for entry in entries {
             validate_restore_item_paths(
                 &entry.entry_id,
@@ -1862,6 +1875,8 @@ impl RestoreRun<'_> {
                             ));
                         }
                     }
+                    #[cfg(not(unix))]
+                    set_item_mode(&dest, item.mode)?;
                     continue;
                 }
                 if item.kind == crate::commit::ItemKind::Tombstone {
@@ -1901,7 +1916,7 @@ impl RestoreRun<'_> {
                             // Drop the partial temp file so no fetched prefix can
                             // ever be installed after a corrupt object or range.
                             drop(fh);
-                            let _ = fs::remove_file(&dest);
+                            let _ = crate::restore_fs::remove_file(&dest);
                             return Err(error);
                         }
                     };
@@ -1914,7 +1929,7 @@ impl RestoreRun<'_> {
                 if raw_len != item.raw_len || *hasher.finalize().as_bytes() != item.digest {
                     // Drop the partial temp file — nothing was installed.
                     drop(fh);
-                    let _ = fs::remove_file(&dest);
+                    let _ = crate::restore_fs::remove_file(&dest);
                     return Err(RestoreError::ValidationFailed(format!(
                         "{}: reassembled '{}' does not match its manifest digest",
                         entry.entry_id, item.path
@@ -2018,6 +2033,7 @@ impl RestoreRun<'_> {
         let mut installed = false;
         let mut changed = ChangedDirectories::default();
         let swap = (|| -> Result<bool, RestoreError> {
+            use crate::restore_fs as fs;
             // INSTALL: park the prior state, swap the temp tree in.
             if let Some(parent) = undo.parent() {
                 changed.create_dir_all(parent)?;
@@ -2253,7 +2269,7 @@ impl RestoreRun<'_> {
                     unconsented_paths: Vec::new(),
                 }));
             }
-            fs::rename(&undo, &kept)?;
+            crate::restore_fs::rename(&undo, &kept)?;
             changed.renamed(&undo, &kept);
             changed.flush()?;
             return Ok(None);
@@ -2279,7 +2295,7 @@ impl RestoreRun<'_> {
                 if let Some(parent) = kept.parent() {
                     changed.create_dir_all(parent)?;
                 }
-                fs::rename(&undo, &kept)?;
+                crate::restore_fs::rename(&undo, &kept)?;
                 changed.renamed(&undo, &kept);
                 changed.flush()?;
                 kept
@@ -2449,7 +2465,7 @@ impl RestoreRun<'_> {
             sync_rename_parents(&undo, live)?;
             self.clear_absence_marker(entry_id)?;
         } else {
-            fs::rename(&undo, live)?;
+            crate::restore_fs::rename(&undo, live)?;
             sync_rename_parents(&undo, live)?;
         }
         journal.record(entry_id, RestoreState::RolledBack)?;
@@ -2652,6 +2668,10 @@ impl RestoreRun<'_> {
         Ok(PathBuf::from(path))
     }
 }
+
+#[cfg(test)]
+#[path = "restore_native_tests.rs"]
+mod native_tests;
 
 #[cfg(test)]
 mod tests {
