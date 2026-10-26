@@ -53,12 +53,7 @@ impl DurableObject for EngramSessionDo {
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
-        if session_alarm_test_hook(
-            &req.path(),
-            self.env
-                .var(crate::account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
-                .is_ok(),
-        ) {
+        if session_alarm_test_hook(&req.path(), crate::test_hooks_enabled(&self.env)) {
             if req.method() == Method::Post {
                 if req.path().ends_with("/test-alarm-release") {
                     // Release an existing alarm without running its handler
@@ -193,10 +188,7 @@ impl EngramSessionDo {
             .apply_request(std::sync::Arc::clone(&backend), request, now, identity)
             .await;
         if result == Ok((true, None))
-            && self
-                .env
-                .var(crate::account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
-                .is_ok()
+            && crate::test_hooks_enabled(&self.env)
             && req
                 .headers()
                 .get("x-engram-test-session-crash-before-arm")?

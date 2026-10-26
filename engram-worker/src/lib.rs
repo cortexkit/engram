@@ -43,6 +43,21 @@ pub use session_do::EngramSessionDo;
 
 const CLOUD_PLANE_VERSION_BINDING: &str = "ENGRAM_CLOUD_PLANE_VERSION";
 
+/// Whether the Worker's test controls are live: the `/test-*` routes, the
+/// forwarded crash headers, the request pauses and fault switches, and the
+/// row-counter response headers. Each needs BOTH the `test-hooks` cargo
+/// feature, which only the real-Worker test harness builds with, AND the
+/// `TEST_ROW_COUNTERS` runtime binding. A build without the feature (the
+/// `wrangler.toml` deploy build) answers `false` as a compile-time constant,
+/// so no binding or secret set on a deployment can turn the controls on,
+/// and the optimiser can drop the code behind them.
+pub(crate) fn test_hooks_enabled(env: &Env) -> bool {
+    cfg!(feature = "test-hooks")
+        && env
+            .var(account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
+            .is_ok()
+}
+
 /// One deployment-wide operator switch, never account or device state. Set
 /// ENGRAM_CLOUD_PLANE_VERSION=3 only after every roster device reads the new
 /// formats and no unfinished move still depends on a cut sealed at plane 2.
@@ -1676,11 +1691,7 @@ async fn forward_to_account_do(
     )?;
     forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
     forward_authz_headers(&req, &mut forwarded, env)?;
-    if route == "session"
-        && env
-            .var(account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
-            .is_ok()
-    {
+    if route == "session" && test_hooks_enabled(env) {
         for name in [
             "x-engram-test-session-crash-before-arm",
             "x-engram-test-session-crash-before-forward",

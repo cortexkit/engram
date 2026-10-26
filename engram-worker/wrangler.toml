@@ -14,7 +14,9 @@ compatibility_date = "2026-07-01"
 # turns a silent lock rewrite into a loud "lock is stale" failure.
 # The real-Worker test harness (engram-worker-harness, `run_worker_build`)
 # runs these same steps once per test process and starts Wrangler from a copy
-# of this file with [build] removed; keep the two in step.
+# of this file with [build] removed; keep the two in step. The harness alone
+# adds `--features test-hooks`: this deploy build must never enable it, because
+# that feature compiles in the runtime-test controls.
 command = "cargo metadata --locked --format-version 1 --manifest-path ../Cargo.toml && cargo install -q worker-build --version 0.8.7 --locked && worker-build --release"
 
 # Keep Worker and Durable Object logs, exceptions included, for later reading.

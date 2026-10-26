@@ -228,7 +228,7 @@ impl TestPause {
 
 impl EngramAccountDo {
     pub(super) async fn session_hold_test_pause(&self, promote: bool) -> Result<()> {
-        if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
+        if crate::test_hooks_enabled(&self.env) {
             if promote {
                 self.test_session_hold_promote_pause.wait().await?;
             } else {
@@ -241,17 +241,18 @@ impl EngramAccountDo {
     /// Test-only: hold a forward to an armed session at `stage`, counting
     /// each one.
     ///
-    /// Without the test binding this returns `Ok` at once, before reading
-    /// any state: production config (`wrangler.toml` `[vars]`, and the
-    /// secrets) never sets `TEST_ROW_COUNTERS`. The pause can only be armed
-    /// through `/test-usage`, which is refused without the same binding, so
-    /// even with it set an unarmed pause returns `Ok` without waiting.
+    /// Without the test controls (`crate::test_hooks_enabled`) this returns
+    /// `Ok` at once, before reading any state: a deploy build lacks the
+    /// `test-hooks` feature, and production config (`wrangler.toml` `[vars]`,
+    /// and the secrets) never sets `TEST_ROW_COUNTERS`. The pause can only be
+    /// armed through `/test-usage`, which is refused under the same gate, so
+    /// even with it open an unarmed pause returns `Ok` without waiting.
     pub(super) async fn session_forward_test_pause(
         &self,
         stage: SessionPauseStage,
         session_ref: [u8; 16],
     ) -> Result<()> {
-        if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_err() {
+        if !crate::test_hooks_enabled(&self.env) {
             return Ok(());
         }
         let pause = match stage {
@@ -638,10 +639,7 @@ impl EngramAccountDo {
             }
             return self.attach_test_counters(response, &counters);
         }
-        if refuses_test_route(
-            &req.path(),
-            self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok(),
-        ) {
+        if refuses_test_route(&req.path(), crate::test_hooks_enabled(&self.env)) {
             return Response::error("not found", 404);
         }
         // The checkpoint survives restarts and the row wipe. Admission must
@@ -678,8 +676,8 @@ impl EngramAccountDo {
             .is_some_and(|f| !f.ready && f.wipe.is_some());
         let frozen = usage_frozen || wiping;
         // The usage inspection hook is a runtime-test control, never a production freeze bypass.
-        let test_usage = req.path().ends_with("/test-usage")
-            && self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok();
+        let test_usage =
+            req.path().ends_with("/test-usage") && crate::test_hooks_enabled(&self.env);
         if frozen && !purge_request && !test_usage {
             if crate::is_agent_sync_path(&req.path()) {
                 return crate::agent_sync_unavailable();
@@ -698,7 +696,7 @@ impl EngramAccountDo {
         let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters.clone()))
             .with_product_meters(
                 self.product_meters,
-                self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok()
+                crate::test_hooks_enabled(&self.env)
                     && req.headers().get(crate::TEST_CLOCK_HEADER)?.is_some(),
             )
             .with_request_time(request_now)
@@ -724,9 +722,7 @@ impl EngramAccountDo {
             .account_exists()
             .map_err(|e| Error::RustError(e.to_string()))?;
         if !enrolled {
-            if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok()
-                && req.path().ends_with("/test-usage")
-            {
+            if crate::test_hooks_enabled(&self.env) && req.path().ends_with("/test-usage") {
                 let response = self.test_usage_route(&mut req, &rows).await?;
                 return self.attach_test_counters(response, &counters);
             }
@@ -738,7 +734,7 @@ impl EngramAccountDo {
                 && (req.path().ends_with("/lifecycle") || req.path().ends_with("/wrapper-bind"));
             if !bootstrap_request {
                 let mut response = Response::error("account not found", 404)?;
-                if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
+                if crate::test_hooks_enabled(&self.env) {
                     response.headers_mut().set(
                         "x-engram-test-alarm",
                         if self.state.storage().get_alarm().await?.is_some() {
@@ -772,7 +768,7 @@ impl EngramAccountDo {
         let mut test_response = None;
         self.stage_metering_override(&rows);
 
-        if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
+        if crate::test_hooks_enabled(&self.env) {
             let path = req.path();
             if path.ends_with("/test-usage") {
                 test_response = Some(self.test_usage_route(&mut req, &rows).await);
@@ -1346,7 +1342,7 @@ impl EngramAccountDo {
     }
 
     async fn alarm_inner(&self) -> Result<Response> {
-        if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok()
+        if crate::test_hooks_enabled(&self.env)
             && self.state.storage().get::<bool>("test_alarm_probe").await? == Some(true)
         {
             let attempts = self
@@ -2048,7 +2044,7 @@ impl EngramAccountDo {
         mut response: Response,
         counters: &rows_sql::RequestCounters,
     ) -> Result<Response> {
-        if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
+        if crate::test_hooks_enabled(&self.env) {
             let snapshot = counters.snapshot();
             let headers = response.headers_mut();
             headers.set(rows_sql::HEADER_ROWS_READ, &snapshot.rows_read.to_string())?;
@@ -2171,8 +2167,9 @@ impl PurgeBackend for EngramAccountDo {
 use crate::{decode_hex as hex_to_array, hex};
 
 /// Whether a runtime-test control must be refused. Each control answers 404,
-/// as an unknown route would, unless the Worker runs with the
-/// `TEST_ROW_COUNTERS` binding, which a production deployment never sets.
+/// as an unknown route would, unless `crate::test_hooks_enabled` holds: a
+/// build with the `test-hooks` feature running with the `TEST_ROW_COUNTERS`
+/// binding. A deploy build has neither.
 fn refuses_test_route(path: &str, test_binding: bool) -> bool {
     !test_binding
         && (path.ends_with("/test-usage")

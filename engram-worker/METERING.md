@@ -360,5 +360,5 @@ suite (`tests/real_worker_e2e.rs`) runs a stand-in ingest
 (`tests/usage-ingest-stub`) as a second worker in the same `wrangler dev`
 process, under the production service name, so the `USAGE_INGEST` binding
 resolves to it unchanged. A test-only route (`test-usage`, honoured only
-with the `TEST_ROW_COUNTERS` binding) runs the drain at a supplied clock,
+in a `test-hooks` build with the `TEST_ROW_COUNTERS` binding) runs the drain at a supplied clock,
 scripts the stub's outcomes, and can refuse meter posts.

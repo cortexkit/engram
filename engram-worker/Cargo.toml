@@ -9,6 +9,13 @@ repository.workspace = true
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# Compiles in the Worker's runtime-test controls (`/test-*` routes, crash
+# headers, request pauses, fault switches and row-counter response headers).
+# Only the real-Worker test harness builds with it; the `wrangler.toml` deploy
+# build does not, so a deployed Worker cannot enable them by any binding.
+test-hooks = []
+
 [dependencies]
 engram-core = { workspace = true, default-features = false }
 worker = "0.8"

@@ -87,12 +87,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Err(_) => return Some(typed_error(400, "malformed_reclamation_request")),
     };
     // Scheduler controls exist for runtime tests only and require the test binding.
-    if scheduler_owned(&request)
-        && account_do
-            .env
-            .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
-            .is_err()
-    {
+    if scheduler_owned(&request) && !crate::test_hooks_enabled(&account_do.env) {
         return Some(typed_error(403, "reclamation_owned_by_scheduler"));
     }
     // Every decision uses the Durable Object's clock. A caller-supplied time
@@ -405,8 +400,8 @@ mod tests {
 }
 
 fn scheduler_owned(request: &ReclamationRequest) -> bool {
-    // These operations are admitted only when the test-only
-    // TEST_ROW_COUNTERS binding is configured, which production never sets.
+    // These operations are admitted only when the Worker's test controls are
+    // enabled (`crate::test_hooks_enabled`), which a deploy build never is.
     // Rebuilding a lost account object is disabled in production until the
     // rebuild can tell which surviving objects sessions still need.
     matches!(

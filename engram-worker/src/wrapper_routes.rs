@@ -100,9 +100,7 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
         .headers()
         .set("x-engram-wrapper-locator", locator)?;
     forwarded.headers().set("x-engram-edge-request", "1")?;
-    if env
-        .var(crate::account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
-        .is_ok()
+    if crate::test_hooks_enabled(env)
         && req
             .headers()
             .get("x-engram-test-wrapper-write-failure")?

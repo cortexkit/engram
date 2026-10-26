@@ -565,10 +565,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 checks.push((*object_id, binding));
             }
             use futures_util::StreamExt;
-            let is_test_binding = account_do
-                .env
-                .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
-                .is_ok();
+            let is_test_binding = crate::test_hooks_enabled(&account_do.env);
             let test_concurrency = crate::objects::TestHeadConcurrency::default();
             let r2_started = rows_sql::wall_clock_ms();
             let results =
@@ -623,11 +620,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         // when another request (a roster change, a lifecycle act) lands while
         // this one awaits R2. Only a Worker started with the test binding
         // honours the query parameter.
-        if account_do
-            .env
-            .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
-            .is_ok()
-        {
+        if crate::test_hooks_enabled(&account_do.env) {
             let injected = req.url().ok().and_then(|url| {
                 url.query_pairs()
                     .find(|(name, _)| name == "test_move_control_head")

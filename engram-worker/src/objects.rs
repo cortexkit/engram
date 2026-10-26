@@ -131,10 +131,7 @@ pub(crate) async fn r2_object_matches_binding(
     test_concurrency: TestHeadConcurrency,
 ) -> Result<bool> {
     // Test counters measure actual concurrent HEADs without adding latency.
-    let _test_in_flight = if env
-        .var(crate::account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
-        .is_ok()
-    {
+    let _test_in_flight = if crate::test_hooks_enabled(env) {
         let tracker = test_concurrency.start();
         Some(tracker)
     } else {
@@ -386,10 +383,7 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     };
 
     let mut response = Response::ok("stored")?;
-    if env
-        .var(crate::account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
-        .is_ok()
-    {
+    if crate::test_hooks_enabled(env) {
         for (name, value) in [
             (crate::account_do::rows_sql::HEADER_ROWS_READ, "0"),
             (crate::account_do::rows_sql::HEADER_ROWS_WRITTEN, "0"),

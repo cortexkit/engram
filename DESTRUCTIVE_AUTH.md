@@ -49,8 +49,9 @@ now checks in the DO too); `DELETE /purge` only continues a `PurgeRequest`.
 wrapper: both the R2 write and the DO bind refuse a locator already bound to
 different bytes, and which locator counts is set only by device-signed
 `Genesis` / `KeyRotate` records. `POST test-retain-row` is edge-classified but
-does nothing in production: the DO serves it only when the test-only
-`TEST_ROW_COUNTERS` binding exists, and otherwise returns 404.
+does nothing in production: the DO serves it only in a build with the
+`test-hooks` feature running with the test-only `TEST_ROW_COUNTERS` binding,
+and otherwise returns 404. The deploy build never has that feature.
 
 Threat closed: whoever holds a valid account JWT (a stolen 15-minute token, a
 compromised GitHub account, a compromised account service) can destroy every

@@ -125,6 +125,9 @@ pub const HEADER_PEAK_ROWS: &str = "x-engram-peak-rows-materialised";
 pub const HEADER_RESIDUAL_ROWS: &str = "x-engram-residual-live-rows";
 pub const HEADER_INSTANCE_NONCE: &str = "x-engram-instance-nonce";
 
+/// Runtime binding that opens the Worker's test controls. It has an effect
+/// only in a build with the `test-hooks` feature; see
+/// `test_hooks_enabled` in the crate root.
 pub const TEST_ROW_COUNTERS_BINDING: &str = "TEST_ROW_COUNTERS";
 
 /// Key of the `v2_object_totals` row that counts refunded uploads (a subset of

@@ -252,6 +252,10 @@ const HARNESS_DIR_PREFIX: &str = "engram-real-worker-e2e-";
 /// and starts Wrangler from a config derived from the real one with `[build]`
 /// removed. Each build first clears `engram-worker/build/`, so a later
 /// `cargo test` never serves output left by an earlier run of older source.
+///
+/// The one deliberate difference from the deploy build is the Worker's
+/// `test-hooks` feature: the tests drive the Worker through its test controls,
+/// which a deploy build compiles out.
 static WORKER_BUILD: OnceLock<Result<WorkerBuild, String>> = OnceLock::new();
 /// Number of times this process has run the Worker build. The harness refuses
 /// to start a Worker if it is anything but 1, and prints it in every Wrangler
@@ -720,7 +724,8 @@ fn build_worker_once() -> Result<WorkerBuild, String> {
 }
 
 /// The steps of the `[build]` command in `engram-worker/wrangler.toml`, run
-/// directly. Refuse a different worker-build version even when it is on PATH.
+/// directly, plus the `test-hooks` feature. Refuse a different worker-build
+/// version even when it is on PATH.
 fn run_worker_build(manifest_dir: &Path) -> Result<(), String> {
     // Refuse a stale Cargo.lock before building: worker-build's cargo call
     // would otherwise rewrite it silently (see the comment in wrangler.toml).
@@ -757,9 +762,13 @@ fn run_worker_build(manifest_dir: &Path) -> Result<(), String> {
         )?;
     }
     let mut command = Command::new("worker-build");
-    command.arg("--release");
+    command.args(["--release", "--features", "test-hooks"]);
     configure_worker_build_binaries(&mut command, manifest_dir);
-    run_build_command(manifest_dir, "worker-build --release", command)
+    run_build_command(
+        manifest_dir,
+        "worker-build --release --features test-hooks",
+        command,
+    )
 }
 
 fn run_build_step(manifest_dir: &Path, program: &str, args: &[&str]) -> Result<(), String> {

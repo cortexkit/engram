@@ -462,7 +462,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 futures_util::stream::iter(checks.into_iter().map(|(object_id, object)| {
                     let env = &account_do.env;
                     async move {
-                        if env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
+                        if crate::test_hooks_enabled(env) {
                             account_do.test_session_attest_head_pause.wait().await?;
                         }
                         let result = crate::objects::r2_object_matches_binding(
@@ -601,10 +601,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             .and_then(|h| h.provisional.as_ref())
             .is_some_and(|t| (t.seq, t.blob_b3) != candidate)
         {
-            if account_do
-                .env
-                .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
-                .is_ok()
+            if crate::test_hooks_enabled(&account_do.env)
                 && req
                     .headers()
                     .get("x-engram-test-session-head-unavailable")
@@ -737,10 +734,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         }
         // A refusal alone cannot release a hold: a delayed forward may still
         // commit. Only a committed head or a durable cancellation resolves it.
-        if account_do
-            .env
-            .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
-            .is_ok()
+        if crate::test_hooks_enabled(&account_do.env)
             && req
                 .headers()
                 .get("x-engram-test-session-crash-before-forward")
@@ -751,10 +745,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         {
             return Some(typed_error(503, "session_crash_before_forward"));
         }
-        let crash = account_do
-            .env
-            .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
-            .is_ok()
+        let crash = crate::test_hooks_enabled(&account_do.env)
             && req
                 .headers()
                 .get("x-engram-test-session-crash-before-arm")
@@ -918,11 +909,7 @@ async fn forward_session<B: rows_sql::SqlBackend + 'static>(
     if let Some(usage) = response.headers().get(crate::SESSION_USAGE_HEADER)? {
         let delta = serde_json::from_str::<crate::metering::MeterDelta>(&usage)?;
         rows.counting().counters().add_usage(delta);
-        if account_do
-            .env
-            .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
-            .is_ok()
-        {
+        if crate::test_hooks_enabled(&account_do.env) {
             // Observe the request's actual billable counter before background
             // alarms can add their independent requests to the stored total.
             account_do

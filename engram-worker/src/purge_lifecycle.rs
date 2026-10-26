@@ -160,7 +160,7 @@ impl EngramAccountDo {
             if sessions.is_empty() {
                 break;
             }
-            if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
+            if crate::test_hooks_enabled(&self.env) {
                 self.test_purge_sessions_pause.wait().await?;
             }
             for batch in sessions.chunks(8) {
@@ -572,7 +572,7 @@ impl EngramAccountDo {
             .filter(|key| !owned.contains(key))
             .collect::<Vec<_>>();
         if !deletes.is_empty() {
-            if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
+            if crate::test_hooks_enabled(&self.env) {
                 self.test_followup_delete_pause.wait().await?;
             }
             self.delete_purge_keys(deletes).await?;
@@ -590,7 +590,7 @@ impl EngramAccountDo {
             self.invalidate_purge_runtime_state();
             self.state.storage().set_alarm(1i64).await?;
         } else if !followup.wrappers_only {
-            if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
+            if crate::test_hooks_enabled(&self.env) {
                 self.test_followup_drain_pause.wait().await?;
             }
             // A PUT may land after the account-prefix listing, and its refused

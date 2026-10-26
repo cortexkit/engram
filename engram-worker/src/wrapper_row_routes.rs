@@ -143,10 +143,7 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
     if stored {
         // The runtime suite exercises an interrupted R2 write without creating
         // persistent ownership for bytes the object store never accepted.
-        if account_do
-            .env
-            .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
-            .is_ok()
+        if crate::test_hooks_enabled(&account_do.env)
             && req
                 .headers()
                 .get("x-engram-test-wrapper-write-failure")?
@@ -160,11 +157,7 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
                 r2_class_a_ops: 1,
                 ..Default::default()
             });
-        if account_do
-            .env
-            .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
-            .is_ok()
-        {
+        if crate::test_hooks_enabled(&account_do.env) {
             account_do.test_wrapper_put_pause.wait().await?;
         }
         bucket
@@ -175,11 +168,7 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
     }
     // No ownership row or quota debit exists until R2 accepts the bytes.
     // Recheck after the await: purge or genesis may have changed admission.
-    if account_do
-        .env
-        .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
-        .is_ok()
-    {
+    if crate::test_hooks_enabled(&account_do.env) {
         account_do.test_wrapper_commit_pause.wait().await?;
     }
     let committed = account_do
@@ -190,10 +179,7 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
         .await;
     if let Err(error) = committed {
         if stored {
-            let cleanup = if account_do
-                .env
-                .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
-                .is_ok()
+            let cleanup = if crate::test_hooks_enabled(&account_do.env)
                 && account_do.test_wrapper_rollback_failure.get()
             {
                 account_do
