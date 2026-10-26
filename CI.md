@@ -51,6 +51,20 @@ from push replay; neither can cancel CI. A failed audit stays red and observable
 but is not a train/deploy prerequisite. The release script's pinned seven-control
 gate, signatures and release build are untouched.
 
+## The Windows runner
+
+Native behaviour is verified on a Windows Server runner (MSVC, Git Bash, real
+NTFS and ACLs, no network), where every suite runs with
+`ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0` so a missing runtime fails instead of
+skipping. What that runner does not have is a local Worker runtime: no Node
+dependencies, so no `wrangler` and no bundled `workerd`. The module unit suite
+therefore names every test that starts one, one `--skip` per test in
+`scripts/ci-tests.sh`, with the missing runtime as the reason, and those tests
+keep running on Linux. Those exclusions are not scale exclusions: they apply
+to the script's `full` mode too, because the runtime stays absent there. A test
+that only returns early on Windows does not count as verified: it either
+asserts there or it is listed as an exclusion.
+
 ## Measurements
 
 Historical figures below are actual GitHub run durations, not estimates from a

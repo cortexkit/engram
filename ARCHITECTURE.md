@@ -105,8 +105,15 @@ Journaled original-path restore requires that exact checkout to be a bound root
 in a fresh enumeration. Otherwise the caller must give `targetRoot`; mixed
 module/repo selections also require it. Undo trees, pre-restore copies and boot
 recovery retain their existing safety contract.
-`scheduler.rs` decides cadence from power and network class. `staging.rs`
-captures each entry by its `CaptureMechanism`:
+`scheduler.rs` decides cadence from power and network class: a full catalog
+capture runs on a daily cadence, and a capture past its hard bound runs
+whatever the power. No filesystem, session or other event triggers a capture on
+any OS: the scheduler's event input is hard-wired off. Accesses, owners,
+extended attributes and alternate data streams are not captured on any OS,
+which is a blanket limitation rather than a per-item report, and Windows
+documents its own gaps in `SCHEMAS.stage2.md`. `staging.rs` captures each entry
+by its `CaptureMechanism`:
+
 - *Filetree*: walks regular files (refusing symlinked roots and reporting
   skipped non-regular entries), then applies CDC chunking, zstd and sealing.
 - *WholeDb*: SQLite online-backup snapshot, integrity check, then CDC. The

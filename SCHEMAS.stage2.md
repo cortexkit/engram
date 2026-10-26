@@ -88,6 +88,18 @@ resume.
   in the message. A handoff tree that cannot be removed after an owner's
   import returns `cleanup_failed`, as before.
 
+## What capture does not record
+
+Capture does not record every kind of file metadata on any OS:
+
+- Access-control lists, owner and group, extended attributes and extended ACLs
+  are not captured, and alternate data streams are not captured on any OS: a
+  Windows file carrying a zone marker or a class id is stored as its unnamed
+  stream only. Neither loss is detected per item or reported by name.
+- Windows records no executable bit: a captured file is `0o444` when it is
+  read-only and `0o644` otherwise, and a restored file is only as writable as
+  its recorded owner-write bit says.
+
 ## Private data on Windows
 
 Engram's data directory, its per-run `staging`, `restore`, `restore-backups`
@@ -101,11 +113,21 @@ and never descends into restored payload or moved-aside originals. An entry
 it cannot repair makes keystore load refuse, so `backup.status` and health
 report it in `keystoreError` with the path and the remedy.
 
-Known Windows gaps:
+Windows gaps of restore:
 
 - Moved-aside originals (the undo tree, `restore-backups` and
   `restore-unconsented`) keep their own DACL, so they stay readable by exactly
   the principals that could read them before the restore.
+- A symlink item is restored as a placeholder file and reported, never as a
+  real link.
+- An entry holding a name Windows cannot hold (an alternate data stream, a
+  reserved device name, a trailing dot or space, or one of `<>:"|?*`) cannot
+  be restored on Windows, and there is no per-item exclusion: restore the other
+  entries with the `paths` filter. Capture of such a name on Windows is skipped
+  and reported as unrepresentable, never read under a normalized name.
+- A restore whose prepared parent and live target share no volume identity (a
+  UNC path, an SMB share, a mapped network drive or a `subst` drive) is
+  refused, because same-volume cannot be proven there.
 - Capture treats every reparse point as a link. Files that are reparse points
   for another reason, such as OneDrive or other cloud-storage placeholders,
   are skipped and never followed or read; the capture report does not list
