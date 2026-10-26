@@ -408,6 +408,7 @@ pub(crate) mod windows_tests {
 
     fn icacls(path: &Path, grant: &str) {
         let output = std::process::Command::new("icacls")
+            .env_clear()
             .arg(path)
             .args(["/grant", grant])
             .output()
@@ -437,6 +438,7 @@ pub(crate) mod windows_tests {
     pub(crate) fn set_null_dacl(path: &Path) {
         const SCRIPT: &str = r#"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class EngramNullDacl { [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] public static extern uint SetNamedSecurityInfoW(string name, int type, int information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl); }'; exit [EngramNullDacl]::SetNamedSecurityInfoW($env:ENGRAM_NULL_DACL_PATH, 1, 0x80000004, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)"#;
         let output = std::process::Command::new("powershell")
+            .env_clear()
             .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
             .env("ENGRAM_NULL_DACL_PATH", path)
             .output()
@@ -453,6 +455,7 @@ pub(crate) mod windows_tests {
     /// Create a directory junction; unlike a symlink it needs no privilege.
     pub(crate) fn junction(link: &Path, target: &Path) {
         let output = std::process::Command::new("cmd")
+            .env_clear()
             .args(["/C", "mklink", "/J"])
             .arg(link)
             .arg(target)

@@ -71,10 +71,17 @@ pub(crate) fn run_as_ckdev_test() -> bool {
     true
 }
 
+/// Refuse to build a test daemon outside the re-run copy on macOS, where a
+/// daemon could reach the real presence prompt. Elsewhere there is no prompt to
+/// reach, and the daemon's own fixtures (a temporary directory, an unprivileged
+/// port, a connection file and the helper binaries the harness spawns) go
+/// through the same host facilities on every platform.
 fn assert_scripted_test_process() {
     let executable = std::env::current_exe().unwrap();
-    assert!(executable.file_name().unwrap().to_string_lossy().starts_with("ckdev-"),
-        "refusing to construct a daemon outside a ckdev test process: OS presence must never be used by tests");
+    if cfg!(target_os = "macos") {
+        assert!(executable.file_name().unwrap().to_string_lossy().starts_with("ckdev-"),
+            "refusing to construct a daemon outside a ckdev test process: OS presence must never be used by tests");
+    }
 }
 
 /// A subc supervisor for the harness's in-process daemon. On macOS the

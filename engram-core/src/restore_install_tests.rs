@@ -139,6 +139,7 @@ mod windows {
         fn open(path: &Path) -> Self {
             use std::io::BufRead;
             let mut child = std::process::Command::new("powershell.exe")
+                .env_clear()
                 .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$f=[System.IO.File]::Open($env:ENGRAM_HELD_PATH,'Open','Read','ReadWrite'); [Console]::WriteLine('ready'); [Console]::ReadLine() | Out-Null; $f.Dispose()"])
                 .env("ENGRAM_HELD_PATH", path)
                 .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
@@ -338,6 +339,7 @@ mod windows {
             // Prove the access checker can grant this exact SID before testing
             // its denial on reconstructed descendants of the broad parent.
             let grant = std::process::Command::new("icacls.exe")
+                .env_clear()
                 .arg(&base)
                 .args(["/grant", "*S-1-5-19:(OI)(CI)R"])
                 .output()
@@ -618,7 +620,10 @@ mod windows {
         let plan = run.plan_entry("m").unwrap();
         let whoami =
             PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/whoami.exe");
-        let user = std::process::Command::new(whoami).output().unwrap();
+        let user = std::process::Command::new(whoami)
+            .env_clear()
+            .output()
+            .unwrap();
         assert!(user.status.success());
         let user = String::from_utf8(user.stdout).unwrap();
         deny_delete(&denied, false);
@@ -627,6 +632,7 @@ mod windows {
         assert_eq!(denied_path, denied);
         assert_eq!(denied_error.raw_os_error(), Some(5));
         let acl_before = std::process::Command::new("icacls.exe")
+            .env_clear()
             .arg(&denied)
             .output()
             .unwrap();
@@ -635,12 +641,14 @@ mod windows {
             .install_entry("m", &plan, &mut journal, &|_| Ok(()))
             .unwrap_err();
         let acl_after = std::process::Command::new("icacls.exe")
+            .env_clear()
             .arg(&denied)
             .output()
             .unwrap();
         assert!(acl_after.status.success());
         assert_eq!(acl_after.stdout, acl_before.stdout);
         let cleanup = std::process::Command::new("icacls.exe")
+            .env_clear()
             .arg(&denied)
             .args(["/remove:d", user.trim()])
             .output()
@@ -683,7 +691,10 @@ mod windows {
         let plan = run.plan_entry("m").unwrap();
         let whoami =
             PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/whoami.exe");
-        let user = std::process::Command::new(whoami).output().unwrap();
+        let user = std::process::Command::new(whoami)
+            .env_clear()
+            .output()
+            .unwrap();
         assert!(user.status.success());
         let user = String::from_utf8(user.stdout).unwrap();
         deny_delete(&parent, true);
@@ -692,6 +703,7 @@ mod windows {
             .install_entry("m", &plan, &mut journal, &|_| Ok(()))
             .unwrap_err();
         let cleanup = std::process::Command::new("icacls.exe")
+            .env_clear()
             .arg(&parent)
             .args(["/remove:d", user.trim()])
             .output()
@@ -820,6 +832,7 @@ mod windows {
                 continue;
             }
             let status = std::process::Command::new("subst.exe")
+                .env_clear()
                 .args([letter])
                 .arg(&base)
                 .status()
@@ -834,6 +847,7 @@ mod windows {
         impl Drop for Unmap {
             fn drop(&mut self) {
                 assert!(std::process::Command::new("subst.exe")
+                    .env_clear()
                     .args([self.0, "/D"])
                     .status()
                     .unwrap()
