@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn joined(parts: &[&str]) -> String {
@@ -99,37 +99,78 @@ fn contains_symbol(line: &str, symbol: &str) -> bool {
     })
 }
 
-#[test]
-fn integrated_tree_contains_no_deleted_v2_symbols() {
-    let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repository_root = crate_root
-        .parent()
-        .expect("engram-core has a repository parent");
-    let tracked = Command::new("git")
-        .args(["ls-files", "-z"])
-        .current_dir(repository_root)
-        .output()
-        .expect("git must enumerate the integrated source tree");
-    assert!(
-        tracked.status.success(),
-        "git ls-files failed: {}",
-        String::from_utf8_lossy(&tracked.stderr)
-    );
+fn walk_source_files(repository_root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let mut directories = vec![repository_root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            // Build roots can be links into a shared runner cache. Exclude them
+            // before inspecting the entry type, without following those links.
+            if [
+                ".git",
+                ".cortexkit",
+                "target",
+                "node_modules",
+                "dist",
+                ".wrangler",
+            ]
+            .iter()
+            .any(|excluded| name == *excluded)
+            {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                directories.push(entry.path());
+            } else if kind.is_file() {
+                paths.push(
+                    entry
+                        .path()
+                        .strip_prefix(repository_root)
+                        .expect("walk stays beneath its root")
+                        .to_path_buf(),
+                );
+            } else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "source inventory refuses non-regular entry {}",
+                        entry.path().display()
+                    ),
+                ));
+            }
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
 
-    let symbols = deleted_symbols();
+fn source_inventory(
+    repository_root: &Path,
+    tracked: Option<Vec<PathBuf>>,
+) -> std::io::Result<Vec<PathBuf>> {
+    if let Some(paths) = tracked.filter(|paths| !paths.is_empty()) {
+        return Ok(paths);
+    }
+    // Transported build checkouts can lack Git metadata. Walk owned source
+    // instead, retaining the same matcher and coverage floor rather than skipping.
+    walk_source_files(repository_root)
+}
+
+fn scan_inventory(
+    repository_root: &Path,
+    paths: &[PathBuf],
+    symbols: &[String],
+) -> (usize, BTreeSet<String>) {
+    assert!(!symbols.is_empty(), "the deleted-symbol inventory is empty");
     let mut violations = BTreeSet::new();
     let mut scanned = 0usize;
-
-    for relative in tracked
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-    {
-        let relative = Path::new(std::str::from_utf8(relative).expect("tracked paths are UTF-8"));
+    for relative in paths {
         if relative.starts_with(".cortexkit") || is_changelog_file(relative) {
             continue;
         }
-
         let bytes = std::fs::read(repository_root.join(relative))
             .unwrap_or_else(|error| panic!("read {}: {error}", relative.display()));
         let Ok(source) = std::str::from_utf8(&bytes) else {
@@ -140,7 +181,7 @@ fn integrated_tree_contains_no_deleted_v2_symbols() {
             .extension()
             .and_then(|extension| extension.to_str())
             == Some("md");
-        for symbol in &symbols {
+        for symbol in symbols {
             let found = if markdown {
                 markdown_contains_unexempted_symbol(source, symbol)
             } else {
@@ -151,18 +192,89 @@ fn integrated_tree_contains_no_deleted_v2_symbols() {
             }
         }
     }
+    (scanned, violations)
+}
+
+#[test]
+fn integrated_tree_contains_no_deleted_v2_symbols() {
+    let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repository_root = crate_root
+        .parent()
+        .expect("engram-core has a repository parent");
+    let tracked = Command::new("git")
+        .args(["ls-files", "-z"])
+        .current_dir(repository_root)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            output
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+                .map(|path| {
+                    PathBuf::from(std::str::from_utf8(path).expect("tracked paths are UTF-8"))
+                })
+                .collect()
+        });
+    let paths = source_inventory(repository_root, tracked).expect("source tree must be enumerable");
+
+    let symbols = deleted_symbols();
+    let (scanned, violations) = scan_inventory(repository_root, &paths, &symbols);
 
     // A scan that read nothing (a moved root, an empty `git ls-files`) would
     // also find no violations; require the tree to be there.
     assert!(
         scanned >= 100,
-        "scanned only {scanned} tracked text files; the scan cannot see the tree"
+        "scanned only {scanned} source text files; the scan cannot see the tree"
     );
     assert!(
         violations.is_empty(),
         "deleted Cloud Plane v2 symbols remain outside deletion inventories or changelog prose:\n{}",
         violations.into_iter().collect::<Vec<_>>().join("\n")
     );
+}
+
+#[test]
+fn transported_inventory_scans_nested_source_without_git() {
+    let root = std::env::temp_dir().join(format!(
+        "engram-symbol-inventory-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(root.join("nested")).unwrap();
+    for index in 0..100 {
+        std::fs::write(
+            root.join(format!("file-{index}.rs")),
+            "pub const PRESENT: bool = true;\n",
+        )
+        .unwrap();
+    }
+    let symbol = joined(&["Gateway", "State"]);
+    std::fs::write(
+        root.join("nested/planted.rs"),
+        format!("let value = {symbol}::default();\n"),
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("target")).unwrap();
+    std::fs::write(root.join("target/ignored.rs"), &symbol).unwrap();
+    for tracked in [None, Some(Vec::new())] {
+        let paths = source_inventory(&root, tracked).unwrap();
+        assert_eq!(paths.len(), 101);
+        assert!(paths.contains(&PathBuf::from("nested").join("planted.rs")));
+        let (scanned, violations) = scan_inventory(&root, &paths, &deleted_symbols());
+        assert_eq!(scanned, 101);
+        assert_eq!(violations.len(), 1);
+        assert!(violations
+            .iter()
+            .next()
+            .unwrap()
+            .ends_with(&format!("planted.rs:{symbol}")));
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

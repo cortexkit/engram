@@ -2077,17 +2077,10 @@ impl Staging<'_> {
             .collect();
         object_ids.extend(additional_object_ids.iter().copied());
         for object_id in object_ids {
-            open_staged_object_for_sync(&self.dir.join(hex(&object_id)))?.sync_all()?;
+            crate::durability::flush_writer(&open_staged_object_for_sync(
+                &self.dir.join(hex(&object_id)),
+            )?)?;
         }
-        Ok(())
-    }
-
-    fn sync_staging_directory(&self) -> Result<(), StageError> {
-        // File-data fsync does not guarantee that directory entries naming the
-        // files are durable. Directory fsync is not portable, so perform it on
-        // Unix targets that store staging data on local disk.
-        #[cfg(unix)]
-        fs::File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
 
@@ -2279,15 +2272,18 @@ impl Staging<'_> {
         // replaced sidecars can pair new ciphertext with an old authenticated id.
         let jf = self.dir.join("journal.bin");
         let temporary = self.dir.join("journal.tmp");
-        let mut fh = crate::private_fs::create_file(&temporary)?;
-        fh.write_all(b"EJ03")?;
-        fh.write_all(&object_id)?;
-        fh.write_all(&wire)?;
-        fh.sync_all()?;
-        before_publish()?;
-        drop(fh);
-        fs::rename(&temporary, &jf)?;
-        self.sync_staging_directory()?;
+        // A crashed writer can leave only this unpublished journal temporary.
+        match fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        crate::durability::replace(&temporary, &jf, |fh| {
+            fh.write_all(b"EJ03")?;
+            fh.write_all(&object_id)?;
+            fh.write_all(&wire)?;
+            before_publish()
+        })?;
         eprintln!(
             "engram: staging journal {} plaintext_bytes={} sealed_bytes={}",
             journal.module_id,
@@ -2356,6 +2352,9 @@ impl Staging<'_> {
         for items in journal.entries.values() {
             validate_page_db_closure(items).map_err(StageError::PublicationClosureUnavailable)?;
         }
+        // A prior writer may have renamed the complete journal but failed its
+        // parent barrier. Reconfirm the name before accepting it for publication.
+        crate::durability::directory_barrier(&self.dir)?;
         Ok((
             journal,
             JournalSizes {
@@ -5590,6 +5589,64 @@ mod regression_walk {
             )))
             .is_err());
         assert_eq!(st.resume().unwrap(), old);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn journal_barrier_failure_is_uncommitted_until_resume_reconfirms() {
+        let root = tempdir("journal-barrier-failure");
+        let st = Staging {
+            bmk: &[0; 32],
+            chunker_bmk_epoch0: &[0; 32],
+            account_id: [0; 16],
+            keyset_id: [0; 16],
+            key_epoch: 0,
+            dir: root.clone(),
+        };
+        let old = Journal {
+            module_id: "old".into(),
+            complete: true,
+            ..Default::default()
+        };
+        st.write_journal(&old, &mut || [1; 16], &[]).unwrap();
+        let old_bytes = fs::read(root.join("journal.bin")).unwrap();
+        let new = Journal {
+            module_id: "new".into(),
+            ..old.clone()
+        };
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = calls.clone();
+        crate::durability::set_test_barrier(Some(Box::new(move |_| {
+            observed.set(observed.get() + 1);
+            Err(std::io::Error::other("injected parent barrier failure"))
+        })));
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::durability::set_test_barrier(None);
+            }
+        }
+        let reset = Reset;
+        let result = st.write_journal(&new, &mut || [2; 16], &[]);
+        assert!(
+            matches!(result, Err(StageError::Io(error)) if crate::durability::is_unconfirmed(&error))
+        );
+        let visible = fs::read(root.join("journal.bin")).unwrap();
+        assert_ne!(visible, old_bytes);
+        assert_eq!(&visible[..20], &[b"EJ03".as_slice(), &[2; 16]].concat());
+        assert!(!root.join("journal.tmp").exists());
+        assert!(
+            matches!(st.resume(), Err(StageError::Io(error)) if crate::durability::is_unconfirmed(&error))
+        );
+        assert_eq!(
+            calls.get(),
+            2,
+            "both publication and resume must issue their own barrier"
+        );
+        assert!(!root.join("journal.tmp").exists());
+        drop(reset);
+        assert_eq!(st.resume().unwrap().module_id, "new");
+        assert!(!root.join("journal.tmp").exists());
         fs::remove_dir_all(root).unwrap();
     }
 

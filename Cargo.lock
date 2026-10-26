@@ -366,11 +366,12 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "cortexkit-lease"
-version = "0.1.4"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da6458307f771974bc2b8180f6f9f26bb9b6381f0873a51321b0364ac3d173d7"
+checksum = "79cd586c12f08d5f12747b7c849f5b92d509e47f0e2a9097717554d922ea636a"
 dependencies = [
  "fs2",
+ "libc",
  "windows-sys 0.61.2",
 ]
 
@@ -548,6 +549,7 @@ dependencies = [
  "blake3",
  "caseless",
  "chacha20poly1305",
+ "cortexkit-lease",
  "ed25519-dalek",
  "getrandom 0.2.17",
  "hkdf",

@@ -28,6 +28,8 @@ pub mod cut;
 #[cfg(feature = "client")]
 pub mod dedup;
 pub mod device_stream;
+#[cfg(feature = "client")]
+pub mod durability;
 pub mod enrollment;
 pub mod envelope;
 #[cfg(feature = "client")]
@@ -48,6 +50,8 @@ pub mod repo_backup;
 pub mod restore;
 #[cfg(feature = "client")]
 mod restore_fs;
+#[cfg(all(feature = "client", windows))]
+mod restore_windows;
 pub mod roots;
 pub mod saturation;
 pub mod scheduler;
@@ -57,6 +61,8 @@ pub mod signed_req;
 #[cfg(feature = "client")]
 pub mod staging;
 pub mod ulid;
+#[cfg(all(feature = "client", any(windows, test)))]
+mod volume_identity;
 pub mod wire_hex;
 pub mod worker_token;
 pub mod wrapper;
