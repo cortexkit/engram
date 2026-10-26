@@ -66,11 +66,13 @@ pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
     }
 }
 
-/// Restrict an engram-owned container, never a tree containing moved originals.
+/// Restrict one engram-authored container without propagating into children.
+/// Never apply this to a moved-aside original itself.
 pub fn protect_directory(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
-        cortexkit_lease::create_private_dir(path)
+        cortexkit_lease::protect_dir_only(path)?;
+        verify_private(path)
     }
     #[cfg(unix)]
     {
@@ -87,37 +89,32 @@ pub fn protect_directory(path: &Path) -> io::Result<()> {
 /// Check an engram-owned object's security descriptor without repairing it.
 #[cfg(windows)]
 pub fn verify_private(path: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!(
-            "{}: owner-only verification not yet available from cortexkit-lease",
-            path.display()
-        ),
-    ))
+    cortexkit_lease::verify_private(path).map_err(|error| {
+        let kind = match &error {
+            cortexkit_lease::NotPrivate::Io(source) => source.kind(),
+            _ => io::ErrorKind::PermissionDenied,
+        };
+        io::Error::new(kind, format!("{}: owner-only permissions could not be verified: {error}; repair owner-only permissions before retrying", path.display()))
+    })
 }
 
 /// Reconstructed payload must inherit from the destination after installation.
 /// Originals moved to undo must never pass through this operation.
 #[cfg(windows)]
-pub fn reset_to_inherited(path: &Path, _recursive: bool) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!(
-            "{}: reset to inherited DACL not yet available from cortexkit-lease",
-            path.display()
-        ),
-    ))
+pub fn reset_to_inherited(path: &Path, recursive: bool) -> io::Result<()> {
+    cortexkit_lease::reset_to_inherited(path, recursive)
 }
 
 /// Open a writable new or truncated file. New Unix files are 0600; existing
-/// Unix modes are unchanged. Windows requires a verified private parent until
-/// commons provides an atomic private-file opener.
+/// Unix modes are unchanged. Windows creates each replacement object through
+/// the shared atomic private-file opener rather than protecting a public file.
 pub fn create_file(path: impl AsRef<Path>) -> io::Result<File> {
     let mut options = open_options();
     options.create(true).truncate(true).open(path)
 }
 
-/// Private creation options; callers choose exclusivity and access flags.
+/// Private creation options. New Windows files use the shared read/write
+/// creator; existing-file and Unix access flags retain their usual meaning.
 pub fn open_options() -> PrivateOpenOptions {
     let mut options = std::fs::OpenOptions::new();
     options.write(true);
@@ -126,32 +123,60 @@ pub fn open_options() -> PrivateOpenOptions {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    PrivateOpenOptions(options)
+    PrivateOpenOptions {
+        options,
+        #[cfg(windows)]
+        create: false,
+        #[cfg(windows)]
+        exclusive: false,
+        #[cfg(windows)]
+        truncate: false,
+    }
 }
 
 /// Private-file options keep permission enforcement at the open boundary,
 /// including exclusive temporary files and SQLite's initially empty databases.
-pub struct PrivateOpenOptions(std::fs::OpenOptions);
+pub struct PrivateOpenOptions {
+    options: std::fs::OpenOptions,
+    #[cfg(windows)]
+    create: bool,
+    #[cfg(windows)]
+    exclusive: bool,
+    #[cfg(windows)]
+    truncate: bool,
+}
 
 impl PrivateOpenOptions {
     pub fn create(&mut self, enabled: bool) -> &mut Self {
-        self.0.create(enabled);
+        self.options.create(enabled);
+        #[cfg(windows)]
+        {
+            self.create = enabled;
+        }
         self
     }
     pub fn create_new(&mut self, enabled: bool) -> &mut Self {
-        self.0.create_new(enabled);
+        self.options.create_new(enabled);
+        #[cfg(windows)]
+        {
+            self.exclusive = enabled;
+        }
         self
     }
     pub fn truncate(&mut self, enabled: bool) -> &mut Self {
-        self.0.truncate(enabled);
+        self.options.truncate(enabled);
+        #[cfg(windows)]
+        {
+            self.truncate = enabled;
+        }
         self
     }
     pub fn read(&mut self, enabled: bool) -> &mut Self {
-        self.0.read(enabled);
+        self.options.read(enabled);
         self
     }
     pub fn write(&mut self, enabled: bool) -> &mut Self {
-        self.0.write(enabled);
+        self.options.write(enabled);
         self
     }
 
@@ -159,6 +184,21 @@ impl PrivateOpenOptions {
         let path = path.as_ref();
         #[cfg(windows)]
         {
+            if self.create || self.exclusive {
+                match cortexkit_lease::create_private_file(path) {
+                    Ok(file) => return Ok(file),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::AlreadyExists && !self.exclusive => {}
+                    Err(error) => return Err(error),
+                }
+                if self.truncate {
+                    // Recreate owned scratch rather than writing new plaintext
+                    // into an object with an unknown past reader/permission history.
+                    verify_private(path)?;
+                    crate::restore_fs::remove_file(path)?;
+                    return cortexkit_lease::create_private_file(path);
+                }
+            }
             let parent = path.parent().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -166,18 +206,17 @@ impl PrivateOpenOptions {
                 )
             })?;
             verify_private(parent)?;
-            // A private parent does not narrow an existing child's explicit
-            // DACL. Refuse unverifiable objects before opening or truncating.
-            match std::fs::symlink_metadata(path) {
-                Ok(_) => verify_private(path)?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+            verify_private(path)?;
+            // Existing snapshot edits must never implicitly create a file if a
+            // concurrent cleanup removed the verified object.
+            self.options
+                .clone()
+                .create(false)
+                .create_new(false)
+                .open(path)
         }
-        let file = self.0.open(path)?;
-        #[cfg(windows)]
-        cortexkit_lease::protect_file(path)?;
-        Ok(file)
+        #[cfg(not(windows))]
+        self.options.open(path)
     }
 }
 
@@ -274,25 +313,22 @@ mod windows_tests {
     }
 
     #[test]
-    fn non_private_parent_creation_is_refused_without_output() {
+    fn non_private_parent_creation_is_owner_only_from_birth() {
         let root = std::env::temp_dir().join(format!(
-            "engram-private-parent-refusal-{}",
+            "engram-private-parent-creation-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&root).unwrap();
         grant_everyone(&root);
-        let destination = root.join("must-not-be-created");
-        let error = create_file(&destination).unwrap_err();
-        assert!(
-            matches!(
-                error.kind(),
-                io::ErrorKind::Unsupported
-                    | io::ErrorKind::PermissionDenied
-                    | io::ErrorKind::InvalidInput
-            ),
-            "{error}"
-        );
-        assert!(!destination.exists());
+        let destination = root.join("private-from-creation");
+        let mut file = open_options().create_new(true).open(&destination).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        assert_owner_only(&destination, false, true);
+        verify_private(&destination).unwrap();
+        file.write_all(b"private content").unwrap();
+        drop(file);
+        assert_owner_only(&destination, false, true);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"private content");
         std::fs::remove_dir_all(root).unwrap();
     }
 

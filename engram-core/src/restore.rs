@@ -5106,19 +5106,38 @@ mod tests {
         };
         let mut j = MemJournal(BTreeMap::new());
         let report = run.prepare(&entries, &mut j).unwrap();
+        assert!(
+            report.iter().any(|message| message
+                == "e: symlink 'evil' target escapes root; materialized as placeholder"),
+            "escape reported: {report:?}"
+        );
+        #[cfg(unix)]
         assert_eq!(report.len(), 1, "escape reported: {report:?}");
+        // Windows reports the in-root link too: both links are placeholders,
+        // whereas Unix can create a real link for the in-root target.
+        #[cfg(not(unix))]
+        {
+            assert_eq!(report.len(), 2, "every placeholder reported: {report:?}");
+            assert!(report.iter().any(|message| message == "e: symlink 'fine' materialized as placeholder (no symlink support on this platform)"));
+        }
         run.install_entry("e", &run.plan_entry("e").unwrap(), &mut j, &|_| Ok(()))
             .unwrap();
 
         let evil = live.join("evil");
         assert!(!evil.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(fs::read(&evil).unwrap(), b"/etc/passwd");
+        #[cfg(unix)]
         assert!(live
             .join("fine")
             .symlink_metadata()
             .unwrap()
             .file_type()
             .is_symlink());
+        #[cfg(not(unix))]
+        {
+            assert!(fs::symlink_metadata(live.join("fine")).unwrap().is_file());
+            assert_eq!(fs::read(live.join("fine")).unwrap(), b"a.toml");
+        }
     }
 
     #[test]

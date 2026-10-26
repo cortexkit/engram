@@ -164,10 +164,7 @@ mod windows {
 
     fn assert_nonowner_read(path: &Path, permitted: bool) {
         let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let sid_name: Vec<_> = "S-1-5-21-100-200-300-1234"
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        let sid_name: Vec<_> = "S-1-5-19".encode_utf16().chain(Some(0)).collect();
         let mut descriptor = null_mut();
         let mut sid = null_mut();
         let mut manager = null_mut();
@@ -189,6 +186,12 @@ mod windows {
                 0
             );
             assert_ne!(ConvertStringSidToSidW(sid_name.as_ptr(), &mut sid), 0);
+            let current = cortexkit_lease::test_support::current_user_sid();
+            assert_eq!(
+                windows_sys::Win32::Security::EqualSid(sid, current.as_ptr().cast_mut().cast()),
+                0,
+                "the access-check SID must not be the test account"
+            );
             assert_ne!(
                 AuthzInitializeResourceManager(
                     AUTHZ_RM_FLAG_NO_AUDIT,
@@ -252,6 +255,81 @@ mod windows {
         }
     }
 
+    fn deny_delete(path: &Path, inherited: bool) {
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_DELETE_CHILD};
+        deny_access(
+            path,
+            inherited,
+            if inherited {
+                DELETE | FILE_DELETE_CHILD
+            } else {
+                DELETE
+            },
+        );
+        if !inherited {
+            // NTFS can also authorize deletion through the parent directory.
+            // Deny that alternate grant so the entry's DELETE denial is effective.
+            deny_access(path.parent().unwrap(), false, FILE_DELETE_CHILD);
+        }
+    }
+
+    fn deny_access(path: &Path, inherited: bool, mask: u32) {
+        use windows_sys::Win32::Security::{ACL, CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE};
+        let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut sid = cortexkit_lease::test_support::current_user_sid();
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: mask,
+            grfAccessMode: DENY_ACCESS,
+            grfInheritance: if inherited {
+                CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+            } else {
+                0
+            },
+            Trustee: TRUSTEE_W {
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: sid.as_mut_ptr().cast(),
+                ..Default::default()
+            },
+        };
+        let mut original: *mut ACL = null_mut();
+        let mut descriptor = null_mut();
+        let mut replacement = null_mut();
+        // SAFETY: The terminated path and SID outlive the calls. The old ACL
+        // belongs to descriptor; SetEntriesInAcl allocates a separate copy, and
+        // SetNamedSecurityInfo copies it before both allocations are freed.
+        unsafe {
+            assert_eq!(
+                GetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    &mut original,
+                    null_mut(),
+                    &mut descriptor
+                ),
+                0
+            );
+            assert_eq!(SetEntriesInAclW(1, &entry, original, &mut replacement), 0);
+            assert_eq!(
+                SetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    replacement,
+                    null()
+                ),
+                0
+            );
+            LocalFree(replacement.cast());
+            LocalFree(descriptor);
+        }
+    }
+
     #[test]
     fn prepared_payload_denies_nonowner_in_both_scratch_layouts() {
         for target_local in [false, true] {
@@ -261,7 +339,7 @@ mod windows {
             // its denial on reconstructed descendants of the broad parent.
             let grant = std::process::Command::new("icacls.exe")
                 .arg(&base)
-                .args(["/grant", "*S-1-5-21-100-200-300-1234:(OI)(CI)(R)"])
+                .args(["/grant", "*S-1-5-19:(OI)(CI)R"])
                 .output()
                 .unwrap();
             assert!(
@@ -476,14 +554,11 @@ mod windows {
             .share_mode(0)
             .open(&held)
             .unwrap();
-        let command = format!(
-            "mklink /J \"{}\" \"{}\"",
-            live.join("junction").display(),
-            outside.display()
-        );
         let output = std::process::Command::new("cmd.exe")
             .env_clear()
-            .args(["/D", "/C", &command])
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(live.join("junction"))
+            .arg(&outside)
             .output()
             .unwrap();
         assert!(
@@ -541,29 +616,96 @@ mod windows {
         run.prepare(&[entry("m", vec![item])], &mut journal)
             .unwrap();
         let plan = run.plan_entry("m").unwrap();
-        let user = std::process::Command::new("whoami.exe").output().unwrap();
+        let whoami =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/whoami.exe");
+        let user = std::process::Command::new(whoami).output().unwrap();
         assert!(user.status.success());
         let user = String::from_utf8(user.stdout).unwrap();
-        let grant = format!("{}:(D)", user.trim());
-        let output = std::process::Command::new("icacls.exe")
+        deny_delete(&denied, false);
+        assert_eq!(fs::read(&denied).unwrap(), b"original");
+        let (denied_path, denied_error) = crate::restore_windows::probe(&live).unwrap_err();
+        assert_eq!(denied_path, denied);
+        assert_eq!(denied_error.raw_os_error(), Some(5));
+        let acl_before = std::process::Command::new("icacls.exe")
             .arg(&denied)
-            .args(["/deny", &grant])
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert!(acl_before.status.success());
         let error = run
             .install_entry("m", &plan, &mut journal, &|_| Ok(()))
             .unwrap_err();
-        cortexkit_lease::protect_file(&denied).unwrap();
+        let acl_after = std::process::Command::new("icacls.exe")
+            .arg(&denied)
+            .output()
+            .unwrap();
+        assert!(acl_after.status.success());
+        assert_eq!(acl_after.stdout, acl_before.stdout);
+        let cleanup = std::process::Command::new("icacls.exe")
+            .arg(&denied)
+            .args(["/remove:d", user.trim()])
+            .output()
+            .unwrap();
+        assert!(
+            cleanup.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cleanup.stderr)
+        );
         assert!(
             matches!(error, RestoreError::TargetRead { path, source } if path == denied && source.raw_os_error() == Some(5))
         );
         assert_eq!(journal.0["m"], RestoreState::Prepared);
         assert_eq!(fs::read(&denied).unwrap(), b"original");
+        assert!(!run.undo_root("m").unwrap().exists());
+        assert!(run.temp_root("m").unwrap().exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn deny_parent_inherited_delete_is_permission_failure_before_installing() {
+        let base = tempdir("probe-deny-parent");
+        let parent = base.join("destination-parent");
+        let live = parent.join("live");
+        fs::create_dir_all(live.join("a/b")).unwrap();
+        fs::write(live.join("a/b/original"), b"original").unwrap();
+        let (item, object) = item_for("new", b"new", [38; 16]);
+        let source = MemSource(std::collections::HashMap::from([object]));
+        let run = RestoreRun {
+            work_dir: base.join("scratch"),
+            targets: BTreeMap::from([("m".into(), live.clone())]),
+            scratch_dirs: BTreeMap::new(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&[entry("m", vec![item])], &mut journal)
+            .unwrap();
+        let plan = run.plan_entry("m").unwrap();
+        let whoami =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/whoami.exe");
+        let user = std::process::Command::new(whoami).output().unwrap();
+        assert!(user.status.success());
+        let user = String::from_utf8(user.stdout).unwrap();
+        deny_delete(&parent, true);
+        assert_eq!(fs::read(live.join("a/b/original")).unwrap(), b"original");
+        let error = run
+            .install_entry("m", &plan, &mut journal, &|_| Ok(()))
+            .unwrap_err();
+        let cleanup = std::process::Command::new("icacls.exe")
+            .arg(&parent)
+            .args(["/remove:d", user.trim()])
+            .output()
+            .unwrap();
+        assert!(
+            cleanup.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cleanup.stderr)
+        );
+        assert!(
+            matches!(error, RestoreError::TargetRead { path, source } if path == live && source.raw_os_error() == Some(5))
+        );
+        assert_eq!(journal.0["m"], RestoreState::Prepared);
+        assert_eq!(fs::read(live.join("a/b/original")).unwrap(), b"original");
         assert!(!run.undo_root("m").unwrap().exists());
         assert!(run.temp_root("m").unwrap().exists());
         fs::remove_dir_all(base).unwrap();

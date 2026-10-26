@@ -165,8 +165,9 @@ mod tests {
             None,
         ] {
             let root = std::env::temp_dir().join(format!(
-                "engram-durability-{}-{failed_step:?}",
-                std::process::id()
+                "engram-durability-{}-{}",
+                std::process::id(),
+                failed_step.unwrap_or("success")
             ));
             crate::private_fs::create_dir_all(&root).unwrap();
             let temporary = root.join("temp");
