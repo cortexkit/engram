@@ -25560,6 +25560,243 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_home);
     }
 
+    #[tokio::test]
+    async fn target_in_use_route_error_names_the_target_in_detail_path() {
+        let (writer, mut outgoing) = mpsc::channel::<Frame>(2);
+        let path = std::path::Path::new("restore-target").join("configs_tree");
+        let (code, message) = target_in_use_refusal(
+            &path,
+            "Entries already committed by this restore stay committed: a/one.",
+        );
+        send_route_error(&writer, PROTOCOL_VERSION, 7, 3, 90, &code, &message)
+            .await
+            .unwrap();
+        let frame = outgoing.recv().await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(error["code"], "target_in_use");
+        assert_eq!(error["detail"]["path"], path.display().to_string());
+        let text = error["message"].as_str().unwrap();
+        assert!(
+            text.contains(&path.display().to_string()) && text.contains("a/one"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn restore_run_maps_target_in_use_and_lists_entries_already_committed() {
+        let path = std::path::Path::new("restore-target").join("b_two");
+        let (code, message) = restore_install_refusal(
+            "b/two",
+            engram_core::restore::RestoreError::TargetInUse {
+                path: path.clone(),
+                source: std::io::Error::other("held open"),
+            },
+            &["a/one".to_string()],
+        );
+        assert_eq!(code, "target_in_use");
+        let body: serde_json::Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(body["path"], path.display().to_string());
+        let text = body["message"].as_str().unwrap();
+        assert!(text.contains("a/one") && text.contains("b/two"), "{text}");
+        let (code, message) = restore_install_refusal(
+            "b/two",
+            engram_core::restore::RestoreError::TargetInUse {
+                path,
+                source: std::io::Error::other("held open"),
+            },
+            &[],
+        );
+        assert_eq!(code, "target_in_use");
+        assert!(message.contains("No entry of this restore was committed"));
+        let (code, _) = restore_install_refusal(
+            "b/two",
+            engram_core::restore::RestoreError::ValidationFailed("other".into()),
+            &[],
+        );
+        assert_eq!(code, "restore_failed");
+    }
+
+    // Windows-only: a handle opened without FILE_SHARE_DELETE blocks renaming
+    // its directory only on Windows; other platforms have no sharing modes.
+    #[cfg(windows)]
+    #[test]
+    fn windows_held_target_refuses_target_in_use_after_earlier_entries_commit() {
+        use cortexkit_lease::test_support::read_acl;
+        use std::os::windows::fs::OpenOptionsExt;
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let entries = [
+            ("a-mod", "a/one", 0x11u8),
+            ("b-mod", "b/two", 0x22),
+            ("c-mod", "c/three", 0x33),
+        ];
+        for (module_id, entry_id, byte) in entries {
+            write_fleet_module(&data_home, module_id, entry_id, byte);
+        }
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap()
+            .device_seq;
+        let target_root = data_home.join("restore-target");
+        let key = |entry_id: &str| engram_core::restore::restore_entry_key(entry_id).unwrap();
+        let target = |entry_id: &str| target_root.join(key(entry_id));
+        for (_, entry_id, _) in entries {
+            std::fs::create_dir_all(target(entry_id)).unwrap();
+            std::fs::write(
+                target(entry_id).join("data.bin"),
+                format!("live {entry_id}"),
+            )
+            .unwrap();
+            // An original readable by Users must keep exactly that DACL
+            // when it is retained as the pre-restore copy.
+            private_data::windows_tests::grant_users_read(&target(entry_id).join("data.bin"));
+        }
+        let original_acls =
+            entries.map(|(_, entry_id, _)| read_acl(&target(entry_id).join("data.bin")));
+
+        // Hold the second entry's file open without FILE_SHARE_DELETE once
+        // the first entry has committed.
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let held = std::rc::Rc::new(std::cell::RefCell::new(None::<std::fs::File>));
+        let (hook_seen, hook_held) = (seen.clone(), held.clone());
+        RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |entry_id: &str, live: &Path| {
+                hook_seen.borrow_mut().push(entry_id.to_string());
+                if hook_seen.borrow().len() == 2 {
+                    *hook_held.borrow_mut() = Some(
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .share_mode(0x1 | 0x2)
+                            .open(live.join("data.bin"))
+                            .unwrap(),
+                    );
+                }
+            }));
+        });
+        let error = state
+            .restore_run(&json!({
+                "generation": generation,
+                "targetRoot": target_root,
+                "overwrite": true,
+                "captureOnly": true,
+            }))
+            .expect_err("a held entry target must refuse the install");
+        RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| *hook.borrow_mut() = None);
+        let order = seen.borrow().clone();
+        assert_eq!(order.len(), 2, "the third entry never starts: {order:?}");
+        let (first, second) = (order[0].as_str(), order[1].as_str());
+        let third = entries
+            .iter()
+            .map(|(_, entry_id, _)| *entry_id)
+            .find(|entry_id| !order.iter().any(|seen| seen == entry_id))
+            .unwrap();
+
+        assert_eq!(error.0, "target_in_use", "{}", error.1);
+        let body: serde_json::Value = serde_json::from_str(&error.1).unwrap();
+        assert_eq!(body["path"], target(second).display().to_string());
+        assert!(
+            body["message"].as_str().unwrap().contains(first),
+            "the committed entry is listed: {body}"
+        );
+        let snapshot = |entry_id: &str| {
+            entries
+                .iter()
+                .find(|(_, id, _)| *id == entry_id)
+                .map(|(_, _, byte)| vec![*byte; 96_000])
+                .unwrap()
+        };
+        assert_eq!(
+            std::fs::read(target(first).join("data.bin")).unwrap(),
+            snapshot(first),
+            "the earlier entry stays committed"
+        );
+        for entry_id in [second, third] {
+            assert_eq!(
+                std::fs::read(target(entry_id).join("data.bin")).unwrap(),
+                format!("live {entry_id}").into_bytes(),
+                "{entry_id} is unchanged"
+            );
+        }
+        let leftovers = std::fs::read_dir(&target_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                [second, third].iter().any(|entry_id| {
+                    name.starts_with(&format!(".{}.engram-restore-", key(entry_id)))
+                })
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            leftovers.is_empty(),
+            "prepared temp trees must be removed before the reply: {leftovers:?}"
+        );
+
+        // The committed entry's retained original keeps its own DACL, and
+        // startup repair does not rewrite it.
+        let data_dir = state.keystore.as_ref().unwrap().data_dir();
+        let store_backups = std::fs::read_dir(data_dir.join("restore-backups"))
+            .into_iter()
+            .flatten()
+            .map(|run| run.unwrap().path());
+        // A copy on another volume stays in the target-local scratch fallback.
+        let scratch_backups = std::fs::read_dir(&target_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("restore-backups"));
+        let retained = store_backups
+            .chain(scratch_backups)
+            .map(|dir| dir.join(key(first)).join("data.bin"))
+            .find(|path| path.exists())
+            .expect("the first entry's original is retained");
+        assert_eq!(
+            std::fs::read(&retained).unwrap(),
+            format!("live {first}").into_bytes()
+        );
+        let first_index = entries.iter().position(|(_, id, _)| *id == first).unwrap();
+        assert_eq!(read_acl(&retained), original_acls[first_index]);
+        let repair = private_data::repair_inventory(&data_dir, &[]).unwrap();
+        assert!(repair.unrepairable.is_empty(), "{:?}", repair.unrepairable);
+        assert_eq!(read_acl(&retained), original_acls[first_index]);
+        // The installed replacement inherits from its destination instead of
+        // keeping the private staging DACL.
+        assert!(!read_acl(&target(first).join("data.bin")).protected);
+
+        drop(held.borrow_mut().take());
+        let result = state
+            .restore_run(&json!({
+                "generation": generation,
+                "targetRoot": target_root,
+                "overwrite": true,
+                "captureOnly": true,
+                "paths": [second, third],
+            }))
+            .unwrap();
+        let mut restored = result["restored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        restored.sort();
+        let mut expected = vec![second.to_string(), third.to_string()];
+        expected.sort();
+        assert_eq!(restored, expected);
+        for entry_id in [second, third] {
+            assert_eq!(
+                std::fs::read(target(entry_id).join("data.bin")).unwrap(),
+                snapshot(entry_id)
+            );
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
     #[cfg(unix)]
     #[test]
     fn unreadable_existing_target_refuses_restore_and_preserves_original_bytes() {

@@ -48,7 +48,6 @@ cortexkit-lease = { version = "=0.1.6" }
 
 [target.'cfg(windows)'.dev-dependencies]
 cortexkit-lease = { version = "=0.1.6", features = ["test-support"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }
 
 [dev-dependencies]
 engram-core = { workspace = true, features = ["client", "capture-db", "test-support"] }

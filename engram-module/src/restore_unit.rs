@@ -1684,6 +1684,87 @@ mod tests {
         fs::remove_dir_all(store_dir).unwrap();
     }
 
+    // Windows-only: an open handle without FILE_SHARE_DELETE blocks deleting a
+    // file only on Windows; other platforms have no sharing modes.
+    #[cfg(windows)]
+    #[test]
+    fn windows_held_stale_handoff_tree_refuses_target_in_use_naming_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
+        let mut owners = SimOwners::with([
+            (
+                "subconscious-broca".into(),
+                SimResponse::Value(json!({"result": {"refusal": {"code": "session_live"}}})),
+            ),
+            ("magic-context".into(), SimResponse::Value(imported_mc())),
+        ]);
+        let first = execute_with_caller(
+            &params(),
+            &config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .unwrap();
+        // An owner of the earlier attempt still holds a handoff file open.
+        let stale = staging
+            .join("restore-unit")
+            .join(command_hex(&run_id(&first)));
+        engram_core::private_fs::create_dir_all(stale.join("participant-0")).unwrap();
+        let held_path = stale.join("participant-0/held");
+        engram_core::private_fs::write(&held_path, b"held").unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&held_path)
+            .unwrap();
+        let calls = owners.calls.len();
+
+        let error = execute_with_caller(
+            &params(),
+            &config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .expect_err("a held stale handoff tree refuses the retry");
+        assert_eq!(error.0, "target_in_use", "{}", error.1);
+        let body: Value = serde_json::from_str(&error.1).unwrap();
+        assert_eq!(body["path"], stale.display().to_string());
+        assert!(
+            body["message"].as_str().unwrap().contains("magic-context"),
+            "owners that already imported are listed: {body}"
+        );
+        assert_eq!(owners.calls.len(), calls, "no owner is invoked");
+        assert_eq!(fs::read(&held_path).unwrap(), b"held");
+
+        drop(held);
+        let mut retry_owners = SimOwners::with([(
+            "subconscious-broca".into(),
+            SimResponse::Value(imported_broca()),
+        )]);
+        let result = execute_with_caller(
+            &params(),
+            &config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut retry_owners,
+        )
+        .unwrap();
+        assert_eq!(result["owners"][0]["status"], "imported");
+        assert!(!staging.join("restore-unit").exists());
+        drop(store);
+        fs::remove_dir_all(store_dir).unwrap();
+    }
+
     #[test]
     fn orchestration_e2e_session_live_is_retryable_and_does_not_block_mc() {
         let mut owners = SimOwners::with([

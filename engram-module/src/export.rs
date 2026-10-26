@@ -437,6 +437,38 @@ mod permission_tests {
     }
 }
 
+// Windows-only: an export is private through its protected owner-only DACL,
+// the counterpart of the Unix modes checked above.
+#[cfg(all(test, windows))]
+mod windows_permission_tests {
+    use super::*;
+    use crate::private_data::windows_tests::{grant_users_read_inherited, unique_dir};
+
+    #[test]
+    fn exported_secret_is_owner_only_from_creation_under_a_readable_parent() {
+        let base = unique_dir("export");
+        grant_users_read_inherited(&base);
+        let dir = base.join("parent/export");
+        create_private_directory(&dir).unwrap();
+        let path = dir.join("secret");
+        write_new_file(&path, b"secret").unwrap();
+        for path in [&base.join("parent"), &dir, &path] {
+            cortexkit_lease::verify_private(path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        }
+        assert!(
+            matches!(
+                create_private_directory(&dir),
+                Err(ExportError::DirectoryExists(_))
+            ),
+            "an existing destination is never reused"
+        );
+        confirm_export_directory(&dir).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"secret");
+        fs::remove_dir_all(base).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod transport_tests {
     use super::*;

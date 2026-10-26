@@ -397,6 +397,16 @@ impl KeystoreFile {
         )))
     }
 
+    /// Write a private temporary keystore file and keep it, for tests that
+    /// inspect how it was created.
+    #[cfg(all(test, windows))]
+    pub(crate) fn write_temp_for_test(&self, body: &[u8]) -> PathBuf {
+        let temporary = self.write_temp(body).unwrap();
+        let path = temporary.0.clone();
+        std::mem::forget(temporary);
+        path
+    }
+
     fn write_temp(&self, body: &[u8]) -> Result<TemporaryKeystoreFile, KeystoreError> {
         if let Some(parent) = self.path.parent() {
             engram_core::private_fs::create_dir_all(parent)?;
@@ -758,6 +768,77 @@ mod tests {
             1,
         )
         .unwrap()
+    }
+
+    // Windows-only: the keystore's owner-only state is its DACL; Unix checks
+    // the 0600 mode in its `BadMode` test instead.
+    #[cfg(windows)]
+    #[test]
+    fn windows_keystore_load_refuses_widened_dacls_until_startup_repair() {
+        use crate::private_data::windows_tests::{grant_users_read, set_null_dacl};
+        type Widen = fn(&Path);
+        let _kdf_slot = crate::test_support::kdf();
+        let widen: [(&str, Widen); 3] = [
+            ("BUILTIN\\Users", grant_users_read),
+            ("null DACL", set_null_dacl),
+            ("inherited from the parent", |path| {
+                engram_core::private_fs::reset_to_inherited(path, false).unwrap()
+            }),
+        ];
+        for (expected, widen) in widen {
+            let dir = tempdir();
+            let file = KeystoreFile::new(&dir);
+            file.store_genesis(
+                &genesis(),
+                [0xAA; 16],
+                [0xBB; 16],
+                [0x01; 16],
+                [0xC1; 32],
+                None,
+            )
+            .unwrap();
+            assert!(file.load().unwrap().is_some(), "created owner-only");
+            let path = dir.join("keystore.json");
+            widen(&path);
+            let refusal = file.load().unwrap_err();
+            let KeystoreError::NotPrivate(text) = &refusal else {
+                panic!("{expected}: {refusal:?}");
+            };
+            assert!(
+                text.contains(&path.display().to_string()) && text.contains(expected),
+                "{expected}: {text}"
+            );
+            assert!(text.contains("restart engram"), "names the remedy: {text}");
+
+            let repair = crate::private_data::repair_inventory(&dir, &[]).unwrap();
+            assert!(repair.changed.contains(&path), "{:?}", repair.changed);
+            assert!(repair.unrepairable.is_empty(), "{:?}", repair.unrepairable);
+            assert!(file.load().unwrap().is_some(), "{expected}: repaired");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_unrepaired_private_data_refuses_keystore_load_with_path_and_remedy() {
+        let _kdf_slot = crate::test_support::kdf();
+        let dir = tempdir();
+        let mut file = KeystoreFile::new(&dir);
+        file.store_genesis(
+            &genesis(),
+            [0xAA; 16],
+            [0xBB; 16],
+            [0x01; 16],
+            [0xC1; 32],
+            None,
+        )
+        .unwrap();
+        file.refuse_unrepaired_private_data(vec!["C:\\data\\records: remedy".into()]);
+        assert!(matches!(
+            file.load(),
+            Err(KeystoreError::NotPrivate(text)) if text == "C:\\data\\records: remedy"
+        ));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
