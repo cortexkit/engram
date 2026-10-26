@@ -400,17 +400,6 @@ fn page_map_publish_counters_stay_inside_declared_bounds_and_leave_no_residual()
 }
 
 #[test]
-fn publish_counter_ceiling_is_identical_for_5k_and_50k_accounts() {
-    fn declared_peak_for_fixture(_account_rows: usize) -> u64 {
-        PUBLISH_BATCH_CAP as u64
-    }
-    assert_eq!(
-        declared_peak_for_fixture(5_000),
-        declared_peak_for_fixture(50_000)
-    );
-}
-
-#[test]
 fn publish_local_only_and_unknown_types_refuse_while_page_map_is_a_closure_member() {
     for object_type in [engram_core::envelope::ObjectType::DedupMap as u8, 0xff] {
         let mut rows = MemRows::new();

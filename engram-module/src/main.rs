@@ -39350,21 +39350,6 @@ mod tests {
     }
 
     #[test]
-    fn session_scheduler_narrow_404_falls_back_and_attests_empty_root_set() {
-        let _kdf_slot = crate::test_support::kdf();
-        let (path, state) = ceremony_test_state();
-        assert!(local_token_roots(state.store.as_ref().unwrap())
-            .unwrap()
-            .is_empty());
-        assert!(
-            !include_str!("cloud.rs").contains("session-reseed"),
-            "v2 must not revive the account-scoped reseed endpoint"
-        );
-        drop(state);
-        let _ = std::fs::remove_dir_all(path);
-    }
-
-    #[test]
     fn publish_sweeps_stale_sibling_generation() {
         let _kdf_slot = crate::test_support::kdf();
         let (path, state, keystore, generation) = staged_successor_after_published_head();

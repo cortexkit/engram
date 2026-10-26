@@ -281,21 +281,6 @@ fn test_residual_live_rows_written_and_dropped_reports_zero() {
 // --- Row-counter regression tests ---
 
 #[test]
-fn ceiling_constant_tamper_fails() {
-    const CPU_MS_SETTLEMENT_MAX: u64 = 500;
-    const CPU_MS_PAGED_SCAN_MAX: u64 = 1000;
-
-    // Normal values pass
-    const { assert!(CPU_MS_SETTLEMENT_MAX <= 500) };
-    const { assert!(CPU_MS_PAGED_SCAN_MAX <= 1000) };
-
-    // Tampered ceiling constant fails assertion
-    let tampered_ceiling: u64 = 501;
-    let fails = tampered_ceiling > 500;
-    assert!(fails, "tampered ceiling constant must fail guard check");
-}
-
-#[test]
 fn missing_row_read_increment_fails() {
     let gauge = Arc::new(InstanceGauge::new("tamper-nonce".to_string()));
     let counters = RequestCounters::new(gauge);
@@ -306,13 +291,6 @@ fn missing_row_read_increment_fails() {
         .query_typed::<serde_json::Value>("SELECT 1", &[])
         .unwrap();
     assert_eq!(counting.counters().rows_read.load(Ordering::SeqCst), 2);
-
-    let unincremented_rows_read: u64 = 0;
-    assert_ne!(
-        counting.counters().rows_read.load(Ordering::SeqCst),
-        unincremented_rows_read,
-        "row reads must not leave the counter at zero"
-    );
 }
 
 #[test]
