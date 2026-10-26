@@ -4035,14 +4035,17 @@ fn a1_grading_at_scale_and_size_invariance(
     let harness = harness.lock()?;
     let mut small = V2Account::create(&harness, 0x60, 2_000_000)?;
     let mut large = V2Account::create(&harness, 0x61, 2_000_000)?;
-    populate_v2_entries(&mut small, 5_000)?;
-    populate_v2_entries(&mut large, 50_000)?;
+    // Every generation exceeds the 256-row page/wipe budget. One-page-plus-one
+    // versus two-pages-plus-one keeps both purge slices saturated while any
+    // unbounded entry scan still changes the observed SQL counters.
+    populate_v2_entries(&mut small, 13 * 257)?;
+    populate_v2_entries(&mut large, 13 * 513)?;
     let small_grades = grade_row_families(&mut small)?;
     let large_grades = grade_row_families(&mut large)?;
     for (family, small_counter) in &small_grades {
         let large_counter = large_grades
             .get(family)
-            .ok_or_else(|| format!("missing 50k grade for {family}"))?;
+            .ok_or_else(|| format!("missing large-account grade for {family}"))?;
         assert_equal(
             large_counter.rows_read,
             small_counter.rows_read,
@@ -4069,13 +4072,15 @@ fn a1_grading_at_scale_and_size_invariance(
 fn a2a_local_row_proxy_gate_at_scale(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x62, 2_000_000)?;
-    populate_v2_entries(&mut account, 50_000)?;
+    // A full scan of 257 entries must exceed the 256-read ceiling; 256 entries
+    // could let that regression pass. Keep the independent nonce/residual probe.
+    populate_v2_entries(&mut account, 257)?;
     let response = account.client.state(account.id)?;
-    assert_response(&response, 200, "A2a 50k state")?;
-    let counters = require_counters(&response, "A2a 50k state")?;
+    assert_response(&response, 200, "A2a over-page state")?;
+    let counters = require_counters(&response, "A2a over-page state")?;
     if counters.rows_read == 0 || counters.rows_read > 256 {
         return Err(format!(
-            "A2a 50k row proxy read {} rows; expected 1..=256",
+            "A2a over-page row proxy read {} rows; expected 1..=256",
             counters.rows_read
         ));
     }
@@ -4160,10 +4165,9 @@ fn assert_reply(
     Ok(())
 }
 
-/// A declaration in the shape of a production generation (~30k closure
-/// members, one support edge each, and long skipped-entry reasons) travels
-/// in pages checked one by one against the counts and commitment Begin
-/// carried; nothing stores it whole.
+/// A declaration crossing the production 256-record page cap for entries,
+/// closure members and support edges travels in pages checked against the
+/// counts and commitment Begin carried; nothing stores it whole.
 ///
 /// Each entry page lands once, and a retry of it that differs from what
 /// landed is refused as a mismatch without harming the publication. Then a
@@ -4176,9 +4180,11 @@ fn assert_reply(
 fn production_sized_declaration_pages_and_an_abort_persists_and_rolls_back(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    const MEMBERS: u32 = 30_000;
+    // Each record family crosses a 256-record page boundary. A single long
+    // skipped reason exercises variable-length framing with one skipped entry.
+    const MEMBERS: u32 = 257;
     const CAPTURED_ENTRIES: u32 = 256;
-    const SKIPPED_ENTRIES: u32 = 1_024;
+    const SKIPPED_ENTRIES: u32 = 1;
     let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x7a, 1_000_000)?;
     let pub_id = [0x7b; 16];

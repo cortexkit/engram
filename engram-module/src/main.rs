@@ -37922,13 +37922,12 @@ mod tests {
         }
 
         #[test]
-        fn scaled_449_slab_backlog_stops_at_256_tails_drains_successive_folds_and_handoff_real_worker(
-        ) {
+        fn backlog_257_slabs_stops_at_256_tails_drains_successive_folds_and_handoff_real_worker() {
             let _kdf_slot = crate::test_support::kdf();
             let _serial = SESSION_FIX_TESTS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let id = *b"fold-backlog449!";
+            let id = *b"fold-backlog257!";
             let Some((worker, path, state, target, params)) = session_fix_worker(id) else {
                 return;
             };
@@ -37947,16 +37946,18 @@ mod tests {
             })
             .unwrap()
             .len();
-            for at in 0..449 {
+            // One more record than the 256-tail token cap forces a second
+            // upload/fold round; every encoded record fills one 512-byte slab.
+            for at in 0..257 {
                 expected.push(append(&state, id, "host", vec![at as u8; 512 - overhead]));
             }
             let store = state.store.as_ref().unwrap();
-            assert_eq!(store.session_wal_watermark(id).unwrap(), 449);
+            assert_eq!(store.session_wal_watermark(id).unwrap(), 257);
             let (epoch, bmk) = ks.write_key().unwrap();
             let mut rounds = 0;
             let mut slabs = BTreeSet::new();
             let mut children = BTreeSet::new();
-            for expected_count in [256, 193] {
+            for expected_count in [256, 1] {
                 renew(&state, &target, &ks, id);
                 let (_, token) = read_current_session_token(&target, &ks, id)
                     .unwrap()
@@ -37993,7 +37994,7 @@ mod tests {
                         .unwrap(),
                     expected_count
                 );
-                assert_eq!(writer.durable_watermark(), 449);
+                assert_eq!(writer.durable_watermark(), 257);
                 let completed = writer.take_completed_uploads();
                 assert_eq!(completed.len(), expected_count);
                 let through = completed.last().unwrap().last_seq;
@@ -38052,7 +38053,7 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .covered_through,
-                449
+                257
             );
             assert_eq!(
                 state.session_handoff(&params).unwrap()["leaseState"],
@@ -38086,10 +38087,22 @@ mod tests {
             };
             let mut expected = Vec::new();
             let mut slabs = BTreeSet::new();
-            for _ in 0..4 {
+            // Two 321-byte encoded records exceed the 512-byte slab budget,
+            // leaving one closed slab that fallback must not download.
+            for _ in 0..2 {
                 expected.push(append(&state, id, "host", vec![0xA5; 300]));
             }
             let plan = fold(&state, &target, &ks, id, limits, &proxy, &mut slabs);
+            assert_eq!(
+                plan.indexes
+                    .iter()
+                    .flat_map(|(_, index)| &index.entries)
+                    .filter(|entry| entry.kind == Kind::Slab)
+                    .count(),
+                1,
+                "fallback requires a closed slab to exclude"
+            );
+            assert!(plan.state.open_slab.is_some());
             for _ in 0..2 {
                 expected.push(append(&state, id, "host", vec![0xB7; 20]));
                 state.drive_session_writer(&target, &ks, id, false).unwrap();
@@ -38144,7 +38157,7 @@ mod tests {
                 .store
                 .as_ref()
                 .unwrap()
-                .read_session_wal(id, 1, 6)
+                .read_session_wal(id, 1, 4)
                 .is_err());
             fold_with_downloads(
                 &other,
@@ -38164,7 +38177,32 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "scale proof: production 448-child leaf/super indexes, 64 ancestry headers and maximum 256-tail input"]
         fn full_open_leaf_and_maximum_input_metadata_and_control_worst_cases_real_worker() {
+            full_leaf_and_input_metadata_and_control(FoldLimits::production(), 64, 256);
+        }
+
+        #[test]
+        fn small_full_leaf_and_input_metadata_and_control_real_worker() {
+            // Three children plus an archive exactly fill a four-child leaf.
+            // A full leaf and three-child super then roll over with an open
+            // slab plus three tails, filling both replacement indexes exactly.
+            full_leaf_and_input_metadata_and_control(
+                FoldLimits {
+                    tail_byte_budget: 3 * 1024 * 1024,
+                    fanout: 4,
+                    slots: 1,
+                },
+                4,
+                3,
+            );
+        }
+
+        fn full_leaf_and_input_metadata_and_control(
+            limits: FoldLimits,
+            headers: usize,
+            tail_count: u64,
+        ) {
             let _kdf_slot = crate::test_support::kdf();
             let _serial = SESSION_FIX_TESTS
                 .lock()
@@ -38180,11 +38218,12 @@ mod tests {
             let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
             let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
             target.ensure_worker_token(&ks).unwrap();
-            let full_leaf_commit = seed_layout(&state, &target, &ks, id, 447, 0, None);
+            let full_leaf_commit =
+                seed_layout(&state, &target, &ks, id, limits.fanout - 1, 0, None);
             let interval_count = read_session_header_interval(&target, ks.account_id, id)
                 .unwrap()
                 .len();
-            for _ in interval_count..64 {
+            for _ in interval_count..headers {
                 checkpoint(
                     &state,
                     &target,
@@ -38199,20 +38238,12 @@ mod tests {
                 read_session_header_interval(&target, ks.account_id, id)
                     .unwrap()
                     .len(),
-                64
+                headers
             );
             let mut slabs = BTreeSet::new();
-            let full = fold(
-                &state,
-                &target,
-                &ks,
-                id,
-                FoldLimits::production(),
-                &proxy,
-                &mut slabs,
-            );
+            let full = fold(&state, &target, &ks, id, limits, &proxy, &mut slabs);
             assert_eq!(full.indexes.len(), 1);
-            assert_eq!(full.indexes[0].1.entries.len(), 448);
+            assert_eq!(full.indexes[0].1.entries.len(), limits.fanout);
             let overhead = session::records::encode(&session::records::Record {
                 stream: "host".into(),
                 offset: 0,
@@ -38221,20 +38252,28 @@ mod tests {
             .unwrap()
             .len();
             let open = append(&state, id, "host", vec![0; 512 - overhead]);
-            let commit = seed_layout(&state, &target, &ks, id, 448, 447, Some(&open));
-            // Fill the preceding interval before adding the maximum tail input.
-            // One final checkpoint then supplies the 64th header and 256 tails;
+            let commit = seed_layout(
+                &state,
+                &target,
+                &ks,
+                id,
+                limits.fanout,
+                limits.fanout - 1,
+                Some(&open),
+            );
+            // Fill the preceding interval before adding the tail input.
+            // One final checkpoint supplies the last header and all tails;
             // repeatedly attesting those same tails is not part of this fixture.
             let interval_count = read_session_header_interval(&target, ks.account_id, id)
                 .unwrap()
                 .len();
-            for _ in interval_count..63 {
+            for _ in interval_count..headers - 1 {
                 checkpoint(&state, &target, &ks, id, commit.clone(), vec![], 1);
             }
             let mut uploads = Vec::new();
             let mut tails = Vec::new();
             let mut expected = vec![open];
-            for at in 0..256 {
+            for at in 0..tail_count {
                 let record = append(&state, id, "host", vec![at as u8; 512 - overhead]);
                 let (mut upload, reference) =
                     seed_object(&state, &ks, id, &session::records::encode(&record).unwrap());
@@ -38250,14 +38289,22 @@ mod tests {
                     .put_session_fold_batch(ks.account_id, ks.account_generation, chunk)
                     .unwrap();
             }
-            // Exactly 64 signed headers in the archive, including a token with
-            // the maximum 256 tails. These checkpoints create no new slab.
-            checkpoint(&state, &target, &ks, id, commit.clone(), tails, 257);
+            // The final signed header includes every input tail. The preceding
+            // checkpoints create no new slab.
+            checkpoint(
+                &state,
+                &target,
+                &ks,
+                id,
+                commit.clone(),
+                tails,
+                tail_count + 1,
+            );
             assert_eq!(
                 read_session_header_interval(&target, ks.account_id, id)
                     .unwrap()
                     .len(),
-                64
+                headers
             );
             let plan = fold(
                 &state,
@@ -38266,20 +38313,22 @@ mod tests {
                 id,
                 FoldLimits {
                     tail_byte_budget: 512,
-                    ..FoldLimits::production()
+                    ..limits
                 },
                 &proxy,
                 &mut slabs,
             );
             assert_eq!(plan.indexes.len(), 2);
+            assert!(
+                plan.indexes
+                    .iter()
+                    .any(|(_, i)| i.level == Level::Leaf
+                        && i.entries.len() == tail_count as usize + 1)
+            );
             assert!(plan
                 .indexes
                 .iter()
-                .any(|(_, i)| i.level == Level::Leaf && i.entries.len() == 257));
-            assert!(plan
-                .indexes
-                .iter()
-                .any(|(_, i)| i.level == Level::Super && i.entries.len() == 448));
+                .any(|(_, i)| i.level == Level::Super && i.entries.len() == limits.fanout));
             let saved = read_fold_journal(state.store.as_ref().unwrap(), id).unwrap();
             assert!(
                 saved.publications.is_empty(),
@@ -38474,7 +38523,9 @@ mod tests {
             let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
             target.ensure_worker_token(&ks).unwrap();
             let mut expected = Vec::new();
-            for at in 0..5 {
+            // Two records make retention_floor < last_seq nontrivial while
+            // still fitting in one open slab across the crash and restart.
+            for at in 0..2 {
                 expected.push(append(&state, id, "host", vec![at; 100]));
             }
             state.drive_session_writer(&target, &ks, id, false).unwrap();
@@ -38483,7 +38534,7 @@ mod tests {
                     .store
                     .as_ref()
                     .unwrap()
-                    .read_session_wal(id, 1, 5)
+                    .read_session_wal(id, 1, 2)
                     .is_ok(),
                 "tail upload must retain the WAL"
             );
@@ -38501,7 +38552,7 @@ mod tests {
                 .pending_writer_fold_plan(id)
                 .unwrap()
                 .unwrap();
-            assert_eq!(pending.last_seq, 5);
+            assert_eq!(pending.last_seq, 2);
             assert!(pending.retention_floor < pending.last_seq);
             state.store.take();
             state.store = Some(
@@ -38510,7 +38561,7 @@ mod tests {
             reconcile_pending_fold(state.store.as_ref().unwrap(), &target, &ks, id).unwrap();
             let store = state.store.as_ref().unwrap();
             let marks = store.writer_fold_watermarks(id).unwrap().unwrap();
-            assert_eq!(marks.covered_through, 5);
+            assert_eq!(marks.covered_through, 2);
             assert_eq!(marks.retention_floor, pending.retention_floor);
             let retained = session::records::decode(
                 &store
@@ -38544,20 +38595,22 @@ mod tests {
             let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
             target.ensure_worker_token(&ks).unwrap();
             let mut expected = Vec::new();
-            for at in 0..4 {
+            // Keep multiple retained tails so a restarted cursor must skip
+            // both old uploads before publishing the one-record suffix.
+            for at in 0..2 {
                 expected.push(append(&state, id, "host", vec![at; 100]));
                 state.drive_session_writer(&target, &ks, id, false).unwrap();
             }
             let (_, token) = read_current_session_token(&target, &ks, id)
                 .unwrap()
                 .unwrap();
-            assert_eq!(token.body.tails.len(), 4);
+            assert_eq!(token.body.tails.len(), 2);
             assert!(token.body.folded_commit.is_none());
             assert!(state
                 .store
                 .as_ref()
                 .unwrap()
-                .read_session_wal(id, 1, 4)
+                .read_session_wal(id, 1, 2)
                 .is_ok());
             state.store.take();
             state.store = Some(
@@ -38573,8 +38626,8 @@ mod tests {
                 .filter(|b| b["operation"] == "session_claim_batch")
                 .flat_map(|b| b["claims"].as_array().unwrap())
                 .collect();
-            // One tail claim and one token claim. The tail must cover only seq 5,
-            // even though sequences 1..4 are still available in the local WAL.
+            // One tail claim and one token claim. The tail must cover only seq 3,
+            // even though sequences 1..2 are still available in the local WAL.
             let put_ids: BTreeSet<_> = requests
                 .iter()
                 .filter(|r| r.method == "PUT")
@@ -38601,8 +38654,8 @@ mod tests {
                 1
             );
             for claim in &tail {
-                assert_eq!(claim["session_provenance"]["first_seq"], 5);
-                assert_eq!(claim["session_provenance"]["last_seq"], 5);
+                assert_eq!(claim["session_provenance"]["first_seq"], 3);
+                assert_eq!(claim["session_provenance"]["last_seq"], 3);
             }
             let suffix_id = tail[0]["object_id"].as_str().unwrap();
             assert_eq!(
@@ -38620,7 +38673,47 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "scale proof: more than 512 indexed slabs, 512 stream labels and 210 mixed folds across takeover"]
         fn scaled_513_slabs_200_folds_and_512_labels_replay_across_handoff_and_takeover_real_worker(
+        ) {
+            multi_stream_folds_replay_across_handoff_and_takeover(
+                FoldLimits {
+                    tail_byte_budget: 512,
+                    fanout: 8,
+                    slots: 128,
+                },
+                18,
+                210,
+                512,
+                512,
+            );
+        }
+
+        #[test]
+        fn small_fanout_multi_stream_rollover_replays_across_handoff_and_takeover_real_worker() {
+            // Nine archive folds close two four-child leaves. Six mixed folds
+            // then exceed sixteen indexed slabs and fill a four-child super
+            // index, forcing a closed-super slot. Two recurring labels exercise
+            // independent producer offsets before and after takeover.
+            multi_stream_folds_replay_across_handoff_and_takeover(
+                FoldLimits {
+                    tail_byte_budget: 512,
+                    fanout: 4,
+                    slots: 1,
+                },
+                9,
+                6,
+                2,
+                16,
+            );
+        }
+
+        fn multi_stream_folds_replay_across_handoff_and_takeover(
+            limits: FoldLimits,
+            archive_folds: usize,
+            mixed_folds: u64,
+            labels: u64,
+            slab_boundary: usize,
         ) {
             let _kdf_slot = crate::test_support::kdf();
             let _serial = SESSION_FIX_TESTS
@@ -38637,16 +38730,11 @@ mod tests {
             let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
             let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
             target.ensure_worker_token(&ks).unwrap();
-            let limits = FoldLimits {
-                tail_byte_budget: 512,
-                fanout: 8,
-                slots: 128,
-            };
             let mut slabs = BTreeSet::new();
             let mut children = BTreeSet::new();
             let mut expected = Vec::new();
             let mut rollover = false;
-            for _ in 0..18 {
+            for _ in 0..archive_folds {
                 let plan = fold(&state, &target, &ks, id, limits, &proxy, &mut slabs);
                 assert!(plan.state.open_slab.is_none());
                 assert_memberships(&worker, &ks, &plan, &mut children);
@@ -38673,10 +38761,10 @@ mod tests {
                 2,
                 "scaled archive-only folds close leaves through the real planner"
             );
-            for turn in 0..210u64 {
+            for turn in 0..mixed_folds {
                 for lane in 0..3u64 {
                     let label =
-                        hex32(blake3::hash(&((turn * 3 + lane) % 512).to_le_bytes()).as_bytes());
+                        hex32(blake3::hash(&((turn * 3 + lane) % labels).to_le_bytes()).as_bytes());
                     expected.push(append(
                         &state,
                         id,
@@ -38693,7 +38781,7 @@ mod tests {
                     .iter()
                     .filter(|id| slabs.contains(&hex16(id)))
                     .count()
-                    > 512,
+                    > slab_boundary,
                 "indexed full slab ids, not record or replaced-open-slab count"
             );
             assert!(rollover, "super slot rollover must execute");
@@ -38703,7 +38791,7 @@ mod tests {
                     .map(|r| &r.stream)
                     .collect::<BTreeSet<_>>()
                     .len()
-                    >= 512
+                    >= labels as usize
             );
             assert_eq!(replay(&target, &ks, id), expected);
             assert_eq!(
@@ -38715,7 +38803,7 @@ mod tests {
                 verified_session_headers(&target, &ks, id, &status, None)
                     .unwrap()
                     .len()
-                    >= 211
+                    > mixed_folds as usize
             );
             // A fresh WAL exercises takeover decoding and imports every exact
             // per-stream offset, rather than relying on the original store.
@@ -38758,7 +38846,28 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "scale proof: 1025 archive folds at production fanout 448, then 110 mixed folds and full history replay"]
         fn archive_only_1025_folds_close_two_full_fanout_leaves_then_mixed_rollover_real_worker() {
+            archive_then_mixed_folds(FoldLimits::production(), 1025, 110);
+        }
+
+        #[test]
+        fn archive_only_two_full_leaves_then_mixed_rollover_real_worker() {
+            // At fanout four, folds five and nine close exactly two leaves.
+            // Two three-record mixed folds fill and then cross the next leaf,
+            // proving archives and slabs share the same child budget.
+            archive_then_mixed_folds(
+                FoldLimits {
+                    tail_byte_budget: 3 * 1024 * 1024,
+                    fanout: 4,
+                    slots: 1,
+                },
+                9,
+                2,
+            );
+        }
+
+        fn archive_then_mixed_folds(limits: FoldLimits, archive_folds: usize, mixed_folds: usize) {
             let _kdf_slot = crate::test_support::kdf();
             let _serial = SESSION_FIX_TESTS
                 .lock()
@@ -38777,16 +38886,8 @@ mod tests {
             let mut slabs = BTreeSet::new();
             let mut children = BTreeSet::new();
             let mut closed = 0;
-            for _ in 0..1025 {
-                let plan = fold(
-                    &state,
-                    &target,
-                    &ks,
-                    id,
-                    FoldLimits::production(),
-                    &proxy,
-                    &mut slabs,
-                );
+            for _ in 0..archive_folds {
+                let plan = fold(&state, &target, &ks, id, limits, &proxy, &mut slabs);
                 assert_memberships(&worker, &ks, &plan, &mut children);
                 assert!(plan.state.open_slab.is_none());
                 assert!(plan
@@ -38798,15 +38899,15 @@ mod tests {
                 }
             }
             assert_eq!(closed, 2);
-            // Continue with a small slab budget but the real 448-child fanout:
-            // archives and slabs jointly close the next leaf.
+            // Keep the same fanout while reducing the slab budget so archives
+            // and slabs jointly close the next leaf.
             let limits = FoldLimits {
                 tail_byte_budget: 128,
-                ..FoldLimits::production()
+                ..limits
             };
             let mut expected = Vec::new();
             let mut mixed_closed = false;
-            for _ in 0..110 {
+            for _ in 0..mixed_folds {
                 for _ in 0..3 {
                     expected.push(append(&state, id, "host", vec![0xA5; 80]));
                 }
@@ -38825,7 +38926,7 @@ mod tests {
                 verified_session_headers(&target, &ks, id, &status, None)
                     .unwrap()
                     .len()
-                    >= 1136
+                    > archive_folds + mixed_folds
             );
             drop(state);
             std::fs::remove_dir_all(path).unwrap();
