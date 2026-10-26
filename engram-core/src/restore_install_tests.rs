@@ -118,6 +118,37 @@ fn windows_flush_sites_require_writable_handles() {
     assert!(helper.contains("cortexkit_lease::sync_dir(directory)"));
 }
 
+/// Start a Windows program with the variables it needs to run at all, and
+/// nothing else. An empty environment leaves the Windows host without a system
+/// root or a search path, so `powershell.exe` cannot load its own library and
+/// `icacls.exe` cannot be found. None of these variables is a secret.
+fn keep_windows_runtime_environment(command: &mut std::process::Command) {
+    const KEEP: [&str; 16] = [
+        "PATH",
+        "PATHEXT",
+        "SystemRoot",
+        "SystemDrive",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PSModulePath",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "PROGRAMFILES",
+    ];
+    for (name, value) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if KEEP.iter().any(|keep| name.eq_ignore_ascii_case(keep)) {
+            command.env(&*name, value);
+        }
+    }
+}
+
 // These tests exercise NTFS sharing and security descriptors, which do not
 // exist on Unix. The corresponding rollback and volume decisions also run above.
 #[cfg(windows)]
@@ -142,36 +173,7 @@ mod windows {
             command
                 .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$f=[System.IO.File]::Open($env:ENGRAM_HELD_PATH,'Open','Read','ReadWrite'); [Console]::WriteLine('ready'); [Console]::ReadLine() | Out-Null; $f.Dispose()"])
                 .env("ENGRAM_HELD_PATH", path);
-            // An empty environment, as every child process in this crate gets,
-            // leaves a Windows host without the variables it needs to start a
-            // program or load its libraries, and nothing here is secret: the
-            // path under test is the one variable this script reads.
-            for (name, value) in std::env::vars_os() {
-                let keep = {
-                    let name = name.to_string_lossy().to_ascii_uppercase();
-                    matches!(
-                        name.as_str(),
-                        "PATH"
-                            | "PATHEXT"
-                            | "SYSTEMROOT"
-                            | "SYSTEMDRIVE"
-                            | "WINDIR"
-                            | "COMSPEC"
-                            | "TEMP"
-                            | "TMP"
-                            | "USERPROFILE"
-                            | "APPDATA"
-                            | "LOCALAPPDATA"
-                            | "PROGRAMDATA"
-                            | "PSMODULEPATH"
-                            | "NUMBER_OF_PROCESSORS"
-                            | "PROCESSOR_ARCHITECTURE"
-                    )
-                };
-                if keep {
-                    command.env(name, value);
-                }
-            }
+            keep_windows_runtime_environment(&mut command);
             let mut child = command
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -372,9 +374,10 @@ mod windows {
             grant_everyone(&base);
             // Prove the access checker can grant this exact SID before testing
             // its denial on reconstructed descendants of the broad parent.
-            let grant = std::process::Command::new("icacls.exe")
-                .env_clear()
-                .arg(&base)
+            let mut command = std::process::Command::new("icacls.exe");
+            command.arg(&base);
+            keep_windows_runtime_environment(&mut command);
+            let grant = command
                 .args(["/grant", "*S-1-5-19:(OI)(CI)R"])
                 .output()
                 .unwrap();
@@ -590,13 +593,13 @@ mod windows {
             .share_mode(0)
             .open(&held)
             .unwrap();
-        let output = std::process::Command::new("cmd.exe")
-            .env_clear()
+        let mut command = std::process::Command::new("cmd.exe");
+        command
             .args(["/D", "/C", "mklink", "/J"])
             .arg(live.join("junction"))
-            .arg(&outside)
-            .output()
-            .unwrap();
+            .arg(&outside);
+        keep_windows_runtime_environment(&mut command);
+        let output = command.output().unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -654,10 +657,9 @@ mod windows {
         let plan = run.plan_entry("m").unwrap();
         let whoami =
             PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/whoami.exe");
-        let user = std::process::Command::new(whoami)
-            .env_clear()
-            .output()
-            .unwrap();
+        let mut command = std::process::Command::new(whoami);
+        keep_windows_runtime_environment(&mut command);
+        let user = command.output().unwrap();
         assert!(user.status.success());
         let user = String::from_utf8(user.stdout).unwrap();
         deny_delete(&denied, false);
@@ -665,28 +667,24 @@ mod windows {
         let (denied_path, denied_error) = crate::restore_windows::probe(&live).unwrap_err();
         assert_eq!(denied_path, denied);
         assert_eq!(denied_error.raw_os_error(), Some(5));
-        let acl_before = std::process::Command::new("icacls.exe")
-            .env_clear()
-            .arg(&denied)
-            .output()
-            .unwrap();
+        let mut command = std::process::Command::new("icacls.exe");
+        command.arg(&denied);
+        keep_windows_runtime_environment(&mut command);
+        let acl_before = command.output().unwrap();
         assert!(acl_before.status.success());
         let error = run
             .install_entry("m", &plan, &mut journal, &|_| Ok(()))
             .unwrap_err();
-        let acl_after = std::process::Command::new("icacls.exe")
-            .env_clear()
-            .arg(&denied)
-            .output()
-            .unwrap();
+        let mut command = std::process::Command::new("icacls.exe");
+        command.arg(&denied);
+        keep_windows_runtime_environment(&mut command);
+        let acl_after = command.output().unwrap();
         assert!(acl_after.status.success());
         assert_eq!(acl_after.stdout, acl_before.stdout);
-        let cleanup = std::process::Command::new("icacls.exe")
-            .env_clear()
-            .arg(&denied)
-            .args(["/remove:d", user.trim()])
-            .output()
-            .unwrap();
+        let mut command = std::process::Command::new("icacls.exe");
+        command.arg(&denied);
+        keep_windows_runtime_environment(&mut command);
+        let cleanup = command.args(["/remove:d", user.trim()]).output().unwrap();
         assert!(
             cleanup.status.success(),
             "{}",
@@ -725,10 +723,9 @@ mod windows {
         let plan = run.plan_entry("m").unwrap();
         let whoami =
             PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/whoami.exe");
-        let user = std::process::Command::new(whoami)
-            .env_clear()
-            .output()
-            .unwrap();
+        let mut command = std::process::Command::new(whoami);
+        keep_windows_runtime_environment(&mut command);
+        let user = command.output().unwrap();
         assert!(user.status.success());
         let user = String::from_utf8(user.stdout).unwrap();
         deny_delete(&parent, true);
@@ -736,12 +733,10 @@ mod windows {
         let error = run
             .install_entry("m", &plan, &mut journal, &|_| Ok(()))
             .unwrap_err();
-        let cleanup = std::process::Command::new("icacls.exe")
-            .env_clear()
-            .arg(&parent)
-            .args(["/remove:d", user.trim()])
-            .output()
-            .unwrap();
+        let mut command = std::process::Command::new("icacls.exe");
+        command.arg(&parent);
+        keep_windows_runtime_environment(&mut command);
+        let cleanup = command.args(["/remove:d", user.trim()]).output().unwrap();
         assert!(
             cleanup.status.success(),
             "{}",
@@ -865,12 +860,10 @@ mod windows {
             if Path::new(&format!("{letter}\\")).exists() {
                 continue;
             }
-            let status = std::process::Command::new("subst.exe")
-                .env_clear()
-                .args([letter])
-                .arg(&base)
-                .status()
-                .unwrap();
+            let mut command = std::process::Command::new("subst.exe");
+            command.args([letter]).arg(&base);
+            keep_windows_runtime_environment(&mut command);
+            let status = command.status().unwrap();
             if status.success() {
                 drive = Some(letter);
                 break;
@@ -880,12 +873,10 @@ mod windows {
         struct Unmap(&'static str);
         impl Drop for Unmap {
             fn drop(&mut self) {
-                assert!(std::process::Command::new("subst.exe")
-                    .env_clear()
-                    .args([self.0, "/D"])
-                    .status()
-                    .unwrap()
-                    .success());
+                let mut command = std::process::Command::new("subst.exe");
+                command.args([self.0, "/D"]);
+                keep_windows_runtime_environment(&mut command);
+                assert!(command.status().unwrap().success());
             }
         }
         let unmap = Unmap(drive);

@@ -406,13 +406,43 @@ pub(crate) mod windows_tests {
             .fold(base.to_path_buf(), |path, component| path.join(component))
     }
 
+    /// Start a Windows program with the variables it needs to run at all, and
+    /// nothing else. An empty environment leaves the Windows host without a
+    /// system root or a search path, so `powershell` cannot load its own
+    /// library and `icacls` cannot be found. None of these variables is a
+    /// secret; the path under test is passed to the program separately.
+    pub(crate) fn keep_windows_runtime_environment(command: &mut std::process::Command) {
+        const KEEP: [&str; 16] = [
+            "PATH",
+            "PATHEXT",
+            "SystemRoot",
+            "SystemDrive",
+            "WINDIR",
+            "COMSPEC",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "PROGRAMDATA",
+            "PSModulePath",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "PROGRAMFILES",
+        ];
+        for (name, value) in std::env::vars_os() {
+            let name = name.to_string_lossy();
+            if KEEP.iter().any(|keep| name.eq_ignore_ascii_case(keep)) {
+                command.env(&*name, value);
+            }
+        }
+    }
+
     fn icacls(path: &Path, grant: &str) {
-        let output = std::process::Command::new("icacls")
-            .env_clear()
-            .arg(path)
-            .args(["/grant", grant])
-            .output()
-            .unwrap();
+        let mut command = std::process::Command::new("icacls");
+        command.arg(path);
+        keep_windows_runtime_environment(&mut command);
+        let output = command.args(["/grant", grant]).output().unwrap();
         assert!(
             output.status.success(),
             "icacls {} /grant {grant}: {}",
@@ -437,12 +467,10 @@ pub(crate) mod windows_tests {
     /// into an explicit Everyone entry instead.
     pub(crate) fn set_null_dacl(path: &Path) {
         const SCRIPT: &str = r#"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class EngramNullDacl { [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] public static extern uint SetNamedSecurityInfoW(string name, int type, int information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl); }'; exit [EngramNullDacl]::SetNamedSecurityInfoW($env:ENGRAM_NULL_DACL_PATH, 1, 0x80000004, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)"#;
-        let output = std::process::Command::new("powershell")
-            .env_clear()
-            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-            .env("ENGRAM_NULL_DACL_PATH", path)
-            .output()
-            .unwrap();
+        let mut command = std::process::Command::new("powershell");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
+        keep_windows_runtime_environment(&mut command);
+        let output = command.env("ENGRAM_NULL_DACL_PATH", path).output().unwrap();
         assert!(
             output.status.success(),
             "set a null DACL on {}: {:?} {}",
@@ -454,13 +482,10 @@ pub(crate) mod windows_tests {
 
     /// Create a directory junction; unlike a symlink it needs no privilege.
     pub(crate) fn junction(link: &Path, target: &Path) {
-        let output = std::process::Command::new("cmd")
-            .env_clear()
-            .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .output()
-            .unwrap();
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "mklink", "/J"]);
+        keep_windows_runtime_environment(&mut command);
+        let output = command.arg(link).arg(target).output().unwrap();
         assert!(
             output.status.success(),
             "mklink /J {}: {}",
