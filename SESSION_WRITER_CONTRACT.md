@@ -470,11 +470,24 @@ block (fewer than 64 bytes). For an untrimmed stream, `floor` is `0` and
 An importer must read pages contiguously from `floor` to `streamEnd`, using the
 same `cutId` and each reply's `endOffset` as the next `fromOffset`. Check the
 page offsets and decoded byte lengths, and keep `streamEnd`, `digest`, `floor`
-and `midstate` consistent across pages; if the floor changes, restart verification
-from the new floor rather than skipping bytes. Resume SHA-256 from `midstate`
+and `midstate` consistent across pages. Resume SHA-256 from `midstate`
 with an already-hashed byte count of `floor`, feed the decoded bytes in order,
 and finalize at `streamEnd`. Compare the resulting digest with `digest` before
 accepting the stream, including when `floor == streamEnd` and no bytes remain.
+
+While the cut remains unreleased, its reservation makes trim on the container
+refuse `trim_cut_reserved`, so trim cannot commit a higher floor during the
+import. A newly committed higher floor therefore means the cut was released.
+A reader can also observe an already committed floor when authenticated cloud
+state supersedes a stale local mirror; that change does not imply a new trim.
+If a successful page reports a changed `floor`, discard all buffered pages and
+the in-progress hash. Read again from the new `floor` using its new `midstate`
+and an already-hashed byte count of that floor, then read contiguous pages
+through `streamEnd` and verify again. Keep the same `cutId`, `digest` and
+`streamEnd`: the latter two remain fixed for that cut. If a cut-bound read
+instead refuses `below_floor`, stop the import: the requested cut bytes are
+below the retained floor and are no longer available through the door, even if
+a device still physically holds old WAL records.
 
 For a cut, the local WAL is used only when the per-record index's SHA-256 at
 the exact cut end equals the manifest digest. Otherwise the read verifies the
@@ -493,8 +506,11 @@ With retention enabled, every read below its stream's committed floor refuses
 mirror; cloud reads take floor, midstate and replay from one authenticated
 commit snapshot, never a possibly missing or stale local mirror. Cut-bound
 SHA-256 prefix verification resumes from that state at the floor, so the digest
-remains over the original `[0, cut end)`, not just the retained suffix. Both the local loop
-and cloud/local stitch skip absent local WAL seqs as "not held locally".
+remains over the original `[0, cut end)`, not just the retained suffix. Missing
+local WAL sequences contribute no bytes and do not themselves cause an error.
+Reads use held local bytes where present and the cloud prefix otherwise,
+subject to the cut-verification rules above: a cut read never adds an unverified
+local suffix to verified cloud bytes.
 
 Door `session.checkpoint {sessionRef, start, end}` and `session.trim
 {sessionRef, floor}` are participant opt-ins on the caller's principal-named
@@ -538,9 +554,9 @@ carried in the protocol error's `detail` object.
 | `lease_held_elsewhere` | `session.admit` | Another device holds an unexpired lease; stop this writer and use the holder or arrange a handoff. | Stop |
 | `lease_not_writable` | `session.admit` | The local lease is in a non-writable terminal or handoff state; stop this writer and recover on the rightful holder. | Stop |
 | `container_handed_off` | `session.admit` | This device handed off the container; stop this writer and continue on the receiver. | Stop |
-| `cut_pending_handoff` | `session.admit` | A published cut fences admission while awaiting handoff; stop this writer, though abandoning the move clears the fence. | Stop |
+| `cut_pending_handoff` | `session.admit` | A cut fences admission while awaiting handoff; stop this writer. Before handoff starts, the device holding the local cut record can abandon the handoff with `cut.abort` and clear the fence. | Stop |
 | `offset_out_of_range` | `session.read` | The read starts past the stream or cut end; resend at or below `detail.streamEnd`. | Stop |
-| `below_floor` | `session.read` | The read starts below the committed trim floor; restart at `detail.floor` using its authenticated midstate. | Stop |
+| `below_floor` | `session.read` | The read starts below the committed trim floor; stop a cut-bound import because the requested bytes are no longer available through the door. For an unbound read, restart at `detail.floor` using its authenticated midstate. | Stop |
 | `cut_not_published` | `session.read` | The local cut is pending, aborted or failed; use a cut with a published, verified cloud manifest. | Stop |
 | `not_found` | `session.read` | The cut has no cloud manifest; stop this import and obtain a published cut. | Stop |
 | `verify_failed` | `session.read` | The cut manifest fails authentication, historical roster or cutId binding checks; do not import it. | Stop |
@@ -564,13 +580,13 @@ carried in the protocol error's `detail` object.
 | `checkpoint_invalid_offsets` | `session.checkpoint` | `start` is not a record start or `end` not a record end of the caller's stream, `start >= end`, `end` is above the durable end, or `start` is below the committed floor. | Stop |
 | `checkpoint_unindexed` | `session.checkpoint` | No record index row (or signed floor) ends exactly at a nonzero `start`, so the SHA-256 state there is unknown; declare a later checkpoint. | Stop |
 | `trim_checkpoint_unknown` | `session.trim` | `floor` is not the `start` of a checkpoint declared on this device; declare it with session.checkpoint first (declarations do not move with the session). | Stop |
-| `trim_cut_reserved` | `session.trim` | An unreleased cut names this container, whatever its end offset; clears once the mover releases it with cut.release. | Retry |
+| `trim_cut_reserved` | `session.trim` | An unreleased cut names this container, whatever its end offset; clears once the device holding the cut releases it with `cut.release`. | Retry |
 | `trim_checkpoint_uncovered` | `session.trim` | The checkpoint's `end` is above `cloudOffset`; clears once session.cover reports a `cloudOffset` at or above it. | Retry |
-| `cut_pending_handoff` | `session.trim` | A published cut of this container awaits handoff; clears if the move is abandoned. | Retry |
+| `cut_pending_handoff` | `session.trim` | A cut of this container awaits handoff; before handoff starts, the device holding the local cut record can abandon the handoff with `cut.abort` and clear the fence. | Retry |
 | `container_handed_off` | `session.trim` | This device handed the container to another device; trim on the new holder. | Stop |
-| `lease_not_active` | `session.trim`, `cut.release` | This device does not hold the session's lease as Active (for cut.release: the confirmed commit lists the cut and this device holds no row for it); clears once the lease is reacquired, or call the current holder. | Retry |
+| `lease_not_active` | `session.trim`, `cut.release` | `session.trim`: This device's lease for the container is not Active; retry once it becomes Active or call the current lease holder. `cut.release`: A confirmed container commit lists the cut, but this device has no Active lease for any such container, no local cut record and no recorded `cut.release` outcome; reacquire an Active lease or call a device holding the Active lease or the local cut record. | Retry |
 | `trim_unavailable_legacy` | `session.trim` | The confirmed head does not carry this stream in a retention-aware commit; can clear after a later fold, but a session whose history predates the record index stays untrimmable. | Retry |
-| `cut_release_unknown` | `cut.release` | This device neither holds the Active lease of a container whose confirmed commit lists the cut, nor a row for it, nor a stored release of it. | Stop |
+| `cut_release_unknown` | `cut.release` | This device has no local cut record, no recorded `cut.release` outcome and no locally confirmed container commit listing the cut; call a device holding the local cut record or the Active lease of a container whose confirmed commit lists the cut. | Stop |
 
 ### Per-record index
 

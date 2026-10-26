@@ -153,7 +153,7 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_pending_handoff",
         methods: &[ADMIT],
-        meaning: "A published cut fences admission while awaiting handoff; stop this writer, though abandoning the move clears the fence.",
+        meaning: "A cut fences admission while awaiting handoff; stop this writer. Before handoff starts, the device holding the local cut record can abandon the handoff with `cut.abort` and clear the fence.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -165,7 +165,7 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "below_floor",
         methods: &[READ],
-        meaning: "The read starts below the committed trim floor; restart at `detail.floor` using its authenticated midstate.",
+        meaning: "The read starts below the committed trim floor; stop a cut-bound import because the requested bytes are no longer available through the door. For an unbound read, restart at `detail.floor` using its authenticated midstate.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -279,7 +279,7 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
         code: "trim_cut_reserved",
         methods: &[TRIM],
         meaning: "An unreleased cut names this container, whatever its end offset; clears \
-                  once the mover releases it with cut.release.",
+                  once the device holding the cut releases it with `cut.release`.",
         next: RefusalNext::Retry,
     },
     RetentionRefusal {
@@ -292,8 +292,8 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_pending_handoff",
         methods: &[TRIM],
-        meaning: "A published cut of this container awaits handoff; clears if the move is \
-                  abandoned.",
+        meaning: "A cut of this container awaits handoff; before handoff starts, the device \
+                  holding the local cut record can abandon the handoff with `cut.abort` and clear the fence.",
         next: RefusalNext::Retry,
     },
     RetentionRefusal {
@@ -305,9 +305,12 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "lease_not_active",
         methods: &[TRIM, RELEASE],
-        meaning: "This device does not hold the session's lease as Active (for cut.release: \
-                  the confirmed commit lists the cut and this device holds no row for it); \
-                  clears once the lease is reacquired, or call the current holder.",
+        meaning: "`session.trim`: This device's lease for the container is not Active; retry \
+                  once it becomes Active or call the current lease holder. `cut.release`: A \
+                  confirmed container commit lists the cut, but this device has no Active \
+                  lease for any such container, no local cut record and no recorded \
+                  `cut.release` outcome; reacquire an Active lease or call a device holding \
+                  the Active lease or the local cut record.",
         next: RefusalNext::Retry,
     },
     RetentionRefusal {
@@ -321,8 +324,10 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_release_unknown",
         methods: &[RELEASE],
-        meaning: "This device neither holds the Active lease of a container whose confirmed \
-                  commit lists the cut, nor a row for it, nor a stored release of it.",
+        meaning: "This device has no local cut record, no recorded `cut.release` outcome \
+                  and no locally confirmed container commit listing the cut; call a device \
+                  holding the local cut record or the Active lease of a container whose \
+                  confirmed commit lists the cut.",
         next: RefusalNext::Stop,
     },
 ];
@@ -760,8 +765,8 @@ fn stream_error(method: &str, error: Value) -> Value {
 }
 
 /// A cloud reply's validation or authorization failure is not a bad door
-/// request. Only the cut's publication, presence and authentication refusals
-/// retain their own codes; other cloud failures are retryable unavailability.
+/// request. Keep `cut_not_published`, `not_found`, `verify_failed` and
+/// `unavailable`; every other cloud failure becomes `unavailable`.
 fn cut_read_error(error: Value) -> Value {
     match error["error"].as_str() {
         Some("cut_not_published" | "not_found" | "verify_failed" | "unavailable") => error,
