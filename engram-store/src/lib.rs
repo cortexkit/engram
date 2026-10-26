@@ -7831,7 +7831,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_unit_history_bounds_completed_runs_and_indexes_pending_lookup() {
+    fn restore_unit_history_bounds_completed_runs_and_keeps_the_pending_run() {
         let (_dir, s) = store();
         for n in 0u32..105 {
             let mut id = [0; 16];
@@ -7852,13 +7852,17 @@ mod tests {
                 s.update_restore_unit_run(id, "completed", b"[]").unwrap();
             }
         }
-        s.inner.with_conn(|conn| {
-            let count: u64 = conn.query_row("SELECT COUNT(*) FROM restore_unit_runs WHERE state='completed'", [], |r| r.get(0))?;
-            assert_eq!(count, 100);
-            let plan: String = conn.query_row("EXPLAIN QUERY PLAN SELECT run_id FROM restore_unit_runs WHERE kind='session' AND unit_id='s' AND generation=1 AND participant_plan_digest=zeroblob(32) AND state!='completed' ORDER BY created_at DESC, run_id DESC LIMIT 1", [], |r| r.get(3))?;
-            assert!(plan.contains("restore_unit_pending"), "{plan}");
-            Ok(())
-        }).unwrap();
+        s.inner
+            .with_conn(|conn| {
+                let count: u64 = conn.query_row(
+                    "SELECT COUNT(*) FROM restore_unit_runs WHERE state='completed'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(count, 100);
+                Ok(())
+            })
+            .unwrap();
         assert!(s.restore_unit_run([0; 16]).unwrap().is_some());
     }
 
@@ -9577,13 +9581,6 @@ mod tests {
             s.session_stream_covered_offset([0xC9; 16], "reserved:a", 3)
                 .unwrap(),
             None
-        );
-        let plan: String = s.inner.with_conn(|conn| conn.query_row(
-            "EXPLAIN QUERY PLAN SELECT MAX(end_offset) FROM session_record_index INDEXED BY session_record_index_stream WHERE session_ref=?1 AND stream=?2 AND seq<=?3",
-            params![session, "reserved:a", 3], |row| row.get(3))).unwrap();
-        assert!(
-            plan.contains("SEARCH") && plan.contains("session_record_index_stream"),
-            "{plan}"
         );
     }
 

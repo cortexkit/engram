@@ -45,6 +45,8 @@ fn hostile_home_config_is_not_read_by_module_unit_tests() {
             "--exact",
             "test_support::hostile_home_config_is_not_read_by_module_unit_tests",
             "--nocapture",
+            "--color",
+            "never",
         ])
         .env("HOME", &root)
         .env("ENGRAM_TEST_HOSTILE_HOME_CHILD", "1")
@@ -56,5 +58,13 @@ fn hostile_home_config_is_not_read_by_module_unit_tests() {
         "hostile-HOME child failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    // A successful libtest exit can also mean the exact filter selected
+    // nothing, so require the summary line of exactly one passing test.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")),
+        "hostile-HOME child did not execute exactly one passing test: {stdout}"
+    );
 }
