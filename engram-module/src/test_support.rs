@@ -134,3 +134,61 @@ pub(crate) fn run_as_ckdev_test() -> bool {
     );
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The config filter the module ships, driven with fixed environment
+    /// lookups so the case reads the same on every OS. A hostile HOME, or
+    /// APPDATA on Windows, must not become the config location.
+    #[test]
+    fn hostile_home_or_app_data_does_not_resolve_to_operator_config() {
+        let home = PathBuf::from("/home/operator");
+        let app_data = PathBuf::from("/app-data/roaming");
+        let profile = PathBuf::from("/users/operator");
+        let env = |pairs: Vec<(&'static str, &'static str)>| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| std::ffi::OsString::from(*value))
+            }
+        };
+        // Nothing else names a config location, so it falls through the OS
+        // defaults: HOME/.config on Unix, APPDATA on Windows.
+        let hostile = vec![
+            ("HOME", "/home/operator"),
+            ("APPDATA", "/app-data/roaming"),
+            ("USERPROFILE", "/users/operator"),
+        ];
+        let expected = if cfg!(windows) {
+            app_data.clone()
+        } else {
+            home.join(".config")
+        };
+        assert_eq!(
+            crate::config::config_home_from(&env(hostile.clone()), cfg!(windows)),
+            Some(expected.clone())
+        );
+        // An explicitly set XDG config home wins on every OS.
+        let mut explicit = hostile.clone();
+        explicit.push(("XDG_CONFIG_HOME", "/app-data/roaming"));
+        assert_eq!(
+            crate::config::config_home_from(&env(explicit), cfg!(windows)),
+            Some(app_data)
+        );
+        // An empty variable counts as unset.
+        let mut blank = hostile;
+        blank.push(("XDG_CONFIG_HOME", ""));
+        assert_eq!(
+            crate::config::config_home_from(&env(blank), cfg!(windows)),
+            Some(expected)
+        );
+        // An environment that names nothing has no config location at all.
+        assert_eq!(
+            crate::config::config_home_from(&env(Vec::new()), cfg!(windows)),
+            None
+        );
+    }
+}
