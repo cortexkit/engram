@@ -639,6 +639,29 @@ mod windows {
     }
 
     #[test]
+    fn private_verification_refuses_unprotected_user_only_dacl() {
+        let base = tempdir("private-unprotected-verification");
+        let parent = base.join("private-parent");
+        crate::private_fs::create_dir_all(&parent).unwrap();
+        let child = parent.join("child");
+        crate::private_fs::create_dir_all(&child).unwrap();
+        crate::private_fs::verify_private(&child).unwrap();
+        crate::private_fs::reset_to_inherited(&child, false).unwrap();
+        let acl = read_acl(&child);
+        assert!(!acl.protected);
+        assert!(!acl.aces.is_empty());
+        assert!(acl
+            .aces
+            .iter()
+            .all(|ace| ace.sid == cortexkit_lease::test_support::current_user_sid()));
+        assert!(
+            crate::private_fs::verify_private(&child).is_err(),
+            "an unprotected DACL is not an owner-only container guarantee"
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn subst_volume_identity_is_missing_and_backup_placement_falls_back() {
         let base = tempdir("subst-volume");
         let identity = crate::restore_windows::volume_name(&base)
