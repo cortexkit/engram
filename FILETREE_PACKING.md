@@ -94,18 +94,17 @@ Pre-release: a clean switch, no dual path. The first capture after the change pa
 
 - Publish and restore byte-exact a tree of small, medium, large and empty files, in both temperature classes. The closure object count drops as predicted.
 - A publish whose head has a page-db entry and a packed filetree entry does not panic and restores both (guards the three-way routing).
-- Mutation: route `journal_to_entries` on `is_db` again; the restore must fail.
 - A second capture with a few files changed reuses every unchanged member and packs only changed and new files; each changed file lands in a hot pack.
-- Reuse scoping. Each case is a named test, with a mutation that drops its filter:
+- Reuse scoping. Each case is a named test:
   - a byte-identical file in another entry is not bound to this entry's pack;
   - a pack selected for repack is not reused;
   - a row whose `len != raw_len` or whose pack is not in the parent head is not inserted.
-- Repack: churn until packs exceed 2C; the capture repacks under-half packs, restores byte-exact, and the count converges. Mutation: disable the rule; the count grows.
+- Repack: churn until packs exceed 2C; the capture repacks under-half packs, restores byte-exact, and the count converges.
 - Escalation: a filetree entry pressed by a lowered generation limit consolidates within its share and restores. A fleet whose minima cannot fit is refused before staging.
-- Verify detects an in-bounds wrong member range in a valid pack. Mutation: drop the member digest check; the test reddens.
+- Verify detects an in-bounds wrong member range in a valid pack.
 - A restore of a large packed tree fetches each pack once.
 - The pack count stays within `C` (per-class sum) after full consolidation, including a capture with both classes non-empty.
-- A refused pinned pack is evicted from the member rows and its files are re-packed on the re-plan. Mutation: skip the member-row purge; the re-plan re-pins the refused pack and the test reddens.
+- A refused pinned pack is evicted from the member rows and its files are re-packed on the re-plan.
 - A file appended between the passes is captured with its pass-2 bytes and restores byte-exact. A file that grew past `PACK_MEMBER_MAX` between the passes is chunked. A file deleted between the passes is left out without failing the capture.
 
 ## Open questions
@@ -117,7 +116,7 @@ Open after round 2, for the implementation to check:
 
 ## Draft 1 review findings addressed
 
-- Blocker: `journal_to_entries` routes on `is_db`, so a pack member would publish as a Whole ref and never restore. It now routes on the reference's slice, with a restore test and a mutation.
+- Blocker: `journal_to_entries` routes on `is_db`, so a pack member would publish as a Whole ref and never restore. It now routes on the reference's slice, with a restore regression test.
 - The dedup-map slice row carries a page-db-only write-path invariant and a global, first-writer-wins keyspace. Member rows now use a separate namespace, entry-scoped, vouched at warm time against the parent head, and exclude packs selected for repack.
 - Self-contradiction: accepting whole rows would pack nothing. Small files now ignore whole rows.
 - `C = ceil(live / PACK_TARGET)` was a lower bound the non-spanning packer cannot reach. It is now close-at-target packing with `C = floor(S / PACK_TARGET) + 1` over all post-capture small-file bytes.

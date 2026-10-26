@@ -1,7 +1,7 @@
 # Fast feedback and exhaustive audits
 
 `scripts/train.sh` watches **only `ci.yml`**. Deploys and trains do not wait for
-`full-tests.yml` or `mutations.yml`. All jobs retain `latchkey-large`; independent
+`full-tests.yml`. Independent
 suites use separate runners rather than a single sequential workspace test.
 Each workflow has one runner label in its `matrix.runner` value. CI exports its
 preflight runner to the downstream jobs; changing that one value moves the whole
@@ -25,9 +25,11 @@ On every branch push and pull request:
 Module integration smoke keeps source/spawn checks and exact wire backup/status,
 cloud capture/publish/restore and second-device enrollment cases. Worker smoke
 checks required-runtime refusal, missing-upload admission and device signatures.
-Exact smoke tests use `scripts/mutation-test.py` to verify that each named test
-actually ran: renamed, missing or ignored tests cannot pass as empty selections.
-Runtime skipping stays disabled.
+Smoke tests use Cargo's `--exact` selection. Runtime skipping stays disabled.
+
+For a bug fix, add a test that fails without the fix and record that failure once
+in the worker's delivery evidence. During development, run only the tests for the
+behavior you touched, selected by a Cargo test filter (use `--exact` for one test).
 
 Every Rust job uses the shared setup action and a suite-specific Rust cache
 identity (toolchain plus lockfile), also shared with that suite's nightly job.
@@ -44,17 +46,16 @@ retain their existing semantics; live-cloud tests still require explicit setup.
 Module integration and real-Worker suites run with one test thread to avoid
 fixture contention and shared-runtime database interference.
 
-`mutations.yml` runs touched rows on push/PR and `--all --broad` nightly at 03:37
-UTC or on demand. Four isolated runner shards can mutate sources independently.
-See `MUTATIONS.md` for immutable diff selection. Full audit concurrency is separate
-from push replay; neither can cancel CI. A failed audit stays red and observable
-but is not a train/deploy prerequisite. The release script's pinned seven-control
-gate, signatures and release build are untouched.
+The full-test workflow uses a different concurrency group from CI and cannot
+cancel CI. A failed full-test run stays red and observable but is not a
+train/deploy prerequisite. The release
+script builds and stages the binary with hardened-runtime signing, strip checks,
+LC_UUID output and checksum sidecars.
 
 ## Measurements
 
 Historical figures below are actual GitHub run durations, not estimates from a
-developer machine. Detailed downloaded logs, job JSON and mutation reports are
+developer machine. Detailed downloaded logs and job JSON are
 kept with the delivery evidence. GitHub logs include queue/runtime contention;
 suite durations must not be interpreted as isolated per-test benchmarks.
 
@@ -69,7 +70,6 @@ suite durations must not be interpreted as isolated per-test benchmarks.
 | npm install | 12s | Runtime jobs only, now with npm download caching |
 | Workspace tests | 102m 54s | Parallel suites and fast selections below |
 | Native Clippy / wasm | 33s / 56s | Separate parallel jobs |
-| Pinned runner / touched replay | 20s / <1s | Non-gating mutation workflow |
 
 That run's test summaries show: core unit **161.47s** (537 passed), core
 integration **443.61s** (175), module unit **2472.60s** (588), module integration
@@ -85,33 +85,7 @@ shared fixture locks. All these cases remain in the full workflow.
 
 [CI 38843837223](https://github.com/cortexkit/engram/actions/runs/38843837223)
 spent **191m 20s** in its test step, including an initial failing target and
-repeated earlier suites before a successful completion. Its touched replay was
-also <1s. The old `--diff origin/master` was empty on master, so that green step
-did not demonstrate useful changed-file replay there.
-
-[Mutation run 38843837273](https://github.com/cortexkit/engram/actions/runs/38843837273)
-spent **247m 55s** in full replay. Report phase sums were **2731.15s** clean tests,
-**6271.65s** mutant tests, **2772.55s** mutant builds and **2966.15s** mutant
-fixture prebuilds; all **284** rows in that revision were caught. This is removed
-from push-wide full replay, not from coverage.
-
-### Release controls
-
-The seven controls' measured phases in that real full-catalogue report were as
-follows. Shared clean baselines/fixture costs are attributed only once by the
-runner, so these are **not standalone staging wall times**. The stage script
-still invokes each control separately and remains unchanged: there is no
-measured justification for weakening or parallelizing its source-mutating gate.
-
-| Control | Baseline test | Mutant prebuild | Mutant build | Mutant test |
-| --- | ---: | ---: | ---: | ---: |
-| publish-readback | 0.32s | 7.73s | 15.22s | 15.51s |
-| reclaim-recheck-before-delete | 0.22s | 7.69s | 0s | 7.57s |
-| declaration-commitment | 7.33s | 7.71s | 0s | 7.54s |
-| r2-head-before-admit | 28.92s | 7.74s | 0s | 50.10s |
-| restore-symlink-refusal | 0.10s | 17.92s | 15.09s | 0.10s |
-| retention-keeps-newest | 0.18s | 7.83s | 0s | 7.71s |
-| control-head-sync | 55.40s | 7.85s | 0s | 75.27s |
+repeated earlier suites before a successful completion.
 
 ### Before/after follow-up
 

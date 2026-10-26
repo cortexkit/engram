@@ -20,7 +20,7 @@
 //! manifest entries plus a resolver for slab bytes -- publish-path scaffolding --
 //! and the in-repo test
 //! `page_db_second_capture_keeps_page_dedup_and_packs_churn_into_slabs` already
-//! covers it and is mutation-proved. Page-sweep stability on a live database is
+//! covers it. Page-sweep stability on a live database is
 //! the thing no test can reach.
 //!
 //! Usage:

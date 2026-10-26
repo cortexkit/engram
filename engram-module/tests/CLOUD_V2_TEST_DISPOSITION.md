@@ -48,7 +48,7 @@ This table is the PR-body source of truth for every test removed from the pre-v2
 | `generation_144_operator_backfill_records_the_three_attested_values` | a — v1-only machinery | deleted with its production path |
 | `historical_authorization_does_not_soften_wrong_manifest_commit_hash` | c — property survives; SimCloud removed | `cloud_v2::enroll_capture_publish_incremental_reuse_and_restore_from_real_worker` plus named local durability/classification coverage |
 | `historical_registration_batches_by_serialized_body_bytes_not_entry_count` | a — v1-only machinery | deleted with its production path |
-| `interrupted_open_reservation_resumes_without_retransferring_confirmed_objects` | c — property survives; sidecar removed | publish-resume mutation proof #4 plus `v2_publication_resume_rows_are_exact_and_migration_drops_client_gc_state` |
+| `interrupted_open_reservation_resumes_without_retransferring_confirmed_objects` | c — property survives; sidecar removed | `cloud_v2::resumed_publish_sends_no_object_from_batches_an_earlier_run_confirmed`, `cloud_v2::publish_interrupted_inside_a_batch_reuploads_that_whole_batch`, and `v2_publication_resume_rows_are_exact_and_migration_drops_client_gc_state` |
 | `inventory_integrity_refusal_discards_completed_migration_inventory` | c — property survives; SimCloud removed | `cloud_v2::enroll_capture_publish_incremental_reuse_and_restore_from_real_worker` plus named local durability/classification coverage |
 | `journal_object_binding_refusal_names_object_sequence_and_reason` | a — v1-only machinery | deleted with its production path |
 | `landed_record_step_forward_refuses_other_409s_and_probe_exhaustion` | a — v1-only machinery | deleted with its production path |

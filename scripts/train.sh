@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Only the fast ci.yml workflow gates a landing. Full tests and mutation replay
-# run independently; neither delays a train or a deploy. Set the workflow before
+# Only the fast ci.yml workflow gates a landing. Full tests run independently
+# and do not delay a train or a deploy. Set the workflow before
 # train-push.sh starts so its precondition probe and watcher use the same gate.
 #
 # The layout check runs here too, so a force-added internal file under

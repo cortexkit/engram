@@ -462,8 +462,7 @@ guard, the WholeDb differential oracle, slab sealing and `validate_slab`.
 4. Moved content: pages whose content moved to another index are reused by
    digest, not re-uploaded (zero new slabs for a pure move); the digest index
    is rebuilt per capture (a stale index from a previous head is never
-   consulted — mutation: persist it, and a moved-then-retired slab must be
-   caught by the closure assertion).
+   consulted, and a moved-then-retired slab is caught by the closure assertion).
 5. Cache rebuild from map objects alone: with every slab in staging deleted,
    the cache rebuild succeeds and the next capture is incremental (no fetch
    phase). Cache key: the same `seq` under two different tips must not hit.
@@ -476,9 +475,8 @@ guard, the WholeDb differential oracle, slab sealing and `validate_slab`.
    capture with no map sealed.
 7. Closure completeness is a CLIENT property with two controls:
    `assert_map_closure_declared` on the roster bytes about to be signed
-   (mutation: omit one slab from the declaration and the assertion, not the
-   gateway, refuses), and the post-commit self-audit (mutation: bypass the
-   pre-sign assertion, publish the inconsistent declaration against
+   (an omitted slab is refused by the assertion, not the gateway), and the
+   post-commit self-audit (publish an inconsistent declaration against
    `MemRows`, and the audit must fail loudly in the same tick — the arm that
    proves a buggy client is caught at publish, not at restore). A third arm
    runs the corrective: the landed generation reads `closure_incomplete`,
@@ -501,11 +499,9 @@ guard, the WholeDb differential oracle, slab sealing and `validate_slab`.
    captures; a cap-escalation arm where the projection would exceed 65,536
    and the capture still proceeds; no
    row of any new map names a selected slab; restore equals the snapshot
-   image byte-exact. Mutations: stop selecting one kill short of the predicate and watch
-   the drain stall; let the digest index include selected slabs and watch the
-   no-row-names-a-selected-slab assertion fail; source a repack page from
-   the live file after the transaction under a concurrent writer and watch
-   the step-4 check refuse.
+   image byte-exact. Regression tests cover drain progress, exclusion of selected
+   slabs from the digest index, and step-4 refusal of a repack page sourced from
+   the live file after the transaction under a concurrent writer.
 
 ## 7. Decisions on draft 1's open questions (panel recommendations adopted)
 
@@ -560,7 +556,7 @@ Draft 3 panel (ct_…63ce6dc9c958, five seats) and folds:
 | The digest index could reuse into a slab selected for killing, voiding the kill count | §3: index built from the map MINUS selected slabs; in-memory assertion that no new row names a selected slab |
 | Self-audit's corrective was overstated: the abandoned id is poisoned, the live file has advanced, staging is the only source; no crash window between LANDED and audit | §3: durable `audit_pending`, corrective = re-seal from staging under a fresh id in a new generation, landed generation marked `closure_incomplete`; staging retention ends at audit pass |
 | Step 4 listed the self-audit as a byte reader (it reads maps only) and missed that capture Reuse never reads bytes | §2 step 4: reader set corrected; `backup.verify` page sampling named as the detection path; verify-before-write stated as a requirement |
-| Test 2 compared against the live file (flaky unless quiesced), had no step-4 mutation, no LANDED→audit crash arm, no closure-count assertion | §6: snapshot-image baseline, arm (d), test 6 for step 4, closure count asserted |
+| Test 2 compared against the live file (flaky unless quiesced), had no step-4 regression test, no LANDED→audit crash arm, no closure-count assertion | §6: snapshot-image baseline, arm (d), test 6 for step 4, closure count asserted |
 
 Draft 4 panel (ct_…6113a15308a0, four seats; "no design-invalidating blockers remain") and folds:
 

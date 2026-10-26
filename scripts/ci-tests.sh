@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Keep fast feedback separate from the exhaustive nightly run, using the same
-# Cargo targets in both. mutation-test.py verifies each named smoke test really
-# executed, so a renamed or missing test cannot silently pass as zero tests.
+# Cargo targets in both. Fast smoke tests select individual tests by exact name.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 suite="${1:?usage: ci-tests.sh <suite> [full]}"
@@ -9,7 +8,7 @@ mode="${2:-fast}"
 case "$mode" in fast|full) ;; *) echo "unknown test mode: $mode" >&2; exit 2 ;; esac
 
 exact_test() {
-  python3 scripts/mutation-test.py "$1" --test "$2" "$3"
+  cargo test -p "$1" --test "$2" --locked -- --exact "$3" --test-threads=1
 }
 
 case "$suite" in

@@ -611,7 +611,7 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
             );
         }
 
-        // Mutation control: if a caller erroneously read the newest map in staging (the abandoned attempt)
+        // If a caller erroneously read the newest map in staging (the abandoned attempt)
         // instead of the published head, its closure would contain abandoned slabs.
         let abandoned_mat = materialize_page_map(&failed_capture.map_tip, &fetch_map).unwrap();
         let mut abandoned_named_slabs = HashSet::new();
@@ -625,7 +625,7 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
             .any(|s| abandoned_slab_ids.contains(s));
         assert!(
             contains_abandoned,
-            "mutation reading newest map from staging must name abandoned slabs"
+            "reading newest map from staging must name abandoned slabs"
         );
     }
 

@@ -1892,7 +1892,7 @@ mod tests {
         }
     }
 
-    /// The fixture the deliberate breaks share: an excluded table with an
+    /// The corruption tests share an excluded table with an
     /// index, big enough that freeing it touches many pages.
     fn break_fixture(dir: &Path) -> (PathBuf, Connection, Vec<ExcludedTree>) {
         let (source, writer) = fixture(

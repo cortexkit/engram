@@ -587,8 +587,8 @@ mod implemented_tests {
              and is then skipped at capture"
         );
 
-        // Named individually so a future wiring change reddens the
-        // mechanism it actually implemented rather than a count.
+        // Check each mechanism separately so a wiring regression identifies
+        // the affected mechanism rather than only changing a count.
         assert!(CaptureMechanism::WholeDb.is_implemented());
         assert!(CaptureMechanism::PageDb.is_implemented());
         assert!(CaptureMechanism::Filetree.is_implemented());

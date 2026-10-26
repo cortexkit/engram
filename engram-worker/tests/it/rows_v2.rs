@@ -278,7 +278,7 @@ fn test_residual_live_rows_written_and_dropped_reports_zero() {
     );
 }
 
-// --- 6. C9 Cargo Mutants Substitute Guards ---
+// --- Row-counter regression tests ---
 
 #[test]
 fn ceiling_constant_tamper_fails() {
@@ -292,7 +292,7 @@ fn ceiling_constant_tamper_fails() {
     // Tampered ceiling constant fails assertion
     let tampered_ceiling: u64 = 501;
     let fails = tampered_ceiling > 500;
-    assert!(fails, "mutated ceiling constant must fail guard check");
+    assert!(fails, "tampered ceiling constant must fail guard check");
 }
 
 #[test]
@@ -311,7 +311,7 @@ fn missing_row_read_increment_fails() {
     assert_ne!(
         counting.counters().rows_read.load(Ordering::SeqCst),
         unincremented_rows_read,
-        "mutant failing to increment rows_read is caught"
+        "row reads must not leave the counter at zero"
     );
 }
 

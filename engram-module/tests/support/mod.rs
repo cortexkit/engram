@@ -48,7 +48,7 @@ pub(crate) fn run_as_ckdev_test() -> bool {
         .args(["--exact", name, "--nocapture", "--color", "never"])
         .output()
         .expect("run the staged integration test");
-    // Prefix child verdicts so the mutation runner counts only the outer test,
+    // Label child output to distinguish it from the outer test's verdict,
     // while keeping the child's assertion and daemon diagnostics on failure.
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

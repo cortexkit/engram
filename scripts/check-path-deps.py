@@ -481,7 +481,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, help="repository root to check (defaults to this script's repository)")
     parser.add_argument("--self-test", action="store_true", help="run fixture-based self-tests")
-    parser.add_argument("--self-test-case", help="run one named self-test case for mutation checks")
+    parser.add_argument("--self-test-case", help="run one named negative-path self-test case")
     args = parser.parse_args()
     if args.self_test or args.self_test_case:
         if args.root is not None or (args.self_test_case and not args.self_test):
