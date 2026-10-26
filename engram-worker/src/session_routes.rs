@@ -624,7 +624,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             // the forward and the resolution below refuse.
             let cancel_incarnation = admitted;
             let read = forward_session(
-                req,
                 account_do,
                 rows,
                 account,
@@ -635,7 +634,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     candidate_generation: provisional.candidate_generation,
                 },
                 (cancel_incarnation, "session_hold_incarnation_mismatch"),
-                false,
+                ForwardTest {
+                    req,
+                    crash_before_arm: false,
+                },
             )
             .await;
             let mut response = match read {
@@ -755,14 +757,16 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 .as_deref()
                 == Some("yes");
         let mut response = forward_session(
-            req,
             account_do,
             rows,
             account,
             session_ref,
             &request,
             (incarnation, "session_hold_incarnation_mismatch"),
-            crash,
+            ForwardTest {
+                req,
+                crash_before_arm: crash,
+            },
         )
         .await;
         if response.as_ref().is_ok_and(|r| r.status_code() == 200) {
@@ -815,14 +819,16 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     }
     Some(
         forward_session(
-            req,
             account_do,
             rows,
             account,
             session_ref,
             &request,
             prepared_incarnation.unwrap_or((admitted, "session_forward_incarnation_mismatch")),
-            false,
+            ForwardTest {
+                req,
+                crash_before_arm: false,
+            },
         )
         .await,
     )
@@ -865,15 +871,23 @@ fn admit_forward<B: rows_sql::SqlBackend>(
     page.record_session_object(session_ref)
 }
 
+/// Test controls a forward carries to the session object. Both take effect only
+/// in a build with test hooks enabled; a deployed Worker ignores them.
+struct ForwardTest<'a> {
+    /// The incoming request, whose test clock header is passed on.
+    req: &'a Request,
+    /// Ask the session object to stop before arming its alarm.
+    crash_before_arm: bool,
+}
+
 async fn forward_session<B: rows_sql::SqlBackend + 'static>(
-    req: &Request,
     account_do: &EngramAccountDo,
     rows: &rows_sql::SqlRows<B>,
     account: &str,
     session_ref: [u8; 16],
     request: &crate::session_sql_state::SessionRequest,
     prepared: ([u8; 16], &'static str),
-    crash_before_arm: bool,
+    test: ForwardTest<'_>,
 ) -> Result<Response> {
     account_do
         .session_forward_test_pause(SessionPauseStage::Admitted, session_ref)
@@ -900,13 +914,13 @@ async fn forward_session<B: rows_sql::SqlBackend + 'static>(
     let mut init = RequestInit::new();
     init.with_method(Method::Post);
     let headers = worker::Headers::new();
-    if crash_before_arm {
+    if test.crash_before_arm {
         headers.set("x-engram-test-session-crash-before-arm", "yes")?;
     }
     // The session object must see the same test clock as the account object
     // so pacing tests do not depend on the time spent forwarding the request.
     if crate::test_hooks_enabled(&account_do.env) {
-        if let Some(now) = req.headers().get(crate::TEST_CLOCK_HEADER)? {
+        if let Some(now) = test.req.headers().get(crate::TEST_CLOCK_HEADER)? {
             headers.set(crate::TEST_CLOCK_HEADER, &now)?;
         }
     }
@@ -1267,7 +1281,6 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
     // purge and a new genesis while it waits for the purge gate must not let
     // the earlier enrollment's index reach the new enrollment's session store.
     forward_session(
-        req,
         account_do,
         rows,
         account,
@@ -1277,7 +1290,10 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
             finalized: *operation == "finalize",
         },
         (recorded, "session_index_incarnation_mismatch"),
-        false,
+        ForwardTest {
+            req,
+            crash_before_arm: false,
+        },
     )
     .await
 }
