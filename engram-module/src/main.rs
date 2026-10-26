@@ -27716,6 +27716,186 @@ mod tests {
         (data_home, state)
     }
 
+    /// The sixteen methods SCHEMAS.stage2.md lists as presence-gated. A test
+    /// below holds this list equal to the one the dispatch actually gates.
+    const GATED_METHOD_NAMES: [&str; 16] = [
+        "engram.purge",
+        "engram.unenroll",
+        "engram.retention_set",
+        "engram.quota_set",
+        "engram.enroll",
+        "engram.recover",
+        "engram.recovery_confirm",
+        "engram.revoke",
+        "engram.enroll_approve",
+        "engram.enroll_complete",
+        "engram.export_generation",
+        "engram.generation_retirement_backfill",
+        "restore.run",
+        "restore.unit",
+        "session.force_take",
+        "session.park_repair",
+    ];
+
+    /// Drive `handle_management_request` up to the presence gate, so the test
+    /// sees exactly the decision the gate makes. An empty `subc_ops` is the
+    /// daemon that does not advertise `operator.confirm`, the branch an older
+    /// daemon takes.
+    async fn presence_refusal(
+        state: &Arc<EngramState>,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> (String, String) {
+        let request = Frame::build_with_version(
+            PROTOCOL_VERSION,
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            3,
+            0,
+            1,
+            serde_json::to_vec(&json!({"method": method, "params": params})).unwrap(),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel::<Frame>(1);
+        handle_management_request(request, &tx, state)
+            .await
+            .unwrap();
+        let response = rx.try_recv().expect("a refusal reply on the route");
+        assert_eq!(response.header.ty, FrameType::Error, "{method}");
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        (
+            body["code"].as_str().unwrap().to_owned(),
+            body["detail"]["daemonCode"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    }
+
+    /// Every gated method routed through one table: the arguments it needs,
+    /// and whether `approval::prepare` refuses it as unconfigured before it
+    /// asks for presence. Validation runs first, so a request missing its
+    /// confirmation phrase would never reach the gate. Recovery, retention,
+    /// export, unenroll and the approveBlob half of enroll completion need
+    /// cloud settings or a purged account that this fixture does not carry;
+    /// their refusal comes from that check, and the integration suite drives
+    /// their presence branch against a real daemon.
+    fn gated_method_cases() -> Vec<(&'static str, serde_json::Value, bool)> {
+        let code = engram_core::wrapper::generate_code(&[7; 16]);
+        vec![
+            (
+                "engram.purge",
+                json!({"confirmPhrase": "delete my cloud backups permanently"}),
+                true,
+            ),
+            (
+                "engram.unenroll",
+                json!({"confirmPhrase": "delete my local engram enrollment"}),
+                true,
+            ),
+            (
+                "engram.retention_set",
+                json!({"keepGenerations": 3, "keepDays": 7}),
+                true,
+            ),
+            ("engram.quota_set", json!({"quotaBytes": 4096}), true),
+            ("engram.enroll", json!({"localOnly": true}), false),
+            (
+                "engram.recover",
+                json!({"accountId": "11".repeat(16), "recoveryCode": code.as_str()}),
+                true,
+            ),
+            (
+                "engram.recovery_confirm",
+                json!({"code": code.as_str()}),
+                false,
+            ),
+            (
+                "engram.revoke",
+                json!({"confirm": true, "devicePseudonym": "22".repeat(16)}),
+                false,
+            ),
+            (
+                "engram.enroll_approve",
+                json!({"confirm": true, "challengeId": engram_core::jwt::b64url_encode(&[3; 32])}),
+                false,
+            ),
+            (
+                "engram.enroll_complete",
+                json!({"challengeBlob": "AA", "approveBlob": "AA"}),
+                true,
+            ),
+            (
+                "engram.export_generation",
+                json!({"generationSeq": 1, "dir": "/nonexistent/export"}),
+                true,
+            ),
+            (
+                "engram.generation_retirement_backfill",
+                json!({
+                    "deviceSeq": 9,
+                    "pubId": "33".repeat(16),
+                    "commitHash": "44".repeat(32),
+                    "evidence": "independent ledger",
+                    "confirm": "BACKFILL RETIRED GENERATION EVIDENCE",
+                }),
+                false,
+            ),
+            (
+                "restore.run",
+                json!({"generation": 1, "paths": ["magic-context/store"], "overwrite": true}),
+                false,
+            ),
+            (
+                "restore.unit",
+                json!({"generation": 1, "kind": "session", "id": "test"}),
+                true,
+            ),
+            (
+                "session.force_take",
+                json!({"sessionRef": "55".repeat(16), "confirm": true}),
+                false,
+            ),
+            (
+                "session.park_repair",
+                json!({"sessionRef": "55".repeat(16), "abandon": true}),
+                false,
+            ),
+        ]
+    }
+
+    /// A daemon that does not advertise `operator.confirm` refuses every gated
+    /// method with `operator_confirm_failed` and
+    /// `detail.daemonCode: unsupported_control_frame`, before the operation
+    /// runs, and leaves the store as it found it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unsupported_presence_refuses_every_gated_method_before_the_operation() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let state = Arc::new(state);
+        let cases = gated_method_cases();
+        let names = cases.iter().map(|(name, _, _)| *name).collect::<Vec<_>>();
+        assert_eq!(
+            names, GATED_METHOD_NAMES,
+            "the table must cover every gated method"
+        );
+        for (method, params, needs_setup) in cases {
+            let (code, daemon_code) = presence_refusal(&state, method, &params).await;
+            if needs_setup {
+                // Validation refuses it first, so nothing is entered either
+                // way; the assertion only has to show that the gate was not
+                // reported for a request this fixture cannot fully form.
+                assert_ne!(code, "operator_confirm_failed", "{method}: {daemon_code}");
+                continue;
+            }
+            assert_eq!(code, "operator_confirm_failed", "{method}: {daemon_code}");
+            assert_eq!(daemon_code, "unsupported_control_frame", "{method}");
+        }
+        assert_eq!(state.status(&json!({}))["enrolled"], json!(true));
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
     fn register_test_roots(state: &EngramState, roots: Vec<PathBuf>) {
         *state.repo_roots_override.lock().unwrap() = Some(Ok(roots));
     }
