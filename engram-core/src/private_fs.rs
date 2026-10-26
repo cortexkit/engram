@@ -255,4 +255,31 @@ mod windows_tests {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[cfg(feature = "capture-db")]
+    #[test]
+    fn masked_database_plaintext_is_private_before_it_is_returned() {
+        let root =
+            std::env::temp_dir().join(format!("engram-masked-private-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        grant_everyone(&root);
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("CREATE TABLE kept(value TEXT); INSERT INTO kept VALUES ('plaintext');")
+            .unwrap();
+        let (_, image) = crate::page_exclude::mask_connection(&connection, &[]).unwrap();
+        let destination = root.join("masked.db");
+        assert!(
+            crate::page_exclude::write_masked_file(&connection, &image, &destination).unwrap() > 0
+        );
+        assert_owner_only(&destination, false, true);
+        let restored = rusqlite::Connection::open(&destination).unwrap();
+        let value: String = restored
+            .query_row("SELECT value FROM kept", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, "plaintext");
+        drop(restored);
+        drop(connection);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

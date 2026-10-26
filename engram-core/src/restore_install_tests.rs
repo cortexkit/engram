@@ -162,7 +162,7 @@ mod windows {
         }
     }
 
-    fn denies_nonowner_read(path: &Path) {
+    fn assert_nonowner_read(path: &Path, permitted: bool) {
         let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let sid_name: Vec<_> = "S-1-5-21-100-200-300-1234"
             .encode_utf16()
@@ -238,17 +238,17 @@ mod windows {
                 ),
                 0
             );
-            assert_eq!(
-                granted & FILE_READ_DATA,
-                0,
-                "nonowner can read {}",
-                path.display()
-            );
-            assert_eq!(error, 5);
             AuthzFreeContext(context);
             AuthzFreeResourceManager(manager);
             LocalFree(sid);
             LocalFree(descriptor);
+            assert_eq!(
+                granted & FILE_READ_DATA,
+                if permitted { FILE_READ_DATA } else { 0 },
+                "nonowner read access for {}",
+                path.display()
+            );
+            assert_eq!(error, if permitted { 0 } else { 5 });
         }
     }
 
@@ -257,6 +257,19 @@ mod windows {
         for target_local in [false, true] {
             let base = tempdir("private-native");
             grant_everyone(&base);
+            // Prove the access checker can grant this exact SID before testing
+            // its denial on reconstructed descendants of the broad parent.
+            let grant = std::process::Command::new("icacls.exe")
+                .arg(&base)
+                .args(["/grant", "*S-1-5-21-100-200-300-1234:(OI)(CI)(R)"])
+                .output()
+                .unwrap();
+            assert!(
+                grant.status.success(),
+                "{}",
+                String::from_utf8_lossy(&grant.stderr)
+            );
+            assert_nonowner_read(&base, true);
             let (item, object) = item_for("a/b/file", b"plaintext", [32; 16]);
             let source = MemSource(std::collections::HashMap::from([object]));
             let scratch = base.join("target-scratch");
@@ -287,7 +300,7 @@ mod windows {
                     .aces
                     .iter()
                     .all(|ace| ace.sid == cortexkit_lease::test_support::current_user_sid()));
-                denies_nonowner_read(path);
+                assert_nonowner_read(path, false);
             }
             assert_eq!(fs::read(root.join("a/b/file")).unwrap(), b"plaintext");
             fs::write(root.join("a/b/file"), b"owner can write").unwrap();
