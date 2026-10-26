@@ -492,6 +492,7 @@ mod transport_tests {
         .unwrap();
         let state = crate::EngramState {
             operator: Default::default(),
+            signals: Some(std::sync::Arc::new(crate::SignalsSnapshot::default())),
             store: Some(store),
             keystore: Some(keystore::KeystoreFile::new(&path)),
             connection_file_path: path.join("connection.json"),

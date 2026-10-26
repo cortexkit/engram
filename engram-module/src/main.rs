@@ -2760,6 +2760,10 @@ const MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS: u32 = 3;
 /// outside every catalog root.
 struct EngramState {
     operator: operator_confirm::Connection,
+    /// The scheduler's most recent power and network-cost sample, reported by
+    /// `backup.status`. Shared so a status read never probes: the sample is
+    /// taken once per scheduler tick, and a probe can block for its timeout.
+    signals: Option<Arc<SignalsSnapshot>>,
     store: Option<engram_store::EngramStore>,
     keystore: Option<keystore::KeystoreFile>,
     connection_file_path: PathBuf,
@@ -2848,6 +2852,7 @@ impl Default for EngramState {
     fn default() -> Self {
         Self {
             operator: Default::default(),
+            signals: None,
             store: None,
             keystore: None,
             connection_file_path: PathBuf::new(),
@@ -5500,6 +5505,15 @@ impl EngramState {
         // after the literal above, which is at serde_json's macro recursion
         // limit.
         status["refusedTableExclusions"] = refused_table_exclusions_json(latest_row.as_ref());
+        // The scheduler's last power and network-cost sample, with the
+        // provider that produced each value. Reported from memory: a probe
+        // here can block for its whole timeout, so status never samples. Null
+        // until the scheduler's first tick.
+        status["signals"] = self
+            .signals
+            .as_ref()
+            .map(|signals| signals.status_json())
+            .unwrap_or(serde_json::Value::Null);
         status
     }
 
@@ -18495,6 +18509,7 @@ where
     }
     let state = Arc::new(EngramState {
         operator: operator_confirm::Connection::new(&ack.subc_ops),
+        signals: Some(Arc::new(SignalsSnapshot::default())),
         store,
         keystore,
         catalog_write_error,
@@ -19188,6 +19203,62 @@ fn staged_backlog_count(state: &EngramState) -> Option<u64> {
     }
 }
 
+/// The scheduler's most recent signal sample, as `backup.status` reports it.
+///
+/// Probes can block for their whole timeout, so a status read must never run
+/// one: it reports whatever the scheduler last sampled, and null until the
+/// first sample exists.
+#[derive(Debug, Default)]
+struct SignalsSnapshot {
+    last: std::sync::Mutex<Option<SignalsSample>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SignalsSample {
+    sampled_at_unix: u64,
+    power: signals::Sourced<signals::Power>,
+    network_cost: signals::Sourced<signals::Network>,
+}
+
+impl SignalsSnapshot {
+    /// Keep `sample` as the most recent one. A poisoned lock only means an
+    /// earlier reader panicked; the sample itself is a plain value, so it is
+    /// still worth reporting.
+    fn record(
+        &self,
+        sampled_at_unix: u64,
+        power: signals::Sourced<signals::Power>,
+        network_cost: signals::Sourced<signals::Network>,
+    ) {
+        let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        *last = Some(SignalsSample {
+            sampled_at_unix,
+            power,
+            network_cost,
+        });
+    }
+
+    /// `backup.status.signals`: null before the first sample, otherwise the
+    /// sample with each value beside the provider that produced it.
+    fn status_json(&self) -> serde_json::Value {
+        let last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(sample) = *last else {
+            return serde_json::Value::Null;
+        };
+        json!({
+            "sampledAt": sample.sampled_at_unix,
+            "power": {
+                "value": sample.power.value.as_str(),
+                "source": sample.power.source.unwrap_or("none"),
+            },
+            "networkCost": {
+                "value": sample.network_cost.value.as_str(),
+                "source": sample.network_cost.source.unwrap_or("none"),
+            },
+        })
+    }
+}
+
 async fn scheduler_loop(state: Arc<EngramState>) {
     scheduler_loop_with_params(state, json!({})).await;
 }
@@ -19237,16 +19308,19 @@ async fn scheduler_loop_with_params(state: Arc<EngramState>, scheduler_params: s
                     }
                     Some(Ok(None)) | None => false,
                 };
-                let (on_ac, network_metered, metered_upload_optin) = signals::to_scheduler_flags(
-                    signals::sample_power(),
-                    signals::sample_network(),
-                    metered_optin,
-                );
+                // Sample each signal once: the scheduler inputs and the
+                // status's last sample then describe the same moment.
+                let power = signals::sample_power_status();
+                let network_cost = signals::sample_network_cost();
+                let flags = signals::to_scheduler_flags(power.value, network_cost.value, metered_optin);
+                if let Some(signals) = state.signals.as_ref() {
+                    signals.record(now_unix, power, network_cost);
+                }
                 let inputs = engram_core::scheduler::SchedulerInputs {
                     now_ms: now_unix.saturating_mul(1000),
-                    on_ac,
-                    network_metered,
-                    metered_upload_optin,
+                    on_ac: flags.on_ac,
+                    network_metered: flags.network_metered,
+                    metered_upload_optin: flags.metered_upload_optin,
                     last_full_capture_ms: last_full_unix.saturating_mul(1000),
                     last_any_capture_ms: last_full_unix.saturating_mul(1000),
                     event_trigger_pending: false,
@@ -31897,6 +31971,7 @@ mod tests {
             path,
             EngramState {
                 operator: Default::default(),
+                signals: Some(Arc::new(SignalsSnapshot::default())),
                 store: Some(store),
                 keystore: Some(keystore),
                 connection_file_path,

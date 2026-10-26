@@ -45,7 +45,7 @@ unicode-normalization = { workspace = true }
 cortexkit-lease = { version = "=0.1.7", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_Power"] }
 
 [[example]]
 name = "pagedb_slab_encoding"
