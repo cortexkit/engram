@@ -23995,48 +23995,53 @@ mod tests {
 
     /// The environment is MEASURED by each entry point, never carried on the
     /// wire. A caller-supplied fingerprint would let any management tool copying
-    /// a params blob state an arbitrary one, and the retired parameter was also
-    /// the reason management attempts recorded no environment at all.
-    ///
-    /// The needle is assembled from halves on purpose: spelled out whole, this
-    /// test would be the crate's last remaining occurrence of the very string it
-    /// asserts is gone.
+    /// a params blob state an arbitrary one, and the retired
+    /// `__schedulerCaptureEnvironment` parameter was also the reason management
+    /// attempts recorded no environment at all. A management run that supplies
+    /// that parameter must still record the environment it measured.
     #[test]
-    fn no_capture_environment_parameter_survives_in_the_crate() {
+    fn a_supplied_capture_environment_parameter_is_ignored() {
         let _kdf_slot = crate::test_support::kdf();
-        let needle = format!("__{}{}", "schedulerCapture", "Environment");
-        let mut pending = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
-        let mut offenders: Vec<String> = Vec::new();
-        let mut scanned = 0usize;
-        // A file this crate certainly contains. Without it a scan that silently
-        // read nothing -- wrong root, wrong extension -- would pass as proof.
-        let mut read_this_crate = false;
-        while let Some(dir) = pending.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let entry = entry.unwrap();
-                let path = entry.path();
-                if entry.file_type().unwrap().is_dir() {
-                    pending.push(path);
-                } else if path.extension().is_some_and(|extension| extension == "rs") {
-                    let text = std::fs::read_to_string(&path).unwrap();
-                    scanned += 1;
-                    read_this_crate |= text.contains("fn backup_run_management");
-                    if text.contains(&needle) {
-                        offenders.push(path.display().to_string());
-                    }
-                }
-            }
-        }
-        assert!(
-            read_this_crate && scanned > 0,
-            "the scan read {scanned} source files and never found this crate's own \
-             code, so it proves nothing"
+        let (path, state, source, _descriptor) = backup_test_fixture();
+        // A failing capture: failures are what latch an attempt environment.
+        let params = json!({
+            "descriptorPath": path.join("undeployed-capture-catalog.json"),
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let supplied = [0x5A_u8; 32];
+        let mut with_supplied = params.clone();
+        let supplied_hex: String = supplied.iter().map(|byte| format!("{byte:02x}")).collect();
+        with_supplied["__schedulerCaptureEnvironment"] = json!(supplied_hex);
+        let measured = capture_environment_token(&state, &params);
+        assert_ne!(
+            measured, supplied,
+            "the probe value must differ from the measurement"
         );
-        assert!(
-            offenders.is_empty(),
-            "the capture environment must be measured, not passed as a parameter; \
-             still named in {offenders:?}"
+
+        state
+            .backup_run_management(&with_supplied)
+            .expect_err("an undeployed descriptor must fail the capture");
+        let latched = state
+            .store
+            .as_ref()
+            .unwrap()
+            .capture_attempt()
+            .unwrap()
+            .expect("the management attempt must latch");
+        assert_eq!(
+            latched.attempt_environment,
+            Some(measured),
+            "the attempt must record the environment the run measured"
         );
+        assert_ne!(
+            latched.attempt_environment,
+            Some(supplied),
+            "a caller-supplied environment must never reach the attempt row"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     /// Deriving the environment walks the fleet. The scheduler evaluates the

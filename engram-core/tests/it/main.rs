@@ -22,4 +22,3 @@ mod suite4_schedules;
 mod sync_v2;
 #[path = "../../src/test_support.rs"]
 mod test_support;
-mod v2_symbol_absence;
