@@ -110,8 +110,8 @@ pub fn reset_to_inherited(path: &Path, _recursive: bool) -> io::Result<()> {
 }
 
 /// Open a writable new or truncated file. New Unix files are 0600; existing
-/// Unix modes are unchanged. On Windows protection finishes before the handle
-/// is returned, so no caller can write plaintext before restricting it.
+/// Unix modes are unchanged. Windows requires a verified private parent until
+/// commons provides an atomic private-file opener.
 pub fn create_file(path: impl AsRef<Path>) -> io::Result<File> {
     let mut options = open_options();
     options.create(true).truncate(true).open(path)
@@ -157,6 +157,23 @@ impl PrivateOpenOptions {
 
     pub fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
         let path = path.as_ref();
+        #[cfg(windows)]
+        {
+            let parent = path.parent().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{}: private file has no parent", path.display()),
+                )
+            })?;
+            verify_private(parent)?;
+            // A private parent does not narrow an existing child's explicit
+            // DACL. Refuse unverifiable objects before opening or truncating.
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => verify_private(path)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         let file = self.0.open(path)?;
         #[cfg(windows)]
         cortexkit_lease::protect_file(path)?;
@@ -238,9 +255,9 @@ mod windows_tests {
             write(directory.join("file"), b"private").unwrap();
             assert_owner_only(&directory.join("file"), false, true);
         }
-        // Even an intentionally broad existing parent cannot expose file bytes:
-        // open() protects the empty file before returning a writable handle.
-        let file_path = root.join("protected-before-write");
+        let private_parent = root.join("exclusive-open");
+        create_dir_all(&private_parent).unwrap();
+        let file_path = private_parent.join("private-file");
         let mut file = open_options().create_new(true).open(&file_path).unwrap();
         file.write_all(b"private").unwrap();
         drop(file);
@@ -253,6 +270,29 @@ mod windows_tests {
                 .all(|ace| ace.sid == cortexkit_lease::test_support::current_user_sid()));
             assert_eq!(std::fs::read(path).unwrap(), b"private");
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn non_private_parent_creation_is_refused_without_output() {
+        let root = std::env::temp_dir().join(format!(
+            "engram-private-parent-refusal-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        grant_everyone(&root);
+        let destination = root.join("must-not-be-created");
+        let error = create_file(&destination).unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::Unsupported
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::InvalidInput
+            ),
+            "{error}"
+        );
+        assert!(!destination.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
