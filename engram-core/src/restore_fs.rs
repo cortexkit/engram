@@ -2,7 +2,8 @@
 
 use std::{fs, io, path::Path};
 
-// The install swap uses the standard filesystem namespace with a read-only-aware rename.
+// Everything else is std::fs unchanged; only `rename` below is replaced, so a
+// restore's moves of live, undo and temporary trees keep Windows read-only state.
 pub(crate) use std::fs::*;
 
 pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {

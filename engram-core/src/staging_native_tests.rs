@@ -72,8 +72,9 @@ fn three_level_capture_reservation_and_manifest_use_protocol_components() {
             panic!("planning must not fetch payload");
         }
     }
-    // Build the prepared layout directly so path planning is tested independently
-    // of the platform's publication and directory durability operations.
+    // Build the prepared work-directory layout directly, so this test checks path
+    // planning without running restore's file and directory syncing, which still
+    // fails on Windows.
     let work = base.join("work");
     let tmp = work
         .join("tmp")
