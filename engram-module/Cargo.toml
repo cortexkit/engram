@@ -41,6 +41,15 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 zeroize = { workspace = true }
 
+# Startup repair reapplies owner-only DACLs to existing engram-private files
+# with the shared primitive engram-core already uses for creation.
+[target.'cfg(windows)'.dependencies]
+cortexkit-lease = { version = "=0.1.6" }
+
+[target.'cfg(windows)'.dev-dependencies]
+cortexkit-lease = { version = "=0.1.6", features = ["test-support"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }
+
 [dev-dependencies]
 engram-core = { workspace = true, features = ["client", "capture-db", "test-support"] }
 engram-worker-harness = { path = "../engram-worker-harness" }

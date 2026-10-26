@@ -45,7 +45,9 @@ impl ReadCache {
 
     pub fn put(&self, id: [u8; 16], bytes: &[u8]) -> Result<(), String> {
         let _lane = LANE.lock().map_err(|e| e.to_string())?;
-        fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
+        // Cached ciphertext is engram-private: the directory and each file
+        // are owner-only from creation on every OS.
+        engram_core::private_fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > self.cap {
             return Ok(());
         }
@@ -73,7 +75,7 @@ impl ReadCache {
         }
         let path = self.path(id);
         let pending = path.with_extension("pending");
-        fs::write(&pending, bytes)
+        engram_core::private_fs::write(&pending, bytes)
             .and_then(|_| fs::rename(&pending, &path))
             .map_err(|e| e.to_string())
     }

@@ -35,7 +35,10 @@ pub fn windows_component_ok(name: &str) -> bool {
         return false;
     }
     let base = name.split('.').next().unwrap().to_ascii_uppercase();
-    if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
         return false;
     }
     for prefix in ["COM", "LPT"] {
@@ -76,7 +79,14 @@ mod tests {
         for c in "<>:\"|?*/\\".chars().chain((0..=31).map(char::from)) {
             assert!(!windows_component_ok(&format!("a{c}b")), "{c:?}");
         }
-        let mut devices = vec!["CON".into(), "PRN".into(), "AUX".into(), "NUL".into()];
+        let mut devices = vec![
+            "CON".into(),
+            "PRN".into(),
+            "AUX".into(),
+            "NUL".into(),
+            "CONIN$".into(),
+            "CONOUT$".into(),
+        ];
         for prefix in ["COM", "LPT"] {
             for digit in "0123456789⁰¹²³⁴⁵⁶⁷⁸⁹".chars() {
                 devices.push(format!("{prefix}{digit}"));
@@ -101,6 +111,8 @@ mod tests {
             "x.y.z",
             "COM¹x",
             "auxiliary",
+            "CONIN",
+            "CONOUT$x",
             "é",
         ] {
             assert!(windows_component_ok(name), "safe near miss {name}");

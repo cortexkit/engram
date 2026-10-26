@@ -808,8 +808,13 @@ fn write_catalog(data_dir: &Path) -> std::io::Result<()> {
         Err(error) => return Err(error),
     }
 
+    // The shared replace writes and flushes an owner-only temporary file,
+    // renames it over the catalog and confirms the directory. Any error, even
+    // after the rename, leaves the catalog reported as not written.
     static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let (temporary_path, mut temporary_file) = loop {
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
         let sequence = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = format!(
             ".{}.{}.{}.tmp",
@@ -817,34 +822,95 @@ fn write_catalog(data_dir: &Path) -> std::io::Result<()> {
             std::process::id(),
             sequence
         );
-        let path = data_dir.join(name);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        match engram_core::durability::replace(&data_dir.join(name), &catalog_path, |file| {
+            file.write_all(ENGRAM_CATALOG_JSON)
+        }) {
+            // Another writer holds that temporary name; it was left untouched.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 16 => {
+                continue
+            }
+            result => return result,
         }
-        match options.open(&path) {
-            Ok(file) => break (path, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
+    }
+}
 
-    let write_result = temporary_file
-        .write_all(ENGRAM_CATALOG_JSON)
-        .and_then(|()| temporary_file.sync_all());
-    drop(temporary_file);
-    if let Err(error) = write_result {
-        let _ = std::fs::remove_file(&temporary_path);
-        return Err(error);
+/// Test seam: runs before each `restore.run` entry install with the entry ID
+/// and its live target, so a test can change the target between entries.
+#[cfg(test)]
+type RestoreEntryHook = Box<dyn FnMut(&str, &Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static RESTORE_BEFORE_ENTRY_INSTALL: std::cell::RefCell<Option<RestoreEntryHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The `target_in_use` refusal: another program holds the named restore target
+/// open in a way that forbids deleting or renaming it (a Windows sharing
+/// conflict), and nothing in that target was changed. `already_done` says what
+/// earlier steps of the same call completed and keep. The message travels as
+/// JSON so `send_route_error` can lift the path into `detail.path`.
+fn target_in_use_refusal(path: &Path, already_done: &str) -> (String, String) {
+    let message = format!(
+        "{} is in use by another program and was not changed; close what holds it open and \
+         run the restore again. {already_done}",
+        path.display()
+    );
+    (
+        "target_in_use".into(),
+        json!({ "message": message, "path": path.display().to_string() }).to_string(),
+    )
+}
+
+/// Whether an I/O error is a Windows sharing violation (ERROR_SHARING_VIOLATION):
+/// another open handle forbids the requested access. Other platforms have no
+/// mandatory sharing modes.
+fn is_sharing_violation(error: &std::io::Error) -> bool {
+    cfg!(windows) && error.raw_os_error() == Some(32)
+}
+
+/// Map one entry's install failure in `restore.run` to its wire error.
+/// `committed` lists the entries of this run that committed before it.
+fn restore_install_refusal(
+    entry_id: &str,
+    error: engram_core::restore::RestoreError,
+    committed: &[String],
+) -> (String, String) {
+    match error {
+        engram_core::restore::RestoreError::JournalWrite(error) => (
+            "restore_journal_failed".to_string(),
+            format!("install {entry_id}: {error}"),
+        ),
+        engram_core::restore::RestoreError::PlanChanged {
+            entry_id,
+            consequences,
+        } => (
+            "restore_plan_changed".to_string(),
+            format!(
+                "restore target changed after consent for {entry_id}; refusing before installation: {}",
+                consequences
+                    .iter()
+                    .map(|change| format!("{}:{:?}", change.path, change.action))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ),
+        engram_core::restore::RestoreError::TargetInUse { path, .. } => target_in_use_refusal(
+            &path,
+            &if committed.is_empty() {
+                format!("No entry of this restore was committed; {entry_id} and later entries were not installed.")
+            } else {
+                format!(
+                    "Entries already committed by this restore stay committed: {}; {entry_id} and later entries were not installed.",
+                    committed.join(", ")
+                )
+            },
+        ),
+        other => (
+            "restore_failed".to_string(),
+            format!("install {entry_id}: {other:?}"),
+        ),
     }
-    if let Err(error) = std::fs::rename(&temporary_path, &catalog_path) {
-        let _ = std::fs::remove_file(&temporary_path);
-        return Err(error);
-    }
-    std::fs::File::open(data_dir)?.sync_all()
 }
 
 fn initialize_catalog(data_dir: &Path) -> Option<String> {
@@ -7487,6 +7553,9 @@ impl EngramState {
                 )
             },
         )?;
+        // Removing the keystore ends with the shared directory barrier on the
+        // data directory, which also persists the staging and read-cache
+        // removals above. A failed or unconfirmed barrier reports no success.
         kf.remove()
             .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
 
@@ -18045,6 +18114,16 @@ impl EngramState {
             // while recovery repairs an interrupted swap. The core invokes this
             // handoff only after final revalidation and immediately before the
             // Installing record, so every earlier refusal removes prepared plaintext.
+            // On any refusal, the entries that never reached the handoff (the
+            // refused entry when it was refused before Installing, and every
+            // later entry) keep their armed scratch guards, which remove their
+            // prepared temp trees when this call returns, before the reply.
+            #[cfg(test)]
+            RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook(&entry.entry_id, &run.targets[&entry.entry_id]);
+                }
+            });
             let outcome = run
                 .install_entry_with_handoff(
                     &entry.entry_id,
@@ -18052,34 +18131,13 @@ impl EngramState {
                     &mut journal,
                     || {
                         work_cleanup.disarm();
-                        if let Some(cleanup) = scratch_cleanup.get_mut(&entry.entry_id) { cleanup.disarm(); }
+                        if let Some(cleanup) = scratch_cleanup.get_mut(&entry.entry_id) {
+                            cleanup.disarm();
+                        }
                     },
                     &|_| Ok(()),
                 )
-                .map_err(|e| match e {
-                    engram_core::restore::RestoreError::JournalWrite(error) => (
-                        "restore_journal_failed".to_string(),
-                        format!("install {}: {error}", entry.entry_id),
-                    ),
-                    engram_core::restore::RestoreError::PlanChanged {
-                        entry_id,
-                        consequences,
-                    } => (
-                        "restore_plan_changed".to_string(),
-                        format!(
-                            "restore target changed after consent for {entry_id}; refusing before installation: {}",
-                            consequences
-                                .iter()
-                                .map(|change| format!("{}:{:?}", change.path, change.action))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                    ),
-                    other => (
-                        "restore_failed".to_string(),
-                        format!("install {}: {other:?}", entry.entry_id),
-                    ),
-                })?;
+                .map_err(|error| restore_install_refusal(&entry.entry_id, error, &installed))?;
             if let Some(retained) = outcome.retained_unconsented_data {
                 retained_unconsented_data.push(json!({
                     "entry": retained.entry_id,
@@ -18330,6 +18388,67 @@ fn remove_retired_claim_cache(data_dir: &Path) -> Result<(), ModuleError> {
     Ok(())
 }
 
+/// Startup repair of engram's private data. Each narrowed path is reported.
+/// On Unix a directory that can't be narrowed (another owner, a read-only
+/// mount) loses one layer of defence while the files inside stay 0600, so it
+/// only warns. On Windows an entry repair cannot make owner-only makes keystore
+/// load refuse, naming the path and remedy, so status reports it as
+/// `keystoreError` instead of serving secrets from that directory.
+fn repair_private_data(
+    store: Option<&engram_store::EngramStore>,
+    keystore: &mut keystore::KeystoreFile,
+) {
+    let data_dir = keystore.data_dir();
+    let scratch_roots = store
+        .map(|store| journal_scratch_roots(store, &data_dir))
+        .unwrap_or_default();
+    match private_data::repair_inventory(&data_dir, &scratch_roots) {
+        Ok(repair) => {
+            if !repair.changed.is_empty() {
+                eprintln!(
+                    "engram: boot restricted private data to its owner: {}",
+                    repair
+                        .changed
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            for item in &repair.unrepairable {
+                eprintln!("engram: boot could not make private data owner-only: {item}");
+            }
+            keystore.refuse_unrepaired_private_data(repair.unrepairable);
+        }
+        Err(error) => eprintln!("engram: boot could not restrict data directories: {error}"),
+    }
+}
+
+/// The target-local scratch roots the restore journal records. They sit beside
+/// restore targets rather than in the data directory, so startup repair can
+/// only find them through the journal. Rows whose location fails validation
+/// are skipped: repair must not act on a path the journal cannot vouch for.
+fn journal_scratch_roots(store: &engram_store::EngramStore, data_dir: &Path) -> Vec<PathBuf> {
+    let Ok(summaries) = store.restore_run_summaries() else {
+        return Vec::new();
+    };
+    let mut roots = std::collections::BTreeSet::new();
+    for summary in summaries {
+        let Ok(rows) = store.restore_rows(summary.restore_id) else {
+            continue;
+        };
+        let legacy = data_dir.join("restore").join(hex16(&summary.restore_id));
+        for row in rows {
+            if let Ok(root) = restore_row_work_dir(&row, &legacy) {
+                if root != legacy {
+                    roots.insert(root);
+                }
+            }
+        }
+    }
+    roots.into_iter().collect()
+}
+
 async fn module_loop<R>(
     read_half: &mut R,
     writer: mpsc::Sender<Frame>,
@@ -18370,6 +18489,10 @@ where
     let catalog_write_error = keystore
         .as_ref()
         .and_then(|keystore| initialize_catalog(&keystore.data_dir()));
+    let mut keystore = keystore;
+    if let Some(keystore) = keystore.as_mut() {
+        repair_private_data(store.as_ref(), keystore);
+    }
     let state = Arc::new(EngramState {
         operator: operator_confirm::Connection::new(&ack.subc_ops),
         store,
@@ -18397,23 +18520,6 @@ where
         consecutive_stale_dedup_self_heals: Default::default(),
         readiness_refusal: Default::default(),
     });
-    if let Some(keystore) = &state.keystore {
-        // A data directory that can't be narrowed (another owner, a read-only
-        // mount) loses one layer of defence; the files inside are still created
-        // 0600, so this warns rather than refusing to start.
-        match private_data::tighten_directories(&keystore.data_dir()) {
-            Ok(tightened) if !tightened.is_empty() => eprintln!(
-                "engram: boot restricted data directories to 0700: {}",
-                tightened
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Ok(_) => {}
-            Err(error) => eprintln!("engram: boot could not restrict data directories: {error}"),
-        }
-    }
     state.refresh_health_cache();
 
     // The guard is claimed before the frame loop reads its first request, so
@@ -20039,6 +20145,12 @@ async fn send_route_error(
         if let Ok(offset) = serde_json::from_str::<serde_json::Value>(message) {
             error["expectedOffset"] = offset["expectedOffset"].clone();
             error["stream"] = offset["stream"].clone();
+        }
+    }
+    if code == "target_in_use" {
+        if let Ok(refusal) = serde_json::from_str::<serde_json::Value>(message) {
+            error["message"] = refusal["message"].clone();
+            error["detail"] = json!({ "path": refusal["path"].clone() });
         }
     }
     let (ty, body) = reply::body(FrameType::Error, &error)?;

@@ -576,6 +576,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "chrono",
+ "cortexkit-lease",
  "cortexkit-store-types",
  "cortexkit-test-support",
  "ed25519-dalek",
@@ -596,6 +597,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "windows-sys 0.61.2",
  "x25519-dalek",
  "zeroize",
 ]
