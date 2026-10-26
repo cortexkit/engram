@@ -98,6 +98,8 @@ Known Windows gaps:
   for another reason, such as OneDrive or other cloud-storage placeholders,
   are skipped and never followed or read; the capture report does not list
   them.
+- Windows restores under paths longer than about 248 characters fail until
+  the shared library supports long paths.
 
 ## Session lifecycle
 

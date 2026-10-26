@@ -25550,8 +25550,11 @@ mod tests {
             .unpublished_generation(None)
             .unwrap()
             .unwrap();
-        let target_root = data_home.join("restore-target");
-
+        // This test is about entry ID shapes, not path length: a short target
+        // root keeps the longest derived scratch path well under Windows'
+        // MAX_PATH. `windows_restore_under_a_path_longer_than_max_path_succeeds`
+        // owns the long-path case.
+        let target_root = short_test_dir("ids");
         let result = state
             .restore_run(&json!({
                 "generation": generation.device_seq,
@@ -25579,6 +25582,58 @@ mod tests {
             );
         }
 
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+        let _ = std::fs::remove_dir_all(target_root);
+    }
+
+    /// A fresh directory with a short name directly in the temp directory.
+    fn short_test_dir(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "eg-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    // Windows-only: MAX_PATH applies to Win32 calls made without the \\?\
+    // prefix; Unix path limits are far beyond this depth.
+    #[cfg(windows)]
+    #[test]
+    fn windows_restore_under_a_path_longer_than_max_path_succeeds() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "deep-mod", "deep/entry", 0x5d);
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap()
+            .device_seq;
+        let mut target_root = data_home.join("long-target");
+        while target_root.as_os_str().len() < 240 {
+            target_root.push("abcdefghijklmnopqrstuvwxyz0123456789");
+        }
+        std::fs::create_dir_all(&target_root).unwrap();
+        let installed = target_root.join("deep_entry").join("data.bin");
+        assert!(installed.as_os_str().len() > 260);
+
+        state
+            .restore_run(&json!({
+                "generation": generation,
+                "targetRoot": target_root,
+                "captureOnly": true,
+            }))
+            .expect("a restore under a long path must succeed");
+        assert_eq!(std::fs::read(&installed).unwrap(), vec![0x5d; 96_000]);
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
     }

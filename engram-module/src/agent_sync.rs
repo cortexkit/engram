@@ -1750,15 +1750,18 @@ mod daemon_tests {
         });
         let executable = std::env::current_exe().unwrap();
         // The test binary is the module child itself, so no shell is needed
-        // and the same spawn works on every OS.
+        // and the same spawn works on every OS. The trailing `--` turns the
+        // supervisor's appended launch arguments into extra name filters,
+        // which `--exact` never matches, instead of unknown test options.
         let mut spec = ModuleSpec {
             module_id: "entorhinal".into(),
             program: executable.display().to_string().into(),
             args: vec![
                 "--exact".into(),
-                "agent_sync::daemon_tests::reserved_client_child".into(),
                 "--ignored".into(),
                 "--nocapture".into(),
+                "agent_sync::daemon_tests::reserved_client_child".into(),
+                "--".into(),
             ],
             env: vec![
                 (
