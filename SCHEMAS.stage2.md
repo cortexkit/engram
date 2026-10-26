@@ -46,6 +46,59 @@ idempotent sets ask again. No approval is cached. Long or unsafe summaries
 are refused with `invalid_request`, never truncated. Caller-provided values
 are quoted and control, invisible and non-ASCII characters are escaped.
 
+## Restore refusals
+
+### `target_in_use`
+
+Another program holds a restore target open in a way that forbids deleting
+or renaming it (a Windows sharing conflict). The error carries `detail.path`,
+the target that is in use, and means that target is unchanged. Close what
+holds it open and call the method again; there is no automatic retry and no
+resume.
+
+- `restore.run` installs entries one after another, each committed before the
+  next starts. The refused entry's live target is unchanged, entries committed
+  earlier in the same call stay committed and are listed in the message, and
+  later entries are not installed. Before the reply, the prepared temporary
+  trees of every entry that had not begun installing are removed, so a retry
+  is a fresh `restore.run` that prepares again (use `paths` to name only the
+  entries still to restore). If a sharing conflict appears during the swap
+  itself, the entry is first rolled back to its original; if that rollback
+  fails, the reply is `restore_failed` instead and boot recovery finishes it.
+  A permission failure (access denied) keeps its existing error code unless
+  probing the target again finds it held open.
+- `restore.unit` never installs into a live target itself; the owners import
+  from a private handoff tree. It returns `target_in_use` only when the
+  handoff tree left by an earlier attempt of the same run cannot be removed
+  because an owner still holds it open; `detail.path` names that tree.
+  Nothing has been materialized or imported by the refused call, and owners
+  that already imported in earlier attempts keep their import and are listed
+  in the message. A handoff tree that cannot be removed after an owner's
+  import returns `cleanup_failed`, as before.
+
+## Private data on Windows
+
+Engram's data directory, its per-run `staging`, `restore`, `restore-backups`
+and `restore-unconsented` directories, the target-local restore scratch
+directories, the keystore, exports, `records/`, the session read cache and
+the `restore.unit` handoff tree are created owner-only: owned by the current
+user with a protected DACL that grants only that user. At startup engram
+reapplies that DACL to each of them that an older version left wider and
+logs each changed path. It never follows a symlink, junction or mount point
+and never descends into restored payload or moved-aside originals. An entry
+it cannot repair makes keystore load refuse, so `backup.status` and health
+report it in `keystoreError` with the path and the remedy.
+
+Known Windows gaps:
+
+- Moved-aside originals (the undo tree, `restore-backups` and
+  `restore-unconsented`) keep their own DACL, so they stay readable by exactly
+  the principals that could read them before the restore.
+- Capture treats every reparse point as a link. Files that are reparse points
+  for another reason, such as OneDrive or other cloud-storage placeholders,
+  are skipped and never followed or read; the capture report does not list
+  them.
+
 ## Session lifecycle
 
 ### `session.admit`

@@ -21859,7 +21859,10 @@ mod tests {
                 warning
             );
         }
-        std::fs::remove_dir_all(path).unwrap();
+        // Windows refuses to delete the store database while `state` holds it
+        // open, so there only the store's own files stay; every other file the
+        // probe could read still disappears.
+        remove_all_but_open_store(&path);
         // The probe still serves the cached measurement after files disappear.
         let (status, _, metrics) = state.health_report();
         assert_eq!(status, HealthStatus::Degraded);
@@ -21867,6 +21870,26 @@ mod tests {
             metrics["lastJournal"]["plaintextBytes"],
             json!(threshold + 1)
         );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    fn remove_all_but_open_store(path: &std::path::Path) {
+        if cfg!(not(windows)) {
+            return std::fs::remove_dir_all(path).unwrap();
+        }
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy().starts_with("store.db") {
+                continue;
+            }
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                std::fs::remove_dir_all(entry.path()).unwrap();
+            } else {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -34976,6 +34999,9 @@ mod tests {
                 store.get_lease_state([2; 16]).unwrap().unwrap().state,
                 engram_store::LeaseState::Active
             );
+            // Every store handle must close before Windows lets the files go.
+            drop(fresh);
+            drop(old_scope);
             drop(state);
             std::fs::remove_dir_all(path).unwrap();
         }
@@ -35275,6 +35301,7 @@ mod tests {
         assert!(state.enrollment().unwrap().genesis_recovery_confirmed);
         assert_eq!(state.enroll(&params).unwrap_err().0, "already_enrolled");
 
+        drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
 
@@ -41102,6 +41129,7 @@ mod tests {
             "requestBlob": requested["requestBlob"],
         }));
         assert_eq!(legacy_shape.unwrap_err().0, "not_enrolled");
+        drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
 
@@ -41224,6 +41252,7 @@ mod tests {
         assert!(state.enrollment().unwrap().genesis_recovery_confirmed);
         assert_eq!(state.enroll(&params).unwrap_err().0, "already_enrolled");
 
+        drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
 

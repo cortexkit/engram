@@ -36,10 +36,16 @@ fn hostile_home_config_is_not_read_by_module_unit_tests() {
         return;
     }
     let root = std::env::temp_dir().join(format!("engram-hostile-home-{}", std::process::id()));
-    let config = root.join(".config/cortexkit");
-    std::fs::create_dir_all(&config).unwrap();
-    std::fs::write(config.join("engram.jsonc"), r#"{"unknownHostileKey":true}"#).unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    // Plant the hostile config wherever the operator's environment could
+    // point: HOME on Unix, APPDATA and USERPROFILE on Windows.
+    let app_data = root.join("AppData").join("Roaming");
+    for config_home in [root.join(".config"), app_data.clone()] {
+        let config = config_home.join("cortexkit");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("engram.jsonc"), r#"{"unknownHostileKey":true}"#).unwrap();
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
         .env_clear()
         .args([
             "--exact",
@@ -47,9 +53,17 @@ fn hostile_home_config_is_not_read_by_module_unit_tests() {
             "--nocapture",
         ])
         .env("HOME", &root)
-        .env("ENGRAM_TEST_HOSTILE_HOME_CHILD", "1")
-        .output()
-        .unwrap();
+        .env("USERPROFILE", &root)
+        .env("APPDATA", &app_data)
+        .env("ENGRAM_TEST_HOSTILE_HOME_CHILD", "1");
+    // Windows needs its system root and a temporary directory to start a
+    // process and create scratch space; neither names a config location.
+    for key in ["SystemRoot", "TEMP", "TMP"] {
+        if let (true, Some(value)) = (cfg!(windows), std::env::var_os(key)) {
+            child.env(key, value);
+        }
+    }
+    let output = child.output().unwrap();
     std::fs::remove_dir_all(root).unwrap();
     assert!(
         output.status.success(),

@@ -502,23 +502,27 @@ pub(crate) mod tests {
     #[test]
     fn live_enumerate_shape_yields_only_bound_roots() {
         // Same keys and nesting as Entorhinal 0.1.27's real `enumerate` reply
-        // (after the `result` envelope is removed), with invented paths.
+        // (after the `result` envelope is removed), with invented paths. Roots
+        // must be absolute, which on Windows needs a drive.
+        let w = if cfg!(windows) { r"C:\w" } else { "/w" };
+        let one = PathBuf::from(w).join("one");
+        let odd = PathBuf::from(w).join("odd");
         let reply = json!({
             "generation": 333,
             "incarnation": "inc-1",
-            "workspaces": [{"root": "/w"}],
+            "workspaces": [{"root": w}],
             "projects": [{
                 "projectId": "pj-1", "name": "one", "workspaceId": null, "implicit": false,
-                "refKind": "root", "lastRouteActivityMs": 5, "roots": ["/w/one", "/w/odd"],
+                "refKind": "root", "lastRouteActivityMs": 5, "roots": [one, odd],
                 "rootRecords": [
-                    {"root": "/w/one", "identity": "bound", "approval": {}, "incarnation": "i",
+                    {"root": one, "identity": "bound", "approval": {}, "incarnation": "i",
                      "registrationEpoch": "e", "remotes": [], "rootKey": {}, "rootKeyMismatch": false},
-                    {"root": "/w/odd", "identity": "unverifiable", "approval": {}, "incarnation": "i",
+                    {"root": odd, "identity": "unverifiable", "approval": {}, "incarnation": "i",
                      "registrationEpoch": "e", "remotes": [], "rootKey": {}, "rootKeyMismatch": false}
                 ]
             }]
         });
-        assert_eq!(bound_roots(reply).unwrap(), vec![PathBuf::from("/w/one")]);
+        assert_eq!(bound_roots(reply).unwrap(), vec![one]);
     }
 
     #[test]

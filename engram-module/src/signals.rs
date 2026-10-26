@@ -277,6 +277,13 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         for (name, files) in supplies {
+            // Linux names a USB-C supply with a ':'; Windows cannot hold that
+            // character in a file name. Classification ignores names anyway.
+            let name = if cfg!(windows) {
+                name.replace(':', "_")
+            } else {
+                name.to_string()
+            };
             let dir = root.join(name);
             std::fs::create_dir_all(&dir).unwrap();
             for (file, value) in *files {
