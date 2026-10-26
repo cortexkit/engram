@@ -2763,7 +2763,7 @@ struct EngramState {
     /// The scheduler's most recent power and network-cost sample, reported by
     /// `backup.status`. Shared so a status read never probes: the sample is
     /// taken once per scheduler tick, and a probe can block for its timeout.
-    signals: Option<Arc<SignalsSnapshot>>,
+    signals: Arc<SignalsSnapshot>,
     store: Option<engram_store::EngramStore>,
     keystore: Option<keystore::KeystoreFile>,
     connection_file_path: PathBuf,
@@ -2852,7 +2852,7 @@ impl Default for EngramState {
     fn default() -> Self {
         Self {
             operator: Default::default(),
-            signals: None,
+            signals: Default::default(),
             store: None,
             keystore: None,
             connection_file_path: PathBuf::new(),
@@ -5509,11 +5509,7 @@ impl EngramState {
         // provider that produced each value. Reported from memory: a probe
         // here can block for its whole timeout, so status never samples. Null
         // until the scheduler's first tick.
-        status["signals"] = self
-            .signals
-            .as_ref()
-            .map(|signals| signals.status_json())
-            .unwrap_or(serde_json::Value::Null);
+        status["signals"] = self.signals.status_json();
         status
     }
 
@@ -18509,7 +18505,7 @@ where
     }
     let state = Arc::new(EngramState {
         operator: operator_confirm::Connection::new(&ack.subc_ops),
-        signals: Some(Arc::new(SignalsSnapshot::default())),
+        signals: Default::default(),
         store,
         keystore,
         catalog_write_error,
@@ -19221,9 +19217,9 @@ struct SignalsSample {
 }
 
 impl SignalsSnapshot {
-    /// Keep `sample` as the most recent one. A poisoned lock only means an
-    /// earlier reader panicked; the sample itself is a plain value, so it is
-    /// still worth reporting.
+    /// Keep this tick's sample as the most recent one. A poisoned lock only
+    /// means an earlier reader panicked; the sample itself is a plain value,
+    /// so it is still worth reporting.
     fn record(
         &self,
         sampled_at_unix: u64,
@@ -19313,9 +19309,7 @@ async fn scheduler_loop_with_params(state: Arc<EngramState>, scheduler_params: s
                 let power = signals::sample_power_status();
                 let network_cost = signals::sample_network_cost();
                 let flags = signals::to_scheduler_flags(power.value, network_cost.value, metered_optin);
-                if let Some(signals) = state.signals.as_ref() {
-                    signals.record(now_unix, power, network_cost);
-                }
+                state.signals.record(now_unix, power, network_cost);
                 let inputs = engram_core::scheduler::SchedulerInputs {
                     now_ms: now_unix.saturating_mul(1000),
                     on_ac: flags.on_ac,
@@ -31971,7 +31965,7 @@ mod tests {
             path,
             EngramState {
                 operator: Default::default(),
-                signals: Some(Arc::new(SignalsSnapshot::default())),
+                signals: Default::default(),
                 store: Some(store),
                 keystore: Some(keystore),
                 connection_file_path,
