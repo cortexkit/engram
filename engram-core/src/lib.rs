@@ -63,6 +63,8 @@ pub mod staging;
 pub mod ulid;
 #[cfg(all(feature = "client", any(windows, test)))]
 mod volume_identity;
+#[cfg(feature = "client")]
+pub mod windows_power;
 pub mod wire_hex;
 pub mod worker_token;
 pub mod wrapper;

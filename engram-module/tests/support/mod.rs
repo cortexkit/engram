@@ -25,7 +25,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Re-run this libtest case from an immutable ckdev copy before any fixture is
 /// built. The daemon refuses its scripted presence provider in other binaries;
-/// running there could otherwise fall back to real Touch ID on a developer Mac.
+/// running there could otherwise fall back to the real Touch ID prompt on a
+/// developer's macOS machine.
 pub(crate) fn run_as_ckdev_test() -> bool {
     let executable = std::env::current_exe().unwrap();
     if executable

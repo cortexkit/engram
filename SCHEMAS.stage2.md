@@ -23,6 +23,18 @@ are validated before confirmation, and a refusal never enters the operation.
 they do not replace operator presence. Callers must allow **at least 300 s**
 for a gated call (the confirmation exchange alone may take 290 s).
 
+Presence is macOS-only today, but the locked daemon advertises
+`operator.confirm` on every system. On Windows its provider reports no
+presence, so every gated method below refuses before it enters the operation
+with `operator_presence_unavailable`. On Linux it refuses the same way,
+because polkit agents may show only a fixed message and a person must
+see what they approve. Both refusals carry `detail.daemonCode` with a reason
+such as `no_presence`. These operations stay refused on both systems until the
+daemon ships a presence provider there. An older daemon that does not
+advertise `operator.confirm` refuses with `operator_confirm_failed` and
+`detail.daemonCode` `unsupported_control_frame`. Every branch refuses before
+the operation is entered.
+
 Gated methods: `engram.purge`, `engram.unenroll`, `engram.retention_set`,
 `engram.quota_set`, `engram.enroll`, `engram.recover`,
 `engram.recovery_confirm`, `engram.revoke`, `engram.enroll_approve`,
@@ -210,6 +222,32 @@ header hash, eight zero bytes, and the terminal sequence as a big-endian u64.
 A regression or continuation past a retired root returns
 `root_equivocation`.
 
+
+## `backup.status` signals
+
+`backup.status` reports `signals`, the scheduler's most recent power and
+network sample. It is `null` before the first sample, which happens on the
+scheduler's first tick; otherwise it is:
+
+```json
+{ "sampledAt": <unix seconds>,
+  "power": { "value": "ac" | "battery" | "unknown", "source": "<provider>" },
+  "networkCost": { "value": "unmetered" | "metered" | "unknown", "source": "<provider>" } }
+```
+
+The status call reads the stored sample and never probes; a probe can block
+for its whole timeout, and a status read must not wait on one.
+
+| OS | `power.source` | `networkCost.source` |
+| --- | --- | --- |
+| macOS | `pmset` (unknown when it fails, times out or is unparsable) | `none` |
+| Linux | `power_supply_class` (unknown when unreadable or empty) | `networkmanager` (unknown when busctl fails, or `Metered` is 0 or malformed) |
+| Windows | `GetSystemPowerStatus` (unknown on `ACLineStatus` 255 or an API failure) | `none` |
+
+`source` names the provider the OS attempted, whatever the outcome; `none`
+appears only where the OS has no provider, and then `value` is always
+`unknown`. An unknown network class is still treated as unmetered for
+uploading, so a missing answer never stops a scheduled upload on its own.
 
 ## Agent-sync internal service
 

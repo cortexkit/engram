@@ -182,10 +182,23 @@ and the cutover tooling for reseed) build and sign the record and send it with
 the JWT they already require. Device signatures are not evidence of current
 operator approval: the module holds those keys even when a local program is
 the caller. Destructive and secret-bearing management operations therefore
-also require a fresh daemon-mediated Touch ID approval before execution.
-Every refusal fails closed, and a retry asks again. See `SCHEMAS.stage2.md`,
-"Operator approval", for the methods, named refusals and caller timeout.
-`ReseedOverride` tooling still requires the recovery code as well.
+also require a fresh daemon-mediated presence approval (Touch ID on macOS)
+before execution. Every refusal fails closed, and a retry asks again. See
+`SCHEMAS.stage2.md`, "Operator approval", for the methods, named refusals and
+caller timeout. `ReseedOverride` tooling still requires the recovery code as
+well.
+
+Presence is macOS-only today, but the locked daemon advertises
+`operator.confirm` on every system. On Windows its provider reports no
+presence, so every gated method refuses before it enters the operation with
+`operator_presence_unavailable`. On Linux it refuses the same way: polkit
+agents may show only a fixed message, and a person must see what they approve.
+Both refusals name a reason in `detail.daemonCode`, such as `no_presence`.
+These operations stay refused on both systems until the daemon ships a
+presence provider there. An older daemon that does not advertise
+`operator.confirm` refuses with `operator_confirm_failed` and
+`detail.daemonCode` `unsupported_control_frame`. Every branch refuses before
+the operation is entered, and every refusal fails closed.
 
 ## Open item not settled here
 
