@@ -398,6 +398,14 @@ pub(crate) mod windows_tests {
         dir
     }
 
+    /// Join a `/`-separated relative path one component at a time, so the
+    /// result uses native separators in displayed text and command lines.
+    pub(crate) fn at(base: &Path, relative: &str) -> PathBuf {
+        relative
+            .split('/')
+            .fold(base.to_path_buf(), |path, component| path.join(component))
+    }
+
     fn icacls(path: &Path, grant: &str) {
         let output = std::process::Command::new("icacls")
             .arg(path)
@@ -427,7 +435,7 @@ pub(crate) mod windows_tests {
     /// call runs in PowerShell; .NET's ACL classes would rewrite a null DACL
     /// into an explicit Everyone entry instead.
     pub(crate) fn set_null_dacl(path: &Path) {
-        const SCRIPT: &str = r#"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class EngramNullDacl { [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] public static extern uint SetNamedSecurityInfoW(string name, int type, uint information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl); }'; exit [EngramNullDacl]::SetNamedSecurityInfoW($env:ENGRAM_NULL_DACL_PATH, 1, 0x80000004, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)"#;
+        const SCRIPT: &str = r#"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class EngramNullDacl { [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] public static extern uint SetNamedSecurityInfoW(string name, int type, int information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl); }'; exit [EngramNullDacl]::SetNamedSecurityInfoW($env:ENGRAM_NULL_DACL_PATH, 1, 0x80000004, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)"#;
         let output = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
             .env("ENGRAM_NULL_DACL_PATH", path)
@@ -468,28 +476,28 @@ pub(crate) mod windows_tests {
         let scratch_parent = unique_dir("repair-target");
         let scratch = scratch_parent.join(".target.engram-restore-run");
         for dir in [
-            data.join("staging/generation"),
-            data.join("staging/restore-unit/run/participant-0"),
-            data.join("restore/run/undo/configs_tree"),
-            data.join("restore-backups/run/configs_tree"),
+            at(&data, "staging/generation"),
+            at(&data, "staging/restore-unit/run/participant-0"),
+            at(&data, "restore/run/undo/configs_tree"),
+            at(&data, "restore-backups/run/configs_tree"),
             data.join("records"),
             data.join("session-read-cache"),
-            scratch.join("restore-backups/configs_tree"),
+            at(&scratch, "restore-backups/configs_tree"),
         ] {
             std::fs::create_dir_all(dir).unwrap();
         }
         for file in [
             data.join("keystore.json"),
-            data.join("records/row.json"),
-            data.join("session-read-cache/object"),
-            data.join("staging/restore-unit/run/participant-0/payload"),
+            at(&data, "records/row.json"),
+            at(&data, "session-read-cache/object"),
+            at(&data, "staging/restore-unit/run/participant-0/payload"),
         ] {
             std::fs::write(file, b"engram-authored").unwrap();
         }
         let originals = [
-            data.join("restore/run/undo/configs_tree/original"),
-            data.join("restore-backups/run/configs_tree/original"),
-            scratch.join("restore-backups/configs_tree/original"),
+            at(&data, "restore/run/undo/configs_tree/original"),
+            at(&data, "restore-backups/run/configs_tree/original"),
+            at(&scratch, "restore-backups/configs_tree/original"),
         ];
         for original in &originals {
             std::fs::write(original, b"the user's original").unwrap();
@@ -503,9 +511,9 @@ pub(crate) mod windows_tests {
         let original_acls = originals
             .iter()
             .chain([
-                &data.join("restore/run/undo/configs_tree"),
-                &data.join("restore-backups/run/configs_tree"),
-                &scratch.join("restore-backups/configs_tree"),
+                &at(&data, "restore/run/undo/configs_tree"),
+                &at(&data, "restore-backups/run/configs_tree"),
+                &at(&scratch, "restore-backups/configs_tree"),
             ])
             .map(|path| (path.clone(), read_acl(path)))
             .collect::<Vec<_>>();
@@ -516,19 +524,19 @@ pub(crate) mod windows_tests {
             data.clone(),
             data.join("keystore.json"),
             data.join("records"),
-            data.join("records/row.json"),
+            at(&data, "records/row.json"),
             data.join("restore"),
-            data.join("restore/run"),
+            at(&data, "restore/run"),
             data.join("restore-backups"),
-            data.join("restore-backups/run"),
+            at(&data, "restore-backups/run"),
             data.join("session-read-cache"),
-            data.join("session-read-cache/object"),
+            at(&data, "session-read-cache/object"),
             data.join("staging"),
-            data.join("staging/generation"),
-            data.join("staging/restore-unit"),
-            data.join("staging/restore-unit/run"),
-            data.join("staging/restore-unit/run/participant-0"),
-            data.join("staging/restore-unit/run/participant-0/payload"),
+            at(&data, "staging/generation"),
+            at(&data, "staging/restore-unit"),
+            at(&data, "staging/restore-unit/run"),
+            at(&data, "staging/restore-unit/run/participant-0"),
+            at(&data, "staging/restore-unit/run/participant-0/payload"),
             scratch.clone(),
             scratch.join("restore-backups"),
         ];
@@ -559,13 +567,13 @@ pub(crate) mod windows_tests {
         std::fs::write(external.join("outside"), b"another program's file").unwrap();
         grant_everyone(&external);
         let external_acls = [read_acl(&external), read_acl(&external.join("outside"))];
-        let handoff = data.join("staging/restore-unit/run");
+        let handoff = at(&data, "staging/restore-unit/run");
         engram_core::private_fs::create_dir_all(&handoff).unwrap();
         engram_core::private_fs::write(handoff.join("payload"), b"private").unwrap();
         crate::private_data::verify_private_tree(&handoff).unwrap();
         let links = [
             data.join("linked-container"),
-            data.join("staging/linked-run"),
+            at(&data, "staging/linked-run"),
             data.join("records"),
             handoff.join("linked"),
         ];
@@ -612,16 +620,16 @@ pub(crate) mod windows_tests {
         let root = unique_dir("tree");
         let tree = root.join("handoff");
         engram_core::private_fs::create_dir_all(tree.join("nested")).unwrap();
-        engram_core::private_fs::write(tree.join("nested/file"), b"private").unwrap();
+        engram_core::private_fs::write(at(&tree, "nested/file"), b"private").unwrap();
         verify_private_tree(&tree).unwrap();
 
-        grant_users_read(&tree.join("nested/file"));
+        grant_users_read(&at(&tree, "nested/file"));
         let refusal = verify_private_tree(&tree).unwrap_err();
         assert!(
-            refusal.contains(&tree.join("nested/file").display().to_string()),
+            refusal.contains(&at(&tree, "nested/file").display().to_string()),
             "{refusal}"
         );
-        std::fs::remove_file(tree.join("nested/file")).unwrap();
+        std::fs::remove_file(at(&tree, "nested/file")).unwrap();
         verify_private_tree(&tree).unwrap();
 
         set_null_dacl(&tree.join("nested"));
