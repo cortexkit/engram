@@ -38,23 +38,23 @@ pub const METHODS: &[&str] = &[
 ];
 type Result<T> = std::result::Result<T, Value>;
 
-/// What a participant should do after a refusal from a retention method.
+/// What a participant should do after a classified door refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefusalNext {
     /// The condition can clear without the caller changing the request; send
     /// it again later. The meaning says what clears it.
     Retry,
-    /// Sending the same request again cannot succeed; fix the request or give
-    /// up on it.
+    /// Stop this request or writer as the meaning directs; do not retry it
+    /// unchanged while the condition holds.
     Stop,
     /// Retention is switched off on this cloud; treat the call as a no-op.
     NoOp,
 }
 
-/// One refusal code a retention method can return.
+/// One refusal code a door method can return.
 #[derive(Debug)]
-// `meaning` and `next` are documentation that tests check is complete; the
-// door itself sends only the code.
+// `meaning` and `next` are documentation whose completeness the tests check;
+// they are not sent with refusals.
 #[allow(dead_code)]
 pub struct RetentionRefusal {
     pub code: &'static str,
@@ -67,6 +67,132 @@ const CHECKPOINT: &str = "session.checkpoint";
 const TRIM: &str = "session.trim";
 const RELEASE: &str = "cut.release";
 const DIGEST: &str = "session.digest";
+const ADMIT: &str = "session.admit";
+const COVER: &str = "session.cover";
+const READ: &str = "session.read";
+const OFFSETS: &str = "session.offsets";
+const STREAM_METHODS: &[&str] = &[ADMIT, COVER, READ, OFFSETS];
+
+/// The closed refusal contract for stream admission, coverage and reads.
+/// Keep this separate from retention: a pending handoff stops a writer, while
+/// a trim request may wait for the handoff to be abandoned. Errors from underlying
+/// store or cloud calls not listed here surface only as `unavailable`.
+pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
+    RetentionRefusal {
+        code: "invalid_request",
+        methods: STREAM_METHODS,
+        meaning: "A parameter is missing, malformed or out of range; fix `detail.field` before resending.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "caller_forbidden",
+        methods: STREAM_METHODS,
+        meaning: "The caller needs a current, unscoped door binding with a daemon-attested module principal.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "stream_label_too_long",
+        methods: STREAM_METHODS,
+        meaning: "The caller's module ID makes a stream label longer than 64 bytes; use a shorter module ID.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "unavailable",
+        methods: STREAM_METHODS,
+        meaning: "Storage, cloud access, authentication or complete range verification failed; retry after service or verified data is available.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "record_too_large",
+        methods: &[ADMIT, READ],
+        meaning: "The payload or read limit exceeds `detail.cap`; send a smaller admission or page.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "response_too_large",
+        methods: STREAM_METHODS,
+        meaning: "The serialized reply exceeds `detail.cap`; the operation may have completed. Check offsets or state before a narrower request or repairing the oversized error source.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "offset_mismatch",
+        methods: &[ADMIT],
+        meaning: "The admission does not start at the current durable end; resend from `detail.expectedOffset`.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "lease_acquiring",
+        methods: &[ADMIT],
+        meaning: "Lease acquisition is ambiguous or takeover verification is pending; clears after acquisition and import finish.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "lease_unavailable",
+        methods: &[ADMIT, COVER, READ],
+        meaning: "Cloud work needs enrollment, a cloud target or a successful cloud exchange; retry once those are available (reads do not acquire a lease).",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "lease_held_elsewhere",
+        methods: &[ADMIT],
+        meaning: "Another device holds an unexpired lease; stop this writer and use the holder or arrange a handoff.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "lease_not_writable",
+        methods: &[ADMIT],
+        meaning: "The local lease is in a non-writable terminal or handoff state; stop this writer and recover on the rightful holder.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "container_handed_off",
+        methods: &[ADMIT],
+        meaning: "This device handed off the container; stop this writer and continue on the receiver.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_pending_handoff",
+        methods: &[ADMIT],
+        meaning: "A published cut fences admission while awaiting handoff; stop this writer, though abandoning the move clears the fence.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "offset_out_of_range",
+        methods: &[READ],
+        meaning: "The read starts past the stream or cut end; resend at or below `detail.streamEnd`.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "below_floor",
+        methods: &[READ],
+        meaning: "The read starts below the committed trim floor; restart at `detail.floor` using its authenticated midstate.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_not_published",
+        methods: &[READ],
+        meaning: "The local cut is pending, aborted or failed; use a cut with a published, verified cloud manifest.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "not_found",
+        methods: &[READ],
+        meaning: "The cut has no cloud manifest; stop this import and obtain a published cut.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "verify_failed",
+        methods: &[READ],
+        meaning: "The cut manifest fails authentication, historical roster or cutId binding checks; do not import it.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_item_missing",
+        methods: &[READ],
+        meaning: "The verified manifest has no item for this session and caller's stream; use a cut that includes it.",
+        next: RefusalNext::Stop,
+    },
+];
 
 /// The complete set of refusal codes `session.checkpoint`, `session.trim`,
 /// `session.digest` and `cut.release` can return, so a participant can classify each by code
@@ -204,6 +330,7 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
 fn documented(method: &str, code: &str) -> bool {
     RETENTION_REFUSALS
         .iter()
+        .chain(STREAM_REFUSALS)
         .any(|r| r.code == code && r.methods.contains(&method))
 }
 
@@ -609,6 +736,40 @@ fn admit_locally(
 }
 
 pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) -> Result<Value> {
+    execute_inner(state, stream, method, params).map_err(|error| {
+        if STREAM_METHODS.contains(&method) {
+            stream_error(method, error)
+        } else {
+            error
+        }
+    })
+}
+
+/// Store and cloud calls made by stream door handlers can add internal error
+/// codes. Preserve only codes classified for the door method in STREAM_REFUSALS.
+fn stream_error(method: &str, error: Value) -> Value {
+    if error["error"].as_str().is_some_and(|code| {
+        STREAM_REFUSALS
+            .iter()
+            .any(|row| row.code == code && row.methods.contains(&method))
+    }) {
+        error
+    } else {
+        storage(error)
+    }
+}
+
+/// A cloud reply's validation or authorization failure is not a bad door
+/// request. Only the cut's publication, presence and authentication refusals
+/// retain their own codes; other cloud failures are retryable unavailability.
+fn cut_read_error(error: Value) -> Value {
+    match error["error"].as_str() {
+        Some("cut_not_published" | "not_found" | "verify_failed" | "unavailable") => error,
+        _ => storage(error),
+    }
+}
+
+fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value) -> Result<Value> {
     // An unknown method is refused before any parameter is read, so a call
     // sent to the wrong service is named as such rather than as a missing
     // parameter of a method this service never had.
@@ -741,7 +902,7 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
         // against its signature, the roster at its own control head and the
         // cutId binding, so the digest returned below is one the participant
         // can trust; a pending or unknown cut is refused before this point.
-        let cut = crate::cut_ops::read(state, id)?;
+        let cut = crate::cut_ops::read(state, id).map_err(cut_read_error)?;
         let item = cut
             .items
             .iter()
@@ -1986,6 +2147,158 @@ mod tests {
             "{method} returned undocumented refusal {code}: {error}"
         );
         code
+    }
+
+    #[test]
+    fn stream_refusal_list_is_complete_and_hides_undocumented_errors() {
+        for (method, codes) in [
+            (
+                ADMIT,
+                &[
+                    "record_too_large",
+                    "offset_mismatch",
+                    "lease_acquiring",
+                    "lease_unavailable",
+                    "lease_held_elsewhere",
+                    "lease_not_writable",
+                    "container_handed_off",
+                    "cut_pending_handoff",
+                ][..],
+            ),
+            (COVER, &["lease_unavailable"][..]),
+            (
+                READ,
+                &[
+                    "record_too_large",
+                    "lease_unavailable",
+                    "offset_out_of_range",
+                    "below_floor",
+                    "cut_not_published",
+                    "not_found",
+                    "verify_failed",
+                    "cut_item_missing",
+                ][..],
+            ),
+            (OFFSETS, &[][..]),
+        ] {
+            for code in codes.iter().copied().chain([
+                "invalid_request",
+                "caller_forbidden",
+                "stream_label_too_long",
+                "unavailable",
+                "response_too_large",
+            ]) {
+                assert!(documented(method, code), "{method} {code}");
+                let error = json!({"error":code,"detail":{"test":"preserved"}});
+                assert_eq!(stream_error(method, error.clone()), error);
+            }
+            let (_dir, state) = fixture();
+            let error = execute(&state, S, method, &json!({})).unwrap_err();
+            assert_eq!(documented_code(method, error), "invalid_request");
+            // Internal store conflicts and codes belonging only to another
+            // method must not be exposed as new refusal codes to callers.
+            for error in [
+                json!({"error":"internal_store_conflict"}),
+                json!({"error":"trim_cut_reserved"}),
+                json!({"error":"writer_upload_failed"}),
+                json!({"error":"takeover_verification_failed"}),
+                storage(engram_store::EngramStoreError::Conflict(
+                    engram_store::StoreConflict {
+                        reason: "internal_store_conflict",
+                    },
+                )),
+            ] {
+                assert_eq!(stream_error(method, error)["error"], "unavailable");
+            }
+        }
+        for row in STREAM_REFUSALS {
+            assert!(!row.meaning.is_empty() && !row.methods.is_empty());
+            assert!(row
+                .methods
+                .iter()
+                .all(|method| STREAM_METHODS.contains(method)));
+            assert_eq!(
+                row.next,
+                if matches!(
+                    row.code,
+                    "unavailable" | "lease_acquiring" | "lease_unavailable"
+                ) {
+                    RefusalNext::Retry
+                } else {
+                    RefusalNext::Stop
+                },
+                "{} next action",
+                row.code
+            );
+            assert_eq!(
+                STREAM_REFUSALS
+                    .iter()
+                    .filter(|r| r.code == row.code)
+                    .count(),
+                1,
+                "{} is listed once",
+                row.code
+            );
+        }
+        for code in [
+            "cut_not_published",
+            "not_found",
+            "verify_failed",
+            "unavailable",
+        ] {
+            assert_eq!(cut_read_error(refusal(code)), refusal(code));
+        }
+        for code in [
+            "invalid_request",
+            "caller_forbidden",
+            "too_large",
+            "key_unavailable",
+            "decrypt_failed",
+            "not_member",
+            "head_moved",
+            "version_moved",
+            "id_reused",
+            "control_head_stale",
+        ] {
+            assert_eq!(cut_read_error(refusal(code))["error"], "unavailable");
+        }
+        let (_dir, state) = fixture();
+        let id = [31; 16];
+        active(&state, id);
+        let error = execute(&state, S, ADMIT, &params(id, 1, b"x")).unwrap_err();
+        assert_eq!(documented_code(ADMIT, error), "offset_mismatch");
+        for (state_value, expected) in [
+            (LeaseState::TakeoverVerify, "lease_acquiring"),
+            (LeaseState::Handoff, "lease_not_writable"),
+        ] {
+            lease(&state, id, state_value);
+            let error = execute(&state, S, ADMIT, &params(id, 0, b"x")).unwrap_err();
+            assert_eq!(documented_code(ADMIT, error), expected);
+        }
+        let (ty, bytes) = crate::reply::body(
+            subc_protocol::FrameType::Response,
+            &json!({"result":"x".repeat(crate::reply::MAX_BODY_BYTES)}),
+        )
+        .unwrap();
+        assert_eq!(ty, subc_protocol::FrameType::Error);
+        let error: subc_protocol::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        for method in STREAM_METHODS {
+            assert!(documented(method, &error.code), "{method} {}", error.code);
+        }
+        let contract = include_str!("../../SESSION_WRITER_CONTRACT.md");
+        for row in STREAM_REFUSALS.iter().chain(RETENTION_REFUSALS) {
+            let methods = row
+                .methods
+                .iter()
+                .map(|method| format!("`{method}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let rendered = format!(
+                "| `{}` | {} | {} | {:?} |",
+                row.code, methods, row.meaning, row.next
+            );
+            assert!(contract.lines().any(|line| line == rendered), "{rendered}");
+        }
     }
 
     #[test]

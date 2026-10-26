@@ -18,6 +18,25 @@ prebuild = [
 ]
 
 [[control]]
+id = "session-stream-refusal-table"
+guards = "Every stream method refusal is classified and rendered in the participant contract"
+file = "engram-module/src/session_door.rs"
+old = '''    RetentionRefusal {
+        code: "offset_mismatch",
+        methods: &[ADMIT],
+        meaning: "The admission does not start at the current durable end; resend from `detail.expectedOffset`.",
+        next: RefusalNext::Stop,
+    },'''
+new = '''    // Admission offset mismatch classification removed. NON-VACUITY BREAK'''
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::stream_refusal_list_is_complete_and_hides_undocumented_errors"]
+expect_message = "session.admit offset_mismatch"
+
+[[control]]
 id = "session-trim-handed-off-precedes-reservation"
 guards = "A handed-off source reports Stop rather than retrying its stale cut reservation"
 file = "engram-store/src/retention.rs"

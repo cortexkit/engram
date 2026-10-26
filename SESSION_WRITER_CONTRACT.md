@@ -438,8 +438,11 @@ its own stream stable during recovery; these calls do not reserve a snapshot
 against concurrent admission or trim.
 
 Door `session.read {sessionRef, fromOffset, limit, cutId?}` returns
-`{bytes, fromOffset, endOffset, streamEnd}`: a flat byte range of the caller's
-own stream, not a list of records. A read may start or stop inside a record,
+`{bytes, fromOffset, endOffset, streamEnd}` without `cutId`, and
+`{bytes, fromOffset, endOffset, streamEnd, digest, floor, midstate: {chaining, tail}}`
+with `cutId`, whether or not retention is enabled. `bytes` is lowercase hex
+encoding of a flat byte range of the caller's own stream, not a list of records.
+A read may start or stop inside a record,
 record boundaries are not reproduced, and other streams in the container are
 never returned. `limit` counts raw payload bytes; its ceiling is also
 **1,048,576 (1 MiB)** for every stream, so a hex reply fits the same frame as an
@@ -453,6 +456,26 @@ As with `cut.read`, a cut with no cloud manifest is refused `not_found` and a
 manifest that fails authentication is refused `verify_failed`; a cut with no item for the caller's stream
 is refused `cut_item_missing`. A local seal or publication flag never replaces
 the signed cloud manifest (including its historical roster and cutId binding).
+On every cut-bound reply, `digest` is the lowercase hex encoding of the 32-byte
+SHA-256 digest of the caller's original stream bytes `[0, streamEnd)`, taken
+from that cloud-verified signed manifest, never recomputed from the bytes in
+the reply. `floor` is the committed trim floor. `midstate` is the SHA-256
+running state after `[0, floor)`: `chaining` is the lowercase hex encoding of
+the 32-byte chaining value (eight big-endian 32-bit words), and `tail` is the
+lowercase hex encoding of the unprocessed bytes after the last full 64-byte
+block (fewer than 64 bytes). For an untrimmed stream, `floor` is `0` and
+`midstate` is the fresh SHA-256 state (the initial chaining value and an empty
+`tail`). These fields are present even on empty cut-bound pages.
+
+An importer must read pages contiguously from `floor` to `streamEnd`, using the
+same `cutId` and each reply's `endOffset` as the next `fromOffset`. Check the
+page offsets and decoded byte lengths, and keep `streamEnd`, `digest`, `floor`
+and `midstate` consistent across pages; if the floor changes, restart verification
+from the new floor rather than skipping bytes. Resume SHA-256 from `midstate`
+with an already-hashed byte count of `floor`, feed the decoded bytes in order,
+and finalize at `streamEnd`. Compare the resulting digest with `digest` before
+accepting the stream, including when `floor == streamEnd` and no bytes remain.
+
 For a cut, the local WAL is used only when the per-record index's SHA-256 at
 the exact cut end equals the manifest digest. Otherwise the read verifies the
 current cloud token and hashes the stream's cloud prefix through the cut end;
@@ -469,9 +492,8 @@ With retention enabled, every read below its stream's committed floor refuses
 `below_floor`, carrying `floor` in `detail`. Local reads use the confirmed-state
 mirror; cloud reads take floor, midstate and replay from one authenticated
 commit snapshot, never a possibly missing or stale local mirror. Cut-bound
-replies add `floor` and `midstate: {chaining, tail}` as hex. Their SHA-256 prefix
-verification resumes from that state at the floor, so the digest remains over
-the original `[0, cut end)`, not just the retained suffix. Both the local loop
+SHA-256 prefix verification resumes from that state at the floor, so the digest
+remains over the original `[0, cut end)`, not just the retained suffix. Both the local loop
 and cloud/local stitch skip absent local WAL seqs as "not held locally".
 
 Door `session.checkpoint {sessionRef, start, end}` and `session.trim
@@ -484,9 +506,71 @@ reserving cut anywhere in the container. Its `{requestedFloor, committedFloor}`
 reply distinguishes the local request from the signed floor. The API's
 refusals, explicit `cut.release` protocol and participant obligations are in
 `AGENT_SYNC.md`, "Checkpoints and opt-in trim" and "Explicit reservation
-release". `RETENTION_REFUSALS` in `session_door.rs` is the closed
-method-specific refusal table; it includes common validation failures as well
-as the retention-specific codes.
+release". The closed method-specific refusal tables below include common
+validation failures as well as method-specific codes. They mirror
+`STREAM_REFUSALS` and `RETENTION_REFUSALS` in `session_door.rs`. The stream table
+is separate because `cut_pending_handoff` stops a writer, whereas trim can wait
+for the pending cut handoff to be abandoned. Errors from underlying store or
+cloud calls not listed for a method surface as `unavailable`, not as new refusal codes. An
+unknown method name is refused `invalid_request` before parameter validation,
+with `detail.method` and `detail.service`; it is not a refusal from one of the
+named methods.
+
+### Stream method refusals
+
+`Retry` means the unchanged request may succeed after the stated condition
+clears. `Stop` means stop that request or writer as directed, rather than
+retrying unchanged while the condition holds. Extra refusal fields such as
+`expectedOffset`, `streamEnd`, `floor`, `cap`, `cutId` and lease `state` are
+carried in the protocol error's `detail` object.
+
+| code | methods | meaning | next |
+| --- | --- | --- | --- |
+| `invalid_request` | `session.admit`, `session.cover`, `session.read`, `session.offsets` | A parameter is missing, malformed or out of range; fix `detail.field` before resending. | Stop |
+| `caller_forbidden` | `session.admit`, `session.cover`, `session.read`, `session.offsets` | The caller needs a current, unscoped door binding with a daemon-attested module principal. | Stop |
+| `stream_label_too_long` | `session.admit`, `session.cover`, `session.read`, `session.offsets` | The caller's module ID makes a stream label longer than 64 bytes; use a shorter module ID. | Stop |
+| `unavailable` | `session.admit`, `session.cover`, `session.read`, `session.offsets` | Storage, cloud access, authentication or complete range verification failed; retry after service or verified data is available. | Retry |
+| `record_too_large` | `session.admit`, `session.read` | The payload or read limit exceeds `detail.cap`; send a smaller admission or page. | Stop |
+| `response_too_large` | `session.admit`, `session.cover`, `session.read`, `session.offsets` | The serialized reply exceeds `detail.cap`; the operation may have completed. Check offsets or state before a narrower request or repairing the oversized error source. | Stop |
+| `offset_mismatch` | `session.admit` | The admission does not start at the current durable end; resend from `detail.expectedOffset`. | Stop |
+| `lease_acquiring` | `session.admit` | Lease acquisition is ambiguous or takeover verification is pending; clears after acquisition and import finish. | Retry |
+| `lease_unavailable` | `session.admit`, `session.cover`, `session.read` | Cloud work needs enrollment, a cloud target or a successful cloud exchange; retry once those are available (reads do not acquire a lease). | Retry |
+| `lease_held_elsewhere` | `session.admit` | Another device holds an unexpired lease; stop this writer and use the holder or arrange a handoff. | Stop |
+| `lease_not_writable` | `session.admit` | The local lease is in a non-writable terminal or handoff state; stop this writer and recover on the rightful holder. | Stop |
+| `container_handed_off` | `session.admit` | This device handed off the container; stop this writer and continue on the receiver. | Stop |
+| `cut_pending_handoff` | `session.admit` | A published cut fences admission while awaiting handoff; stop this writer, though abandoning the move clears the fence. | Stop |
+| `offset_out_of_range` | `session.read` | The read starts past the stream or cut end; resend at or below `detail.streamEnd`. | Stop |
+| `below_floor` | `session.read` | The read starts below the committed trim floor; restart at `detail.floor` using its authenticated midstate. | Stop |
+| `cut_not_published` | `session.read` | The local cut is pending, aborted or failed; use a cut with a published, verified cloud manifest. | Stop |
+| `not_found` | `session.read` | The cut has no cloud manifest; stop this import and obtain a published cut. | Stop |
+| `verify_failed` | `session.read` | The cut manifest fails authentication, historical roster or cutId binding checks; do not import it. | Stop |
+| `cut_item_missing` | `session.read` | The verified manifest has no item for this session and caller's stream; use a cut that includes it. | Stop |
+
+### Retention method refusals
+
+`NoOp` means retention is disabled on this cloud; treat the call as a no-op.
+`session.digest` remains a local-only call even when cloud retention is disabled.
+
+| code | methods | meaning | next |
+| --- | --- | --- | --- |
+| `invalid_request` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | A parameter is missing, malformed or out of range; `detail.field` names it. | Stop |
+| `caller_forbidden` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | The caller is not a daemon-attested module on an unscoped door binding (cut.release additionally admits only Entorhinal). | Stop |
+| `stream_label_too_long` | `session.checkpoint`, `session.trim`, `session.digest` | The caller's module ID makes a stream label longer than 64 bytes. | Stop |
+| `unavailable` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | Local storage failed, or, for cloud-backed retention methods, the cloud is unreachable and nothing local proves the retention plane is enabled. | Retry |
+| `offset_out_of_range` | `session.digest` | The requested end exceeds the durable end; `detail.streamEnd` names it. | Stop |
+| `below_floor` | `session.digest` | The requested end precedes the committed trim floor; `detail.floor` names it. | Stop |
+| `digest_unindexed` | `session.digest` | No running-hash index row ends at the requested end, or its hash chain is unknown; verification is impossible. | Stop |
+| `plane_version_unsupported` | `session.checkpoint`, `session.trim`, `cut.release` | The cloud plane version is below the one that enables retention; the operator has not switched it on. | NoOp |
+| `checkpoint_invalid_offsets` | `session.checkpoint` | `start` is not a record start or `end` not a record end of the caller's stream, `start >= end`, `end` is above the durable end, or `start` is below the committed floor. | Stop |
+| `checkpoint_unindexed` | `session.checkpoint` | No record index row (or signed floor) ends exactly at a nonzero `start`, so the SHA-256 state there is unknown; declare a later checkpoint. | Stop |
+| `trim_checkpoint_unknown` | `session.trim` | `floor` is not the `start` of a checkpoint declared on this device; declare it with session.checkpoint first (declarations do not move with the session). | Stop |
+| `trim_cut_reserved` | `session.trim` | An unreleased cut names this container, whatever its end offset; clears once the mover releases it with cut.release. | Retry |
+| `trim_checkpoint_uncovered` | `session.trim` | The checkpoint's `end` is above `cloudOffset`; clears once session.cover reports a `cloudOffset` at or above it. | Retry |
+| `cut_pending_handoff` | `session.trim` | A published cut of this container awaits handoff; clears if the move is abandoned. | Retry |
+| `container_handed_off` | `session.trim` | This device handed the container to another device; trim on the new holder. | Stop |
+| `lease_not_active` | `session.trim`, `cut.release` | This device does not hold the session's lease as Active (for cut.release: the confirmed commit lists the cut and this device holds no row for it); clears once the lease is reacquired, or call the current holder. | Retry |
+| `trim_unavailable_legacy` | `session.trim` | The confirmed head does not carry this stream in a retention-aware commit; can clear after a later fold, but a session whose history predates the record index stays untrimmable. | Retry |
+| `cut_release_unknown` | `cut.release` | This device neither holds the Active lease of a container whose confirmed commit lists the cut, nor a row for it, nor a stored release of it. | Stop |
 
 ### Per-record index
 
