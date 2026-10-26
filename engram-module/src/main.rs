@@ -24930,6 +24930,135 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    /// `backup.status.signals` is null until the scheduler has sampled once.
+    #[test]
+    fn backup_status_reports_no_signals_before_the_first_sample() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state) = fleet_backup_test_fixture();
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["signals"],
+            serde_json::Value::Null,
+            "a status read before the first scheduler tick must report null: {status}"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// After a sample, `backup.status.signals` reports that sample's time,
+    /// value and source. The cases are the provider table's rows plus a failed
+    /// Linux probe, injected through the same recording call the scheduler
+    /// tick uses, so the assertion never depends on the host.
+    #[test]
+    fn backup_status_reports_the_last_sampled_signal_pair() {
+        use signals::{Network, Power, Sourced};
+
+        let cases: [(&str, Sourced<Power>, Sourced<Network>, serde_json::Value); 4] = [
+            // macOS: pmset for power, no network-cost provider.
+            (
+                "macos",
+                Sourced {
+                    value: Power::Battery,
+                    source: Some("pmset"),
+                },
+                Sourced {
+                    value: Network::Unknown,
+                    source: None,
+                },
+                json!({
+                    "power": {"value": "battery", "source": "pmset"},
+                    "networkCost": {"value": "unknown", "source": "none"},
+                }),
+            ),
+            // Linux: the power-supply class and NetworkManager.
+            (
+                "linux",
+                Sourced {
+                    value: Power::Ac,
+                    source: Some("power_supply_class"),
+                },
+                Sourced {
+                    value: Network::Metered,
+                    source: Some("networkmanager"),
+                },
+                json!({
+                    "power": {"value": "ac", "source": "power_supply_class"},
+                    "networkCost": {"value": "metered", "source": "networkmanager"},
+                }),
+            ),
+            // Windows: GetSystemPowerStatus, and no network-cost provider.
+            (
+                "windows",
+                Sourced {
+                    value: Power::Ac,
+                    source: Some("GetSystemPowerStatus"),
+                },
+                Sourced {
+                    value: Network::Unknown,
+                    source: None,
+                },
+                json!({
+                    "power": {"value": "ac", "source": "GetSystemPowerStatus"},
+                    "networkCost": {"value": "unknown", "source": "none"},
+                }),
+            ),
+            // A failing Linux probe still names the provider it attempted.
+            (
+                "linux probe failure",
+                Sourced {
+                    value: Power::Unknown,
+                    source: Some("power_supply_class"),
+                },
+                Sourced {
+                    value: Network::Unknown,
+                    source: Some("networkmanager"),
+                },
+                json!({
+                    "power": {"value": "unknown", "source": "power_supply_class"},
+                    "networkCost": {"value": "unknown", "source": "networkmanager"},
+                }),
+            ),
+        ];
+
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state) = fleet_backup_test_fixture();
+        for (name, power, network_cost, expected) in cases {
+            state.signals.record(1_800_000_000, power, network_cost);
+            let status = state.status(&json!({}));
+            assert_eq!(
+                status["signals"]["sampledAt"],
+                json!(1_800_000_000u64),
+                "{name}"
+            );
+            assert_eq!(status["signals"]["power"], expected["power"], "{name}");
+            assert_eq!(
+                status["signals"]["networkCost"], expected["networkCost"],
+                "{name}"
+            );
+        }
+        // The newest sample replaces the previous one rather than accumulating.
+        state.signals.record(
+            1_800_000_300,
+            Sourced {
+                value: Power::Battery,
+                source: Some("power_supply_class"),
+            },
+            Sourced {
+                value: Network::Unmetered,
+                source: Some("networkmanager"),
+            },
+        );
+        let status = state.status(&json!({}));
+        assert_eq!(status["signals"]["sampledAt"], json!(1_800_000_300u64));
+        assert_eq!(status["signals"]["power"]["value"], json!("battery"));
+        assert_eq!(
+            status["signals"]["networkCost"]["value"],
+            json!("unmetered")
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     fn backup_verification_fixture() -> (std::path::PathBuf, EngramState, u64, u64) {
         let (path, state, source, descriptor) = backup_test_fixture();
         let captured = state
