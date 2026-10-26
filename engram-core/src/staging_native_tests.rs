@@ -215,6 +215,7 @@ mod windows {
         std::os::windows::fs::symlink_file(outside.join("secret"), tree.join("file-link")).unwrap();
         std::os::windows::fs::symlink_dir(&outside, tree.join("dir-link")).unwrap();
         let output = std::process::Command::new("cmd")
+            .env_clear()
             .args(["/C", "mklink", "/J"])
             .arg(tree.join("junction"))
             .arg(&outside)
