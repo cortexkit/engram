@@ -14,9 +14,9 @@
 //! outcome and assert the reported value and source without depending on
 //! the machine the tests run on.
 //!
-//! The crate forbids unsafe code. Windows power is the one OS call with no
-//! safe wrapper in the shared crates (GetSystemPowerStatus), so its call lives
-//! in `engram_core::windows_power` and this module only reads the answer.
+//! The crate forbids unsafe code. Windows power is the one OS call that needs
+//! raw Win32 (GetSystemPowerStatus), so `engram_core::windows_power` wraps it
+//! and this module only reads the answer.
 
 use std::path::Path;
 #[cfg(unix)]
@@ -364,10 +364,9 @@ pub fn to_scheduler_flags(power: Power, network: Network, metered_optin: bool) -
     }
 }
 
-/// Read Windows `ACLineStatus` for the power table. The call itself lives in
-/// `engram_core::windows_power`, because this crate forbids unsafe code and no
-/// shared crate wraps GetSystemPowerStatus. `None` means the call failed, which
-/// the classifier treats as Unknown.
+/// Read Windows `ACLineStatus` for the power table through the wrapper in
+/// `engram_core::windows_power`, because this crate forbids unsafe code.
+/// `None` means the call failed, which the classifier treats as Unknown.
 #[cfg(windows)]
 fn get_system_acl_inestatus() -> Option<u8> {
     engram_core::windows_power::acl_line_status()
