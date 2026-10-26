@@ -8,6 +8,8 @@ pub(crate) use std::fs::*;
 pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     let from = from.as_ref();
     let to = to.as_ref();
+    #[cfg(test)]
+    fault("rename", from, Some(to))?;
     #[cfg(windows)]
     {
         let permissions = clear_readonly(from)?;
@@ -22,6 +24,8 @@ pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result
 }
 
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    fault("remove", path, None)?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -65,6 +69,27 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
     } else {
         fs::remove_file(path)
     }
+}
+
+#[cfg(test)]
+type Fault = Box<dyn FnMut(&str, &Path, Option<&Path>) -> io::Result<()>>;
+
+#[cfg(test)]
+std::thread_local! {
+    static FAULT: std::cell::RefCell<Option<Fault>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fault(operation: &str, path: &Path, destination: Option<&Path>) -> io::Result<()> {
+    FAULT.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(hook) => hook(operation, path, destination),
+        None => Ok(()),
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn set_fault(hook: Option<Fault>) {
+    FAULT.with(|slot| *slot.borrow_mut() = hook);
 }
 
 /// Partial-file cleanup must not widen into recursive deletion if the path was

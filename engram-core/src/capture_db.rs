@@ -1918,33 +1918,42 @@ impl PageMapCache<'_> {
         }
         let path = self.path(&key.entry_id);
         let temporary = path.with_extension("pagemap.tmp");
+        match fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
         let write = || -> Result<(), String> {
-            let mut file = crate::private_fs::create_file(&temporary).map_err(|e| e.to_string())?;
-            file.seek(SeekFrom::Start(4 + reserved as u64))
-                .map_err(|e| e.to_string())?;
-            file_header.chunk_wire_lens.clear();
-            let mut hasher = blake3::Hasher::new();
-            for piece in body.chunks(PAGE_MAP_CACHE_CHUNK_PLAINTEXT_BUDGET) {
-                hasher.update(piece);
-                let mut nonce = [0; 24];
-                getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
-                let wire = crate::envelope::seal(self.bmk, &context, &nonce, piece)
-                    .map_err(|e| format!("seal cache chunk: {e:?}"))?;
-                file_header.chunk_wire_lens.push(wire.len() as u64);
-                file.write_all(&wire).map_err(|e| e.to_string())?;
-            }
-            file_header.body_digest = *hasher.finalize().as_bytes();
-            let mut prefix = serde_json::to_vec(&file_header).map_err(|e| e.to_string())?;
-            if prefix.len() > reserved {
-                return Err("cache prefix exceeded reservation".into());
-            }
-            prefix.resize(reserved, b' ');
-            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-            file.write_all(&(reserved as u32).to_le_bytes())
-                .map_err(|e| e.to_string())?;
-            file.write_all(&prefix).map_err(|e| e.to_string())?;
-            file.sync_all().map_err(|e| e.to_string())?;
-            fs::rename(&temporary, &path).map_err(|e| e.to_string())
+            crate::durability::replace(&temporary, &path, |file| {
+                (|| -> Result<(), String> {
+                    file.seek(SeekFrom::Start(4 + reserved as u64))
+                        .map_err(|e| e.to_string())?;
+                    file_header.chunk_wire_lens.clear();
+                    let mut hasher = blake3::Hasher::new();
+                    for piece in body.chunks(PAGE_MAP_CACHE_CHUNK_PLAINTEXT_BUDGET) {
+                        hasher.update(piece);
+                        let mut nonce = [0; 24];
+                        getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
+                        let wire = crate::envelope::seal(self.bmk, &context, &nonce, piece)
+                            .map_err(|e| format!("seal cache chunk: {e:?}"))?;
+                        file_header.chunk_wire_lens.push(wire.len() as u64);
+                        file.write_all(&wire).map_err(|e| e.to_string())?;
+                    }
+                    file_header.body_digest = *hasher.finalize().as_bytes();
+                    let mut prefix = serde_json::to_vec(&file_header).map_err(|e| e.to_string())?;
+                    if prefix.len() > reserved {
+                        return Err("cache prefix exceeded reservation".into());
+                    }
+                    prefix.resize(reserved, b' ');
+                    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+                    file.write_all(&(reserved as u32).to_le_bytes())
+                        .map_err(|e| e.to_string())?;
+                    file.write_all(&prefix).map_err(|e| e.to_string())?;
+                    Ok(())
+                })()
+                .map_err(std::io::Error::other)
+            })
+            .map_err(|e| e.to_string())
         };
         let mut write = write;
         write().map_err(|error| {
@@ -3468,6 +3477,7 @@ mod tests {
                 &tmp.join("restored.db"),
             );
         }
+        drop(connection);
         fs::remove_dir_all(tmp).unwrap();
         (steps, selected)
     }
@@ -3505,6 +3515,7 @@ mod tests {
             matches!(st.write_journal(&journal, &mut ids, &[]), Err(crate::staging::StageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound),
             "missing indirect slab must prevent STAGED"
         );
+        drop(_conn);
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -3549,6 +3560,7 @@ mod tests {
             "materialize_selected and RestoreRun::prepare disagree"
         );
         assert_eq!(prepared, fs::read(db).unwrap());
+        drop(_conn);
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -3642,6 +3654,7 @@ mod tests {
             eprintln!("{stdout}");
             assert!(stdout.contains("staged but claimed by nothing:          0"));
         }
+        drop(_conn);
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -3692,6 +3705,7 @@ mod tests {
             .collect::<BTreeSet<_>>()
             .len();
         assert_eq!(count, declaration.support.len(), "generationClosure parity");
+        drop(conn);
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -3780,6 +3794,7 @@ mod tests {
             patch.status.read_transaction_hold,
             patch.read_transaction_hold
         );
+        drop(connection);
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -3848,6 +3863,7 @@ mod tests {
         }
         let expected = fs::read(&db).unwrap();
         assert_restored_image(&st, &capture.map_tip, &expected, &tmp.join("restored.db"));
+        drop(_conn);
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -3901,6 +3917,7 @@ mod tests {
 
         let expected = fs::read(&db).unwrap();
         assert_restored_image(&st, &patch.map_tip, &expected, &tmp.join("restored.db"));
+        drop(conn);
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -3977,6 +3994,7 @@ mod tests {
         assert_eq!(mode(&tmp.join("restore")), 0o700);
         assert_eq!(mode(&tmp.join("restore/deep")), 0o700);
         assert_eq!(mode(&destination), 0o600);
+        drop(_conn);
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -4077,6 +4095,7 @@ mod tests {
         let dest = tmp.join("partial.db");
         assert!(crate::restore::restore_page_db(&FailSlabs(&st), &capture.map_tip, &dest).is_err());
         assert!(!dest.exists());
+        drop(_conn);
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -4095,6 +4114,7 @@ mod tests {
             capture.capture_cost.local_bytes_written,
             capture.items[0].raw_len + sealed_bytes
         );
+        drop(_conn);
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -4113,6 +4133,7 @@ mod tests {
             st.capture_page_db("db", &db, &mut mint, Some(&head)),
             Err(DbCaptureError::InvariantViolation(_))
         ));
+        drop(_conn);
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -5447,6 +5468,7 @@ mod tests {
         // The fixture's freelist has a single trunk, so every other free
         // page is a leaf.
         assert_eq!(capture.status.zeroed_pages, freelist_count(&source) - 1);
+        drop(source);
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -5482,6 +5504,7 @@ mod tests {
         let restored = tmp.join("restored.db");
         reassemble_whole_db(&st, &items, &restored);
         assert_restored_without_deleted_rows(&restored, &source, true);
+        drop(source);
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -5534,6 +5557,7 @@ mod tests {
                 index + 1
             );
         }
+        drop(source);
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -5657,6 +5681,7 @@ mod tests {
                 "{name}: refusal {reason:?} does not say {expected:?}"
             );
         }
+        drop(source);
         fs::remove_dir_all(tmp).unwrap();
     }
 

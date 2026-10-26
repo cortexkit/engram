@@ -71,6 +71,12 @@ pub trait ChunkSource {
 #[derive(Debug)]
 pub enum RestoreError {
     Io(std::io::Error),
+    /// A Windows sharing conflict refused the entry before mutation, or after
+    /// rollback durably restored its original state.
+    TargetInUse {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     /// The durable transition failed; callers must not report a generic swap
     /// failure or assume the next state was recorded.
     JournalWrite(std::io::Error),
@@ -363,8 +369,8 @@ fn set_private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn set_private_dir(_path: &Path) -> std::io::Result<()> {
-    Ok(())
+fn set_private_dir(path: &Path) -> std::io::Result<()> {
+    crate::private_fs::protect_directory(path)
 }
 
 #[cfg(unix)]
@@ -388,8 +394,8 @@ impl Drop for IncompleteFile<'_> {
 }
 
 #[cfg(not(unix))]
-fn set_private_file(_path: &Path) -> std::io::Result<()> {
-    Ok(())
+fn set_private_file(path: &Path) -> std::io::Result<()> {
+    cortexkit_lease::protect_file(path)
 }
 
 /// The object a non-page-db data reference reads from, the envelope type that
@@ -688,7 +694,7 @@ fn restore_page_db_with_mode(
         if let Some(mode) = mode {
             set_item_mode(dest, mode)?;
         }
-        file.get_ref().sync_all()?;
+        crate::durability::flush_writer(file.get_ref())?;
         verify_page_db(dest)?;
         Ok(())
     })();
@@ -1133,7 +1139,7 @@ pub fn materialize_selected(
                     item.path
                 )));
             }
-            file.sync_all()?;
+            crate::durability::flush_writer(&file)?;
             if item.kind == crate::commit::ItemKind::Db {
                 verify_page_db(&dest)?;
             }
@@ -1417,7 +1423,7 @@ fn fingerprint_path(path: &Path) -> std::io::Result<Option<PathFingerprint>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let (domain, content) = if metadata.file_type().is_symlink() {
+    let (domain, content) = if crate::native_paths::is_link(&metadata) {
         (
             b"symlink\0".as_slice(),
             fs::read_link(path)?.into_os_string().into_encoded_bytes(),
@@ -1516,7 +1522,7 @@ fn sync_directory(directory: &Path) -> std::io::Result<()> {
             calls.push(directory.to_path_buf());
         }
     });
-    fs::File::open(directory)?.sync_all()?;
+    crate::durability::directory_barrier(directory)?;
     #[cfg(test)]
     DIRECTORY_SYNC_OBSERVER.with(|observer| {
         if let Some(observer) = observer.borrow_mut().as_mut() {
@@ -1562,7 +1568,29 @@ fn ensure_same_filesystem(prepared: &Path, live: &Path) -> Result<(), RestoreErr
     {
         ensure_same_filesystem_using(prepared, live, |source, target| source == target)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let mut ancestor = live;
+        loop {
+            match fs::symlink_metadata(ancestor) {
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    ancestor = ancestor.parent().ok_or_else(|| {
+                        RestoreError::ValidationFailed(
+                            "restore target has no existing ancestor".into(),
+                        )
+                    })?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        crate::volume_identity::ensure_same_filesystem_using(
+            prepared,
+            ancestor,
+            crate::restore_windows::volume_name,
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (prepared, live);
         Ok(())
@@ -1652,7 +1680,8 @@ fn fingerprint_tree(root: &Path) -> Result<BTreeMap<String, PathFingerprint>, Re
             let path = entry?.path();
             // A symlink is a leaf even when its target is a directory. This also
             // prevents a manifest link to '.' from revisiting the prepared tree.
-            if fs::symlink_metadata(&path)?.is_dir() {
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.is_dir() && !crate::native_paths::is_link(&metadata) {
                 stack.push(path.clone());
             }
             if let Some(fingerprint) =
@@ -1737,7 +1766,7 @@ fn preimage_mismatches(
                     "{entry_id}: parked repo file is not a regular file"
                 )));
             }
-            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            if metadata.is_dir() && !crate::native_paths::is_link(&metadata) {
                 stack.push(path.clone());
             }
             let rel = if let Some(basename) = &file_basename {
@@ -1829,7 +1858,12 @@ impl RestoreRun<'_> {
                 &tmp
             })?;
             if self.scratch_dirs.contains_key(&entry.entry_id) {
+                #[cfg(unix)]
                 set_private_dir(self.scratch_dir(&entry.entry_id))?;
+                // A scratch root can also contain retained originals. Verify
+                // it without propagating a replacement DACL into those trees.
+                #[cfg(windows)]
+                crate::private_fs::verify_private(self.scratch_dir(&entry.entry_id))?;
             }
             // This private root prevents access to decrypted content while the
             // files beneath it receive the modes they will have after install.
@@ -1852,8 +1886,10 @@ impl RestoreRun<'_> {
                         || target.split('/').any(|s| s == "..")
                         || target.is_empty();
                     if escapes {
-                        crate::private_fs::write(&dest, target)?;
-                        fs::File::open(&dest)?.sync_all()?;
+                        use std::io::Write as _;
+                        let mut writer = crate::private_fs::create_file(&dest)?;
+                        writer.write_all(target.as_bytes())?;
+                        crate::durability::flush_writer(&writer)?;
                         report.push(format!(
                             "{}: symlink '{}' target escapes root; materialized as placeholder",
                             entry.entry_id, item.path
@@ -1868,7 +1904,10 @@ impl RestoreRun<'_> {
                         // safe degradation if ever run elsewhere).
                         #[cfg(not(unix))]
                         {
-                            crate::private_fs::write(&dest, target)?;
+                            use std::io::Write as _;
+                            let mut writer = crate::private_fs::create_file(&dest)?;
+                            writer.write_all(target.as_bytes())?;
+                            crate::durability::flush_writer(&writer)?;
                             report.push(format!(
                                 "{}: symlink '{}' materialized as placeholder (no symlink support on this platform)",
                                 entry.entry_id, item.path
@@ -1936,7 +1975,7 @@ impl RestoreRun<'_> {
                     )));
                 }
                 set_item_mode(&dest, item.mode)?;
-                fh.sync_all()?;
+                crate::durability::flush_writer(&fh)?;
                 if item.kind == crate::commit::ItemKind::Db {
                     verify_page_db(&dest)?;
                 }
@@ -1969,10 +2008,9 @@ impl RestoreRun<'_> {
         self.install_entry_with_handoff(entry_id, consented_plan, journal, || {}, offline_validate)
     }
 
-    /// The handoff runs after final plan validation but before the durable
-    /// `Installing` transition. Production uses it only to stop provisional
-    /// cleanup; tests use it to verify that the parked-preimage guard detects
-    /// another writer changing the live tree after validation but before parking.
+    /// The handoff runs after final plan validation and the Windows entry probe,
+    /// but before durable Installing intent. A refusal keeps private prepared
+    /// trees available for retry; only successfully installed trees leave temp.
     pub fn install_entry_with_handoff(
         &self,
         entry_id: &str,
@@ -2018,6 +2056,17 @@ impl RestoreRun<'_> {
             return Err(RestoreError::ValidationFailed(
                 "existing absence metadata must be recovered before another install".into(),
             ));
+        }
+        #[cfg(windows)]
+        if let Err((path, source)) = crate::restore_windows::probe(&live) {
+            return Err(if source.raw_os_error() == Some(32) {
+                RestoreError::TargetInUse {
+                    path: live.clone(),
+                    source,
+                }
+            } else {
+                RestoreError::TargetRead { path, source }
+            });
         }
         before_installing();
 
@@ -2129,6 +2178,8 @@ impl RestoreRun<'_> {
             }
             fs::rename(&tmp, &live)?;
             installed = true;
+            #[cfg(windows)]
+            crate::private_fs::reset_to_inherited(&live, true)?;
             changed.renamed(&tmp, &live);
             // Installed certifies both the parked original and installed tree.
             changed.flush()?;
@@ -2139,6 +2190,20 @@ impl RestoreRun<'_> {
             Ok(absent) => absent,
             Err(error) => {
                 self.rollback_entry_against_plan(entry_id, None, installed, journal)?;
+                #[cfg(windows)]
+                if let RestoreError::Io(source) = &error {
+                    let sharing = source.raw_os_error() == Some(32)
+                        || (source.raw_os_error() == Some(5)
+                            && fs::symlink_metadata(&live).is_ok_and(|metadata| metadata.is_dir())
+                            && crate::restore_windows::probe(&live)
+                                .is_err_and(|(_, source)| source.raw_os_error() == Some(32)));
+                    if sharing {
+                        return Err(RestoreError::TargetInUse {
+                            path: live,
+                            source: std::io::Error::from_raw_os_error(32),
+                        });
+                    }
+                }
                 return Err(error);
             }
         };
@@ -2199,7 +2264,8 @@ impl RestoreRun<'_> {
         after_marker_created(&incomplete)?;
         use std::io::Write as _;
         marker_file.write_all(b"1")?;
-        marker_file.sync_all()?;
+        crate::durability::flush_writer(&marker_file)?;
+        drop(marker_file);
         // A visible marker is always complete, even if power is lost while
         // writing its staging file. It must be durable before undo is published.
         fs::rename(&staged_marker, &marker)?;
@@ -2672,6 +2738,10 @@ impl RestoreRun<'_> {
 #[cfg(test)]
 #[path = "restore_native_tests.rs"]
 mod native_tests;
+
+#[cfg(test)]
+#[path = "restore_install_tests.rs"]
+mod install_tests;
 
 #[cfg(test)]
 mod tests {

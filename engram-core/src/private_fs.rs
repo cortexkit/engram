@@ -1,51 +1,167 @@
 //! Creation-time permissions for engram-owned data and scratch storage.
-use std::fs::{DirBuilder, File, OpenOptions};
+#[cfg(not(windows))]
+use std::fs::DirBuilder;
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
 /// Create missing ancestors owner-only without changing existing directories.
 pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        let path = path.as_ref();
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() && !crate::native_paths::is_link(&metadata) => Ok(()),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a plain directory", path.display()),
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                cortexkit_lease::create_private_dir(path)
+            }
+            Err(error) => Err(error),
+        }
     }
-    builder.create(path)
+    #[cfg(not(windows))]
+    {
+        let mut builder = DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(path)
+    }
 }
 
 /// Create a single owner-only directory, refusing an existing destination.
 pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
-    let builder = DirBuilder::new();
-    #[cfg(unix)]
-    let mut builder = builder;
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        let path = path.as_ref();
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} already exists", path.display()),
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        cortexkit_lease::create_private_dir(path)
     }
-    builder.create(path)
+    #[cfg(not(windows))]
+    {
+        let builder = DirBuilder::new();
+        #[cfg(unix)]
+        let mut builder = builder;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(path)
+    }
 }
 
-/// Open a writable new or truncated file. New files are owner-only on Unix;
-/// truncating an existing file preserves its permissions, so callers that own
-/// sensitive pre-existing files must restrict those permissions explicitly.
+/// Restrict an engram-owned container, never a tree containing moved originals.
+pub fn protect_directory(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        cortexkit_lease::create_private_dir(path)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("{}: private directories unsupported", path.display()),
+    ))
+}
+
+/// Check an engram-owned object's security descriptor without repairing it.
+#[cfg(windows)]
+pub fn verify_private(path: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{}: owner-only verification not yet available from cortexkit-lease",
+            path.display()
+        ),
+    ))
+}
+
+/// Reconstructed payload must inherit from the destination after installation.
+/// Originals moved to undo must never pass through this operation.
+#[cfg(windows)]
+pub fn reset_to_inherited(path: &Path, _recursive: bool) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{}: reset to inherited DACL not yet available from cortexkit-lease",
+            path.display()
+        ),
+    ))
+}
+
+/// Open a writable new or truncated file. New Unix files are 0600; existing
+/// Unix modes are unchanged. On Windows protection finishes before the handle
+/// is returned, so no caller can write plaintext before restricting it.
 pub fn create_file(path: impl AsRef<Path>) -> io::Result<File> {
     let mut options = open_options();
     options.create(true).truncate(true).open(path)
 }
 
 /// Private creation options; callers choose exclusivity and access flags.
-pub fn open_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
+pub fn open_options() -> PrivateOpenOptions {
+    let mut options = std::fs::OpenOptions::new();
     options.write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options
+    PrivateOpenOptions(options)
+}
+
+/// Private-file options keep permission enforcement at the open boundary,
+/// including exclusive temporary files and SQLite's initially empty databases.
+pub struct PrivateOpenOptions(std::fs::OpenOptions);
+
+impl PrivateOpenOptions {
+    pub fn create(&mut self, enabled: bool) -> &mut Self {
+        self.0.create(enabled);
+        self
+    }
+    pub fn create_new(&mut self, enabled: bool) -> &mut Self {
+        self.0.create_new(enabled);
+        self
+    }
+    pub fn truncate(&mut self, enabled: bool) -> &mut Self {
+        self.0.truncate(enabled);
+        self
+    }
+    pub fn read(&mut self, enabled: bool) -> &mut Self {
+        self.0.read(enabled);
+        self
+    }
+    pub fn write(&mut self, enabled: bool) -> &mut Self {
+        self.0.write(enabled);
+        self
+    }
+
+    pub fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
+        let path = path.as_ref();
+        let file = self.0.open(path)?;
+        #[cfg(windows)]
+        cortexkit_lease::protect_file(path)?;
+        Ok(file)
+    }
 }
 
 /// Write an engram-owned file with private creation permissions.
@@ -92,4 +208,51 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
         out.push(DIGITS[(byte & 15) as usize] as char);
     }
     out
+}
+
+// Windows private creation uses inherited and protected DACLs, not Unix modes.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use cortexkit_lease::test_support::{assert_owner_only, grant_everyone, read_acl};
+
+    #[test]
+    fn private_creation_inventory_and_both_file_open_paths_are_owner_only() {
+        let root =
+            std::env::temp_dir().join(format!("engram-private-windows-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        grant_everyone(&root);
+        for relative in [
+            "data/staging/run",
+            "data/restore/run",
+            "data/restore-backups/run",
+            "data/restore-unconsented/run",
+            "target-scratch/restore-backups",
+            "target-scratch/restore-unconsented",
+            "handoff",
+            "plaintext-db",
+        ] {
+            let directory = root.join(relative);
+            create_dir_all(&directory).unwrap();
+            assert_owner_only(&directory, true, true);
+            write(directory.join("file"), b"private").unwrap();
+            assert_owner_only(&directory.join("file"), false, true);
+        }
+        // Even an intentionally broad existing parent cannot expose file bytes:
+        // open() protects the empty file before returning a writable handle.
+        let file_path = root.join("protected-before-write");
+        let mut file = open_options().create_new(true).open(&file_path).unwrap();
+        file.write_all(b"private").unwrap();
+        drop(file);
+        assert_owner_only(&file_path, false, true);
+        for path in [root.join("data/staging/run/file"), file_path] {
+            let acl = read_acl(&path);
+            assert!(acl
+                .aces
+                .iter()
+                .all(|ace| ace.sid == cortexkit_lease::test_support::current_user_sid()));
+            assert_eq!(std::fs::read(path).unwrap(), b"private");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
