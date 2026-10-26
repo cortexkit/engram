@@ -138,11 +138,45 @@ mod windows {
     impl ChildHolder {
         fn open(path: &Path) -> Self {
             use std::io::BufRead;
-            let mut child = std::process::Command::new("powershell.exe")
-                .env_clear()
+            let mut command = std::process::Command::new("powershell.exe");
+            command
                 .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$f=[System.IO.File]::Open($env:ENGRAM_HELD_PATH,'Open','Read','ReadWrite'); [Console]::WriteLine('ready'); [Console]::ReadLine() | Out-Null; $f.Dispose()"])
-                .env("ENGRAM_HELD_PATH", path)
-                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+                .env("ENGRAM_HELD_PATH", path);
+            // An empty environment, as every child process in this crate gets,
+            // leaves a Windows host without the variables it needs to start a
+            // program or load its libraries, and nothing here is secret: the
+            // path under test is the one variable this script reads.
+            for (name, value) in std::env::vars_os() {
+                let keep = {
+                    let name = name.to_string_lossy().to_ascii_uppercase();
+                    matches!(
+                        name.as_str(),
+                        "PATH"
+                            | "PATHEXT"
+                            | "SYSTEMROOT"
+                            | "SYSTEMDRIVE"
+                            | "WINDIR"
+                            | "COMSPEC"
+                            | "TEMP"
+                            | "TMP"
+                            | "USERPROFILE"
+                            | "APPDATA"
+                            | "LOCALAPPDATA"
+                            | "PROGRAMDATA"
+                            | "PSMODULEPATH"
+                            | "NUMBER_OF_PROCESSORS"
+                            | "PROCESSOR_ARCHITECTURE"
+                    )
+                };
+                if keep {
+                    command.env(name, value);
+                }
+            }
+            let mut child = command
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
             let mut ready = String::new();
             std::io::BufReader::new(child.stdout.take().unwrap())
                 .read_line(&mut ready)
