@@ -44,8 +44,17 @@ pub(crate) fn run_as_ckdev_test() -> bool {
     let _cloud = name
         .starts_with("cloud_v2::")
         .then(|| CLOUD_TEST.lock().unwrap_or_else(|p| p.into_inner()));
+    // The parent libtest process already applied ignore filtering. Its exact
+    // selection must still execute when the selected case is an opt-in test.
     let output = std::process::Command::new(cortexkit_test_support::ckdev_binary(&executable))
-        .args(["--exact", name, "--nocapture", "--color", "never"])
+        .args([
+            "--exact",
+            name,
+            "--include-ignored",
+            "--nocapture",
+            "--color",
+            "never",
+        ])
         .output()
         .expect("run the staged integration test");
     // Label child output to distinguish it from the outer test's verdict,

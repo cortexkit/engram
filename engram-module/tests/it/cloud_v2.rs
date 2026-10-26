@@ -6315,7 +6315,19 @@ fn session_first_copy_backlogs(sizes: &[usize]) {
 }
 
 #[test]
+#[ignore = "scale proof: delta-bounded transfer after cumulative 64 MiB and 256 MiB WAL histories"]
 fn session_full_wal_64_and_256_mib_fold_transfer_is_delta_bounded_real_worker() {
+    session_full_wal_fold_transfer(&[64, 256]);
+}
+
+#[test]
+fn session_full_wal_fold_transfer_is_delta_bounded_real_worker() {
+    // Four MiB crosses the production 3 MiB slab budget: a covering fold
+    // leaves a closed slab that a small-delta fold must neither fetch nor copy.
+    session_full_wal_fold_transfer(&[4]);
+}
+
+fn session_full_wal_fold_transfer(baseline_mib: &[u64]) {
     if crate::support::run_as_ckdev_test() {
         return;
     }
@@ -6339,7 +6351,7 @@ fn session_full_wal_64_and_256_mib_fold_transfer_is_delta_bounded_real_worker() 
         let (a, _module, mut stream, route, _log) = open_engram_route_with_storage_logged().await;
         let (_code, keys) = enroll_and_publish_for_recovery(&mut stream, route, &a.temp_dir, &url, &jwt).await;
         // The independent renewal timer reads the persisted cloud target, just
-        // as a long-lived shipped module does, while the fixture admits >256 MiB.
+        // as a long-lived shipped module does, while the fixture admits its WAL.
         let config_dir = a.temp_dir.join("config/cortexkit");
         std::fs::create_dir_all(&config_dir).unwrap();
         let jwt_path = config_dir.join("account.jwt"); std::fs::write(&jwt_path, &jwt).unwrap();
@@ -6349,7 +6361,7 @@ fn session_full_wal_64_and_256_mib_fold_transfer_is_delta_bounded_real_worker() 
         let mut take = params.clone(); take["confirm"] = true.into();
         rpc(&mut stream, route, 41, "session.force_take", take.clone()).await;
         let mut offset = 0u64; let mut seq = 0u64;
-        for mib in [64u64, 256] {
+        for (leg, &mib) in baseline_mib.iter().enumerate() {
             while offset < mib * 1024 * 1024 {
                 let raw = packed_fixture_bytes(700_000, seq + 1); seq += 1;
                 let mut admit = params.clone(); admit["stream"] = "host".into(); admit["fromOffset"] = offset.into(); admit["walBytes"] = hex(&raw).into();
@@ -6372,6 +6384,7 @@ fn session_full_wal_64_and_256_mib_fold_transfer_is_delta_bounded_real_worker() 
             }
             assert!(baseline_folded, "barrier trigger must cover the complete baseline before measuring a small delta");
             let (old_token, old, old_indexes) = tokio::task::block_in_place(|| session_fixture_state(&client, &keys, id));
+            assert!(old_indexes.iter().flat_map(|(_, index)| &index.entries).any(|entry| entry.kind == engram_core::commit::SessionIndexChildKind::Slab), "baseline must include a closed slab outside the small delta");
             let mut delta = params.clone(); delta["stream"] = "host".into(); delta["fromOffset"] = offset.into(); delta["walBytes"] = hex(&packed_fixture_bytes(100_000, seq + 999)).into(); seq += 1; offset += 100_000;
             let admitted = rpc(&mut stream, route, 3000 + seq, "session.admit", delta).await;
             assert!(admitted["result"]["writerUpload"]["error"].is_null(), "{admitted}");
@@ -6409,7 +6422,7 @@ fn session_full_wal_64_and_256_mib_fold_transfer_is_delta_bounded_real_worker() 
             assert_eq!(token.last_seq, seq); assert!(token.tails.is_empty());
             assert_session_fold_transfer(&requests, &old, &state, &input_token.tails, &old_indexes, &indexes);
             let covered: u64 = db.query_row("SELECT covered_through FROM writer_fold_watermarks WHERE session_ref=?1", rusqlite::params![id.as_slice()], |r| r.get(0)).unwrap(); assert_eq!(covered, seq);
-            if mib != 256 { rpc(&mut stream, route, 5000 + seq, "session.force_take", take.clone()).await; }
+            if leg + 1 < baseline_mib.len() { rpc(&mut stream, route, 5000 + seq, "session.force_take", take.clone()).await; }
         }
     });
 }
