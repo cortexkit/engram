@@ -35765,9 +35765,10 @@ mod tests {
         let _kdf_slot = crate::test_support::kdf();
         use session::writer::{TokenCasPublisher, UploadError, WriterLoop};
         struct DirectCas<'a> {
-            target: &'a cloud::CloudTarget,
+            client: &'a engram_worker_harness::WorkerClient,
             account: [u8; 16],
             session: [u8; 16],
+            now_ms: u64,
             replies: Vec<(u16, String)>,
         }
         impl TokenCasPublisher for DirectCas<'_> {
@@ -35781,14 +35782,25 @@ mod tests {
                     "term":request.expected_term,"expected_seq":if seq == 1 {None} else {Some(seq-1)},
                     "seq":seq,"blob_b3":request.new_blob.wire_b3(),"header_hash":request.ancestry_header.hash().unwrap(),
                     "outbox_payload":request.encode().unwrap()});
-                match self.target.session_request(self.account, &body) {
-                    Ok(_) => Ok(()),
-                    Err(error) => {
-                        if let cloud::CloudError::Rejected(status, body) = &error {
-                            self.replies.push((*status, body.clone()));
-                        }
-                        Err(session::lease_driver::upload_cloud_error(error))
-                    }
+                let response = self
+                    .client
+                    .post_v2_with_header(
+                        self.account,
+                        "session",
+                        &body,
+                        engram_worker_harness::V2Credential::WorkerToken,
+                        "x-engram-test-now-ms",
+                        &self.now_ms.to_string(),
+                    )
+                    .unwrap();
+                if response.status == 200 {
+                    Ok(())
+                } else {
+                    let body = response.text();
+                    self.replies.push((response.status, body.clone()));
+                    Err(session::lease_driver::upload_cloud_error(
+                        cloud::CloudError::Rejected(response.status, body),
+                    ))
                 }
             }
         }
@@ -35796,7 +35808,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = *b"session-floor001";
-        let Some((_worker, path, state, target, _params)) = session_fix_worker(id) else {
+        let Some((worker, path, state, target, _params)) = session_fix_worker(id) else {
             return;
         };
         session_fix_acquire(&state, &target, id);
@@ -35836,6 +35848,10 @@ mod tests {
             },
         };
         let key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let mut client = worker.client_for_account(ks.account_id).unwrap();
+        client
+            .mint_worker_token(ks.account_id, &key, ks.control_head, ks.account_generation)
+            .unwrap();
         let first =
             session::writer::build_checkpoint_token(&context, token_body.clone(), &key, None)
                 .unwrap();
@@ -35867,9 +35883,12 @@ mod tests {
             )
         };
         let mut publisher = DirectCas {
-            target: &target,
+            client: &client,
             account: ks.account_id,
             session: id,
+            // Pin both CAS arrivals so a slow first round trip cannot consume
+            // the server's pacing floor before the second request arrives.
+            now_ms: session_wall_now_ms(),
             replies: vec![],
         };
         let mut writer = new_writer();
@@ -35885,6 +35904,7 @@ mod tests {
             panic!("back-to-back CAS must return batch_floor");
         };
         assert!(delay > 0);
+        assert_eq!(delay, 250, "both CAS calls use the same server clock");
         assert!(
             matches!(&publisher.replies[0],(429,body) if serde_json::from_str::<serde_json::Value>(body).unwrap()["code"]=="batch_floor")
         );
@@ -35903,6 +35923,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(
             retry_at.saturating_sub(session_wall_now_ms()) + 1,
         ));
+        publisher.now_ms += 250;
         restarted
             .cas_token(store, &mut publisher, second, std::time::Instant::now())
             .unwrap();

@@ -167,7 +167,11 @@ impl EngramSessionDo {
             SessionRequest::OutboxRead => (None, true),
             _ => (None, false),
         };
-        let now = Date::now().as_millis();
+        let now = if crate::test_hooks_enabled(&self.env) {
+            crate::request_now(&req, &self.env)?
+        } else {
+            Date::now().as_millis()
+        };
         let backend = Arc::new(CountingSql::new(self.backend(), counters));
         let lease_mutation = matches!(
             &request,

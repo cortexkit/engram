@@ -624,6 +624,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             // the forward and the resolution below refuse.
             let cancel_incarnation = admitted;
             let read = forward_session(
+                req,
                 account_do,
                 rows,
                 account,
@@ -754,6 +755,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 .as_deref()
                 == Some("yes");
         let mut response = forward_session(
+            req,
             account_do,
             rows,
             account,
@@ -813,6 +815,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     }
     Some(
         forward_session(
+            req,
             account_do,
             rows,
             account,
@@ -863,6 +866,7 @@ fn admit_forward<B: rows_sql::SqlBackend>(
 }
 
 async fn forward_session<B: rows_sql::SqlBackend + 'static>(
+    req: &Request,
     account_do: &EngramAccountDo,
     rows: &rows_sql::SqlRows<B>,
     account: &str,
@@ -895,11 +899,18 @@ async fn forward_session<B: rows_sql::SqlBackend + 'static>(
         .get_stub()?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post);
+    let headers = worker::Headers::new();
     if crash_before_arm {
-        let headers = worker::Headers::new();
         headers.set("x-engram-test-session-crash-before-arm", "yes")?;
-        init.with_headers(headers);
     }
+    // The session object must see the same test clock as the account object
+    // so pacing tests do not depend on the time spent forwarding the request.
+    if crate::test_hooks_enabled(&account_do.env) {
+        if let Some(now) = req.headers().get(crate::TEST_CLOCK_HEADER)? {
+            headers.set(crate::TEST_CLOCK_HEADER, &now)?;
+        }
+    }
+    init.with_headers(headers);
     init.with_body(Some(serde_json::to_string(request)?.into()));
     let url = format!("https://do/session/{account}/{}/rows-op", hex(&session_ref));
     let mut response = stub
@@ -1256,6 +1267,7 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
     // purge and a new genesis while it waits for the purge gate must not let
     // the earlier enrollment's index reach the new enrollment's session store.
     forward_session(
+        req,
         account_do,
         rows,
         account,
