@@ -4180,11 +4180,14 @@ fn assert_reply(
 fn production_sized_declaration_pages_and_an_abort_persists_and_rolls_back(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    // Each record family crosses a 256-record page boundary. A single long
-    // skipped reason exercises variable-length framing with one skipped entry.
+    // Each record family crosses a 256-record page boundary. 513 entries stage
+    // two full entry pages before the abort. With only one page staged, the
+    // request after the abort finds no begun publication at all, so it can't
+    // show the expired reservation this test checks. Long skipped reasons
+    // exercise variable-length framing.
     const MEMBERS: u32 = 257;
     const CAPTURED_ENTRIES: u32 = 256;
-    const SKIPPED_ENTRIES: u32 = 1;
+    const SKIPPED_ENTRIES: u32 = 257;
     let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x7a, 1_000_000)?;
     let pub_id = [0x7b; 16];
