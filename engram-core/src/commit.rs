@@ -871,40 +871,6 @@ fn decode_header(bytes: &[u8]) -> Option<CommitHeader> {
     })
 }
 
-/// Decode a stored manifest plaintext `{header, sig, body}` (§6.1).
-/// Verifies NOTHING — the caller runs signature + entries_hash + body
-/// re-encode checks (SignedCommit::verify / body_matches); this is
-/// parse-only by design so verification stays in one place.
-///
-/// A root with the [`PIECED_INDEX`] bit has no unpieced entry body, so this
-/// parser refuses it rather than reading the pieced tables as entries.
-pub fn decode_manifest_plaintext(bytes: &[u8]) -> Option<(SignedCommit, Vec<Entry>)> {
-    let mut c = decode::Cursor::new(bytes);
-    let header_len = c.u32()? as usize;
-    if header_len > 1 << 20 {
-        return None;
-    }
-    // Re-take the header bytes through the cursor's remaining slice.
-    let rest_at = 4usize;
-    let header_bytes = bytes.get(rest_at..rest_at + header_len)?;
-    let header = decode_header(header_bytes)?;
-    if header.fmt_features & PIECED_INDEX != 0 {
-        return None;
-    }
-    let sig_at = rest_at + header_len;
-    let sig: [u8; 64] = bytes.get(sig_at..sig_at + 64)?.try_into().ok()?;
-    let body_len_at = sig_at + 64;
-    let body_len =
-        u32::from_le_bytes(bytes.get(body_len_at..body_len_at + 4)?.try_into().ok()?) as usize;
-    let body_at = body_len_at + 4;
-    let body_bytes = bytes.get(body_at..body_at + body_len)?;
-    if bytes.len() != body_at + body_len {
-        return None;
-    }
-    let entries = decode_body(body_bytes)?;
-    Some((SignedCommit { header, sig }, entries))
-}
-
 /// The format-feature bits understood by this version of the manifest
 /// walker. A resolver must reject a future format rather than walking only
 /// the fields it happens to know about.
@@ -1111,22 +1077,6 @@ pub enum ManifestResolveError {
     PieceKeyUnavailable(u32),
 }
 
-/// Verify an authenticated manifest when the caller has the object id from
-/// the envelope key context. Keeping this check adjacent to the plaintext
-/// verifier makes the CommitRef/object-id binding hard to omit at call sites.
-pub fn verify_manifest_object(
-    object_id: [u8; 16],
-    plaintext: &[u8],
-    expected: &CommitRef,
-    expected_control_head: Option<[u8; 32]>,
-    authorized_keys: &[VerifyingKey],
-) -> Result<VerifiedManifest, ManifestResolveError> {
-    if object_id != expected.object_id {
-        return Err(ManifestResolveError::ObjectIdMismatch);
-    }
-    verify_manifest_plaintext(plaintext, expected, expected_control_head, authorized_keys)
-}
-
 fn manifest_control_head(plaintext: &[u8]) -> Result<[u8; 32], ManifestResolveError> {
     let header_len = u32::from_le_bytes(
         plaintext
@@ -1141,19 +1091,6 @@ fn manifest_control_head(plaintext: &[u8]) -> Result<[u8; 32], ManifestResolveEr
     Ok(decode_header(header_bytes)
         .ok_or(ManifestResolveError::Malformed)?
         .control_head)
-}
-
-/// Authenticate a manifest with the roster that existed at its own control
-/// head. Revocation and later key epochs are not retroactive to old commits.
-pub fn verify_manifest_plaintext_at_chain(
-    plaintext: &[u8],
-    expected: &CommitRef,
-    expected_control_head: Option<[u8; 32]>,
-    chain: &[ControlRecord],
-) -> Result<VerifiedManifest, ManifestResolveError> {
-    ManifestVerifier::new(chain)
-        .map_err(|_| ManifestResolveError::ControlHeadNotFound)?
-        .verify_plaintext(plaintext, expected, expected_control_head)
 }
 
 type ManifestDevices = BTreeMap<[u8; 32], [u8; 16]>;
@@ -1222,41 +1159,10 @@ impl ManifestVerifier {
         })
     }
 
-    pub fn verify_plaintext(
-        &self,
-        plaintext: &[u8],
-        expected: &CommitRef,
-        expected_control_head: Option<[u8; 32]>,
-    ) -> Result<VerifiedManifest, ManifestResolveError> {
-        let head = manifest_control_head(plaintext)?;
-        let keys = self
-            .keys_by_head
-            .get(&head)
-            .ok_or(ManifestResolveError::ControlHeadNotFound)?;
-        verify_manifest_plaintext(plaintext, expected, expected_control_head, keys)
-    }
-
-    pub fn verify_object(
-        &self,
-        object_id: [u8; 16],
-        plaintext: &[u8],
-        expected: &CommitRef,
-        expected_control_head: Option<[u8; 32]>,
-    ) -> Result<VerifiedManifest, ManifestResolveError> {
-        if object_id != expected.object_id {
-            return Err(ManifestResolveError::ObjectIdMismatch);
-        }
-        self.verify_plaintext(plaintext, expected, expected_control_head)
-    }
-
     /// Authenticate either body format and return the authenticated root.
     /// Pieced roots yield their piece rows and entry table; unpieced roots
     /// yield their entries. This is the entry point readers use before
-    /// [`crate::commit::load_entries`]; the unpieced-only `verify_plaintext`
-    /// above is kept for the existing module readers that still expect a
-    /// `VerifiedManifest` (`verify_manifest_with_available_chain`,
-    /// `verify_ledger_manifest`, `restore_origin` and `VerifierCell` users in
-    /// `engram-module/src/main.rs`).
+    /// [`crate::commit::load_entries`].
     pub fn verify_root_plaintext(
         &self,
         plaintext: &[u8],
@@ -1289,22 +1195,6 @@ impl ManifestVerifier {
         }
         self.verify_root_plaintext(plaintext, expected, expected_control_head)
     }
-}
-
-/// Object-id-bound historical variant of [`verify_manifest_object`].
-/// The control chain is supplied by the caller after its own transport and
-/// full-chain verification.
-pub fn verify_manifest_object_at_chain(
-    object_id: [u8; 16],
-    plaintext: &[u8],
-    expected: &CommitRef,
-    expected_control_head: Option<[u8; 32]>,
-    chain: &[ControlRecord],
-) -> Result<VerifiedManifest, ManifestResolveError> {
-    if object_id != expected.object_id {
-        return Err(ManifestResolveError::ObjectIdMismatch);
-    }
-    verify_manifest_plaintext_at_chain(plaintext, expected, expected_control_head, chain)
 }
 
 /// Result of authenticating and exhaustively walking one manifest.
@@ -1417,45 +1307,6 @@ fn check_reference_conflicts(references: &[ManifestRef]) -> Result<(), ManifestR
         }
     }
     Ok(())
-}
-
-/// Authenticate the header before decoding the potentially large body. Canonical
-/// encodings are compared once; the frozen v1 state root is checked alongside
-/// the complete, length-prefixed entries hash before references are exposed.
-///
-/// This verifier returns a manifest's entries, which only an unpieced body
-/// carries. A pieced root (the [`PIECED_INDEX`] bit) holds its items in index
-/// pieces and is refused here as malformed; [`verify_pieced_root_plaintext`]
-/// authenticates it instead.
-pub fn verify_manifest_plaintext(
-    plaintext: &[u8],
-    expected: &CommitRef,
-    expected_control_head: Option<[u8; 32]>,
-    authorized_keys: &[VerifyingKey],
-) -> Result<VerifiedManifest, ManifestResolveError> {
-    let AuthenticatedParts { header, sig, body } =
-        authenticate_manifest(plaintext, expected, expected_control_head, authorized_keys)?;
-    if header.fmt_features & PIECED_INDEX != 0 {
-        return Err(ManifestResolveError::Malformed);
-    }
-    let entries = decode_body(body).ok_or(ManifestResolveError::Malformed)?;
-    if encode_body(&entries).map_err(|_| ManifestResolveError::NonCanonicalBody)? != body {
-        return Err(ManifestResolveError::NonCanonicalBody);
-    }
-    if state_root(&entries) != header.state_root {
-        return Err(ManifestResolveError::StateRootMismatch);
-    }
-    let commit = SignedCommit { header, sig };
-    let mut references = Vec::new();
-    visit_refs(&commit, &[], &entries, |reference| {
-        references.push(reference)
-    })?;
-    check_reference_conflicts(&references)?;
-    Ok(VerifiedManifest {
-        commit,
-        entries,
-        references,
-    })
 }
 
 #[cfg(test)]
@@ -1855,8 +1706,13 @@ mod decode_tests {
         }
     }
 
+    /// A bad signature is reported before the body is decoded, for both body
+    /// formats. Tampering the signature and the body length together must not
+    /// reach the body decoder.
     #[test]
-    fn invalid_signature_precedes_body_decoding() {
+    fn unified_signature_precedes_body_decoding_both_formats() {
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let verifying = key.verifying_key();
         let (sc, entries) = full_commit();
         let expected = CommitRef {
             object_id: [9; 16],
@@ -1870,18 +1726,42 @@ mod decode_tests {
         let body_start = 4 + header_len + 64 + 4;
         wire[body_start..body_start + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(
-            verify_manifest_plaintext(
-                &wire,
-                &expected,
-                None,
-                &[SigningKey::from_bytes(&[0x42; 32]).verifying_key()]
-            ),
+            verify_manifest_root_plaintext(&wire, &expected, None, &[verifying]),
+            Err(ManifestResolveError::UnauthorizedSignature)
+        );
+        assert_eq!(
+            verify_manifest_root_object([9; 16], &wire, &expected, None, &[verifying]),
+            Err(ManifestResolveError::UnauthorizedSignature)
+        );
+
+        let (pieced_commit, pieced_root, pieced_entries) = pieced_fixture();
+        let pieced_expected = CommitRef {
+            object_id: [9; 16],
+            commit_hash: pieced_commit.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        let mut pieced_wire = pieced_commit
+            .to_pieced_root_plaintext(&pieced_root)
+            .unwrap();
+        let _ = &pieced_entries;
+        let pieced_header_len = u32::from_le_bytes(pieced_wire[..4].try_into().unwrap()) as usize;
+        pieced_wire[4 + pieced_header_len] ^= 1;
+        let pieced_body_start = 4 + pieced_header_len + 64 + 4;
+        pieced_wire[pieced_body_start..pieced_body_start + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            verify_manifest_root_plaintext(&pieced_wire, &pieced_expected, None, &[verifying]),
             Err(ManifestResolveError::UnauthorizedSignature)
         );
     }
 
+    /// Historical roster authority and the object-id and control-head
+    /// bindings hold for both body formats. A commit signed before a
+    /// revocation still verifies at its own control head, and a wrong object
+    /// id or control head is refused without checking the signature.
     #[test]
-    fn cached_manifest_roster_preserves_historical_authority() {
+    fn unified_historical_roster_and_object_bindings_both_formats() {
         use crate::control::{record_hash, sign_record, RecordBody};
         let key = SigningKey::from_bytes(&[0x42; 32]);
         let other = SigningKey::from_bytes(&[3; 32]);
@@ -1919,10 +1799,12 @@ mod decode_tests {
                 ts: 2,
             },
         );
+        let chain = [g.clone(), a.clone(), r.clone()];
+        let head = record_hash(&g);
+        // Unpieced root signed before the revocation.
         let (sc, entries) = full_commit();
         let mut h = sc.header;
-        h.fmt_features = 0;
-        h.control_head = record_hash(&g);
+        h.control_head = head;
         let sc = SignedCommit::build(h, &entries, &key).unwrap();
         let expected = CommitRef {
             object_id: [9; 16],
@@ -1930,17 +1812,101 @@ mod decode_tests {
             key_epoch: 0,
             encoding_id: 1,
         };
-        let verifier = ManifestVerifier::new(&[g, a, r]).unwrap();
+        let plaintext = sc.to_manifest_plaintext(&entries).unwrap();
+        let verifier = ManifestVerifier::new(&chain).unwrap();
         for _ in 0..3 {
             assert!(verifier
-                .verify_object(
-                    [9; 16],
-                    &sc.to_manifest_plaintext(&entries).unwrap(),
-                    &expected,
-                    None
-                )
+                .verify_root_object([9; 16], &plaintext, &expected, None)
                 .is_ok());
         }
+        assert!(verifier
+            .verify_root_plaintext(&plaintext, &expected, None)
+            .is_ok());
+        assert!(
+            verify_manifest_root_plaintext_at_chain(&plaintext, &expected, None, &chain).is_ok()
+        );
+        assert!(
+            verify_manifest_root_object_at_chain([9; 16], &plaintext, &expected, None, &chain)
+                .is_ok()
+        );
+        // Object-id and control-head bindings hold for the unpieced root.
+        assert_eq!(
+            verifier.verify_root_object([8; 16], &plaintext, &expected, None),
+            Err(ManifestResolveError::ObjectIdMismatch)
+        );
+        assert_eq!(
+            verifier.verify_root_plaintext(&plaintext, &expected, Some([0xFF; 32])),
+            Err(ManifestResolveError::ControlHeadMismatch)
+        );
+        assert_eq!(
+            verify_manifest_root_object_at_chain([8; 16], &plaintext, &expected, None, &chain),
+            Err(ManifestResolveError::ObjectIdMismatch)
+        );
+        // Pieced root signed before the same revocation verifies at the same head.
+        let (_, pieced_entries_for_head) = full_commit();
+        let pieced_packed = pack_index(&pieced_entries_for_head).unwrap();
+        let pieced_rows: Vec<ObjRef> = pieced_packed
+            .pieces
+            .iter()
+            .enumerate()
+            .map(|(index, plaintext)| {
+                let mut object_id = [0x70; 16];
+                object_id[0] = index as u8;
+                ObjRef {
+                    object_id,
+                    digest: piece_digest(plaintext),
+                    encoding_id: 1,
+                    key_epoch: 0,
+                    raw_len: plaintext.len() as u64,
+                    wire_len: plaintext.len() as u64 + 64,
+                    wire_b3: [0xA0 + index as u8; 32],
+                }
+            })
+            .collect();
+        let pieced_root = pieced_packed.into_root(pieced_rows).unwrap();
+        let pieced_header = CommitHeader {
+            fmt_features: 0,
+            writer_device_id: [0xD1; 16],
+            writer_device_seq: 3,
+            control_head: head,
+            parents: vec![],
+            key_epoch: 0,
+            entries_hash: [0; 32],
+            state_root: [0; 32],
+            checkpoint: false,
+            checkpoint_anchors: vec![],
+            header_archives: vec![],
+        };
+        let pieced_commit =
+            SignedCommit::build_pieced(pieced_header, &pieced_entries_for_head, &pieced_root, &key)
+                .unwrap();
+        let pieced_plaintext = pieced_commit
+            .to_pieced_root_plaintext(&pieced_root)
+            .unwrap();
+        let pieced_expected = CommitRef {
+            object_id: [9; 16],
+            commit_hash: pieced_commit.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        assert!(verifier
+            .verify_root_object([9; 16], &pieced_plaintext, &pieced_expected, None)
+            .is_ok());
+        assert!(verify_manifest_root_plaintext_at_chain(
+            &pieced_plaintext,
+            &pieced_expected,
+            None,
+            &chain
+        )
+        .is_ok());
+        assert_eq!(
+            verifier.verify_root_object([8; 16], &pieced_plaintext, &pieced_expected, None),
+            Err(ManifestResolveError::ObjectIdMismatch)
+        );
+        assert_eq!(
+            verifier.verify_root_plaintext(&pieced_plaintext, &pieced_expected, Some([0xFF; 32])),
+            Err(ManifestResolveError::ControlHeadMismatch)
+        );
     }
 
     #[test]
@@ -1972,12 +1938,14 @@ mod decode_tests {
         assert!(!session.verify(&VerifyingKey::from_bytes(&public).unwrap()));
     }
 
+    /// A signed wrong state root is refused for both body formats. The
+    /// unpieced root fails at authentication; the pieced root authenticates
+    /// and then fails when its entries are loaded and compared.
     #[test]
-    fn security_regression_signed_wrong_state_root_rejects() {
-        let (mut sc, entries) = full_commit();
-        sc.header.fmt_features = 0;
-        sc.header.state_root = [0; 32];
+    fn unified_wrong_state_root_refuses_both_formats() {
         let key = SigningKey::from_bytes(&[0x42; 32]);
+        let (mut sc, entries) = full_commit();
+        sc.header.state_root = [0; 32];
         sc.sig = key.sign(&sc.commit_hash()).to_bytes();
         let expected = CommitRef {
             object_id: [9; 16],
@@ -1985,19 +1953,99 @@ mod decode_tests {
             key_epoch: 0,
             encoding_id: 1,
         };
-        assert!(verify_manifest_plaintext(
-            &sc.to_manifest_plaintext(&entries).unwrap(),
-            &expected,
+        assert_eq!(
+            verify_manifest_root_plaintext(
+                &sc.to_manifest_plaintext(&entries).unwrap(),
+                &expected,
+                None,
+                &[key.verifying_key()]
+            ),
+            Err(ManifestResolveError::StateRootMismatch)
+        );
+        // The pieced state-root check runs at load time: authentication
+        // succeeds with a wrong root, and loading every entry refuses.
+        let (_, pieced_entries) = full_commit();
+        let pieced_packed = pack_index(&pieced_entries).unwrap();
+        let bmk = [0x42; 32];
+        let account_id = [7; 16];
+        let keyset_id = [9; 16];
+        let mut sealed_rows = Vec::new();
+        let mut sealed_wires = std::collections::BTreeMap::new();
+        for (index, plaintext) in pieced_packed.pieces.iter().enumerate() {
+            let mut object_id = [0x70; 16];
+            object_id[0] = index as u8;
+            let sealed = seal_index_piece(
+                &bmk,
+                account_id,
+                keyset_id,
+                0,
+                object_id,
+                &[0x5C; 24],
+                plaintext,
+            )
+            .unwrap();
+            sealed_wires.insert(object_id, sealed.wire.clone());
+            sealed_rows.push(sealed.row);
+        }
+        let pieced_root = pieced_packed.into_root(sealed_rows).unwrap();
+        let pieced_header = CommitHeader {
+            fmt_features: 0,
+            writer_device_id: [0xD1; 16],
+            writer_device_seq: 3,
+            control_head: [0xC0; 32],
+            parents: vec![],
+            key_epoch: 0,
+            entries_hash: [0; 32],
+            state_root: [0; 32],
+            checkpoint: false,
+            checkpoint_anchors: vec![],
+            header_archives: vec![],
+        };
+        let pieced_commit =
+            SignedCommit::build_pieced(pieced_header, &pieced_entries, &pieced_root, &key).unwrap();
+        let mut bad_header = pieced_commit.header.clone();
+        bad_header.state_root = [0xFF; 32];
+        let bad_digest = ctx_hash(CTX_COMMIT, &encode_header(&bad_header).unwrap());
+        let bad_commit = SignedCommit {
+            header: bad_header,
+            sig: key.sign(&bad_digest).to_bytes(),
+        };
+        let bad_plaintext = bad_commit.to_pieced_root_plaintext(&pieced_root).unwrap();
+        let bad_expected = CommitRef {
+            object_id: [9; 16],
+            commit_hash: bad_commit.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        let authenticated = verify_manifest_root_plaintext(
+            &bad_plaintext,
+            &bad_expected,
             None,
-            &[key.verifying_key()]
+            &[key.verifying_key()],
         )
-        .is_err());
+        .expect("pieced authentication does not check the state root");
+        let piece_keys = PieceKeys {
+            bmks: std::collections::BTreeMap::from([(0, bmk)]),
+            account_id,
+            keyset_id,
+        };
+        assert_eq!(
+            load_entries(
+                &authenticated,
+                &piece_keys,
+                |id| Ok(sealed_wires.get(&id).cloned()),
+                Selection::All,
+            ),
+            Err(ManifestResolveError::StateRootMismatch)
+        );
     }
 
+    /// Duplicate entry ids are refused without panic, for both body formats.
+    /// The unpieced body fails its canonical re-encode check; the pieced root
+    /// fails its table validation.
     #[test]
-    fn security_regression_duplicate_entries_return_error() {
+    fn unified_duplicate_entries_refuse_both_formats() {
         let (mut sc, entries) = full_commit();
-        sc.header.fmt_features = 0;
         let mut body = Enc::default();
         body.u32(2);
         enc_entry(&mut body, &entries[0]);
@@ -2017,11 +2065,54 @@ mod decode_tests {
         wire.bytes_fixed(&sc.sig);
         wire.bytes(&body.0);
         let result = std::panic::catch_unwind(|| {
-            verify_manifest_plaintext(&wire.0, &expected, None, &[key.verifying_key()])
+            verify_manifest_root_plaintext(&wire.0, &expected, None, &[key.verifying_key()])
         });
         assert!(
-            result.is_ok_and(|r| r.is_err()),
-            "duplicate entries must be refused without panic"
+            result.is_ok_and(|r| r == Err(ManifestResolveError::NonCanonicalBody)),
+            "duplicate unpieced entries must refuse as non-canonical without panic"
+        );
+        let (_, pieced_entries) = full_commit();
+        let mut duplicated = pieced_entries.clone();
+        duplicated.push(pieced_entries[0].clone());
+        duplicated.sort_by(|left, right| left.entry_id.cmp(&right.entry_id));
+        let packed = pack_index(&duplicated);
+        assert_eq!(
+            packed.map(|_| ()),
+            Err(PiecedIndexError::BodyLimit(
+                "manifest_entries_not_canonical"
+            )),
+            "duplicate pieced entries must refuse at packing time"
+        );
+        let hostile_body = {
+            let mut e = Enc::default();
+            e.u8(PIECED_ROOT_LAYOUT_VERSION);
+            e.u32(1);
+            let row = ObjRef {
+                object_id: [0x70; 16],
+                digest: [0; 32],
+                encoding_id: 1,
+                key_epoch: 0,
+                raw_len: 0,
+                wire_len: 64,
+                wire_b3: [0; 32],
+            };
+            enc_objref(&mut e, &row);
+            e.u32(2);
+            for _ in 0..2 {
+                e.bytes(b"e/one");
+                e.u32(1);
+                e.u8(2);
+                e.u64(99);
+                e.u8(1);
+                e.u8(0);
+                e.u32(0);
+                e.u32(0);
+            }
+            e.0
+        };
+        assert_eq!(
+            decode_pieced_root(&hostile_body),
+            Err(ManifestResolveError::NonCanonicalBody)
         );
     }
 
@@ -2080,9 +2171,7 @@ mod decode_tests {
             ],
         }];
         let header = CommitHeader {
-            // Bit 0 marks a pieced root, which this unpieced fixture is not;
-            // the remaining bits are unknown to the parser and must survive.
-            fmt_features: 6,
+            fmt_features: 0,
             writer_device_id: [0xD1; 16],
             writer_device_seq: 3,
             control_head: [0xC0; 32],
@@ -2116,47 +2205,148 @@ mod decode_tests {
         (sc, entries)
     }
 
-    /// encode → decode → re-encode is the identity, verification
-    /// passes on the decoded form, and every truncation of the wire
-    /// rejects (no panic, no partial parse).
+    /// A small pieced root over the same shape as `full_commit`, with piece
+    /// rows that carry the correct digest and length. Verification does not
+    /// open pieces, so dummy wire bindings are enough here; tests that load
+    /// seal real wires instead.
+    fn pieced_fixture() -> (SignedCommit, PiecedRoot, Vec<Entry>) {
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let (_, entries) = full_commit();
+        let packed = pack_index(&entries).unwrap();
+        let rows: Vec<ObjRef> = packed
+            .pieces
+            .iter()
+            .enumerate()
+            .map(|(index, plaintext)| {
+                let mut object_id = [0x70; 16];
+                object_id[0] = index as u8;
+                ObjRef {
+                    object_id,
+                    digest: piece_digest(plaintext),
+                    encoding_id: 1,
+                    key_epoch: 0,
+                    raw_len: plaintext.len() as u64,
+                    wire_len: plaintext.len() as u64 + 64,
+                    wire_b3: [0xA0 + index as u8; 32],
+                }
+            })
+            .collect();
+        let root = packed.into_root(rows).unwrap();
+        let header = CommitHeader {
+            fmt_features: 0,
+            writer_device_id: [0xD1; 16],
+            writer_device_seq: 3,
+            control_head: [0xC0; 32],
+            parents: vec![],
+            key_epoch: 0,
+            entries_hash: [0; 32],
+            state_root: [0; 32],
+            checkpoint: false,
+            checkpoint_anchors: vec![],
+            header_archives: vec![],
+        };
+        let sc = SignedCommit::build_pieced(header, &entries, &root, &key).unwrap();
+        (sc, root, entries)
+    }
+
+    /// Authentication round-trips and every truncation or trailing byte is
+    /// refused, for both body formats. The re-encoded wire is byte-identical.
     #[test]
-    fn manifest_plaintext_round_trip_and_truncation_sweep() {
+    fn unified_round_trip_and_truncation_sweep_both_formats() {
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let verifying = key.verifying_key();
         let (sc, entries) = full_commit();
         let wire = sc.to_manifest_plaintext(&entries).unwrap();
-
-        let (back_sc, back_entries) = decode_manifest_plaintext(&wire).expect("decodes");
-        assert_eq!(back_sc, sc);
-        assert_eq!(back_entries, entries);
-        let key = SigningKey::from_bytes(&[0x42; 32]);
-        assert!(back_sc.verify(&key.verifying_key()));
-        assert!(back_sc.body_matches(&back_entries));
-        assert_eq!(
-            back_sc.to_manifest_plaintext(&back_entries).unwrap(),
-            wire,
-            "re-encode identity"
-        );
-
+        let expected = CommitRef {
+            object_id: [0x99; 16],
+            commit_hash: sc.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        let authenticated =
+            verify_manifest_root_plaintext(&wire, &expected, Some([0xC0; 32]), &[verifying])
+                .unwrap();
+        let AuthenticatedManifest::Unpieced(verified) = &authenticated else {
+            panic!("unpieced plaintext must verify as unpieced");
+        };
+        assert_eq!(verified.entries, entries);
+        assert_eq!(verified.commit, sc);
+        let re_encoded = verified
+            .commit
+            .to_manifest_plaintext(&verified.entries)
+            .unwrap();
+        assert_eq!(re_encoded, wire, "re-encode identity");
         for cut in 0..wire.len() {
             assert!(
-                decode_manifest_plaintext(&wire[..cut]).is_none(),
-                "truncation at {cut} must reject"
+                verify_manifest_root_plaintext(&wire[..cut], &expected, None, &[verifying])
+                    .is_err(),
+                "unpieced truncation at {cut} must reject"
             );
         }
         let mut extended = wire.clone();
         extended.push(0);
         assert!(
-            decode_manifest_plaintext(&extended).is_none(),
-            "trailing byte rejects"
+            verify_manifest_root_plaintext(&extended, &expected, None, &[verifying]).is_err(),
+            "unpieced trailing byte rejects"
+        );
+        let (pieced_commit, pieced_root, pieced_entries) = pieced_fixture();
+        let pieced_wire = pieced_commit
+            .to_pieced_root_plaintext(&pieced_root)
+            .unwrap();
+        let pieced_expected = CommitRef {
+            object_id: [0x99; 16],
+            commit_hash: pieced_commit.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        let pieced_authenticated = verify_manifest_root_plaintext(
+            &pieced_wire,
+            &pieced_expected,
+            Some([0xC0; 32]),
+            &[verifying],
+        )
+        .unwrap();
+        let AuthenticatedManifest::Pieced(pieced) = &pieced_authenticated else {
+            panic!("pieced plaintext must verify as pieced");
+        };
+        assert_eq!(pieced.root, pieced_root);
+        assert_eq!(
+            pieced
+                .commit
+                .to_pieced_root_plaintext(&pieced.root)
+                .unwrap(),
+            pieced_wire,
+            "pieced re-encode identity"
+        );
+        let _ = &pieced_entries;
+        for cut in 0..pieced_wire.len() {
+            assert!(
+                verify_manifest_root_plaintext(
+                    &pieced_wire[..cut],
+                    &pieced_expected,
+                    None,
+                    &[verifying]
+                )
+                .is_err(),
+                "pieced truncation at {cut} must reject"
+            );
+        }
+        let mut pieced_extended = pieced_wire.clone();
+        pieced_extended.push(0);
+        assert!(
+            verify_manifest_root_plaintext(&pieced_extended, &pieced_expected, None, &[verifying])
+                .is_err(),
+            "pieced trailing byte rejects"
         );
     }
 
-    /// Body decode enforces the reserved-variant and bound rules.
+    /// The authenticated walker visits every payload and archive reference
+    /// for both body formats, and unknown feature bits are refused for both.
     #[test]
-    fn authenticated_resolver_visits_every_reference_and_rejects_unknown_bits() {
-        let (mut sc, entries) = full_commit();
-        sc.header.fmt_features = 0;
-        sc =
-            SignedCommit::build(sc.header, &entries, &SigningKey::from_bytes(&[0x42; 32])).unwrap();
+    fn unified_references_and_unknown_bits_both_formats() {
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let verifying = key.verifying_key();
+        let (sc, entries) = full_commit();
         let plaintext = sc.to_manifest_plaintext(&entries).unwrap();
         let expected = CommitRef {
             object_id: [0x99; 16],
@@ -2164,22 +2354,22 @@ mod decode_tests {
             key_epoch: 0,
             encoding_id: 1,
         };
-        let key = SigningKey::from_bytes(&[0x42; 32]);
-        let verified = verify_manifest_object(
-            expected.object_id,
-            &plaintext,
-            &expected,
-            None,
-            &[key.verifying_key()],
-        )
-        .unwrap();
+        let authenticated =
+            verify_manifest_root_object([0x99; 16], &plaintext, &expected, None, &[verifying])
+                .unwrap();
+        let AuthenticatedManifest::Unpieced(verified) = &authenticated else {
+            panic!("expected unpieced");
+        };
         let ids: std::collections::BTreeSet<_> = verified
             .references
             .iter()
             .map(|reference| reference.object_id)
             .collect();
         assert_eq!(ids, [[2; 16], [4; 16], [6; 16]].into_iter().collect());
-
+        assert_eq!(
+            verify_manifest_root_object([0x98; 16], &plaintext, &expected, None, &[verifying]),
+            Err(ManifestResolveError::ObjectIdMismatch)
+        );
         let mut unknown_header = sc.header.clone();
         unknown_header.fmt_features = 2;
         let unknown = SignedCommit::build(unknown_header, &entries, &key).unwrap();
@@ -2188,15 +2378,271 @@ mod decode_tests {
             commit_hash: unknown.commit_hash(),
             ..expected
         };
-        assert!(matches!(
-            verify_manifest_plaintext(
+        assert_eq!(
+            verify_manifest_root_plaintext(
                 &unknown_plaintext,
                 &unknown_expected,
                 None,
-                &[key.verifying_key()]
+                &[verifying]
             ),
             Err(ManifestResolveError::UnknownFeatureBits(2))
-        ));
+        );
+        let (pieced_commit, pieced_root, pieced_entries) = pieced_fixture();
+        let pieced_wire = pieced_commit
+            .to_pieced_root_plaintext(&pieced_root)
+            .unwrap();
+        let pieced_expected = CommitRef {
+            object_id: [0x99; 16],
+            commit_hash: pieced_commit.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        let pieced_authenticated =
+            verify_manifest_root_plaintext(&pieced_wire, &pieced_expected, None, &[verifying])
+                .unwrap();
+        let AuthenticatedManifest::Pieced(pieced) = &pieced_authenticated else {
+            panic!("expected pieced");
+        };
+        assert!(pieced.references.iter().any(|reference| pieced
+            .root
+            .pieces
+            .iter()
+            .any(|row| row.object_id == reference.object_id)));
+        let mut pieced_unknown_header = pieced_commit.header.clone();
+        pieced_unknown_header.fmt_features |= 4;
+        let pieced_unknown =
+            SignedCommit::build_pieced(pieced_unknown_header, &pieced_entries, &pieced_root, &key)
+                .unwrap();
+        let pieced_unknown_plaintext = pieced_unknown
+            .to_pieced_root_plaintext(&pieced_root)
+            .unwrap();
+        let pieced_unknown_expected = CommitRef {
+            commit_hash: pieced_unknown.commit_hash(),
+            ..pieced_expected
+        };
+        assert_eq!(
+            verify_manifest_root_plaintext(
+                &pieced_unknown_plaintext,
+                &pieced_unknown_expected,
+                None,
+                &[verifying]
+            ),
+            Err(ManifestResolveError::UnknownFeatureBits(PIECED_INDEX | 4))
+        );
+    }
+
+    /// A body tampered after signing is refused by its hash, for both body
+    /// formats. Flipping one body byte keeps the header and signature valid
+    /// while breaking `entries_hash`.
+    #[test]
+    fn unified_entries_hash_mismatch_refuses_both_formats() {
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let verifying = key.verifying_key();
+        let (sc, entries) = full_commit();
+        let mut plaintext = sc.to_manifest_plaintext(&entries).unwrap();
+        let last = plaintext.len() - 1;
+        plaintext[last] ^= 1;
+        let expected = CommitRef {
+            object_id: [9; 16],
+            commit_hash: sc.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        assert_eq!(
+            verify_manifest_root_plaintext(&plaintext, &expected, None, &[verifying]),
+            Err(ManifestResolveError::BodyHashMismatch)
+        );
+        let (pieced_commit, pieced_root, pieced_entries) = pieced_fixture();
+        let _ = &pieced_entries;
+        let mut pieced_plaintext = pieced_commit
+            .to_pieced_root_plaintext(&pieced_root)
+            .unwrap();
+        let pieced_last = pieced_plaintext.len() - 1;
+        pieced_plaintext[pieced_last] ^= 1;
+        let pieced_expected = CommitRef {
+            object_id: [9; 16],
+            commit_hash: pieced_commit.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        assert_eq!(
+            verify_manifest_root_plaintext(&pieced_plaintext, &pieced_expected, None, &[verifying]),
+            Err(ManifestResolveError::BodyHashMismatch)
+        );
+    }
+
+    /// One object id with two different bindings is refused for both body
+    /// formats. The unpieced root fails at authentication; the pieced root
+    /// fails when its loaded entries are walked.
+    #[test]
+    fn unified_conflicting_references_refuse_both_formats() {
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let verifying = key.verifying_key();
+        let (_, entries) = full_commit();
+        let mut conflicting = entries.clone();
+        conflicting[0].items[0].data.push(DataRef::Whole {
+            obj: ObjRef {
+                object_id: [4; 16],
+                digest: [0xFF; 32],
+                encoding_id: 1,
+                key_epoch: 0,
+                raw_len: 100,
+                wire_len: 110,
+                wire_b3: [6; 32],
+            },
+        });
+        let header = CommitHeader {
+            fmt_features: 0,
+            writer_device_id: [0xD1; 16],
+            writer_device_seq: 3,
+            control_head: [0xC0; 32],
+            parents: vec![],
+            key_epoch: 0,
+            entries_hash: [0; 32],
+            state_root: [0; 32],
+            checkpoint: false,
+            checkpoint_anchors: vec![],
+            header_archives: vec![],
+        };
+        let conflicting_commit = SignedCommit::build(header, &conflicting, &key).unwrap();
+        let conflicting_plaintext = conflicting_commit
+            .to_manifest_plaintext(&conflicting)
+            .unwrap();
+        let conflicting_expected = CommitRef {
+            object_id: [9; 16],
+            commit_hash: conflicting_commit.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        assert_eq!(
+            verify_manifest_root_plaintext(
+                &conflicting_plaintext,
+                &conflicting_expected,
+                None,
+                &[verifying]
+            ),
+            Err(ManifestResolveError::ConflictingReference([4; 16]))
+        );
+        let item_a = Item {
+            path: "a".into(),
+            kind: ItemKind::File,
+            mode: 0o644,
+            raw_len: 10,
+            digest: [1; 32],
+            data: vec![DataRef::Whole {
+                obj: ObjRef {
+                    object_id: [0xAA; 16],
+                    digest: [0x11; 32],
+                    encoding_id: 1,
+                    key_epoch: 0,
+                    raw_len: 10,
+                    wire_len: 20,
+                    wire_b3: [0x12; 32],
+                },
+            }],
+            symlink_target: String::new(),
+        };
+        let item_b = Item {
+            path: "b".into(),
+            kind: ItemKind::File,
+            mode: 0o644,
+            raw_len: 10,
+            digest: [2; 32],
+            data: vec![DataRef::Whole {
+                obj: ObjRef {
+                    object_id: [0xAA; 16],
+                    digest: [0x33; 32],
+                    encoding_id: 1,
+                    key_epoch: 0,
+                    raw_len: 10,
+                    wire_len: 20,
+                    wire_b3: [0x34; 32],
+                },
+            }],
+            symlink_target: String::new(),
+        };
+        let pieced_entries = vec![
+            Entry {
+                entry_id: "mod-a/x".into(),
+                adapter_version: 1,
+                class: 1,
+                capture_stamp: 99,
+                cursor_authority: 0,
+                items: vec![item_a],
+            },
+            Entry {
+                entry_id: "mod-b/y".into(),
+                adapter_version: 1,
+                class: 1,
+                capture_stamp: 99,
+                cursor_authority: 0,
+                items: vec![item_b],
+            },
+        ];
+        let pieced_packed = pack_index(&pieced_entries).unwrap();
+        let bmk = [0x42; 32];
+        let account_id = [7; 16];
+        let keyset_id = [9; 16];
+        let mut pieced_rows = Vec::new();
+        let mut pieced_wires = std::collections::BTreeMap::new();
+        for (index, piece_plaintext) in pieced_packed.pieces.iter().enumerate() {
+            let mut object_id = [0xA0; 16];
+            object_id[0] = index as u8;
+            let sealed = seal_index_piece(
+                &bmk,
+                account_id,
+                keyset_id,
+                0,
+                object_id,
+                &[0x5C; 24],
+                piece_plaintext,
+            )
+            .unwrap();
+            pieced_wires.insert(object_id, sealed.wire.clone());
+            pieced_rows.push(sealed.row);
+        }
+        let pieced_root = pieced_packed.into_root(pieced_rows).unwrap();
+        let pieced_header = CommitHeader {
+            fmt_features: 0,
+            writer_device_id: [0xD1; 16],
+            writer_device_seq: 3,
+            control_head: [0xC0; 32],
+            parents: vec![],
+            key_epoch: 0,
+            entries_hash: [0; 32],
+            state_root: [0; 32],
+            checkpoint: false,
+            checkpoint_anchors: vec![],
+            header_archives: vec![],
+        };
+        let pieced_commit =
+            SignedCommit::build_pieced(pieced_header, &pieced_entries, &pieced_root, &key).unwrap();
+        let pieced_plaintext = pieced_commit
+            .to_pieced_root_plaintext(&pieced_root)
+            .unwrap();
+        let pieced_expected = CommitRef {
+            object_id: [9; 16],
+            commit_hash: pieced_commit.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        let authenticated =
+            verify_manifest_root_plaintext(&pieced_plaintext, &pieced_expected, None, &[verifying])
+                .expect("piece rows alone do not conflict");
+        let piece_keys = PieceKeys {
+            bmks: std::collections::BTreeMap::from([(0, bmk)]),
+            account_id,
+            keyset_id,
+        };
+        assert_eq!(
+            load_entries(
+                &authenticated,
+                &piece_keys,
+                |id| Ok(pieced_wires.get(&id).cloned()),
+                Selection::All,
+            ),
+            Err(ManifestResolveError::ConflictingReference([0xAA; 16]))
+        );
     }
 
     #[test]

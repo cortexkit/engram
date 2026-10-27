@@ -766,8 +766,9 @@ fn piece_segment_violations_refuse() {
     }
 }
 
-/// The reader accepts the pieced bit, refuses any other bit, and the
-/// unpieced paths refuse a pieced root rather than misreading it.
+/// The reader accepts the pieced bit, refuses any other bit, and selects the
+/// body format from the header. The unified verifier returns a pieced root
+/// for pieced plaintext and an unpieced root for unpieced plaintext.
 #[test]
 fn feature_bits_select_the_body_format() {
     let (entries, _, root) = golden_root();
@@ -777,11 +778,17 @@ fn feature_bits_select_the_body_format() {
     let commit = SignedCommit::build_pieced(header(), &entries, &root, &signer).unwrap();
     let plaintext = commit.to_pieced_root_plaintext(&root).unwrap();
     verify_pieced_root_plaintext(&plaintext, &expected_ref(&commit), None, &keys).unwrap();
+    let authenticated =
+        verify_manifest_root_plaintext(&plaintext, &expected_ref(&commit), None, &keys).unwrap();
+    let AuthenticatedManifest::Pieced(pieced) = &authenticated else {
+        panic!("pieced plaintext must verify as pieced through the unified path");
+    };
+    assert_eq!(pieced.root, root);
+    assert_eq!(authenticated.piece_rows().len(), root.pieces.len());
     assert_eq!(
-        verify_manifest_plaintext(&plaintext, &expected_ref(&commit), None, &keys),
-        Err(ManifestResolveError::Malformed)
+        verify_manifest_root_object([0x98; 16], &plaintext, &expected_ref(&commit), None, &keys),
+        Err(ManifestResolveError::ObjectIdMismatch)
     );
-    assert!(decode_manifest_plaintext(&plaintext).is_none());
 
     let mut unknown_header = header();
     unknown_header.fmt_features = 4;

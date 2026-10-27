@@ -780,11 +780,9 @@ pub struct AuthenticatedRoot {
     pub references: Vec<ManifestRef>,
 }
 
-/// Authenticate a pieced root exactly as [`verify_manifest_plaintext`]
-/// authenticates an unpieced manifest (header, signature, expected
-/// CommitRef fields, control head, `entries_hash`, feature bits), then decode
-/// and validate its tables. A manifest without the [`PIECED_INDEX`] bit is
-/// refused as malformed here.
+/// Authenticate a pieced root (header, signature, expected CommitRef fields,
+/// control head, `entries_hash` and feature bits), then decode and validate
+/// its tables. A manifest without the [`PIECED_INDEX`] bit is refused as malformed here.
 pub fn verify_pieced_root_plaintext(
     plaintext: &[u8],
     expected: &CommitRef,
@@ -937,11 +935,7 @@ impl AuthenticatedManifest {
 /// `entries_hash` and feature-bit checks are shared; only the body decoding
 /// differs. Pieced roots additionally validate their tables
 /// (`PieceLayoutMismatch`); unpieced roots additionally check `state_root`
-/// and reference conflicts, as [`verify_manifest_plaintext`] does.
-///
-/// The unpieced-only [`verify_manifest_plaintext`] is kept for the existing
-/// module readers that still expect a `VerifiedManifest`; new readers use
-/// this function and [`load_entries`].
+/// and reference conflicts.
 pub fn verify_manifest_root_plaintext(
     plaintext: &[u8],
     expected: &CommitRef,

@@ -1013,15 +1013,18 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
             .iter()
             .find(|e| e["entryId"] == "configs/pages")
             .expect("configs/pages entry");
+        // Unchanged entries count only their own payload, which is none here;
+        // the shared piece for the configs group is counted once on its own
+        // line, not under each entry.
         assert_eq!(
             pages_entry["newObjects"],
-            json!(1),
-            "unchanged PageDb entry shares its module group piece with the changed file, so it seals one fresh piece and no new payload"
+            json!(0),
+            "unchanged PageDb entry counts no new payload"
         );
         assert_eq!(
             pages_entry["newBytes"],
-            json!(4139),
-            "unchanged PageDb entry must count only the shared fresh piece wire"
+            json!(0),
+            "unchanged PageDb entry counts no new payload"
         );
 
         let file_entry = entries
@@ -9226,10 +9229,10 @@ fn pagedb_excluded_tables_upload_only_kept_churn_and_restore_empty_from_the_clou
                 .unwrap_or_else(|| panic!("{id} in {last}"))
                 .clone()
         };
-        // The carried PageDb entry shares its xt group piece with the changed
-        // file entry, so it seals one fresh piece and no new payload.
-        assert_eq!(entry("xt/pages")["newObjects"], json!(1), "carried: {last}");
-        assert_eq!(entry("xt/pages")["newBytes"], json!(4139), "carried: {last}");
+        // The carried PageDb entry counts only its own payload, which is
+        // none; the shared xt group piece is counted once on its own line.
+        assert_eq!(entry("xt/pages")["newObjects"], json!(0), "carried: {last}");
+        assert_eq!(entry("xt/pages")["newBytes"], json!(0), "carried: {last}");
         assert!(entry("xt/file")["newObjects"].as_u64().unwrap() > 0, "{last}");
         drop(db);
     });

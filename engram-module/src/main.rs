@@ -16027,17 +16027,13 @@ impl EngramState {
         // these values instead of constructing another closure count. Reuse
         // records the objects already pinned by this publication, using the
         // immutable pin inventory admitted during capture.
+        // Each entry counts only its own payload objects. A fresh piece is
+        // shared by every entry whose items it holds, so adding it to each
+        // entry would count one object several times. New pieces are counted
+        // once on their own line, under the same name the closure accounting
+        // uses, so the summed totals equal the true upload.
         let mut entry_new: std::collections::BTreeMap<String, engram_store::GenerationEntryNew> =
             std::collections::BTreeMap::new();
-        let new_piece_set: std::collections::BTreeSet<[u8; 16]> =
-            new_piece_ids.iter().copied().collect();
-        let mut piece_wire_lens: std::collections::BTreeMap<[u8; 16], u64> =
-            std::collections::BTreeMap::new();
-        for row in &pieced_root.pieces {
-            if new_piece_set.contains(&row.object_id) {
-                piece_wire_lens.insert(row.object_id, row.wire_len);
-            }
-        }
         for (entry_id, items) in &journal.entries {
             let mut fresh_objects = std::collections::BTreeMap::<[u8; 16], u64>::new();
             for reference in engram_core::staging::entry_closure(items) {
@@ -16060,18 +16056,6 @@ impl EngramState {
                     fresh_objects.entry(reference.object_id).or_insert(wire_len);
                 }
             }
-            if let Some(root_entry) = pieced_root
-                .entries
-                .iter()
-                .find(|entry| &entry.entry_id == entry_id)
-            {
-                for span in &root_entry.spans {
-                    let row = &pieced_root.pieces[span.piece as usize];
-                    if let Some(len) = piece_wire_lens.get(&row.object_id) {
-                        fresh_objects.entry(row.object_id).or_insert(*len);
-                    }
-                }
-            }
             let new_objects = fresh_objects.len() as u64;
             let new_bytes: u64 = fresh_objects.values().copied().sum();
             entry_new.insert(
@@ -16082,6 +16066,13 @@ impl EngramState {
                 },
             );
         }
+        entry_new.insert(
+            "(index pieces)".to_string(),
+            engram_store::GenerationEntryNew {
+                new_objects: new_piece_ids.len() as u64,
+                new_bytes: new_piece_bytes,
+            },
+        );
         let total_new_objects: u64 = entry_new.values().map(|e| e.new_objects).sum();
         let total_new_bytes: u64 = entry_new.values().map(|e| e.new_bytes).sum();
 
@@ -26479,8 +26470,10 @@ mod tests {
             ]}"#,
         );
 
-        // Generation 1: fresh capture of all three entries.
-        let _gen1 = publish_status_generation(&state, &json!({"captureOnly": true}));
+        // Generation 1: fresh capture of all three entries. Each entry counts
+        // only its own payload; the one shared index piece for the demo group
+        // is counted once on its own line.
+        let gen1 = publish_status_generation(&state, &json!({"captureOnly": true}));
         let status1 = state.status(&json!({}));
         let entries1 = status1["lastGeneration"]["entries"].as_array().unwrap();
         assert_eq!(entries1.len(), 3);
@@ -26502,13 +26495,34 @@ mod tests {
             gen1_new_objects_sum += objs;
             gen1_new_bytes_sum += bytes;
         }
+        let gen1_pieces = pieced_root_rows(&state, &gen1);
+        assert_eq!(gen1_pieces.len(), 1);
+        let gen1_piece_wire = gen1_pieces[0].wire_len;
+        let gen1_entry_new = gen1.entry_new.as_ref().expect("gen 1 entry_new");
+        assert_eq!(
+            gen1_entry_new
+                .get("(index pieces)")
+                .map(|piece| piece.new_objects),
+            Some(1)
+        );
+        assert_eq!(
+            gen1_entry_new
+                .get("(index pieces)")
+                .map(|piece| piece.new_bytes),
+            Some(gen1_piece_wire)
+        );
         assert_eq!(
             status1["lastGeneration"]["newObjects"],
-            json!(gen1_new_objects_sum)
+            json!(gen1_new_objects_sum + gen1_pieces.len() as u64)
         );
         assert_eq!(
             status1["lastGeneration"]["newBytes"],
-            json!(gen1_new_bytes_sum)
+            json!(gen1_new_bytes_sum + gen1_piece_wire)
+        );
+        assert_eq!(
+            status1["lastGeneration"]["newObjects"].as_u64().unwrap(),
+            gen1_new_objects_sum + gen1_entry_new.get("(index pieces)").unwrap().new_objects,
+            "total newObjects equals payload objects plus new pieces"
         );
 
         // Generation 2:
@@ -26530,32 +26544,45 @@ mod tests {
             .find(|e| e["entryId"] == "demo/large")
             .unwrap();
 
-        // The unchanged entries must report newObjects == 0 and newBytes == 0
-        // The demo group packs every entry's items into one shared index piece,
-        // so an unchanged entry still seals that fresh piece: one new object
-        // holding the piece wire and no new payload.
+        // Unchanged entries count no new payload and no piece: the shared
+        // piece for the demo group is counted once on its own line.
         let gen2_pieces = pieced_root_rows(&state, &gen2);
         assert_eq!(gen2_pieces.len(), 1);
         let gen2_piece_wire = gen2_pieces[0].wire_len;
         assert_eq!(
             small_entry["newObjects"],
-            json!(1),
-            "unchanged packed small-file entry must seal the shared fresh piece"
+            json!(0),
+            "unchanged packed small-file entry counts no new payload"
         );
         assert_eq!(
             small_entry["newBytes"],
-            json!(gen2_piece_wire),
-            "unchanged packed small-file entry must count only the shared piece"
+            json!(0),
+            "unchanged packed small-file entry counts no new payload"
         );
         assert_eq!(
             db_entry["newObjects"],
-            json!(1),
-            "unchanged PageDb entry must seal the shared fresh piece"
+            json!(0),
+            "unchanged PageDb entry counts no new payload"
         );
         assert_eq!(
             db_entry["newBytes"],
-            json!(gen2_piece_wire),
-            "unchanged PageDb entry must count only the shared piece"
+            json!(0),
+            "unchanged PageDb entry counts no new payload"
+        );
+        let gen2_entry_new = gen2.entry_new.as_ref().expect("gen 2 entry_new");
+        assert_eq!(
+            gen2_entry_new
+                .get("(index pieces)")
+                .map(|piece| piece.new_objects),
+            Some(1),
+            "fresh shared piece counted once on its own line"
+        );
+        assert_eq!(
+            gen2_entry_new
+                .get("(index pieces)")
+                .map(|piece| piece.new_bytes),
+            Some(gen2_piece_wire),
+            "fresh shared piece wire counted once on its own line"
         );
 
         // The changed entry must report newObjects > 0 and newBytes > 0
@@ -26570,19 +26597,26 @@ mod tests {
             "changed large entry must have newBytes > 0"
         );
 
-        // Totals on lastGeneration must equal the sums over entries,
-        // shared pieces counted once per entry that names them.
+        // Totals equal the per-entry payload sums plus the one shared piece.
         let small_new_objs = small_entry["newObjects"].as_u64().unwrap();
         let small_new_bytes = small_entry["newBytes"].as_u64().unwrap();
         let db_new_objs = db_entry["newObjects"].as_u64().unwrap();
         let db_new_bytes = db_entry["newBytes"].as_u64().unwrap();
         assert_eq!(
             status2["lastGeneration"]["newObjects"],
-            json!(large_new_objs + small_new_objs + db_new_objs)
+            json!(large_new_objs + small_new_objs + db_new_objs + 1)
         );
         assert_eq!(
             status2["lastGeneration"]["newBytes"],
-            json!(large_new_bytes + small_new_bytes + db_new_bytes)
+            json!(large_new_bytes + small_new_bytes + db_new_bytes + gen2_piece_wire)
+        );
+        assert_eq!(
+            status2["lastGeneration"]["newObjects"].as_u64().unwrap(),
+            large_new_objs
+                + small_new_objs
+                + db_new_objs
+                + gen2_entry_new.get("(index pieces)").unwrap().new_objects,
+            "total newObjects equals payload objects plus new pieces"
         );
 
         // Wire size check: the sealed object's file on disk matches newBytes
@@ -26603,9 +26637,12 @@ mod tests {
                 total_wire_on_disk += file.metadata().unwrap().len();
             }
         }
+        // The generation total counts every staged payload object plus the
+        // shared piece, which is exactly the files on disk.
         assert_eq!(
-            large_new_bytes, total_wire_on_disk,
-            "newBytes must match the sealed objects' wire sizes"
+            status2["lastGeneration"]["newBytes"].as_u64().unwrap(),
+            total_wire_on_disk,
+            "total newBytes must match the sealed objects' wire sizes"
         );
 
         // Generation 3:
@@ -26629,8 +26666,8 @@ mod tests {
             .unwrap();
         let db_entry3 = entries3.iter().find(|e| e["entryId"] == "demo/db").unwrap();
 
-        // The demo group still shares one fresh piece in generation 3, so the
-        // unchanged large entry seals that piece even with no new payload.
+        // The demo group still shares one fresh piece in generation 3, counted
+        // once on its own line while the unchanged large entry counts none.
         let gen3_row = state
             .store
             .as_ref()
@@ -26645,13 +26682,26 @@ mod tests {
         let gen3_piece_wire = gen3_pieces[0].wire_len;
         assert_eq!(
             large_entry3["newObjects"],
-            json!(1),
-            "unchanged large filetree entry must seal the shared fresh piece"
+            json!(0),
+            "unchanged large filetree entry counts no new payload"
         );
         assert_eq!(
             large_entry3["newBytes"],
-            json!(gen3_piece_wire),
-            "unchanged large filetree entry must count only the shared piece"
+            json!(0),
+            "unchanged large filetree entry counts no new payload"
+        );
+        let gen3_entry_new = gen3_row.entry_new.as_ref().expect("gen 3 entry_new");
+        assert_eq!(
+            gen3_entry_new
+                .get("(index pieces)")
+                .map(|piece| piece.new_objects),
+            Some(1)
+        );
+        assert_eq!(
+            gen3_entry_new
+                .get("(index pieces)")
+                .map(|piece| piece.new_bytes),
+            Some(gen3_piece_wire)
         );
 
         let small_objs = small_entry3["newObjects"].as_u64().unwrap();
@@ -26668,11 +26718,11 @@ mod tests {
         let large_bytes3 = large_entry3["newBytes"].as_u64().unwrap();
         assert_eq!(
             status3["lastGeneration"]["newObjects"],
-            json!(large_objs3 + small_objs + db_objs)
+            json!(large_objs3 + small_objs + db_objs + 1)
         );
         assert_eq!(
             status3["lastGeneration"]["newBytes"],
-            json!(large_bytes3 + small_bytes + db_bytes)
+            json!(large_bytes3 + small_bytes + db_bytes + gen3_piece_wire)
         );
 
         drop(conn);
@@ -29162,15 +29212,25 @@ mod tests {
             closure_entries.get("(index pieces)"),
             Some(&(piece_claims.len() as u64))
         );
+        // Three payload entries plus the one line that counts new pieces once.
+        // The generation total equals the payload objects plus the new pieces.
+        let entry_new = row.entry_new.as_ref().unwrap();
+        let mut expected_new_keys = expected_ids.clone();
+        expected_new_keys.push("(index pieces)".to_string());
+        expected_new_keys.sort();
+        let mut actual_new_keys: Vec<String> = entry_new.keys().cloned().collect();
+        actual_new_keys.sort();
+        assert_eq!(actual_new_keys, expected_new_keys);
+        let payload_new_objects: u64 = expected_ids
+            .iter()
+            .map(|id| entry_new.get(id).unwrap().new_objects)
+            .sum();
+        let piece_new_objects = entry_new.get("(index pieces)").unwrap().new_objects;
         assert_eq!(
-            row.entry_new
-                .as_ref()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>(),
-            expected_ids
+            row.new_objects,
+            Some(payload_new_objects + piece_new_objects)
         );
+        assert_eq!(piece_new_objects, piece_claims.len() as u64);
         let payload_ids = split
             .closure
             .values()
@@ -37479,31 +37539,38 @@ mod tests {
         assert_eq!(entries[0]["entryId"], "visual/alpha");
         assert_eq!(entries[0]["objects"], 1);
         assert_eq!(entries[0]["bytes"], 96_000);
-        // One payload chunk plus the single shared index piece for the visual
-        // group, which holds both alpha's and zeta's items.
-        assert_eq!(entries[0]["newObjects"], 2);
+        // Each entry counts only its own payload; the single shared piece for
+        // the visual group is counted once on its own line.
+        assert_eq!(entries[0]["newObjects"], 1);
         let alpha_new_bytes = entries[0]["newBytes"].as_u64().unwrap();
         assert!(alpha_new_bytes > 0);
 
         assert_eq!(entries[1]["entryId"], "visual/empty");
         assert_eq!(entries[1]["objects"], 0);
         assert_eq!(entries[1]["bytes"], 0);
-        // The empty file still seals one item into the shared piece, so it
-        // counts that piece and no payload.
-        assert_eq!(entries[1]["newObjects"], 1);
-        assert_eq!(entries[1]["newBytes"], 4139);
+        // The empty file has no new payload, so it counts nothing.
+        assert_eq!(entries[1]["newObjects"], 0);
+        assert_eq!(entries[1]["newBytes"], 0);
 
         assert_eq!(entries[2]["entryId"], "visual/zeta");
         assert_eq!(entries[2]["objects"], 1);
         assert_eq!(entries[2]["bytes"], 96_000);
-        assert_eq!(entries[2]["newObjects"], 2);
+        assert_eq!(entries[2]["newObjects"], 1);
         let zeta_new_bytes = entries[2]["newBytes"].as_u64().unwrap();
         assert!(zeta_new_bytes > 0);
 
-        assert_eq!(status["lastGeneration"]["newObjects"], json!(5));
+        let piece_new = generation
+            .entry_new
+            .as_ref()
+            .and_then(|entry_new| entry_new.get("(index pieces)"))
+            .expect("piece accounting line");
+        assert_eq!(piece_new.new_objects, 1);
+        let piece_wire = piece_new.new_bytes;
+        assert!(piece_wire > 0);
+        assert_eq!(status["lastGeneration"]["newObjects"], json!(3));
         assert_eq!(
             status["lastGeneration"]["newBytes"],
-            json!(alpha_new_bytes + 4139 + zeta_new_bytes)
+            json!(alpha_new_bytes + zeta_new_bytes + piece_wire)
         );
         assert!(entries.iter().all(|entry| entry.get("mechanism").is_none()),
             "the current manifest format does not carry capture mechanisms, so status must not guess them");
