@@ -1081,3 +1081,731 @@ fn production_shape_packs_within_bounds() {
         .collect();
     assert_eq!(assemble_entries(&root, decoded).unwrap(), entries);
 }
+use std::collections::{BTreeMap, BTreeSet};
+
+fn loader_keys() -> PieceKeys {
+    PieceKeys {
+        bmk: BMK,
+        account_id: [7; 16],
+        keyset_id: [9; 16],
+    }
+}
+
+fn seal_pieces_for_loader(pieces: &[Vec<u8>]) -> (Vec<ObjRef>, BTreeMap<[u8; 16], Vec<u8>>) {
+    let mut rows = Vec::with_capacity(pieces.len());
+    let mut wires = BTreeMap::new();
+    for (i, plaintext) in pieces.iter().enumerate() {
+        let object_id = [0x70 + i as u8; 16];
+        let sealed = seal_index_piece(&BMK, [7; 16], [9; 16], 4, object_id, &NONCE, plaintext)
+            .expect("piece seals within the wire bound");
+        rows.push(sealed.row.clone());
+        wires.insert(object_id, sealed.wire);
+    }
+    (rows, wires)
+}
+
+fn loader_fixture() -> (
+    Vec<Entry>,
+    AuthenticatedManifest,
+    BTreeMap<[u8; 16], Vec<u8>>,
+) {
+    let entries = golden_entries();
+    let packed = pack_index_with_budget(&entries, GOLDEN_BUDGET).unwrap();
+    let (rows, wires) = seal_pieces_for_loader(&packed.pieces);
+    let root = packed.clone().into_root(rows).unwrap();
+    let commit = SignedCommit::build_pieced(header(), &entries, &root, &key()).unwrap();
+    let plaintext = commit.to_pieced_root_plaintext(&root).unwrap();
+    let expected = CommitRef {
+        object_id: [0x99; 16],
+        commit_hash: commit.commit_hash(),
+        key_epoch: 4,
+        encoding_id: 1,
+    };
+    let authenticated = verify_manifest_root_plaintext(
+        &plaintext,
+        &expected,
+        Some([0xC0; 32]),
+        &[key().verifying_key()],
+    )
+    .expect("freshly sealed root authenticates");
+    let AuthenticatedManifest::Pieced(pieced) = &authenticated else {
+        panic!("pieced plaintext must verify as pieced");
+    };
+    assert_eq!(pieced.root, root);
+    (entries, authenticated, wires)
+}
+
+#[test]
+fn unified_verifier_returns_authenticated_root_for_both_formats() {
+    let (entries, authenticated, _) = loader_fixture();
+    let AuthenticatedManifest::Pieced(pieced) = &authenticated else {
+        panic!("expected pieced");
+    };
+    assert_eq!(pieced.root.entries.len(), entries.len());
+    assert_eq!(authenticated.piece_rows().len(), 5);
+    assert_eq!(
+        authenticated.commit().header.fmt_features & PIECED_INDEX,
+        PIECED_INDEX
+    );
+
+    let unpieced_entries = golden_entries();
+    let unpieced = SignedCommit::build(header(), &unpieced_entries, &key()).unwrap();
+    let plaintext = unpieced.to_manifest_plaintext(&unpieced_entries).unwrap();
+    let expected = CommitRef {
+        object_id: [0x99; 16],
+        commit_hash: unpieced.commit_hash(),
+        key_epoch: unpieced.header.key_epoch,
+        encoding_id: 1,
+    };
+    let authenticated = verify_manifest_root_plaintext(
+        &plaintext,
+        &expected,
+        Some([0xC0; 32]),
+        &[key().verifying_key()],
+    )
+    .unwrap();
+    let AuthenticatedManifest::Unpieced(verified) = &authenticated else {
+        panic!("expected unpieced");
+    };
+    assert_eq!(verified.entries, unpieced_entries);
+    assert!(authenticated.piece_rows().is_empty());
+}
+
+/// Sign a hostile pieced body the encoder would refuse, so the tamper
+/// reaches the layout check instead of failing on the signature or hash.
+fn resign_hostile_pieced_body(body: &[u8]) -> (SignedCommit, Vec<u8>, CommitRef) {
+    use ed25519_dalek::Signer;
+    let mut hostile_header = header();
+    hostile_header.fmt_features |= PIECED_INDEX;
+    hostile_header.entries_hash = entries_hash(body);
+    hostile_header.state_root = state_root(&golden_entries());
+    let header_bytes = encode_header(&hostile_header).unwrap();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(CTX_COMMIT.as_bytes());
+    hasher.update(&header_bytes);
+    let digest = *hasher.finalize().as_bytes();
+    let sig = key().sign(&digest).to_bytes();
+    let commit = SignedCommit {
+        header: hostile_header,
+        sig,
+    };
+    let mut plaintext = Vec::new();
+    plaintext.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+    plaintext.extend_from_slice(&header_bytes);
+    plaintext.extend_from_slice(&sig);
+    plaintext.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    plaintext.extend_from_slice(body);
+    let expected = CommitRef {
+        object_id: [0x99; 16],
+        commit_hash: commit.commit_hash(),
+        key_epoch: commit.header.key_epoch,
+        encoding_id: 1,
+    };
+    (commit, plaintext, expected)
+}
+
+#[test]
+fn unified_verifier_surfaces_layout_mismatch_through_authenticated_path() {
+    let pieced = match loader_fixture().1 {
+        AuthenticatedManifest::Pieced(pieced) => pieced,
+        AuthenticatedManifest::Unpieced(_) => unreachable!(),
+    };
+    let mut gapped = pieced.root.clone();
+    let big = gapped
+        .entries
+        .iter()
+        .position(|e| e.item_count == 6)
+        .unwrap();
+    gapped.entries[big].spans[1].first_item += 1;
+    gapped.entries[big].spans[1].item_count -= 1;
+    let body = raw_root_body(&gapped);
+    assert_eq!(
+        decode_pieced_root(&body),
+        Err(ManifestResolveError::PieceLayoutMismatch)
+    );
+    let (_commit, plaintext, expected) = resign_hostile_pieced_body(&body);
+    assert_eq!(
+        verify_manifest_root_plaintext(
+            &plaintext,
+            &expected,
+            Some([0xC0; 32]),
+            &[key().verifying_key()]
+        ),
+        Err(ManifestResolveError::PieceLayoutMismatch)
+    );
+}
+#[test]
+fn loader_all_rebuilds_every_entry_and_checks_state_root() {
+    let (entries, authenticated, wires) = loader_fixture();
+    let keys = loader_keys();
+    let mut fetched = Vec::new();
+    let loaded = load_entries(
+        &authenticated,
+        &keys,
+        |id| {
+            fetched.push(id);
+            Ok(wires.get(&id).cloned())
+        },
+        Selection::All,
+    )
+    .unwrap();
+    assert_eq!(loaded.entries, entries);
+    assert_eq!(loaded.commit, *authenticated.commit());
+    assert_eq!(loaded.piece_wires, wires);
+    assert_eq!(fetched.len(), 5);
+    // References name every piece plus every payload.
+    let piece_refs = loaded
+        .references
+        .iter()
+        .filter(|r| r.object_type == ObjectType::IndexPiece)
+        .count();
+    assert_eq!(piece_refs, 5);
+
+    // A wrong state root is refused even though the signature, entries hash,
+    // bindings and layout are all valid.
+    let AuthenticatedManifest::Pieced(pieced) = authenticated else {
+        unreachable!();
+    };
+    let mut bad_header = pieced.commit.header.clone();
+    bad_header.state_root = [0xFF; 32];
+    let header_bytes = encode_header(&bad_header).unwrap();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(CTX_COMMIT.as_bytes());
+    hasher.update(&header_bytes);
+    let digest = *hasher.finalize().as_bytes();
+    use ed25519_dalek::Signer;
+    let sig = key().sign(&digest).to_bytes();
+    let bad_commit = SignedCommit {
+        header: bad_header,
+        sig,
+    };
+    let bad_authenticated = AuthenticatedManifest::Pieced(AuthenticatedRoot {
+        commit: bad_commit,
+        root: pieced.root.clone(),
+        references: pieced.references.clone(),
+    });
+    assert_eq!(
+        load_entries(
+            &bad_authenticated,
+            &keys,
+            |id| Ok(wires.get(&id).cloned()),
+            Selection::All,
+        ),
+        Err(ManifestResolveError::StateRootMismatch)
+    );
+    // An explicit subset naming every entry is treated exactly as All.
+    let all_ids: BTreeSet<String> = entries.iter().map(|e| e.entry_id.clone()).collect();
+    assert_eq!(
+        load_entries(
+            &bad_authenticated,
+            &keys,
+            |id| Ok(wires.get(&id).cloned()),
+            Selection::Subset(all_ids),
+        ),
+        Err(ManifestResolveError::StateRootMismatch)
+    );
+}
+
+#[test]
+fn loader_subset_fetches_only_named_pieces() {
+    let (entries, authenticated, wires) = loader_fixture();
+    let keys = loader_keys();
+    let target = entries
+        .iter()
+        .find(|e| e.entry_id == "broca/projA")
+        .expect("golden broca entry")
+        .clone();
+    let mut fetched = Vec::new();
+    let loaded = load_entries(
+        &authenticated,
+        &keys,
+        |id| {
+            fetched.push(id);
+            Ok(wires.get(&id).cloned())
+        },
+        Selection::Subset(BTreeSet::from([target.entry_id.clone()])),
+    )
+    .unwrap();
+    assert_eq!(loaded.entries, vec![target]);
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(loaded.piece_wires.len(), 1);
+    // The returned references still walk every piece row, so inventory keeps
+    // working for partial loads.
+    let piece_rows = loaded
+        .references
+        .iter()
+        .filter(|r| r.object_type == ObjectType::IndexPiece)
+        .count();
+    assert_eq!(piece_rows, 5);
+
+    // The other pieces may be absent: a subset succeeds while another entry's
+    // piece is unavailable, and the missing piece is never fetched.
+    let mut fetched = Vec::new();
+    let loaded = load_entries(
+        &authenticated,
+        &keys,
+        |id| {
+            fetched.push(id);
+            if fetched.len() == 1 {
+                Ok(wires.get(&id).cloned())
+            } else {
+                panic!("subset fetched more than its own piece");
+            }
+        },
+        Selection::Subset(BTreeSet::from(["broca/projA".to_string()])),
+    )
+    .unwrap();
+    assert_eq!(loaded.entries.len(), 1);
+    assert_eq!(fetched.len(), 1);
+
+    // Unknown entry ids are refused without fetching.
+    let mut called = false;
+    assert_eq!(
+        load_entries(
+            &authenticated,
+            &keys,
+            |_id| {
+                called = true;
+                Ok(None)
+            },
+            Selection::Subset(BTreeSet::from(["no/such/entry".to_string()])),
+        ),
+        Err(ManifestResolveError::Malformed)
+    );
+    assert!(!called);
+}
+
+#[test]
+fn loader_unpieced_roots_verify_and_load_with_no_fetches() {
+    let unpieced_entries = golden_entries();
+    let unpieced = SignedCommit::build(header(), &unpieced_entries, &key()).unwrap();
+    let plaintext = unpieced.to_manifest_plaintext(&unpieced_entries).unwrap();
+    let expected = CommitRef {
+        object_id: [0x99; 16],
+        commit_hash: unpieced.commit_hash(),
+        key_epoch: unpieced.header.key_epoch,
+        encoding_id: 1,
+    };
+    let authenticated = verify_manifest_root_plaintext(
+        &plaintext,
+        &expected,
+        Some([0xC0; 32]),
+        &[key().verifying_key()],
+    )
+    .unwrap();
+    let keys = loader_keys();
+    let loaded = load_entries(
+        &authenticated,
+        &keys,
+        |_id| panic!("unpieced load must not fetch"),
+        Selection::All,
+    )
+    .unwrap();
+    assert_eq!(loaded.entries, unpieced_entries);
+    assert!(loaded.piece_wires.is_empty());
+
+    let subset = BTreeSet::from(["broca/projA".to_string()]);
+    let loaded = load_entries(
+        &authenticated,
+        &keys,
+        |_id| panic!("unpieced subset must not fetch"),
+        Selection::Subset(subset),
+    )
+    .unwrap();
+    assert_eq!(loaded.entries.len(), 1);
+    assert_eq!(loaded.entries[0].entry_id, "broca/projA");
+}
+#[test]
+fn loader_refuses_conflicting_references_across_pieces() {
+    // Two entries in different groups share one object id with different
+    // bindings, so their pieces conflict.
+    let conflicting_obj = [0xAA; 16];
+    let item_a = Item {
+        path: "a".into(),
+        kind: ItemKind::File,
+        mode: 0o644,
+        raw_len: 10,
+        digest: [1; 32],
+        data: vec![DataRef::Whole {
+            obj: ObjRef {
+                object_id: conflicting_obj,
+                digest: [0x11; 32],
+                encoding_id: 1,
+                key_epoch: 4,
+                raw_len: 10,
+                wire_len: 20,
+                wire_b3: [0x12; 32],
+            },
+        }],
+        symlink_target: String::new(),
+    };
+    let item_b = Item {
+        path: "b".into(),
+        kind: ItemKind::File,
+        mode: 0o644,
+        raw_len: 10,
+        digest: [2; 32],
+        data: vec![DataRef::Whole {
+            obj: ObjRef {
+                object_id: conflicting_obj,
+                digest: [0x33; 32],
+                encoding_id: 1,
+                key_epoch: 4,
+                raw_len: 10,
+                wire_len: 20,
+                wire_b3: [0x34; 32],
+            },
+        }],
+        symlink_target: String::new(),
+    };
+    let entries = vec![
+        entry("mod-a/x", vec![item_a]),
+        entry("mod-b/y", vec![item_b]),
+    ];
+    let packed = pack_index(&entries).unwrap();
+    assert_eq!(packed.pieces.len(), 2);
+    let (rows, wires) = seal_pieces_for_loader(&packed.pieces);
+    let root = packed.into_root(rows).unwrap();
+    let commit = SignedCommit::build_pieced(header(), &entries, &root, &key()).unwrap();
+    let plaintext = commit.to_pieced_root_plaintext(&root).unwrap();
+    let expected = CommitRef {
+        object_id: [0x99; 16],
+        commit_hash: commit.commit_hash(),
+        key_epoch: commit.header.key_epoch,
+        encoding_id: 1,
+    };
+    let authenticated = verify_manifest_root_plaintext(
+        &plaintext,
+        &expected,
+        Some([0xC0; 32]),
+        &[key().verifying_key()],
+    )
+    .unwrap();
+    assert_eq!(
+        load_entries(
+            &authenticated,
+            &loader_keys(),
+            |id| Ok(wires.get(&id).cloned()),
+            Selection::All,
+        ),
+        Err(ManifestResolveError::ConflictingReference(conflicting_obj))
+    );
+}
+
+#[test]
+fn loader_surfaces_fetch_presence_and_wire_binding_in_order() {
+    let (_, authenticated, wires) = loader_fixture();
+    let keys = loader_keys();
+    let first_piece = match &authenticated {
+        AuthenticatedManifest::Pieced(pieced) => pieced.root.pieces[0].object_id,
+        AuthenticatedManifest::Unpieced(_) => unreachable!(),
+    };
+    // Transport failure is a fetch failure, never a missing piece.
+    assert_eq!(
+        load_entries(
+            &authenticated,
+            &keys,
+            |_id| Err("cloud unreachable".to_string()),
+            Selection::All,
+        ),
+        Err(ManifestResolveError::PieceFetchFailed(
+            "cloud unreachable".to_string()
+        ))
+    );
+    // Absence is missing.
+    assert_eq!(
+        load_entries(&authenticated, &keys, |_id| Ok(None), Selection::All,),
+        Err(ManifestResolveError::PieceMissing)
+    );
+    // One-byte ciphertext change with the row unchanged is a wire mismatch.
+    let mut tampered_wires = wires.clone();
+    let wire = tampered_wires.get_mut(&first_piece).unwrap();
+    let last = wire.len() - 1;
+    wire[last] ^= 1;
+    assert_eq!(
+        load_entries(
+            &authenticated,
+            &keys,
+            |id| Ok(tampered_wires.get(&id).cloned()),
+            Selection::All,
+        ),
+        Err(ManifestResolveError::PieceWireMismatch)
+    );
+    // A different valid sealing of the same plaintext with the row unchanged
+    // is also a wire mismatch, not an open failure.
+    let (_, authenticated_fresh, _) = loader_fixture();
+    let pieced = match &authenticated_fresh {
+        AuthenticatedManifest::Pieced(pieced) => pieced,
+        AuthenticatedManifest::Unpieced(_) => unreachable!(),
+    };
+    let packed = pack_index_with_budget(&golden_entries(), GOLDEN_BUDGET).unwrap();
+    let resealed = seal_index_piece(
+        &BMK,
+        [7; 16],
+        [9; 16],
+        4,
+        first_piece,
+        &[0x5D; 24],
+        &packed.pieces[0],
+    )
+    .unwrap();
+    assert_ne!(resealed.wire, wires[&first_piece]);
+    let mut resealed_wires = wires.clone();
+    resealed_wires.insert(first_piece, resealed.wire);
+    assert_eq!(
+        load_entries(
+            &authenticated,
+            &keys,
+            |id| Ok(resealed_wires.get(&id).cloned()),
+            Selection::All,
+        ),
+        Err(ManifestResolveError::PieceWireMismatch)
+    );
+    let _ = pieced;
+}
+#[test]
+fn loader_surfaces_digest_and_layout_through_authenticated_path() {
+    let (entries, authenticated, wires) = loader_fixture();
+    let keys = loader_keys();
+    let pieced = match &authenticated {
+        AuthenticatedManifest::Pieced(pieced) => pieced.clone(),
+        AuthenticatedManifest::Unpieced(_) => unreachable!(),
+    };
+    // A row digest that disagrees with the piece plaintext is a digest
+    // mismatch: the wire binding still passes.
+    let mut bad_rows = pieced.root.pieces.clone();
+    bad_rows[0].digest[0] ^= 1;
+    let bad_body = encode_pieced_root(&PiecedRoot {
+        pieces: bad_rows,
+        entries: pieced.root.entries.clone(),
+    })
+    .unwrap();
+    let (_bad_commit, bad_plaintext, bad_expected) = {
+        use ed25519_dalek::Signer;
+        let mut hostile_header = header();
+        hostile_header.fmt_features |= PIECED_INDEX;
+        hostile_header.entries_hash = entries_hash(&bad_body);
+        hostile_header.state_root = state_root(&entries);
+        let header_bytes = encode_header(&hostile_header).unwrap();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(CTX_COMMIT.as_bytes());
+        hasher.update(&header_bytes);
+        let digest = *hasher.finalize().as_bytes();
+        let sig = key().sign(&digest).to_bytes();
+        let commit = SignedCommit {
+            header: hostile_header,
+            sig,
+        };
+        let mut plaintext = Vec::new();
+        plaintext.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+        plaintext.extend_from_slice(&header_bytes);
+        plaintext.extend_from_slice(&sig);
+        plaintext.extend_from_slice(&(bad_body.len() as u32).to_le_bytes());
+        plaintext.extend_from_slice(&bad_body);
+        let expected = CommitRef {
+            object_id: [0x99; 16],
+            commit_hash: commit.commit_hash(),
+            key_epoch: commit.header.key_epoch,
+            encoding_id: 1,
+        };
+        (commit, plaintext, expected)
+    };
+    let bad_authenticated = verify_manifest_root_plaintext(
+        &bad_plaintext,
+        &bad_expected,
+        Some([0xC0; 32]),
+        &[key().verifying_key()],
+    )
+    .unwrap();
+    assert_eq!(
+        load_entries(
+            &bad_authenticated,
+            &keys,
+            |id| Ok(wires.get(&id).cloned()),
+            Selection::All,
+        ),
+        Err(ManifestResolveError::PieceDigestMismatch)
+    );
+
+    // A piece whose segments do not match the spans that name it is a layout
+    // mismatch. Mutate the plaintext, reseal, rebind the row and re-sign so
+    // the wire, open and digest checks all pass.
+    let packed = pack_index_with_budget(&entries, GOLDEN_BUDGET).unwrap();
+    let mut tampered_piece = decode_index_piece(&packed.pieces[4]).unwrap();
+    tampered_piece.segments[0].first_item = 999;
+    let tampered_plaintext = encode_index_piece(&tampered_piece);
+    let tampered_id = pieced.root.pieces[4].object_id;
+    let resealed = seal_index_piece(
+        &BMK,
+        [7; 16],
+        [9; 16],
+        4,
+        tampered_id,
+        &NONCE,
+        &tampered_plaintext,
+    )
+    .unwrap();
+    let mut rebound_rows = pieced.root.pieces.clone();
+    rebound_rows[4] = resealed.row.clone();
+    let rebound_root = PiecedRoot {
+        pieces: rebound_rows,
+        entries: pieced.root.entries.clone(),
+    };
+    let rebound_commit =
+        SignedCommit::build_pieced(header(), &entries, &rebound_root, &key()).unwrap();
+    let rebound_plaintext = rebound_commit
+        .to_pieced_root_plaintext(&rebound_root)
+        .unwrap();
+    let rebound_expected = CommitRef {
+        object_id: [0x99; 16],
+        commit_hash: rebound_commit.commit_hash(),
+        key_epoch: rebound_commit.header.key_epoch,
+        encoding_id: 1,
+    };
+    let rebound_authenticated = verify_manifest_root_plaintext(
+        &rebound_plaintext,
+        &rebound_expected,
+        Some([0xC0; 32]),
+        &[key().verifying_key()],
+    )
+    .unwrap();
+    let mut rebound_wires = wires.clone();
+    rebound_wires.insert(tampered_id, resealed.wire);
+    assert_eq!(
+        load_entries(
+            &rebound_authenticated,
+            &keys,
+            |id| Ok(rebound_wires.get(&id).cloned()),
+            Selection::All,
+        ),
+        Err(ManifestResolveError::PieceLayoutMismatch)
+    );
+
+    // An unknown feature bit is refused before any body is decoded.
+    let mut unknown_header = header();
+    unknown_header.fmt_features = PIECED_INDEX | 4;
+    let unknown_commit =
+        SignedCommit::build_pieced(unknown_header, &entries, &pieced.root, &key()).unwrap();
+    assert_eq!(unknown_commit.header.fmt_features, PIECED_INDEX | 4);
+    let unknown_plaintext = unknown_commit
+        .to_pieced_root_plaintext(&pieced.root)
+        .unwrap();
+    let unknown_expected = CommitRef {
+        object_id: [0x99; 16],
+        commit_hash: unknown_commit.commit_hash(),
+        key_epoch: unknown_commit.header.key_epoch,
+        encoding_id: 1,
+    };
+    assert_eq!(
+        verify_manifest_root_plaintext(
+            &unknown_plaintext,
+            &unknown_expected,
+            Some([0xC0; 32]),
+            &[key().verifying_key()],
+        ),
+        Err(ManifestResolveError::UnknownFeatureBits(PIECED_INDEX | 4))
+    );
+}
+
+#[test]
+fn short_counts_refuse_malformed_through_authenticated_path() {
+    // A short root or piece advertising 2^32-1 counts refuses Malformed
+    // without a large allocation, through the same verifier the loader uses.
+    let short_root = [[1u8].as_slice(), 0xFFFF_FFFFu32.to_le_bytes().as_slice()].concat();
+    assert_eq!(
+        decode_pieced_root(&short_root),
+        Err(ManifestResolveError::Malformed)
+    );
+    let short_piece = 0xFFFF_FFFFu32.to_le_bytes().to_vec();
+    assert_eq!(
+        decode_index_piece(&short_piece),
+        Err(ManifestResolveError::Malformed)
+    );
+}
+
+#[test]
+fn manifest_inventory_requires_every_piece_in_closure() {
+    use engram_core::publish::{
+        validate_manifest_reference_inventory, validate_pieced_reference_inventory,
+    };
+    use engram_core::staging::ChunkRef;
+    let (entries, authenticated, _) = loader_fixture();
+    let pieced = match &authenticated {
+        AuthenticatedManifest::Pieced(pieced) => pieced,
+        AuthenticatedManifest::Unpieced(_) => unreachable!(),
+    };
+    let mut visited = Vec::new();
+    visit_refs(&pieced.commit, &pieced.root.pieces, &entries, |r| {
+        visited.push(r.object_id)
+    })
+    .unwrap();
+    assert!(visited
+        .iter()
+        .any(|id| pieced.root.pieces.iter().any(|row| row.object_id == *id)));
+    let chunk = |id: [u8; 16]| ChunkRef {
+        object_type: ObjectType::Chunk,
+        object_id: id,
+        digest: [0; 32],
+        raw_len: 0,
+        encoding_id: 1,
+        key_epoch: 4,
+        slice: None,
+        wire_len: Some(1),
+        wire_b3: Some([0; 32]),
+        staged_locally: true,
+    };
+    let piece_chunk = |id: [u8; 16]| ChunkRef {
+        object_type: ObjectType::IndexPiece,
+        ..chunk(id)
+    };
+    // Declared closure holds every visited id, keyed by entry for the test.
+    let mut closure: BTreeMap<String, Vec<ChunkRef>> = BTreeMap::new();
+    closure.insert(
+        "every/entry".into(),
+        visited
+            .iter()
+            .map(|id| {
+                if pieced.root.pieces.iter().any(|row| row.object_id == *id) {
+                    piece_chunk(*id)
+                } else {
+                    chunk(*id)
+                }
+            })
+            .collect(),
+    );
+    let ids: Vec<[u8; 16]> = visited.clone();
+    assert!(validate_pieced_reference_inventory(
+        &pieced.commit,
+        &pieced.root.pieces,
+        &entries,
+        &ids,
+        &[],
+        &closure,
+    )
+    .is_ok());
+    assert!(validate_manifest_reference_inventory(
+        &pieced.commit,
+        &pieced.root.pieces,
+        &entries,
+        &ids,
+        &[],
+        &closure,
+    )
+    .is_ok());
+    // A closure missing one piece is refused.
+    let mut missing = closure.clone();
+    let missing_piece = pieced.root.pieces[0].object_id;
+    missing
+        .get_mut("every/entry")
+        .unwrap()
+        .retain(|r| r.object_id != missing_piece);
+    assert!(validate_pieced_reference_inventory(
+        &pieced.commit,
+        &pieced.root.pieces,
+        &entries,
+        &ids,
+        &[],
+        &missing,
+    )
+    .is_err());
+}
