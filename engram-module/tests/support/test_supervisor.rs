@@ -11,8 +11,9 @@
 //! built binary, because Cargo tells integration tests where it is and does not
 //! tell unit tests.
 
-/// A supervisor that launches through the trampoline `built_trampoline`
-/// returns on macOS. Other systems need no trampoline and never call it.
+/// A supervisor that, on macOS, launches through the test privacy trampoline
+/// at the path `built_trampoline` returns. Other systems need no trampoline and
+/// never call it.
 pub(crate) fn supervisor_with_test_trampoline(
     registry: std::sync::Arc<subc_daemon::Registry>,
     policy: subc_daemon::RestartPolicy,
