@@ -15299,9 +15299,9 @@ impl EngramState {
             _ => engram_core::staging::GENERATION_CLOSURE_LIMIT,
         };
         // Pieces count toward the closure, but their count is unknown before
-        // capture packs entries. Reserve one per packing group (one per
-        // module plus one per repo checkout) so pre-capture escalation leaves
-        // room for them; the post-capture gate then checks the exact
+        // capture packs entries. Reserve a baseline of one per packing group
+        // (one per module plus one per repo checkout); a large group can need
+        // more pieces, so the post-capture gate then checks the exact
         // payload-plus-pieces total against the full limit.
         fn pieced_group_key(entry_id: &str) -> (bool, &str) {
             match entry_id.strip_prefix("repo/") {
@@ -15787,9 +15787,9 @@ impl EngramState {
             encoding: engram_core::envelope::Encoding::Zstd,
         };
         // Every capture writes the pieced index: a small signed root plus
-        // one sealed piece per packing group. Pieces reuse the newest
-        // published root's rows by piece digest with unchanged bindings and
-        // no re-seal; an unpieced base seals every piece fresh.
+        // sealed index pieces, at least one per packing group. Pieces reuse
+        // the newest published root's rows by piece digest with unchanged
+        // bindings and no re-seal; an unpieced base seals every piece fresh.
         let split_initial =
             engram_core::publish::journal_to_entries(&journal, &dedup, staging.key_epoch, ts)
                 .map_err(|error| ("publication_invalid".to_string(), error))?;
