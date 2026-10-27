@@ -3,6 +3,7 @@
 pub mod rows_sql;
 mod sqlite;
 
+mod index_piece;
 mod publish_v2;
 mod reclamation_scheduler;
 mod reclamation_v2;

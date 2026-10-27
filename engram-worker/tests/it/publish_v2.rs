@@ -28,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use engram_core::envelope::ObjectType;
 
-fn post_publish(
+pub(super) fn post_publish(
     base_url: &str,
     account_id: [u8; 16],
     jwt: &str,
@@ -58,7 +58,7 @@ fn post_publish(
     (status, body)
 }
 
-fn seed_registers<S: AccountRows>(rows: &mut S) {
+pub(super) fn seed_registers<S: AccountRows>(rows: &mut S) {
     rows.apply(&[Effect::UpdateRegisters(Registers {
         used_bytes: 0,
         quota_bytes: 1_000_000,
