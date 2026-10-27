@@ -24,12 +24,20 @@ use std::path::{Path, PathBuf};
 /// The `src/` trees of every crate that ships. Tests, examples and the test
 /// harness crate are not scanned: they may set these variables to drive the
 /// module the way the daemon does.
+///
+/// A crate's `src/tests/` directory is its test fixtures, which a shipped
+/// binary never contains.
 const SHIPPED_SRC_TREES: [&str; 4] = [
     "engram-core/src",
     "engram-store/src",
     "engram-module/src",
     "engram-worker/src",
 ];
+
+/// A path under a scanned tree that the scan leaves out.
+fn is_test_fixture(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str() == "tests")
+}
 
 /// Substrings that name either variable: the literals themselves, and the
 /// constants `subc_protocol::SUBC_LAUNCH_NONCE_ENV`,
@@ -82,6 +90,7 @@ fn scan(root: &Path, trees: &[&str], accessor_sites: &[&str]) -> Vec<String> {
     for tree in trees {
         let mut files = Vec::new();
         rust_files(&root.join(tree), &mut files);
+        files.retain(|file| !is_test_fixture(file));
         files.sort();
         for file in files {
             let relative = file
@@ -143,6 +152,7 @@ fn children_that_inherit_the_environment(root: &Path, trees: &[&str]) -> Vec<Str
     for tree in trees {
         let mut files = Vec::new();
         rust_files(&root.join(tree), &mut files);
+        files.retain(|file| !is_test_fixture(file));
         files.sort();
         for file in files {
             let relative = file
