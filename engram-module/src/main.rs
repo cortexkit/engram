@@ -365,7 +365,7 @@ struct StagingSource {
 /// restore or verify cost a directory read per object.
 struct SiblingDirs {
     root: std::path::PathBuf,
-    dirs: std::sync::OnceLock<Vec<std::path::PathBuf>>,
+    dirs: std::sync::OnceLock<Result<Vec<std::path::PathBuf>, String>>,
 }
 
 impl From<std::path::PathBuf> for SiblingDirs {
@@ -378,23 +378,51 @@ impl From<std::path::PathBuf> for SiblingDirs {
 }
 
 impl SiblingDirs {
+    fn try_dirs(&self) -> Result<&[std::path::PathBuf], String> {
+        self.dirs
+            .get_or_init(|| match std::fs::read_dir(&self.root) {
+                Ok(entries) => entries
+                    .map(|entry| entry.map(|entry| entry.path()))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| format!("listing staging {}: {error}", self.root.display())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(error) => {
+                    let problem = format!("listing staging {}: {error}", self.root.display());
+                    eprintln!("engram: {problem}");
+                    Err(problem)
+                }
+            })
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
     /// The directories under the root. An unlistable root yields none, so a
     /// lookup falls through to the cloud or reports the object missing; the
     /// listing error is logged once.
     fn dirs(&self) -> &[std::path::PathBuf] {
-        self.dirs
-            .get_or_init(|| match std::fs::read_dir(&self.root) {
-                Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
-                Err(error) => {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        eprintln!(
-                            "engram: staging root {} unlistable: {error}",
-                            self.root.display()
-                        );
-                    }
-                    Vec::new()
+        self.try_dirs().unwrap_or(&[])
+    }
+
+    /// Only absence permits a fallback. An unreadable staged object must not
+    /// be hidden by a readable sibling or cloud copy.
+    fn read_optional(
+        &self,
+        preferred: Option<&std::path::Path>,
+        name: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if let Some(dir) = preferred {
+            if let Some(wire) = read_staged_file_optional(&dir.join(name))? {
+                return Ok(Some(wire));
+            }
+        }
+        for dir in self.try_dirs()? {
+            if Some(dir.as_path()) != preferred {
+                if let Some(wire) = read_staged_file_optional(&dir.join(name))? {
+                    return Ok(Some(wire));
                 }
-            })
+            }
+        }
+        Ok(None)
     }
 
     /// The first `name` found in `preferred`, then in any sibling directory.
@@ -406,19 +434,6 @@ impl SiblingDirs {
             .iter()
             .find_map(|dir| std::fs::read(dir.join(name)).ok())
     }
-}
-
-/// Read one sealed object from local staging: the generation's own staging
-/// directory first, then every sibling staging directory, because dedup lets a
-/// manifest reference an object first staged by an earlier publication. A
-/// file that is absent or unreadable in one directory is simply not found
-/// there; an object found nowhere is reported missing by the caller.
-fn find_staged_wire(
-    staging_dir: &std::path::Path,
-    siblings: &SiblingDirs,
-    name: &str,
-) -> Option<Vec<u8>> {
-    siblings.read(Some(staging_dir), name)
 }
 
 /// A generation manifest's sealed bytes: the staged copy, else the cloud's.
@@ -486,11 +501,17 @@ fn open_object_wire(
 }
 
 impl StagingSource {
-    /// `Ok(None)` when no place holds the object; `Err` when the cloud could
-    /// not be asked, which is a transport failure and not evidence that the
-    /// object is missing or corrupt.
+    /// `Ok(None)` when no source holds the object; local I/O, cloud and pin
+    /// failures are errors, not evidence that the object is missing.
     fn find(&self, object_id: &[u8; 16], name: &str) -> Result<Option<Vec<u8>>, String> {
-        if let Some(wire) = find_staged_wire(&self.staging_dir, &self.staging_root, name) {
+        if let Some(pin) = &self.restore_pin {
+            pin.ensure_valid()
+                .map_err(|error| format!("restore pin renewal failed: {error:?}"))?;
+        }
+        if let Some(wire) = self
+            .staging_root
+            .read_optional(Some(&self.staging_dir), name)?
+        {
             return Ok(Some(wire));
         }
         let Some(cloud) = self.cloud.as_ref() else {
@@ -580,16 +601,16 @@ fn parse_restore_paths(
         .map(Some)
 }
 
-fn select_restore_entries(
-    entries: Vec<engram_core::commit::Entry>,
+fn select_restore_entry_ids(
+    entry_ids: impl IntoIterator<Item = String>,
     requested_paths: Option<&[String]>,
     entry_filter: Option<&str>,
-) -> Result<Vec<engram_core::commit::Entry>, (String, String)> {
-    let mut entries = entries;
+) -> Result<std::collections::BTreeSet<String>, (String, String)> {
+    let mut entry_ids: std::collections::BTreeSet<String> = entry_ids.into_iter().collect();
     if let Some(paths) = requested_paths {
         let unmatched: Vec<&String> = paths
             .iter()
-            .filter(|path| !entries.iter().any(|entry| entry.entry_id == **path))
+            .filter(|path| !entry_ids.contains(path.as_str()))
             .collect();
         if paths.is_empty() || !unmatched.is_empty() {
             return Err((
@@ -600,15 +621,32 @@ fn select_restore_entries(
                 ),
             ));
         }
-        entries.retain(|entry| paths.iter().any(|path| path == &entry.entry_id));
+        entry_ids.retain(|entry_id| paths.contains(entry_id));
     }
     if let Some(filter) = entry_filter {
-        entries.retain(|entry| entry.entry_id == filter);
+        entry_ids.retain(|entry_id| entry_id == filter);
     }
-    if entries.is_empty() {
+    if entry_ids.is_empty() {
         return Err(("not_found".to_string(), "no entries match".to_string()));
     }
-    Ok(entries)
+    Ok(entry_ids)
+}
+
+#[cfg(test)]
+fn select_restore_entries(
+    entries: Vec<engram_core::commit::Entry>,
+    requested_paths: Option<&[String]>,
+    entry_filter: Option<&str>,
+) -> Result<Vec<engram_core::commit::Entry>, (String, String)> {
+    let selected = select_restore_entry_ids(
+        entries.iter().map(|entry| entry.entry_id.clone()),
+        requested_paths,
+        entry_filter,
+    )?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| selected.contains(&entry.entry_id))
+        .collect())
 }
 
 fn echo_restore_paths(
@@ -710,14 +748,17 @@ struct VerifySource {
 }
 
 impl VerifySource {
-    fn read_wire(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, String> {
+    /// Preserve absence for the index loader, which distinguishes a missing
+    /// piece from a source that could not be read.
+    fn read_wire_optional(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
         if self.read_source == VerifyReadSource::Local {
-            if let Some(wire) =
-                find_staged_wire(&self.staging_dir, &self.staging_root, &hex16(object_id))
+            if let Some(wire) = self
+                .staging_root
+                .read_optional(Some(&self.staging_dir), &hex16(object_id))?
             {
                 self.local_reads
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok(wire);
+                return Ok(Some(wire));
             }
         }
         let Some(cloud) = self.cloud.as_ref() else {
@@ -732,16 +773,21 @@ impl VerifySource {
             Ok(Some(wire)) => {
                 self.cloud_reads
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(wire)
+                Ok(Some(wire))
             }
-            Ok(None) => Err(match self.read_source {
+            Ok(None) => Ok(None),
+            Err(error) => Err(format!("cloud read failed: {error}")),
+        }
+    }
+
+    fn read_wire(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, String> {
+        self.read_wire_optional(object_id)?
+            .ok_or_else(|| match self.read_source {
                 VerifyReadSource::Local => {
                     "object is neither staged locally nor in the cloud".into()
                 }
                 VerifyReadSource::Cloud => "object is absent from the cloud".into(),
-            }),
-            Err(error) => Err(format!("cloud read failed: {error}")),
-        }
+            })
     }
 
     fn reads_json(&self) -> serde_json::Value {
@@ -1840,8 +1886,8 @@ fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
 
 /// `decode_generation_manifest_at` with no cloud: a signer outside the current
 /// roster is refused rather than checked against the control chain.
-/// `fetch_piece` supplies index pieces for pieced roots (staging-then-cloud
-/// in every caller); it is never called for unpieced roots.
+/// `fetch_piece` supplies index pieces according to the caller's source
+/// policy; it is never called for unpieced roots.
 fn decode_generation_manifest(
     row: &engram_store::GenerationRow,
     ks: &keystore::Keystore,
@@ -1875,6 +1921,7 @@ fn decode_generation_manifest_at(
                 .transpose()
         },
         fetch_piece,
+        engram_core::commit::Selection::All,
     )
 }
 
@@ -1885,14 +1932,15 @@ fn decode_generation_manifest_at(
 /// signed by a device since revoked or rotated away therefore still opens,
 /// while a signer no roster ever authorized is refused. `chain_wires` is
 /// called at most once and returns `Ok(None)` when no chain is available,
-/// which refuses that case. Pieced roots load every entry through the core
-/// loader with `fetch_piece`; unpieced roots never call it.
+/// which refuses that case. The caller chooses the entries and piece source;
+/// unpieced roots never call `fetch_piece`.
 fn decode_generation_manifest_with_chain(
     row: &engram_store::GenerationRow,
     ks: &keystore::Keystore,
     wire: &[u8],
     chain_wires: &dyn Fn() -> Result<Option<Vec<Vec<u8>>>, String>,
     fetch_piece: &mut dyn FnMut([u8; 16]) -> Result<Option<Vec<u8>>, String>,
+    selection: engram_core::commit::Selection,
 ) -> Result<Vec<engram_core::commit::Entry>, String> {
     let bmk = ks
         .bmk_for_epoch(row.key_epoch)
@@ -1923,14 +1971,9 @@ fn decode_generation_manifest_with_chain(
     )
     .map_err(|(code, detail)| format!("verifying manifest [{code}]: {detail}"))?;
     let piece_keys = pieced_keys_from_keystore(ks);
-    engram_core::commit::load_entries(
-        &authenticated,
-        &piece_keys,
-        fetch_piece,
-        engram_core::commit::Selection::All,
-    )
-    .map(|loaded| loaded.entries)
-    .map_err(|error| format!("loading entries: {error}"))
+    engram_core::commit::load_entries(&authenticated, &piece_keys, fetch_piece, selection)
+        .map(|loaded| loaded.entries)
+        .map_err(|error| format!("loading entries: {error}"))
 }
 
 fn local_generation_manifest_entries(
@@ -1946,26 +1989,10 @@ fn local_generation_manifest_entries(
             manifest_path.display()
         )
     })?;
-    let staging_root = kf.data_dir().join("staging");
-    let staging_dir = staging_root.join(hex16(&row.pub_id));
-    let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
-        let name = hex16(&object_id);
-        match read_staged_file_optional(&staging_dir.join(&name)) {
-            Ok(Some(wire)) => return Ok(Some(wire)),
-            Ok(None) => {}
-            Err(problem) => return Err(problem),
-        }
-        if let Ok(dirs) = std::fs::read_dir(&staging_root) {
-            for dir in dirs.flatten() {
-                match read_staged_file_optional(&dir.path().join(&name)) {
-                    Ok(Some(wire)) => return Ok(Some(wire)),
-                    Ok(None) => {}
-                    Err(problem) => return Err(problem),
-                }
-            }
-        }
-        Ok(None)
-    };
+    let staging_root = SiblingDirs::from(kf.data_dir().join("staging"));
+    let staging_dir = staging_root.root.join(hex16(&row.pub_id));
+    let mut fetch_piece =
+        |object_id| staging_root.read_optional(Some(&staging_dir), &hex16(&object_id));
     decode_generation_manifest(row, ks, &wire, &mut fetch_piece)
 }
 
@@ -2057,33 +2084,18 @@ fn published_manifest_coverage(
         .join(hex16(&row.manifest_object_id));
     let staging_root = kf.data_dir().join("staging");
     let staging_dir = staging_root.join(hex16(&row.pub_id));
-    let mut fetch_piece = {
-        let staging_root = staging_root.clone();
-        let staging_dir = staging_dir.clone();
-        move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
-            let name = hex16(&object_id);
-            match read_staged_file_optional(&staging_dir.join(&name)) {
-                Ok(Some(wire)) => return Ok(Some(wire)),
-                Ok(None) => {}
-                Err(problem) => return Err(problem),
-            }
-            if let Ok(dirs) = std::fs::read_dir(&staging_root) {
-                for dir in dirs.flatten() {
-                    match read_staged_file_optional(&dir.path().join(&name)) {
-                        Ok(Some(wire)) => return Ok(Some(wire)),
-                        Ok(None) => {}
-                        Err(problem) => return Err(problem),
-                    }
-                }
-            }
-            match target {
-                Some(cloud) => match cloud.get_object(&object_id) {
-                    Ok(wire) => Ok(wire),
-                    Err(error) => Err(format!("cloud read failed: {error:?}")),
-                },
-                None => Ok(None),
-            }
+    let siblings = SiblingDirs::from(staging_root);
+    let mut fetch_piece = |object_id| {
+        if let Some(wire) = siblings.read_optional(Some(&staging_dir), &hex16(&object_id))? {
+            return Ok(Some(wire));
         }
+        target
+            .map(|cloud| {
+                cloud
+                    .get_object(&object_id)
+                    .map_err(|error| format!("cloud read failed: {error:?}"))
+            })
+            .unwrap_or(Ok(None))
     };
     let local = std::fs::read(&manifest_path)
         .map_err(|error| {
@@ -3284,24 +3296,11 @@ impl MapObjectReader<'_> {
     /// Absence from every source is `Ok(None)`; any other local read error
     /// or a cloud transport failure is `Err`.
     fn wire_optional(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
-        let name = hex16(object_id);
-        if let Some(preferred) = self.preferred_dir.as_deref() {
-            match read_staged_file_optional(&preferred.join(&name)) {
-                Ok(Some(wire)) => return Ok(Some(wire)),
-                Ok(None) => {}
-                Err(problem) => return Err(problem),
-            }
-        }
-        if let Ok(dirs) = std::fs::read_dir(&self.staging_root.root) {
-            for dir in dirs.flatten() {
-                match read_staged_file_optional(&dir.path().join(&name)) {
-                    Ok(Some(wire)) => return Ok(Some(wire)),
-                    Ok(None) => {}
-                    Err(problem) => return Err(problem),
-                }
-            }
-        } else if self.preferred_dir.is_none() {
-            // No preferred dir and an unlistable root: fall through to cloud.
+        if let Some(wire) = self
+            .staging_root
+            .read_optional(self.preferred_dir.as_deref(), &hex16(object_id))?
+        {
+            return Ok(Some(wire));
         }
         let Some(cloud) = self.cloud.get_or_init(|| (self.cloud_factory)()) else {
             return Ok(None);
@@ -3392,8 +3391,7 @@ impl MapObjectReader<'_> {
             .map_err(broken)?;
         // The head may have come from the cloud, so it is authenticated, not
         // merely parsed, before its map tips are trusted. Both body formats
-        // load through the shared loader; pieced heads fetch their pieces
-        // staging-first then cloud like every other full-generation reader.
+        // load through the shared loader, reading pieces staging-first then cloud.
         let authenticated = verify_root_with_available_chain(
             manifest_object_id,
             &plaintext,
@@ -3610,75 +3608,7 @@ fn warm_local_head_members(
     generation: &engram_store::GenerationRow,
 ) {
     let staging_root = kf.data_dir().join("staging");
-    // The manifest is this device's own staged copy, read only to vouch for
-    // pack members that are checked against the packs on disk below. Both
-    // body formats load through the authenticated loader; any failure only
-    // costs member reuse.
-    let entries = std::fs::read(
-        staging_root
-            .join(hex16(&generation.pub_id))
-            .join(hex16(&generation.manifest_object_id)),
-    )
-    .map_err(|error| format!("reading the staged manifest: {error}"))
-    .and_then(|wire| {
-        let bmk = ks
-            .bmk_for_epoch(generation.key_epoch)
-            .ok_or_else(|| format!("key epoch {} is not held", generation.key_epoch))?;
-        let context = engram_core::envelope::ObjectContext {
-            account_id: ks.account_id,
-            keyset_id: ks.keyset_id,
-            object_id: generation.manifest_object_id,
-            object_type: engram_core::envelope::ObjectType::Manifest,
-            key_epoch: generation.key_epoch,
-            encoding: engram_core::envelope::Encoding::Zstd,
-        };
-        let plaintext = engram_core::envelope::open(&bmk, &context, &wire)
-            .map_err(|error| format!("opening: {error:?}"))?;
-        let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-        let mut roster_keys = vec![own_key.verifying_key()];
-        roster_keys.extend(
-            ks.roster_devices
-                .iter()
-                .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
-        );
-        let expected = engram_core::commit::CommitRef {
-            object_id: generation.manifest_object_id,
-            commit_hash: generation.commit_hash,
-            key_epoch: generation.key_epoch,
-            encoding_id: engram_core::envelope::Encoding::Zstd as u8,
-        };
-        let authenticated = engram_core::commit::verify_manifest_root_object(
-            generation.manifest_object_id,
-            &plaintext,
-            &expected,
-            None,
-            &roster_keys,
-        )
-        .map_err(|error| format!("verifying: {error}"))?;
-        let piece_keys = pieced_keys_from_keystore(ks);
-        let staging_root_clone = staging_root.clone();
-        let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
-            let name = hex16(&object_id);
-            if let Ok(dirs) = std::fs::read_dir(&staging_root_clone) {
-                for dir in dirs.flatten() {
-                    match read_staged_file_optional(&dir.path().join(&name)) {
-                        Ok(Some(wire)) => return Ok(Some(wire)),
-                        Ok(None) => {}
-                        Err(problem) => return Err(problem),
-                    }
-                }
-            }
-            Ok(None)
-        };
-        engram_core::commit::load_entries(
-            &authenticated,
-            &piece_keys,
-            &mut fetch_piece,
-            engram_core::commit::Selection::All,
-        )
-        .map(|loaded| loaded.entries)
-        .map_err(|error| format!("loading entries: {error}"))
-    });
+    let entries = local_generation_manifest_entries(generation, kf, ks);
     let entries = match entries {
         Ok(entries) => entries,
         Err(error) => {
@@ -14109,56 +14039,7 @@ impl EngramState {
             &ks,
         )?;
         let piece_keys = pieced_keys_from_keystore(&ks);
-        // Full-generation verify loads every piece staging-first then cloud,
-        // like the shared decoder, counting each hit in the same counters the
-        // payload checks below use; sampled payload checks are unchanged.
-        let mut fetch_piece = {
-            let source = &source;
-            move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
-                let name = hex16(&object_id);
-                // Cloud-source verify never reads staging, so no local hit is counted.
-                let try_staging = source.read_source == VerifyReadSource::Local;
-                if try_staging {
-                    match read_staged_file_optional(&source.staging_dir.join(&name)) {
-                        Ok(Some(wire)) => {
-                            source
-                                .local_reads
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return Ok(Some(wire));
-                        }
-                        Ok(None) => {}
-                        Err(problem) => return Err(problem),
-                    }
-                    if let Ok(dirs) = std::fs::read_dir(&source.staging_root.root) {
-                        for dir in dirs.flatten() {
-                            match read_staged_file_optional(&dir.path().join(&name)) {
-                                Ok(Some(wire)) => {
-                                    source
-                                        .local_reads
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    return Ok(Some(wire));
-                                }
-                                Ok(None) => {}
-                                Err(problem) => return Err(problem),
-                            }
-                        }
-                    }
-                }
-                match source.cloud.as_ref() {
-                    Some(reader) => match reader.read_object(&object_id) {
-                        Ok(Some(wire)) => {
-                            source
-                                .cloud_reads
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            Ok(Some(wire))
-                        }
-                        Ok(None) => Ok(None),
-                        Err(problem) => Err(problem),
-                    },
-                    None => Ok(None),
-                }
-            }
-        };
+        let mut fetch_piece = |object_id| source.read_wire_optional(&object_id);
         let entries = engram_core::commit::load_entries(
             &authenticated,
             &piece_keys,
@@ -17848,8 +17729,8 @@ impl EngramState {
         // the CommitRef the ledger recorded, not merely parsed. The staged and
         // the cloud copy share one verifier, so the chain is fetched once.
         let verifier = VerifierCell::new();
-        let staging_root_path = kf.data_dir().join("staging");
-        let generation_staging_dir = staging_root_path.join(hex16(&generation.pub_id));
+        let siblings = SiblingDirs::from(kf.data_dir().join("staging"));
+        let generation_staging_dir = siblings.root.join(hex16(&generation.pub_id));
         let piece_keys = pieced_keys_from_keystore(ks);
         let decode = |wire: &[u8]| -> Result<Vec<engram_core::commit::Entry>, String> {
             let plaintext = engram_core::envelope::open(&bmk, &manifest_ctx, wire)
@@ -17866,31 +17747,19 @@ impl EngramState {
                 ks,
             )
             .map_err(|(code, detail)| format!("[{code}] {detail}"))?;
-            let staging_root_clone = staging_root_path.clone();
-            let generation_dir_clone = generation_staging_dir.clone();
-            let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
-                let name = hex16(&object_id);
-                match read_staged_file_optional(&generation_dir_clone.join(&name)) {
-                    Ok(Some(wire)) => return Ok(Some(wire)),
-                    Ok(None) => {}
-                    Err(problem) => return Err(problem),
+            let mut fetch_piece = |object_id| {
+                if let Some(wire) =
+                    siblings.read_optional(Some(&generation_staging_dir), &hex16(&object_id))?
+                {
+                    return Ok(Some(wire));
                 }
-                if let Ok(dirs) = std::fs::read_dir(&staging_root_clone) {
-                    for dir in dirs.flatten() {
-                        match read_staged_file_optional(&dir.path().join(&name)) {
-                            Ok(Some(wire)) => return Ok(Some(wire)),
-                            Ok(None) => {}
-                            Err(problem) => return Err(problem),
-                        }
-                    }
-                }
-                match target {
-                    Some(cloud) => match cloud.get_object(&object_id) {
-                        Ok(wire) => Ok(wire),
-                        Err(error) => Err(format!("cloud read failed: {error:?}")),
-                    },
-                    None => Ok(None),
-                }
+                target
+                    .map(|cloud| {
+                        cloud
+                            .get_object(&object_id)
+                            .map_err(|error| format!("cloud read failed: {error:?}"))
+                    })
+                    .unwrap_or(Ok(None))
             };
             engram_core::commit::load_entries(
                 &authenticated,
@@ -18116,34 +17985,18 @@ impl EngramState {
             control_chain.as_ref(),
             &ks,
         )?;
-        let piece_keys = pieced_keys_from_keystore(&ks);
-        let staging_root_clone = kf.data_dir().join("staging");
-        let staging_dir_clone = staging_dir.clone();
-        let cloud_clone = cloud.clone();
-        let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
-            let name = hex16(&object_id);
-            match read_staged_file_optional(&staging_dir_clone.join(&name)) {
-                Ok(Some(wire)) => return Ok(Some(wire)),
-                Ok(None) => {}
-                Err(problem) => return Err(problem),
-            }
-            if let Ok(dirs) = std::fs::read_dir(&staging_root_clone) {
-                for dir in dirs.flatten() {
-                    match read_staged_file_optional(&dir.path().join(&name)) {
-                        Ok(Some(wire)) => return Ok(Some(wire)),
-                        Ok(None) => {}
-                        Err(problem) => return Err(problem),
-                    }
-                }
-            }
-            match cloud_clone.as_ref() {
-                Some(target) => match target.get_object(&object_id) {
-                    Ok(wire) => Ok(wire),
-                    Err(error) => Err(format!("cloud read failed: {error:?}")),
-                },
-                None => Ok(None),
-            }
+        let source = StagingSource {
+            staging_dir: staging_dir.clone(),
+            staging_root: kf.data_dir().join("staging").into(),
+            cloud,
+            restore_pin: None,
+            keystore: Arc::clone(&ks),
+            missing_cloud_objects: Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeSet::new(),
+            )),
         };
+        let piece_keys = pieced_keys_from_keystore(&ks);
+        let mut fetch_piece = |object_id| source.find(&object_id, &hex16(&object_id));
         let loaded = engram_core::commit::load_entries(
             &authenticated,
             &piece_keys,
@@ -18164,16 +18017,6 @@ impl EngramState {
             control_chain.as_ref(),
             &ks,
         );
-        let source = StagingSource {
-            staging_dir: staging_dir.clone(),
-            staging_root: kf.data_dir().join("staging").into(),
-            cloud,
-            restore_pin: None,
-            keystore: Arc::clone(&ks),
-            missing_cloud_objects: Arc::new(std::sync::Mutex::new(
-                std::collections::BTreeSet::new(),
-            )),
-        };
         Ok(VerifiedRestoreUnit {
             generation,
             entries: verified_entries,
@@ -18561,49 +18404,34 @@ impl EngramState {
             control_chain.as_ref(),
             &ks,
         )?;
-        let piece_keys = pieced_keys_from_keystore(&ks);
-        let staging_root_for_pieces = kf.data_dir().join("staging");
-        let staging_dir_for_pieces = staging_dir.clone();
-        let cloud_for_pieces = cloud.clone();
-        let restore_pin_for_pieces = restore_pin.clone();
-        let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
-            let name = hex16(&object_id);
-            match read_staged_file_optional(&staging_dir_for_pieces.join(&name)) {
-                Ok(Some(wire)) => return Ok(Some(wire)),
-                Ok(None) => {}
-                Err(problem) => return Err(problem),
-            }
-            if let Ok(dirs) = std::fs::read_dir(&staging_root_for_pieces) {
-                for dir in dirs.flatten() {
-                    match read_staged_file_optional(&dir.path().join(&name)) {
-                        Ok(Some(wire)) => return Ok(Some(wire)),
-                        Ok(None) => {}
-                        Err(problem) => return Err(problem),
-                    }
-                }
-            }
-            match cloud_for_pieces.as_ref() {
-                Some(target) => {
-                    if let Some(pin) = restore_pin_for_pieces.as_ref() {
-                        if let Err(error) = pin.ensure_valid() {
-                            return Err(format!("restore pin renewal failed: {error:?}"));
-                        }
-                    }
-                    match target
-                        .get_object_with_restore_pin(&object_id, restore_pin_for_pieces.as_ref())
-                    {
-                        Ok(wire) => Ok(wire),
-                        Err(error) => Err(format!("cloud read failed: {error:?}")),
-                    }
-                }
-                None => Ok(None),
-            }
+        // Resolve selectors against the authenticated table before fetching
+        // pieces: an unrelated entry's missing piece must not block restore.
+        let selection = if requested_paths.is_none() && params["entry"].as_str().is_none() {
+            engram_core::commit::Selection::All
+        } else {
+            engram_core::commit::Selection::Subset(select_restore_entry_ids(
+                authenticated.entry_ids().into_iter().map(str::to_owned),
+                requested_paths.as_deref(),
+                params["entry"].as_str(),
+            )?)
         };
+        let source = StagingSource {
+            staging_dir,
+            staging_root: kf.data_dir().join("staging").into(),
+            cloud: cloud.clone(),
+            restore_pin,
+            keystore: Arc::clone(&ks),
+            missing_cloud_objects: Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeSet::new(),
+            )),
+        };
+        let piece_keys = pieced_keys_from_keystore(&ks);
+        let mut fetch_piece = |object_id| source.find(&object_id, &hex16(&object_id));
         let loaded = engram_core::commit::load_entries(
             &authenticated,
             &piece_keys,
             &mut fetch_piece,
-            engram_core::commit::Selection::All,
+            selection,
         )
         .map_err(|error| {
             (
@@ -18612,19 +18440,16 @@ impl EngramState {
             )
         })?;
         let verified_commit = loaded.commit.clone();
-        let verified_entries_all = loaded.entries;
+        let entries = loaded.entries;
+        if entries.is_empty() {
+            return Err(("not_found".to_string(), "no entries match".to_string()));
+        }
         let origin = restore_origin(
             &verified_commit,
             &expected_commit_hash,
             control_chain.as_ref(),
             &ks,
         );
-        let entry_filter = params["entry"].as_str();
-        let entries = select_restore_entries(
-            verified_entries_all,
-            requested_paths.as_deref(),
-            entry_filter,
-        )?;
         log_restore_origin(origin, RESTORE_RUN_OP, &entries);
         let origin_warnings = restore_origin_warnings(origin);
         engram_core::restore::validate_restore_entry_ids(
@@ -18639,16 +18464,6 @@ impl EngramState {
 
         let mut restore_id = [0u8; 16];
         fill_random(&mut restore_id)?;
-        let source = StagingSource {
-            staging_dir,
-            staging_root: kf.data_dir().join("staging").into(),
-            cloud: cloud.clone(),
-            restore_pin,
-            keystore: Arc::clone(&ks),
-            missing_cloud_objects: Arc::new(std::sync::Mutex::new(
-                std::collections::BTreeSet::new(),
-            )),
-        };
         let mut targets = std::collections::BTreeMap::new();
         let bound_roots = if target_root.is_none() {
             let need_target = entries
@@ -21389,6 +21204,505 @@ mod capture_pass_test_hook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod module_reader_tests {
+        use super::*;
+
+        fn two_groups() -> (PathBuf, EngramState, engram_store::GenerationRow) {
+            let (home, state) = fleet_backup_test_fixture();
+            write_fleet_module(&home, "alpha", "alpha/state", 0x11);
+            write_fleet_module(&home, "beta", "beta/state", 0x22);
+            let (_, row) = capture_and_mark_published(&state, &json!({"captureOnly": true}));
+            assert_eq!(pieced_root_for_row(&state, &row).pieces.len(), 2);
+            (home, state, row)
+        }
+
+        fn install_cloud(
+            state: &EngramState,
+            row: &engram_store::GenerationRow,
+        ) -> Arc<DirectoryCloud> {
+            let staging = staging_dir_of(state, row);
+            let dir = state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("cloud-copy");
+            std::fs::create_dir_all(&dir).unwrap();
+            for file in std::fs::read_dir(staging).unwrap() {
+                let file = file.unwrap();
+                if file.file_type().unwrap().is_file() {
+                    std::fs::copy(file.path(), dir.join(file.file_name())).unwrap();
+                }
+            }
+            let cloud = Arc::new(DirectoryCloud {
+                dir,
+                reads: Default::default(),
+            });
+            *state.verify_cloud_override.lock().unwrap() = Some(cloud.clone());
+            cloud
+        }
+
+        #[test]
+        fn restore_run_fetches_only_selected_pieces_and_resolves_paths_before_loading() {
+            let _kdf_slot = crate::test_support::kdf();
+            let (home, state, row) = two_groups();
+            let root = pieced_root_for_row(&state, &row);
+            let beta_piece = root
+                .entries
+                .iter()
+                .find(|entry| entry.entry_id == "beta/state")
+                .unwrap()
+                .spans[0]
+                .piece;
+            let piece_path = staging_dir_of(&state, &row)
+                .join(hex16(&root.pieces[beta_piece as usize].object_id));
+            // An unreadable unselected piece detects even an attempted local
+            // read; an absent one also proves that no full load is required.
+            let wire = std::fs::read(&piece_path).unwrap();
+            std::fs::remove_file(&piece_path).unwrap();
+            for unreadable in [false, true] {
+                if unreadable {
+                    std::fs::create_dir(&piece_path).unwrap();
+                }
+                for selector in [
+                    json!({"paths": ["alpha/state"]}),
+                    json!({"entry": "alpha/state"}),
+                ] {
+                    let target = home.join(format!(
+                        "selected-{unreadable}-{}",
+                        selector.get("entry").is_some()
+                    ));
+                    let mut params = json!({"generation": row.device_seq, "targetRoot": target});
+                    params
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(selector.as_object().unwrap().clone());
+                    state.restore_run(&params).unwrap();
+                    assert_eq!(
+                        std::fs::read(target.join("alpha_state/data.bin")).unwrap(),
+                        vec![0x11; 96_000]
+                    );
+                    assert!(!target.join("beta_state").exists());
+                }
+                let error = state
+                    .restore_run(&json!({"generation": row.device_seq, "paths": ["missing/state"]}))
+                    .unwrap_err();
+                assert_eq!(error.0, "restore_paths_unmatched");
+                let error = state
+                    .restore_run(&json!({"generation": row.device_seq, "entry": "missing/state"}))
+                    .unwrap_err();
+                assert_eq!(error.0, "not_found");
+            }
+            std::fs::remove_dir(&piece_path).unwrap();
+            std::fs::write(piece_path, wire).unwrap();
+            std::fs::remove_dir_all(home).unwrap();
+        }
+
+        #[test]
+        fn restore_run_checks_state_root_with_no_selector_and_all_entries_named() {
+            use ed25519_dalek::Signer;
+            let _kdf_slot = crate::test_support::kdf();
+            let (home, state, row) = two_groups();
+            let root = pieced_root_for_row(&state, &row);
+            let mut commit = staged_manifest_commit(&state, &row);
+            let ks = state.enrollment().unwrap();
+            let store = state.store.as_ref().unwrap();
+            let reservation = store.reserve_generation().unwrap();
+            let seq = reservation.device_seq();
+            commit.header.writer_device_seq = seq;
+            commit.header.state_root[0] ^= 1;
+            commit.sig = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
+                .sign(&commit.commit_hash())
+                .to_bytes();
+            let manifest_id = [0xa1; 16];
+            let pub_id = [0xa2; 16];
+            let context = engram_core::envelope::ObjectContext {
+                account_id: ks.account_id,
+                keyset_id: ks.keyset_id,
+                object_id: manifest_id,
+                object_type: engram_core::envelope::ObjectType::Manifest,
+                key_epoch: row.key_epoch,
+                encoding: engram_core::envelope::Encoding::Zstd,
+            };
+            let plaintext = commit.to_pieced_root_plaintext(&root).unwrap();
+            let wire = engram_core::envelope::seal(
+                &ks.bmk_for_epoch(row.key_epoch).unwrap(),
+                &context,
+                &[0xa3; 24],
+                &plaintext,
+            )
+            .unwrap();
+            let staging = state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging")
+                .join(hex16(&pub_id));
+            std::fs::create_dir_all(&staging).unwrap();
+            std::fs::write(staging.join(hex16(&manifest_id)), &wire).unwrap();
+            store
+                .record_generation_full(
+                    reservation,
+                    pub_id,
+                    commit.commit_hash(),
+                    manifest_id,
+                    row.key_epoch,
+                    engram_store::ChunkPolicy::ContentDefined,
+                    2,
+                    wire.len() as u64,
+                    &[],
+                    None,
+                )
+                .unwrap();
+            let authenticated = engram_core::commit::verify_manifest_root_object(
+                manifest_id,
+                &plaintext,
+                &engram_core::commit::CommitRef {
+                    object_id: manifest_id,
+                    commit_hash: commit.commit_hash(),
+                    key_epoch: row.key_epoch,
+                    encoding_id: context.encoding as u8,
+                },
+                None,
+                &[ed25519_dalek::SigningKey::from_bytes(&ks.device_seed).verifying_key()],
+            )
+            .unwrap();
+            assert_eq!(authenticated.entry_ids(), vec!["alpha/state", "beta/state"]);
+            for paths in [None, Some(json!(["alpha/state", "beta/state"]))] {
+                let target = home.join(format!("wrong-root-{}", paths.is_some()));
+                let mut params = json!({"generation": seq, "targetRoot": target});
+                if let Some(paths) = paths {
+                    params["paths"] = paths;
+                }
+                let error = state.restore_run(&params).unwrap_err();
+                assert_eq!(error.0, "object_corrupt");
+                assert!(
+                    error
+                        .1
+                        .contains("manifest state root does not match its body"),
+                    "{error:?}"
+                );
+                assert!(!target.exists());
+                assert_eq!(
+                    restore_journal_row_count(&state.keystore.as_ref().unwrap().data_dir()),
+                    0
+                );
+            }
+            std::fs::remove_dir_all(home).unwrap();
+        }
+
+        #[test]
+        fn cloud_verify_full_and_sampled_ignore_staged_index_pieces() {
+            let _kdf_slot = crate::test_support::kdf();
+            let (home, state, row) = two_groups();
+            let root = pieced_root_for_row(&state, &row);
+            let cloud = install_cloud(&state, &row);
+            let name = hex16(&root.pieces[0].object_id);
+            let cloud_piece = cloud.dir.join(&name);
+            let wire = std::fs::read(&cloud_piece).unwrap();
+            for sample in [None, Some(1)] {
+                let mut params = json!({"generation": row.device_seq, "source": "cloud"});
+                if let Some(sample) = sample {
+                    params["sample"] = json!(sample);
+                }
+                std::fs::remove_file(&cloud_piece).unwrap();
+                let error = state.backup_verify(&params).unwrap_err();
+                assert!(error.1.contains("index piece is missing"), "{error:?}");
+                std::fs::write(&cloud_piece, &wire).unwrap();
+                let staged = staging_dir_of(&state, &row).join(&name);
+                std::fs::write(&staged, b"corrupt staged index").unwrap();
+                let before = cloud.reads();
+                let report = state.backup_verify(&params).unwrap();
+                assert_eq!(report["ok"], true, "{report}");
+                assert_eq!(report["reads"]["local"], 0);
+                assert_eq!(
+                    report["reads"]["cloud"].as_u64().unwrap(),
+                    cloud.reads() - before
+                );
+                assert!(report["reads"]["cloud"].as_u64().unwrap() >= 3);
+                std::fs::write(staged, &wire).unwrap();
+            }
+            std::fs::remove_dir_all(home).unwrap();
+        }
+
+        struct PieceFailureCloud {
+            directory: Arc<DirectoryCloud>,
+            piece: [u8; 16],
+            reply: Result<Option<Vec<u8>>, String>,
+        }
+
+        impl CloudObjectReader for PieceFailureCloud {
+            fn read_object(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
+                if *id == self.piece {
+                    self.reply.clone()
+                } else {
+                    self.directory.read_object(id)
+                }
+            }
+        }
+
+        #[test]
+        fn local_and_cloud_verify_report_piece_404_separately_from_transport_failure() {
+            let _kdf_slot = crate::test_support::kdf();
+            let (home, state, row) = two_groups();
+            let cloud = install_cloud(&state, &row);
+            let piece = pieced_root_for_row(&state, &row).pieces[0].object_id;
+            std::fs::remove_file(staging_dir_of(&state, &row).join(hex16(&piece))).unwrap();
+            for source in ["local", "cloud"] {
+                for (reply, expected) in [
+                    (Ok(None), "index piece is missing"),
+                    (
+                        Err("transport unavailable".into()),
+                        "index piece fetch failed: cloud read failed: transport unavailable",
+                    ),
+                ] {
+                    *state.verify_cloud_override.lock().unwrap() =
+                        Some(Arc::new(PieceFailureCloud {
+                            directory: cloud.clone(),
+                            piece,
+                            reply,
+                        }));
+                    let error = state
+                        .backup_verify(&json!({"generation": row.device_seq, "source": source}))
+                        .unwrap_err();
+                    assert_eq!(error.0, "object_corrupt");
+                    assert!(error.1.contains(expected), "{source}: {error:?}");
+                }
+            }
+            std::fs::remove_dir_all(home).unwrap();
+        }
+
+        #[test]
+        fn shared_generation_decoder_uses_caller_selection_and_piece_source() {
+            let _kdf_slot = crate::test_support::kdf();
+            let (home, state, row) = two_groups();
+            let ks = state.enrollment().unwrap();
+            let root = pieced_root_for_row(&state, &row);
+            let staging = staging_dir_of(&state, &row);
+            let wire = std::fs::read(staging.join(hex16(&row.manifest_object_id))).unwrap();
+            let alpha = root
+                .entries
+                .iter()
+                .find(|entry| entry.entry_id == "alpha/state")
+                .unwrap();
+            let piece = root.pieces[alpha.spans[0].piece as usize].object_id;
+            let mut calls = Vec::new();
+            let entries = decode_generation_manifest_with_chain(
+                &row,
+                &ks,
+                &wire,
+                &|| Ok(None),
+                &mut |id| {
+                    calls.push(id);
+                    assert_eq!(id, piece);
+                    read_staged_file_optional(&staging.join(hex16(&id)))
+                },
+                engram_core::commit::Selection::Subset(["alpha/state".to_string()].into()),
+            )
+            .unwrap();
+            assert_eq!(calls, vec![piece]);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].entry_id, "alpha/state");
+            std::fs::remove_dir_all(home).unwrap();
+        }
+
+        #[test]
+        fn legacy_unpieced_generation_still_verifies_restores_exports_and_serves_head_readers() {
+            let _kdf_slot = crate::test_support::kdf();
+            let fixture = MixedGeneration::new();
+            let state = &fixture.state;
+            let ks = state.enrollment().unwrap();
+            let kf = state.keystore.as_ref().unwrap();
+            let store = state.store.as_ref().unwrap();
+            let entries = local_generation_manifest_entries(&fixture.row, kf, &ks).unwrap();
+            let reservation = store.reserve_generation().unwrap();
+            let seq = reservation.device_seq();
+            let mut header = staged_manifest_commit(state, &fixture.row).header;
+            header.fmt_features = 0;
+            header.writer_device_seq = seq;
+            let commit = engram_core::commit::SignedCommit::build(
+                header,
+                &entries,
+                &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+            )
+            .unwrap();
+            let manifest_id = [0xa4; 16];
+            let pub_id = [0xa5; 16];
+            let context = engram_core::envelope::ObjectContext {
+                account_id: ks.account_id,
+                keyset_id: ks.keyset_id,
+                object_id: manifest_id,
+                object_type: engram_core::envelope::ObjectType::Manifest,
+                key_epoch: fixture.row.key_epoch,
+                encoding: engram_core::envelope::Encoding::Zstd,
+            };
+            let wire = engram_core::envelope::seal(
+                &ks.bmk_for_epoch(context.key_epoch).unwrap(),
+                &context,
+                &[0xa6; 24],
+                &commit.to_manifest_plaintext(&entries).unwrap(),
+            )
+            .unwrap();
+            let staging = kf.data_dir().join("staging").join(hex16(&pub_id));
+            std::fs::create_dir_all(&staging).unwrap();
+            for file in std::fs::read_dir(staging_dir_of(state, &fixture.row)).unwrap() {
+                let file = file.unwrap();
+                if file.file_type().unwrap().is_file() {
+                    std::fs::copy(file.path(), staging.join(file.file_name())).unwrap();
+                }
+            }
+            std::fs::write(staging.join(hex16(&manifest_id)), &wire).unwrap();
+            store
+                .record_generation_full(
+                    reservation,
+                    pub_id,
+                    commit.commit_hash(),
+                    manifest_id,
+                    context.key_epoch,
+                    engram_store::ChunkPolicy::ContentDefined,
+                    entries.len() as u64,
+                    wire.len() as u64,
+                    &[],
+                    None,
+                )
+                .unwrap();
+            let row = store.generation(Some(seq)).unwrap().unwrap();
+            assert_eq!(
+                state.backup_verify(&json!({"generation": seq})).unwrap()["ok"],
+                true
+            );
+            let target = fixture.data_home.join("legacy-restore");
+            state
+                .restore_run(&json!({"generation": seq, "targetRoot": target}))
+                .unwrap();
+            assert_eq!(
+                std::fs::read(target.join("mixed_tree/file-0.bin")).unwrap(),
+                noise(0, 1100 * 1024)
+            );
+            let output = fixture.data_home.join("legacy-export");
+            let exported = export::export_generation(
+                store,
+                kf,
+                &ks,
+                &ExportObjectReader::default(),
+                seq,
+                &output,
+            )
+            .unwrap();
+            assert!(exported.missing.is_empty());
+            assert!(matches!(
+                state.rebuild_dedup_map_from_published(store, kf, &ks, &row, None, false),
+                DedupRebuildOutcome::Resolved(_)
+            ));
+            let reader = MapObjectReader {
+                keystore: &ks,
+                staging_root: kf.data_dir().join("staging").into(),
+                preferred_dir: Some(staging),
+                cloud_factory: &|| None,
+                cloud: Default::default(),
+                manifest_verifier: VerifierCell::new(),
+                used_cloud: Default::default(),
+            };
+            let tips = reader.manifest_tips(&generation_commit_ref(&row)).unwrap();
+            assert_eq!(tips.len(), 1);
+            assert!(tips.contains_key("mixed/pages"));
+        }
+
+        struct ReplyCloud(Result<Option<Vec<u8>>, String>);
+
+        impl CloudObjectReader for ReplyCloud {
+            fn read_object(&self, _: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
+                self.0.clone()
+            }
+        }
+
+        fn verify_source(
+            state: &EngramState,
+            mode: VerifyReadSource,
+            cloud: Option<Arc<dyn CloudObjectReader>>,
+        ) -> VerifySource {
+            let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
+            VerifySource {
+                read_source: mode,
+                staging_dir: staging_root.join("preferred"),
+                staging_root: staging_root.into(),
+                cloud,
+                keystore: Arc::new(state.enrollment().unwrap()),
+                local_reads: Default::default(),
+                cloud_reads: Default::default(),
+            }
+        }
+
+        #[test]
+        fn optional_verify_read_distinguishes_absence_transport_and_unconfigured_cloud() {
+            let _kdf_slot = crate::test_support::kdf();
+            let (home, state) = ceremony_test_state();
+            enroll_local_only(&state);
+            for mode in [VerifyReadSource::Local, VerifyReadSource::Cloud] {
+                let source = verify_source(&state, mode, Some(Arc::new(ReplyCloud(Ok(None)))));
+                assert_eq!(source.read_wire_optional(&[1; 16]), Ok(None));
+                assert!(source.read_wire(&[1; 16]).is_err());
+                let source = verify_source(
+                    &state,
+                    mode,
+                    Some(Arc::new(ReplyCloud(Err("transport unavailable".into())))),
+                );
+                assert!(source
+                    .read_wire_optional(&[1; 16])
+                    .unwrap_err()
+                    .contains("transport unavailable"));
+                let source = verify_source(&state, mode, None);
+                assert!(source
+                    .read_wire_optional(&[1; 16])
+                    .unwrap_err()
+                    .contains("no cloud target"));
+            }
+            std::fs::remove_dir_all(home).unwrap();
+        }
+
+        #[test]
+        fn optional_verify_read_stops_on_local_io_error_and_preserves_source_order() {
+            let _kdf_slot = crate::test_support::kdf();
+            let (home, state) = ceremony_test_state();
+            enroll_local_only(&state);
+            let source = verify_source(
+                &state,
+                VerifyReadSource::Local,
+                Some(Arc::new(ReplyCloud(Ok(Some(b"cloud".to_vec()))))),
+            );
+            let name = hex16(&[1; 16]);
+            let sibling = source.staging_root.root.join("sibling");
+            std::fs::create_dir_all(&sibling).unwrap();
+            std::fs::write(sibling.join(&name), b"sibling").unwrap();
+            std::fs::create_dir_all(&source.staging_dir).unwrap();
+            std::fs::write(source.staging_dir.join(&name), b"preferred").unwrap();
+            assert_eq!(
+                source.read_wire_optional(&[1; 16]),
+                Ok(Some(b"preferred".to_vec()))
+            );
+            std::fs::remove_file(source.staging_dir.join(&name)).unwrap();
+            assert_eq!(
+                source.read_wire_optional(&[1; 16]),
+                Ok(Some(b"sibling".to_vec()))
+            );
+            std::fs::create_dir(source.staging_dir.join(&name)).unwrap();
+            assert!(source.read_wire_optional(&[1; 16]).is_err());
+            assert_eq!(source.reads_json(), json!({"local": 2, "cloud": 0}));
+            let source = verify_source(
+                &state,
+                VerifyReadSource::Cloud,
+                Some(Arc::new(ReplyCloud(Ok(Some(b"cloud".to_vec()))))),
+            );
+            assert_eq!(
+                source.read_wire_optional(&[1; 16]),
+                Ok(Some(b"cloud".to_vec()))
+            );
+            assert_eq!(source.reads_json(), json!({"local": 0, "cloud": 1}));
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
 
     #[test]
     fn startup_writes_catalog_accepted_by_parser_and_preflight() {
