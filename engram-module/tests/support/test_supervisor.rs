@@ -6,10 +6,12 @@
 //! trampoline (the helper that makes the system attribute a module's privacy
 //! prompts to the module). Production's `ck-subc` is its own trampoline, but it
 //! is not in the test process, so tests supply the test-only
-//! `ckdev-privacy-trampoline` binary from an internal disk copy, like every
-//! other binary a test spawns. Each caller passes its own way of finding the
-//! built binary, because Cargo tells integration tests where it is and does not
-//! tell unit tests.
+//! `ckdev-privacy-trampoline` binary. Like every other binary a test spawns,
+//! it goes through `cortexkit_test_support::ckdev_binary`, which copies the
+//! built binary to a temp folder on the internal disk; the supervisor launches
+//! that copy. Each caller passes its own way of finding the built binary,
+//! because Cargo tells integration tests where it is and does not tell unit
+//! tests.
 
 /// A supervisor that, on macOS, launches through the test privacy trampoline
 /// at the path `built_trampoline` returns. Other systems need no trampoline and

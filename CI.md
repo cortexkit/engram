@@ -69,9 +69,10 @@ asserts there or it is listed as an exclusion.
 ## Module unit tests on macOS
 
 No CI runner is macOS, so these run on developer machines. The unit tests that
-supervise a module need the test-only privacy trampoline beside the test
-executable, and a filtered `cargo test -p engram-module --bin ck-engram` does not
-build it. Build it first on a fresh target directory:
+supervise a module need the test-only privacy trampoline in Cargo's
+build-output directory, next to the `deps` directory that holds the test
+executable, and a filtered `cargo test -p engram-module --bin ck-engram` does
+not build it. Build it first on a fresh target directory:
 
     cargo build -p engram-module --locked --bin ckdev-privacy-trampoline
 
