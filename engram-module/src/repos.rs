@@ -350,15 +350,31 @@ pub(crate) mod tests {
             .success());
     }
 
+    /// Creates `dir` and returns it with every symlink in its path resolved,
+    /// for fixtures to build repo checkouts in. Repo backup refuses a checkout
+    /// whose path passes through any symlink, and the system temp directory
+    /// the fixtures live under can itself sit behind one (on macOS, /var is a
+    /// link to /private/var), which would refuse every fixture checkout before
+    /// the behaviour under test runs. On Windows the path is returned as it
+    /// is: canonicalizing there yields `\\?\` verbatim paths, which would
+    /// change every path the tests compare, and its temp directory is not
+    /// reached through a link.
+    pub(crate) fn unlinked_dir(dir: &Path) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        if cfg!(windows) {
+            dir.to_path_buf()
+        } else {
+            fs::canonicalize(dir).unwrap()
+        }
+    }
+
     fn temp() -> PathBuf {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
+        unlinked_dir(&std::env::temp_dir().join(format!(
             "engram-repos-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&root).unwrap();
-        root
+        )))
     }
 
     #[test]

@@ -66,6 +66,17 @@ to the script's `full` mode too, because the runtime stays absent there. A test
 that only returns early on Windows does not count as verified: it either
 asserts there or it is listed as an exclusion.
 
+## Module unit tests on macOS
+
+No CI runner is macOS, so these run on developer machines. The unit tests that
+supervise a module need the test-only privacy trampoline beside the test
+executable, and a filtered `cargo test -p engram-module --bin ck-engram` does not
+build it. Build it first on a fresh target directory:
+
+    cargo build -p engram-module --locked --bin ckdev-privacy-trampoline
+
+`bash scripts/ci-tests.sh module-unit` already does this, through its package build.
+
 ## Measurements
 
 Historical figures below are actual GitHub run durations, not estimates from a

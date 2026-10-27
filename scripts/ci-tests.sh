@@ -75,6 +75,9 @@ case "$suite" in
   core) cargo test -p engram-core --features test-support --locked ;;
   store) cargo test -p engram-store --locked ;;
   module-unit)
+    # Building the package also builds its test-only ckdev-privacy-trampoline,
+    # which the unit tests that supervise a module need on macOS and which
+    # `cargo test --bin ck-engram` does not build by itself.
     cargo build -p engram-module --locked
     out="$(cargo run -q -p engram-module --locked -- --version)"
     echo "probe: $out"

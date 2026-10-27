@@ -27959,7 +27959,7 @@ mod tests {
     const SMALL_MANIFEST_LIMIT: u64 = 4 * 1024 + 43;
 
     fn add_manifest_pressure_repos(path: &std::path::Path, state: &EngramState) -> Vec<String> {
-        let root = path.join("checkout");
+        let root = repos::tests::unlinked_dir(path).join("checkout");
         repos::tests::init_repo(&root, "docs/\nsettings\n");
         std::fs::create_dir_all(root.join("docs")).unwrap();
         // Distinct member digests make the compressed manifest exceed a small
@@ -28271,7 +28271,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
-        let root = data_home.join("checkout");
+        let root = repos::tests::unlinked_dir(&data_home).join("checkout");
         repos::tests::init_repo(&root, "docs/\ntool.sh\n");
         std::fs::create_dir_all(root.join("docs")).unwrap();
         std::fs::write(root.join("docs/runbook"), b"original bytes").unwrap();
@@ -28437,7 +28437,7 @@ mod tests {
         write_fleet_module(&path, "critical", "critical/state", 0x42);
         params["descriptorPath"] = json!(path.join("critical/engram-catalog.json"));
         params["sourceRoot"] = json!(path.join("critical"));
-        let root = path.join("repo");
+        let root = repos::tests::unlinked_dir(&path).join("repo");
         repos::tests::init_repo(&root, "docs\n");
         std::fs::create_dir_all(root.join("docs")).unwrap();
         std::fs::write(root.join("docs/note"), b"optional repo bytes").unwrap();

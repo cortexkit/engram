@@ -1634,7 +1634,7 @@ mod daemon_tests {
     async fn run_daemon(real_worker: bool) {
         use subc_daemon::{
             serve_listener, ControlHandler, ModuleSpec, Registry, RestartPolicy, Router,
-            ServerAuth, Supervisor, SupervisorHandle,
+            ServerAuth, SupervisorHandle,
         };
         let worker_fixture = if real_worker {
             let wrangler = match engram_worker_harness::runtime_availability() {
@@ -1797,7 +1797,7 @@ mod daemon_tests {
                 .env
                 .push(("AGENT_SYNC_TEST_MODULE".into(), "plexus".into()));
             Some(
-                Supervisor::new(
+                crate::test_support::test_supervisor(
                     registry.clone(),
                     RestartPolicy::new(0, Duration::from_millis(50)),
                 )
@@ -1809,7 +1809,7 @@ mod daemon_tests {
         } else {
             None
         };
-        let child = Supervisor::new(
+        let child = crate::test_support::test_supervisor(
             registry.clone(),
             RestartPolicy::new(0, Duration::from_millis(50)),
         )

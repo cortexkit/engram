@@ -4,6 +4,9 @@
 mod kdf_support;
 pub(crate) use kdf_support::kdf;
 
+#[path = "test_supervisor.rs"]
+mod supervisor_support;
+
 use std::{net::Ipv4Addr, path::Path, path::PathBuf, process, time::Duration};
 
 use serde_json::Value;
@@ -93,22 +96,16 @@ fn assert_scripted_test_process() {
     }
 }
 
-/// A subc supervisor for the harness's in-process daemon. On macOS the
-/// supervisor refuses every launch unless it has a privacy trampoline (the
-/// helper that makes the system attribute a module's privacy prompts to the
-/// module), and production's `ck-subc` is not in the test process, so the
-/// harness supplies its own `ckdev-privacy-trampoline` binary from an internal
-/// disk copy, like every other binary a test spawns.
+/// A subc supervisor for the harness's in-process daemon, launching through the
+/// test privacy trampoline on macOS (see `test_supervisor.rs`). Cargo builds
+/// that binary for integration tests and names its path at compile time.
 pub(crate) fn test_supervisor(
     registry: std::sync::Arc<subc_daemon::Registry>,
     policy: subc_daemon::RestartPolicy,
 ) -> subc_daemon::Supervisor {
-    let supervisor = subc_daemon::Supervisor::new(registry, policy);
-    #[cfg(target_os = "macos")]
-    let supervisor = supervisor.with_privacy_trampoline(cortexkit_test_support::ckdev_binary(
-        env!("CARGO_BIN_EXE_ckdev-privacy-trampoline"),
-    ));
-    supervisor
+    supervisor_support::supervisor_with_test_trampoline(registry, policy, || {
+        env!("CARGO_BIN_EXE_ckdev-privacy-trampoline").into()
+    })
 }
 
 pub(crate) fn unique_temp_dir(label: &str) -> PathBuf {

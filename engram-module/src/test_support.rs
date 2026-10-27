@@ -5,6 +5,38 @@ use std::path::PathBuf;
 mod kdf_support;
 pub(crate) use kdf_support::kdf;
 
+#[path = "../tests/support/test_supervisor.rs"]
+mod supervisor_support;
+
+/// A subc supervisor for unit tests that embed a daemon, launching through the
+/// test privacy trampoline on macOS (see `tests/support/test_supervisor.rs`).
+/// Cargo neither builds that binary for this crate's unit tests nor names its
+/// path, so the tests look for it where any build of the package leaves it:
+/// beside the `deps` directory that holds the unit-test executable.
+/// `cargo build -p engram-module` or any integration-test build puts it there.
+pub(crate) fn test_supervisor(
+    registry: std::sync::Arc<subc_daemon::Registry>,
+    policy: subc_daemon::RestartPolicy,
+) -> subc_daemon::Supervisor {
+    supervisor_support::supervisor_with_test_trampoline(registry, policy, || {
+        let path = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap()
+            .join("ckdev-privacy-trampoline");
+        // Without it every macOS launch is refused, and the test would fail
+        // later on a module that never started, which names the wrong cause.
+        assert!(
+            path.exists(),
+            "ckdev-privacy-trampoline is not built at {}: run `cargo build -p engram-module \
+             --bin ckdev-privacy-trampoline` first",
+            path.display()
+        );
+        path
+    })
+}
+
 thread_local! {
     static CONFIG_ROOT: PathBuf = {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
