@@ -216,6 +216,16 @@ pub enum KeystoreError {
     /// (another account, another BMK at a held epoch, another pending seed).
     #[allow(dead_code)]
     Conflict(&'static str),
+    /// The filesystem holding the data directory cannot create hard links,
+    /// which a fresh enrollment uses as its no-clobber commit point. Nothing
+    /// was installed; the data directory must move to a local filesystem
+    /// that supports hard links (APFS, ext4, NTFS).
+    #[allow(dead_code)]
+    HardLinkUnsupported(PathBuf),
+    /// The keystore, or an engram-private location startup could not repair,
+    /// is readable beyond its owner. The text names the path and the remedy.
+    #[allow(dead_code)]
+    NotPrivate(String),
 }
 
 impl From<std::io::Error> for KeystoreError {
@@ -227,13 +237,24 @@ impl From<std::io::Error> for KeystoreError {
 #[derive(Clone)]
 pub struct KeystoreFile {
     path: PathBuf,
+    /// Engram-private locations that startup repair could not make owner-only.
+    /// While any remain, loading refuses so no secret is served from a data
+    /// directory another account may read.
+    unrepaired_private_data: Vec<String>,
 }
 
 impl KeystoreFile {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             path: data_dir.join("keystore.json"),
+            unrepaired_private_data: Vec::new(),
         }
+    }
+
+    /// Record the private locations startup repair could not fix. Each item
+    /// already names its path and remedy.
+    pub fn refuse_unrepaired_private_data(&mut self, unrepaired: Vec<String>) {
+        self.unrepaired_private_data = unrepaired;
     }
 
     /// The module data dir this keystore lives in (staging lives here
@@ -295,23 +316,56 @@ impl KeystoreFile {
         // The serialized buffer held plaintext secrets — scrub it (#9).
         use zeroize::Zeroize;
         body.zeroize();
-        match fs::hard_link(tmp.path(), &self.path) {
+        match hard_link(tmp.path(), &self.path) {
             Ok(()) => self.sync_parent(),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 Err(KeystoreError::AlreadyEnrolled)
+            }
+            // Without hard links there is no no-clobber commit point; renaming
+            // instead could replace a concurrently created enrollment.
+            Err(error) if hard_links_unsupported(&error) => {
+                Err(KeystoreError::HardLinkUnsupported(self.data_dir()))
             }
             Err(error) => Err(error.into()),
         }
     }
 
+    /// Replace an existing keystore through the shared durable-replace helper:
+    /// write and flush a private temporary file, rename it over the keystore,
+    /// then confirm the directory. An error means the change is not committed,
+    /// even when the new name may already be visible.
     fn write_existing(&self, ks: &Keystore) -> Result<(), KeystoreError> {
         let mut body = serde_json::to_vec_pretty(ks).expect("keystore serializes");
-        let tmp = self.write_temp(&body)?;
+        let result = self.replace_with(&body);
         // The serialized buffer held plaintext secrets — scrub it (#9).
         use zeroize::Zeroize;
         body.zeroize();
-        fs::rename(tmp.path(), &self.path)?;
-        self.sync_parent()
+        result
+    }
+
+    fn replace_with(&self, body: &[u8]) -> Result<(), KeystoreError> {
+        if let Some(parent) = self.path.parent() {
+            engram_core::private_fs::create_dir_all(parent)?;
+        }
+        for _ in 0..16 {
+            let tmp = self.temporary_path()?;
+            match engram_core::durability::replace(&tmp, &self.path, |file| file.write_all(body)) {
+                Ok(()) => {}
+                // Another writer owns that temporary name; it was not touched.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+            #[cfg(test)]
+            if FAIL_DIRECTORY_SYNC.with(|flag| flag.get()) {
+                return Err(std::io::Error::other("injected directory sync failure").into());
+            }
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a unique keystore temporary file",
+        )
+        .into())
     }
 
     /// Load for a read-modify-write: a mutation of an absent keystore is a
@@ -321,18 +375,36 @@ impl KeystoreFile {
     }
 
     fn sync_parent(&self) -> Result<(), KeystoreError> {
-        // The file fsync protects bytes; the directory fsync protects the new
-        // name binding before a cloud operation relies on these keys.
-        #[cfg(unix)]
-        {
-            let directory = fs::File::open(self.path.parent().unwrap_or_else(|| Path::new(".")))?;
-            #[cfg(test)]
-            if FAIL_DIRECTORY_SYNC.with(|flag| flag.get()) {
-                return Err(std::io::Error::other("injected directory sync failure").into());
-            }
-            directory.sync_all()?;
+        // The file flush protects bytes; the directory barrier protects the
+        // new name binding before a cloud operation relies on these keys.
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        #[cfg(test)]
+        if FAIL_DIRECTORY_SYNC.with(|flag| flag.get()) {
+            return Err(std::io::Error::other("injected directory sync failure").into());
         }
+        engram_core::durability::directory_barrier(parent)?;
         Ok(())
+    }
+
+    fn temporary_path(&self) -> Result<PathBuf, KeystoreError> {
+        let mut random = [0u8; 8];
+        getrandom::getrandom(&mut random)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        Ok(self.path.with_extension(format!(
+            "tmp-{}-{:016x}",
+            std::process::id(),
+            u64::from_le_bytes(random)
+        )))
+    }
+
+    /// Write a private temporary keystore file and keep it, for tests that
+    /// inspect how it was created.
+    #[cfg(all(test, windows))]
+    pub(crate) fn write_temp_for_test(&self, body: &[u8]) -> PathBuf {
+        let temporary = self.write_temp(body).unwrap();
+        let path = temporary.0.clone();
+        std::mem::forget(temporary);
+        path
     }
 
     fn write_temp(&self, body: &[u8]) -> Result<TemporaryKeystoreFile, KeystoreError> {
@@ -340,14 +412,7 @@ impl KeystoreFile {
             engram_core::private_fs::create_dir_all(parent)?;
         }
         for _ in 0..16 {
-            let mut random = [0u8; 8];
-            getrandom::getrandom(&mut random)
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            let tmp = self.path.with_extension(format!(
-                "tmp-{}-{:016x}",
-                std::process::id(),
-                u64::from_le_bytes(random)
-            ));
+            let tmp = self.temporary_path()?;
             let mut file = match engram_core::private_fs::open_options()
                 .create_new(true)
                 .open(&tmp)
@@ -363,7 +428,7 @@ impl KeystoreFile {
                 file.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
             file.write_all(body)?;
-            file.sync_all()?;
+            engram_core::durability::flush_writer(&file)?;
             return Ok(tmp);
         }
         Err(std::io::Error::new(
@@ -376,6 +441,23 @@ impl KeystoreFile {
     /// Load, refusing loosened file modes (a keystore another user can
     /// read is treated as absent-with-alarm, never silently used).
     pub fn load(&self) -> Result<Option<Keystore>, KeystoreError> {
+        if !self.unrepaired_private_data.is_empty() {
+            return Err(KeystoreError::NotPrivate(
+                self.unrepaired_private_data.join("; "),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            // A link or junction named keystore.json is refused, not followed
+            // and not mistaken for an absent enrollment.
+            match fs::symlink_metadata(&self.path) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+            crate::private_data::verify_private_file(&self.path)
+                .map_err(KeystoreError::NotPrivate)?;
+        }
         if !self.exists() {
             return Ok(None);
         }
@@ -688,7 +770,100 @@ mod tests {
         .unwrap()
     }
 
-    #[cfg(unix)]
+    // Windows-only: the keystore's owner-only state is its DACL; Unix checks
+    // the 0600 mode in its `BadMode` test instead.
+    #[cfg(windows)]
+    #[test]
+    fn windows_keystore_load_refuses_widened_dacls_until_startup_repair() {
+        use crate::private_windows::windowstests::{grant_users_read, set_null_dacl};
+        type Widen = fn(&Path);
+        let _kdf_slot = crate::test_support::kdf();
+        let widen: [(&str, Widen); 3] = [
+            ("BUILTIN\\Users", grant_users_read),
+            ("null DACL", set_null_dacl),
+            ("inherited from the parent", |path| {
+                engram_core::private_fs::reset_to_inherited(path, false).unwrap()
+            }),
+        ];
+        for (expected, widen) in widen {
+            let dir = tempdir();
+            let file = KeystoreFile::new(&dir);
+            file.store_genesis(
+                &genesis(),
+                [0xAA; 16],
+                [0xBB; 16],
+                [0x01; 16],
+                [0xC1; 32],
+                None,
+            )
+            .unwrap();
+            assert!(file.load().unwrap().is_some(), "created owner-only");
+            let path = dir.join("keystore.json");
+            widen(&path);
+            let refusal = file.load().unwrap_err();
+            let KeystoreError::NotPrivate(text) = &refusal else {
+                panic!("{expected}: {refusal:?}");
+            };
+            assert!(
+                text.contains(&path.display().to_string()) && text.contains(expected),
+                "{expected}: {text}"
+            );
+            assert!(text.contains("restart engram"), "names the remedy: {text}");
+
+            let repair = crate::private_data::repair_inventory(&dir, &[]).unwrap();
+            assert!(repair.changed.contains(&path), "{:?}", repair.changed);
+            assert!(repair.unrepairable.is_empty(), "{:?}", repair.unrepairable);
+            assert!(file.load().unwrap().is_some(), "{expected}: repaired");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_unrepaired_private_data_refuses_keystore_load_with_path_and_remedy() {
+        let _kdf_slot = crate::test_support::kdf();
+        let dir = tempdir();
+        let mut file = KeystoreFile::new(&dir);
+        file.store_genesis(
+            &genesis(),
+            [0xAA; 16],
+            [0xBB; 16],
+            [0x01; 16],
+            [0xC1; 32],
+            None,
+        )
+        .unwrap();
+        file.refuse_unrepaired_private_data(vec!["C:\\data\\records: remedy".into()]);
+        assert!(matches!(
+            file.load(),
+            Err(KeystoreError::NotPrivate(text)) if text == "C:\\data\\records: remedy"
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hard_link_unsupported_enrollment_refuses_by_name_without_installing() {
+        let _kdf_slot = crate::test_support::kdf();
+        let dir = tempdir();
+        let file = KeystoreFile::new(&dir);
+        let out = genesis();
+        FAIL_HARD_LINK.with(|slot| slot.set(Some(std::io::ErrorKind::Unsupported)));
+        let created =
+            file.store_genesis(&out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32], None);
+        FAIL_HARD_LINK.with(|slot| slot.set(None));
+        assert!(
+            matches!(&created, Err(KeystoreError::HardLinkUnsupported(path)) if *path == dir),
+            "{created:?}"
+        );
+        assert!(file.load().unwrap().is_none(), "nothing was enrolled");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "the private temporary keystore was removed"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn directory_sync_failure_is_reported_after_create_and_replace() {
         let _kdf_slot = crate::test_support::kdf();
@@ -1045,7 +1220,34 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 std::thread_local! {
     static FAIL_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_HARD_LINK: std::cell::Cell<Option<std::io::ErrorKind>> = const { std::cell::Cell::new(None) };
+}
+
+fn hard_link(original: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(kind) = FAIL_HARD_LINK.with(std::cell::Cell::get) {
+        return Err(std::io::Error::new(kind, "injected hard-link failure"));
+    }
+    fs::hard_link(original, link)
+}
+
+/// Whether creating a hard link failed because the filesystem cannot hold one
+/// (FAT/exFAT and some network shares), as opposed to an ordinary I/O error.
+fn hard_links_unsupported(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    // link(2) reports EPERM when the filesystem does not support hard links;
+    // the temporary file is our own, so ownership rules cannot be the cause.
+    #[cfg(unix)]
+    let unsupported = error.raw_os_error() == Some(1);
+    // CreateHardLinkW reports ERROR_INVALID_FUNCTION or ERROR_NOT_SUPPORTED.
+    #[cfg(windows)]
+    let unsupported = matches!(error.raw_os_error(), Some(1 | 50));
+    #[cfg(not(any(unix, windows)))]
+    let unsupported = false;
+    unsupported
 }

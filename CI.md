@@ -52,6 +52,20 @@ train/deploy prerequisite. The release
 script builds and stages the binary with hardened-runtime signing, strip checks,
 LC_UUID output and checksum sidecars.
 
+## The Windows runner
+
+Native behaviour is verified on a Windows Server runner (MSVC, Git Bash, real
+NTFS and ACLs, no network), where every suite runs with
+`ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0` so a missing runtime fails instead of
+skipping. What that runner does not have is a local Worker runtime: no Node
+dependencies, so no `wrangler` and no bundled `workerd`. The module unit suite
+therefore names every test that starts one, one `--skip` per test in
+`scripts/ci-tests.sh`, with the missing runtime as the reason, and those tests
+keep running on Linux. Those exclusions are not scale exclusions: they apply
+to the script's `full` mode too, because the runtime stays absent there. A test
+that only returns early on Windows does not count as verified: it either
+asserts there or it is listed as an exclusion.
+
 ## Measurements
 
 Historical figures below are actual GitHub run durations, not estimates from a

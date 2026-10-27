@@ -7,6 +7,16 @@
 //! paths are the exception and stage-only starvation is the worse
 //! failure for a backup product — both mappings are visible in
 //! backup.status, never silent).
+//!
+//! Each sample carries the provider that produced it, so `backup.status`
+//! can show which OS source answered and which OS has none. The probe
+//! code is split from the sample code so tests can inject a probe's
+//! outcome and assert the reported value and source without depending on
+//! the machine the tests run on.
+//!
+//! The crate forbids unsafe code. Windows power is the one OS call that needs
+//! raw Win32 (GetSystemPowerStatus), so `engram_core::windows_power` wraps it
+//! and this module only reads the answer.
 
 use std::path::Path;
 #[cfg(unix)]
@@ -18,11 +28,78 @@ use std::time::Duration;
 #[cfg(unix)]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The power provider this OS has, or `None` where it has none. The name is
+/// reported in `backup.status` whatever the outcome of a probe.
+pub const POWER_SOURCE: Option<&str> = if cfg!(target_os = "macos") {
+    Some("pmset")
+} else if cfg!(target_os = "linux") {
+    Some("power_supply_class")
+} else if cfg!(windows) {
+    Some("GetSystemPowerStatus")
+} else {
+    None
+};
+
+/// The network-cost provider this OS has, or `None` where it has none.
+/// NetworkManager only exists on Linux; macOS has no command that reports the
+/// signal and Windows has no probe at all.
+pub const NETWORK_COST_SOURCE: Option<&str> = if cfg!(target_os = "linux") {
+    Some("networkmanager")
+} else {
+    None
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Power {
     Ac,
     Battery,
     Unknown,
+}
+
+impl Power {
+    /// The wire value reported in `backup.status`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Power::Ac => "ac",
+            Power::Battery => "battery",
+            Power::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Network {
+    Unmetered,
+    Metered,
+    Unknown,
+}
+
+impl Network {
+    /// The wire value reported in `backup.status`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Network::Unmetered => "unmetered",
+            Network::Metered => "metered",
+            Network::Unknown => "unknown",
+        }
+    }
+}
+
+/// One signal value and the provider that produced it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sourced<T> {
+    pub value: T,
+    /// The OS provider that was attempted; `None` where the OS has none, and
+    /// then `value` is always Unknown.
+    pub source: Option<&'static str>,
+}
+
+/// Scheduler inputs derived from one power and one network class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerFlags {
+    pub on_ac: bool,
+    pub network_metered: bool,
+    pub metered_upload_optin: bool,
 }
 
 /// Run `command` and return its stdout, or `None` if it fails to start, exits
@@ -60,31 +137,43 @@ fn probe_output(command: &mut std::process::Command, timeout: Duration) -> Optio
 
 /// Sample power state. macOS: `pmset -g batt` ("AC Power" / "Battery
 /// Power" in the first line). Linux: the kernel's power-supply class.
+/// Windows: GetSystemPowerStatus.
 pub fn sample_power() -> Power {
     #[cfg(target_os = "macos")]
     {
-        // An empty environment: pmset needs none, and a child must not
-        // inherit the credentials the daemon handed this process (see
-        // tests/it/launch_nonce_source_scan.rs).
-        let stdout = probe_output(
-            std::process::Command::new("/usr/bin/pmset")
-                .env_clear()
-                .args(["-g", "batt"]),
-            PROBE_TIMEOUT,
-        );
-        match stdout {
-            Some(stdout) => parse_pmset(&String::from_utf8_lossy(&stdout)),
-            None => Power::Unknown,
-        }
+        power_from_pmset(
+            probe_pmset()
+                .map(|stdout| String::from_utf8_lossy(&stdout).into_owned())
+                .as_deref(),
+        )
     }
     #[cfg(target_os = "linux")]
     {
         power_from_supply_class(Path::new("/sys/class/power_supply"))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        power_from_acl_inestatus(get_system_acl_inestatus())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         Power::Unknown
     }
+}
+
+/// macOS only: run `pmset -g batt` and return its stdout.
+///
+/// The child gets an empty environment: pmset needs none, and a child must not
+/// inherit the credentials the daemon handed this process (see
+/// tests/it/launch_nonce_source_scan.rs).
+#[cfg(target_os = "macos")]
+fn probe_pmset() -> Option<Vec<u8>> {
+    probe_output(
+        std::process::Command::new("/usr/bin/pmset")
+            .env_clear()
+            .args(["-g", "batt"]),
+        PROBE_TIMEOUT,
+    )
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -97,7 +186,6 @@ fn parse_pmset(text: &str) -> Power {
         Power::Unknown
     }
 }
-
 /// Read power state from a Linux `/sys/class/power_supply` tree.
 ///
 /// Supplies are recognised by their `type`, not their name: adapters are
@@ -144,53 +232,6 @@ fn power_from_supply_class(root: &Path) -> Power {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Network {
-    Unmetered,
-    Metered,
-    Unknown,
-}
-
-/// Sample network class.
-///
-/// Linux: NetworkManager's global `Metered` property, read over the system bus
-/// with `busctl`. It is NetworkManager's own verdict for the primary
-/// connection, including its guesses (a phone hotspot is "guess-yes"), and it
-/// is the signal desktop Linux exposes for exactly this decision.
-///
-/// macOS has no command that reports it: the signal lives on
-/// `NWPathMonitor` (`isExpensive`/`isConstrained`), which needs a
-/// Network.framework binding, so macOS reports Unknown until one exists. Any
-/// host without NetworkManager reports Unknown too.
-pub fn sample_network() -> Network {
-    #[cfg(target_os = "linux")]
-    {
-        // An empty environment, as for every child: see sample_power. busctl
-        // finds the system bus at its fixed path without one.
-        let stdout = probe_output(
-            std::process::Command::new("/usr/bin/busctl")
-                .env_clear()
-                .args([
-                    "--system",
-                    "get-property",
-                    "org.freedesktop.NetworkManager",
-                    "/org/freedesktop/NetworkManager",
-                    "org.freedesktop.NetworkManager",
-                    "Metered",
-                ]),
-            PROBE_TIMEOUT,
-        );
-        match stdout {
-            Some(stdout) => parse_nm_metered(&String::from_utf8_lossy(&stdout)),
-            None => Network::Unknown,
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Network::Unknown
-    }
-}
-
 /// Parse `busctl get-property` output for NetworkManager's `Metered`
 /// (`NMMetered`: 0 unknown, 1 yes, 2 no, 3 guess-yes, 4 guess-no), printed as
 /// `u <value>`.
@@ -207,15 +248,128 @@ fn parse_nm_metered(text: &str) -> Network {
     }
 }
 
+/// Linux only: run `busctl` for NetworkManager's global `Metered` property and
+/// return its stdout. The child gets an empty environment, as for every child
+/// (see `probe_pmset`); busctl finds the system bus at its fixed path without
+/// one.
+#[cfg(target_os = "linux")]
+fn probe_nm_metered() -> Option<Vec<u8>> {
+    probe_output(
+        std::process::Command::new("/usr/bin/busctl")
+            .env_clear()
+            .args([
+                "--system",
+                "get-property",
+                "org.freedesktop.NetworkManager",
+                "/org/freedesktop/NetworkManager",
+                "org.freedesktop.NetworkManager",
+                "Metered",
+            ]),
+        PROBE_TIMEOUT,
+    )
+}
+
+/// Turn one `busctl` outcome into a network class. A probe that could not run,
+/// failed, or printed something unrecognised is Unknown, never Unmetered.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn network_cost_from_busctl(stdout: Option<&[u8]>) -> Network {
+    match stdout {
+        Some(stdout) => parse_nm_metered(&String::from_utf8_lossy(stdout)),
+        None => Network::Unknown,
+    }
+}
+
+/// Classify one macOS `pmset -g batt` outcome, with no probe of its own so a
+/// test can inject the outcome. `None` is a probe that failed or timed out.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn power_from_pmset(stdout: Option<&str>) -> Power {
+    match stdout {
+        Some(text) => parse_pmset(text),
+        None => Power::Unknown,
+    }
+}
+
+/// The `ACLineStatus` value `GetSystemPowerStatus` reports for "on AC power";
+/// the header's `AC_LINE_ONLINE`.
+const AC_LINE_ONLINE: u8 = 1;
+/// The `ACLineStatus` value for "on battery"; the header's `AC_LINE_BATTERY`.
+const AC_LINE_BATTERY: u8 = 0;
+
+/// Classify one Windows `ACLineStatus` outcome. `None` is a failed
+/// GetSystemPowerStatus call. 1 is AC and 0 is battery; everything else,
+/// including the API's own 255 for "unknown", is Unknown.
+///
+/// This is a plain function on every host so the table test can inject each
+/// outcome; on Windows `get_system_acl_inestatus` reads the value and calls it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn power_from_acl_inestatus(acl_line_status: Option<u8>) -> Power {
+    match acl_line_status {
+        Some(AC_LINE_ONLINE) => Power::Ac,
+        Some(AC_LINE_BATTERY) => Power::Battery,
+        _ => Power::Unknown,
+    }
+}
+
+/// Sample network class and say which provider answered.
+///
+/// Linux: NetworkManager's global `Metered` property, read over the system bus
+/// with `busctl`. It is NetworkManager's own verdict for the primary
+/// connection, including its guesses (a phone hotspot is "guess-yes"), and it
+/// is the signal desktop Linux exposes for exactly this decision.
+///
+/// macOS has no command that reports it: the signal lives on
+/// `NWPathMonitor` (`isExpensive`/`isConstrained`), which needs a
+/// Network.framework binding, so macOS reports Unknown until one exists.
+/// Windows has no local probe either. Those two OSes, and any host without
+/// NetworkManager, report Unknown from no provider at all.
+pub fn sample_network_cost() -> Sourced<Network> {
+    let Some(source) = NETWORK_COST_SOURCE else {
+        return Sourced {
+            value: Network::Unknown,
+            source: None,
+        };
+    };
+    #[cfg(target_os = "linux")]
+    let value = network_cost_from_busctl(probe_nm_metered().as_deref());
+    // NetworkManager is the only provider there is, so on every other OS no
+    // probe exists and the sample is Unknown.
+    #[cfg(not(target_os = "linux"))]
+    let value = Network::Unknown;
+    Sourced {
+        value,
+        source: Some(source),
+    }
+}
+
+/// Sample power state and say which provider answered.
+pub fn sample_power_status() -> Sourced<Power> {
+    match POWER_SOURCE {
+        None => Sourced {
+            value: Power::Unknown,
+            source: None,
+        },
+        Some(source) => Sourced {
+            value: sample_power(),
+            source: Some(source),
+        },
+    }
+}
+
 /// Map samples into scheduler inputs (the Unknown policies above).
-pub fn to_scheduler_flags(
-    power: Power,
-    network: Network,
-    metered_optin: bool,
-) -> (bool, bool, bool) {
-    let on_ac = !matches!(power, Power::Battery);
-    let metered = matches!(network, Network::Metered);
-    (on_ac, metered, metered_optin)
+pub fn to_scheduler_flags(power: Power, network: Network, metered_optin: bool) -> SchedulerFlags {
+    SchedulerFlags {
+        on_ac: !matches!(power, Power::Battery),
+        network_metered: matches!(network, Network::Metered),
+        metered_upload_optin: metered_optin,
+    }
+}
+
+/// Read Windows `ACLineStatus` for the power table through the wrapper in
+/// `engram_core::windows_power`, because this crate forbids unsafe code.
+/// `None` means the call failed, which the classifier treats as Unknown.
+#[cfg(windows)]
+fn get_system_acl_inestatus() -> Option<u8> {
+    engram_core::windows_power::acl_line_status()
 }
 
 #[cfg(test)]
@@ -225,23 +379,42 @@ mod tests {
     #[test]
     fn unknown_policies() {
         // Unknown power → AC (never starve backups).
-        assert!(to_scheduler_flags(Power::Unknown, Network::Unknown, false).0);
+        assert!(to_scheduler_flags(Power::Unknown, Network::Unknown, false).on_ac);
         // Battery is respected.
-        assert!(!to_scheduler_flags(Power::Battery, Network::Unknown, false).0);
+        assert!(!to_scheduler_flags(Power::Battery, Network::Unknown, false).on_ac);
         // Unknown network → unmetered.
-        assert!(!to_scheduler_flags(Power::Ac, Network::Unknown, false).1);
-        assert!(!to_scheduler_flags(Power::Ac, Network::Unmetered, false).1);
+        assert!(!to_scheduler_flags(Power::Ac, Network::Unknown, false).network_metered);
+        assert!(!to_scheduler_flags(Power::Ac, Network::Unmetered, false).network_metered);
         assert_eq!(
             to_scheduler_flags(Power::Ac, Network::Metered, true),
-            (true, true, true)
+            SchedulerFlags {
+                on_ac: true,
+                network_metered: true,
+                metered_upload_optin: true,
+            }
         );
+    }
+
+    /// An unknown network class must never turn a stage-only run into an
+    /// upload: the scheduler input stays unmetered whatever the opt-in says.
+    #[test]
+    fn unknown_network_stays_unmetered() {
+        for optin in [false, true] {
+            for power in [Power::Ac, Power::Battery, Power::Unknown] {
+                assert!(
+                    !to_scheduler_flags(power, Network::Unknown, optin).network_metered,
+                    "{power:?} with an unknown network class must stay unmetered"
+                );
+            }
+        }
     }
 
     #[test]
     fn sampling_never_panics() {
         // Whatever the host, sampling returns a value.
         let _ = sample_power();
-        let _ = sample_network();
+        let _ = sample_network_cost();
+        let _ = sample_power_status();
     }
 
     #[test]
@@ -277,6 +450,13 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         for (name, files) in supplies {
+            // Linux names a USB-C supply with a ':'; Windows cannot hold that
+            // character in a file name. Classification ignores names anyway.
+            let name = if cfg!(windows) {
+                name.replace(':', "_")
+            } else {
+                name.to_string()
+            };
             let dir = root.join(name);
             std::fs::create_dir_all(&dir).unwrap();
             for (file, value) in *files {
@@ -372,5 +552,166 @@ mod tests {
     #[test]
     fn pmset_still_reports_a_power_source_with_an_empty_environment() {
         assert_ne!(sample_power(), Power::Unknown);
+    }
+    /// Drive `sample_network_cost`'s classifier as the Linux provider does:
+    /// one `busctl` outcome in, one reported value out.
+    fn network_cost_from_busctl_outcome(stdout: &str) -> Network {
+        parse_nm_metered(stdout)
+    }
+
+    /// The (value, source) pair for one network-cost outcome, with the source
+    /// named as `backup.status` names it: the provider or `none`.
+    fn network_cost_pair(
+        probe: Option<&str>,
+        source: Option<&'static str>,
+    ) -> (Network, &'static str) {
+        let value = match probe {
+            Some(stdout) => network_cost_from_busctl_outcome(stdout),
+            None => Network::Unknown,
+        };
+        (value, source.unwrap_or("none"))
+    }
+
+    /// A power sample's reported value and source, as `backup.status` prints
+    /// them.
+    fn power_reported(sample: Sourced<Power>) -> (Power, &'static str) {
+        (sample.value, sample.source.unwrap_or("none"))
+    }
+
+    // The provider table from SCHEMAS.stage2.md, one row per OS. Each case
+    // injects one probe outcome and asserts the value and source pair that row
+    // names, so nothing here depends on the runner's hardware.
+
+    /// macOS: `pmset`, which reports a power source or, when it fails, times
+    /// out or prints something unparsable, Unknown from `pmset`.
+    #[test]
+    fn macos_pmset_outcomes_map_to_power_and_source() {
+        let cases: [(Option<&str>, Power); 5] = [
+            (
+                Some("Now drawing from 'AC Power'\n -InternalBattery-0"),
+                Power::Ac,
+            ),
+            (Some("Now drawing from 'Battery Power'\n"), Power::Battery),
+            // Ran, but printed nothing this parser understands.
+            (Some("no batteries"), Power::Unknown),
+            (Some(""), Power::Unknown),
+            // Failed to start or timed out: no output at all.
+            (None, Power::Unknown),
+        ];
+        for (stdout, expected) in cases {
+            let sample = Sourced {
+                value: power_from_pmset(stdout),
+                source: Some("pmset"),
+            };
+            assert_eq!(
+                power_reported(sample),
+                (expected, "pmset"),
+                "pmset {stdout:?}"
+            );
+        }
+    }
+
+    /// Linux: the kernel's `power_supply` class. An unreadable or empty tree is
+    /// Unknown; an online external supply is AC and a present battery is
+    /// Battery. The source is `power_supply_class` whatever the outcome.
+    #[test]
+    fn linux_power_supply_outcomes_map_to_power_and_source() {
+        // One fixture directory per supply: its name, then its files.
+        type Supplies<'a> = &'a [(&'a str, &'a [(&'a str, &'a str)])];
+        let cases: [(Supplies, Power); 4] = [
+            (&[], Power::Unknown),
+            (
+                &[("ADP0", &[("type", "Mains"), ("online", "1")])],
+                Power::Ac,
+            ),
+            (
+                &[("BAT0", &[("type", "Battery"), ("present", "1")])],
+                Power::Battery,
+            ),
+            (
+                &[
+                    ("ADP0", &[("type", "Mains"), ("online", "0")]),
+                    ("BAT0", &[("type", "Battery"), ("present", "1")]),
+                ],
+                Power::Battery,
+            ),
+        ];
+        for (supplies, expected) in cases {
+            let root = supply_tree(supplies);
+            let sample = Sourced {
+                value: power_from_supply_class(&root),
+                source: Some("power_supply_class"),
+            };
+            assert_eq!(
+                power_reported(sample),
+                (expected, "power_supply_class"),
+                "{supplies:?}"
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        // An unreadable tree: the path does not exist.
+        assert_eq!(
+            power_reported(Sourced {
+                value: power_from_supply_class(Path::new("/nonexistent/power_supply")),
+                source: Some("power_supply_class"),
+            }),
+            (Power::Unknown, "power_supply_class")
+        );
+    }
+
+    /// Windows: `GetSystemPowerStatus`. ACLineStatus 1 is AC, 0 is battery,
+    /// and 255 or an API failure is unknown. Other values are not an answer
+    /// either. The source is reported whatever the outcome.
+    #[test]
+    fn windows_acl_inestatus_outcomes_map_to_power_and_source() {
+        let cases: [(Option<u8>, Power); 5] = [
+            (Some(1), Power::Ac),
+            (Some(0), Power::Battery),
+            (Some(255), Power::Unknown),
+            // Not a value the API defines, so nothing can be concluded.
+            (Some(2), Power::Unknown),
+            // GetSystemPowerStatus returned 0.
+            (None, Power::Unknown),
+        ];
+        for (acl_line_status, expected) in cases {
+            let sample = Sourced {
+                value: power_from_acl_inestatus(acl_line_status),
+                source: Some("GetSystemPowerStatus"),
+            };
+            assert_eq!(
+                power_reported(sample),
+                (expected, "GetSystemPowerStatus"),
+                "ACLineStatus {acl_line_status:?}"
+            );
+        }
+    }
+
+    /// Linux: NetworkManager's `Metered` over `busctl`. A failed or malformed
+    /// probe is Unknown, never Unmetered.
+    #[test]
+    fn linux_network_cost_outcomes_map_to_value_and_source() {
+        let cases: [(Option<&str>, Network); 7] = [
+            (Some("u 1\n"), Network::Metered),
+            (Some("u 3\n"), Network::Metered),
+            (Some("u 2\n"), Network::Unmetered),
+            (Some("u 4\n"), Network::Unmetered),
+            (Some("u 0\n"), Network::Unknown),
+            (Some("s \"yes\"\n"), Network::Unknown),
+            (None, Network::Unknown),
+        ];
+        for (stdout, expected) in cases {
+            assert_eq!(
+                network_cost_pair(stdout, Some("networkmanager")),
+                (expected, "networkmanager"),
+                "busctl {stdout:?}"
+            );
+        }
+    }
+
+    /// macOS and Windows have no network-cost provider: the pair is `none`
+    /// with `unknown`, and Unknown stays treated as unmetered below.
+    #[test]
+    fn windows_and_macos_network_cost_has_no_provider() {
+        assert_eq!(network_cost_pair(None, None), (Network::Unknown, "none"));
     }
 }

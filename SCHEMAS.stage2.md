@@ -23,6 +23,18 @@ are validated before confirmation, and a refusal never enters the operation.
 they do not replace operator presence. Callers must allow **at least 300 s**
 for a gated call (the confirmation exchange alone may take 290 s).
 
+Presence is macOS-only today, but the locked daemon advertises
+`operator.confirm` on every system. On Windows its provider reports no
+presence, so every gated method below refuses before it enters the operation
+with `operator_presence_unavailable`. On Linux it refuses the same way,
+because polkit agents may show only a fixed message and a person must
+see what they approve. Both refusals carry `detail.daemonCode` with a reason
+such as `no_presence`. These operations stay refused on both systems until the
+daemon ships a presence provider there. An older daemon that does not
+advertise `operator.confirm` refuses with `operator_confirm_failed` and
+`detail.daemonCode` `unsupported_control_frame`. Every branch refuses before
+the operation is entered.
+
 Gated methods: `engram.purge`, `engram.unenroll`, `engram.retention_set`,
 `engram.quota_set`, `engram.enroll`, `engram.recover`,
 `engram.recovery_confirm`, `engram.revoke`, `engram.enroll_approve`,
@@ -45,6 +57,83 @@ in-flight request: retries, resumed purges, recovery-code redisplays and
 idempotent sets ask again. No approval is cached. Long or unsafe summaries
 are refused with `invalid_request`, never truncated. Caller-provided values
 are quoted and control, invisible and non-ASCII characters are escaped.
+
+## Restore refusals
+
+### `target_in_use`
+
+Another program holds a restore target open in a way that forbids deleting
+or renaming it (a Windows sharing conflict). The error carries `detail.path`,
+the target that is in use, and means that target is unchanged. Close what
+holds it open and call the method again; there is no automatic retry and no
+resume.
+
+- `restore.run` installs entries one after another, each committed before the
+  next starts. The refused entry's live target is unchanged, entries committed
+  earlier in the same call stay committed and are listed in the message, and
+  later entries are not installed. Before the reply, the prepared temporary
+  trees of every entry that had not begun installing are removed, so a retry
+  is a fresh `restore.run` that prepares again (use `paths` to name only the
+  entries still to restore). If a sharing conflict appears during the swap
+  itself, the entry is first rolled back to its original; if that rollback
+  fails, the reply is `restore_failed` instead and boot recovery finishes it.
+  A permission failure (access denied) keeps its existing error code unless
+  probing the target again finds it held open.
+- `restore.unit` never installs into a live target itself; the owners import
+  from a private handoff tree. It returns `target_in_use` only when the
+  handoff tree left by an earlier attempt of the same run cannot be removed
+  because an owner still holds it open; `detail.path` names that tree.
+  Nothing has been materialized or imported by the refused call, and owners
+  that already imported in earlier attempts keep their import and are listed
+  in the message. A handoff tree that cannot be removed after an owner's
+  import returns `cleanup_failed`, as before.
+
+## What capture does not record
+
+Capture does not record every kind of file metadata on any OS:
+
+- Access-control lists, owner and group, extended attributes and extended ACLs
+  are not captured, and alternate data streams are not captured on any OS: a
+  Windows file carrying a zone marker or a class id is stored as its unnamed
+  stream only. Neither loss is detected per item or reported by name.
+- Windows records no executable bit: a captured file is `0o444` when it is
+  read-only and `0o644` otherwise, and a restored file is only as writable as
+  its recorded owner-write bit says.
+
+## Private data on Windows
+
+Engram's data directory, its per-run `staging`, `restore`, `restore-backups`
+and `restore-unconsented` directories, the target-local restore scratch
+directories, the keystore, exports, `records/`, the session read cache and
+the `restore.unit` handoff tree are created owner-only: owned by the current
+user with a protected DACL that grants only that user. At startup engram
+reapplies that DACL to each of them that an older version left wider and
+logs each changed path. It never follows a symlink, junction or mount point
+and never descends into restored payload or moved-aside originals. An entry
+it cannot repair makes keystore load refuse, so `backup.status` and health
+report it in `keystoreError` with the path and the remedy.
+
+Windows gaps of restore:
+
+- Moved-aside originals (the undo tree, `restore-backups` and
+  `restore-unconsented`) keep their own DACL, so they stay readable by exactly
+  the principals that could read them before the restore.
+- A symlink item is restored as a placeholder file and reported, never as a
+  real link.
+- An entry holding a name Windows cannot hold (an alternate data stream, a
+  reserved device name, a trailing dot or space, or one of `<>:"|?*`) cannot
+  be restored on Windows, and there is no per-item exclusion: restore the other
+  entries with the `paths` filter. Capture of such a name on Windows is skipped
+  and reported as unrepresentable, never read under a normalized name.
+- A restore whose prepared parent and live target share no volume identity (a
+  UNC path, an SMB share, a mapped network drive or a `subst` drive) is
+  refused, because same-volume cannot be proven there.
+- Capture treats every reparse point as a link. Files that are reparse points
+  for another reason, such as OneDrive or other cloud-storage placeholders,
+  are skipped and never followed or read; the capture report does not list
+  them.
+- Windows restores under paths longer than about 248 characters fail until
+  the shared library supports long paths.
 
 ## Session lifecycle
 
@@ -155,6 +244,32 @@ header hash, eight zero bytes, and the terminal sequence as a big-endian u64.
 A regression or continuation past a retired root returns
 `root_equivocation`.
 
+
+## `backup.status` signals
+
+`backup.status` reports `signals`, the scheduler's most recent power and
+network sample. It is `null` before the first sample, which happens on the
+scheduler's first tick; otherwise it is:
+
+```json
+{ "sampledAt": <unix seconds>,
+  "power": { "value": "ac" | "battery" | "unknown", "source": "<provider>" },
+  "networkCost": { "value": "unmetered" | "metered" | "unknown", "source": "<provider>" } }
+```
+
+The status call reads the stored sample and never probes; a probe can block
+for its whole timeout, and a status read must not wait on one.
+
+| OS | `power.source` | `networkCost.source` |
+| --- | --- | --- |
+| macOS | `pmset` (unknown when it fails, times out or is unparsable) | `none` |
+| Linux | `power_supply_class` (unknown when unreadable or empty) | `networkmanager` (unknown when busctl fails, or `Metered` is 0 or malformed) |
+| Windows | `GetSystemPowerStatus` (unknown on `ACLineStatus` 255 or an API failure) | `none` |
+
+`source` names the provider the OS attempted, whatever the outcome; `none`
+appears only where the OS has no provider, and then `value` is always
+`unknown`. An unknown network class is still treated as unmetered for
+uploading, so a missing answer never stops a scheduled upload on its own.
 
 ## Agent-sync internal service
 

@@ -184,6 +184,7 @@ pub fn export_generation(
     let digest = sha256(&manifest_wire);
     let record = format!("{}  {}\n", hex(&digest), manifest_name);
     write_new_file(&dir.join(MANIFEST_SHA256_RECORD), record.as_bytes())?;
+    confirm_export_directory(dir)?;
 
     unfinished.0 = None;
     Ok(ExportResult {
@@ -350,29 +351,29 @@ fn create_private_directory(dir: &Path) -> Result<(), ExportError> {
     if let Some(parent) = dir.parent() {
         engram_core::private_fs::create_dir_all(parent).map_err(|error| io(parent, error))?;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder.create(dir).map_err(|error| io(dir, error))?;
+    // Owner-only from creation: 0700 on Unix, a protected owner-only DACL on
+    // Windows. An existing destination is refused, never reused.
+    engram_core::private_fs::create_dir(dir).map_err(|error| io(dir, error))?;
+    Ok(())
+}
+
+/// Persist the export's names before reporting success. An unconfirmed
+/// barrier fails the export, whose guard then removes the directory.
+fn confirm_export_directory(dir: &Path) -> Result<(), ExportError> {
+    engram_core::durability::directory_barrier(dir).map_err(|error| io(dir, error))?;
+    if let Some(parent) = dir.parent() {
+        engram_core::durability::directory_barrier(parent).map_err(|error| io(parent, error))?;
     }
-    #[cfg(not(unix))]
-    fs::create_dir(dir).map_err(|error| io(dir, error))?;
     Ok(())
 }
 
 fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|error| io(path, error))?;
+    let mut file = engram_core::private_fs::open_options()
+        .create_new(true)
+        .open(path)
+        .map_err(|error| io(path, error))?;
     file.write_all(bytes).map_err(|error| io(path, error))?;
-    file.sync_all().map_err(|error| io(path, error))
+    engram_core::durability::flush_writer(&file).map_err(|error| io(path, error))
 }
 
 struct UnfinishedExport<'a>(Option<&'a Path>);
@@ -436,6 +437,38 @@ mod permission_tests {
     }
 }
 
+// Windows-only: an export is private through its protected owner-only DACL,
+// the counterpart of the Unix modes checked above.
+#[cfg(all(test, windows))]
+mod windows_permission_tests {
+    use super::*;
+    use crate::private_windows::windowstests::{grant_users_read_inherited, unique_dir};
+
+    #[test]
+    fn exported_secret_is_owner_only_from_creation_under_a_readable_parent() {
+        let base = unique_dir("export");
+        grant_users_read_inherited(&base);
+        let dir = base.join("parent/export");
+        create_private_directory(&dir).unwrap();
+        let path = dir.join("secret");
+        write_new_file(&path, b"secret").unwrap();
+        for path in [&base.join("parent"), &dir, &path] {
+            cortexkit_lease::verify_private(path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        }
+        assert!(
+            matches!(
+                create_private_directory(&dir),
+                Err(ExportError::DirectoryExists(_))
+            ),
+            "an existing destination is never reused"
+        );
+        confirm_export_directory(&dir).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"secret");
+        fs::remove_dir_all(base).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod transport_tests {
     use super::*;
@@ -459,6 +492,7 @@ mod transport_tests {
         .unwrap();
         let state = crate::EngramState {
             operator: Default::default(),
+            signals: Default::default(),
             store: Some(store),
             keystore: Some(keystore::KeystoreFile::new(&path)),
             connection_file_path: path.join("connection.json"),

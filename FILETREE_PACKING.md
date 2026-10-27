@@ -22,7 +22,7 @@ A pack is a sealed object holding the concatenated plaintext of its members, Zst
 
 **Ownership.** A pack belongs to one entry. All its members are that entry's files, sealed by one capture. Reuse is scoped so this stays true (below).
 
-**Hot and cold packs.** A member whose file was modified within the capture cadence (24 hours) goes into a hot pack; the others go into cold packs. Actively appended files (broca's live sessions) are then rewritten into packs with each other and die together, instead of leaving one dead member in each cold pack every capture.
+**Hot and cold packs.** A member whose file was modified within the capture cadence (24 hours; captures run daily and no event triggers one, so this is a time window, not a change detector) goes into a hot pack; the others go into cold packs. Actively appended files (broca's live sessions) are then rewritten into packs with each other and die together, instead of leaving one dead member in each cold pack every capture.
 
 ### Manifest
 

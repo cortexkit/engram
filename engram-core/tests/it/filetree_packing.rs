@@ -265,6 +265,8 @@ fn assert_restores(
         .iter()
         .find(|entry| entry.entry_id == entry_id)
         .unwrap_or_else(|| panic!("{entry_id} is not in the manifest"));
+    assert!(entry.items.iter().all(|item| !item.path.contains('\\')));
+    assert!(expected.keys().all(|path| !path.contains('\\')));
     let dest = tempdir("restored");
     let restored = materialize_selected(std::slice::from_ref(entry), None, &device.source, &dest)
         .unwrap_or_else(|error| panic!("restore of {entry_id} failed: {error:?}"));
@@ -274,8 +276,11 @@ fn assert_restores(
         "{entry_id}: restored paths"
     );
     for (path, content) in expected {
+        let restored_path = path
+            .split('/')
+            .fold(dest.clone(), |parent, component| parent.join(component));
         assert!(
-            fs::read(dest.join(path)).unwrap() == *content,
+            fs::read(restored_path).unwrap() == *content,
             "{entry_id}: {path} is not byte-exact"
         );
     }
@@ -291,12 +296,15 @@ fn tree_contents(root: &Path) -> BTreeMap<String, Vec<u8>> {
             if path.is_dir() {
                 stack.push(path);
             } else {
+                // The expected keys are protocol spellings, independent of the
+                // production encoder and the host's native path separators.
                 let rel = path
                     .strip_prefix(root)
                     .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .to_string();
+                    .components()
+                    .map(|component| component.as_os_str().to_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join("/");
                 out.insert(rel, fs::read(&path).unwrap());
             }
         }

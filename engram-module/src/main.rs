@@ -808,8 +808,13 @@ fn write_catalog(data_dir: &Path) -> std::io::Result<()> {
         Err(error) => return Err(error),
     }
 
+    // The shared replace writes and flushes an owner-only temporary file,
+    // renames it over the catalog and confirms the directory. Any error, even
+    // after the rename, leaves the catalog reported as not written.
     static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let (temporary_path, mut temporary_file) = loop {
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
         let sequence = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = format!(
             ".{}.{}.{}.tmp",
@@ -817,34 +822,95 @@ fn write_catalog(data_dir: &Path) -> std::io::Result<()> {
             std::process::id(),
             sequence
         );
-        let path = data_dir.join(name);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        match engram_core::durability::replace(&data_dir.join(name), &catalog_path, |file| {
+            file.write_all(ENGRAM_CATALOG_JSON)
+        }) {
+            // Another writer holds that temporary name; it was left untouched.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 16 => {
+                continue
+            }
+            result => return result,
         }
-        match options.open(&path) {
-            Ok(file) => break (path, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
+    }
+}
 
-    let write_result = temporary_file
-        .write_all(ENGRAM_CATALOG_JSON)
-        .and_then(|()| temporary_file.sync_all());
-    drop(temporary_file);
-    if let Err(error) = write_result {
-        let _ = std::fs::remove_file(&temporary_path);
-        return Err(error);
+/// Test seam: runs before each `restore.run` entry install with the entry ID
+/// and its live target, so a test can change the target between entries.
+#[cfg(test)]
+type RestoreEntryHook = Box<dyn FnMut(&str, &Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static RESTORE_BEFORE_ENTRY_INSTALL: std::cell::RefCell<Option<RestoreEntryHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The `target_in_use` refusal: another program holds the named restore target
+/// open in a way that forbids deleting or renaming it (a Windows sharing
+/// conflict), and nothing in that target was changed. `already_done` says what
+/// earlier steps of the same call completed and keep. The message travels as
+/// JSON so `send_route_error` can lift the path into `detail.path`.
+fn target_in_use_refusal(path: &Path, already_done: &str) -> (String, String) {
+    let message = format!(
+        "{} is in use by another program and was not changed; close what holds it open and \
+         run the restore again. {already_done}",
+        path.display()
+    );
+    (
+        "target_in_use".into(),
+        json!({ "message": message, "path": path.display().to_string() }).to_string(),
+    )
+}
+
+/// Whether an I/O error is a Windows sharing violation (ERROR_SHARING_VIOLATION):
+/// another open handle forbids the requested access. Other platforms have no
+/// mandatory sharing modes.
+fn is_sharing_violation(error: &std::io::Error) -> bool {
+    cfg!(windows) && error.raw_os_error() == Some(32)
+}
+
+/// Map one entry's install failure in `restore.run` to its wire error.
+/// `committed` lists the entries of this run that committed before it.
+fn restore_install_refusal(
+    entry_id: &str,
+    error: engram_core::restore::RestoreError,
+    committed: &[String],
+) -> (String, String) {
+    match error {
+        engram_core::restore::RestoreError::JournalWrite(error) => (
+            "restore_journal_failed".to_string(),
+            format!("install {entry_id}: {error}"),
+        ),
+        engram_core::restore::RestoreError::PlanChanged {
+            entry_id,
+            consequences,
+        } => (
+            "restore_plan_changed".to_string(),
+            format!(
+                "restore target changed after consent for {entry_id}; refusing before installation: {}",
+                consequences
+                    .iter()
+                    .map(|change| format!("{}:{:?}", change.path, change.action))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ),
+        engram_core::restore::RestoreError::TargetInUse { path, .. } => target_in_use_refusal(
+            &path,
+            &if committed.is_empty() {
+                format!("No entry of this restore was committed; {entry_id} and later entries were not installed.")
+            } else {
+                format!(
+                    "Entries already committed by this restore stay committed: {}; {entry_id} and later entries were not installed.",
+                    committed.join(", ")
+                )
+            },
+        ),
+        other => (
+            "restore_failed".to_string(),
+            format!("install {entry_id}: {other:?}"),
+        ),
     }
-    if let Err(error) = std::fs::rename(&temporary_path, &catalog_path) {
-        let _ = std::fs::remove_file(&temporary_path);
-        return Err(error);
-    }
-    std::fs::File::open(data_dir)?.sync_all()
 }
 
 fn initialize_catalog(data_dir: &Path) -> Option<String> {
@@ -2694,6 +2760,10 @@ const MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS: u32 = 3;
 /// outside every catalog root.
 struct EngramState {
     operator: operator_confirm::Connection,
+    /// The scheduler's most recent power and network-cost sample, reported by
+    /// `backup.status`. Shared so a status read never probes: the sample is
+    /// taken once per scheduler tick, and a probe can block for its timeout.
+    signals: Arc<SignalsSnapshot>,
     store: Option<engram_store::EngramStore>,
     keystore: Option<keystore::KeystoreFile>,
     connection_file_path: PathBuf,
@@ -2782,6 +2852,7 @@ impl Default for EngramState {
     fn default() -> Self {
         Self {
             operator: Default::default(),
+            signals: Default::default(),
             store: None,
             keystore: None,
             connection_file_path: PathBuf::new(),
@@ -5434,6 +5505,11 @@ impl EngramState {
         // after the literal above, which is at serde_json's macro recursion
         // limit.
         status["refusedTableExclusions"] = refused_table_exclusions_json(latest_row.as_ref());
+        // The scheduler's last power and network-cost sample, with the
+        // provider that produced each value. Reported from memory: a probe
+        // here can block for its whole timeout, so status never samples. Null
+        // until the scheduler's first tick.
+        status["signals"] = self.signals.status_json();
         status
     }
 
@@ -7487,6 +7563,9 @@ impl EngramState {
                 )
             },
         )?;
+        // Removing the keystore ends with the shared directory barrier on the
+        // data directory, which also persists the staging and read-cache
+        // removals above. A failed or unconfirmed barrier reports no success.
         kf.remove()
             .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
 
@@ -18088,6 +18167,16 @@ impl EngramState {
             // while recovery repairs an interrupted swap. The core invokes this
             // handoff only after final revalidation and immediately before the
             // Installing record, so every earlier refusal removes prepared plaintext.
+            // On any refusal, the entries that never reached the handoff (the
+            // refused entry when it was refused before Installing, and every
+            // later entry) keep their armed scratch guards, which remove their
+            // prepared temp trees when this call returns, before the reply.
+            #[cfg(test)]
+            RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook(&entry.entry_id, &run.targets[&entry.entry_id]);
+                }
+            });
             let outcome = run
                 .install_entry_with_handoff(
                     &entry.entry_id,
@@ -18095,34 +18184,13 @@ impl EngramState {
                     &mut journal,
                     || {
                         work_cleanup.disarm();
-                        if let Some(cleanup) = scratch_cleanup.get_mut(&entry.entry_id) { cleanup.disarm(); }
+                        if let Some(cleanup) = scratch_cleanup.get_mut(&entry.entry_id) {
+                            cleanup.disarm();
+                        }
                     },
                     &|_| Ok(()),
                 )
-                .map_err(|e| match e {
-                    engram_core::restore::RestoreError::JournalWrite(error) => (
-                        "restore_journal_failed".to_string(),
-                        format!("install {}: {error}", entry.entry_id),
-                    ),
-                    engram_core::restore::RestoreError::PlanChanged {
-                        entry_id,
-                        consequences,
-                    } => (
-                        "restore_plan_changed".to_string(),
-                        format!(
-                            "restore target changed after consent for {entry_id}; refusing before installation: {}",
-                            consequences
-                                .iter()
-                                .map(|change| format!("{}:{:?}", change.path, change.action))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                    ),
-                    other => (
-                        "restore_failed".to_string(),
-                        format!("install {}: {other:?}", entry.entry_id),
-                    ),
-                })?;
+                .map_err(|error| restore_install_refusal(&entry.entry_id, error, &installed))?;
             if let Some(retained) = outcome.retained_unconsented_data {
                 retained_unconsented_data.push(json!({
                     "entry": retained.entry_id,
@@ -18373,6 +18441,67 @@ fn remove_retired_claim_cache(data_dir: &Path) -> Result<(), ModuleError> {
     Ok(())
 }
 
+/// Startup repair of engram's private data. Each narrowed path is reported.
+/// On Unix a directory that can't be narrowed (another owner, a read-only
+/// mount) loses one layer of defence while the files inside stay 0600, so it
+/// only warns. On Windows an entry repair cannot make owner-only makes keystore
+/// load refuse, naming the path and remedy, so status reports it as
+/// `keystoreError` instead of serving secrets from that directory.
+fn repair_private_data(
+    store: Option<&engram_store::EngramStore>,
+    keystore: &mut keystore::KeystoreFile,
+) {
+    let data_dir = keystore.data_dir();
+    let scratch_roots = store
+        .map(|store| journal_scratch_roots(store, &data_dir))
+        .unwrap_or_default();
+    match private_data::repair_inventory(&data_dir, &scratch_roots) {
+        Ok(repair) => {
+            if !repair.changed.is_empty() {
+                eprintln!(
+                    "engram: boot restricted private data to its owner: {}",
+                    repair
+                        .changed
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            for item in &repair.unrepairable {
+                eprintln!("engram: boot could not make private data owner-only: {item}");
+            }
+            keystore.refuse_unrepaired_private_data(repair.unrepairable);
+        }
+        Err(error) => eprintln!("engram: boot could not restrict data directories: {error}"),
+    }
+}
+
+/// The target-local scratch roots the restore journal records. They sit beside
+/// restore targets rather than in the data directory, so startup repair can
+/// only find them through the journal. Rows whose location fails validation
+/// are skipped: repair must not act on a path the journal cannot vouch for.
+fn journal_scratch_roots(store: &engram_store::EngramStore, data_dir: &Path) -> Vec<PathBuf> {
+    let Ok(summaries) = store.restore_run_summaries() else {
+        return Vec::new();
+    };
+    let mut roots = std::collections::BTreeSet::new();
+    for summary in summaries {
+        let Ok(rows) = store.restore_rows(summary.restore_id) else {
+            continue;
+        };
+        let legacy = data_dir.join("restore").join(hex16(&summary.restore_id));
+        for row in rows {
+            if let Ok(root) = restore_row_work_dir(&row, &legacy) {
+                if root != legacy {
+                    roots.insert(root);
+                }
+            }
+        }
+    }
+    roots.into_iter().collect()
+}
+
 async fn module_loop<R>(
     read_half: &mut R,
     writer: mpsc::Sender<Frame>,
@@ -18413,8 +18542,13 @@ where
     let catalog_write_error = keystore
         .as_ref()
         .and_then(|keystore| initialize_catalog(&keystore.data_dir()));
+    let mut keystore = keystore;
+    if let Some(keystore) = keystore.as_mut() {
+        repair_private_data(store.as_ref(), keystore);
+    }
     let state = Arc::new(EngramState {
         operator: operator_confirm::Connection::new(&ack.subc_ops),
+        signals: Default::default(),
         store,
         keystore,
         catalog_write_error,
@@ -18440,23 +18574,6 @@ where
         consecutive_stale_dedup_self_heals: Default::default(),
         readiness_refusal: Default::default(),
     });
-    if let Some(keystore) = &state.keystore {
-        // A data directory that can't be narrowed (another owner, a read-only
-        // mount) loses one layer of defence; the files inside are still created
-        // 0600, so this warns rather than refusing to start.
-        match private_data::tighten_directories(&keystore.data_dir()) {
-            Ok(tightened) if !tightened.is_empty() => eprintln!(
-                "engram: boot restricted data directories to 0700: {}",
-                tightened
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Ok(_) => {}
-            Err(error) => eprintln!("engram: boot could not restrict data directories: {error}"),
-        }
-    }
     state.refresh_health_cache();
 
     // The guard is claimed before the frame loop reads its first request, so
@@ -19125,6 +19242,62 @@ fn staged_backlog_count(state: &EngramState) -> Option<u64> {
     }
 }
 
+/// The scheduler's most recent signal sample, as `backup.status` reports it.
+///
+/// Probes can block for their whole timeout, so a status read must never run
+/// one: it reports whatever the scheduler last sampled, and null until the
+/// first sample exists.
+#[derive(Debug, Default)]
+struct SignalsSnapshot {
+    last: std::sync::Mutex<Option<SignalsSample>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SignalsSample {
+    sampled_at_unix: u64,
+    power: signals::Sourced<signals::Power>,
+    network_cost: signals::Sourced<signals::Network>,
+}
+
+impl SignalsSnapshot {
+    /// Keep this tick's sample as the most recent one. A poisoned lock only
+    /// means an earlier reader panicked; the sample itself is a plain value,
+    /// so it is still worth reporting.
+    fn record(
+        &self,
+        sampled_at_unix: u64,
+        power: signals::Sourced<signals::Power>,
+        network_cost: signals::Sourced<signals::Network>,
+    ) {
+        let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        *last = Some(SignalsSample {
+            sampled_at_unix,
+            power,
+            network_cost,
+        });
+    }
+
+    /// `backup.status.signals`: null before the first sample, otherwise the
+    /// sample with each value beside the provider that produced it.
+    fn status_json(&self) -> serde_json::Value {
+        let last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(sample) = *last else {
+            return serde_json::Value::Null;
+        };
+        json!({
+            "sampledAt": sample.sampled_at_unix,
+            "power": {
+                "value": sample.power.value.as_str(),
+                "source": sample.power.source.unwrap_or("none"),
+            },
+            "networkCost": {
+                "value": sample.network_cost.value.as_str(),
+                "source": sample.network_cost.source.unwrap_or("none"),
+            },
+        })
+    }
+}
+
 async fn scheduler_loop(state: Arc<EngramState>) {
     scheduler_loop_with_params(state, json!({})).await;
 }
@@ -19174,16 +19347,17 @@ async fn scheduler_loop_with_params(state: Arc<EngramState>, scheduler_params: s
                     }
                     Some(Ok(None)) | None => false,
                 };
-                let (on_ac, network_metered, metered_upload_optin) = signals::to_scheduler_flags(
-                    signals::sample_power(),
-                    signals::sample_network(),
-                    metered_optin,
-                );
+                // Sample each signal once: the scheduler inputs and the
+                // status's last sample then describe the same moment.
+                let power = signals::sample_power_status();
+                let network_cost = signals::sample_network_cost();
+                let flags = signals::to_scheduler_flags(power.value, network_cost.value, metered_optin);
+                state.signals.record(now_unix, power, network_cost);
                 let inputs = engram_core::scheduler::SchedulerInputs {
                     now_ms: now_unix.saturating_mul(1000),
-                    on_ac,
-                    network_metered,
-                    metered_upload_optin,
+                    on_ac: flags.on_ac,
+                    network_metered: flags.network_metered,
+                    metered_upload_optin: flags.metered_upload_optin,
                     last_full_capture_ms: last_full_unix.saturating_mul(1000),
                     last_any_capture_ms: last_full_unix.saturating_mul(1000),
                     event_trigger_pending: false,
@@ -20084,6 +20258,12 @@ async fn send_route_error(
             error["stream"] = offset["stream"].clone();
         }
     }
+    if code == "target_in_use" {
+        if let Ok(refusal) = serde_json::from_str::<serde_json::Value>(message) {
+            error["message"] = refusal["message"].clone();
+            error["detail"] = json!({ "path": refusal["path"].clone() });
+        }
+    }
     let (ty, body) = reply::body(FrameType::Error, &error)?;
     let frame = Frame::build_with_version(
         ver,
@@ -20449,6 +20629,14 @@ fn install_health_refresh(
 
 #[cfg(test)]
 mod test_support;
+
+// The Windows-only half of `private_data` lives in its own file so that its
+// test fixtures, which start Windows helper programs, read as a test module to
+// the source scan that checks every shipped child process clears its
+// environment. The file's own code is gated the same way its parent is.
+#[cfg(windows)]
+#[path = "private_data/windows.rs"]
+pub(crate) mod private_windows;
 
 #[cfg(test)]
 mod health_detail_tests;
@@ -21790,7 +21978,10 @@ mod tests {
                 warning
             );
         }
-        std::fs::remove_dir_all(path).unwrap();
+        // Windows refuses to delete the store database while `state` holds it
+        // open, so there only the store's own files stay; every other file the
+        // probe could read still disappears.
+        remove_all_but_open_store(&path);
         // The probe still serves the cached measurement after files disappear.
         let (status, _, metrics) = state.health_report();
         assert_eq!(status, HealthStatus::Degraded);
@@ -21798,6 +21989,26 @@ mod tests {
             metrics["lastJournal"]["plaintextBytes"],
             json!(threshold + 1)
         );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    fn remove_all_but_open_store(path: &std::path::Path) {
+        if cfg!(not(windows)) {
+            return std::fs::remove_dir_all(path).unwrap();
+        }
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy().starts_with("store.db") {
+                continue;
+            }
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                std::fs::remove_dir_all(entry.path()).unwrap();
+            } else {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -24775,6 +24986,135 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    /// `backup.status.signals` is null until the scheduler has sampled once.
+    #[test]
+    fn backup_status_reports_no_signals_before_the_first_sample() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state) = fleet_backup_test_fixture();
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["signals"],
+            serde_json::Value::Null,
+            "a status read before the first scheduler tick must report null: {status}"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// After a sample, `backup.status.signals` reports that sample's time,
+    /// value and source. The cases are the provider table's rows plus a failed
+    /// Linux probe, injected through the same recording call the scheduler
+    /// tick uses, so the assertion never depends on the host.
+    #[test]
+    fn backup_status_reports_the_last_sampled_signal_pair() {
+        use signals::{Network, Power, Sourced};
+
+        let cases: [(&str, Sourced<Power>, Sourced<Network>, serde_json::Value); 4] = [
+            // macOS: pmset for power, no network-cost provider.
+            (
+                "macos",
+                Sourced {
+                    value: Power::Battery,
+                    source: Some("pmset"),
+                },
+                Sourced {
+                    value: Network::Unknown,
+                    source: None,
+                },
+                json!({
+                    "power": {"value": "battery", "source": "pmset"},
+                    "networkCost": {"value": "unknown", "source": "none"},
+                }),
+            ),
+            // Linux: the power-supply class and NetworkManager.
+            (
+                "linux",
+                Sourced {
+                    value: Power::Ac,
+                    source: Some("power_supply_class"),
+                },
+                Sourced {
+                    value: Network::Metered,
+                    source: Some("networkmanager"),
+                },
+                json!({
+                    "power": {"value": "ac", "source": "power_supply_class"},
+                    "networkCost": {"value": "metered", "source": "networkmanager"},
+                }),
+            ),
+            // Windows: GetSystemPowerStatus, and no network-cost provider.
+            (
+                "windows",
+                Sourced {
+                    value: Power::Ac,
+                    source: Some("GetSystemPowerStatus"),
+                },
+                Sourced {
+                    value: Network::Unknown,
+                    source: None,
+                },
+                json!({
+                    "power": {"value": "ac", "source": "GetSystemPowerStatus"},
+                    "networkCost": {"value": "unknown", "source": "none"},
+                }),
+            ),
+            // A failing Linux probe still names the provider it attempted.
+            (
+                "linux probe failure",
+                Sourced {
+                    value: Power::Unknown,
+                    source: Some("power_supply_class"),
+                },
+                Sourced {
+                    value: Network::Unknown,
+                    source: Some("networkmanager"),
+                },
+                json!({
+                    "power": {"value": "unknown", "source": "power_supply_class"},
+                    "networkCost": {"value": "unknown", "source": "networkmanager"},
+                }),
+            ),
+        ];
+
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state) = fleet_backup_test_fixture();
+        for (name, power, network_cost, expected) in cases {
+            state.signals.record(1_800_000_000, power, network_cost);
+            let status = state.status(&json!({}));
+            assert_eq!(
+                status["signals"]["sampledAt"],
+                json!(1_800_000_000u64),
+                "{name}"
+            );
+            assert_eq!(status["signals"]["power"], expected["power"], "{name}");
+            assert_eq!(
+                status["signals"]["networkCost"], expected["networkCost"],
+                "{name}"
+            );
+        }
+        // The newest sample replaces the previous one rather than accumulating.
+        state.signals.record(
+            1_800_000_300,
+            Sourced {
+                value: Power::Battery,
+                source: Some("power_supply_class"),
+            },
+            Sourced {
+                value: Network::Unmetered,
+                source: Some("networkmanager"),
+            },
+        );
+        let status = state.status(&json!({}));
+        assert_eq!(status["signals"]["sampledAt"], json!(1_800_000_300u64));
+        assert_eq!(status["signals"]["power"]["value"], json!("battery"));
+        assert_eq!(
+            status["signals"]["networkCost"]["value"],
+            json!("unmetered")
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     fn backup_verification_fixture() -> (std::path::PathBuf, EngramState, u64, u64) {
         let (path, state, source, descriptor) = backup_test_fixture();
         let captured = state
@@ -25463,8 +25803,11 @@ mod tests {
             .unpublished_generation(None)
             .unwrap()
             .unwrap();
-        let target_root = data_home.join("restore-target");
-
+        // This test is about entry ID shapes, not path length: a short target
+        // root keeps the longest derived scratch path well under Windows'
+        // MAX_PATH. `windows_restore_under_a_path_longer_than_max_path_succeeds`
+        // owns the long-path case.
+        let target_root = short_test_dir("ids");
         let result = state
             .restore_run(&json!({
                 "generation": generation.device_seq,
@@ -25492,6 +25835,295 @@ mod tests {
             );
         }
 
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+        let _ = std::fs::remove_dir_all(target_root);
+    }
+
+    /// A fresh directory with a short name directly in the temp directory.
+    fn short_test_dir(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "eg-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    // Windows-only: MAX_PATH applies to Win32 calls made without the \\?\
+    // prefix; Unix path limits are far beyond this depth.
+    #[cfg(windows)]
+    #[test]
+    fn windows_restore_under_a_path_longer_than_max_path_succeeds() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "deep-mod", "deep/entry", 0x5d);
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap()
+            .device_seq;
+        let mut target_root = data_home.join("long-target");
+        while target_root.as_os_str().len() < 240 {
+            target_root.push("abcdefghijklmnopqrstuvwxyz0123456789");
+        }
+        std::fs::create_dir_all(&target_root).unwrap();
+        let installed = target_root.join("deep_entry").join("data.bin");
+        assert!(installed.as_os_str().len() > 260);
+
+        state
+            .restore_run(&json!({
+                "generation": generation,
+                "targetRoot": target_root,
+                "captureOnly": true,
+            }))
+            .expect("a restore under a long path must succeed");
+        assert_eq!(std::fs::read(&installed).unwrap(), vec![0x5d; 96_000]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[tokio::test]
+    async fn target_in_use_route_error_names_the_target_in_detail_path() {
+        let (writer, mut outgoing) = mpsc::channel::<Frame>(2);
+        let path = std::path::Path::new("restore-target").join("configs_tree");
+        let (code, message) = target_in_use_refusal(
+            &path,
+            "Entries already committed by this restore stay committed: a/one.",
+        );
+        send_route_error(&writer, PROTOCOL_VERSION, 7, 3, 90, &code, &message)
+            .await
+            .unwrap();
+        let frame = outgoing.recv().await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(error["code"], "target_in_use");
+        assert_eq!(error["detail"]["path"], path.display().to_string());
+        let text = error["message"].as_str().unwrap();
+        assert!(
+            text.contains(&path.display().to_string()) && text.contains("a/one"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn restore_run_maps_target_in_use_and_lists_entries_already_committed() {
+        let path = std::path::Path::new("restore-target").join("b_two");
+        let (code, message) = restore_install_refusal(
+            "b/two",
+            engram_core::restore::RestoreError::TargetInUse {
+                path: path.clone(),
+                source: std::io::Error::other("held open"),
+            },
+            &["a/one".to_string()],
+        );
+        assert_eq!(code, "target_in_use");
+        let body: serde_json::Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(body["path"], path.display().to_string());
+        let text = body["message"].as_str().unwrap();
+        assert!(text.contains("a/one") && text.contains("b/two"), "{text}");
+        let (code, message) = restore_install_refusal(
+            "b/two",
+            engram_core::restore::RestoreError::TargetInUse {
+                path,
+                source: std::io::Error::other("held open"),
+            },
+            &[],
+        );
+        assert_eq!(code, "target_in_use");
+        assert!(message.contains("No entry of this restore was committed"));
+        let (code, _) = restore_install_refusal(
+            "b/two",
+            engram_core::restore::RestoreError::ValidationFailed("other".into()),
+            &[],
+        );
+        assert_eq!(code, "restore_failed");
+    }
+
+    // Windows-only: a handle opened without FILE_SHARE_DELETE blocks renaming
+    // its directory only on Windows; other platforms have no sharing modes.
+    #[cfg(windows)]
+    #[test]
+    fn windows_held_target_refuses_target_in_use_after_earlier_entries_commit() {
+        use cortexkit_lease::test_support::read_acl;
+        use std::os::windows::fs::OpenOptionsExt;
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let entries = [
+            ("a-mod", "a/one", 0x11u8),
+            ("b-mod", "b/two", 0x22),
+            ("c-mod", "c/three", 0x33),
+        ];
+        for (module_id, entry_id, byte) in entries {
+            write_fleet_module(&data_home, module_id, entry_id, byte);
+        }
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap()
+            .device_seq;
+        let target_root = data_home.join("restore-target");
+        let key = |entry_id: &str| engram_core::restore::restore_entry_key(entry_id).unwrap();
+        let target = |entry_id: &str| target_root.join(key(entry_id));
+        for (_, entry_id, _) in entries {
+            std::fs::create_dir_all(target(entry_id)).unwrap();
+            std::fs::write(
+                target(entry_id).join("data.bin"),
+                format!("live {entry_id}"),
+            )
+            .unwrap();
+            // An original readable by Users must keep exactly that DACL
+            // when it is retained as the pre-restore copy.
+            private_windows::windowstests::grant_users_read(&target(entry_id).join("data.bin"));
+        }
+        let original_acls =
+            entries.map(|(_, entry_id, _)| read_acl(&target(entry_id).join("data.bin")));
+
+        // Hold the second entry's file open without FILE_SHARE_DELETE once
+        // the first entry has committed.
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let held = std::rc::Rc::new(std::cell::RefCell::new(None::<std::fs::File>));
+        let (hook_seen, hook_held) = (seen.clone(), held.clone());
+        RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |entry_id: &str, live: &Path| {
+                hook_seen.borrow_mut().push(entry_id.to_string());
+                if hook_seen.borrow().len() == 2 {
+                    *hook_held.borrow_mut() = Some(
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .share_mode(0x1 | 0x2)
+                            .open(live.join("data.bin"))
+                            .unwrap(),
+                    );
+                }
+            }));
+        });
+        let error = state
+            .restore_run(&json!({
+                "generation": generation,
+                "targetRoot": target_root,
+                "overwrite": true,
+                "captureOnly": true,
+            }))
+            .expect_err("a held entry target must refuse the install");
+        RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| *hook.borrow_mut() = None);
+        let order = seen.borrow().clone();
+        assert_eq!(order.len(), 2, "the third entry never starts: {order:?}");
+        let (first, second) = (order[0].as_str(), order[1].as_str());
+        let third = entries
+            .iter()
+            .map(|(_, entry_id, _)| *entry_id)
+            .find(|entry_id| !order.iter().any(|seen| seen == entry_id))
+            .unwrap();
+
+        assert_eq!(error.0, "target_in_use", "{}", error.1);
+        let body: serde_json::Value = serde_json::from_str(&error.1).unwrap();
+        assert_eq!(body["path"], target(second).display().to_string());
+        assert!(
+            body["message"].as_str().unwrap().contains(first),
+            "the committed entry is listed: {body}"
+        );
+        let snapshot = |entry_id: &str| {
+            entries
+                .iter()
+                .find(|(_, id, _)| *id == entry_id)
+                .map(|(_, _, byte)| vec![*byte; 96_000])
+                .unwrap()
+        };
+        assert_eq!(
+            std::fs::read(target(first).join("data.bin")).unwrap(),
+            snapshot(first),
+            "the earlier entry stays committed"
+        );
+        for entry_id in [second, third] {
+            assert_eq!(
+                std::fs::read(target(entry_id).join("data.bin")).unwrap(),
+                format!("live {entry_id}").into_bytes(),
+                "{entry_id} is unchanged"
+            );
+        }
+        let leftovers = std::fs::read_dir(&target_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                [second, third].iter().any(|entry_id| {
+                    name.starts_with(&format!(".{}.engram-restore-", key(entry_id)))
+                })
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            leftovers.is_empty(),
+            "prepared temp trees must be removed before the reply: {leftovers:?}"
+        );
+
+        // The committed entry's retained original keeps its own DACL, and
+        // startup repair does not rewrite it.
+        let data_dir = state.keystore.as_ref().unwrap().data_dir();
+        let store_backups = std::fs::read_dir(data_dir.join("restore-backups"))
+            .into_iter()
+            .flatten()
+            .map(|run| run.unwrap().path());
+        // A copy on another volume stays in the target-local scratch fallback.
+        let scratch_backups = std::fs::read_dir(&target_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("restore-backups"));
+        let retained = store_backups
+            .chain(scratch_backups)
+            .map(|dir| dir.join(key(first)).join("data.bin"))
+            .find(|path| path.exists())
+            .expect("the first entry's original is retained");
+        assert_eq!(
+            std::fs::read(&retained).unwrap(),
+            format!("live {first}").into_bytes()
+        );
+        let first_index = entries.iter().position(|(_, id, _)| *id == first).unwrap();
+        assert_eq!(read_acl(&retained), original_acls[first_index]);
+        let repair = private_data::repair_inventory(&data_dir, &[]).unwrap();
+        assert!(repair.unrepairable.is_empty(), "{:?}", repair.unrepairable);
+        assert_eq!(read_acl(&retained), original_acls[first_index]);
+        // The installed replacement inherits from its destination instead of
+        // keeping the private staging DACL.
+        assert!(!read_acl(&target(first).join("data.bin")).protected);
+
+        drop(held.borrow_mut().take());
+        let result = state
+            .restore_run(&json!({
+                "generation": generation,
+                "targetRoot": target_root,
+                "overwrite": true,
+                "captureOnly": true,
+                "paths": [second, third],
+            }))
+            .unwrap();
+        let mut restored = result["restored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        restored.sort();
+        let mut expected = vec![second.to_string(), third.to_string()];
+        expected.sort();
+        assert_eq!(restored, expected);
+        for entry_id in [second, third] {
+            assert_eq!(
+                std::fs::read(target(entry_id).join("data.bin")).unwrap(),
+                snapshot(entry_id)
+            );
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
     }
@@ -27138,6 +27770,186 @@ mod tests {
         let (_, state) = ceremony_test_state_at(data_home.join("engram"));
         state.enroll(&json!({"localOnly": true})).unwrap();
         (data_home, state)
+    }
+
+    /// The sixteen methods SCHEMAS.stage2.md lists as presence-gated. A test
+    /// below holds this list equal to the one the dispatch actually gates.
+    const GATED_METHOD_NAMES: [&str; 16] = [
+        "engram.purge",
+        "engram.unenroll",
+        "engram.retention_set",
+        "engram.quota_set",
+        "engram.enroll",
+        "engram.recover",
+        "engram.recovery_confirm",
+        "engram.revoke",
+        "engram.enroll_approve",
+        "engram.enroll_complete",
+        "engram.export_generation",
+        "engram.generation_retirement_backfill",
+        "restore.run",
+        "restore.unit",
+        "session.force_take",
+        "session.park_repair",
+    ];
+
+    /// Drive `handle_management_request` up to the presence gate, so the test
+    /// sees exactly the decision the gate makes. An empty `subc_ops` is the
+    /// daemon that does not advertise `operator.confirm`, the branch an older
+    /// daemon takes.
+    async fn presence_refusal(
+        state: &Arc<EngramState>,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> (String, String) {
+        let request = Frame::build_with_version(
+            PROTOCOL_VERSION,
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            3,
+            0,
+            1,
+            serde_json::to_vec(&json!({"method": method, "params": params})).unwrap(),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel::<Frame>(1);
+        handle_management_request(request, &tx, state)
+            .await
+            .unwrap();
+        let response = rx.try_recv().expect("a refusal reply on the route");
+        assert_eq!(response.header.ty, FrameType::Error, "{method}");
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        (
+            body["code"].as_str().unwrap().to_owned(),
+            body["detail"]["daemonCode"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    }
+
+    /// Every gated method routed through one table: the arguments it needs,
+    /// and whether `approval::prepare` refuses it as unconfigured before it
+    /// asks for presence. Validation runs first, so a request missing its
+    /// confirmation phrase would never reach the gate. Recovery, retention,
+    /// export, unenroll and the approveBlob half of enroll completion need
+    /// cloud settings or a purged account that this fixture does not carry;
+    /// their refusal comes from that check, and the integration suite drives
+    /// their presence branch against a real daemon.
+    fn gated_method_cases() -> Vec<(&'static str, serde_json::Value, bool)> {
+        let code = engram_core::wrapper::generate_code(&[7; 16]);
+        vec![
+            (
+                "engram.purge",
+                json!({"confirmPhrase": "delete my cloud backups permanently"}),
+                true,
+            ),
+            (
+                "engram.unenroll",
+                json!({"confirmPhrase": "delete my local engram enrollment"}),
+                true,
+            ),
+            (
+                "engram.retention_set",
+                json!({"keepGenerations": 3, "keepDays": 7}),
+                true,
+            ),
+            ("engram.quota_set", json!({"quotaBytes": 4096}), true),
+            ("engram.enroll", json!({"localOnly": true}), false),
+            (
+                "engram.recover",
+                json!({"accountId": "11".repeat(16), "recoveryCode": code.as_str()}),
+                true,
+            ),
+            (
+                "engram.recovery_confirm",
+                json!({"code": code.as_str()}),
+                false,
+            ),
+            (
+                "engram.revoke",
+                json!({"confirm": true, "devicePseudonym": "22".repeat(16)}),
+                false,
+            ),
+            (
+                "engram.enroll_approve",
+                json!({"confirm": true, "challengeId": engram_core::jwt::b64url_encode(&[3; 32])}),
+                false,
+            ),
+            (
+                "engram.enroll_complete",
+                json!({"challengeBlob": "AA", "approveBlob": "AA"}),
+                true,
+            ),
+            (
+                "engram.export_generation",
+                json!({"generationSeq": 1, "dir": "/nonexistent/export"}),
+                true,
+            ),
+            (
+                "engram.generation_retirement_backfill",
+                json!({
+                    "deviceSeq": 9,
+                    "pubId": "33".repeat(16),
+                    "commitHash": "44".repeat(32),
+                    "evidence": "independent ledger",
+                    "confirm": "BACKFILL RETIRED GENERATION EVIDENCE",
+                }),
+                false,
+            ),
+            (
+                "restore.run",
+                json!({"generation": 1, "paths": ["magic-context/store"], "overwrite": true}),
+                false,
+            ),
+            (
+                "restore.unit",
+                json!({"generation": 1, "kind": "session", "id": "test"}),
+                true,
+            ),
+            (
+                "session.force_take",
+                json!({"sessionRef": "55".repeat(16), "confirm": true}),
+                false,
+            ),
+            (
+                "session.park_repair",
+                json!({"sessionRef": "55".repeat(16), "abandon": true}),
+                false,
+            ),
+        ]
+    }
+
+    /// A daemon that does not advertise `operator.confirm` refuses every gated
+    /// method with `operator_confirm_failed` and
+    /// `detail.daemonCode: unsupported_control_frame`, before the operation
+    /// runs, and leaves the store as it found it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unsupported_presence_refuses_every_gated_method_before_the_operation() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let state = Arc::new(state);
+        let cases = gated_method_cases();
+        let names = cases.iter().map(|(name, _, _)| *name).collect::<Vec<_>>();
+        assert_eq!(
+            names, GATED_METHOD_NAMES,
+            "the table must cover every gated method"
+        );
+        for (method, params, needs_setup) in cases {
+            let (code, daemon_code) = presence_refusal(&state, method, &params).await;
+            if needs_setup {
+                // Validation refuses it first, so nothing is entered either
+                // way; the assertion only has to show that the gate was not
+                // reported for a request this fixture cannot fully form.
+                assert_ne!(code, "operator_confirm_failed", "{method}: {daemon_code}");
+                continue;
+            }
+            assert_eq!(code, "operator_confirm_failed", "{method}: {daemon_code}");
+            assert_eq!(daemon_code, "unsupported_control_frame", "{method}");
+        }
+        assert_eq!(state.status(&json!({}))["enrolled"], json!(true));
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
     }
 
     fn register_test_roots(state: &EngramState, roots: Vec<PathBuf>) {
@@ -31518,6 +32330,7 @@ mod tests {
             path,
             EngramState {
                 operator: Default::default(),
+                signals: Default::default(),
                 store: Some(store),
                 keystore: Some(keystore),
                 connection_file_path,
@@ -34675,6 +35488,9 @@ mod tests {
                 store.get_lease_state([2; 16]).unwrap().unwrap().state,
                 engram_store::LeaseState::Active
             );
+            // Every store handle must close before Windows lets the files go.
+            drop(fresh);
+            drop(old_scope);
             drop(state);
             std::fs::remove_dir_all(path).unwrap();
         }
@@ -34974,6 +35790,7 @@ mod tests {
         assert!(state.enrollment().unwrap().genesis_recovery_confirmed);
         assert_eq!(state.enroll(&params).unwrap_err().0, "already_enrolled");
 
+        drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
 
@@ -40908,6 +41725,7 @@ mod tests {
             "requestBlob": requested["requestBlob"],
         }));
         assert_eq!(legacy_shape.unwrap_err().0, "not_enrolled");
+        drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
 
@@ -41030,6 +41848,7 @@ mod tests {
         assert!(state.enrollment().unwrap().genesis_recovery_confirmed);
         assert_eq!(state.enroll(&params).unwrap_err().0, "already_enrolled");
 
+        drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
 

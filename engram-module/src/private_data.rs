@@ -1,10 +1,85 @@
 //! Upgrade the permission boundaries of data written by older engram versions.
 use std::path::{Path, PathBuf};
 
+/// What startup repair changed, and what it could not make owner-only.
+#[derive(Debug, Default)]
+pub struct Repair {
+    /// Locations whose permissions repair narrowed, sorted.
+    pub changed: Vec<PathBuf>,
+    /// Locations left readable beyond their owner. Each item names the path,
+    /// the reason and the remedy.
+    pub unrepairable: Vec<String>,
+}
+
+/// Narrow the private-data inventory left by older engram versions.
+///
+/// Unix tightens directory modes (see `tighten_directories`); a failure there
+/// is returned as an error and only costs one layer of defence, because every
+/// file inside is created 0600. Windows reapplies owner-only DACLs to the same
+/// containers, to the target-local restore scratch roots named by the restore
+/// journal (`scratch_roots`) and the fallback backup directories inside them,
+/// and to the engram-authored keystore, records, read cache and restore-unit
+/// handoff trees. Windows reports what it cannot repair instead of failing,
+/// so the caller can refuse to serve secrets from that data directory.
+pub fn repair_inventory(data: &Path, scratch_roots: &[PathBuf]) -> std::io::Result<Repair> {
+    #[cfg(windows)]
+    {
+        Ok(windows::repair(data, scratch_roots))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = scratch_roots;
+        Ok(Repair {
+            changed: tighten_directories(data)?,
+            unrepairable: Vec::new(),
+        })
+    }
+}
+
+/// Refuse a keystore file that is not owner-only, is a link or reparse point,
+/// or is not a regular file. The error names the path and the remedy.
+#[cfg(windows)]
+pub fn verify_private_file(path: &Path) -> Result<(), String> {
+    windows::verify_entry(path, windows::Expect::File).map(|_| ())
+}
+
+/// Refuse a private tree unless every entry in it is owner-only and is a
+/// regular file or directory. Reparse points are refused without following.
+#[cfg(windows)]
+pub fn verify_private_tree(root: &Path) -> Result<(), String> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        if windows::verify_entry(&path, windows::Expect::Any)? {
+            for entry in std::fs::read_dir(&path)
+                .map_err(|error| format!("inspect private tree {}: {error}", path.display()))?
+            {
+                stack.push(
+                    entry
+                        .map_err(|error| {
+                            format!("inspect private tree {}: {error}", path.display())
+                        })?
+                        .path(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+mod windows {
+    pub(super) use crate::private_windows::{verify_entry, Expect};
+
+    pub fn repair(data: &std::path::Path, scratch_roots: &[std::path::PathBuf]) -> super::Repair {
+        crate::private_windows::repair(data, scratch_roots)
+    }
+}
+
 /// Restrict the data root, every directory directly inside it, and the per-run
 /// directories inside the staging, restore-work and backup containers. Restored
 /// contents below those keep their own modes. Symlinks are not followed because
 /// their targets may belong to another module.
+#[cfg(not(windows))]
 pub fn tighten_directories(data: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut tightened = Vec::new();
     #[cfg(unix)]

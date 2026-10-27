@@ -71,25 +71,14 @@ impl LocalRecords {
                 std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
             }
             // A unique, owner-only temporary file prevents publishing another
-            // writer's partial copy; sync both the contents and renamed entry.
+            // writer's partial copy. The shared replace flushes it, renames it
+            // and confirms the directory; any error, including an unconfirmed
+            // barrier, refuses the update so no write is reported committed.
             let mut nonce = [0u8; 8];
             getrandom::getrandom(&mut nonce).map_err(|e| std::io::Error::other(e.to_string()))?;
             let temp = path.with_extension(format!("tmp-{}-{}", std::process::id(), hex(&nonce)));
-            let written = (|| {
-                let mut file = engram_core::private_fs::open_options()
-                    .create_new(true)
-                    .open(&temp)?;
-                file.write_all(&serde_json::to_vec(&stored)?)?;
-                file.sync_all()?;
-                std::fs::rename(&temp, &path)
-            })();
-            if written.is_err() {
-                let _ = std::fs::remove_file(&temp);
-            }
-            written?;
-            #[cfg(unix)]
-            std::fs::File::open(dir)?.sync_all()?;
-            Ok(())
+            let body = serde_json::to_vec(&stored)?;
+            engram_core::durability::replace(&temp, &path, |file| file.write_all(&body))
         };
         persist().map_err(|_| refusal("unavailable"))?;
         Ok(result)

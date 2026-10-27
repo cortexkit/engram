@@ -11,6 +11,66 @@ exact_test() {
   cargo test -p "$1" --test "$2" --locked -- --exact "$3" --test-threads=1
 }
 
+# True on the Windows test runner. Git Bash there always sets WINDIR, whatever
+# its uname reports, and no Unix host does.
+is_windows() {
+  [ -n "${WINDIR:-}" ]
+}
+
+# Unit tests that start a local Worker runtime. Each needs the Worker's npm
+# dependencies (`npm ci --prefix engram-worker --ignore-scripts`, which brings
+# wrangler and its bundled workerd) and an account id to start one against.
+# Neither exists on the Windows test runner. Every one of them is named here,
+# rather than matched by module prefix, so an exclusion cannot silently take
+# other tests with it and a new Worker test shows up as a failure until it is
+# listed. They still run on Linux, where the module-unit suite covers every one.
+worker_runtime_skips() {
+  for skip in \
+    agent_sync::daemon_tests::real_daemon_records_create_read_cas_batch_and_lost_reply_worker \
+    cloud::lease_tests::lease_409_is_terminal_even_when_readback_would_match \
+    cloud::lease_tests::lease_adapter_uses_the_mutation_reply_without_redundant_reads \
+    cloud::lease_tests::lease_delayed_read_survives_six_seconds_and_dropped_read_retries \
+    cloud::lease_tests::lease_force_acquire_and_release_response_loss_keep_the_fencing_term \
+    cloud::lease_tests::lease_landed_renew_response_loss_reads_back_without_duplicate \
+    cloud::lease_tests::lease_unlanded_mutation_stops_after_one_resend \
+    cloud::lease_tests::lease_unlanded_renew_request_loss_reads_back_then_resends_once \
+    tests::archive_only_takeover_seeds_account_watermark_when_session_is_unaware_real_worker \
+    tests::delayed_settlement_refreshes_claims_until_real_worker_alarm_completes \
+    tests::door_admit_answers_during_a_scheduler_upload_and_a_later_pass_uploads_it_real_worker \
+    tests::door_admit_racing_a_session_handoff_is_covered_or_refused_real_worker \
+    tests::entorhinal_down_skips_repos_but_module_data_still_publishes \
+    tests::exhausted_upload_is_transient_does_not_halt_and_next_tick_retries \
+    tests::fold_scale_worker::archive_only_1025_folds_close_two_full_fanout_leaves_then_mixed_rollover_real_worker \
+    tests::fold_scale_worker::empty_wal_second_device_fallback_fetches_only_open_slab_and_tails_real_worker \
+    tests::fold_scale_worker::full_open_leaf_and_maximum_input_metadata_and_control_worst_cases_real_worker \
+    tests::fold_scale_worker::near_limit_open_slab_uses_real_sealed_wire_allowance_real_worker \
+    tests::fold_scale_worker::retention_after_cas_crash_keeps_open_records_and_next_fold_downloads_no_slab_real_worker \
+    tests::fold_scale_worker::scaled_449_slab_backlog_stops_at_256_tails_drains_successive_folds_and_handoff_real_worker \
+    tests::fold_scale_worker::scaled_513_slabs_200_folds_and_512_labels_replay_across_handoff_and_takeover_real_worker \
+    tests::fold_scale_worker::session_retention::session_trim_sweep_releases_only_superseded_cloud_roots_real_worker \
+    tests::fold_scale_worker::session_retention::session_trim_takeover_imports_floor_and_finishes_sweep_real_worker \
+    tests::fold_scale_worker::upload_cursor_restart_uploads_only_new_suffix_with_retained_wal_real_worker \
+    tests::manifest_limit_dropped_repo_objects_are_neither_uploaded_nor_claimed \
+    tests::manifest_limit_fallback_publishes_modules_with_consistent_inventory \
+    tests::obsolete_backlog_recaptures_even_when_the_current_head_is_recent \
+    tests::publish_retries_internal_error_in_one_run_without_capture_failure \
+    tests::session_expired_backlog_recovers_on_writer_tick_real_worker \
+    tests::session_expired_claim_before_cas_rebuilds_fresh_wal_once_real_worker \
+    tests::session_expired_fresh_index_before_cas_rebuilds_once_real_worker \
+    tests::session_foreign_holder_loss_stops_recovery_real_worker \
+    tests::session_foreign_union_stops_degraded_and_keeps_local_data_real_worker \
+    tests::session_handoff_covers_records_after_previous_fold_real_worker \
+    tests::session_history_unrepairable_stops_after_bounded_rebuild_and_scheduler_tick_real_worker \
+    tests::session_real_worker_batch_floor_survives_writer_restart_and_retry \
+    tests::session_writer_deferrals_surface_through_admit_and_status_real_worker \
+    tests::uncertain_handoff_tests::required_fold_resolves_uncertain_renewal_real_worker \
+    tests::uncertain_handoff_tests::session_handoff_resolves_uncertain_renewal_real_worker \
+    tests::uncertain_handoff_tests::session_handoff_uncertain_foreign_holder_refuses_real_worker \
+    tests::uncertain_handoff_tests::session_handoff_uncertain_readback_failure_names_state_real_worker; do
+    printf '%s\n' "--skip" "$skip"
+  done
+}
+
 case "$suite" in
   core) cargo test -p engram-core --features test-support --locked ;;
   store) cargo test -p engram-store --locked ;;
@@ -21,9 +81,14 @@ case "$suite" in
     [ "$out" = 'ck-engram 0.1.0' ] || { echo 'version probe contract violated' >&2; exit 1; }
     args=()
     if [ "$mode" = fast ]; then args=(--skip tests::fold_scale_worker::); fi
+    skip_args=()
+    if is_windows; then
+      # One --skip per name: a single argument would be read as one filter.
+      while IFS= read -r skip; do skip_args+=(--skip "$skip"); done < <(worker_runtime_skips)
+    fi
     # The +-expansion keeps an empty array legal under set -u on bash 3.2
     # (macOS), where a bare "${args[@]}" counts as unbound.
-    cargo test -p engram-module --bin ck-engram --locked -- ${args[@]+"${args[@]}"}
+    cargo test -p engram-module --bin ck-engram --locked -- ${args[@]+"${args[@]}"} ${skip_args[@]+"${skip_args[@]}"}
     ;;
   module-it)
     cargo build -p engram-module --locked

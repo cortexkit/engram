@@ -29,7 +29,11 @@ impl ReadCache {
         let _lane = LANE.lock().map_err(|e| e.to_string())?;
         match fs::read(self.path(id)) {
             Ok(bytes) => {
-                fs::File::open(self.path(id))
+                // Updating the time needs write access on Windows
+                // (FILE_WRITE_ATTRIBUTES); a read-only handle is refused.
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(self.path(id))
                     .and_then(|file| {
                         file.set_times(
                             fs::FileTimes::new().set_modified(std::time::SystemTime::now()),
@@ -45,7 +49,9 @@ impl ReadCache {
 
     pub fn put(&self, id: [u8; 16], bytes: &[u8]) -> Result<(), String> {
         let _lane = LANE.lock().map_err(|e| e.to_string())?;
-        fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
+        // Cached ciphertext is engram-private: the directory and each file
+        // are owner-only from creation on every OS.
+        engram_core::private_fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > self.cap {
             return Ok(());
         }
@@ -73,7 +79,7 @@ impl ReadCache {
         }
         let path = self.path(id);
         let pending = path.with_extension("pending");
-        fs::write(&pending, bytes)
+        engram_core::private_fs::write(&pending, bytes)
             .and_then(|_| fs::rename(&pending, &path))
             .map_err(|e| e.to_string())
     }

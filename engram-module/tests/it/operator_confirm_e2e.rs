@@ -63,28 +63,56 @@ struct Snapshot {
     tables: BTreeMap<String, Vec<String>>,
 }
 
-fn snapshot(daemon: &TestDaemon) -> Snapshot {
-    fn walk(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, [u8; 32]>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(root, &path, files);
-            } else if !["store.db", "store.db-wal", "store.db-shm"]
-                .iter()
-                .any(|name| path == root.join("data/cortexkit/engram").join(name))
-            {
-                files.insert(
-                    path.strip_prefix(root).unwrap().to_path_buf(),
-                    *blake3::hash(&std::fs::read(&path).unwrap()).as_bytes(),
-                );
-            }
+/// A file the test fixture writes itself, which a refused request must leave
+/// byte-identical. Everything else under the data home is engram's own output.
+fn is_fixture_file(path: &Path) -> bool {
+    path.starts_with(std::env::temp_dir())
+        && !path.components().any(|part| {
+            matches!(
+                part.as_os_str().to_str(),
+                Some("data" | "records" | "staging" | "restore" | "store.db" | "keystore.json")
+            )
+        })
+}
+
+/// Every file under `dir`, recursively.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            files.push(path);
         }
     }
+    files
+}
+
+fn snapshot(daemon: &TestDaemon) -> Snapshot {
     let mut files = BTreeMap::new();
-    walk(&daemon.temp_dir, &home(daemon), &mut files);
-    let targets = daemon.temp_dir.join("targets");
-    if targets.exists() {
-        walk(&daemon.temp_dir, &targets, &mut files);
+    // Two kinds of file say something here, and only two. Files the fixture
+    // writes itself are compared by digest, so a refused request cannot
+    // rewrite one. Files engram seals or publishes take a fresh nonce on every
+    // write, so their digests differ between two snapshots of the same state
+    // and comparing them would only show that publications happened; those are
+    // compared by name instead, inside the data home and under any restore
+    // target. The store's own files, once open, cannot be read from this
+    // process on Windows while the daemon holds them, and the table rows below
+    // compare that state instead.
+    for root in [home(daemon), daemon.temp_dir.join("targets")] {
+        if !root.is_dir() {
+            continue;
+        }
+        for path in files_under(&root) {
+            let relative = path.strip_prefix(&root).unwrap().to_path_buf();
+            let digest = if is_fixture_file(&path) {
+                *blake3::hash(&std::fs::read(&path).unwrap()).as_bytes()
+            } else {
+                [0u8; 32]
+            };
+            files.insert(relative, digest);
+        }
     }
     let db = rusqlite::Connection::open_with_flags(
         home(daemon).join("store.db"),
@@ -313,6 +341,14 @@ async fn transfer_params(stream: &mut TcpStream, route: Route) -> Value {
     json!({"challengeBlob":engram_core::jwt::b64url_encode(&challenge),"approveBlob":engram_core::jwt::b64url_encode(&approve)})
 }
 
+/// Whether `text` shows `path` as the prompt prints it: as a JSON string
+/// literal, so a Windows separator is doubled, and the verbatim `\\?\` form is
+/// doubled twice.
+fn shows_path(text: &str, path: &Value) -> bool {
+    let quoted = serde_json::to_string(path.as_str().unwrap()).unwrap();
+    text.contains(&quoted)
+}
+
 async fn decline_preserves_state(method: &str, kind: Setup) {
     let script = format!("{}decline\n", "approve\n".repeat(kind.approvals()));
     let (daemon, _module, mut stream, route) = fixture(&script, None).await;
@@ -361,22 +397,25 @@ async fn decline_preserves_state(method: &str, kind: Setup) {
             "recovery codes must not enter presence prompts"
         );
     }
+    // Paths reach the prompt through `quoted`, which writes a JSON string
+    // literal: Windows `\` separators arrive doubled, and a path over the
+    // Windows path limit keeps its `\\?\` prefix.
     match method {
         "restore.run" => {
             assert!(text.contains("magic-context/store"));
-            assert!(text.contains(params["targetRoot"].as_str().unwrap()));
+            assert!(shows_path(text, &params["targetRoot"]));
             assert!(text.contains("backup=none"));
         }
         "restore.unit" => {
             assert!(text.contains("session"));
-            assert!(text.contains(params["projectRoot"].as_str().unwrap()));
+            assert!(shows_path(text, &params["projectRoot"]));
         }
         "engram.retention_set" => {
             assert!(text.contains("3 generations"));
             assert!(text.contains("7 days"));
         }
         "engram.quota_set" => assert!(text.contains("4096 bytes")),
-        "engram.export_generation" => assert!(text.contains(params["dir"].as_str().unwrap())),
+        "engram.export_generation" => assert!(shows_path(text, &params["dir"])),
         _ => {}
     }
 }

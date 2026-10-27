@@ -811,8 +811,33 @@ fn execute_with_caller(
         .join("restore-unit")
         .join(crate::hex_bytes(&run_id));
     if temp_root.exists() {
-        fs::remove_dir_all(&temp_root)
-            .map_err(|error| ("materialization_failed".into(), error.to_string()))?;
+        fs::remove_dir_all(&temp_root).map_err(|error| {
+            // An owner may still hold files of an earlier attempt's handoff
+            // tree open. Nothing has been materialized or imported by this
+            // call yet, so the caller can close it and retry.
+            if crate::is_sharing_violation(&error) {
+                let imported = prior_outcomes
+                    .iter()
+                    .filter(|outcome| {
+                        outcome.get("status").and_then(Value::as_str) == Some("imported")
+                    })
+                    .filter_map(|outcome| outcome.get("module").and_then(Value::as_str))
+                    .collect::<Vec<_>>();
+                crate::target_in_use_refusal(
+                    &temp_root,
+                    &if imported.is_empty() {
+                        "No owner has imported this restore unit yet.".to_string()
+                    } else {
+                        format!(
+                            "Owners that already imported this restore unit keep their import: {}.",
+                            imported.join(", ")
+                        )
+                    },
+                )
+            } else {
+                ("materialization_failed".into(), error.to_string())
+            }
+        })?;
     }
     engram_core::private_fs::create_dir_all(&temp_root)
         .map_err(|error| ("materialization_failed".into(), error.to_string()))?;
@@ -951,9 +976,12 @@ fn set_private_dir(path: &Path) -> std::io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
+// Windows narrows the handoff root with a protected owner-only DACL that
+// does not propagate into existing children; materialization creates every
+// child owner-only itself.
 #[cfg(not(unix))]
-fn set_private_dir(_path: &Path) -> std::io::Result<()> {
-    Ok(())
+fn set_private_dir(path: &Path) -> std::io::Result<()> {
+    engram_core::private_fs::protect_directory(path)
 }
 
 #[cfg(unix)]
@@ -1003,9 +1031,21 @@ fn verify_private_tree(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn verify_private_tree(_root: &Path) -> Result<(), String> {
-    Ok(())
+/// Windows reads each entry's owner and DACL, refusing anything not
+/// owner-only, any unreadable descriptor, any reparse point and any entry
+/// that is neither a regular file nor a directory.
+#[cfg(windows)]
+fn verify_private_tree(root: &Path) -> Result<(), String> {
+    crate::private_data::verify_private_tree(root)
+        .map_err(|error| format!("private restore tree refused: {error}"))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn verify_private_tree(root: &Path) -> Result<(), String> {
+    Err(format!(
+        "private restore tree {} cannot be verified on this platform",
+        root.display()
+    ))
 }
 
 impl Drop for TempTreeGuard {
@@ -1640,6 +1680,87 @@ mod tests {
         );
         assert!(!staging.join("restore-unit").exists());
 
+        drop(store);
+        fs::remove_dir_all(store_dir).unwrap();
+    }
+
+    // Windows-only: an open handle without FILE_SHARE_DELETE blocks deleting a
+    // file only on Windows; other platforms have no sharing modes.
+    #[cfg(windows)]
+    #[test]
+    fn windows_held_stale_handoff_tree_refuses_target_in_use_naming_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
+        let mut owners = SimOwners::with([
+            (
+                "subconscious-broca".into(),
+                SimResponse::Value(json!({"result": {"refusal": {"code": "session_live"}}})),
+            ),
+            ("magic-context".into(), SimResponse::Value(imported_mc())),
+        ]);
+        let first = execute_with_caller(
+            &params(),
+            &config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .unwrap();
+        // An owner of the earlier attempt still holds a handoff file open.
+        let stale = staging
+            .join("restore-unit")
+            .join(command_hex(&run_id(&first)));
+        engram_core::private_fs::create_dir_all(stale.join("participant-0")).unwrap();
+        let held_path = stale.join("participant-0/held");
+        engram_core::private_fs::write(&held_path, b"held").unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&held_path)
+            .unwrap();
+        let calls = owners.calls.len();
+
+        let error = execute_with_caller(
+            &params(),
+            &config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .expect_err("a held stale handoff tree refuses the retry");
+        assert_eq!(error.0, "target_in_use", "{}", error.1);
+        let body: Value = serde_json::from_str(&error.1).unwrap();
+        assert_eq!(body["path"], stale.display().to_string());
+        assert!(
+            body["message"].as_str().unwrap().contains("magic-context"),
+            "owners that already imported are listed: {body}"
+        );
+        assert_eq!(owners.calls.len(), calls, "no owner is invoked");
+        assert_eq!(fs::read(&held_path).unwrap(), b"held");
+
+        drop(held);
+        let mut retry_owners = SimOwners::with([(
+            "subconscious-broca".into(),
+            SimResponse::Value(imported_broca()),
+        )]);
+        let result = execute_with_caller(
+            &params(),
+            &config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut retry_owners,
+        )
+        .unwrap();
+        assert_eq!(result["owners"][0]["status"], "imported");
+        assert!(!staging.join("restore-unit").exists());
         drop(store);
         fs::remove_dir_all(store_dir).unwrap();
     }

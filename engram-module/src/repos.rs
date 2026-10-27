@@ -2,8 +2,8 @@
 //! Entorhinal module's `enumerate` call, which lists this machine's registered
 //! project checkouts. Engram never keeps its own copy of that list, so a path
 //! that is no longer a registered checkout can't be captured or restored into.
-//! An invalid `.engram` declaration or an unsafe listed path rejects that
-//! repo's whole list; a listed path that doesn't exist only produces a note.
+//! An invalid `.engram` declaration or a linked listed path rejects that
+//! repo's whole list; missing or unrepresentable listed paths produce notes.
 
 use engram_core::catalog::{CaptureMechanism, CapturePlan, EntryRoot, PlannedEntry};
 use engram_store::{GenerationCaptureSkip, GenerationCaptureSkipCause as Cause};
@@ -128,7 +128,7 @@ fn path_metadata(path: &Path) -> Result<Option<fs::Metadata>, (Cause, String)> {
     for part in path.components() {
         current.push(part);
         match fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if engram_core::native_paths::is_link(&meta) => {
                 return Err((
                     Cause::WorkspaceSymlink,
                     format!("repo_symlink_refused: {}", current.display()),
@@ -222,8 +222,19 @@ pub fn discover(result: RootReply) -> Discovery {
             })?;
             let mut entries = Vec::new();
             for include in includes {
-                let mut entry_id = entry_id(root, &include.path);
-                let Some(meta) = path_metadata(&root.join(&include.path))? else {
+                let Some(relative) =
+                    engram_core::native_paths::protocol_path(Path::new(&include.path))
+                else {
+                    skip(
+                        &mut discovery.skips,
+                        &entry_id(root, &include.path),
+                        Cause::UnrepresentableItemPath,
+                        format!("line {}: repo path is not representable", include.line),
+                    );
+                    continue;
+                };
+                let mut entry_id = entry_id(root, &relative);
+                let Some(meta) = path_metadata(&root.join(&relative))? else {
                     skip(
                         &mut discovery.skips,
                         &entry_id,
@@ -239,7 +250,7 @@ pub fn discover(result: RootReply) -> Discovery {
                     ));
                 }
                 if meta.is_file() {
-                    entry_id = file_entry_id(root, &include.path);
+                    entry_id = file_entry_id(root, &relative);
                 }
                 // Duplicate or nested declarations would install overlapping
                 // targets independently, so collapse them to the enclosing tree.
@@ -254,7 +265,7 @@ pub fn discover(result: RootReply) -> Discovery {
                     entry_id,
                     mechanism: CaptureMechanism::Filetree,
                     reason: None,
-                    rel_path: include.path.into(),
+                    rel_path: relative.into(),
                     root: EntryRoot::Workspace(index),
                     cursor_authority: Default::default(),
                     writer_interaction: Default::default(),
@@ -348,6 +359,52 @@ pub(crate) mod tests {
         ));
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn repo_declaration_captures_three_level_tree_with_protocol_keys() {
+        use engram_core::staging::{CaptureRoots, Staging};
+        let base = temp();
+        let root = base.join("repo");
+        init_repo(&root, "tree/\n");
+        fs::create_dir_all(root.join("tree/one/two/three")).unwrap();
+        fs::write(root.join("tree/one/two/three/file"), b"repo bytes").unwrap();
+        let discovery = discover(Ok(vec![root.clone()]));
+        assert!(discovery.skips.is_empty(), "{:?}", discovery.skips);
+        let id = entry_id(&root, "tree");
+        let staging = Staging {
+            bmk: &[7; 32],
+            chunker_bmk_epoch0: &[7; 32],
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: base.join("stage"),
+        };
+        let mut next = 0u128;
+        let journal = staging
+            .capture_filetrees_uncommitted(
+                &discovery.plan,
+                CaptureRoots::data(&base).with_workspaces(&discovery.roots),
+                &mut || {
+                    next += 1;
+                    next.to_le_bytes()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(journal.skip_reports.is_empty());
+        assert_eq!(journal.entries[&id].len(), 1);
+        let item = &journal.entries[&id][0];
+        assert_eq!(item.path, "one/two/three/file");
+        assert_eq!(item.digest, *blake3::hash(b"repo bytes").as_bytes());
+        let chunk = &item.chunks[0];
+        let bytes = staging.read_chunk(chunk).unwrap();
+        let slice = chunk.slice.unwrap();
+        assert_eq!(
+            &bytes[slice.offset as usize..(slice.offset + slice.len) as usize],
+            b"repo bytes"
+        );
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -445,23 +502,27 @@ pub(crate) mod tests {
     #[test]
     fn live_enumerate_shape_yields_only_bound_roots() {
         // Same keys and nesting as Entorhinal 0.1.27's real `enumerate` reply
-        // (after the `result` envelope is removed), with invented paths.
+        // (after the `result` envelope is removed), with invented paths. Roots
+        // must be absolute, which on Windows needs a drive.
+        let w = if cfg!(windows) { r"C:\w" } else { "/w" };
+        let one = PathBuf::from(w).join("one");
+        let odd = PathBuf::from(w).join("odd");
         let reply = json!({
             "generation": 333,
             "incarnation": "inc-1",
-            "workspaces": [{"root": "/w"}],
+            "workspaces": [{"root": w}],
             "projects": [{
                 "projectId": "pj-1", "name": "one", "workspaceId": null, "implicit": false,
-                "refKind": "root", "lastRouteActivityMs": 5, "roots": ["/w/one", "/w/odd"],
+                "refKind": "root", "lastRouteActivityMs": 5, "roots": [one, odd],
                 "rootRecords": [
-                    {"root": "/w/one", "identity": "bound", "approval": {}, "incarnation": "i",
+                    {"root": one, "identity": "bound", "approval": {}, "incarnation": "i",
                      "registrationEpoch": "e", "remotes": [], "rootKey": {}, "rootKeyMismatch": false},
-                    {"root": "/w/odd", "identity": "unverifiable", "approval": {}, "incarnation": "i",
+                    {"root": odd, "identity": "unverifiable", "approval": {}, "incarnation": "i",
                      "registrationEpoch": "e", "remotes": [], "rootKey": {}, "rootKeyMismatch": false}
                 ]
             }]
         });
-        assert_eq!(bound_roots(reply).unwrap(), vec![PathBuf::from("/w/one")]);
+        assert_eq!(bound_roots(reply).unwrap(), vec![one]);
     }
 
     #[test]

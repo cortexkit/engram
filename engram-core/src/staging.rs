@@ -174,7 +174,9 @@ pub(crate) fn captured_mode(metadata: &fs::Metadata) -> u16 {
     }
     #[cfg(not(unix))]
     {
-        if metadata.permissions().readonly() {
+        if metadata.is_dir() {
+            0o755
+        } else if metadata.permissions().readonly() {
             0o444
         } else {
             0o644
@@ -1400,7 +1402,7 @@ impl Staging<'_> {
                     let mut candidates = Vec::new();
                     let mut omitted = 0usize;
                     let mut evidence = String::new();
-                    for file in walked.regular {
+                    for file in walked.regular.into_iter().chain(walked.unrepresentable) {
                         let path = filetree_item_path(&root, &file, &declared_basename);
                         match path.filter(|path| crate::restore::validate_restore_path(path)) {
                             Some(path) => candidates.push((file, path)),
@@ -2075,17 +2077,10 @@ impl Staging<'_> {
             .collect();
         object_ids.extend(additional_object_ids.iter().copied());
         for object_id in object_ids {
-            open_staged_object_for_sync(&self.dir.join(hex(&object_id)))?.sync_all()?;
+            crate::durability::flush_writer(&open_staged_object_for_sync(
+                &self.dir.join(hex(&object_id)),
+            )?)?;
         }
-        Ok(())
-    }
-
-    fn sync_staging_directory(&self) -> Result<(), StageError> {
-        // File-data fsync does not guarantee that directory entries naming the
-        // files are durable. Directory fsync is not portable, so perform it on
-        // Unix targets that store staging data on local disk.
-        #[cfg(unix)]
-        fs::File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
 
@@ -2277,15 +2272,18 @@ impl Staging<'_> {
         // replaced sidecars can pair new ciphertext with an old authenticated id.
         let jf = self.dir.join("journal.bin");
         let temporary = self.dir.join("journal.tmp");
-        let mut fh = crate::private_fs::create_file(&temporary)?;
-        fh.write_all(b"EJ03")?;
-        fh.write_all(&object_id)?;
-        fh.write_all(&wire)?;
-        fh.sync_all()?;
-        before_publish()?;
-        drop(fh);
-        fs::rename(&temporary, &jf)?;
-        self.sync_staging_directory()?;
+        // A crashed writer can leave only this unpublished journal temporary.
+        match fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        crate::durability::replace(&temporary, &jf, |fh| {
+            fh.write_all(b"EJ03")?;
+            fh.write_all(&object_id)?;
+            fh.write_all(&wire)?;
+            before_publish()
+        })?;
         eprintln!(
             "engram: staging journal {} plaintext_bytes={} sealed_bytes={}",
             journal.module_id,
@@ -2354,6 +2352,9 @@ impl Staging<'_> {
         for items in journal.entries.values() {
             validate_page_db_closure(items).map_err(StageError::PublicationClosureUnavailable)?;
         }
+        // A prior writer may have renamed the complete journal but failed its
+        // parent barrier. Reconfirm the name before accepting it for publication.
+        crate::durability::directory_barrier(&self.dir)?;
         Ok((
             journal,
             JournalSizes {
@@ -2580,12 +2581,12 @@ fn fresh_nonce() -> [u8; 24] {
 /// Refuse a symlink anywhere from the trusted capture base to the declared root.
 fn refuse_symlink_root(base: &Path, declared_rel_path: &Path) -> Result<PathBuf, StageError> {
     let mut root = base.to_path_buf();
-    if fs::symlink_metadata(&root)?.file_type().is_symlink() {
+    if crate::native_paths::is_link(&fs::symlink_metadata(&root)?) {
         return Err(StageError::SymlinkRoot(root));
     }
     for component in declared_rel_path.components() {
         root.push(component);
-        if fs::symlink_metadata(&root)?.file_type().is_symlink() {
+        if crate::native_paths::is_link(&fs::symlink_metadata(&root)?) {
             return Err(StageError::SymlinkRoot(root));
         }
     }
@@ -2595,8 +2596,7 @@ fn refuse_symlink_root(base: &Path, declared_rel_path: &Path) -> Result<PathBuf,
 fn declared_filetree_basename(declared_rel_path: &Path) -> Result<String, StageError> {
     let basename = declared_rel_path
         .file_name()
-        .and_then(|name| name.to_str())
-        .map(str::to_owned)
+        .and_then(|name| crate::native_paths::protocol_path(Path::new(name)))
         .ok_or_else(|| StageError::InvalidItemPath(declared_rel_path.to_path_buf()))?;
     if !crate::restore::validate_restore_path(&basename) {
         return Err(StageError::InvalidItemPath(declared_rel_path.to_path_buf()));
@@ -2608,7 +2608,7 @@ fn filetree_item_path(root: &Path, file: &Path, declared_basename: &str) -> Opti
     if file == root {
         Some(declared_basename.to_owned())
     } else {
-        file.strip_prefix(root).ok()?.to_str().map(str::to_owned)
+        crate::native_paths::protocol_path(file.strip_prefix(root).ok()?)
     }
 }
 
@@ -2616,6 +2616,7 @@ fn filetree_item_path(root: &Path, file: &Path, declared_basename: &str) -> Opti
 struct WalkedFiles {
     regular: Vec<PathBuf>,
     non_regular: Vec<PathBuf>,
+    unrepresentable: Vec<PathBuf>,
 }
 
 /// Depth-first file walk, symlinks NOT followed (§8.1/F21 rule).
@@ -2633,6 +2634,7 @@ fn walk_files_with_handoff(
 ) -> std::io::Result<WalkedFiles> {
     let mut walked = WalkedFiles::default();
     let root_type = match fs::symlink_metadata(root) {
+        Ok(metadata) if crate::native_paths::is_link(&metadata) => return Ok(walked),
         Ok(metadata) => metadata.file_type(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(walked),
         Err(error) => return Err(error),
@@ -2660,13 +2662,22 @@ fn walk_files_with_handoff(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            let file_type = match entry.file_type() {
-                Ok(kind) => kind,
+            // Inspect the enumerated spelling before any metadata lookup: Win32
+            // may resolve a trailing-dot name to a different, normalized file.
+            if cfg!(windows)
+                && crate::native_paths::protocol_path(Path::new(&entry.file_name())).is_none()
+            {
+                walked.unrepresentable.push(entry.path());
+                continue;
+            }
+            let metadata = match fs::symlink_metadata(entry.path()) {
+                Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            if file_type.is_symlink() {
-                continue; // never followed at capture (§8.1)
+            let file_type = metadata.file_type();
+            if crate::native_paths::is_link(&metadata) {
+                continue; // Links and Windows reparse points are never followed.
             } else if file_type.is_dir() {
                 stack.push(entry.path());
             } else if file_type.is_file() {
@@ -5485,6 +5496,10 @@ mod regression_tests {
 }
 
 #[cfg(test)]
+#[path = "staging_native_tests.rs"]
+mod native_tests;
+
+#[cfg(test)]
 mod regression_walk {
     use super::*;
     fn tempdir(label: &str) -> PathBuf {
@@ -5574,6 +5589,64 @@ mod regression_walk {
             )))
             .is_err());
         assert_eq!(st.resume().unwrap(), old);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn journal_barrier_failure_is_uncommitted_until_resume_reconfirms() {
+        let root = tempdir("journal-barrier-failure");
+        let st = Staging {
+            bmk: &[0; 32],
+            chunker_bmk_epoch0: &[0; 32],
+            account_id: [0; 16],
+            keyset_id: [0; 16],
+            key_epoch: 0,
+            dir: root.clone(),
+        };
+        let old = Journal {
+            module_id: "old".into(),
+            complete: true,
+            ..Default::default()
+        };
+        st.write_journal(&old, &mut || [1; 16], &[]).unwrap();
+        let old_bytes = fs::read(root.join("journal.bin")).unwrap();
+        let new = Journal {
+            module_id: "new".into(),
+            ..old.clone()
+        };
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = calls.clone();
+        crate::durability::set_test_barrier(Some(Box::new(move |_| {
+            observed.set(observed.get() + 1);
+            Err(std::io::Error::other("injected parent barrier failure"))
+        })));
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::durability::set_test_barrier(None);
+            }
+        }
+        let reset = Reset;
+        let result = st.write_journal(&new, &mut || [2; 16], &[]);
+        assert!(
+            matches!(result, Err(StageError::Io(error)) if crate::durability::is_unconfirmed(&error))
+        );
+        let visible = fs::read(root.join("journal.bin")).unwrap();
+        assert_ne!(visible, old_bytes);
+        assert_eq!(&visible[..20], &[b"EJ03".as_slice(), &[2; 16]].concat());
+        assert!(!root.join("journal.tmp").exists());
+        assert!(
+            matches!(st.resume(), Err(StageError::Io(error)) if crate::durability::is_unconfirmed(&error))
+        );
+        assert_eq!(
+            calls.get(),
+            2,
+            "both publication and resume must issue their own barrier"
+        );
+        assert!(!root.join("journal.tmp").exists());
+        drop(reset);
+        assert_eq!(st.resume().unwrap().module_id, "new");
+        assert!(!root.join("journal.tmp").exists());
         fs::remove_dir_all(root).unwrap();
     }
 

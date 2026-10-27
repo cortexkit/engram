@@ -1092,11 +1092,18 @@ pub fn write_masked_file(
     use std::io::Write;
     let (_, page_size) = dbpage_geometry(connection)?;
     let io = |error: std::io::Error| ExcludeRefusal::Read(format!("write masked file: {error}"));
+    // Windows protects the empty plaintext file before returning its writer.
+    // Keep the established Unix output modes for the standalone masking tool.
+    #[cfg(windows)]
+    let file = crate::private_fs::open_options()
+        .create_new(true)
+        .open(dest);
+    #[cfg(not(windows))]
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(dest)
-        .map_err(io)?;
+        .open(dest);
+    let file = file.map_err(io)?;
     let mut file = std::io::BufWriter::with_capacity(1024 * 1024, file);
     let zeros = vec![0u8; page_size];
     let mut statement = connection
