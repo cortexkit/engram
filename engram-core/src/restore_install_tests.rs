@@ -117,3 +117,11 @@ fn windows_flush_sites_require_writable_handles() {
     let helper = include_str!("durability.rs");
     assert!(helper.contains("cortexkit_lease::sync_dir(directory)"));
 }
+
+// The Windows tests drive a PowerShell child that holds a file open, `icacls`
+// and `subst`: helper programs that a shipped binary never contains, so the
+// file sits under `src/tests/`, which the shipped-source scan skips.
+#[cfg(windows)]
+mod windows {
+    include!("tests/restore_install_windows.rs");
+}

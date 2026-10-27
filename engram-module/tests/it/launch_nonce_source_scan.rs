@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 /// harness crate are not scanned: they may set these variables to drive the
 /// module the way the daemon does.
 ///
-/// A crate's `src/tests/` directory is its test fixtures, which a shipped
-/// binary never contains.
+/// A crate's `src/tests/` directory holds test fixtures, which a shipped binary
+/// never contains: they start helper programs the product never runs.
 const SHIPPED_SRC_TREES: [&str; 4] = [
     "engram-core/src",
     "engram-store/src",
