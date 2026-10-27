@@ -36,9 +36,24 @@ fn hostile_home_config_is_not_read_by_module_unit_tests() {
         return;
     }
     let root = std::env::temp_dir().join(format!("engram-hostile-home-{}", std::process::id()));
-    let config = root.join(".config/cortexkit");
-    std::fs::create_dir_all(&config).unwrap();
-    std::fs::write(config.join("engram.jsonc"), r#"{"unknownHostileKey":true}"#).unwrap();
+    // Plant the hostile config wherever the operator's environment would point
+    // a real daemon: HOME's .config on Unix, and APPDATA on Windows.
+    for config in [root.join(".config/cortexkit"), root.join("cortexkit")] {
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("engram.jsonc"), r#"{"unknownHostileKey":true}"#).unwrap();
+    }
+    // Windows resolves the temp directory from TMP or TEMP and otherwise falls
+    // back to the system directory, which an ordinary account can't write; the
+    // child needs a writable temp directory for its private config root.
+    let windows_env: Vec<(&str, PathBuf)> = if cfg!(windows) {
+        vec![
+            ("APPDATA", root.clone()),
+            ("TMP", std::env::temp_dir()),
+            ("TEMP", std::env::temp_dir()),
+        ]
+    } else {
+        Vec::new()
+    };
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .env_clear()
         .args([
@@ -50,6 +65,7 @@ fn hostile_home_config_is_not_read_by_module_unit_tests() {
         ])
         .env("HOME", &root)
         .env("ENGRAM_TEST_HOSTILE_HOME_CHILD", "1")
+        .envs(windows_env)
         .output()
         .unwrap();
     std::fs::remove_dir_all(root).unwrap();
