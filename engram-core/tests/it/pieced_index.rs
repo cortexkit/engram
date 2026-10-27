@@ -163,7 +163,7 @@ fn layout_text(root_entries: &[RootEntry]) -> String {
     text
 }
 
-/// Acceptance 1: the fixed entry set packs into byte-identical pieces and
+/// The fixed entry set packs into byte-identical pieces and
 /// spans, the root built from those spans and fixed rows is byte-identical,
 /// authenticates, every piece passes its digest, and the rebuilt entries
 /// have the unpieced state root.
@@ -263,7 +263,7 @@ fn group_of_piece(packed: &PackedIndex, piece: usize) -> Vec<String> {
         .collect()
 }
 
-/// Acceptance 2: capture metadata never reaches a piece, and an item change
+/// Capture metadata never reaches a piece, and an item change
 /// in one repo changes only that repo's pieces.
 #[test]
 fn piece_bytes_depend_only_on_their_group_items() {
@@ -312,7 +312,7 @@ fn piece_count(entries: &[Entry], budget: usize) -> usize {
         .len()
 }
 
-/// Acceptance 3: exact-fit and one-byte-over packing boundaries, and the
+/// Exact-fit and one-byte-over packing boundaries, and the
 /// per-item budget refusal.
 #[test]
 fn packing_boundaries() {
@@ -917,7 +917,7 @@ fn piece_sealing_binds_the_row_and_holds_the_bound() {
     );
 }
 
-/// Acceptance 5: a root over the edge upload limit refuses with the typed
+/// A root over the edge upload limit refuses with the typed
 /// manifest upload error and drops no entry.
 #[test]
 fn root_over_edge_limit_refuses_without_dropping_entries() {
@@ -1017,7 +1017,7 @@ fn production_entries() -> Vec<Entry> {
     entries
 }
 
-/// Acceptance 4: the production shape packs into the checked-in layout,
+/// The production shape packs into the checked-in layout,
 /// every piece seals within the piece bound, the root seals within 64 KiB,
 /// and no entry is dropped.
 #[test]
