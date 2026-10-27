@@ -194,11 +194,13 @@ fn ensure(path: &Path, protect: fn(&Path) -> std::io::Result<()>, repair: &mut R
 }
 
 // Windows-only: owner-only here means a protected DACL naming only the current
-// user, which Unix expresses with the mode bits the tests above check. The
-// fixtures start Windows helper programs, so they sit in their own file under
-// `tests/`, where they read as what they are and the shipped-binary scan has no
-// reason to look at them. Including it here keeps them beside the code they
-// cover.
+// user, where Unix expresses the same rule with mode bits (see the tests in
+// `src/private_data.rs`).
+//
+// The fixtures start Windows helper programs, so they sit in their own file
+// under `tests/`, where they read as what they are and the shipped-binary scan
+// has no reason to look at them. Including it here keeps them beside the code
+// they cover.
 #[cfg(all(test, windows))]
 pub(crate) mod windowstests {
     include!("../tests/private_data_windows.rs");
