@@ -67,11 +67,12 @@ pub(crate) fn keep_windows_runtime_environment(command: &mut std::process::Comma
 }
 
 fn icacls(path: &Path, grant: &str) {
-    let mut command = std::process::Command::new("icacls");
-    command.env_clear();
-    command.arg(path);
-    keep_windows_runtime_environment(&mut command);
-    let output = command.args(["/grant", grant]).output().unwrap();
+    // A test helper program, not shipped code.
+    let mut spawned = std::process::Command::new("icacls");
+    spawned.env_clear();
+    spawned.arg(path);
+    keep_windows_runtime_environment(&mut spawned);
+    let output = spawned.args(["/grant", grant]).output().unwrap();
     assert!(
         output.status.success(),
         "icacls {} /grant {grant}: {}",
@@ -96,11 +97,11 @@ pub(crate) fn grant_users_read_inherited(dir: &Path) {
 /// into an explicit Everyone entry instead.
 pub(crate) fn set_null_dacl(path: &Path) {
     const SCRIPT: &str = r#"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class EngramNullDacl { [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] public static extern uint SetNamedSecurityInfoW(string name, int type, int information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl); }'; exit [EngramNullDacl]::SetNamedSecurityInfoW($env:ENGRAM_NULL_DACL_PATH, 1, 0x80000004, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)"#;
-    let mut command = std::process::Command::new("powershell");
-    command.env_clear();
-    command.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
-    keep_windows_runtime_environment(&mut command);
-    let output = command.env("ENGRAM_NULL_DACL_PATH", path).output().unwrap();
+    let mut spawned = std::process::Command::new("powershell");
+    spawned.env_clear();
+    spawned.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
+    keep_windows_runtime_environment(&mut spawned);
+    let output = spawned.env("ENGRAM_NULL_DACL_PATH", path).output().unwrap();
     assert!(
         output.status.success(),
         "set a null DACL on {}: {:?} {}",
@@ -112,11 +113,11 @@ pub(crate) fn set_null_dacl(path: &Path) {
 
 /// Create a directory junction; unlike a symlink it needs no privilege.
 pub(crate) fn junction(link: &Path, target: &Path) {
-    let mut command = std::process::Command::new("cmd");
-    command.env_clear();
-    command.args(["/C", "mklink", "/J"]);
-    keep_windows_runtime_environment(&mut command);
-    let output = command.arg(link).arg(target).output().unwrap();
+    let mut spawned = std::process::Command::new("cmd");
+    spawned.env_clear();
+    spawned.args(["/C", "mklink", "/J"]);
+    keep_windows_runtime_environment(&mut spawned);
+    let output = spawned.arg(link).arg(target).output().unwrap();
     assert!(
         output.status.success(),
         "mklink /J {}: {}",
