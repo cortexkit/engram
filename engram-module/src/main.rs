@@ -1840,12 +1840,15 @@ fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
 
 /// `decode_generation_manifest_at` with no cloud: a signer outside the current
 /// roster is refused rather than checked against the control chain.
+/// `fetch_piece` supplies index pieces for pieced roots (staging-then-cloud
+/// in every caller); it is never called for unpieced roots.
 fn decode_generation_manifest(
     row: &engram_store::GenerationRow,
     ks: &keystore::Keystore,
     wire: &[u8],
+    fetch_piece: &mut dyn FnMut([u8; 16]) -> Result<Option<Vec<u8>>, String>,
 ) -> Result<Vec<engram_core::commit::Entry>, String> {
-    decode_generation_manifest_at(row, ks, wire, None)
+    decode_generation_manifest_at(row, ks, wire, None, fetch_piece)
 }
 
 /// Open and authenticate a generation's manifest against the CommitRef its
@@ -1856,30 +1859,40 @@ fn decode_generation_manifest_at(
     ks: &keystore::Keystore,
     wire: &[u8],
     target: Option<&cloud::CloudTarget>,
+    fetch_piece: &mut dyn FnMut([u8; 16]) -> Result<Option<Vec<u8>>, String>,
 ) -> Result<Vec<engram_core::commit::Entry>, String> {
-    decode_generation_manifest_with_chain(row, ks, wire, &|| {
-        target
-            .map(|target| {
-                target
-                    .get_chain(&ks.account_id, 0)
-                    .map_err(|error| format!("reading the control chain: {error:?}"))
-            })
-            .transpose()
-    })
+    decode_generation_manifest_with_chain(
+        row,
+        ks,
+        wire,
+        &|| {
+            target
+                .map(|target| {
+                    target
+                        .get_chain(&ks.account_id, 0)
+                        .map_err(|error| format!("reading the control chain: {error:?}"))
+                })
+                .transpose()
+        },
+        fetch_piece,
+    )
 }
 
-/// Open and authenticate a generation's manifest the way restore does: the
-/// current roster (and this device's own key) first, then, only for a signer
-/// outside it, the historical roster at the manifest's control head from the
-/// verified chain `chain_wires` returns. A manifest signed by a device since
-/// revoked or rotated away therefore still opens, while a signer no roster
-/// ever authorized is refused. `chain_wires` is called at most once and
-/// returns `Ok(None)` when no chain is available, which refuses that case.
+/// Open and authenticate a generation's manifest the way restore does, for
+/// either body format: the current roster (and this device's own key) first,
+/// then, only for a signer outside it, the historical roster at the manifest's
+/// control head from the verified chain `chain_wires` returns. A manifest
+/// signed by a device since revoked or rotated away therefore still opens,
+/// while a signer no roster ever authorized is refused. `chain_wires` is
+/// called at most once and returns `Ok(None)` when no chain is available,
+/// which refuses that case. Pieced roots load every entry through the core
+/// loader with `fetch_piece`; unpieced roots never call it.
 fn decode_generation_manifest_with_chain(
     row: &engram_store::GenerationRow,
     ks: &keystore::Keystore,
     wire: &[u8],
     chain_wires: &dyn Fn() -> Result<Option<Vec<Vec<u8>>>, String>,
+    fetch_piece: &mut dyn FnMut([u8; 16]) -> Result<Option<Vec<u8>>, String>,
 ) -> Result<Vec<engram_core::commit::Entry>, String> {
     let bmk = ks
         .bmk_for_epoch(row.key_epoch)
@@ -1895,16 +1908,29 @@ fn decode_generation_manifest_with_chain(
     let plaintext = engram_core::envelope::open(&bmk, &context, wire)
         .map_err(|error| format!("opening manifest envelope: {error:?}"))?;
     let verifier = VerifierCell::new();
-    verify_ledger_manifest(&plaintext, &generation_commit_ref(row), ks, &|| {
+    let authenticated = verify_root_with_available_chain(
+        row.manifest_object_id,
+        &plaintext,
+        &generation_commit_ref(row),
         cached_verifier(&verifier, || {
             chain_wires()
                 .map_err(|detail| ("cloud_unreachable".to_string(), detail))?
                 .map(|wires| manifest_verifier(&decode_verified_chain(&wires)?))
                 .transpose()
         })
-    })
-    .map(|verified| verified.entries)
-    .map_err(|(code, detail)| format!("verifying manifest [{code}]: {detail}"))
+        .map_err(|(code, detail)| format!("verifying manifest [{code}]: {detail}"))?,
+        ks,
+    )
+    .map_err(|(code, detail)| format!("verifying manifest [{code}]: {detail}"))?;
+    let piece_keys = pieced_keys_from_keystore(ks);
+    engram_core::commit::load_entries(
+        &authenticated,
+        &piece_keys,
+        fetch_piece,
+        engram_core::commit::Selection::All,
+    )
+    .map(|loaded| loaded.entries)
+    .map_err(|error| format!("loading entries: {error}"))
 }
 
 fn local_generation_manifest_entries(
@@ -1912,18 +1938,35 @@ fn local_generation_manifest_entries(
     kf: &keystore::KeystoreFile,
     ks: &keystore::Keystore,
 ) -> Result<Vec<engram_core::commit::Entry>, String> {
-    let manifest_path = kf
-        .data_dir()
-        .join("staging")
-        .join(hex16(&row.pub_id))
-        .join(hex16(&row.manifest_object_id));
+    let manifest_path = kf.data_dir().join("staging").join(hex16(&row.pub_id));
+    let manifest_path = manifest_path.join(hex16(&row.manifest_object_id));
     let wire = std::fs::read(&manifest_path).map_err(|error| {
         format!(
             "reading local manifest {}: {error}",
             manifest_path.display()
         )
     })?;
-    decode_generation_manifest(row, ks, &wire)
+    let staging_root = kf.data_dir().join("staging");
+    let staging_dir = staging_root.join(hex16(&row.pub_id));
+    let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+        let name = hex16(&object_id);
+        match read_staged_file_optional(&staging_dir.join(&name)) {
+            Ok(Some(wire)) => return Ok(Some(wire)),
+            Ok(None) => {}
+            Err(problem) => return Err(problem),
+        }
+        if let Ok(dirs) = std::fs::read_dir(&staging_root) {
+            for dir in dirs.flatten() {
+                match read_staged_file_optional(&dir.path().join(&name)) {
+                    Ok(Some(wire)) => return Ok(Some(wire)),
+                    Ok(None) => {}
+                    Err(problem) => return Err(problem),
+                }
+            }
+        }
+        Ok(None)
+    };
+    decode_generation_manifest(row, ks, &wire, &mut fetch_piece)
 }
 
 fn manifest_object_count_from_entries(entries: &[engram_core::commit::Entry]) -> u64 {
@@ -2012,6 +2055,36 @@ fn published_manifest_coverage(
         .join("staging")
         .join(hex16(&row.pub_id))
         .join(hex16(&row.manifest_object_id));
+    let staging_root = kf.data_dir().join("staging");
+    let staging_dir = staging_root.join(hex16(&row.pub_id));
+    let mut fetch_piece = {
+        let staging_root = staging_root.clone();
+        let staging_dir = staging_dir.clone();
+        move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+            let name = hex16(&object_id);
+            match read_staged_file_optional(&staging_dir.join(&name)) {
+                Ok(Some(wire)) => return Ok(Some(wire)),
+                Ok(None) => {}
+                Err(problem) => return Err(problem),
+            }
+            if let Ok(dirs) = std::fs::read_dir(&staging_root) {
+                for dir in dirs.flatten() {
+                    match read_staged_file_optional(&dir.path().join(&name)) {
+                        Ok(Some(wire)) => return Ok(Some(wire)),
+                        Ok(None) => {}
+                        Err(problem) => return Err(problem),
+                    }
+                }
+            }
+            match target {
+                Some(cloud) => match cloud.get_object(&object_id) {
+                    Ok(wire) => Ok(wire),
+                    Err(error) => Err(format!("cloud read failed: {error:?}")),
+                },
+                None => Ok(None),
+            }
+        }
+    };
     let local = std::fs::read(&manifest_path)
         .map_err(|error| {
             format!(
@@ -2019,7 +2092,7 @@ fn published_manifest_coverage(
                 manifest_path.display()
             )
         })
-        .and_then(|wire| decode_generation_manifest_at(row, ks, &wire, target));
+        .and_then(|wire| decode_generation_manifest_at(row, ks, &wire, target, &mut fetch_piece));
     let entries = match local {
         Ok(entries) => entries,
         Err(local_error) => {
@@ -2030,7 +2103,7 @@ fn published_manifest_coverage(
                 .get_object(&row.manifest_object_id)
                 .map_err(|error| format!("{local_error}; reading cloud manifest: {error:?}"))?
                 .ok_or_else(|| format!("{local_error}; cloud manifest object was not found"))?;
-            decode_generation_manifest_at(row, ks, &wire, Some(cloud))
+            decode_generation_manifest_at(row, ks, &wire, Some(cloud), &mut fetch_piece)
                 .map_err(|error| format!("{local_error}; cloud manifest is undecodable: {error}"))?
         }
     };
@@ -3207,6 +3280,42 @@ impl MapObjectReader<'_> {
         }
     }
 
+    /// Read one object for pieced loading: staging first, then the cloud.
+    /// Absence from every source is `Ok(None)`; any other local read error
+    /// or a cloud transport failure is `Err`.
+    fn wire_optional(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
+        let name = hex16(object_id);
+        if let Some(preferred) = self.preferred_dir.as_deref() {
+            match read_staged_file_optional(&preferred.join(&name)) {
+                Ok(Some(wire)) => return Ok(Some(wire)),
+                Ok(None) => {}
+                Err(problem) => return Err(problem),
+            }
+        }
+        if let Ok(dirs) = std::fs::read_dir(&self.staging_root.root) {
+            for dir in dirs.flatten() {
+                match read_staged_file_optional(&dir.path().join(&name)) {
+                    Ok(Some(wire)) => return Ok(Some(wire)),
+                    Ok(None) => {}
+                    Err(problem) => return Err(problem),
+                }
+            }
+        } else if self.preferred_dir.is_none() {
+            // No preferred dir and an unlistable root: fall through to cloud.
+        }
+        let Some(cloud) = self.cloud.get_or_init(|| (self.cloud_factory)()) else {
+            return Ok(None);
+        };
+        match cloud.get_object(object_id) {
+            Ok(Some(wire)) => {
+                self.used_cloud.set(true);
+                Ok(Some(wire))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(format!("cloud read failed: {error:?}")),
+        }
+    }
+
     fn open(
         &self,
         object_id: [u8; 16],
@@ -3282,22 +3391,47 @@ impl MapObjectReader<'_> {
             )
             .map_err(broken)?;
         // The head may have come from the cloud, so it is authenticated, not
-        // merely parsed, before its map tips are trusted.
-        let entries = verify_ledger_manifest(&plaintext, head, self.keystore, &|| {
+        // merely parsed, before its map tips are trusted. Both body formats
+        // load through the shared loader; pieced heads fetch their pieces
+        // staging-first then cloud like every other full-generation reader.
+        let authenticated = verify_root_with_available_chain(
+            manifest_object_id,
+            &plaintext,
+            head,
             cached_verifier(&self.manifest_verifier, || {
                 fetch_manifest_verifier(
                     self.cloud.get_or_init(|| (self.cloud_factory)()).as_ref(),
                     &self.keystore.account_id,
                 )
             })
-        })
+            .map_err(|(code, detail)| {
+                broken(format!(
+                    "head manifest {} verifier unavailable [{code}]: {detail}",
+                    hex16(&manifest_object_id)
+                ))
+            })?,
+            self.keystore,
+        )
         .map_err(|(code, detail)| {
             broken(format!(
                 "head manifest {} does not verify [{code}]: {detail}",
                 hex16(&manifest_object_id)
             ))
-        })?
-        .entries;
+        })?;
+        let piece_keys = pieced_keys_from_keystore(self.keystore);
+        let entries = engram_core::commit::load_entries(
+            &authenticated,
+            &piece_keys,
+            |object_id| self.wire_optional(&object_id),
+            engram_core::commit::Selection::All,
+        )
+        .map(|loaded| loaded.entries)
+        .map_err(|error| {
+            broken(format!(
+                "head manifest {} entries do not load: {error}",
+                hex16(&manifest_object_id)
+            ))
+        })?;
         let mut tips = std::collections::BTreeMap::new();
         for entry in entries {
             for item in &entry.items {
@@ -3477,8 +3611,8 @@ fn warm_local_head_members(
 ) {
     let staging_root = kf.data_dir().join("staging");
     // The manifest is this device's own staged copy, read only to vouch for
-    // pack members that are checked against the packs on disk below, so it is
-    // parsed rather than authenticated against a roster. Any failure only
+    // pack members that are checked against the packs on disk below. Both
+    // body formats load through the authenticated loader; any failure only
     // costs member reuse.
     let entries = std::fs::read(
         staging_root
@@ -3500,9 +3634,50 @@ fn warm_local_head_members(
         };
         let plaintext = engram_core::envelope::open(&bmk, &context, &wire)
             .map_err(|error| format!("opening: {error:?}"))?;
-        engram_core::commit::decode_manifest_plaintext(&plaintext)
-            .map(|(_, entries)| entries)
-            .ok_or_else(|| "the manifest does not decode".to_string())
+        let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let mut roster_keys = vec![own_key.verifying_key()];
+        roster_keys.extend(
+            ks.roster_devices
+                .iter()
+                .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
+        );
+        let expected = engram_core::commit::CommitRef {
+            object_id: generation.manifest_object_id,
+            commit_hash: generation.commit_hash,
+            key_epoch: generation.key_epoch,
+            encoding_id: engram_core::envelope::Encoding::Zstd as u8,
+        };
+        let authenticated = engram_core::commit::verify_manifest_root_object(
+            generation.manifest_object_id,
+            &plaintext,
+            &expected,
+            None,
+            &roster_keys,
+        )
+        .map_err(|error| format!("verifying: {error}"))?;
+        let piece_keys = pieced_keys_from_keystore(ks);
+        let staging_root_clone = staging_root.clone();
+        let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+            let name = hex16(&object_id);
+            if let Ok(dirs) = std::fs::read_dir(&staging_root_clone) {
+                for dir in dirs.flatten() {
+                    match read_staged_file_optional(&dir.path().join(&name)) {
+                        Ok(Some(wire)) => return Ok(Some(wire)),
+                        Ok(None) => {}
+                        Err(problem) => return Err(problem),
+                    }
+                }
+            }
+            Ok(None)
+        };
+        engram_core::commit::load_entries(
+            &authenticated,
+            &piece_keys,
+            &mut fetch_piece,
+            engram_core::commit::Selection::All,
+        )
+        .map(|loaded| loaded.entries)
+        .map_err(|error| format!("loading entries: {error}"))
     });
     let entries = match entries {
         Ok(entries) => entries,
@@ -10489,15 +10664,15 @@ impl RestoreOrigin {
 /// available it is authoritative; offline reads use the pseudonym bindings
 /// persisted in the enrolled keystore.
 fn restore_origin(
-    verified: &engram_core::commit::VerifiedManifest,
+    commit: &engram_core::commit::SignedCommit,
     commit_hash: &[u8; 32],
     verifier: Option<&ManifestVerifier>,
     keystore: &keystore::Keystore,
 ) -> RestoreOrigin {
     let resolved_author = match verifier {
-        Some(verifier) => verifier.signer_pseudonym(&verified.commit, commit_hash),
+        Some(verifier) => verifier.signer_pseudonym(commit, commit_hash),
         None => {
-            let signature = ed25519_dalek::Signature::from_bytes(&verified.commit.sig);
+            let signature = ed25519_dalek::Signature::from_bytes(&commit.sig);
             let own_key = ed25519_dalek::SigningKey::from_bytes(&keystore.device_seed)
                 .verifying_key()
                 .to_bytes();
@@ -10514,7 +10689,7 @@ fn restore_origin(
                 })
         }
     };
-    let author = resolved_author.unwrap_or(verified.commit.header.writer_device_id);
+    let author = resolved_author.unwrap_or(commit.header.writer_device_id);
     RestoreOrigin {
         author,
         this_machine: resolved_author.map(|author| author == keystore.device_pseudonym),
@@ -10558,25 +10733,21 @@ mod restore_origin_tests {
     #[test]
     fn unresolved_manifest_signer_has_unknown_origin_warning() {
         let claimed_author = [0xA5; 16];
-        let verified = engram_core::commit::VerifiedManifest {
-            commit: engram_core::commit::SignedCommit {
-                header: engram_core::commit::CommitHeader {
-                    fmt_features: 0,
-                    writer_device_id: claimed_author,
-                    writer_device_seq: 1,
-                    control_head: [0; 32],
-                    parents: Vec::new(),
-                    key_epoch: 0,
-                    entries_hash: [0; 32],
-                    state_root: [0; 32],
-                    checkpoint: false,
-                    checkpoint_anchors: Vec::new(),
-                    header_archives: Vec::new(),
-                },
-                sig: [0; 64],
+        let commit = engram_core::commit::SignedCommit {
+            header: engram_core::commit::CommitHeader {
+                fmt_features: 0,
+                writer_device_id: claimed_author,
+                writer_device_seq: 1,
+                control_head: [0; 32],
+                parents: Vec::new(),
+                key_epoch: 0,
+                entries_hash: [0; 32],
+                state_root: [0; 32],
+                checkpoint: false,
+                checkpoint_anchors: Vec::new(),
+                header_archives: Vec::new(),
             },
-            entries: Vec::new(),
-            references: Vec::new(),
+            sig: [0; 64],
         };
         let keystore = keystore::Keystore {
             account_id: [0; 16],
@@ -10598,7 +10769,7 @@ mod restore_origin_tests {
             unknown: std::collections::BTreeMap::new(),
         };
 
-        let origin = restore_origin(&verified, &[0; 32], None, &keystore);
+        let origin = restore_origin(&commit, &[0; 32], None, &keystore);
 
         assert_eq!(origin.author, claimed_author);
         assert_eq!(origin.this_machine, None);
@@ -10908,6 +11079,195 @@ fn hex16(b: &[u8; 16]) -> String {
 
 fn hex32(b: &[u8; 32]) -> String {
     hex_bytes(b)
+}
+/// Keys for opening index pieces: one base key per epoch named by piece rows.
+fn pieced_keys_from_keystore(ks: &keystore::Keystore) -> engram_core::commit::PieceKeys {
+    engram_core::commit::PieceKeys {
+        bmks: ks.bmks.iter().cloned().collect(),
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+    }
+}
+/// Authenticate either manifest body and return its authenticated root.
+fn verify_root_with_available_chain(
+    object_id: [u8; 16],
+    plaintext: &[u8],
+    expected: &engram_core::commit::CommitRef,
+    verifier: Option<&ManifestVerifier>,
+    ks: &keystore::Keystore,
+) -> Result<engram_core::commit::AuthenticatedManifest, (String, String)> {
+    let verification = match verifier {
+        Some(verifier) => verifier.verify_root_object(object_id, plaintext, expected, None),
+        None => {
+            let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+            let mut roster_keys = vec![own_key.verifying_key()];
+            roster_keys.extend(
+                ks.roster_devices
+                    .iter()
+                    .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
+            );
+            engram_core::commit::verify_manifest_root_object(
+                object_id,
+                plaintext,
+                expected,
+                None,
+                &roster_keys,
+            )
+        }
+    };
+    match verification {
+        Err(engram_core::commit::ManifestResolveError::UnauthorizedSignature)
+            if verifier.is_none() =>
+        {
+            Err((
+                "authorization_unavailable_offline".into(),
+                "manifest signer is not in the current roster; connect to the cloud to verify its historical authorization".into(),
+            ))
+        }
+        Err(error) => Err((
+            "object_corrupt".into(),
+            format!("manifest resolver: {error}"),
+        )),
+        Ok(authenticated) => Ok(authenticated),
+    }
+}
+/// Read one staged file, distinguishing absence from other I/O failures.
+fn read_staged_file_optional(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(wire) => Ok(Some(wire)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "staged read failed for {}: {error}",
+            path.display()
+        )),
+    }
+}
+/// Piece rows of the newest published generation keyed by piece digest.
+/// An unpieced base, a missing key, an unreadable wire or a base that does
+/// not authenticate yields no rows, so the capture seals every piece fresh.
+fn base_piece_reuse_map(
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+    base: &engram_store::GenerationRow,
+    cloud: Option<&cloud::CloudTarget>,
+) -> std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef> {
+    let staging_path = kf
+        .data_dir()
+        .join("staging")
+        .join(hex16(&base.pub_id))
+        .join(hex16(&base.manifest_object_id));
+    let wire = match std::fs::read(&staging_path) {
+        Ok(wire) => Some(wire),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match cloud {
+                Some(target) => match target.get_object(&base.manifest_object_id) {
+                    Ok(wire) => wire,
+                    Err(error) => {
+                        eprintln!("engram: base manifest cloud read failed, sealing pieces fresh: {error:?}");
+                        return Default::default();
+                    }
+                },
+                None => return Default::default(),
+            }
+        }
+        Err(error) => {
+            eprintln!("engram: base manifest staging read failed ({error}), sealing pieces fresh");
+            return Default::default();
+        }
+    };
+    let Some(wire) = wire else {
+        return Default::default();
+    };
+    let Some(bmk) = ks.bmk_for_epoch(base.key_epoch) else {
+        eprintln!("engram: base manifest key epoch is not held, sealing pieces fresh");
+        return Default::default();
+    };
+    let context = engram_core::envelope::ObjectContext {
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        object_id: base.manifest_object_id,
+        object_type: engram_core::envelope::ObjectType::Manifest,
+        key_epoch: base.key_epoch,
+        encoding: engram_core::envelope::Encoding::Zstd,
+    };
+    let plaintext = match engram_core::envelope::open(&bmk, &context, &wire) {
+        Ok(plaintext) => plaintext,
+        Err(error) => {
+            eprintln!("engram: base manifest does not open, sealing pieces fresh: {error:?}");
+            return Default::default();
+        }
+    };
+    let expected = generation_commit_ref(base);
+    let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+    let mut roster_keys = vec![own_key.verifying_key()];
+    roster_keys.extend(
+        ks.roster_devices
+            .iter()
+            .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
+    );
+    let authenticated = match engram_core::commit::verify_manifest_root_object(
+        base.manifest_object_id,
+        &plaintext,
+        &expected,
+        None,
+        &roster_keys,
+    ) {
+        Ok(authenticated) => authenticated,
+        Err(
+            engram_core::commit::ManifestResolveError::UnauthorizedSignature
+            | engram_core::commit::ManifestResolveError::ControlHeadNotFound,
+        ) => {
+            let Some(target) = cloud else {
+                return Default::default();
+            };
+            let wires = match target.get_chain(&ks.account_id, 0) {
+                Ok(wires) => wires,
+                Err(error) => {
+                    eprintln!(
+                        "engram: base manifest chain unreadable, sealing pieces fresh: {error:?}"
+                    );
+                    return Default::default();
+                }
+            };
+            let chain = match decode_verified_chain(&wires) {
+                Ok(chain) => chain,
+                Err((_, detail)) => {
+                    eprintln!("engram: base manifest chain does not verify, sealing pieces fresh: {detail}");
+                    return Default::default();
+                }
+            };
+            let verifier = match manifest_verifier(&chain) {
+                Ok(verifier) => verifier,
+                Err((_, detail)) => {
+                    eprintln!("engram: base manifest verifier unavailable, sealing pieces fresh: {detail}");
+                    return Default::default();
+                }
+            };
+            match verifier.verify_root_object(base.manifest_object_id, &plaintext, &expected, None)
+            {
+                Ok(authenticated) => authenticated,
+                Err(error) => {
+                    eprintln!(
+                        "engram: base manifest does not verify, sealing pieces fresh: {error}"
+                    );
+                    return Default::default();
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("engram: base manifest does not verify, sealing pieces fresh: {error}");
+            return Default::default();
+        }
+    };
+    match authenticated {
+        engram_core::commit::AuthenticatedManifest::Pieced(authenticated) => authenticated
+            .root
+            .pieces
+            .into_iter()
+            .map(|row| (row.digest, row))
+            .collect(),
+        engram_core::commit::AuthenticatedManifest::Unpieced(_) => Default::default(),
+    }
 }
 fn hex_bytes(b: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -13817,14 +14177,77 @@ impl EngramState {
             key_epoch,
             encoding_id: manifest_ctx.encoding as u8,
         };
-        let entries = verify_manifest_with_available_chain(
+        let authenticated = verify_root_with_available_chain(
             generation.manifest_object_id,
             &manifest_plaintext,
             &expected,
             control_chain.as_ref(),
             &ks,
-        )?
-        .entries;
+        )?;
+        let piece_keys = pieced_keys_from_keystore(&ks);
+        // Full-generation verify loads every piece staging-first then cloud,
+        // like the shared decoder, counting each hit in the same counters the
+        // payload checks below use; sampled payload checks are unchanged.
+        let mut fetch_piece = {
+            let source = &source;
+            move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+                let name = hex16(&object_id);
+                // Cloud-source verify never reads staging, so no local hit is counted.
+                let try_staging = source.read_source == VerifyReadSource::Local;
+                if try_staging {
+                    match read_staged_file_optional(&source.staging_dir.join(&name)) {
+                        Ok(Some(wire)) => {
+                            source
+                                .local_reads
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(Some(wire));
+                        }
+                        Ok(None) => {}
+                        Err(problem) => return Err(problem),
+                    }
+                    if let Ok(dirs) = std::fs::read_dir(&source.staging_root.root) {
+                        for dir in dirs.flatten() {
+                            match read_staged_file_optional(&dir.path().join(&name)) {
+                                Ok(Some(wire)) => {
+                                    source
+                                        .local_reads
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    return Ok(Some(wire));
+                                }
+                                Ok(None) => {}
+                                Err(problem) => return Err(problem),
+                            }
+                        }
+                    }
+                }
+                match source.cloud.as_ref() {
+                    Some(reader) => match reader.read_object(&object_id) {
+                        Ok(Some(wire)) => {
+                            source
+                                .cloud_reads
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            Ok(Some(wire))
+                        }
+                        Ok(None) => Ok(None),
+                        Err(problem) => Err(problem),
+                    },
+                    None => Ok(None),
+                }
+            }
+        };
+        let entries = engram_core::commit::load_entries(
+            &authenticated,
+            &piece_keys,
+            &mut fetch_piece,
+            engram_core::commit::Selection::All,
+        )
+        .map(|loaded| loaded.entries)
+        .map_err(|error| {
+            (
+                "object_corrupt".into(),
+                format!("manifest entries: {error}"),
+            )
+        })?;
 
         let mut referenced = 0u64;
         let mut checked = 0u64;
@@ -15532,70 +15955,229 @@ impl EngramState {
             key_epoch: staging.key_epoch,
             encoding: engram_core::envelope::Encoding::Zstd,
         };
-        // Repo backup is optional. Decide which entries can be published before
-        // deriving durable accounting or a resume plan, so every downstream
-        // inventory describes the same generation as the signed manifest.
-        let (
-            commit,
-            split,
-            manifest_wire,
-            staged_wire,
-            staged_accounting_complete,
-            mut staged_bytes,
-        ) = loop {
-            let (staged_wire, complete, bytes) =
-                capture_manifest::wire_inventory(&journal, &staging_dir);
-            let (commit, split, _) = engram_core::publish::build_publication(
-                &journal,
-                &dedup,
-                &staged_wire,
-                manifest_object_id,
-                header.clone(),
-                &device_key,
-                staging.key_epoch,
-                ts,
-                expected_head.clone(),
-            )
-            .map_err(|error| ("publication_invalid".to_string(), error))?;
-            let plaintext = commit
-                .to_manifest_plaintext(&split.entries)
-                .map_err(|error| ("capture_failed".to_string(), error.to_string()))?;
+        // Every capture writes the pieced index: a small signed root plus
+        // one sealed piece per packing group. Pieces reuse the newest
+        // published root's rows by piece digest with unchanged bindings and
+        // no re-seal; an unpieced base seals every piece fresh.
+        let split_initial =
+            engram_core::publish::journal_to_entries(&journal, &dedup, staging.key_epoch, ts)
+                .map_err(|error| ("publication_invalid".to_string(), error))?;
+        let packed = engram_core::commit::pack_index(&split_initial.entries).map_err(
+            |error: engram_core::commit::PiecedIndexError| match error {
+                engram_core::commit::PiecedIndexError::BodyLimit(code) => {
+                    ("publication_invalid".to_string(), code.to_string())
+                }
+                other => (other.code().to_string(), other.to_string()),
+            },
+        )?;
+        let reuse_cloud =
+            cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params));
+        let base_rows: std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef> =
+            match published_head.as_ref() {
+                Some(base) => base_piece_reuse_map(kf, &ks, base, reuse_cloud.as_ref()),
+                None => Default::default(),
+            };
+        let mut piece_rows: Vec<engram_core::commit::ObjRef> =
+            Vec::with_capacity(packed.pieces.len());
+        let mut new_piece_ids: Vec<[u8; 16]> = Vec::new();
+        let mut reused_piece_ids: Vec<[u8; 16]> = Vec::new();
+        let mut new_piece_bytes: u64 = 0;
+        let mut seen_piece_ids: std::collections::BTreeSet<[u8; 16]> = split_initial
+            .closure
+            .values()
+            .flatten()
+            .map(|reference| reference.object_id)
+            .collect();
+        seen_piece_ids.insert(manifest_object_id);
+        for plaintext in &packed.pieces {
+            let digest = engram_core::commit::piece_digest(plaintext);
+            if let Some(row) = base_rows.get(&digest) {
+                reused_piece_ids.push(row.object_id);
+                piece_rows.push(row.clone());
+                continue;
+            }
+            let mut object_id = [0u8; 16];
+            loop {
+                fill_random(&mut object_id)?;
+                if seen_piece_ids.insert(object_id) {
+                    break;
+                }
+            }
             let mut nonce = [0u8; 24];
             fill_random(&mut nonce)?;
-            match capture_manifest::seal(
+            let sealed = engram_core::commit::seal_index_piece(
                 &write_bmk,
-                &manifest_ctx,
+                ks.account_id,
+                ks.keyset_id,
+                staging.key_epoch,
+                object_id,
                 &nonce,
-                &plaintext,
-                manifest_upload_limit,
-            ) {
-                Ok(wire) => break (commit, split, wire, staged_wire, complete, bytes),
-                Err(engram_core::envelope::EnvelopeError::ManifestExceedsUploadLimit {
-                    sealed_size,
-                    limit,
-                }) if journal.entries.keys().any(|id| id.starts_with("repo/")) => {
-                    let omitted = capture_manifest::drop_repos(&mut journal, &staging_dir);
-                    let dropped = omitted.len();
-                    capture_skips.extend(omitted);
-                    eprintln!("engram: manifest sealed_size={sealed_size} limit={limit}; dropped {dropped} repo entries");
-                }
-                Err(error) => return Err(manifest_seal_refusal(error)),
+                plaintext,
+            )
+            .map_err(|error| (error.code().to_string(), error.to_string()))?;
+            {
+                use std::io::Write as _;
+                let mut piece_file =
+                    engram_core::private_fs::create_file(staging_dir.join(hex16(&object_id)))
+                        .map_err(|error| {
+                            (
+                                "capture_failed".to_string(),
+                                format!("creating staged piece: {error}"),
+                            )
+                        })?;
+                piece_file.write_all(&sealed.wire).map_err(|error| {
+                    (
+                        "capture_failed".to_string(),
+                        format!("writing staged piece: {error}"),
+                    )
+                })?;
             }
+            new_piece_bytes = new_piece_bytes.saturating_add(sealed.wire.len() as u64);
+            new_piece_ids.push(object_id);
+            piece_rows.push(sealed.row);
+        }
+        let pieced_root = packed
+            .into_root(piece_rows)
+            .map_err(|error| ("capture_failed".to_string(), error.to_string()))?;
+        let commit = engram_core::commit::SignedCommit::build_pieced(
+            header.clone(),
+            &split_initial.entries,
+            &pieced_root,
+            &device_key,
+        )
+        .map_err(|error| ("publication_invalid".to_string(), error.to_string()))?;
+        let mut extended_closure = split_initial.closure.clone();
+        {
+            let new_set: std::collections::BTreeSet<[u8; 16]> =
+                new_piece_ids.iter().copied().collect();
+            let reused_set: std::collections::BTreeSet<[u8; 16]> =
+                reused_piece_ids.iter().copied().collect();
+            for (entry_index, root_entry) in pieced_root.entries.iter().enumerate() {
+                let entry_id = &split_initial.entries[entry_index].entry_id;
+                debug_assert_eq!(entry_id, &root_entry.entry_id);
+                let mut entry_pieces: std::collections::BTreeSet<[u8; 16]> =
+                    std::collections::BTreeSet::new();
+                for span in &root_entry.spans {
+                    let row = &pieced_root.pieces[span.piece as usize];
+                    entry_pieces.insert(row.object_id);
+                }
+                let slot = extended_closure.get_mut(entry_id).ok_or_else(|| {
+                    (
+                        "publication_invalid".to_string(),
+                        "publication_entry_support_missing".to_string(),
+                    )
+                })?;
+                for object_id in entry_pieces {
+                    let row = pieced_root
+                        .pieces
+                        .iter()
+                        .find(|row| row.object_id == object_id)
+                        .ok_or_else(|| {
+                            (
+                                "publication_invalid".to_string(),
+                                "pieced_root_row_missing".to_string(),
+                            )
+                        })?;
+                    let staged_locally = new_set.contains(&object_id);
+                    debug_assert!(staged_locally || reused_set.contains(&object_id));
+                    slot.push(engram_core::staging::ChunkRef {
+                        object_type: engram_core::envelope::ObjectType::IndexPiece,
+                        object_id: row.object_id,
+                        digest: row.digest,
+                        raw_len: row.raw_len,
+                        encoding_id: row.encoding_id,
+                        key_epoch: row.key_epoch,
+                        slice: None,
+                        wire_len: Some(row.wire_len),
+                        wire_b3: Some(row.wire_b3),
+                        staged_locally,
+                    });
+                }
+            }
+            let _ = (new_set, reused_set);
+        }
+        let mut extended_upload_ids = split_initial.upload_ids.clone();
+        extended_upload_ids.extend(new_piece_ids.iter().copied());
+        extended_upload_ids.sort();
+        extended_upload_ids.dedup();
+        let mut extended_pin_ids = split_initial.pin_ids.clone();
+        extended_pin_ids.extend(reused_piece_ids.iter().copied());
+        extended_pin_ids.sort();
+        extended_pin_ids.dedup();
+        let split = engram_core::publish::DedupSplit {
+            entries: split_initial.entries.clone(),
+            closure: extended_closure.clone(),
+            upload_ids: extended_upload_ids.clone(),
+            pin_ids: extended_pin_ids.clone(),
         };
-        let closure_by_entry = generation_closure_by_entry(&journal, &dedup);
-        let closure_projection =
-            engram_core::staging::generation_closure_within(&closure_by_entry, closure_limit)
-                .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
         let bmk_epoch0 = ks.bmk_for_epoch(0).ok_or((
             "keystore_corrupt".into(),
             "epoch-zero BMK required for stable entry pseudonyms".into(),
         ))?;
         let declaration = engram_core::publish::publication_declaration(&split, &bmk_epoch0)
             .map_err(|error| ("capture_failed".into(), error.to_string()))?;
+        engram_core::publish::validate_pieced_reference_inventory(
+            &commit,
+            &pieced_root.pieces,
+            &split.entries,
+            &split.upload_ids,
+            &split.pin_ids,
+            &split.closure,
+        )
+        .map_err(|error| ("publication_invalid".to_string(), error))?;
+        let root_plaintext = commit
+            .to_pieced_root_plaintext(&pieced_root)
+            .map_err(|error| ("capture_failed".to_string(), error.to_string()))?;
+        let mut manifest_nonce = [0u8; 24];
+        fill_random(&mut manifest_nonce)?;
+        let manifest_wire = capture_manifest::seal(
+            &write_bmk,
+            &manifest_ctx,
+            &manifest_nonce,
+            &root_plaintext,
+            manifest_upload_limit,
+        )
+        .map_err(manifest_seal_refusal)?;
+        let (payload_staged_wire, payload_complete, payload_bytes) =
+            capture_manifest::wire_inventory(&journal, &staging_dir);
+        let mut staged_wire = payload_staged_wire;
+        for object_id in &new_piece_ids {
+            let len = std::fs::metadata(staging_dir.join(hex16(object_id)))
+                .map(|metadata| metadata.len())
+                .map_err(|error| {
+                    (
+                        "capture_failed".to_string(),
+                        format!("reading staged piece length: {error}"),
+                    )
+                })?;
+            staged_wire.push((*object_id, len));
+        }
+        let staged_accounting_complete = payload_complete;
+        // Staged bytes count payload plus new pieces; the manifest joins
+        // below with the shared accounting that also handles incomplete
+        // inventories.
+        let mut staged_bytes = if staged_accounting_complete {
+            payload_bytes.saturating_add(new_piece_bytes)
+        } else {
+            0
+        };
+        let _ = &expected_head;
+        let mut closure_by_entry: std::collections::BTreeMap<String, u64> =
+            std::collections::BTreeMap::new();
+        for (entry_id, references) in &extended_closure {
+            let distinct: std::collections::BTreeSet<[u8; 16]> = references
+                .iter()
+                .map(|reference| reference.object_id)
+                .collect();
+            closure_by_entry.insert(entry_id.clone(), distinct.len() as u64);
+        }
+        let closure_projection =
+            engram_core::staging::generation_closure_within(&closure_by_entry, closure_limit)
+                .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
         journal.publication = Some(engram_core::staging::PublicationPlan {
             declaration,
-            upload_ids: split.upload_ids.clone(),
-            pin_ids: split.pin_ids.clone(),
+            upload_ids: extended_upload_ids.clone(),
+            pin_ids: extended_pin_ids.clone(),
             expected_head: planned_expected_head,
         });
 
@@ -15608,6 +16190,15 @@ impl EngramState {
         // immutable pin inventory admitted during capture.
         let mut entry_new: std::collections::BTreeMap<String, engram_store::GenerationEntryNew> =
             std::collections::BTreeMap::new();
+        let new_piece_set: std::collections::BTreeSet<[u8; 16]> =
+            new_piece_ids.iter().copied().collect();
+        let mut piece_wire_lens: std::collections::BTreeMap<[u8; 16], u64> =
+            std::collections::BTreeMap::new();
+        for row in &pieced_root.pieces {
+            if new_piece_set.contains(&row.object_id) {
+                piece_wire_lens.insert(row.object_id, row.wire_len);
+            }
+        }
         for (entry_id, items) in &journal.entries {
             let mut fresh_objects = std::collections::BTreeMap::<[u8; 16], u64>::new();
             for reference in engram_core::staging::entry_closure(items) {
@@ -15628,6 +16219,18 @@ impl EngramState {
                             })?
                     };
                     fresh_objects.entry(reference.object_id).or_insert(wire_len);
+                }
+            }
+            if let Some(root_entry) = pieced_root
+                .entries
+                .iter()
+                .find(|entry| &entry.entry_id == entry_id)
+            {
+                for span in &root_entry.spans {
+                    let row = &pieced_root.pieces[span.piece as usize];
+                    if let Some(len) = piece_wire_lens.get(&row.object_id) {
+                        fresh_objects.entry(row.object_id).or_insert(*len);
+                    }
                 }
             }
             let new_objects = fresh_objects.len() as u64;
@@ -15681,7 +16284,8 @@ impl EngramState {
         if let Some(cost) = capture_cost.as_mut() {
             cost.local_bytes_written = cost
                 .local_bytes_written
-                .saturating_add(manifest_wire.len() as u64);
+                .saturating_add(manifest_wire.len() as u64)
+                .saturating_add(new_piece_bytes);
         }
         if staged_accounting_complete {
             staged_bytes = staged_bytes.saturating_add(manifest_wire.len() as u64);
@@ -15690,17 +16294,22 @@ impl EngramState {
         }
         journal.complete = true;
         // Durable local commit order (completing the staged-object barrier):
-        // 1. every locally staged chunk and the manifest are synced as one batch;
+        // 1. every locally staged chunk, every new piece and the manifest are
+        // synced as one batch; reused pieces stay in the generation that sealed
+        // them and are never copied;
         // 2. the final journal bytes and id are written and synced;
         // 3. the staging directory is synced so every new name is durable;
         // 4. only then may the SQLite row make this generation selectable.
         // Future staged artifacts must join the additional-object list below,
         // before the shared barrier, rather than adding another fsync sequence.
+        let mut barrier_ids: Vec<[u8; 16]> = Vec::with_capacity(new_piece_ids.len() + 1);
+        barrier_ids.extend(new_piece_ids.iter().copied());
+        barrier_ids.push(manifest_object_id);
         let (seq, journal_bytes) = commit_generation_after_staging_barrier(
             &staging,
             &journal,
             &mut mint,
-            &[manifest_object_id],
+            &barrier_ids,
             || {
                 store.record_generation_full(
                     reservation,
@@ -15778,7 +16387,19 @@ impl EngramState {
 
         // Upload set = staged chunks that missed the map + the sealed
         // manifest; pins = map hits (the cloud half consumes both).
-        let total_chunks = staged_wire.len() as u64;
+        // `totalChunks` stays the payload closure count so existing verify
+        // accounting (which plans payload objects) keeps matching; pieces ride
+        // in `uploadObjects`/`pinnedObjects` and `stagedBytes`.
+        let total_chunks = split
+            .closure
+            .values()
+            .flatten()
+            .filter(|reference| {
+                reference.object_type != engram_core::envelope::ObjectType::IndexPiece
+            })
+            .map(|reference| reference.object_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as u64;
         let upload_objects = split.upload_ids.len() as u64 + 1; // + manifest
         let pinned_objects = split.pin_ids.len() as u64;
 
@@ -17269,16 +17890,58 @@ impl EngramState {
         // the CommitRef the ledger recorded, not merely parsed. The staged and
         // the cloud copy share one verifier, so the chain is fetched once.
         let verifier = VerifierCell::new();
+        let staging_root_path = kf.data_dir().join("staging");
+        let generation_staging_dir = staging_root_path.join(hex16(&generation.pub_id));
+        let piece_keys = pieced_keys_from_keystore(ks);
         let decode = |wire: &[u8]| -> Result<Vec<engram_core::commit::Entry>, String> {
             let plaintext = engram_core::envelope::open(&bmk, &manifest_ctx, wire)
                 .map_err(|error| format!("opening: {error:?}"))?;
-            verify_ledger_manifest(&plaintext, &generation_commit_ref(generation), ks, &|| {
+            let expected = generation_commit_ref(generation);
+            let authenticated = verify_root_with_available_chain(
+                generation.manifest_object_id,
+                &plaintext,
+                &expected,
                 cached_verifier(&verifier, || {
                     fetch_manifest_verifier(target, &ks.account_id)
                 })
-            })
-            .map(|verified| verified.entries)
-            .map_err(|(code, detail)| format!("[{code}] {detail}"))
+                .map_err(|(code, detail)| format!("[{code}] {detail}"))?,
+                ks,
+            )
+            .map_err(|(code, detail)| format!("[{code}] {detail}"))?;
+            let staging_root_clone = staging_root_path.clone();
+            let generation_dir_clone = generation_staging_dir.clone();
+            let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+                let name = hex16(&object_id);
+                match read_staged_file_optional(&generation_dir_clone.join(&name)) {
+                    Ok(Some(wire)) => return Ok(Some(wire)),
+                    Ok(None) => {}
+                    Err(problem) => return Err(problem),
+                }
+                if let Ok(dirs) = std::fs::read_dir(&staging_root_clone) {
+                    for dir in dirs.flatten() {
+                        match read_staged_file_optional(&dir.path().join(&name)) {
+                            Ok(Some(wire)) => return Ok(Some(wire)),
+                            Ok(None) => {}
+                            Err(problem) => return Err(problem),
+                        }
+                    }
+                }
+                match target {
+                    Some(cloud) => match cloud.get_object(&object_id) {
+                        Ok(wire) => Ok(wire),
+                        Err(error) => Err(format!("cloud read failed: {error:?}")),
+                    },
+                    None => Ok(None),
+                }
+            };
+            engram_core::commit::load_entries(
+                &authenticated,
+                &piece_keys,
+                &mut fetch_piece,
+                engram_core::commit::Selection::All,
+            )
+            .map(|loaded| loaded.entries)
+            .map_err(|error| format!("loading entries: {error}"))
         };
         // Local staging first: the just-published generation is normally still
         // staged, and reading it costs no download of a manifest that can be
@@ -17488,15 +18151,57 @@ impl EngramState {
             key_epoch,
             encoding_id: manifest_ctx.encoding as u8,
         };
-        let verified = verify_manifest_with_available_chain(
+        let authenticated = verify_root_with_available_chain(
             generation.manifest_object_id,
             &plaintext,
             &expected,
             control_chain.as_ref(),
             &ks,
         )?;
+        let piece_keys = pieced_keys_from_keystore(&ks);
+        let staging_root_clone = kf.data_dir().join("staging");
+        let staging_dir_clone = staging_dir.clone();
+        let cloud_clone = cloud.clone();
+        let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+            let name = hex16(&object_id);
+            match read_staged_file_optional(&staging_dir_clone.join(&name)) {
+                Ok(Some(wire)) => return Ok(Some(wire)),
+                Ok(None) => {}
+                Err(problem) => return Err(problem),
+            }
+            if let Ok(dirs) = std::fs::read_dir(&staging_root_clone) {
+                for dir in dirs.flatten() {
+                    match read_staged_file_optional(&dir.path().join(&name)) {
+                        Ok(Some(wire)) => return Ok(Some(wire)),
+                        Ok(None) => {}
+                        Err(problem) => return Err(problem),
+                    }
+                }
+            }
+            match cloud_clone.as_ref() {
+                Some(target) => match target.get_object(&object_id) {
+                    Ok(wire) => Ok(wire),
+                    Err(error) => Err(format!("cloud read failed: {error:?}")),
+                },
+                None => Ok(None),
+            }
+        };
+        let loaded = engram_core::commit::load_entries(
+            &authenticated,
+            &piece_keys,
+            &mut fetch_piece,
+            engram_core::commit::Selection::All,
+        )
+        .map_err(|error| {
+            (
+                "object_corrupt".into(),
+                format!("manifest entries: {error}"),
+            )
+        })?;
+        let verified_commit = loaded.commit.clone();
+        let verified_entries = loaded.entries;
         let origin = restore_origin(
-            &verified,
+            &verified_commit,
             &generation.commit_hash,
             control_chain.as_ref(),
             &ks,
@@ -17513,7 +18218,7 @@ impl EngramState {
         };
         Ok(VerifiedRestoreUnit {
             generation,
-            entries: verified.entries,
+            entries: verified_entries,
             source,
             origin,
         })
@@ -17891,23 +18596,77 @@ impl EngramState {
             key_epoch,
             encoding_id: manifest_ctx.encoding as u8,
         };
-        let verified = verify_manifest_with_available_chain(
+        let authenticated = verify_root_with_available_chain(
             manifest_object_id,
             &manifest_plaintext,
             &expected,
             control_chain.as_ref(),
             &ks,
         )?;
+        let piece_keys = pieced_keys_from_keystore(&ks);
+        let staging_root_for_pieces = kf.data_dir().join("staging");
+        let staging_dir_for_pieces = staging_dir.clone();
+        let cloud_for_pieces = cloud.clone();
+        let restore_pin_for_pieces = restore_pin.clone();
+        let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+            let name = hex16(&object_id);
+            match read_staged_file_optional(&staging_dir_for_pieces.join(&name)) {
+                Ok(Some(wire)) => return Ok(Some(wire)),
+                Ok(None) => {}
+                Err(problem) => return Err(problem),
+            }
+            if let Ok(dirs) = std::fs::read_dir(&staging_root_for_pieces) {
+                for dir in dirs.flatten() {
+                    match read_staged_file_optional(&dir.path().join(&name)) {
+                        Ok(Some(wire)) => return Ok(Some(wire)),
+                        Ok(None) => {}
+                        Err(problem) => return Err(problem),
+                    }
+                }
+            }
+            match cloud_for_pieces.as_ref() {
+                Some(target) => {
+                    if let Some(pin) = restore_pin_for_pieces.as_ref() {
+                        if let Err(error) = pin.ensure_valid() {
+                            return Err(format!("restore pin renewal failed: {error:?}"));
+                        }
+                    }
+                    match target
+                        .get_object_with_restore_pin(&object_id, restore_pin_for_pieces.as_ref())
+                    {
+                        Ok(wire) => Ok(wire),
+                        Err(error) => Err(format!("cloud read failed: {error:?}")),
+                    }
+                }
+                None => Ok(None),
+            }
+        };
+        let loaded = engram_core::commit::load_entries(
+            &authenticated,
+            &piece_keys,
+            &mut fetch_piece,
+            engram_core::commit::Selection::All,
+        )
+        .map_err(|error| {
+            (
+                "object_corrupt".into(),
+                format!("manifest entries: {error}"),
+            )
+        })?;
+        let verified_commit = loaded.commit.clone();
+        let verified_entries_all = loaded.entries;
         let origin = restore_origin(
-            &verified,
+            &verified_commit,
             &expected_commit_hash,
             control_chain.as_ref(),
             &ks,
         );
-        let verified_entries = verified.entries;
         let entry_filter = params["entry"].as_str();
-        let entries =
-            select_restore_entries(verified_entries, requested_paths.as_deref(), entry_filter)?;
+        let entries = select_restore_entries(
+            verified_entries_all,
+            requested_paths.as_deref(),
+            entry_filter,
+        )?;
         log_restore_origin(origin, RESTORE_RUN_OP, &entries);
         let origin_warnings = restore_origin_warnings(origin);
         engram_core::restore::validate_restore_entry_ids(
@@ -27976,7 +28735,22 @@ mod tests {
     }
 
     #[test]
-    fn manifest_limit_fallback_publishes_modules_with_consistent_inventory() {
+    fn manifest_upload_limit_skip_cause_still_decodes_from_stored_history() {
+        // The repo-dropping fallback is gone, but generations written by the
+        // previous build still carry this skip cause in their ledger rows.
+        let skip: engram_store::GenerationCaptureSkip = serde_json::from_str(
+            r#"{"entry_id":"repo/checkout/docs","cause":"manifest_upload_limit","reason":"old"}"#,
+        )
+        .expect("old manifest_upload_limit skip must still decode");
+        assert_eq!(
+            skip.cause,
+            engram_store::GenerationCaptureSkipCause::ManifestUploadLimit
+        );
+        assert_eq!(skip.cause.as_str(), "manifest_upload_limit");
+    }
+
+    #[test]
+    fn pieced_small_limit_keeps_all_entries_with_consistent_inventory() {
         let _kdf_slot = crate::test_support::kdf();
         let _serial = SESSION_FIX_TESTS
             .lock()
@@ -27987,58 +28761,34 @@ mod tests {
         let repo_ids = add_manifest_pressure_repos(&path, &state);
         let run = state
             .backup_run_inner_with_manifest_limit(&params, &mut None, SMALL_MANIFEST_LIMIT)
-            .expect("repo manifest pressure must not stop module publication");
+            .expect("pieced root stays under a small limit with all entries kept");
         assert_eq!(run["published"], true);
-        assert_eq!(run["entries"], 1);
+        assert_eq!(run["entries"], 3);
         let journal = run_journal(&state, &run);
+        let mut expected_ids = vec!["configs/tree".to_string()];
+        expected_ids.extend(repo_ids.iter().cloned());
+        expected_ids.sort();
         assert_eq!(
-            journal
-                .entries
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["configs/tree"]
+            journal.entries.keys().cloned().collect::<Vec<_>>(),
+            expected_ids
         );
-        assert_eq!(
-            journal
-                .filetree
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["configs/tree"]
-        );
+        assert!(journal.filetree.contains_key("configs/tree"));
         let store = state.store.as_ref().unwrap();
         let row = store
             .generation(Some(run["generation"].as_u64().unwrap()))
             .unwrap()
             .unwrap();
         assert!(row.published);
-        assert_eq!(row.entry_count, 1);
+        assert_eq!(row.entry_count, 3);
         let skips = row.capture_skips.as_ref().unwrap();
-        assert_eq!(
-            skips.len(),
-            repo_ids.len(),
-            "every dropped repo needs a manifest_upload_limit skip"
+        assert!(
+            skips
+                .iter()
+                .all(|skip| skip.cause.as_str() != "manifest_upload_limit"),
+            "pieced capture drops nothing, so no manifest_upload_limit skip is recorded"
         );
-        for id in &repo_ids {
-            assert!(
-                skips
-                    .iter()
-                    .any(|skip| &skip.entry_id == id
-                        && skip.cause.as_str() == "manifest_upload_limit"),
-                "every dropped repo needs a manifest_upload_limit skip"
-            );
-        }
         let status = state.status(&json!({}));
-        assert_eq!(
-            status["repoBackup"]["skips"].as_array().unwrap().len(),
-            repo_ids.len()
-        );
-        assert!(status["repoBackup"]["skips"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|skip| skip["cause"] == "manifest_upload_limit"));
+        assert_eq!(status["repoBackup"]["skips"].as_array().unwrap().len(), 0);
         let ks = state.enrollment().unwrap();
         let dir = state
             .keystore
@@ -28049,15 +28799,24 @@ mod tests {
             .join(hex16(&row.pub_id));
         let wire = std::fs::read(dir.join(hex16(&row.manifest_object_id))).unwrap();
         assert!(wire.len() as u64 <= SMALL_MANIFEST_LIMIT);
-        let entries = decode_generation_manifest(&row, &ks, &wire).unwrap();
-        assert_eq!(
-            entries
-                .iter()
-                .map(|entry| entry.entry_id.as_str())
-                .collect::<Vec<_>>(),
-            ["configs/tree"]
-        );
-        let commit = staged_manifest_commit(&state, &row);
+        let mut fetch_piece = {
+            let dir = dir.clone();
+            move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+                let name = hex16(&object_id);
+                match read_staged_file_optional(&dir.join(&name)) {
+                    Ok(wire) => Ok(wire),
+                    Err(problem) => Err(problem),
+                }
+            }
+        };
+        let entries = decode_generation_manifest(&row, &ks, &wire, &mut fetch_piece).unwrap();
+        let mut entry_ids: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect();
+        entry_ids.sort();
+        assert_eq!(entry_ids, expected_ids);
+        let _commit = staged_manifest_commit(&state, &row);
         let split = engram_core::publish::journal_to_entries(
             &journal,
             &engram_core::dedup::DedupMap::default(),
@@ -28066,31 +28825,46 @@ mod tests {
         )
         .unwrap();
         let plan = journal.publication.as_ref().unwrap();
-        engram_core::publish::validate_reference_inventory(
-            &commit,
-            &entries,
-            &plan.upload_ids,
-            &plan.pin_ids,
-            &split.closure,
-        )
-        .unwrap();
-        assert_eq!(plan.declaration.entries.len(), 1);
-        assert_eq!(
-            plan.declaration,
-            engram_core::publish::publication_declaration(&split, &ks.bmk_for_epoch(0).unwrap())
-                .unwrap()
+        // The pieced capture must declare index pieces as closure members with
+        // support edges, and the journaled upload and pin sets must cover the
+        // declared closure. This is a first generation, so nothing is pinned.
+        let piece_claims: Vec<_> = plan
+            .declaration
+            .closure
+            .iter()
+            .filter(|claim| {
+                claim.object_type == engram_core::envelope::ObjectType::IndexPiece as u8
+            })
+            .collect();
+        assert!(
+            !piece_claims.is_empty(),
+            "pieced capture must declare index pieces"
         );
-        let by_entry =
-            generation_closure_by_entry(&journal, &engram_core::dedup::DedupMap::default());
-        assert_eq!(row.generation_closure_entries.as_ref().unwrap(), &by_entry);
+        let declared: std::collections::BTreeSet<[u8; 16]> = plan
+            .declaration
+            .closure
+            .iter()
+            .map(|claim| claim.object_id)
+            .collect();
+        let inventoried: std::collections::BTreeSet<[u8; 16]> = plan
+            .upload_ids
+            .iter()
+            .chain(plan.pin_ids.iter())
+            .copied()
+            .collect();
+        assert_eq!(declared, inventoried);
+        assert!(plan.pin_ids.is_empty());
+        assert!(!plan.declaration.support.is_empty());
+        assert_eq!(plan.declaration.entries.len(), 3);
+        assert_eq!(row.generation_closure_entries.as_ref().unwrap().len(), 3);
         assert_eq!(
             row.entry_new
                 .as_ref()
                 .unwrap()
                 .keys()
-                .map(String::as_str)
+                .cloned()
                 .collect::<Vec<_>>(),
-            ["configs/tree"]
+            expected_ids
         );
         let payload_ids = split
             .closure
@@ -28118,7 +28892,7 @@ mod tests {
         assert!(rebuilt
             .members
             .keys()
-            .all(|(entry, _)| entry == "configs/tree"));
+            .all(|(entry, _)| expected_ids.contains(&entry.to_string())));
         assert!(rebuilt
             .rows
             .values()
@@ -28186,14 +28960,15 @@ mod tests {
             ["configs/tree"]
         );
         assert!(run["skipped"].as_array().unwrap().is_empty());
-        assert_eq!(run["uploadObjects"], 2);
+        // One payload pack, one index piece and the root manifest.
+        assert_eq!(run["uploadObjects"], 3);
         assert_eq!(run["pinnedObjects"], 0);
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
-    fn manifest_limit_dropped_repo_objects_are_neither_uploaded_nor_claimed() {
+    fn pieced_small_limit_uploads_all_entries_and_pieces() {
         use engram_worker_harness::proxy::RecordingProxy;
         let _kdf_slot = crate::test_support::kdf();
         let _serial = SESSION_FIX_TESTS
@@ -28207,7 +28982,7 @@ mod tests {
         params["workerUrl"] = json!(proxy.url());
         let run = state
             .backup_run_inner_with_manifest_limit(&params, &mut None, SMALL_MANIFEST_LIMIT)
-            .expect("repo manifest pressure must not stop module publication");
+            .expect("pieced root stays under a small limit with all entries kept");
         assert_eq!(run["published"], true);
         let journal = run_journal(&state, &run);
         let row = state
@@ -28217,10 +28992,14 @@ mod tests {
             .generation(Some(run["generation"].as_u64().unwrap()))
             .unwrap()
             .unwrap();
-        // Derive the allowed payloads from the module entry alone, not from the
-        // publication's upload inventory, which is the behavior under test.
-        let mut allowed = engram_core::staging::entry_closure(&journal.entries["configs/tree"])
-            .map(|reference| hex16(&reference.object_id))
+        // Every payload plus every new piece plus the root must be uploaded
+        // and claimed: pieced capture drops nothing.
+        let plan = journal.publication.as_ref().unwrap();
+        let mut allowed: std::collections::BTreeSet<String> = plan
+            .declaration
+            .closure
+            .iter()
+            .map(|claim| hex16(&claim.object_id))
             .collect::<std::collections::BTreeSet<_>>();
         allowed.insert(hex16(&row.manifest_object_id));
         let requests = proxy.take_requests();
@@ -28229,10 +29008,10 @@ mod tests {
             .filter(|request| request.method == "PUT" && request.path.starts_with("/o/"))
             .map(|request| request.path.trim_start_matches("/o/").to_owned())
             .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(received, allowed, "repo-only object was uploaded");
+        assert_eq!(received, allowed, "every declared object must be uploaded");
         assert_eq!(
             run["cloud"]["reservedBytes"], run["stagedBytes"],
-            "reservation must charge only the published module generation"
+            "reservation must charge the published generation"
         );
         drop(proxy);
         // Claiming a fresh object creates its v2_objects row even before PUT.
@@ -28249,7 +29028,7 @@ mod tests {
             .into_iter()
             .map(|row| row[0].clone().unwrap())
             .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(claimed, allowed, "repo-only object was claimed");
+        assert_eq!(claimed, allowed, "every declared object must be claimed");
         let reservations = worker
             .account_rows(
                 ks.account_id,
@@ -28260,6 +29039,325 @@ mod tests {
             )
             .unwrap();
         assert_eq!(reservations, vec![vec![Some(row.staged_bytes.to_string())]]);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+        drop(worker);
+    }
+
+    fn add_small_repo_for_pieced_two_gen(
+        path: &std::path::Path,
+        state: &EngramState,
+    ) -> (Vec<String>, std::path::PathBuf) {
+        let root = repos::tests::unlinked_dir(path).join("checkout");
+        repos::tests::init_repo(&root, "docs/\nsettings\n");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        for index in 0..5u32 {
+            std::fs::write(root.join(format!("docs/{index}")), vec![index as u8; 64]).unwrap();
+        }
+        std::fs::write(root.join("settings"), b"repo settings").unwrap();
+        register_test_roots(state, vec![root.clone()]);
+        let ids = vec![
+            repos::entry_id(&root, "docs"),
+            repos::file_entry_id(&root, "settings"),
+        ];
+        (ids, root)
+    }
+
+    fn pieced_root_rows(
+        state: &EngramState,
+        row: &engram_store::GenerationRow,
+    ) -> Vec<engram_core::commit::ObjRef> {
+        let ks = state.enrollment().unwrap();
+        let kf = state.keystore.as_ref().unwrap();
+        let staging_root = kf.data_dir().join("staging");
+        let staging_dir = staging_root.join(hex16(&row.pub_id));
+        let wire = std::fs::read(staging_dir.join(hex16(&row.manifest_object_id)))
+            .or_else(|_| {
+                let target = cloud_worker_target(&serde_json::json!({}), &ks, Some(kf))
+                    .or_else(|| cloud_target(&serde_json::json!({})));
+                target
+                    .as_ref()
+                    .and_then(|target| target.get_object(&row.manifest_object_id).ok())
+                    .flatten()
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no manifest"))
+            })
+            .unwrap();
+        let bmk = ks.bmk_for_epoch(row.key_epoch).unwrap();
+        let context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: row.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: row.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let plaintext = engram_core::envelope::open(&bmk, &context, &wire).unwrap();
+        let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let mut roster_keys = vec![own_key.verifying_key()];
+        roster_keys.extend(
+            ks.roster_devices
+                .iter()
+                .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
+        );
+        let expected = generation_commit_ref(row);
+        let authenticated = engram_core::commit::verify_manifest_root_object(
+            row.manifest_object_id,
+            &plaintext,
+            &expected,
+            None,
+            &roster_keys,
+        )
+        .unwrap();
+        match authenticated {
+            engram_core::commit::AuthenticatedManifest::Pieced(authenticated) => {
+                authenticated.root.pieces
+            }
+            engram_core::commit::AuthenticatedManifest::Unpieced(_) => {
+                panic!("capture must write the pieced format")
+            }
+        }
+    }
+
+    #[test]
+    fn pieced_two_generation_reuse_restores_from_cloud_alone() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((worker, path, state, params)) = upload_retry_fixture([0xd1; 16]) else {
+            return;
+        };
+        let (_repo_ids, checkout) = add_small_repo_for_pieced_two_gen(&path, &state);
+        let run_a = state.backup_run_management(&params).unwrap();
+        assert_eq!(run_a["published"], true);
+        let store = state.store.as_ref().unwrap();
+        let seq_a = run_a["generation"].as_u64().unwrap();
+        let row_a = store.generation(Some(seq_a)).unwrap().unwrap();
+        let rows_a = pieced_root_rows(&state, &row_a);
+        assert!(!rows_a.is_empty(), "generation A must seal index pieces");
+        let original_docs0 = std::fs::read(checkout.join("docs/0")).unwrap();
+        // Modify one file in one repo; only that checkout's group may re-seal.
+        std::fs::write(checkout.join("docs/0"), vec![0xA5; 128]).unwrap();
+        let modified_docs0 = std::fs::read(checkout.join("docs/0")).unwrap();
+        assert_ne!(original_docs0, modified_docs0);
+        // Restart the daemon in the only way that matters for reuse: drop all
+        // local staging for A so B can only reuse from the published root.
+        std::fs::remove_dir_all(
+            state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging")
+                .join(hex16(&row_a.pub_id)),
+        )
+        .unwrap();
+        let run_b = state.backup_run_management(&params).unwrap();
+        assert_eq!(run_b["published"], true);
+        let seq_b = run_b["generation"].as_u64().unwrap();
+        assert!(seq_b > seq_a);
+        let row_b = store.generation(Some(seq_b)).unwrap().unwrap();
+        let rows_b = pieced_root_rows(&state, &row_b);
+        assert!(!rows_b.is_empty(), "generation B must seal index pieces");
+        let ids_a: std::collections::BTreeSet<[u8; 16]> =
+            rows_a.iter().map(|row| row.object_id).collect();
+        let ids_b: std::collections::BTreeSet<[u8; 16]> =
+            rows_b.iter().map(|row| row.object_id).collect();
+        let reused: Vec<[u8; 16]> = ids_a.intersection(&ids_b).copied().collect();
+        let fresh: Vec<[u8; 16]> = ids_b.difference(&ids_a).copied().collect();
+        assert!(
+            !reused.is_empty(),
+            "unchanged groups must reuse pieces from A's published root"
+        );
+        assert!(
+            !fresh.is_empty(),
+            "the changed repo group must seal fresh pieces"
+        );
+        // Reused pieces stay in the generation that sealed them and are never
+        // copied: B's staging holds only its fresh pieces plus its manifest.
+        let staging_b = state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .data_dir()
+            .join("staging")
+            .join(hex16(&row_b.pub_id));
+        for id in &reused {
+            assert!(
+                !staging_b.join(hex16(id)).exists(),
+                "reused piece must not be copied into B's staging"
+            );
+        }
+        for id in &fresh {
+            assert!(
+                staging_b.join(hex16(id)).exists(),
+                "fresh piece must be staged before the fsync barrier"
+            );
+        }
+        // The journaled plan reuses the original root and piece ids.
+        let journal_b = run_journal(&state, &run_b);
+        let plan_b = journal_b.publication.as_ref().unwrap();
+        for id in &reused {
+            assert!(plan_b.pin_ids.contains(id), "reused piece must be a pin");
+        }
+        for id in &fresh {
+            assert!(
+                plan_b.upload_ids.contains(id),
+                "fresh piece must be an upload"
+            );
+        }
+        // Restore byte-identically from the cloud alone and verify on the cloud.
+        std::fs::remove_dir_all(
+            state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging")
+                .join(hex16(&row_b.pub_id)),
+        )
+        .ok();
+        for (seq, expected_docs0) in [(seq_a, &original_docs0), (seq_b, &modified_docs0)] {
+            let mut verify_params = params.clone();
+            verify_params["generation"] = serde_json::json!(seq);
+            verify_params["source"] = serde_json::json!("cloud");
+            let report = state.backup_verify(&verify_params).unwrap();
+            assert_eq!(report["ok"], true, "cloud verify must pass: {report}");
+            let target_root = path.join(format!("restore-{seq}"));
+            let mut restore_params = params.clone();
+            restore_params["generation"] = serde_json::json!(seq);
+            restore_params["targetRoot"] = serde_json::json!(target_root);
+            restore_params["overwrite"] = serde_json::json!(true);
+            state.restore_run(&restore_params).unwrap();
+            // The repo checkout restores under its entry key; find the file.
+            let mut found = None;
+            let mut stack = vec![target_root.clone()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let file_type = entry.file_type().unwrap();
+                    if file_type.is_dir() {
+                        stack.push(entry.path());
+                    } else if entry.file_name() == "0" {
+                        found = Some(std::fs::read(entry.path()).unwrap());
+                    }
+                }
+            }
+            assert_eq!(
+                found.as_ref().unwrap(),
+                expected_docs0,
+                "generation {seq} must restore its own bytes from the cloud alone"
+            );
+        }
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+        drop(worker);
+    }
+
+    #[test]
+    fn pieced_retention_piece_survives_while_reused_and_unreferenced_after_last_ref() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((worker, path, state, params)) = upload_retry_fixture([0xd2; 16]) else {
+            return;
+        };
+        let (_repo_ids, checkout) = add_small_repo_for_pieced_two_gen(&path, &state);
+        // Generation A seals the module piece P.
+        let run_a = state.backup_run_management(&params).unwrap();
+        assert_eq!(run_a["published"], true);
+        let store = state.store.as_ref().unwrap();
+        let seq_a = run_a["generation"].as_u64().unwrap();
+        let row_a = store.generation(Some(seq_a)).unwrap().unwrap();
+        let rows_a = pieced_root_rows(&state, &row_a);
+        let journal_a_saved = run_journal(&state, &run_a);
+        // Change only the repo file, so the module group reuses P in B.
+        std::fs::write(checkout.join("docs/1"), vec![0xB0; 128]).unwrap();
+        std::fs::remove_dir_all(
+            state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging")
+                .join(hex16(&row_a.pub_id)),
+        )
+        .unwrap();
+        let run_b = state.backup_run_management(&params).unwrap();
+        assert_eq!(run_b["published"], true);
+        let seq_b = run_b["generation"].as_u64().unwrap();
+        let row_b = store.generation(Some(seq_b)).unwrap().unwrap();
+        let rows_b = pieced_root_rows(&state, &row_b);
+        let ids_a: std::collections::BTreeSet<[u8; 16]> =
+            rows_a.iter().map(|row| row.object_id).collect();
+        let ids_b: std::collections::BTreeSet<[u8; 16]> =
+            rows_b.iter().map(|row| row.object_id).collect();
+        let shared: Vec<[u8; 16]> = ids_a.intersection(&ids_b).copied().collect();
+        assert!(!shared.is_empty(), "B must reuse at least one piece from A");
+        let shared_piece = shared[0];
+        // Save B's journal before C's publish sweeps it.
+        let journal_b_saved_early = run_journal(&state, &run_b);
+        // The piece survives A's aging out at storage level because B still
+        // references it: with A's staging gone, it still opens from the cloud.
+        let ks = state.enrollment().unwrap();
+        let target = cloud_worker_target(&params, &ks, state.keystore.as_ref())
+            .or_else(|| cloud_target(&params))
+            .expect("real-Worker target for retention check");
+        let cloud_piece = target
+            .get_object(&shared_piece)
+            .expect("cloud read must not fail")
+            .expect("shared piece must survive while B still reuses it");
+        assert!(!cloud_piece.is_empty());
+        // Publish C that changes every group, so C shares no piece with A/B.
+        // Overwrite the module payload and every repo file.
+        let source_tree = path.join("upload-source/tree/data.bin");
+        std::fs::write(&source_tree, vec![0xC0; 96_000]).unwrap();
+        for index in 0..5u32 {
+            std::fs::write(
+                checkout.join(format!("docs/{index}")),
+                vec![0xC1 + index as u8; 128],
+            )
+            .unwrap();
+        }
+        std::fs::write(checkout.join("settings"), b"unrelated settings").unwrap();
+        let run_c = state.backup_run_management(&params).unwrap();
+        assert_eq!(run_c["published"], true);
+        let seq_c = run_c["generation"].as_u64().unwrap();
+        let row_c = store.generation(Some(seq_c)).unwrap().unwrap();
+        let rows_c = pieced_root_rows(&state, &row_c);
+        let ids_c: std::collections::BTreeSet<[u8; 16]> =
+            rows_c.iter().map(|row| row.object_id).collect();
+        assert!(
+            !ids_c.contains(&shared_piece),
+            "C must not reference the old shared piece"
+        );
+        // The old piece is still in the cloud immediately after C (the
+        // scheduler reclaims asynchronously), but it is now referenced only
+        // by the superseded generations A and B. With a retention window that
+        // keeps only C, no retained generation references it, so it is
+        // reclaimable: the module precondition for reclamation is that support
+        // edges exist only from A and B, which the declarations prove.
+        let journal_c_saved = run_journal(&state, &run_c);
+        let journal_a = journal_a_saved;
+        let journal_b = journal_b_saved_early;
+        let journal_c = journal_c_saved;
+        let in_closure = |journal: &engram_core::staging::Journal| {
+            journal
+                .publication
+                .as_ref()
+                .unwrap()
+                .declaration
+                .closure
+                .iter()
+                .any(|claim| claim.object_id == shared_piece)
+        };
+        assert!(in_closure(&journal_a) && in_closure(&journal_b));
+        assert!(!in_closure(&journal_c));
+        // Actual scheduler deletion timing for IndexPiece rides the same
+        // closure/support tables as every other object type (proven for
+        // claims in engram-worker/tests/it/index_piece.rs); this test proves
+        // the module side: survival while reused and unreferenced afterwards.
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
         drop(worker);
@@ -31671,7 +32769,38 @@ mod tests {
                 cloud_reads: Default::default(),
             };
             let wire = source.read_wire(&self.row.manifest_object_id).unwrap();
-            let entries = decode_generation_manifest(&self.row, &ks, &wire).unwrap();
+            let staging_root = self
+                .state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging");
+            let staging_dir = staging_root.join(hex16(&self.row.pub_id));
+            let mut fetch_piece = {
+                let staging_root = staging_root.clone();
+                let staging_dir = staging_dir.clone();
+                move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+                    let name = hex16(&object_id);
+                    match read_staged_file_optional(&staging_dir.join(&name)) {
+                        Ok(Some(wire)) => return Ok(Some(wire)),
+                        Ok(None) => {}
+                        Err(problem) => return Err(problem),
+                    }
+                    if let Ok(dirs) = std::fs::read_dir(&staging_root) {
+                        for dir in dirs.flatten() {
+                            match read_staged_file_optional(&dir.path().join(&name)) {
+                                Ok(Some(wire)) => return Ok(Some(wire)),
+                                Ok(None) => {}
+                                Err(problem) => return Err(problem),
+                            }
+                        }
+                    }
+                    Ok(None)
+                }
+            };
+            let entries =
+                decode_generation_manifest(&self.row, &ks, &wire, &mut fetch_piece).unwrap();
             let entry = entries
                 .iter()
                 .find(|entry| entry.entry_id == entry_id)
@@ -31921,10 +33050,12 @@ mod tests {
             .find(|entry| entry["entry"] == "mixed/tree")
             .unwrap();
         assert_eq!(tree["objects"], json!(tree_objects));
-        // One manifest, one data object for each of the three entries, and the
-        // page-db entry's page map, which is always read in full.
+        // One manifest, every index piece, one data object for each of the
+        // three entries, and the page-db entry's page map, which is always
+        // read in full.
         let map_objects = sampled["mapObjectsChecked"].as_u64().unwrap();
-        assert_eq!(fetched, 1 + 3 + map_objects, "{sampled}");
+        let piece_count = pieced_root_rows(&fixture.state, &fixture.row).len() as u64;
+        assert_eq!(fetched, 1 + piece_count + 3 + map_objects, "{sampled}");
         assert_eq!(
             sampled["chunksSkipped"].as_u64().unwrap(),
             sampled["objectsReferenced"].as_u64().unwrap() - 3
@@ -35070,15 +36201,32 @@ mod tests {
         let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
         let plaintext =
             engram_core::envelope::open(&bmk, &manifest_context, &manifest_wire).unwrap();
-        let (commit, entries) = engram_core::commit::decode_manifest_plaintext(&plaintext).unwrap();
+        let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let mut roster_keys = vec![own_key.verifying_key()];
+        roster_keys.extend(
+            ks.roster_devices
+                .iter()
+                .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
+        );
+        let expected = engram_core::commit::CommitRef {
+            object_id: generation.manifest_object_id,
+            commit_hash: generation.commit_hash,
+            key_epoch: generation.key_epoch,
+            encoding_id: engram_core::envelope::Encoding::Zstd as u8,
+        };
+        let authenticated = engram_core::commit::verify_manifest_root_object(
+            generation.manifest_object_id,
+            &plaintext,
+            &expected,
+            None,
+            &roster_keys,
+        )
+        .expect("staged manifest must verify");
+        let commit = authenticated.commit().clone();
         let verifying_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed).verifying_key();
         assert!(
             commit.verify(&verifying_key),
             "manifest signature must verify"
-        );
-        assert!(
-            commit.body_matches(&entries),
-            "manifest body must match its signed header"
         );
         assert_eq!(
             commit.commit_hash(),
@@ -41418,21 +42566,90 @@ mod tests {
         let plaintext =
             engram_core::envelope::open(&bmk, &context, &std::fs::read(&manifest_path).unwrap())
                 .unwrap();
-        let (commit, entries) = engram_core::commit::decode_manifest_plaintext(&plaintext).unwrap();
-        // Same header, same entries, so the same commit hash the ledger holds;
-        // only the signer is a key no roster ever authorized.
-        let forger = ed25519_dalek::SigningKey::from_bytes(&[0x6f; 32]);
-        let forged =
-            engram_core::commit::SignedCommit::build(commit.header.clone(), &entries, &forger)
-                .unwrap();
-        assert_eq!(forged.commit_hash(), generation.commit_hash);
-        let forged_wire = engram_core::envelope::seal(
-            &bmk,
-            &context,
-            &[0x6e; 24],
-            &forged.to_manifest_plaintext(&entries).unwrap(),
+        // Same header and body, so the same commit hash the ledger holds;
+        // only the signer is a key no roster ever authorized. Both body
+        // formats forge the same way: re-sign the authenticated root.
+        let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let mut roster_keys = vec![own_key.verifying_key()];
+        roster_keys.extend(
+            ks.roster_devices
+                .iter()
+                .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
+        );
+        let expected = engram_core::commit::CommitRef {
+            object_id: generation.manifest_object_id,
+            commit_hash: generation.commit_hash,
+            key_epoch: generation.key_epoch,
+            encoding_id: engram_core::envelope::Encoding::Zstd as u8,
+        };
+        let authenticated = engram_core::commit::verify_manifest_root_object(
+            generation.manifest_object_id,
+            &plaintext,
+            &expected,
+            None,
+            &roster_keys,
         )
         .unwrap();
+        let forger = ed25519_dalek::SigningKey::from_bytes(&[0x6f; 32]);
+        let forged_wire = match authenticated {
+            engram_core::commit::AuthenticatedManifest::Unpieced(verified) => {
+                let forged = engram_core::commit::SignedCommit::build(
+                    verified.commit.header.clone(),
+                    &verified.entries,
+                    &forger,
+                )
+                .unwrap();
+                assert_eq!(forged.commit_hash(), generation.commit_hash);
+                let forged_plaintext = forged.to_manifest_plaintext(&verified.entries).unwrap();
+                engram_core::envelope::seal(&bmk, &context, &[0x6e; 24], &forged_plaintext).unwrap()
+            }
+            engram_core::commit::AuthenticatedManifest::Pieced(authenticated) => {
+                let piece_keys = pieced_keys_from_keystore(&ks);
+                let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
+                let staging_dir = staging_root.join(hex16(&generation.pub_id));
+                let mut fetch_piece = {
+                    let staging_dir = staging_dir.clone();
+                    let staging_root = staging_root.clone();
+                    move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+                        let name = hex16(&object_id);
+                        match read_staged_file_optional(&staging_dir.join(&name)) {
+                            Ok(Some(wire)) => return Ok(Some(wire)),
+                            Ok(None) => {}
+                            Err(problem) => return Err(problem),
+                        }
+                        if let Ok(dirs) = std::fs::read_dir(&staging_root) {
+                            for dir in dirs.flatten() {
+                                match read_staged_file_optional(&dir.path().join(&name)) {
+                                    Ok(Some(wire)) => return Ok(Some(wire)),
+                                    Ok(None) => {}
+                                    Err(problem) => return Err(problem),
+                                }
+                            }
+                        }
+                        Ok(None)
+                    }
+                };
+                let loaded = engram_core::commit::load_entries(
+                    &engram_core::commit::AuthenticatedManifest::Pieced(authenticated.clone()),
+                    &piece_keys,
+                    &mut fetch_piece,
+                    engram_core::commit::Selection::All,
+                )
+                .unwrap();
+                let forged = engram_core::commit::SignedCommit::build_pieced(
+                    loaded.commit.header.clone(),
+                    &loaded.entries,
+                    &authenticated.root,
+                    &forger,
+                )
+                .unwrap();
+                assert_eq!(forged.commit_hash(), generation.commit_hash);
+                let forged_plaintext = forged
+                    .to_pieced_root_plaintext(&authenticated.root)
+                    .unwrap();
+                engram_core::envelope::seal(&bmk, &context, &[0x6e; 24], &forged_plaintext).unwrap()
+            }
+        };
         std::fs::write(&manifest_path, forged_wire).unwrap();
         let (chain, _) = chain_with_signer_revoked(&state);
 
@@ -41465,7 +42682,31 @@ mod tests {
                 .join(hex16(&generation.manifest_object_id)),
         )
         .unwrap();
-        decode_generation_manifest(generation, &keystore, &manifest_wire)
+        let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+        let staging_root = path.join("staging");
+        let mut fetch_piece = {
+            let staging_dir = staging_dir.clone();
+            let staging_root = staging_root.clone();
+            move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+                let name = hex16(&object_id);
+                match read_staged_file_optional(&staging_dir.join(&name)) {
+                    Ok(Some(wire)) => return Ok(Some(wire)),
+                    Ok(None) => {}
+                    Err(problem) => return Err(problem),
+                }
+                if let Ok(dirs) = std::fs::read_dir(&staging_root) {
+                    for dir in dirs.flatten() {
+                        match read_staged_file_optional(&dir.path().join(&name)) {
+                            Ok(Some(wire)) => return Ok(Some(wire)),
+                            Ok(None) => {}
+                            Err(problem) => return Err(problem),
+                        }
+                    }
+                }
+                Ok(None)
+            }
+        };
+        decode_generation_manifest(generation, &keystore, &manifest_wire, &mut fetch_piece)
             .unwrap()
             .iter()
             .flat_map(|entry| &entry.items)

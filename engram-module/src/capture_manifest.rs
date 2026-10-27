@@ -1,12 +1,14 @@
 use engram_core::{envelope, staging};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 pub(crate) const UPLOAD_LIMIT: u64 = envelope::EDGE_OBJECT_WIRE_LIMIT;
 
-// Production passes the fixed edge upload limit. Tests can pass a smaller
-// manifest limit here to exercise fallback without staging a large fleet;
-// capture request parameters cannot change this limit.
+// Production passes the fixed edge upload limit. Tests pass a smaller limit
+// to exercise the root size refusal without staging a large fleet; capture
+// request parameters cannot change this limit. The index is always pieced,
+// so an oversized root refuses with `manifest_exceeds_upload_limit` and
+// drops nothing: there is no repo-dropping fallback.
 pub(crate) fn seal(
     bmk: &[u8; 32],
     context: &envelope::ObjectContext,
@@ -58,50 +60,4 @@ pub(crate) fn wire_inventory(
         0
     };
     (wire, complete, bytes)
-}
-
-pub(crate) fn drop_repos(
-    journal: &mut staging::Journal,
-    dir: &Path,
-) -> Vec<engram_store::GenerationCaptureSkip> {
-    let repo_ids = journal
-        .entries
-        .keys()
-        .filter(|id| id.starts_with("repo/"))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let repo_objects = repo_ids
-        .iter()
-        .flat_map(|id| staging::entry_closure(&journal.entries[id]))
-        .filter(|reference| reference.staged_locally)
-        .map(|reference| reference.object_id)
-        .collect::<BTreeSet<_>>();
-    journal.entries.retain(|id, _| !repo_ids.contains(id));
-    journal.filetree.retain(|id, _| !repo_ids.contains(id));
-    journal.page_db.retain(|id, _| !repo_ids.contains(id));
-    let retained = journal
-        .entries
-        .values()
-        .flat_map(|items| staging::entry_closure(items))
-        .map(|reference| reference.object_id)
-        .collect::<BTreeSet<_>>();
-    // Keep objects that module entries still reference. Repo-only files no
-    // longer belong to any upload or reuse inventory, so leaving one on disk
-    // after a cleanup failure cannot endanger module publication.
-    for id in repo_objects.difference(&retained) {
-        if let Err(error) = std::fs::remove_file(dir.join(crate::hex16(id))) {
-            eprintln!(
-                "engram: removing unreferenced repo staging object {}: {error}",
-                crate::hex16(id)
-            );
-        }
-    }
-    repo_ids
-        .into_iter()
-        .map(|entry_id| engram_store::GenerationCaptureSkip {
-            entry_id,
-            cause: engram_store::GenerationCaptureSkipCause::ManifestUploadLimit,
-            reason: "repo backup omitted so the module manifest can fit the upload limit".into(),
-        })
-        .collect()
 }

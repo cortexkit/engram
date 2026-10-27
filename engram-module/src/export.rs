@@ -132,20 +132,136 @@ pub fn export_generation(
     // Export must reach any retained generation, including one signed by a
     // device since revoked or rotated away, so it authorizes the signer the
     // way restore does: current roster first, then the historical chain.
-    let entries = super::decode_generation_manifest_with_chain(
-        &generation,
-        keystore,
-        &manifest_wire,
-        &|| {
-            target
-                .control_chain(&keystore.account_id)
-                .map_err(|error| format!("reading the control chain: {error:?}"))
-        },
-    )
-    .map_err(|detail| ExportError::ManifestInvalid {
-        generation: generation_seq,
-        detail,
-    })?;
+    // Pieced roots load every entry through the core loader; the loader's
+    // verified piece wires are written below alongside the payloads.
+    let loaded = {
+        let bmk = keystore
+            .bmk_for_epoch(generation.key_epoch)
+            .ok_or_else(|| ExportError::ManifestInvalid {
+                generation: generation_seq,
+                detail: "generation key epoch is unavailable".to_string(),
+            })?;
+        let context = engram_core::envelope::ObjectContext {
+            account_id: keystore.account_id,
+            keyset_id: keystore.keyset_id,
+            object_id: generation.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: generation.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let plaintext =
+            engram_core::envelope::open(&bmk, &context, &manifest_wire).map_err(|_| {
+                ExportError::ManifestInvalid {
+                    generation: generation_seq,
+                    detail: "manifest failed to open".to_string(),
+                }
+            })?;
+        let expected = engram_core::commit::CommitRef {
+            object_id: generation.manifest_object_id,
+            commit_hash: generation.commit_hash,
+            key_epoch: generation.key_epoch,
+            encoding_id: engram_core::envelope::Encoding::Zstd as u8,
+        };
+        let own_key = ed25519_dalek::SigningKey::from_bytes(&keystore.device_seed);
+        let mut roster_keys = vec![own_key.verifying_key()];
+        roster_keys.extend(
+            keystore
+                .roster_devices
+                .iter()
+                .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
+        );
+        let authenticated = match engram_core::commit::verify_manifest_root_object(
+            generation.manifest_object_id,
+            &plaintext,
+            &expected,
+            None,
+            &roster_keys,
+        ) {
+            Ok(authenticated) => authenticated,
+            Err(engram_core::commit::ManifestResolveError::UnauthorizedSignature)
+            | Err(engram_core::commit::ManifestResolveError::ControlHeadNotFound) => {
+                let wires = target
+                    .control_chain(&keystore.account_id)
+                    .map_err(|error| ExportError::ManifestInvalid {
+                        generation: generation_seq,
+                        detail: format!("reading the control chain: {error:?}"),
+                    })?;
+                let Some(wires) = wires else {
+                    return Err(ExportError::ManifestInvalid {
+                        generation: generation_seq,
+                        detail: "manifest signer is not in the current roster".to_string(),
+                    });
+                };
+                let chain = wires
+                    .iter()
+                    .map(|wire| engram_core::control::record_from_bytes(wire))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| ExportError::ManifestInvalid {
+                        generation: generation_seq,
+                        detail: "undecodable control record".to_string(),
+                    })?;
+                engram_core::control::verify_chain(&chain).map_err(|error| {
+                    ExportError::ManifestInvalid {
+                        generation: generation_seq,
+                        detail: format!("chain_invalid: {error:?}"),
+                    }
+                })?;
+                let verifier =
+                    engram_core::commit::ManifestVerifier::new(&chain).map_err(|error| {
+                        ExportError::ManifestInvalid {
+                            generation: generation_seq,
+                            detail: format!("chain_invalid: {error:?}"),
+                        }
+                    })?;
+                verifier
+                    .verify_root_object(generation.manifest_object_id, &plaintext, &expected, None)
+                    .map_err(|error| ExportError::ManifestInvalid {
+                        generation: generation_seq,
+                        detail: format!("manifest resolver: {error}"),
+                    })?
+            }
+            Err(error) => {
+                return Err(ExportError::ManifestInvalid {
+                    generation: generation_seq,
+                    detail: format!("manifest resolver: {error}"),
+                })
+            }
+        };
+        let piece_keys = engram_core::commit::PieceKeys {
+            bmks: keystore.bmks.iter().cloned().collect(),
+            account_id: keystore.account_id,
+            keyset_id: keystore.keyset_id,
+        };
+        let staging_dir_clone = staging_dir.clone();
+        let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+            let name = super::hex16(&object_id);
+            match std::fs::read(staging_dir_clone.join(&name)) {
+                Ok(wire) => return Ok(Some(wire)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "staged read failed for {}: {error}",
+                        staging_dir_clone.join(&name).display()
+                    ))
+                }
+            }
+            match target.get_object(&object_id) {
+                Ok(wire) => Ok(wire),
+                Err(error) => Err(format!("cloud read failed: {error:?}")),
+            }
+        };
+        engram_core::commit::load_entries(
+            &authenticated,
+            &piece_keys,
+            &mut fetch_piece,
+            engram_core::commit::Selection::All,
+        )
+        .map_err(|error| ExportError::ManifestInvalid {
+            generation: generation_seq,
+            detail: format!("loading entries: {error}"),
+        })?
+    };
+    let entries = loaded.entries;
 
     // The payload objects the manifest references; the manifest itself is
     // written separately below and counted in the result.
@@ -164,6 +280,16 @@ pub fn export_generation(
     // The manifest is already in hand; write it directly instead of fetching
     // or copying it again with the payloads.
     write_new_file(&dir.join(&manifest_name), &manifest_wire)?;
+    // Every piece's verified wire goes next to the root, one file per object
+    // id, and counts in objects and bytes like any payload.
+    let mut piece_objects: u64 = 0;
+    let mut piece_bytes: u64 = 0;
+    for (object_id, wire) in &loaded.piece_wires {
+        let name = super::hex16(object_id);
+        write_new_file(&dir.join(&name), wire)?;
+        piece_objects += 1;
+        piece_bytes = piece_bytes.saturating_add(wire.len() as u64);
+    }
     let payloads = closure.into_iter().collect::<Vec<_>>();
     let copied = copy_payloads(&payloads, &staging_dir, dir, target)?;
 
@@ -188,8 +314,11 @@ pub fn export_generation(
 
     unfinished.0 = None;
     Ok(ExportResult {
-        objects: copied.objects + 1,
-        bytes: copied.bytes.saturating_add(manifest_wire.len() as u64),
+        objects: copied.objects + piece_objects + 1,
+        bytes: copied
+            .bytes
+            .saturating_add(piece_bytes)
+            .saturating_add(manifest_wire.len() as u64),
         missing: copied.missing,
     })
 }
@@ -545,7 +674,17 @@ mod transport_tests {
         let staging = path.join("staging").join(hex16(&generation.pub_id));
         let wire = fs::read(staging.join(hex16(&generation.manifest_object_id))).unwrap();
         let ks = state.enrollment().unwrap();
-        let entries = crate::decode_generation_manifest(&generation, &ks, &wire).unwrap();
+        let staging_clone = staging.clone();
+        let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+            let name = hex16(&object_id);
+            match std::fs::read(staging_clone.join(&name)) {
+                Ok(wire) => Ok(Some(wire)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(format!("staged read failed: {error}")),
+            }
+        };
+        let entries =
+            crate::decode_generation_manifest(&generation, &ks, &wire, &mut fetch_piece).unwrap();
         let data = &entries[0].items[0].data[0];
         let id = match data {
             DataRef::Whole { obj } => obj.object_id,
