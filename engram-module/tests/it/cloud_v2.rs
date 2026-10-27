@@ -8579,12 +8579,22 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         std::fs::write(source.join("files/payload"), vec![0x72;90_000]).unwrap();
         // Repack unchanged SQLite metadata pages too, so no A slab is kept
         // alive only for a few internal pages while its file data is replaced.
-        let b_params = params.clone();
-        // No artificial closure limit for B: with the default 65k limit B
-        // still publishes, and repack with pieces is covered by
-        // backup_run_escalates_a_fragmented_page_db_to_fit_a_lowered_closure_limit.
-        // The stale-base recapture below must seal fresh pieces with zero
-        // claims for the obsolete staged ids.
+        // The old payload minimum after repack is 5 objects. B also seals as
+        // many fresh pieces as S did for the same group, counted from S's
+        // journal rather than hard-coded.
+        let s_piece_count_for_limit: usize = s_journal
+            .publication
+            .as_ref()
+            .expect("S must journal its publication plan")
+            .declaration
+            .closure
+            .iter()
+            .filter(|claim| {
+                claim.object_type == engram_core::envelope::ObjectType::IndexPiece as u8
+            })
+            .count();
+        let mut b_params = params.clone();
+        b_params["testGenerationClosureLimit"] = json!(5 + s_piece_count_for_limit);
         let b_reply = rpc(&mut consumer, route, 14, "backup.run", b_params).await;
         assert_eq!(b_reply["result"]["published"], true);
         let b = only_staged_journal(&home.join("staging"), &keys, account);
@@ -8639,9 +8649,10 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
             assert!(!b_pieces.contains(id), "B must seal fresh pieces when its base is obsolete");
         }
         s_only.extend(s_pieces.iter().cloned());
-        // With the default closure limit B takes Base without forcing a
-        // repack, so obsolete metadata slabs are not guaranteed; the changed
-        // file still guarantees an obsolete pack.
+        // Repack with the lowered limit obsoletes A's metadata slabs, so the
+        // reclaimed set must contain both a slab and the changed file's pack,
+        // alongside the obsolete pieces checked above.
+        assert!(old_only.iter().any(|id| old_pages.get(id) == Some(&engram_core::envelope::ObjectType::Slab)));
         assert!(old_only.iter().any(|id| old_packs.contains_key(id)));
         rpc(&mut consumer, route, 15, "engram.retention_set", json!({"keepGenerations":1,"workerUrl":proxy.url(),"accountJwt":jwt})).await;
         tokio::task::block_in_place(|| {
