@@ -265,7 +265,20 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     }));
     assert!(page_refs.iter().filter(|r| r.object_type == engram_core::envelope::ObjectType::Slab).count() >= 100);
     let pseudonym = engram_core::account::entry_pseudonym(&engram_core::account::derive_entry_pseudonym_key(&bmk), "configs/pages");
-    let support_count = declaration.support.iter().filter(|s| s.entry_pseudonym == pseudonym).count();
+    // Index pieces are shared by every entry they hold items for, so status
+    // counts them once on their own line, never under each entry. The entry's
+    // own count is its support edges minus the edges to pieces.
+    let piece_ids: std::collections::BTreeSet<[u8; 16]> = declaration
+        .closure
+        .iter()
+        .filter(|claim| claim.object_type == engram_core::envelope::ObjectType::IndexPiece as u8)
+        .map(|claim| claim.object_id)
+        .collect();
+    let support_count = declaration
+        .support
+        .iter()
+        .filter(|s| s.entry_pseudonym == pseudonym && !piece_ids.contains(&s.object_id))
+        .count();
     let closure_consumer = status["result"]["generationClosure"]["topConsumers"].as_array().unwrap()
         .iter().find(|entry| entry["entryId"] == "configs/pages").unwrap();
     assert_eq!(closure_consumer["objects"].as_u64(), Some(support_count as u64), "generationClosure must equal declaration support");
