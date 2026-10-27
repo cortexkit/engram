@@ -64,7 +64,7 @@ settlement outbox.
   The local `DedupMap` maps a plaintext digest to an id that is already published.
 - **Edge ceilings.** An object PUT buffers at most `EDGE_OBJECT_WIRE_LIMIT`: the
   4 MiB `MAX_CHUNK`, plus a 1 MiB guard bucket, plus the 43-byte header. Page-map
-  objects are emitted at about 1.25 MiB of ciphertext. `/publish` bodies
+  objects and index pieces are emitted at about 1.25 MiB of ciphertext. `/publish` bodies
   are capped at 16 MiB + 64 bytes (`MAX_PUT_BYTES`), sync at 64 KiB, and
   device-auth at 4 KiB. Declared lengths are checked before buffering, and an
   object PUT without `Content-Length` is refused with 411.
@@ -125,9 +125,71 @@ by its `CaptureMechanism`:
   records each page's digest, slab and offset. Page maps are object type
   `PageMap` and are split into chunks under the edge ceiling.
 
-Sealed objects, the manifest and an encrypted staging journal land in a
-staging directory behind one fsync barrier. The generation is then recorded in
-engram-store.
+Sealed objects, the manifest root, its newly sealed index pieces and an
+encrypted staging journal land in a staging directory behind one fsync
+barrier. The generation is then recorded in engram-store.
+
+**Manifest format** (`commit.rs`, `commit/pieced.rs`). Every capture writes a
+pieced index: a small signed root plus index pieces. No flag selects the old
+format; readers read both forever.
+
+- *Root.* Still one `Manifest` object (sealed Zstd) with the unchanged
+  `{header_len, header, sig, body_len, body}` framing, `SignedCommit` and
+  `CommitHeader`. The header sets `fmt_features` bit 0 (`PIECED_INDEX`). The
+  body is a layout version, one 101-byte `ObjRef` row per piece (digest =
+  `piece_digest`, raw length, encoding, key epoch, wire length and wire
+  BLAKE3), and an entry table sorted by entry id. Each table entry holds the
+  entry's metadata (adapter version, class, capture stamp, cursor authority),
+  its item count and its spans `(piece index, first item, item count)`.
+  `entries_hash` covers this body, so the signature binds every piece row and
+  every entry's metadata. `state_root` keeps its definition over the full
+  entries. A root without the bit carries the old unpieced entry body. A
+  reader refuses any other feature bit with `UnknownFeatureBits`.
+- *Pieces.* Object type `IndexPiece` (10), role Index, with PageMap's caps.
+  The plaintext is a list of segments, each an entry id, a first item, and
+  that entry's items in that range. Pieces never hold capture stamps or other
+  entry metadata, so an entry whose items did not change produces the same
+  piece bytes in the next capture. `piece_digest` is BLAKE3 over
+  `engram/v1/index-piece` and the plaintext.
+- *Packing.* Deterministic. Entries are grouped by repo checkout (`repo/`
+  ids) or by module, and a piece never mixes groups. The plaintext budget is
+  1,310,688 bytes, so a sealed piece stays at or under 1,310,763 wire bytes.
+  A large entry splits across pieces item by item. An entry with no items has
+  no span and no segment. An item too large for an empty piece refuses the
+  capture with `index_item_over_piece_budget`, and a root over the edge
+  ceiling refuses with `manifest_exceeds_upload_limit`. Neither drops
+  entries: there is no repo-dropping fallback.
+- *Reuse.* A piece whose digest matches a row in the newest published
+  generation's authenticated root reuses that row unchanged (object id, key
+  epoch, encoding, lengths, wire BLAKE3), with no re-seal and no upload. A
+  reused piece stays in the staging directory of the generation that sealed
+  it. An unpieced base seals every piece fresh.
+- *Loading.* Readers authenticate the root (header, signature, commit hash,
+  key epoch, control head, `entries_hash`, then the root tables, refusing
+  `PieceLayoutMismatch`). They then call the one loader, `load_entries`, with
+  a caller-supplied piece source and a selection. For each piece it uses, the
+  loader checks, in this order, fetch success (`PieceFetchFailed`), presence
+  (`PieceMissing`), wire length and BLAKE3 against the row
+  (`PieceWireMismatch`), the key for the row's epoch (`PieceKeyUnavailable`),
+  envelope open (`PieceOpenFailed`), plaintext length and digest
+  (`PieceDigestMismatch`), and segments against spans
+  (`PieceLayoutMismatch`). A full selection, including a subset that names
+  every entry, also checks `state_root`. No caller decodes pieces outside the
+  loader.
+- *Sources.* Restore, `restore.unit`, capture reuse and local-source verify
+  read pieces from the generation's staging directory, then the other staging
+  directories, then the cloud. Restore reads under its generation pin.
+  Cloud-source verify reads every piece from the cloud only. Export reads the
+  generation's staging directory, then the cloud, and writes each piece's
+  verified wire next to the root. A local not-found falls through to the next
+  source. Any other local read error, or a cloud transport or auth failure,
+  is a fetch failure and is never reported as missing.
+- *Rollback is one-way.* Once a pieced generation publishes, a daemon below
+  the build that introduced `PIECED_INDEX` fails closed on that generation,
+  which breaks its dedup rebuild and PageDb head-map read. Rolling the daemon
+  back past that build is not supported. Deploy the Worker, whose shared
+  gateway predicates admit `IndexPiece` claims and closure members, before
+  placing the daemon.
 
 Catalog entries may opt a portable filetree into a later read with
 `"capture": "after_databases"`. It is valid only for a filetree entry in the
@@ -149,9 +211,12 @@ carries the expected control head. A mismatch refuses with
 2. `ClaimBatch` (≤256 claims of `(id, type, wire_len, wire_b3)`) classifies
    each claim. **Reuse** means the id is already Live with the same binding.
    A Reuse claim gets only a hold row. An **Upload** gets a pending row and a
-   hold row. The reply is a claim receipt
-   signed with `RECEIPT_KEY`. The module persists batches and receipts in
-   engram-store, so a retry reuses them rather than minting new ids.
+   hold row. Index pieces are claimed like any other object: newly sealed
+   pieces are uploads and reused pieces are Reuse claims. The root keeps its
+   own Manifest claim and is the manifest id the head CAS names. The reply is
+   a claim receipt signed with `RECEIPT_KEY`. The module persists batches and
+   receipts in engram-store, so a retry reuses them rather than minting new
+   ids.
 3. `PUT /o/:id` for the Upload set only. Session tails use the same route
    with a session-domain receipt. The edge verifies the receipt and
    batch headers (`x-engram-claim-*`), the length, the digest and the header
@@ -159,7 +224,12 @@ carries the expected control head. A mismatch refuses with
    Durable Object call is made.
 4. `HeadCasBegin` stores the whole `PublicationDeclaration` (entries, closure,
    support edges; validated against caps of 4,096 entries, 65,536 objects and
-   2^20 edges) and a staged generation. The request is fenced on the device's
+   2^20 edges) and a staged generation. Index pieces are closure members with
+   a support edge from every entry whose items they hold, so retention,
+   reclamation and restore pins protect them as they protect chunks. The
+   journal's publication plan records the piece ids (new ones to upload,
+   reused ones to pin), so a resumed publish reuses the original signed root
+   and pieces without repacking. The request is fenced on the device's
    expected head. `HeadCasPage` replays the declaration in 256-record pages
    that must match exactly; the object records in each page are R2-head
    verified. `HeadCasCommit` requires every page to have been applied. It then
@@ -171,8 +241,16 @@ carries the expected control head. A mismatch refuses with
 
 **Restore.** `restore.rs` plans a generation from its manifest: relative,
 collision-free paths under Unicode caseless folding, with optional path
-subsets. It fetches objects from staging or the cloud, verifies and decrypts
-them into a private temp tree, then installs through the journaled states
+subsets. `restore.run` authenticates the root and resolves its path and entry
+selectors against the root's entry table first. It then loads only the
+pieces the selected entries' spans name, so an unselected entry's unavailable
+piece does not block it. With no selector, or a selection of every entry, it
+loads everything and checks `state_root` before anything is restored.
+`restore.unit` selects by item path, so it loads every piece. Verify, export,
+dedup-map rebuild, the PageDb head-map reader and the filetree-member warmer
+also load every piece and fail if any piece is unavailable. Restore fetches
+objects from staging or the cloud, verifies and decrypts them into a private
+temp tree, then installs through the journaled states
 `Prepared → Installing → Installed → ValidatedOffline → Committed`, with
 rollback. The state is persisted in engram-store and recovered at startup.
 Cloud restores hold a pin (`/restore` `pin_set`/`pin_renew`/`pin_release`) on
@@ -254,6 +332,7 @@ Paths are relative to each crate's `src/` (core, module, worker).
 | Area | Owner |
 |---|---|
 | Envelope, key derivation, type caps, edge limit | core `envelope.rs` |
+| Manifest root, `IndexPiece` objects (type 10), packer, `load_entries` | core `commit.rs`, `commit/pieced.rs` |
 | Control chain and roster; signed requests | core `control.rs`, `signed_req.rs` |
 | Genesis, recovery wrapper, enrollment | core `account.rs`, `wrapper.rs`, `enrollment.rs` |
 | Capture mechanisms, chunking, dedup | core `catalog.rs`, `staging.rs`, `capture_db.rs`, `chunker.rs`, `dedup.rs` |
