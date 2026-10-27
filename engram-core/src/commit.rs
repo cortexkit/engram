@@ -1084,6 +1084,31 @@ pub enum ManifestResolveError {
     /// describe one consistent layout.
     #[error("index piece layout does not match the root")]
     PieceLayoutMismatch,
+    /// The piece fetcher failed for a reason other than absence: transport,
+    /// auth, pin or a non-`NotFound` local read. Never reported as missing.
+    #[error("index piece fetch failed: {0}")]
+    PieceFetchFailed(String),
+    /// The piece fetcher reported absence (HTTP 404 or local `NotFound`).
+    #[error("index piece is missing")]
+    PieceMissing,
+    /// The fetched wire's length or BLAKE3 does not match the root row.
+    /// A different valid sealing of the same plaintext is still rejected
+    /// here, before any open is attempted.
+    #[error("index piece wire does not match its root row")]
+    PieceWireMismatch,
+    /// The piece wire did not open under its root row's object id, key
+    /// epoch and encoding.
+    #[error("index piece failed to open")]
+    PieceOpenFailed,
+    /// The opened plaintext's length or `piece_digest` does not match the
+    /// root row.
+    #[error("index piece digest does not match its root row")]
+    PieceDigestMismatch,
+    /// No base key is available for the piece row's key epoch (for example a
+    /// piece sealed before a rotation whose older key has been forgotten).
+    /// A missing key is never reported as tampering.
+    #[error("index piece key is unavailable for epoch {0}")]
+    PieceKeyUnavailable(u32),
 }
 
 /// Verify an authenticated manifest when the caller has the object id from
@@ -1223,6 +1248,47 @@ impl ManifestVerifier {
         }
         self.verify_plaintext(plaintext, expected, expected_control_head)
     }
+
+    /// Authenticate either body format and return the authenticated root.
+    /// Pieced roots yield their piece rows and entry table; unpieced roots
+    /// yield their entries. This is the entry point readers use before
+    /// [`crate::commit::load_entries`]; the unpieced-only `verify_plaintext`
+    /// above is kept for the existing module readers that still expect a
+    /// `VerifiedManifest` (`verify_manifest_with_available_chain`,
+    /// `verify_ledger_manifest`, `restore_origin` and `VerifierCell` users in
+    /// `engram-module/src/main.rs`).
+    pub fn verify_root_plaintext(
+        &self,
+        plaintext: &[u8],
+        expected: &CommitRef,
+        expected_control_head: Option<[u8; 32]>,
+    ) -> Result<crate::commit::AuthenticatedManifest, ManifestResolveError> {
+        let head = manifest_control_head(plaintext)?;
+        let keys = self
+            .keys_by_head
+            .get(&head)
+            .ok_or(ManifestResolveError::ControlHeadNotFound)?;
+        crate::commit::verify_manifest_root_plaintext(
+            plaintext,
+            expected,
+            expected_control_head,
+            keys,
+        )
+    }
+
+    /// Object-id-bound variant of [`Self::verify_root_plaintext`].
+    pub fn verify_root_object(
+        &self,
+        object_id: [u8; 16],
+        plaintext: &[u8],
+        expected: &CommitRef,
+        expected_control_head: Option<[u8; 32]>,
+    ) -> Result<crate::commit::AuthenticatedManifest, ManifestResolveError> {
+        if object_id != expected.object_id {
+            return Err(ManifestResolveError::ObjectIdMismatch);
+        }
+        self.verify_root_plaintext(plaintext, expected, expected_control_head)
+    }
 }
 
 /// Object-id-bound historical variant of [`verify_manifest_object`].
@@ -1252,7 +1318,7 @@ pub struct VerifiedManifest {
 /// The authenticated parts of a stored manifest: the header and signature,
 /// and the body bytes that `entries_hash` binds. Nothing in the body has been
 /// decoded yet.
-struct AuthenticatedManifest<'a> {
+struct AuthenticatedParts<'a> {
     header: CommitHeader,
     sig: [u8; 64],
     body: &'a [u8],
@@ -1267,7 +1333,7 @@ fn authenticate_manifest<'a>(
     expected: &CommitRef,
     expected_control_head: Option<[u8; 32]>,
     authorized_keys: &[VerifyingKey],
-) -> Result<AuthenticatedManifest<'a>, ManifestResolveError> {
+) -> Result<AuthenticatedParts<'a>, ManifestResolveError> {
     let header_len = u32::from_le_bytes(
         plaintext
             .get(..4)
@@ -1334,7 +1400,7 @@ fn authenticate_manifest<'a>(
             header.fmt_features,
         ));
     }
-    Ok(AuthenticatedManifest { header, sig, body })
+    Ok(AuthenticatedParts { header, sig, body })
 }
 
 /// Refuse when one object id is referenced with differing metadata.
@@ -1367,7 +1433,7 @@ pub fn verify_manifest_plaintext(
     expected_control_head: Option<[u8; 32]>,
     authorized_keys: &[VerifyingKey],
 ) -> Result<VerifiedManifest, ManifestResolveError> {
-    let AuthenticatedManifest { header, sig, body } =
+    let AuthenticatedParts { header, sig, body } =
         authenticate_manifest(plaintext, expected, expected_control_head, authorized_keys)?;
     if header.fmt_features & PIECED_INDEX != 0 {
         return Err(ManifestResolveError::Malformed);

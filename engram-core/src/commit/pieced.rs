@@ -35,6 +35,7 @@
 
 use super::*;
 use crate::envelope::ObjectType;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Header feature bit: the manifest body is a pieced root.
 pub const PIECED_INDEX: u64 = 1;
@@ -790,7 +791,7 @@ pub fn verify_pieced_root_plaintext(
     expected_control_head: Option<[u8; 32]>,
     authorized_keys: &[VerifyingKey],
 ) -> Result<AuthenticatedRoot, ManifestResolveError> {
-    let AuthenticatedManifest { header, sig, body } =
+    let AuthenticatedParts { header, sig, body } =
         authenticate_manifest(plaintext, expected, expected_control_head, authorized_keys)?;
     if header.fmt_features & PIECED_INDEX == 0 {
         return Err(ManifestResolveError::Malformed);
@@ -878,4 +879,389 @@ pub fn seal_index_piece(
         },
         wire,
     })
+}
+
+/// The authenticated root of either body format: the header, signature and
+/// validated tables that `entries_hash` binds. An unpieced root carries its
+/// entries; a pieced root carries its piece rows and entry table, and its
+/// items arrive later through [`load_entries`]. Readers authenticate once
+/// through [`verify_manifest_root_plaintext`] (or its object and chain
+/// variants) and then load with a caller-supplied piece source and
+/// [`Selection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthenticatedManifest {
+    /// A root without the [`PIECED_INDEX`] bit: entries are already present.
+    Unpieced(VerifiedManifest),
+    /// A root with the [`PIECED_INDEX`] bit: items live in index pieces.
+    Pieced(AuthenticatedRoot),
+}
+
+impl AuthenticatedManifest {
+    /// The signed header all formats share.
+    pub fn commit(&self) -> &SignedCommit {
+        match self {
+            Self::Unpieced(verified) => &verified.commit,
+            Self::Pieced(authenticated) => &authenticated.commit,
+        }
+    }
+
+    /// The piece rows of a pieced root, in packing order. Unpieced roots
+    /// have no pieces, so reuse lookup over this slice finds nothing.
+    pub fn piece_rows(&self) -> &[ObjRef] {
+        match self {
+            Self::Unpieced(_) => &[],
+            Self::Pieced(authenticated) => &authenticated.root.pieces,
+        }
+    }
+
+    /// Entry ids in root-table order.
+    pub fn entry_ids(&self) -> Vec<&str> {
+        match self {
+            Self::Unpieced(verified) => verified
+                .entries
+                .iter()
+                .map(|e| e.entry_id.as_str())
+                .collect(),
+            Self::Pieced(authenticated) => authenticated
+                .root
+                .entries
+                .iter()
+                .map(|e| e.entry_id.as_str())
+                .collect(),
+        }
+    }
+}
+
+/// Authenticate either body format and return its authenticated root. The
+/// header, signature, expected `CommitRef` fields, control head,
+/// `entries_hash` and feature-bit checks are shared; only the body decoding
+/// differs. Pieced roots additionally validate their tables
+/// (`PieceLayoutMismatch`); unpieced roots additionally check `state_root`
+/// and reference conflicts, as [`verify_manifest_plaintext`] does.
+///
+/// The unpieced-only [`verify_manifest_plaintext`] is kept for the existing
+/// module readers that still expect a `VerifiedManifest`; new readers use
+/// this function and [`load_entries`].
+pub fn verify_manifest_root_plaintext(
+    plaintext: &[u8],
+    expected: &CommitRef,
+    expected_control_head: Option<[u8; 32]>,
+    authorized_keys: &[ed25519_dalek::VerifyingKey],
+) -> Result<AuthenticatedManifest, ManifestResolveError> {
+    let AuthenticatedParts { header, sig, body } =
+        authenticate_manifest(plaintext, expected, expected_control_head, authorized_keys)?;
+    if header.fmt_features & PIECED_INDEX != 0 {
+        let root = decode_pieced_root(body)?;
+        if encode_pieced_root(&root).map_err(|_| ManifestResolveError::NonCanonicalBody)? != body {
+            return Err(ManifestResolveError::NonCanonicalBody);
+        }
+        let commit = SignedCommit { header, sig };
+        let mut references = Vec::new();
+        visit_refs(&commit, &root.pieces, &[], |reference| {
+            references.push(reference);
+        })?;
+        check_reference_conflicts(&references)?;
+        Ok(AuthenticatedManifest::Pieced(AuthenticatedRoot {
+            commit,
+            root,
+            references,
+        }))
+    } else {
+        let entries = decode_body(body).ok_or(ManifestResolveError::Malformed)?;
+        if encode_body(&entries).map_err(|_| ManifestResolveError::NonCanonicalBody)? != body {
+            return Err(ManifestResolveError::NonCanonicalBody);
+        }
+        if state_root(&entries) != header.state_root {
+            return Err(ManifestResolveError::StateRootMismatch);
+        }
+        let commit = SignedCommit { header, sig };
+        let mut references = Vec::new();
+        visit_refs(&commit, &[], &entries, |reference| {
+            references.push(reference);
+        })?;
+        check_reference_conflicts(&references)?;
+        Ok(AuthenticatedManifest::Unpieced(VerifiedManifest {
+            commit,
+            entries,
+            references,
+        }))
+    }
+}
+
+/// Object-id-bound variant of [`verify_manifest_root_plaintext`].
+pub fn verify_manifest_root_object(
+    object_id: [u8; 16],
+    plaintext: &[u8],
+    expected: &CommitRef,
+    expected_control_head: Option<[u8; 32]>,
+    authorized_keys: &[ed25519_dalek::VerifyingKey],
+) -> Result<AuthenticatedManifest, ManifestResolveError> {
+    if object_id != expected.object_id {
+        return Err(ManifestResolveError::ObjectIdMismatch);
+    }
+    verify_manifest_root_plaintext(plaintext, expected, expected_control_head, authorized_keys)
+}
+
+/// Chain-bound variant of [`verify_manifest_root_plaintext`]. The control
+/// chain is supplied by the caller after its own transport and full-chain
+/// verification.
+pub fn verify_manifest_root_plaintext_at_chain(
+    plaintext: &[u8],
+    expected: &CommitRef,
+    expected_control_head: Option<[u8; 32]>,
+    chain: &[crate::control::ControlRecord],
+) -> Result<AuthenticatedManifest, ManifestResolveError> {
+    let verifier =
+        ManifestVerifier::new(chain).map_err(|_| ManifestResolveError::ControlHeadNotFound)?;
+    verifier.verify_root_plaintext(plaintext, expected, expected_control_head)
+}
+
+/// Object-id- and chain-bound variant of [`verify_manifest_root_plaintext`].
+pub fn verify_manifest_root_object_at_chain(
+    object_id: [u8; 16],
+    plaintext: &[u8],
+    expected: &CommitRef,
+    expected_control_head: Option<[u8; 32]>,
+    chain: &[crate::control::ControlRecord],
+) -> Result<AuthenticatedManifest, ManifestResolveError> {
+    if object_id != expected.object_id {
+        return Err(ManifestResolveError::ObjectIdMismatch);
+    }
+    verify_manifest_root_plaintext_at_chain(plaintext, expected, expected_control_head, chain)
+}
+
+/// Which entries [`load_entries`] rebuilds. `All` rebuilds every entry and
+/// checks `state_root`; a subset naming every entry id in the root table is
+/// treated exactly as `All`, so no caller can skip that check by naming
+/// every entry. Any other subset fetches only the pieces its entries' spans
+/// name and returns only those entries, without a `state_root` check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    All,
+    Subset(BTreeSet<String>),
+}
+
+impl Selection {
+    /// The entry ids this selection names. `All` names every id in the root.
+    #[cfg(feature = "client")]
+    fn wanted_ids(&self, root_ids: &[&str]) -> BTreeSet<String> {
+        match self {
+            Self::All => root_ids.iter().map(|s| s.to_string()).collect(),
+            Self::Subset(ids) => ids.clone(),
+        }
+    }
+}
+
+/// The keys [`load_entries`] opens pieces with. Each piece row names its own
+/// key epoch: a piece reused across a rotation was sealed under an older
+/// epoch's base key, so the loader looks the row's epoch up in `bmks` (the
+/// same epoch-keyed list the keystore keeps). The account and keyset are
+/// shared by every piece of the manifest being loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PieceKeys {
+    pub bmks: BTreeMap<u32, [u8; 32]>,
+    pub account_id: [u8; 16],
+    pub keyset_id: [u8; 16],
+}
+
+/// The loaded entries of one [`load_entries`] call: the shape of
+/// [`VerifiedManifest`] plus the verified wire of each piece the loader
+/// fetched. Unpieced roots load with no fetches, so their map is empty.
+/// Nothing is returned on any error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedManifest {
+    pub commit: SignedCommit,
+    pub entries: Vec<Entry>,
+    pub references: Vec<ManifestRef>,
+    pub piece_wires: BTreeMap<[u8; 16], Vec<u8>>,
+}
+
+/// Load entries through the authenticated path: fetch, presence, wire
+/// binding, key lookup, open, digest and layout are checked in that order,
+/// with the matching typed refusal for each step. Each piece opens with the
+/// base key for its own row epoch, so a piece reused across a rotation still
+/// opens; a row whose epoch has no key refuses `PieceKeyUnavailable`, never
+/// `PieceOpenFailed`. Only the pieces the selection names are fetched; a
+/// selection that names every entry is treated exactly as [`Selection::All`],
+/// including the `state_root` check.
+///
+/// The fetcher returns `Ok(Some(wire))` for a present piece, `Ok(None)`
+/// when the object is absent from every source the caller reads, and
+/// `Err(detail)` for any other local, transport, auth or pin failure. An
+/// absent piece is `PieceMissing`; a failed fetch is never reported as
+/// missing.
+///
+/// After the pieces pass, the loader rebuilds the selected entries, checks
+/// `state_root` for full selections, walks header, all piece rows and the
+/// returned entries for [`ManifestResolveError::ConflictingReference`], and
+/// returns the entries with their references and verified wires.
+#[cfg(feature = "client")]
+pub fn load_entries(
+    authenticated: &AuthenticatedManifest,
+    keys: &PieceKeys,
+    mut fetch_piece: impl FnMut([u8; 16]) -> Result<Option<Vec<u8>>, String>,
+    selection: Selection,
+) -> Result<LoadedManifest, ManifestResolveError> {
+    match authenticated {
+        AuthenticatedManifest::Unpieced(verified) => {
+            let root_ids: Vec<&str> = verified
+                .entries
+                .iter()
+                .map(|e| e.entry_id.as_str())
+                .collect();
+            let root_set: BTreeSet<String> = root_ids.iter().map(|s| s.to_string()).collect();
+            let wanted = selection.wanted_ids(&root_ids);
+            if !wanted.is_subset(&root_set) {
+                return Err(ManifestResolveError::Malformed);
+            }
+            let full = wanted == root_set;
+            if full && state_root(&verified.entries) != verified.commit.header.state_root {
+                return Err(ManifestResolveError::StateRootMismatch);
+            }
+            let entries: Vec<Entry> = if full {
+                verified.entries.clone()
+            } else {
+                verified
+                    .entries
+                    .iter()
+                    .filter(|e| wanted.contains(&e.entry_id))
+                    .cloned()
+                    .collect()
+            };
+            let mut references = Vec::new();
+            visit_refs(&verified.commit, &[], &entries, |reference| {
+                references.push(reference);
+            })?;
+            check_reference_conflicts(&references)?;
+            Ok(LoadedManifest {
+                commit: verified.commit.clone(),
+                entries,
+                references,
+                piece_wires: BTreeMap::new(),
+            })
+        }
+        AuthenticatedManifest::Pieced(authenticated) => {
+            let root = &authenticated.root;
+            let root_ids: Vec<&str> = root.entries.iter().map(|e| e.entry_id.as_str()).collect();
+            let root_set: BTreeSet<String> = root_ids.iter().map(|s| s.to_string()).collect();
+            let wanted = selection.wanted_ids(&root_ids);
+            if !wanted.is_subset(&root_set) {
+                return Err(ManifestResolveError::Malformed);
+            }
+            let full = wanted == root_set;
+            // Entry indexes the selection names, in root-table order.
+            let wanted_indexes: Vec<usize> = root
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| wanted.contains(&e.entry_id))
+                .map(|(i, _)| i)
+                .collect();
+            // Piece indexes those entries' spans name, in table order.
+            let mut needed = vec![false; root.pieces.len()];
+            for &index in &wanted_indexes {
+                for span in &root.entries[index].spans {
+                    needed[span.piece as usize] = true;
+                }
+            }
+            let mut decoded: Vec<Option<IndexPiece>> = vec![None; root.pieces.len()];
+            let mut wires: BTreeMap<[u8; 16], Vec<u8>> = BTreeMap::new();
+            for (piece_index, needed) in needed.iter().enumerate() {
+                if !needed {
+                    continue;
+                }
+                let row = &root.pieces[piece_index];
+                let wire = fetch_piece(row.object_id)
+                    .map_err(ManifestResolveError::PieceFetchFailed)?
+                    .ok_or(ManifestResolveError::PieceMissing)?;
+                if wire.len() as u64 != row.wire_len
+                    || *blake3::hash(&wire).as_bytes() != row.wire_b3
+                {
+                    return Err(ManifestResolveError::PieceWireMismatch);
+                }
+                let encoding = crate::envelope::Encoding::from_u8(row.encoding_id)
+                    .ok_or(ManifestResolveError::PieceOpenFailed)?;
+                let bmk = keys
+                    .bmks
+                    .get(&row.key_epoch)
+                    .copied()
+                    .ok_or(ManifestResolveError::PieceKeyUnavailable(row.key_epoch))?;
+                let context = crate::envelope::ObjectContext {
+                    account_id: keys.account_id,
+                    keyset_id: keys.keyset_id,
+                    key_epoch: row.key_epoch,
+                    object_type: ObjectType::IndexPiece,
+                    object_id: row.object_id,
+                    encoding,
+                };
+                let plaintext = crate::envelope::open(&bmk, &context, &wire)
+                    .map_err(|_| ManifestResolveError::PieceOpenFailed)?;
+                if plaintext.len() as u64 != row.raw_len || piece_digest(&plaintext) != row.digest {
+                    return Err(ManifestResolveError::PieceDigestMismatch);
+                }
+                let piece = decode_index_piece(&plaintext)?;
+                check_piece_layout(root, piece_index as u32, &piece)?;
+                decoded[piece_index] = Some(piece);
+                wires.insert(row.object_id, wire);
+            }
+            let entries = if full {
+                let pieces: Vec<IndexPiece> = decoded
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(ManifestResolveError::PieceLayoutMismatch)?;
+                let rebuilt = assemble_entries(root, pieces)?;
+                if state_root(&rebuilt) != authenticated.commit.header.state_root {
+                    return Err(ManifestResolveError::StateRootMismatch);
+                }
+                rebuilt
+            } else {
+                let mut entries = Vec::with_capacity(wanted_indexes.len());
+                for &index in &wanted_indexes {
+                    let root_entry = &root.entries[index];
+                    let mut items = Vec::with_capacity(root_entry.item_count as usize);
+                    for span in &root_entry.spans {
+                        let piece = decoded[span.piece as usize]
+                            .as_ref()
+                            .ok_or(ManifestResolveError::PieceLayoutMismatch)?;
+                        let segment = piece
+                            .segments
+                            .iter()
+                            .find(|segment| {
+                                segment.entry_id == root_entry.entry_id
+                                    && segment.first_item == span.first_item
+                                    && segment.items.len() as u32 == span.item_count
+                            })
+                            .ok_or(ManifestResolveError::PieceLayoutMismatch)?;
+                        items.extend(segment.items.iter().cloned());
+                    }
+                    if items.len() as u32 != root_entry.item_count {
+                        return Err(ManifestResolveError::PieceLayoutMismatch);
+                    }
+                    entries.push(Entry {
+                        entry_id: root_entry.entry_id.clone(),
+                        adapter_version: root_entry.adapter_version,
+                        class: root_entry.class,
+                        capture_stamp: root_entry.capture_stamp,
+                        cursor_authority: root_entry.cursor_authority,
+                        items,
+                    });
+                }
+                entries
+            };
+            if crate::commit::validate_body_limits(&entries).is_err() {
+                return Err(ManifestResolveError::Malformed);
+            }
+            let mut references = Vec::new();
+            visit_refs(&authenticated.commit, &root.pieces, &entries, |reference| {
+                references.push(reference)
+            })?;
+            check_reference_conflicts(&references)?;
+            Ok(LoadedManifest {
+                commit: authenticated.commit.clone(),
+                entries,
+                references,
+                piece_wires: wires,
+            })
+        }
+    }
 }

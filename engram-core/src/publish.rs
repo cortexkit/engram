@@ -402,9 +402,28 @@ pub fn build_publication(
 /// Require every manifest reference in the typed closure and require the upload
 /// and pin union to equal that closure exactly. Indirect objects are permitted
 /// only when the staged closure names them; missing or extraneous inventory
-/// objects still abort publication.
+/// objects still abort publication. This unpieced-only form is kept for the
+/// existing publication builder and its tests; pieced publications use
+/// [`validate_pieced_reference_inventory`]..
 pub fn validate_reference_inventory(
     commit: &SignedCommit,
+    entries: &[Entry],
+    upload_ids: &[[u8; 16]],
+    pin_ids: &[[u8; 16]],
+    closure: &std::collections::BTreeMap<String, Vec<crate::staging::ChunkRef>>,
+) -> Result<(), String> {
+    validate_manifest_reference_inventory(commit, &[], entries, upload_ids, pin_ids, closure)
+}
+
+/// The closure check for either body format: the declared closure must
+/// contain every payload reference the entries name and every index piece
+/// the root rows name, and the upload-plus-pin inventory must equal that
+/// closure exactly. Unpieced roots pass no piece rows; pieced roots pass the
+/// authenticated root's rows, so a missing piece refuses here before any
+/// upload begins.
+pub fn validate_manifest_reference_inventory(
+    commit: &SignedCommit,
+    pieces: &[ObjRef],
     entries: &[Entry],
     upload_ids: &[[u8; 16]],
     pin_ids: &[[u8; 16]],
@@ -414,7 +433,7 @@ pub fn validate_reference_inventory(
     expected.extend(upload_ids.iter().copied());
     expected.extend(pin_ids.iter().copied());
     let mut visited = std::collections::BTreeSet::new();
-    crate::commit::visit_refs(commit, &[], entries, |reference| {
+    crate::commit::visit_refs(commit, pieces, entries, |reference| {
         visited.insert(reference.object_id);
     })
     .map_err(|error| error.to_string())?;
@@ -429,6 +448,20 @@ pub fn validate_reference_inventory(
         ));
     }
     Ok(())
+}
+
+/// The pieced publication's closure check: every payload and every piece
+/// row must be declared, and the upload-plus-pin inventory must equal that
+/// closure exactly.
+pub fn validate_pieced_reference_inventory(
+    commit: &SignedCommit,
+    pieces: &[ObjRef],
+    entries: &[Entry],
+    upload_ids: &[[u8; 16]],
+    pin_ids: &[[u8; 16]],
+    closure: &std::collections::BTreeMap<String, Vec<crate::staging::ChunkRef>>,
+) -> Result<(), String> {
+    validate_manifest_reference_inventory(commit, pieces, entries, upload_ids, pin_ids, closure)
 }
 
 #[cfg(test)]
