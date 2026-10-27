@@ -59,6 +59,12 @@ pub enum ObjectType {
     /// PageDb page map (base or patch) or page map chunk (§1, OA3).
     /// Index role, GC-collectible, 16 MiB caps.
     PageMap = 9,
+    /// One piece of a generation's split index: a run of entries' items
+    /// named by the signed root manifest. Index role and PageMap's caps;
+    /// GC-collectible and a closure member like the payloads it lists. Its
+    /// own type keeps the per-object key distinct from a chunk's, so a piece
+    /// can never be opened as a chunk or a chunk as a piece.
+    IndexPiece = 10,
 }
 
 impl ObjectType {
@@ -74,6 +80,7 @@ impl ObjectType {
             7 => Self::StagingJournal,
             8 => Self::DedupMap,
             9 => Self::PageMap,
+            10 => Self::IndexPiece,
             _ => return None,
         })
     }
@@ -82,7 +89,10 @@ impl ObjectType {
     /// beside the closed object-type decoder prevents a client and the
     /// gateway from developing different GC allowlists.
     pub const fn is_gc_collectible(self) -> bool {
-        matches!(self, Self::Chunk | Self::Slab | Self::PageMap)
+        matches!(
+            self,
+            Self::Chunk | Self::Slab | Self::PageMap | Self::IndexPiece
+        )
     }
 
     /// Fail closed for persisted numeric object types. Unknown values are
@@ -99,7 +109,7 @@ impl ObjectType {
                 Role::Manifest
             }
             Self::JournalIntent => Role::Journal,
-            Self::StagingJournal | Self::DedupMap | Self::PageMap => Role::Index,
+            Self::StagingJournal | Self::DedupMap | Self::PageMap | Self::IndexPiece => Role::Index,
         }
     }
 }
@@ -151,7 +161,7 @@ fn raw_len_cap(object_type: ObjectType) -> u64 {
             256 * 1024 * 1024
         }
         ObjectType::StagingJournal => STAGING_JOURNAL_PLAINTEXT_CAP,
-        ObjectType::PageMap => 16 * 1024 * 1024,
+        ObjectType::PageMap | ObjectType::IndexPiece => 16 * 1024 * 1024,
         ObjectType::Token | ObjectType::JournalIntent | ObjectType::TokenHeaderArchive => {
             1024 * 1024
         }
@@ -174,7 +184,8 @@ pub const fn wire_cap(object_type: ObjectType) -> u64 {
         ObjectType::Manifest
         | ObjectType::HeaderArchive
         | ObjectType::DedupMap
-        | ObjectType::PageMap => 16 * 1024 * 1024 + H,
+        | ObjectType::PageMap
+        | ObjectType::IndexPiece => 16 * 1024 * 1024 + H,
         // The staging journal is a local-only file: it is never uploaded, so
         // the edge ceiling has no bearing on it. It mirrors the whole
         // generation's commit body, which grows with every file the fleet
@@ -283,6 +294,12 @@ fn seal_size_error(object_type: ObjectType, unpadded_ct: u64) -> EnvelopeError {
     }
 }
 
+/// The zstd level every Zstd-encoded object is sealed with. Writers that
+/// choose between Raw and Zstd by comparing compressed size compress at this
+/// level so their choice matches the payload the seal will carry.
+#[cfg(feature = "client")]
+pub const SEAL_ZSTD_LEVEL: i32 = 12;
+
 /// Encode one object (§4.3): compress per encoding, build the canonical
 /// plaintext `encoded_len | raw_len | payload | padding`, pad the
 /// ciphertext length to its bucket, AEAD-seal with the header as AAD.
@@ -316,8 +333,8 @@ pub fn seal(
             // allocating compress_bound for a potentially 256 MiB input.
             let capacity = zstd::zstd_safe::compress_bound(content.len()).min(encoded_cap);
             let mut encoded = vec![0; capacity];
-            let mut compressor =
-                zstd::bulk::Compressor::new(12).map_err(|_| EnvelopeError::Malformed)?;
+            let mut compressor = zstd::bulk::Compressor::new(SEAL_ZSTD_LEVEL)
+                .map_err(|_| EnvelopeError::Malformed)?;
             let len = compressor
                 .compress_to_buffer(content, &mut encoded[..])
                 .map_err(|_| {
@@ -701,7 +718,7 @@ mod tests {
 
     #[test]
     fn bucket_tables_fit_wire_caps_and_uploaded_edge_limit() {
-        const TYPES: [ObjectType; 10] = [
+        const TYPES: [ObjectType; 11] = [
             ObjectType::Chunk,
             ObjectType::Slab,
             ObjectType::Manifest,
@@ -712,6 +729,7 @@ mod tests {
             ObjectType::StagingJournal,
             ObjectType::DedupMap,
             ObjectType::PageMap,
+            ObjectType::IndexPiece,
         ];
         let header = fmt::OBJECT_HEADER_LEN as u64;
         for object_type in TYPES {

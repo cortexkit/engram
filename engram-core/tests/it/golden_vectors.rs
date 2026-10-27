@@ -20,7 +20,7 @@ use engram_core::envelope::{
     bucket_ct_len, object_key, open, seal, Encoding, ObjectContext, ObjectType,
 };
 
-fn vec_dir() -> PathBuf {
+pub(crate) fn vec_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors")
 }
 
@@ -129,7 +129,7 @@ fn vector_keyed_gear() {
     check_pinned("gear_chunks.txt", &lines);
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -145,7 +145,7 @@ const WRITE_MISSING_VECTORS_ENV: &str = "ENGRAM_WRITE_MISSING_GOLDEN_VECTORS";
 /// `WRITE_MISSING_VECTORS_ENV`.
 /// Deleting a vector file to "fix" a failure is the §18 anti-pattern —
 /// a mismatch means the wire format changed and must become fmt=2.
-fn committed_vector(name: &str, current: &[u8]) -> Vec<u8> {
+pub(crate) fn committed_vector(name: &str, current: &[u8]) -> Vec<u8> {
     let path = vec_dir().join(name);
     match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -168,7 +168,7 @@ fn committed_vector(name: &str, current: &[u8]) -> Vec<u8> {
 }
 
 /// Compares a text vector byte-exact with its committed file.
-fn check_pinned(name: &str, content: &str) {
+pub(crate) fn check_pinned(name: &str, content: &str) {
     let committed = String::from_utf8(committed_vector(name, content.as_bytes()))
         .unwrap_or_else(|_| panic!("golden vector {name} is not UTF-8"));
     assert_eq!(

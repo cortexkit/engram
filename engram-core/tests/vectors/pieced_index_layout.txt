@@ -1,0 +1,6 @@
+entry broca/projA items 2 0:0:2
+entry configs/empty items 0
+entry configs/hosts items 1 1:0:1
+entry configs/tree items 2 1:0:2
+entry repo/2f612f/tree/2e items 2 2:0:2
+entry repo/2f622f/tree/2e items 6 3:0:3 4:3:3

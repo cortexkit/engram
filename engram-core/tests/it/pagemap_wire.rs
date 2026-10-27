@@ -54,7 +54,7 @@ fn pagemap_discriminant_numeric_roundtrip() {
         Some(ObjectType::PageMap)
     );
 
-    // Full round-trip across all defined discriminants 0..=9
+    // Full round-trip across all defined discriminants 0..=10
     let all_types = [
         (0, ObjectType::Chunk),
         (1, ObjectType::Slab),
@@ -66,6 +66,7 @@ fn pagemap_discriminant_numeric_roundtrip() {
         (7, ObjectType::StagingJournal),
         (8, ObjectType::DedupMap),
         (9, ObjectType::PageMap),
+        (10, ObjectType::IndexPiece),
     ];
     for (disc, ot) in all_types {
         assert_eq!(ot as u8, disc);
@@ -75,13 +76,13 @@ fn pagemap_discriminant_numeric_roundtrip() {
 
 #[test]
 fn from_u8_unknown_byte_still_refused() {
-    // Failing closed: undefined discriminants >= 10 must return None
-    assert_eq!(ObjectType::from_u8(10), None);
+    // Failing closed: undefined discriminants >= 11 must return None
+    // (10 is IndexPiece).
     assert_eq!(ObjectType::from_u8(11), None);
     assert_eq!(ObjectType::from_u8(100), None);
     assert_eq!(ObjectType::from_u8(255), None);
 
-    for b in 10u8..=255 {
+    for b in 11u8..=255 {
         assert_eq!(ObjectType::from_u8(b), None);
     }
 }
@@ -131,8 +132,11 @@ fn non_collectible_types_refused_by_gc_predicate() {
         );
     }
 
-    // Undefined discriminants fail closed
-    assert!(!ObjectType::is_gc_collectible_u8(10));
+    // Discriminant 10 is IndexPiece, which retention reclaims like the
+    // payloads it lists; the first undefined discriminant fails closed.
+    assert!(ObjectType::is_gc_collectible_u8(10));
+    assert_eq!(ObjectType::from_u8(10), Some(ObjectType::IndexPiece));
+    assert!(!ObjectType::is_gc_collectible_u8(11));
     assert!(!ObjectType::is_gc_collectible_u8(255));
 }
 

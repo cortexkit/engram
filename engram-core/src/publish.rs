@@ -414,7 +414,7 @@ pub fn validate_reference_inventory(
     expected.extend(upload_ids.iter().copied());
     expected.extend(pin_ids.iter().copied());
     let mut visited = std::collections::BTreeSet::new();
-    crate::commit::visit_refs(commit, entries, |reference| {
+    crate::commit::visit_refs(commit, &[], entries, |reference| {
         visited.insert(reference.object_id);
     })
     .map_err(|error| error.to_string())?;

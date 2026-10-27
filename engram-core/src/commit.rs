@@ -21,7 +21,9 @@ use std::collections::BTreeMap;
 
 use crate::control::{ChainError, ControlRecord, RosterFold};
 
+mod pieced;
 mod session_v2;
+pub use pieced::*;
 pub use session_v2::*;
 
 pub const CTX_COMMIT: &str = "engram/v1/commit";
@@ -593,6 +595,11 @@ impl SignedCommit {
         entries: &[Entry],
         key: &SigningKey,
     ) -> Result<Self, &'static str> {
+        // The bit tells readers the body is a pieced root; an unpieced body
+        // under it would be refused by every reader that knows the bit.
+        if header.fmt_features & PIECED_INDEX != 0 {
+            return Err("manifest_pieced_bit_on_unpieced_body");
+        }
         let body = encode_body(entries)?;
         header.entries_hash = entries_hash(&body);
         header.state_root = state_root(entries);
@@ -628,6 +635,9 @@ impl SignedCommit {
 
     /// Stored manifest plaintext: {header, sig, body} (§6.1).
     pub fn to_manifest_plaintext(&self, entries: &[Entry]) -> Result<Vec<u8>, &'static str> {
+        if self.header.fmt_features & PIECED_INDEX != 0 {
+            return Err("manifest_pieced_bit_on_unpieced_body");
+        }
         let hb = encode_header(&self.header)?;
         let mut e = Enc::default();
         e.bytes(&hb);
@@ -865,6 +875,9 @@ fn decode_header(bytes: &[u8]) -> Option<CommitHeader> {
 /// Verifies NOTHING — the caller runs signature + entries_hash + body
 /// re-encode checks (SignedCommit::verify / body_matches); this is
 /// parse-only by design so verification stays in one place.
+///
+/// A root with the [`PIECED_INDEX`] bit has no unpieced entry body, so this
+/// parser refuses it rather than reading the pieced tables as entries.
 pub fn decode_manifest_plaintext(bytes: &[u8]) -> Option<(SignedCommit, Vec<Entry>)> {
     let mut c = decode::Cursor::new(bytes);
     let header_len = c.u32()? as usize;
@@ -875,6 +888,9 @@ pub fn decode_manifest_plaintext(bytes: &[u8]) -> Option<(SignedCommit, Vec<Entr
     let rest_at = 4usize;
     let header_bytes = bytes.get(rest_at..rest_at + header_len)?;
     let header = decode_header(header_bytes)?;
+    if header.fmt_features & PIECED_INDEX != 0 {
+        return None;
+    }
     let sig_at = rest_at + header_len;
     let sig: [u8; 64] = bytes.get(sig_at..sig_at + 64)?.try_into().ok()?;
     let body_len_at = sig_at + 64;
@@ -892,7 +908,7 @@ pub fn decode_manifest_plaintext(bytes: &[u8]) -> Option<(SignedCommit, Vec<Entr
 /// The format-feature bits understood by this version of the manifest
 /// walker. A resolver must reject a future format rather than walking only
 /// the fields it happens to know about.
-pub const KNOWN_MANIFEST_FEATURE_BITS: u64 = 0;
+pub const KNOWN_MANIFEST_FEATURE_BITS: u64 = PIECED_INDEX;
 
 /// A reference emitted by the authenticated manifest walker. The object type
 /// is part of the reference's semantic position: a file's `Whole` ref is a
@@ -1009,9 +1025,12 @@ impl CommitHeader {
     }
 }
 
-/// Visit references in the complete manifest body and header.
+/// Visit references in the header, the index piece rows of a pieced root,
+/// and the given entries. An unpieced manifest has no piece rows, so passing
+/// any for one is refused as malformed.
 pub fn visit_refs(
     commit: &SignedCommit,
+    pieces: &[ObjRef],
     entries: &[Entry],
     mut visit: impl FnMut(ManifestRef),
 ) -> Result<(), ManifestResolveError> {
@@ -1020,7 +1039,13 @@ pub fn visit_refs(
             commit.header.fmt_features,
         ));
     }
+    if commit.header.fmt_features & PIECED_INDEX == 0 && !pieces.is_empty() {
+        return Err(ManifestResolveError::Malformed);
+    }
     commit.header.visit_refs(&mut visit);
+    for piece in pieces {
+        visit(index_piece_ref(piece));
+    }
     for entry in entries {
         entry.visit_refs(&mut visit);
     }
@@ -1055,6 +1080,10 @@ pub enum ManifestResolveError {
     ControlHeadNotFound,
     #[error("manifest contains conflicting metadata for object {0:02x?}")]
     ConflictingReference([u8; 16]),
+    /// A pieced root's piece table, entry spans or a piece's segments do not
+    /// describe one consistent layout.
+    #[error("index piece layout does not match the root")]
+    PieceLayoutMismatch,
 }
 
 /// Verify an authenticated manifest when the caller has the object id from
@@ -1220,15 +1249,25 @@ pub struct VerifiedManifest {
     pub references: Vec<ManifestRef>,
 }
 
-/// Authenticate the header before decoding the potentially large body. Canonical
-/// encodings are compared once; the frozen v1 state root is checked alongside
-/// the complete, length-prefixed entries hash before references are exposed.
-pub fn verify_manifest_plaintext(
-    plaintext: &[u8],
+/// The authenticated parts of a stored manifest: the header and signature,
+/// and the body bytes that `entries_hash` binds. Nothing in the body has been
+/// decoded yet.
+struct AuthenticatedManifest<'a> {
+    header: CommitHeader,
+    sig: [u8; 64],
+    body: &'a [u8],
+}
+
+/// Authenticate a manifest's framing, header, signature, expected CommitRef
+/// fields, control head and `entries_hash`, and refuse feature bits this
+/// build does not know. Both body formats share these checks; only the body
+/// decoding that follows differs.
+fn authenticate_manifest<'a>(
+    plaintext: &'a [u8],
     expected: &CommitRef,
     expected_control_head: Option<[u8; 32]>,
     authorized_keys: &[VerifyingKey],
-) -> Result<VerifiedManifest, ManifestResolveError> {
+) -> Result<AuthenticatedManifest<'a>, ManifestResolveError> {
     let header_len = u32::from_le_bytes(
         plaintext
             .get(..4)
@@ -1289,18 +1328,19 @@ pub fn verify_manifest_plaintext(
     if entries_hash(body) != header.entries_hash {
         return Err(ManifestResolveError::BodyHashMismatch);
     }
-    let entries = decode_body(body).ok_or(ManifestResolveError::Malformed)?;
-    if encode_body(&entries).map_err(|_| ManifestResolveError::NonCanonicalBody)? != body {
-        return Err(ManifestResolveError::NonCanonicalBody);
+    // Decide the body format only from bits this build understands.
+    if header.fmt_features & !KNOWN_MANIFEST_FEATURE_BITS != 0 {
+        return Err(ManifestResolveError::UnknownFeatureBits(
+            header.fmt_features,
+        ));
     }
-    if state_root(&entries) != header.state_root {
-        return Err(ManifestResolveError::StateRootMismatch);
-    }
-    let commit = SignedCommit { header, sig };
-    let mut references = Vec::new();
-    visit_refs(&commit, &entries, |reference| references.push(reference))?;
+    Ok(AuthenticatedManifest { header, sig, body })
+}
+
+/// Refuse when one object id is referenced with differing metadata.
+fn check_reference_conflicts(references: &[ManifestRef]) -> Result<(), ManifestResolveError> {
     let mut by_id: BTreeMap<[u8; 16], &ManifestRef> = BTreeMap::new();
-    for reference in &references {
+    for reference in references {
         if by_id
             .insert(reference.object_id, reference)
             .is_some_and(|previous| previous != reference)
@@ -1310,6 +1350,41 @@ pub fn verify_manifest_plaintext(
             ));
         }
     }
+    Ok(())
+}
+
+/// Authenticate the header before decoding the potentially large body. Canonical
+/// encodings are compared once; the frozen v1 state root is checked alongside
+/// the complete, length-prefixed entries hash before references are exposed.
+///
+/// This verifier returns a manifest's entries, which only an unpieced body
+/// carries. A pieced root (the [`PIECED_INDEX`] bit) holds its items in index
+/// pieces and is refused here as malformed; [`verify_pieced_root_plaintext`]
+/// authenticates it instead.
+pub fn verify_manifest_plaintext(
+    plaintext: &[u8],
+    expected: &CommitRef,
+    expected_control_head: Option<[u8; 32]>,
+    authorized_keys: &[VerifyingKey],
+) -> Result<VerifiedManifest, ManifestResolveError> {
+    let AuthenticatedManifest { header, sig, body } =
+        authenticate_manifest(plaintext, expected, expected_control_head, authorized_keys)?;
+    if header.fmt_features & PIECED_INDEX != 0 {
+        return Err(ManifestResolveError::Malformed);
+    }
+    let entries = decode_body(body).ok_or(ManifestResolveError::Malformed)?;
+    if encode_body(&entries).map_err(|_| ManifestResolveError::NonCanonicalBody)? != body {
+        return Err(ManifestResolveError::NonCanonicalBody);
+    }
+    if state_root(&entries) != header.state_root {
+        return Err(ManifestResolveError::StateRootMismatch);
+    }
+    let commit = SignedCommit { header, sig };
+    let mut references = Vec::new();
+    visit_refs(&commit, &[], &entries, |reference| {
+        references.push(reference)
+    })?;
+    check_reference_conflicts(&references)?;
     Ok(VerifiedManifest {
         commit,
         entries,
@@ -1939,7 +2014,9 @@ mod decode_tests {
             ],
         }];
         let header = CommitHeader {
-            fmt_features: 7,
+            // Bit 0 marks a pieced root, which this unpieced fixture is not;
+            // the remaining bits are unknown to the parser and must survive.
+            fmt_features: 6,
             writer_device_id: [0xD1; 16],
             writer_device_seq: 3,
             control_head: [0xC0; 32],
@@ -2038,7 +2115,7 @@ mod decode_tests {
         assert_eq!(ids, [[2; 16], [4; 16], [6; 16]].into_iter().collect());
 
         let mut unknown_header = sc.header.clone();
-        unknown_header.fmt_features = 1;
+        unknown_header.fmt_features = 2;
         let unknown = SignedCommit::build(unknown_header, &entries, &key).unwrap();
         let unknown_plaintext = unknown.to_manifest_plaintext(&entries).unwrap();
         let unknown_expected = CommitRef {
@@ -2052,7 +2129,7 @@ mod decode_tests {
                 None,
                 &[key.verifying_key()]
             ),
-            Err(ManifestResolveError::UnknownFeatureBits(1))
+            Err(ManifestResolveError::UnknownFeatureBits(2))
         ));
     }
 

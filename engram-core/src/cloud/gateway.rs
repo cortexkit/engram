@@ -20,6 +20,7 @@ pub fn is_publication_object_type(object_type: u8) -> bool {
                 | ObjectType::Manifest
                 | ObjectType::HeaderArchive
                 | ObjectType::PageMap
+                | ObjectType::IndexPiece
         )
     )
 }
@@ -31,7 +32,7 @@ pub fn is_publication_object_type(object_type: u8) -> bool {
 pub fn is_closure_member_type(object_type: u8) -> bool {
     matches!(
         ObjectType::from_u8(object_type),
-        Some(ObjectType::Chunk | ObjectType::Slab | ObjectType::PageMap)
+        Some(ObjectType::Chunk | ObjectType::Slab | ObjectType::PageMap | ObjectType::IndexPiece)
     )
 }
 

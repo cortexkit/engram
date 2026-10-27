@@ -11,6 +11,7 @@ mod local_loop_e2e;
 mod mem_rows;
 mod pagemap;
 mod pagemap_wire;
+mod pieced_index;
 mod publish_v2;
 mod reclamation_v2;
 mod session_v2;
