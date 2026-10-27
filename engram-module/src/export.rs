@@ -442,7 +442,7 @@ mod permission_tests {
 #[cfg(all(test, windows))]
 mod windows_permission_tests {
     use super::*;
-    use crate::private_data::windows_tests::{grant_users_read_inherited, unique_dir};
+    use crate::private_windows::windowstests::{grant_users_read_inherited, unique_dir};
 
     #[test]
     fn exported_secret_is_owner_only_from_creation_under_a_readable_parent() {

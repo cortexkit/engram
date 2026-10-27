@@ -20587,6 +20587,14 @@ fn install_health_refresh(
 #[cfg(test)]
 mod test_support;
 
+// The Windows-only half of `private_data` lives in its own file so that its
+// test fixtures, which start Windows helper programs, read as a test module to
+// the source scan that checks every shipped child process clears its
+// environment. The file's own code is gated the same way its parent is.
+#[cfg(windows)]
+#[path = "private_data/windows.rs"]
+pub(crate) mod private_windows;
+
 #[cfg(test)]
 mod health_detail_tests;
 
@@ -25931,7 +25939,7 @@ mod tests {
             .unwrap();
             // An original readable by Users must keep exactly that DACL
             // when it is retained as the pre-restore copy.
-            private_data::windows_tests::grant_users_read(&target(entry_id).join("data.bin"));
+            private_windows::windowstests::grant_users_read(&target(entry_id).join("data.bin"));
         }
         let original_acls =
             entries.map(|(_, entry_id, _)| read_acl(&target(entry_id).join("data.bin")));

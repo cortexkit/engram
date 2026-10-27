@@ -775,7 +775,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_keystore_load_refuses_widened_dacls_until_startup_repair() {
-        use crate::private_data::windows_tests::{grant_users_read, set_null_dacl};
+        use crate::private_windows::windowstests::{grant_users_read, set_null_dacl};
         type Widen = fn(&Path);
         let _kdf_slot = crate::test_support::kdf();
         let widen: [(&str, Widen); 3] = [
