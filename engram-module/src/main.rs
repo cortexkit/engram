@@ -28841,7 +28841,13 @@ mod tests {
         assert!(plan.pin_ids.is_empty());
         assert!(!plan.declaration.support.is_empty());
         assert_eq!(plan.declaration.entries.len(), 3);
-        assert_eq!(row.generation_closure_entries.as_ref().unwrap().len(), 3);
+        // Three entries plus the one line that counts the shared pieces once.
+        let closure_entries = row.generation_closure_entries.as_ref().unwrap();
+        assert_eq!(closure_entries.len(), 4);
+        assert_eq!(
+            closure_entries.get("(index pieces)"),
+            Some(&(piece_claims.len() as u64))
+        );
         assert_eq!(
             row.entry_new
                 .as_ref()
