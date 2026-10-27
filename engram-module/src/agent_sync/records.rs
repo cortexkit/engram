@@ -152,7 +152,8 @@ impl LocalRecords {
     /// floor was `floor_before_read`. An answer below that floor means the
     /// cloud rolled back. An answer at or above it but below the current
     /// floor is only stale: this module confirmed a newer version while the
-    /// read was in flight, so the read reports that newer local copy instead.
+    /// read was in flight, so the read answers from that newer local copy as
+    /// `local_view` does (stale, or `unavailable` while a write is pending).
     fn confirmed(
         &self,
         root: &Path,
