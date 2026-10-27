@@ -16112,15 +16112,23 @@ impl EngramState {
             0
         };
         let _ = &expected_head;
+        // Each entry counts only its own payload objects. A piece is shared by
+        // every entry it holds items for, so counting it per entry would
+        // charge one object several times and refuse captures that fit;
+        // pieces are counted once, as their own line.
+        let piece_ids: std::collections::BTreeSet<[u8; 16]> =
+            pieced_root.pieces.iter().map(|row| row.object_id).collect();
         let mut closure_by_entry: std::collections::BTreeMap<String, u64> =
             std::collections::BTreeMap::new();
         for (entry_id, references) in &extended_closure {
             let distinct: std::collections::BTreeSet<[u8; 16]> = references
                 .iter()
                 .map(|reference| reference.object_id)
+                .filter(|object_id| !piece_ids.contains(object_id))
                 .collect();
             closure_by_entry.insert(entry_id.clone(), distinct.len() as u64);
         }
+        closure_by_entry.insert("(index pieces)".to_string(), piece_ids.len() as u64);
         let closure_projection =
             engram_core::staging::generation_closure_within(&closure_by_entry, closure_limit)
                 .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
