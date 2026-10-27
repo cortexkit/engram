@@ -10573,56 +10573,6 @@ fn manifest_verifier_for_local_read(
     }
 }
 
-/// A verified chain authorizes the signer at the manifest's own control head.
-/// Without that history, a signer missing from today's roster is unknown rather
-/// than corrupt; body and CommitRef failures remain corruption in either mode.
-fn verify_manifest_with_available_chain(
-    object_id: [u8; 16],
-    plaintext: &[u8],
-    expected: &engram_core::commit::CommitRef,
-    verifier: Option<&ManifestVerifier>,
-    keystore: &keystore::Keystore,
-) -> Result<engram_core::commit::VerifiedManifest, (String, String)> {
-    let verification = match verifier {
-        Some(verifier) => verifier.verify_object(object_id, plaintext, expected, None),
-        None => {
-            let own_key = ed25519_dalek::SigningKey::from_bytes(&keystore.device_seed);
-            let mut roster_keys = vec![own_key.verifying_key()];
-            // A roster entry that is not a valid point cannot have signed
-            // anything, so it is left out rather than failing every check.
-            roster_keys.extend(
-                keystore
-                    .roster_devices
-                    .iter()
-                    .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
-            );
-            engram_core::commit::verify_manifest_object(
-                object_id,
-                plaintext,
-                expected,
-                None,
-                &roster_keys,
-            )
-        }
-    };
-
-    match verification {
-        Err(engram_core::commit::ManifestResolveError::UnauthorizedSignature)
-            if verifier.is_none() =>
-        {
-            Err((
-                "authorization_unavailable_offline".into(),
-                "manifest signer is not in the current roster; connect to the cloud to verify its historical authorization".into(),
-            ))
-        }
-        Err(error) => Err((
-            "object_corrupt".into(),
-            format!("manifest resolver: {error}"),
-        )),
-        Ok(verified) => Ok(verified),
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RestoreOrigin {
     author: [u8; 16],
@@ -10799,32 +10749,6 @@ fn cached_verifier(
 /// them (a manifest signed before this device's key rotated, or by a device
 /// since revoked) is checked against the verified control chain at the
 /// manifest's own control head, which `verifier` supplies only in that case.
-fn verify_ledger_manifest<'v>(
-    plaintext: &[u8],
-    expected: &engram_core::commit::CommitRef,
-    keystore: &keystore::Keystore,
-    verifier: &dyn Fn() -> Result<Option<&'v ManifestVerifier>, (String, String)>,
-) -> Result<engram_core::commit::VerifiedManifest, (String, String)> {
-    match verify_manifest_with_available_chain(
-        expected.object_id,
-        plaintext,
-        expected,
-        None,
-        keystore,
-    ) {
-        Err((code, _)) if code == "authorization_unavailable_offline" => {
-            verify_manifest_with_available_chain(
-                expected.object_id,
-                plaintext,
-                expected,
-                verifier()?,
-                keystore,
-            )
-        }
-        other => other,
-    }
-}
-
 /// The CommitRef a local generation row names for its manifest. Every
 /// generation manifest is sealed zstd.
 fn generation_commit_ref(row: &engram_store::GenerationRow) -> engram_core::commit::CommitRef {
@@ -26259,25 +26183,31 @@ mod tests {
             .unwrap();
 
         // The unchanged entries must report newObjects == 0 and newBytes == 0
+        // The demo group packs every entry's items into one shared index piece,
+        // so an unchanged entry still seals that fresh piece: one new object
+        // holding the piece wire and no new payload.
+        let gen2_pieces = pieced_root_rows(&state, &gen2);
+        assert_eq!(gen2_pieces.len(), 1);
+        let gen2_piece_wire = gen2_pieces[0].wire_len;
         assert_eq!(
             small_entry["newObjects"],
-            json!(0),
-            "unchanged packed small-file entry must have newObjects == 0"
+            json!(1),
+            "unchanged packed small-file entry must seal the shared fresh piece"
         );
         assert_eq!(
             small_entry["newBytes"],
-            json!(0),
-            "unchanged packed small-file entry must have newBytes == 0"
+            json!(gen2_piece_wire),
+            "unchanged packed small-file entry must count only the shared piece"
         );
         assert_eq!(
             db_entry["newObjects"],
-            json!(0),
-            "unchanged PageDb entry must have newObjects == 0"
+            json!(1),
+            "unchanged PageDb entry must seal the shared fresh piece"
         );
         assert_eq!(
             db_entry["newBytes"],
-            json!(0),
-            "unchanged PageDb entry must have newBytes == 0"
+            json!(gen2_piece_wire),
+            "unchanged PageDb entry must count only the shared piece"
         );
 
         // The changed entry must report newObjects > 0 and newBytes > 0
@@ -26292,14 +26222,19 @@ mod tests {
             "changed large entry must have newBytes > 0"
         );
 
-        // Totals on lastGeneration must equal the sums over entries
+        // Totals on lastGeneration must equal the sums over entries,
+        // shared pieces counted once per entry that names them.
+        let small_new_objs = small_entry["newObjects"].as_u64().unwrap();
+        let small_new_bytes = small_entry["newBytes"].as_u64().unwrap();
+        let db_new_objs = db_entry["newObjects"].as_u64().unwrap();
+        let db_new_bytes = db_entry["newBytes"].as_u64().unwrap();
         assert_eq!(
             status2["lastGeneration"]["newObjects"],
-            json!(large_new_objs)
+            json!(large_new_objs + small_new_objs + db_new_objs)
         );
         assert_eq!(
             status2["lastGeneration"]["newBytes"],
-            json!(large_new_bytes)
+            json!(large_new_bytes + small_new_bytes + db_new_bytes)
         );
 
         // Wire size check: the sealed object's file on disk matches newBytes
@@ -26346,15 +26281,29 @@ mod tests {
             .unwrap();
         let db_entry3 = entries3.iter().find(|e| e["entryId"] == "demo/db").unwrap();
 
+        // The demo group still shares one fresh piece in generation 3, so the
+        // unchanged large entry seals that piece even with no new payload.
+        let gen3_row = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(Some(
+                status3["lastGeneration"]["generation"].as_u64().unwrap(),
+            ))
+            .unwrap()
+            .unwrap();
+        let gen3_pieces = pieced_root_rows(&state, &gen3_row);
+        assert_eq!(gen3_pieces.len(), 1);
+        let gen3_piece_wire = gen3_pieces[0].wire_len;
         assert_eq!(
             large_entry3["newObjects"],
-            json!(0),
-            "unchanged large filetree entry must have newObjects == 0"
+            json!(1),
+            "unchanged large filetree entry must seal the shared fresh piece"
         );
         assert_eq!(
             large_entry3["newBytes"],
-            json!(0),
-            "unchanged large filetree entry must have newBytes == 0"
+            json!(gen3_piece_wire),
+            "unchanged large filetree entry must count only the shared piece"
         );
 
         let small_objs = small_entry3["newObjects"].as_u64().unwrap();
@@ -26367,13 +26316,15 @@ mod tests {
         assert!(db_objs > 0);
         assert!(db_bytes > 0);
 
+        let large_objs3 = large_entry3["newObjects"].as_u64().unwrap();
+        let large_bytes3 = large_entry3["newBytes"].as_u64().unwrap();
         assert_eq!(
             status3["lastGeneration"]["newObjects"],
-            json!(small_objs + db_objs)
+            json!(large_objs3 + small_objs + db_objs)
         );
         assert_eq!(
             status3["lastGeneration"]["newBytes"],
-            json!(small_bytes + db_bytes)
+            json!(large_bytes3 + small_bytes + db_bytes)
         );
 
         drop(conn);
@@ -29118,6 +29069,49 @@ mod tests {
         }
     }
 
+    fn pieced_root_for_row(
+        state: &EngramState,
+        row: &engram_store::GenerationRow,
+    ) -> engram_core::commit::PiecedRoot {
+        let ks = state.enrollment().unwrap();
+        let kf = state.keystore.as_ref().unwrap();
+        let staging_root = kf.data_dir().join("staging");
+        let staging_dir = staging_root.join(hex16(&row.pub_id));
+        let wire = std::fs::read(staging_dir.join(hex16(&row.manifest_object_id))).unwrap();
+        let bmk = ks.bmk_for_epoch(row.key_epoch).unwrap();
+        let context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: row.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: row.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let plaintext = engram_core::envelope::open(&bmk, &context, &wire).unwrap();
+        let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let mut roster_keys = vec![own_key.verifying_key()];
+        roster_keys.extend(
+            ks.roster_devices
+                .iter()
+                .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
+        );
+        let expected = generation_commit_ref(row);
+        let authenticated = engram_core::commit::verify_manifest_root_object(
+            row.manifest_object_id,
+            &plaintext,
+            &expected,
+            None,
+            &roster_keys,
+        )
+        .unwrap();
+        match authenticated {
+            engram_core::commit::AuthenticatedManifest::Pieced(authenticated) => authenticated.root,
+            engram_core::commit::AuthenticatedManifest::Unpieced(_) => {
+                panic!("capture must write the pieced format")
+            }
+        }
+    }
+
     #[test]
     fn pieced_two_generation_reuse_restores_from_cloud_alone() {
         let _kdf_slot = crate::test_support::kdf();
@@ -30766,11 +30760,23 @@ mod tests {
         assert_eq!(escalation["limit"], json!(limit));
         assert_eq!(escalation["projectedClosure"], json!(closure));
         assert_eq!(escalation["unescalatedClosure"], json!(natural_closure));
-        // The generation's recorded closure (what the gate counted) is the
-        // same number.
+        // The generation's recorded closure is what the gate counted: payload
+        // slabs plus the pieced index pieces, which now count toward the
+        // 65,536-object closure. The escalation projection above is payload
+        // only; the gate's projection adds the pieces.
+        let pressured_row = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(None)
+            .unwrap()
+            .unwrap();
+        let pressured_pieces = pieced_root_rows(&state, &pressured_row);
+        assert!(!pressured_pieces.is_empty());
+        let piece_count = pressured_pieces.len() as u64;
         assert_eq!(
             status["generationClosure"]["used"],
-            json!(closure),
+            json!(closure + piece_count),
             "{status}"
         );
 
@@ -31387,23 +31393,59 @@ mod tests {
             .filter(|edge| edge.entry_pseudonym == pseudonym)
             .map(|edge| edge.object_id)
             .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(supported, object_ids(base_items));
+        // The carried entry's support is its payload objects plus the index
+        // pieces holding its items: payload reused from the base journal,
+        // pieces sealed fresh with no published base to reuse from.
+        let store = state.store.as_ref().unwrap();
+        let carried_row = store
+            .generation(Some(carried_run["generation"].as_u64().unwrap()))
+            .unwrap()
+            .unwrap();
+        let carried_root = pieced_root_for_row(&state, &carried_row);
+        let carried_entry = carried_root
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == "beta/state")
+            .expect("carried root must describe beta/state");
+        let mut expected = object_ids(base_items);
+        for span in &carried_entry.spans {
+            expected.insert(carried_root.pieces[span.piece as usize].object_id);
+        }
+        assert_eq!(supported, expected);
         let claimed = declaration
             .closure
             .iter()
             .map(|claim| claim.object_id)
             .collect::<std::collections::BTreeSet<_>>();
         assert!(supported.is_subset(&claimed));
-        let pinned = carried_journal
-            .publication
-            .as_ref()
-            .unwrap()
-            .pin_ids
-            .clone();
+        // The carried payload is reused by reference (pin); with no published
+        // head to reuse index pieces from, the carried entry's pieces are
+        // sealed fresh and uploaded. This is the legitimate pieced change:
+        // closure and support now include pieces.
+        let plan = carried_journal.publication.as_ref().unwrap();
+        let pinned: std::collections::BTreeSet<[u8; 16]> = plan.pin_ids.iter().copied().collect();
+        let uploads: std::collections::BTreeSet<[u8; 16]> =
+            plan.upload_ids.iter().copied().collect();
+        let payload_ids = object_ids(base_items);
         assert!(
-            supported.iter().all(|object_id| pinned.contains(object_id)),
-            "carried objects are reused by reference, never uploaded again"
+            payload_ids
+                .iter()
+                .all(|object_id| pinned.contains(object_id)),
+            "carried payload objects are reused by reference, never uploaded again"
         );
+        let piece_ids: std::collections::BTreeSet<[u8; 16]> = carried_entry
+            .spans
+            .iter()
+            .map(|span| carried_root.pieces[span.piece as usize].object_id)
+            .collect();
+        assert!(!piece_ids.is_empty());
+        assert!(
+            piece_ids
+                .iter()
+                .all(|object_id| uploads.contains(object_id)),
+            "carried pieces are sealed fresh with no published base to reuse from"
+        );
+        assert_eq!(supported, payload_ids.union(&piece_ids).copied().collect());
 
         write_fleet_module(&data_home, "beta", "beta/state", 0x22);
         let after = state
@@ -37081,27 +37123,31 @@ mod tests {
         assert_eq!(entries[0]["entryId"], "visual/alpha");
         assert_eq!(entries[0]["objects"], 1);
         assert_eq!(entries[0]["bytes"], 96_000);
-        assert_eq!(entries[0]["newObjects"], 1);
+        // One payload chunk plus the single shared index piece for the visual
+        // group, which holds both alpha's and zeta's items.
+        assert_eq!(entries[0]["newObjects"], 2);
         let alpha_new_bytes = entries[0]["newBytes"].as_u64().unwrap();
         assert!(alpha_new_bytes > 0);
 
         assert_eq!(entries[1]["entryId"], "visual/empty");
         assert_eq!(entries[1]["objects"], 0);
         assert_eq!(entries[1]["bytes"], 0);
-        assert_eq!(entries[1]["newObjects"], 0);
-        assert_eq!(entries[1]["newBytes"], 0);
+        // The empty file still seals one item into the shared piece, so it
+        // counts that piece and no payload.
+        assert_eq!(entries[1]["newObjects"], 1);
+        assert_eq!(entries[1]["newBytes"], 4139);
 
         assert_eq!(entries[2]["entryId"], "visual/zeta");
         assert_eq!(entries[2]["objects"], 1);
         assert_eq!(entries[2]["bytes"], 96_000);
-        assert_eq!(entries[2]["newObjects"], 1);
+        assert_eq!(entries[2]["newObjects"], 2);
         let zeta_new_bytes = entries[2]["newBytes"].as_u64().unwrap();
         assert!(zeta_new_bytes > 0);
 
-        assert_eq!(status["lastGeneration"]["newObjects"], json!(2));
+        assert_eq!(status["lastGeneration"]["newObjects"], json!(5));
         assert_eq!(
             status["lastGeneration"]["newBytes"],
-            json!(alpha_new_bytes + zeta_new_bytes)
+            json!(alpha_new_bytes + 4139 + zeta_new_bytes)
         );
         assert!(entries.iter().all(|entry| entry.get("mechanism").is_none()),
             "the current manifest format does not carry capture mechanisms, so status must not guess them");
@@ -43411,16 +43457,16 @@ mod tests {
                 &wire,
             )
             .unwrap();
-            verify_ledger_manifest(
+            verify_root_with_available_chain(
+                generation.manifest_object_id,
                 &plaintext,
                 &generation_commit_ref(generation),
+                cached_verifier(&verifier, || {
+                    fetches.set(fetches.get() + 1);
+                    manifest_verifier(&chain).map(Some)
+                })
+                .expect("chain verifier must be available"),
                 &rotated,
-                &|| {
-                    cached_verifier(&verifier, || {
-                        fetches.set(fetches.get() + 1);
-                        manifest_verifier(&chain).map(Some)
-                    })
-                },
             )
             .expect("the historical roster authorizes the pre-rotation signer");
         }
