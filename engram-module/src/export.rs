@@ -55,12 +55,7 @@ fn io(path: impl Into<PathBuf>, source: std::io::Error) -> ExportError {
     }
 }
 
-/// Export one generation's manifest-derived object closure.
-///
-/// The manifest is included in `objects`, so a complete export has one file per
-/// object needed to locate and restore the generation. Payload fetch failures
-/// are accumulated in `missing`; the manifest itself must be available because
-/// no honest closure can be reported without decoding it.
+/// Cloud reads an export falls back to when an object is not in local staging.
 pub trait CloudObjectReader: Sync {
     fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError>;
 
@@ -89,6 +84,14 @@ impl CloudObjectReader for cloud::CloudTarget {
     }
 }
 
+/// Export one generation's manifest-derived object closure.
+///
+/// The manifest root and, for a pieced root, every index piece are included
+/// in `objects` and `bytes`, so a complete export has one file per object
+/// needed to locate and restore the generation. Payload fetch failures are
+/// accumulated in `missing`. The root and every piece must be available,
+/// because no honest closure can be reported without decoding them: a piece
+/// the loader cannot supply fails the export as `ManifestInvalid`.
 pub fn export_generation(
     store: &engram_store::EngramStore,
     keystore_file: &keystore::KeystoreFile,
@@ -666,6 +669,236 @@ mod transport_tests {
     impl CloudObjectReader for Offline {
         fn get_object(&self, _: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
             Err(cloud::CloudError::Http("transport offline".into()))
+        }
+    }
+    /// A cloud that answers but holds none of the requested objects (404).
+    struct Absent;
+    impl CloudObjectReader for Absent {
+        fn get_object(&self, _: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
+            Ok(None)
+        }
+    }
+
+    /// Open and authenticate a manifest root with nothing but a keystore and
+    /// the generation's CommitRef: the keystore's own device key and roster
+    /// are the authorized signers, as for a manifest this device wrote.
+    fn authenticate_root(
+        ks: &keystore::Keystore,
+        generation: &engram_store::GenerationRow,
+        wire: &[u8],
+    ) -> engram_core::commit::AuthenticatedManifest {
+        let plaintext = engram_core::envelope::open(
+            &ks.bmk_for_epoch(generation.key_epoch).unwrap(),
+            &engram_core::envelope::ObjectContext {
+                account_id: ks.account_id,
+                keyset_id: ks.keyset_id,
+                object_id: generation.manifest_object_id,
+                object_type: engram_core::envelope::ObjectType::Manifest,
+                key_epoch: generation.key_epoch,
+                encoding: engram_core::envelope::Encoding::Zstd,
+            },
+            wire,
+        )
+        .unwrap();
+        let mut signers =
+            vec![ed25519_dalek::SigningKey::from_bytes(&ks.device_seed).verifying_key()];
+        signers.extend(
+            ks.roster_devices
+                .iter()
+                .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
+        );
+        engram_core::commit::verify_manifest_root_object(
+            generation.manifest_object_id,
+            &plaintext,
+            &engram_core::commit::CommitRef {
+                object_id: generation.manifest_object_id,
+                commit_hash: generation.commit_hash,
+                key_epoch: generation.key_epoch,
+                encoding_id: engram_core::envelope::Encoding::Zstd as u8,
+            },
+            None,
+            &signers,
+        )
+        .unwrap()
+    }
+
+    /// Object files in an export directory (32-hex-character names), with
+    /// their sizes. The keystore and the manifest digest record are not
+    /// objects.
+    fn exported_objects(dir: &Path) -> std::collections::BTreeMap<String, u64> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name.len() == 32 && name.chars().all(|c| c.is_ascii_hexdigit()))
+                    .then(|| (name, entry.metadata().unwrap().len()))
+            })
+            .collect()
+    }
+
+    /// An export stands alone: from the export directory and the keystore it
+    /// carries, the root authenticates, every index piece loads from that
+    /// directory, every entry rebuilds with a matching `state_root`, and every
+    /// payload the entries reference is present. The reported counts cover
+    /// exactly the object files written: the root, each piece and each
+    /// payload.
+    #[test]
+    fn export_round_trip_rebuilds_every_entry_from_the_export_directory_alone() {
+        let (path, state, generation) = fixture();
+        let staging = path.join("staging").join(hex16(&generation.pub_id));
+        let ks = state.enrollment().unwrap();
+        let staged_wire = fs::read(staging.join(hex16(&generation.manifest_object_id))).unwrap();
+        let staged_root = authenticate_root(&ks, &generation, &staged_wire);
+        let piece_rows = staged_root.piece_rows().to_vec();
+        assert!(
+            matches!(
+                staged_root,
+                engram_core::commit::AuthenticatedManifest::Pieced(_)
+            ),
+            "a new capture writes a pieced root"
+        );
+        assert!(!piece_rows.is_empty());
+        let staging_clone = staging.clone();
+        let mut fetch_staged = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+            match fs::read(staging_clone.join(hex16(&object_id))) {
+                Ok(wire) => Ok(Some(wire)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        let staged_entries =
+            crate::decode_generation_manifest(&generation, &ks, &staged_wire, &mut fetch_staged)
+                .unwrap();
+
+        let output = path.join("export");
+        // Offline: every object must come from staging, and nothing the
+        // export writes can come from a cloud read.
+        let result = export_generation(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+            &ks,
+            &Offline,
+            generation.device_seq,
+            &output,
+        )
+        .unwrap();
+        assert!(result.missing.is_empty(), "{result:?}");
+
+        // Everything below reads the export directory only.
+        let exported_ks: keystore::Keystore =
+            serde_json::from_slice(&fs::read(output.join(KEYSTORE_EXPORT_NAME)).unwrap()).unwrap();
+        let record = fs::read_to_string(output.join(MANIFEST_SHA256_RECORD)).unwrap();
+        let manifest_name = record.split_whitespace().nth(1).unwrap().to_string();
+        assert_eq!(manifest_name, hex16(&generation.manifest_object_id));
+        let root_wire = fs::read(output.join(&manifest_name)).unwrap();
+        let root = authenticate_root(&exported_ks, &generation, &root_wire);
+        assert_eq!(root.piece_rows(), piece_rows.as_slice());
+        let export_dir = output.clone();
+        let mut fetched = Vec::new();
+        let mut fetch_exported = |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+            fetched.push(object_id);
+            match fs::read(export_dir.join(hex16(&object_id))) {
+                Ok(wire) => Ok(Some(wire)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        let loaded = engram_core::commit::load_entries(
+            &root,
+            &engram_core::commit::PieceKeys {
+                bmks: exported_ks.bmks.iter().cloned().collect(),
+                account_id: exported_ks.account_id,
+                keyset_id: exported_ks.keyset_id,
+            },
+            &mut fetch_exported,
+            engram_core::commit::Selection::All,
+        )
+        .unwrap();
+        let piece_ids: BTreeSet<[u8; 16]> = piece_rows.iter().map(|row| row.object_id).collect();
+        assert_eq!(
+            fetched.iter().copied().collect::<BTreeSet<_>>(),
+            piece_ids,
+            "every piece loads from the export directory"
+        );
+        assert_eq!(loaded.entries, staged_entries);
+        assert_eq!(
+            engram_core::commit::state_root(&loaded.entries),
+            loaded.commit.header.state_root
+        );
+
+        let objects = exported_objects(&output);
+        let mut payloads = BTreeSet::new();
+        for entry in &loaded.entries {
+            for item in &entry.items {
+                for data in &item.data {
+                    let id = match data {
+                        DataRef::Whole { obj } => obj.object_id,
+                        DataRef::Slice { slab, .. } => slab.object_id,
+                    };
+                    assert!(
+                        objects.contains_key(&hex16(&id)),
+                        "payload {} is missing from the export",
+                        hex16(&id)
+                    );
+                    payloads.insert(id);
+                }
+            }
+        }
+        assert!(!payloads.is_empty());
+        let mut expected_names: BTreeSet<String> = payloads.iter().map(hex16).collect();
+        expected_names.extend(piece_ids.iter().map(hex16));
+        expected_names.insert(manifest_name);
+        assert_eq!(
+            objects.keys().cloned().collect::<BTreeSet<_>>(),
+            expected_names
+        );
+        assert_eq!(
+            result.objects,
+            (1 + piece_ids.len() + payloads.len()) as u64
+        );
+        assert_eq!(result.bytes, objects.values().sum::<u64>());
+        drop(state);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Without every piece the closure cannot be derived, so the export
+    /// refuses as `ManifestInvalid` and leaves no directory behind, whether
+    /// the cloud reports the piece absent or cannot be reached.
+    #[test]
+    fn export_with_an_unavailable_piece_fails_manifest_invalid() {
+        for cloud in [&Offline as &dyn CloudObjectReader, &Absent] {
+            let (path, state, generation) = fixture();
+            let staging = path.join("staging").join(hex16(&generation.pub_id));
+            let ks = state.enrollment().unwrap();
+            let wire = fs::read(staging.join(hex16(&generation.manifest_object_id))).unwrap();
+            let root = authenticate_root(&ks, &generation, &wire);
+            let piece = root.piece_rows().first().unwrap().object_id;
+            fs::remove_file(staging.join(hex16(&piece))).unwrap();
+            let output = path.join("export");
+            let result = export_generation(
+                state.store.as_ref().unwrap(),
+                state.keystore.as_ref().unwrap(),
+                &ks,
+                &DynReader(cloud),
+                generation.device_seq,
+                &output,
+            );
+            assert!(
+                matches!(result, Err(ExportError::ManifestInvalid { .. })),
+                "{result:?}"
+            );
+            assert!(!output.exists());
+            drop(state);
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    /// Lets the tests pass differently-typed readers through one loop.
+    struct DynReader<'a>(&'a dyn CloudObjectReader);
+    impl CloudObjectReader for DynReader<'_> {
+        fn get_object(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
+            self.0.get_object(id)
         }
     }
     #[test]

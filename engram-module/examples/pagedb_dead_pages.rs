@@ -439,7 +439,48 @@ impl Reader {
         Ok(plain)
     }
 
-    fn manifest(&self, generation: &Generation) -> Result<engram_core::commit::VerifiedManifest> {
+    /// Read an index piece for the core loader: the staging directories in
+    /// order, then the cloud. `Ok(None)` when every source it reads reports
+    /// the object absent (a missing file, an HTTP 404, or no cloud at all);
+    /// any other read or transport failure is an error, never a miss.
+    fn piece(&self, id: [u8; 16]) -> std::result::Result<Option<Vec<u8>>, String> {
+        let cap = engram_core::envelope::wire_cap(ObjectType::IndexPiece);
+        for dir in &self.staging_dirs {
+            let path = dir.join(hex(&id));
+            match std::fs::File::open(&path) {
+                Ok(file) => {
+                    return read_bounded(file, cap)
+                        .map(Some)
+                        .map_err(|error| format!("{}: {error}", path.display()))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("{}: {error}", path.display())),
+            }
+        }
+        let Some(cloud) = &self.cloud else {
+            return Ok(None);
+        };
+        match cloud.get(&format!("o/{}", hex(&id)), &self.keys) {
+            Ok(reply) => read_bounded(reply, cap)
+                .map(Some)
+                .map_err(|error| error.to_string()),
+            Err(error)
+                if error
+                    .downcast_ref::<reqwest::Error>()
+                    .and_then(reqwest::Error::status)
+                    == Some(reqwest::StatusCode::NOT_FOUND) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Open, authenticate and load every entry of a generation's manifest,
+    /// unpieced or pieced. A pieced root's index pieces come from
+    /// [`Reader::piece`] and pass the core loader's binding, digest, layout
+    /// and `state_root` checks.
+    fn manifest(&self, generation: &Generation) -> Result<engram_core::commit::LoadedManifest> {
         let plain = self.open(
             generation.manifest_id,
             generation.key_epoch,
@@ -452,8 +493,8 @@ impl Reader {
             commit_hash: generation.commit_hash,
             encoding_id: Encoding::Zstd as u8,
         };
-        let verified = if let Some(verifier) = &self.verifier {
-            verifier.verify_object(generation.manifest_id, &plain, &expected, None)?
+        let root = if let Some(verifier) = &self.verifier {
+            verifier.verify_root_object(generation.manifest_id, &plain, &expected, None)?
         } else {
             let own = ed25519_dalek::SigningKey::from_bytes(&self.keys.device_seed);
             let mut roster = vec![own.verifying_key()];
@@ -463,7 +504,7 @@ impl Reader {
                     .iter()
                     .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
             );
-            engram_core::commit::verify_manifest_object(
+            engram_core::commit::verify_manifest_root_object(
                 generation.manifest_id,
                 &plain,
                 &expected,
@@ -471,12 +512,29 @@ impl Reader {
                 &roster,
             )?
         };
-        if verified.commit.header.writer_device_seq != generation.observation.generation
-            || verified.commit.header.writer_device_id != self.keys.device_pseudonym
+        let header = &root.commit().header;
+        if header.writer_device_seq != generation.observation.generation
+            || header.writer_device_id != self.keys.device_pseudonym
         {
             return Err("manifest writer identity does not match local generation".into());
         }
-        Ok(verified)
+        let mut keys = engram_core::commit::PieceKeys {
+            bmks: self.keys.bmks.iter().cloned().collect(),
+            account_id: self.keys.account_id,
+            keyset_id: self.keys.keyset_id,
+        };
+        let loaded = engram_core::commit::load_entries(
+            &root,
+            &keys,
+            |id| self.piece(id),
+            engram_core::commit::Selection::All,
+        );
+        // This copy of the base keys is plaintext key material, scrubbed
+        // like the keystore's own on every outcome.
+        for key in keys.bmks.values_mut() {
+            key.zeroize();
+        }
+        Ok(loaded?)
     }
 }
 
@@ -1345,24 +1403,53 @@ mod tests {
                     symlink_target: String::new(),
                 }],
             }];
-            let commit = engram_core::commit::SignedCommit::build(
-                engram_core::commit::CommitHeader {
-                    fmt_features: 0,
-                    writer_device_id: [0; 16],
-                    writer_device_seq: observation.generation,
-                    control_head: [0; 32],
-                    parents: Vec::new(),
-                    key_epoch: 0,
-                    entries_hash: [0; 32],
-                    state_root: [0; 32],
-                    checkpoint: false,
-                    checkpoint_anchors: Vec::new(),
-                    header_archives: Vec::new(),
-                },
-                &entries,
-                &signing,
-            )
-            .unwrap();
+            let header = engram_core::commit::CommitHeader {
+                fmt_features: 0,
+                writer_device_id: [0; 16],
+                writer_device_seq: observation.generation,
+                control_head: [0; 32],
+                parents: Vec::new(),
+                key_epoch: 0,
+                entries_hash: [0; 32],
+                state_root: [0; 32],
+                checkpoint: false,
+                checkpoint_anchors: Vec::new(),
+                header_archives: Vec::new(),
+            };
+            // Generations alternate between the unpieced body and a pieced
+            // root with staged index pieces, so the history walk below reads
+            // both formats, and the latest generation is pieced.
+            let (commit, plaintext) = if step % 2 == 0 {
+                let commit =
+                    engram_core::commit::SignedCommit::build(header, &entries, &signing).unwrap();
+                let plaintext = commit.to_manifest_plaintext(&entries).unwrap();
+                (commit, plaintext)
+            } else {
+                let packed = engram_core::commit::pack_index(&entries).unwrap();
+                let mut rows = Vec::new();
+                for piece in &packed.pieces {
+                    let piece_id = minter();
+                    let sealed = engram_core::commit::seal_index_piece(
+                        staging.bmk,
+                        [0; 16],
+                        [0; 16],
+                        0,
+                        piece_id,
+                        &[100 + step as u8; 24],
+                        piece,
+                    )
+                    .unwrap();
+                    std::fs::write(staging.dir.join(hex(&piece_id)), &sealed.wire).unwrap();
+                    rows.push(sealed.row);
+                }
+                let root = packed.into_root(rows).unwrap();
+                let commit = engram_core::commit::SignedCommit::build_pieced(
+                    header, &entries, &root, &signing,
+                )
+                .unwrap();
+                let plaintext = commit.to_pieced_root_plaintext(&root).unwrap();
+                (commit, plaintext)
+            };
             let manifest_id = minter();
             let manifest = engram_core::envelope::seal(
                 staging.bmk,
@@ -1375,7 +1462,7 @@ mod tests {
                     encoding: Encoding::Zstd,
                 },
                 &[step as u8; 24],
-                &commit.to_manifest_plaintext(&entries).unwrap(),
+                &plaintext,
             )
             .unwrap();
             std::fs::write(staging.dir.join(hex(&manifest_id)), manifest).unwrap();

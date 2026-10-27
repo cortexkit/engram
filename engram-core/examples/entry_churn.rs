@@ -7,8 +7,17 @@
 //!
 //! Reads two manifests from local staging, decrypts both, and diffs their data
 //! refs per entry. Read-only: opens nothing but staging files and the keystore.
+//!
+//! Both body formats are read. A pieced root's index pieces come from local
+//! staging (the generation's own directory, then every other staging
+//! directory) and, failing that, from the cloud, and are loaded through the
+//! core loader.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use engram_core::commit::{AuthenticatedManifest, CommitRef, PieceKeys, Selection};
+use engram_core::envelope::{Encoding, ObjectContext, ObjectType};
 
 fn hex16(b: &[u8; 16]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -31,20 +40,6 @@ fn main() {
             .collect()
     };
     let account: [u8; 16] = arr("account_id").try_into().expect("account_id");
-    let keyset: [u8; 16] = arr("keyset_id").try_into().expect("keyset_id");
-    let bmks = v["bmks"].as_array().expect("bmks");
-    let epoch0 = bmks
-        .iter()
-        .find(|e| e[0].as_u64() == Some(0))
-        .expect("epoch 0 bmk");
-    let bmk: [u8; 32] = epoch0[1]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|x| x.as_u64().unwrap() as u8)
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("bmk32");
 
     // Manifests for superseded generations are swept from local staging, so the
     // older side of any real diff has to come from the cloud. Fetching is the
@@ -113,25 +108,24 @@ fn main() {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
-        let path = std::path::Path::new(dir)
-            .join("staging")
-            .join(pub_id)
-            .join(mid);
-        let wire = match std::fs::read(&path) {
+        let staging_root = Path::new(dir).join("staging");
+        let own_dir = staging_root.join(pub_id);
+        let wire = match std::fs::read(own_dir.join(mid)) {
             Ok(w) => w,
             Err(_) => fetch(mid)
                 .unwrap_or_else(|| panic!("manifest {mid} absent from staging and unfetchable")),
         };
-        let ctx = engram_core::envelope::ObjectContext {
-            account_id: account,
-            keyset_id: keyset,
-            object_id: oid,
-            object_type: engram_core::envelope::ObjectType::Manifest,
-            key_epoch: 0,
-            encoding: engram_core::envelope::Encoding::Zstd,
+        let (root, keys) = open_root(&v, oid, &wire).expect("open manifest root");
+        // A piece reused from an older generation may already be swept from
+        // staging, so a staging miss falls back to the cloud. The cloud fetch
+        // cannot tell absence from a transport failure; both read as absent.
+        let fetch_piece = |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+            Ok(staged_piece(&staging_root, &own_dir, object_id)?
+                .or_else(|| fetch(hex16(&object_id).as_str())))
         };
-        let pt = engram_core::envelope::open(&bmk, &ctx, &wire).expect("open manifest");
-        let (_c, entries) = engram_core::commit::decode_manifest_plaintext(&pt).expect("decode");
+        let entries = engram_core::commit::load_entries(&root, &keys, fetch_piece, Selection::All)
+            .expect("load manifest entries")
+            .entries;
         // Whole vs Slice per entry decides whether an entry is really running
         // PageDb or has fallen back to whole-file CDC. The declared mechanism
         // cannot answer that: a fallback keeps the declaration and changes the
@@ -241,4 +235,140 @@ fn main() {
         pct,
         total_mb
     );
+}
+
+/// Open a manifest root and authenticate it, for either body format.
+///
+/// The base key is the keystore's key for the epoch the envelope header
+/// names. The authorized signers are the keystore's own device key and its
+/// roster, which covers every manifest this device or a current roster member
+/// wrote. This tool has no ledger row to supply the expected commit hash, so
+/// it expects the hash of the root's own header: the signature check is what
+/// authenticates the root. Returns the root and the keys its pieces open with.
+fn open_root(
+    keystore: &serde_json::Value,
+    manifest_id: [u8; 16],
+    wire: &[u8],
+) -> Result<(AuthenticatedManifest, PieceKeys), String> {
+    let bytes = |value: &serde_json::Value| -> Option<Vec<u8>> {
+        value
+            .as_array()?
+            .iter()
+            .map(|byte| byte.as_u64().and_then(|byte| u8::try_from(byte).ok()))
+            .collect()
+    };
+    let account_id: [u8; 16] = bytes(&keystore["account_id"])
+        .and_then(|id| id.try_into().ok())
+        .ok_or("keystore: account_id unreadable")?;
+    let keyset_id: [u8; 16] = bytes(&keystore["keyset_id"])
+        .and_then(|id| id.try_into().ok())
+        .ok_or("keystore: keyset_id unreadable")?;
+    let mut bmks = BTreeMap::new();
+    for pair in keystore["bmks"]
+        .as_array()
+        .ok_or("keystore: bmks unreadable")?
+    {
+        let epoch = pair[0]
+            .as_u64()
+            .and_then(|epoch| u32::try_from(epoch).ok())
+            .ok_or("keystore: bmk epoch unreadable")?;
+        let key: [u8; 32] = bytes(&pair[1])
+            .and_then(|key| key.try_into().ok())
+            .ok_or("keystore: bmk unreadable")?;
+        bmks.insert(epoch, key);
+    }
+    let key_epoch = engram_core::envelope::parse_header(wire)
+        .map_err(|error| format!("envelope header: FAILED {error:?}"))?
+        .key_epoch;
+    let bmk = bmks
+        .get(&key_epoch)
+        .ok_or_else(|| format!("envelope open: FAILED no base key for epoch {key_epoch}"))?;
+    let context = ObjectContext {
+        account_id,
+        keyset_id,
+        object_id: manifest_id,
+        object_type: ObjectType::Manifest,
+        key_epoch,
+        encoding: Encoding::Zstd,
+    };
+    let plaintext = engram_core::envelope::open(bmk, &context, wire)
+        .map_err(|error| format!("envelope open: FAILED {error:?}"))?;
+    let header_len = plaintext
+        .get(..4)
+        .map(|len| u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize)
+        .ok_or("root: FAILED truncated header length")?;
+    let header = plaintext
+        .get(4..4usize.saturating_add(header_len))
+        .ok_or("root: FAILED truncated header")?;
+    let mut commit_hash = blake3::Hasher::new();
+    commit_hash.update(engram_core::commit::CTX_COMMIT.as_bytes());
+    commit_hash.update(header);
+    let expected = CommitRef {
+        object_id: manifest_id,
+        commit_hash: *commit_hash.finalize().as_bytes(),
+        key_epoch,
+        encoding_id: Encoding::Zstd as u8,
+    };
+    let mut signers = Vec::new();
+    if let Some(seed) =
+        bytes(&keystore["device_seed"]).and_then(|seed| <[u8; 32]>::try_from(seed).ok())
+    {
+        signers.push(ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key());
+    }
+    for device in keystore["roster_devices"].as_array().into_iter().flatten() {
+        if let Some(key) = bytes(&device[0])
+            .and_then(|key| <[u8; 32]>::try_from(key).ok())
+            .and_then(|key| ed25519_dalek::VerifyingKey::from_bytes(&key).ok())
+        {
+            signers.push(key);
+        }
+    }
+    let root = engram_core::commit::verify_manifest_root_object(
+        manifest_id,
+        &plaintext,
+        &expected,
+        None,
+        &signers,
+    )
+    .map_err(|error| format!("root authentication: FAILED {error}"))?;
+    Ok((
+        root,
+        PieceKeys {
+            bmks,
+            account_id,
+            keyset_id,
+        },
+    ))
+}
+
+/// Read an index piece from local staging: the generation's own directory
+/// first, then every other staging directory. `Ok(None)` when no directory
+/// holds it; any read error other than not-found is an error, never a miss.
+fn staged_piece(
+    staging_root: &Path,
+    own_dir: &Path,
+    object_id: [u8; 16],
+) -> Result<Option<Vec<u8>>, String> {
+    let name: String = object_id.iter().map(|b| format!("{b:02x}")).collect();
+    let mut dirs = vec![own_dir.to_path_buf()];
+    match std::fs::read_dir(staging_root) {
+        Ok(listing) => {
+            for entry in listing {
+                let path = entry.map_err(|error| error.to_string())?.path();
+                if path.is_dir() && path != own_dir {
+                    dirs.push(path);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", staging_root.display())),
+    }
+    for dir in dirs {
+        match std::fs::read(dir.join(&name)) {
+            Ok(wire) => return Ok(Some(wire)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", dir.join(&name).display())),
+        }
+    }
+    Ok(None)
 }
