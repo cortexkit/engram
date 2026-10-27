@@ -1494,16 +1494,32 @@ mod daemon_tests {
         )
         .await
         .unwrap();
-        let frame = rpc(
-            stream,
-            channel,
-            epoch,
-            11,
-            request("record.read", json!({"subject":"agent:test"})),
-        )
-        .await;
-        let body: Value = serde_json::from_slice(&frame.body).unwrap();
-        assert_eq!(frame.header.ty, FrameType::Response, "{body}");
+        // The reply to that write is dropped on purpose, so nothing says when
+        // it lands, and the module serves requests concurrently: a read sent
+        // straight away can reach the cloud before the write does. Poll until
+        // the cloud itself answers with version 1 (not stale) before checking
+        // that answer. Any error still fails at once.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let body = loop {
+            let frame = rpc(
+                stream,
+                channel,
+                epoch,
+                11,
+                request("record.read", json!({"subject":"agent:test"})),
+            )
+            .await;
+            let body: Value = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(frame.header.ty, FrameType::Response, "{body}");
+            if body["result"]["version"] == 1 && body["result"]["stale"] == false {
+                break body;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the write whose reply was dropped never landed: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
         assert_eq!(body["result"]["body"], hex(b"first"));
         assert_eq!(body["result"]["version"], 1);
         assert_eq!(body["result"]["author"], body["result"]["self_author"]);
