@@ -255,8 +255,8 @@ async fn enroll_and_backup_over_the_wire() {
     );
     assert_eq!(
         body["result"]["uploadObjects"],
-        serde_json::json!(1),
-        "only the manifest uploads"
+        serde_json::json!(2),
+        "unchanged payload dedups to pins, but with no published base to reuse from the single shared index piece seals fresh: piece plus manifest"
     );
 
     // Status now: enrolled, same account.
@@ -1345,13 +1345,15 @@ async fn a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_ca
         serde_json::json!(2),
         "the valid module's entry plus the carried one: {second}"
     );
-    // Only the valid module's changed file was sealed: one new pack plus the
-    // manifest. The carried entry's one pack is reused by reference. Had the
-    // flaky module been read again, its changed files would have sealed a
-    // second new pack.
+    // Only the valid module's changed file was sealed for payload: one new
+    // pack plus the manifest. The carried entry's one pack is reused by
+    // reference. Both modules seal one fresh index piece each with no
+    // published base to reuse from: two pieces plus one pack plus the
+    // manifest. Had the flaky module been read again, its changed files
+    // would have sealed a second new pack.
     assert_eq!(
         second["result"]["uploadObjects"],
-        serde_json::json!(2),
+        serde_json::json!(4),
         "{second}"
     );
     assert_eq!(

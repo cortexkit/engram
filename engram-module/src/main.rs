@@ -15417,6 +15417,32 @@ impl EngramState {
             Some(limit) if cfg!(debug_assertions) => limit,
             _ => engram_core::staging::GENERATION_CLOSURE_LIMIT,
         };
+        // Pieces count toward the closure, but their count is unknown before
+        // capture packs entries. Reserve one per packing group (one per
+        // module plus one per repo checkout) so pre-capture escalation leaves
+        // room for them; the post-capture gate then checks the exact
+        // payload-plus-pieces total against the full limit.
+        fn pieced_group_key(entry_id: &str) -> (bool, &str) {
+            match entry_id.strip_prefix("repo/") {
+                Some(rest) => (true, rest.split('/').next().unwrap_or(rest)),
+                None => (false, entry_id.split('/').next().unwrap_or(entry_id)),
+            }
+        }
+        let mut pieced_groups = std::collections::BTreeSet::new();
+        for (module_id, plan, _) in &capture_set {
+            for entry in &plan.include {
+                pieced_groups.insert(pieced_group_key(&entry.entry_id));
+            }
+            let _ = module_id;
+        }
+        for entry_id in carried.entries.keys() {
+            pieced_groups.insert(pieced_group_key(entry_id));
+        }
+        // Carried entries join the journal before capture, so their groups
+        // are already counted when they come from a rejected module; the
+        // empty-capture guard above guarantees at least one group overall.
+        let piece_reserve: u64 = pieced_groups.len().max(1) as u64;
+        let payload_closure_limit = closure_limit.saturating_sub(piece_reserve);
         let mut budget_needs = std::collections::BTreeMap::new();
         for (module_id, plan, source_root) in &capture_set {
             let roots =
@@ -15440,7 +15466,7 @@ impl EngramState {
             );
         }
         engram_core::staging::PageDbClosureBudget::new(
-            closure_limit,
+            payload_closure_limit,
             &std::collections::BTreeMap::new(),
             budget_needs.clone(),
         )
@@ -15650,7 +15676,7 @@ impl EngramState {
         // the gate below counts it, and reserve every budgeted entry's minimum
         // closure before any of them is captured.
         let budget = engram_core::staging::PageDbClosureBudget::new(
-            closure_limit,
+            payload_closure_limit,
             &generation_closure_by_entry(&journal, &dedup),
             budget_needs,
         )
@@ -30757,7 +30783,9 @@ mod tests {
             escalation["pagesMoved"].as_u64().unwrap() > 0,
             "{escalation}"
         );
-        assert_eq!(escalation["limit"], json!(limit));
+        // The escalation budget is the payload half: the pre-capture
+        // projection reserves one shared piece for the squeeze group.
+        assert_eq!(escalation["limit"], json!(limit - 1));
         assert_eq!(escalation["projectedClosure"], json!(closure));
         assert_eq!(escalation["unescalatedClosure"], json!(natural_closure));
         // The generation's recorded closure is what the gate counted: payload

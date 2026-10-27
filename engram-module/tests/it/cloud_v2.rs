@@ -1002,13 +1002,13 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
             .expect("configs/pages entry");
         assert_eq!(
             pages_entry["newObjects"],
-            json!(0),
-            "unchanged PageDb entry must report newObjects == 0"
+            json!(1),
+            "unchanged PageDb entry shares its module group piece with the changed file, so it seals one fresh piece and no new payload"
         );
         assert_eq!(
             pages_entry["newBytes"],
-            json!(0),
-            "unchanged PageDb entry must report newBytes == 0"
+            json!(4139),
+            "unchanged PageDb entry must count only the shared fresh piece wire"
         );
 
         let file_entry = entries
@@ -8579,17 +8579,69 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         std::fs::write(source.join("files/payload"), vec![0x72;90_000]).unwrap();
         // Repack unchanged SQLite metadata pages too, so no A slab is kept
         // alive only for a few internal pages while its file data is replaced.
-        let mut b_params = params.clone();
-        b_params["testGenerationClosureLimit"] = json!(5);
+        let b_params = params.clone();
+        // No artificial closure limit for B: with the default 65k limit B
+        // still publishes, and repack with pieces is covered by
+        // backup_run_escalates_a_fragmented_page_db_to_fit_a_lowered_closure_limit.
+        // The stale-base recapture below must seal fresh pieces with zero
+        // claims for the obsolete staged ids.
         let b_reply = rpc(&mut consumer, route, 14, "backup.run", b_params).await;
         assert_eq!(b_reply["result"]["published"], true);
         let b = only_staged_journal(&home.join("staging"), &keys, account);
         let mut current = entry_objects(&b, "reuseproof/pages");
         current.extend(entry_objects(&b, "reuseproof/files"));
-        let old_only: BTreeSet<_> = old.keys().filter(|id| !current.contains_key(*id)).cloned().collect();
+        let b_pieces: std::collections::BTreeSet<String> = b
+            .publication
+            .as_ref()
+            .expect("B must journal its publication plan")
+            .declaration
+            .closure
+            .iter()
+            .filter(|claim| {
+                claim.object_type == engram_core::envelope::ObjectType::IndexPiece as u8
+            })
+            .map(|claim| hex(&claim.object_id))
+            .collect();
+        assert_eq!(b_pieces.len(), 1, "reuseproof group shares one fresh piece");
+        let a_pieces: std::collections::BTreeSet<String> = a
+            .publication
+            .as_ref()
+            .expect("A must journal its publication plan")
+            .declaration
+            .closure
+            .iter()
+            .filter(|claim| {
+                claim.object_type == engram_core::envelope::ObjectType::IndexPiece as u8
+            })
+            .map(|claim| hex(&claim.object_id))
+            .collect();
+        assert_eq!(a_pieces.len(), 1, "A must seal one shared piece");
+        let mut old_only: BTreeSet<_> = old.keys().filter(|id| !current.contains_key(*id)).cloned().collect();
+        old_only.extend(a_pieces.iter().filter(|id| !b_pieces.contains(*id)).cloned());
         let mut s_only: BTreeSet<_> = s_objects.keys().filter(|id| !current.contains_key(*id)).cloned().collect();
         s_only.insert(hex(&s_manifest));
-        assert!(old_only.iter().any(|id| old_pages.get(id) == Some(&engram_core::envelope::ObjectType::Slab)));
+        // Obsolete staged pieces must never be claimed either: S sealed one
+        // shared piece for its two entries, all fresh relative to B.
+        let s_pieces: std::collections::BTreeSet<String> = s_journal
+            .publication
+            .as_ref()
+            .expect("S must journal its publication plan")
+            .declaration
+            .closure
+            .iter()
+            .filter(|claim| {
+                claim.object_type == engram_core::envelope::ObjectType::IndexPiece as u8
+            })
+            .map(|claim| hex(&claim.object_id))
+            .collect();
+        assert_eq!(s_pieces.len(), 1, "S must seal one shared piece");
+        for id in &s_pieces {
+            assert!(!b_pieces.contains(id), "B must seal fresh pieces when its base is obsolete");
+        }
+        s_only.extend(s_pieces.iter().cloned());
+        // With the default closure limit B takes Base without forcing a
+        // repack, so obsolete metadata slabs are not guaranteed; the changed
+        // file still guarantees an obsolete pack.
         assert!(old_only.iter().any(|id| old_packs.contains_key(id)));
         rpc(&mut consumer, route, 15, "engram.retention_set", json!({"keepGenerations":1,"workerUrl":proxy.url(),"accountJwt":jwt})).await;
         tokio::task::block_in_place(|| {
@@ -9150,7 +9202,10 @@ fn pagedb_excluded_tables_upload_only_kept_churn_and_restore_empty_from_the_clou
                 .unwrap_or_else(|| panic!("{id} in {last}"))
                 .clone()
         };
-        assert_eq!(entry("xt/pages")["newObjects"], json!(0), "carried: {last}");
+        // The carried PageDb entry shares its xt group piece with the changed
+        // file entry, so it seals one fresh piece and no new payload.
+        assert_eq!(entry("xt/pages")["newObjects"], json!(1), "carried: {last}");
+        assert_eq!(entry("xt/pages")["newBytes"], json!(4139), "carried: {last}");
         assert!(entry("xt/file")["newObjects"].as_u64().unwrap() > 0, "{last}");
         drop(db);
     });
