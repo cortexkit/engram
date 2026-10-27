@@ -19,6 +19,10 @@ capture-db = ["client", "dep:rusqlite"]
 # Raw to reproduce heads written before slabs were compressed). Enabled only
 # from dev-dependencies, so no shipped binary contains them.
 test-support = ["capture-db"]
+# The local-only Windows restore tests drive a desktop: a PowerShell child that
+# holds a file open, and icacls to widen a DACL. They build only on a Windows
+# host, only when asked for, and live in an example that no test job builds.
+local-windows-tests = []
 
 [dependencies]
 blake3 = { workspace = true }
@@ -67,3 +71,12 @@ proptest = "1"
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Security_Authorization"] }
 cortexkit-lease = { version = "=0.1.7", features = ["test-support"] }
+
+# The local-only Windows restore tests drive a desktop (a PowerShell child that
+# holds a file open, icacls), so they build only on a Windows host and only when
+# asked for. They live in an example, which no workspace test job builds.
+
+[[example]]
+name = "local_windows_tests"
+path = "examples/local_windows_tests.rs"
+required-features = ["local-windows-tests"]
