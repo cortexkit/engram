@@ -1085,7 +1085,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 fn loader_keys() -> PieceKeys {
     PieceKeys {
-        bmk: BMK,
+        bmks: BTreeMap::from([(4, BMK)]),
         account_id: [7; 16],
         keyset_id: [9; 16],
     }
@@ -1808,4 +1808,84 @@ fn manifest_inventory_requires_every_piece_in_closure() {
         &missing,
     )
     .is_err());
+}
+#[test]
+fn loader_opens_each_piece_with_its_row_epoch_key() {
+    const BMK0: [u8; 32] = [0x42; 32];
+    const BMK1: [u8; 32] = [0x43; 32];
+    let entries = vec![
+        entry("mod-a/x", vec![file_item("a", "epoch-a", 1)]),
+        entry("mod-b/y", vec![file_item("b", "epoch-b", 1)]),
+    ];
+    let packed = pack_index(&entries).unwrap();
+    assert_eq!(packed.pieces.len(), 2);
+    let sealed0 = seal_index_piece(
+        &BMK0,
+        [7; 16],
+        [9; 16],
+        0,
+        [0xA0; 16],
+        &NONCE,
+        &packed.pieces[0],
+    )
+    .unwrap();
+    let sealed1 = seal_index_piece(
+        &BMK1,
+        [7; 16],
+        [9; 16],
+        1,
+        [0xA1; 16],
+        &NONCE,
+        &packed.pieces[1],
+    )
+    .unwrap();
+    let root = packed
+        .into_root(vec![sealed0.row.clone(), sealed1.row.clone()])
+        .unwrap();
+    let commit = SignedCommit::build_pieced(header(), &entries, &root, &key()).unwrap();
+    let plaintext = commit.to_pieced_root_plaintext(&root).unwrap();
+    let expected = CommitRef {
+        object_id: [0x99; 16],
+        commit_hash: commit.commit_hash(),
+        key_epoch: commit.header.key_epoch,
+        encoding_id: 1,
+    };
+    let authenticated = verify_manifest_root_plaintext(
+        &plaintext,
+        &expected,
+        Some([0xC0; 32]),
+        &[key().verifying_key()],
+    )
+    .unwrap();
+    let mut wires = BTreeMap::new();
+    wires.insert([0xA0; 16], sealed0.wire);
+    wires.insert([0xA1; 16], sealed1.wire);
+    let both = PieceKeys {
+        bmks: BTreeMap::from([(0, BMK0), (1, BMK1)]),
+        account_id: [7; 16],
+        keyset_id: [9; 16],
+    };
+    let loaded = load_entries(
+        &authenticated,
+        &both,
+        |id| Ok(wires.get(&id).cloned()),
+        Selection::All,
+    )
+    .unwrap();
+    assert_eq!(loaded.entries, entries);
+    assert_eq!(loaded.piece_wires, wires);
+    let missing_zero = PieceKeys {
+        bmks: BTreeMap::from([(1, BMK1)]),
+        account_id: [7; 16],
+        keyset_id: [9; 16],
+    };
+    assert_eq!(
+        load_entries(
+            &authenticated,
+            &missing_zero,
+            |id| Ok(wires.get(&id).cloned()),
+            Selection::All,
+        ),
+        Err(ManifestResolveError::PieceKeyUnavailable(0))
+    );
 }

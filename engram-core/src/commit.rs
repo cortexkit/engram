@@ -1104,6 +1104,11 @@ pub enum ManifestResolveError {
     /// root row.
     #[error("index piece digest does not match its root row")]
     PieceDigestMismatch,
+    /// No base key is available for the piece row's key epoch (for example a
+    /// piece sealed before a rotation whose older key has been forgotten).
+    /// A missing key is never reported as tampering.
+    #[error("index piece key is unavailable for epoch {0}")]
+    PieceKeyUnavailable(u32),
 }
 
 /// Verify an authenticated manifest when the caller has the object id from

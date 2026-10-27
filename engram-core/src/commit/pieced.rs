@@ -1052,12 +1052,14 @@ impl Selection {
     }
 }
 
-/// The keys [`load_entries`] opens pieces with. Key epoch and encoding come
-/// from each piece's root row; the account, keyset and base key are shared
-/// by every piece of the generation.
+/// The keys [`load_entries`] opens pieces with. Each piece row names its own
+/// key epoch: a piece reused across a rotation was sealed under an older
+/// epoch's base key, so the loader looks the row's epoch up in `bmks` (the
+/// same epoch-keyed list the keystore keeps). The account and keyset are
+/// shared by every piece of the manifest being loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PieceKeys {
-    pub bmk: [u8; 32],
+    pub bmks: BTreeMap<u32, [u8; 32]>,
     pub account_id: [u8; 16],
     pub keyset_id: [u8; 16],
 }
@@ -1075,10 +1077,13 @@ pub struct LoadedManifest {
 }
 
 /// Load entries through the authenticated path: fetch, presence, wire
-/// binding, open, digest and layout are checked in that order, with the
-/// matching typed refusal for each step. Only the pieces the selection
-/// names are fetched; a selection that names every entry is treated exactly
-/// as [`Selection::All`], including the `state_root` check.
+/// binding, key lookup, open, digest and layout are checked in that order,
+/// with the matching typed refusal for each step. Each piece opens with the
+/// base key for its own row epoch, so a piece reused across a rotation still
+/// opens; a row whose epoch has no key refuses `PieceKeyUnavailable`, never
+/// `PieceOpenFailed`. Only the pieces the selection names are fetched; a
+/// selection that names every entry is treated exactly as [`Selection::All`],
+/// including the `state_root` check.
 ///
 /// The fetcher returns `Ok(Some(wire))` for a present piece, `Ok(None)`
 /// when the object is absent from every source the caller reads, and
@@ -1176,6 +1181,11 @@ pub fn load_entries(
                 }
                 let encoding = crate::envelope::Encoding::from_u8(row.encoding_id)
                     .ok_or(ManifestResolveError::PieceOpenFailed)?;
+                let bmk = keys
+                    .bmks
+                    .get(&row.key_epoch)
+                    .copied()
+                    .ok_or(ManifestResolveError::PieceKeyUnavailable(row.key_epoch))?;
                 let context = crate::envelope::ObjectContext {
                     account_id: keys.account_id,
                     keyset_id: keys.keyset_id,
@@ -1184,7 +1194,7 @@ pub fn load_entries(
                     object_id: row.object_id,
                     encoding,
                 };
-                let plaintext = crate::envelope::open(&keys.bmk, &context, &wire)
+                let plaintext = crate::envelope::open(&bmk, &context, &wire)
                     .map_err(|_| ManifestResolveError::PieceOpenFailed)?;
                 if plaintext.len() as u64 != row.raw_len || piece_digest(&plaintext) != row.digest {
                     return Err(ManifestResolveError::PieceDigestMismatch);
