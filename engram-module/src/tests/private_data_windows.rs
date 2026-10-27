@@ -69,7 +69,7 @@ pub(crate) fn keep_windows_runtime_environment(command: &mut std::process::Comma
 fn icacls(path: &Path, grant: &str) {
     // A test helper program, not shipped code.
     let mut spawned = std::process::Command::new("icacls");
-    spawned.env_clear();
+    let _ = spawned.env_clear();
     spawned.arg(path);
     keep_windows_runtime_environment(&mut spawned);
     let output = spawned.args(["/grant", grant]).output().unwrap();
@@ -98,7 +98,7 @@ pub(crate) fn grant_users_read_inherited(dir: &Path) {
 pub(crate) fn set_null_dacl(path: &Path) {
     const SCRIPT: &str = r#"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class EngramNullDacl { [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] public static extern uint SetNamedSecurityInfoW(string name, int type, int information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl); }'; exit [EngramNullDacl]::SetNamedSecurityInfoW($env:ENGRAM_NULL_DACL_PATH, 1, 0x80000004, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)"#;
     let mut spawned = std::process::Command::new("powershell");
-    spawned.env_clear();
+    let _ = spawned.env_clear();
     spawned.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
     keep_windows_runtime_environment(&mut spawned);
     let output = spawned.env("ENGRAM_NULL_DACL_PATH", path).output().unwrap();
@@ -114,7 +114,7 @@ pub(crate) fn set_null_dacl(path: &Path) {
 /// Create a directory junction; unlike a symlink it needs no privilege.
 pub(crate) fn junction(link: &Path, target: &Path) {
     let mut spawned = std::process::Command::new("cmd");
-    spawned.env_clear();
+    let _ = spawned.env_clear();
     spawned.args(["/C", "mklink", "/J"]);
     keep_windows_runtime_environment(&mut spawned);
     let output = spawned.arg(link).arg(target).output().unwrap();
