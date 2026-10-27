@@ -1117,3 +1117,62 @@ fn record_read_checks_account_and_anchor_even_when_absent() {
         "verify_failed"
     );
 }
+
+/// A read whose cloud answer predates a write this module confirms while the
+/// read is in flight is stale, not a rollback. The write lands from inside the
+/// read's cloud request, after the read took its floor and before it records
+/// the answer, so the interleaving is the same on every run.
+#[test]
+fn read_racing_a_confirmed_cas_reports_the_newer_local_copy_as_stale() {
+    let f = Fixture::new();
+    let landed = Stub::new(&f, |_, _| Ok(json!({"version":1})));
+    let racing = Stub::new(&f, |_, _| {
+        f.context()
+            .execute(&landed, "record.cas", &cas("s", 0, 1, b"first"))
+            .unwrap();
+        Ok(json!({"version":0}))
+    });
+    let result = f
+        .context()
+        .execute(&racing, "record.read", &read("s"))
+        .unwrap();
+    assert_eq!(
+        result,
+        json!({"absent":false,"version":1,"body":hex(b"first"),"author":hex(&f.ks.device_pseudonym),"self_author":hex(&f.ks.device_pseudonym),"stale":true})
+    );
+    // The stale answer leaves the confirmed copy as it was.
+    assert_eq!(
+        f.context()
+            .execute(&Stub::offline(&f), "record.read", &read("s"))
+            .unwrap()["version"],
+        1
+    );
+}
+
+/// A concurrent write does not hide a real rollback: a cloud answer below
+/// the version this device had confirmed before the read began still
+/// refuses, whatever was confirmed while the read was in flight.
+#[test]
+fn read_below_the_floor_confirmed_before_it_began_still_refuses() {
+    let f = Fixture::new();
+    let landed = Stub::new(&f, |_, _| Ok(json!({"version":2})));
+    f.context()
+        .execute(
+            &Stub::new(&f, |_, _| Ok(json!({"version":1}))),
+            "record.cas",
+            &cas("s", 0, 1, b"first"),
+        )
+        .unwrap();
+    let racing = Stub::new(&f, |_, _| {
+        f.context()
+            .execute(&landed, "record.cas", &cas("s", 1, 2, b"second"))
+            .unwrap();
+        Ok(json!({"version":0}))
+    });
+    assert_eq!(
+        f.context()
+            .execute(&racing, "record.read", &read("s"))
+            .unwrap_err()["error"],
+        "verify_failed"
+    );
+}

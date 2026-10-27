@@ -85,11 +85,24 @@ impl LocalRecords {
     }
     fn cached(&self, root: &Path, row: &[u8; 32], self_author: &[u8; 16]) -> Result<Value> {
         let _guard = self.0.lock().map_err(|_| refusal("unavailable"))?;
-        let stored = Self::load(root, row)?;
-        if let Some(pending) = stored.pending {
+        Self::local_view(&Self::load(root, row)?, self_author)
+    }
+    /// The answer served from the local copy instead of the cloud, marked
+    /// stale. A write whose outcome is still unknown may have replaced that
+    /// copy, so a pending write refuses instead and names itself.
+    fn local_view(stored: &Stored, self_author: &[u8; 16]) -> Result<Value> {
+        if let Some(pending) = &stored.pending {
             return Err(json!({"error":"unavailable","pending_write_id":hex(&pending.write_id)}));
         }
         Ok(view(stored.copy.as_ref(), self_author, true))
+    }
+    /// The newest version this device has confirmed for the row. A read
+    /// takes it before asking the cloud and later judges the cloud's answer
+    /// against it, so that a write this module confirms while the read is in
+    /// flight cannot make the read's older answer look like a rollback.
+    fn floor(&self, root: &Path, row: &[u8; 32]) -> Result<u64> {
+        let _guard = self.0.lock().map_err(|_| refusal("unavailable"))?;
+        Ok(Self::load(root, row)?.floor)
     }
     fn pending(&self, root: &Path, row: &[u8; 32], pending: &Pending) -> Result<Option<Pending>> {
         self.update(root, row, |stored| {
@@ -135,17 +148,26 @@ impl LocalRecords {
             Ok(())
         })
     }
+    /// Records the cloud's answer `copy` to a read that began when the row's
+    /// floor was `floor_before_read`. An answer below that floor means the
+    /// cloud rolled back. An answer at or above it but below the current
+    /// floor is only stale: this module confirmed a newer version while the
+    /// read was in flight, so the read reports that newer local copy instead.
     fn confirmed(
         &self,
         root: &Path,
         row: &[u8; 32],
         copy: Option<Copy>,
         self_author: &[u8; 16],
+        floor_before_read: u64,
     ) -> Result<Value> {
         self.update(root, row, |stored| {
             let version = copy.as_ref().map_or(0, |copy| copy.version);
-            if version < stored.floor {
+            if version < floor_before_read {
                 return Err(refusal("verify_failed"));
+            }
+            if version < stored.floor {
+                return Self::local_view(stored, self_author);
             }
             if stored
                 .pending
@@ -291,6 +313,11 @@ impl Context<'_> {
         row_keys: &[[u8; 32]],
         many: bool,
     ) -> Result<Value> {
+        // Taken before the cloud request: see `LocalRecords::floor`.
+        let floors = row_keys
+            .iter()
+            .map(|row| self.records.floor(self.root, row))
+            .collect::<Vec<_>>();
         let reply = if many {
             let payload =
                 json!({"row_keys": row_keys.iter().map(|row| hex(row)).collect::<Vec<_>>()});
@@ -355,7 +382,7 @@ impl Context<'_> {
         let verified = VerifiedChain::replay(&chain, &heads);
         let mut entries = Vec::new();
         let mut used = 0;
-        for (row_key, decoded) in row_keys.iter().zip(decoded) {
+        for ((row_key, decoded), floor) in row_keys.iter().zip(decoded).zip(floors) {
             let copy = (|| {
                 let verified = verified.as_ref().map_err(Clone::clone)?;
                 if verified.account_id != self.ks.account_id
@@ -398,7 +425,7 @@ impl Context<'_> {
             used += size;
             entries.push(copy.and_then(|copy| {
                 self.records
-                    .confirmed(self.root, row_key, copy, &self.ks.device_pseudonym)
+                    .confirmed(self.root, row_key, copy, &self.ks.device_pseudonym, floor?)
             }));
         }
         record_page(entries, row_keys.len(), many)
