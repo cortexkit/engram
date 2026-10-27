@@ -200,5 +200,5 @@ fn ensure(path: &Path, protect: fn(&Path) -> std::io::Result<()>, repair: &mut R
 // what they are and no shipped-binary scan has to reason about them. They are
 // included here so the tests can still be written next to the code they cover.
 #[cfg(all(test, windows))]
-#[path = "../private_data_windows_tests.rs"]
+#[path = "../tests/private_data_windows.rs"]
 pub(crate) mod windowstests;

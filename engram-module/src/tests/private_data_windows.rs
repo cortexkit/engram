@@ -5,8 +5,8 @@
 //! environment treats a `mod` under `#[cfg(test)]` as test code. This module is
 //! only compiled as part of `private_data/windows.rs`, and only under test.
 
-use super::*;
 use crate::private_data::{repair_inventory, verify_private_tree};
+use crate::private_windows::*;
 use cortexkit_lease::test_support::{grant_everyone, read_acl};
 use std::path::PathBuf;
 
