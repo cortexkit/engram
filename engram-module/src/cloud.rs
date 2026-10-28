@@ -2039,19 +2039,25 @@ impl CloudTarget {
         pin: Option<&CloudRestorePin>,
     ) -> Result<Option<Vec<u8>>, CloudError> {
         let url = format!("{}/o/{}", self.base_url, hex(object_id));
-        retrying("object read", || {
-            let mut request = self.client().get(&url).bearer_auth(self.bearer()?);
-            if let Some(pin) = pin {
-                pin.ensure_valid()?;
-                request = request.header("x-engram-restore-pin", hex(&pin.pin_id));
-            }
-            let reply = exchange(request)?;
-            match reply.status {
-                200 => Ok(Some(reply.body)),
-                404 => Ok(None),
-                status => Err(CloudError::Rejected(status, reply.error_text()).into()),
-            }
-        })
+        // Immutable reads can safely resend server failures, but a typed 503
+        // remains an unavailable verdict rather than a lost reply.
+        retrying_with_policy(
+            "object read",
+            || {
+                let mut request = self.client().get(&url).bearer_auth(self.bearer()?);
+                if let Some(pin) = pin {
+                    pin.ensure_valid()?;
+                    request = request.header("x-engram-restore-pin", hex(&pin.pin_id));
+                }
+                let reply = exchange(request)?;
+                match reply.status {
+                    200 => Ok(Some(reply.body)),
+                    404 => Ok(None),
+                    status => Err(CloudError::Rejected(status, reply.error_text()).into()),
+                }
+            },
+            |error| error.http_status() != Some(503) && retryable_upload_error(error),
+        )
     }
 }
 
@@ -2425,8 +2431,8 @@ enum AttemptError {
     /// was read, or the edge reported that its own connection dropped
     /// (`edge_reported_transport_failure`).
     Transport(String),
-    /// The server answered, or its reply could not be used. Only an immutable
-    /// upload may retry server failures; typed 4xx refusals are never retried.
+    /// The server answered, or its reply could not be used. Immutable object
+    /// transfers may retry server failures; typed 4xx refusals are never retried.
     Answered(CloudError),
     /// An answered immutable PUT, not a token mint or claim POST that had to
     /// precede it. Only this boundary admits server-error upload retries.
@@ -2561,16 +2567,24 @@ fn retry_on_failure<T>(
 /// cached claim, a purge poll reports the follow-up in progress).
 fn retrying<T>(
     what: &str,
+    attempt: impl FnMut() -> Result<T, AttemptError>,
+) -> Result<T, CloudError> {
+    retrying_with_policy(what, attempt, |error| {
+        error.http_status().is_some_and(gateway_status)
+    })
+}
+
+fn retrying_with_policy<T>(
+    what: &str,
     mut attempt: impl FnMut() -> Result<T, AttemptError>,
+    retryable_reply: impl Fn(&CloudError) -> bool,
 ) -> Result<T, CloudError> {
     let mut last_unavailable = None;
     retry_on_transport(
         what,
         |_| Ok(()),
         || match attempt() {
-            Err(AttemptError::Answered(error))
-                if error.http_status().is_some_and(gateway_status) =>
-            {
+            Err(AttemptError::Answered(error)) if retryable_reply(&error) => {
                 let detail = format!("{error:?}");
                 last_unavailable = Some(error);
                 Err(AttemptError::Transport(detail))
@@ -7665,6 +7679,50 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn object_read_retries_internal_error_then_returns_bytes() {
+        let (target, server) = scripted_server(vec![
+            json_step(500, serde_json::json!({"code": "internal_error"})),
+            Step::Reply(200, b"object wire".to_vec()),
+        ]);
+        with_cached_worker_token(&target);
+        let result = target.get_object(&[0x0B; 16]);
+        let requests = server.join().unwrap();
+        assert_eq!(result.unwrap().as_deref(), Some(&b"object wire"[..]));
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[test]
+    fn object_read_preserves_the_last_server_error_after_all_attempts() {
+        let bodies = (1..=TRANSPORT_ATTEMPTS)
+            .map(|attempt| serde_json::json!({"code": "internal_error", "attempt": attempt}))
+            .collect::<Vec<_>>();
+        let (target, server) = scripted_server(
+            bodies
+                .iter()
+                .map(|body| json_step(500, body.clone()))
+                .collect(),
+        );
+        with_cached_worker_token(&target);
+        let error = target.get_object(&[0x0B; 16]).unwrap_err();
+        assert!(
+            matches!(&error, CloudError::Rejected(500, body) if body == &bodies.last().unwrap().to_string()),
+            "{error:?}"
+        );
+        assert_eq!(server.join().unwrap().len(), TRANSPORT_ATTEMPTS as usize);
+    }
+
+    #[test]
+    fn object_read_missing_is_not_retried() {
+        let (target, server) = scripted_server(vec![
+            json_step(404, serde_json::json!({"code": "not_found"})),
+            Step::Reply(200, b"object wire".to_vec()),
+        ]);
+        with_cached_worker_token(&target);
+        assert!(target.get_object(&[0x0B; 16]).unwrap().is_none());
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 
     /// A gateway error on a read says the Worker's answer never arrived, not

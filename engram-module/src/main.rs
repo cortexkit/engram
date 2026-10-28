@@ -687,13 +687,37 @@ impl engram_core::restore::ChunkSource for StagingSource {
 /// cloud-only verification can run, and be corrupted, without a Worker.
 trait CloudObjectReader: Send + Sync {
     /// `Ok(None)` when the cloud answered that the object does not exist.
-    fn read_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, String>;
+    fn read_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudReadError>;
+}
+
+#[derive(Debug)]
+enum CloudReadError {
+    Unavailable(String),
+    Other(String),
+}
+
+impl std::fmt::Display for CloudReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(detail) | Self::Other(detail) => f.write_str(detail),
+        }
+    }
 }
 
 impl CloudObjectReader for cloud::CloudTarget {
-    fn read_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
-        self.get_object(object_id)
-            .map_err(|error| format!("{error:?}"))
+    fn read_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudReadError> {
+        self.get_object(object_id).map_err(CloudReadError::from)
+    }
+}
+
+impl From<cloud::CloudError> for CloudReadError {
+    fn from(error: cloud::CloudError) -> Self {
+        match error {
+            cloud::CloudError::Http(_) | cloud::CloudError::Rejected(500..=599, _) => {
+                Self::Unavailable(format!("{error:?}"))
+            }
+            _ => Self::Other(format!("{error:?}")),
+        }
     }
 }
 
@@ -745,6 +769,14 @@ struct VerifySource {
     keystore: Arc<keystore::Keystore>,
     local_reads: std::sync::atomic::AtomicU64,
     cloud_reads: std::sync::atomic::AtomicU64,
+    cloud_read_errors: std::sync::Mutex<Vec<VerifyCloudReadError>>,
+}
+
+#[derive(Clone)]
+struct VerifyCloudReadError {
+    object_id: [u8; 16],
+    problem: String,
+    marker: String,
 }
 
 impl VerifySource {
@@ -776,7 +808,59 @@ impl VerifySource {
                 Ok(Some(wire))
             }
             Ok(None) => Ok(None),
-            Err(error) => Err(format!("cloud read failed: {error}")),
+            Err(error) => {
+                let problem = format!("cloud read failed: {error} (object {})", hex16(object_id));
+                if matches!(error, CloudReadError::Unavailable(_)) {
+                    let mut errors = self.cloud_read_errors.lock().unwrap();
+                    let marker =
+                        format!("[cloud_read_error:{}:{}]", hex16(object_id), errors.len());
+                    errors.push(VerifyCloudReadError {
+                        object_id: *object_id,
+                        problem: problem.clone(),
+                        marker: marker.clone(),
+                    });
+                    return Err(format!("{problem} {marker}"));
+                }
+                Err(problem)
+            }
+        }
+    }
+
+    fn cloud_read_error(&self, problem: &str) -> Option<VerifyCloudReadError> {
+        // Core's page-map and restore planners wrap source errors in strings,
+        // sometimes with Debug escaping. A per-read ASCII marker survives those
+        // wrappers and identifies the typed error without parsing its message.
+        self.cloud_read_errors
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|error| problem.contains(&error.marker))
+            .cloned()
+    }
+
+    fn failure(
+        &self,
+        entry: &str,
+        path: &str,
+        object_id: &[u8; 16],
+        problem: String,
+    ) -> serde_json::Value {
+        if let Some(error) = self.cloud_read_error(&problem) {
+            json!({
+                "entry": entry,
+                "path": path,
+                "object": hex16(&error.object_id),
+                "kind": "cloud_read_error",
+                "problem": error.problem,
+            })
+        } else {
+            json!({
+                "entry": entry,
+                "path": path,
+                "object": hex16(object_id),
+                "kind": "integrity",
+                "problem": problem,
+            })
         }
     }
 
@@ -1666,8 +1750,8 @@ fn last_verify_json(
     rendered
 }
 
-/// Only a check that ran can say the backup is unreadable. A skipped check
-/// does not clear a previous failure or make an offline laptop degraded.
+/// An inconclusive check still needs attention, but a skipped check does not
+/// clear a previous failure or make an offline laptop degraded.
 fn scheduled_verify_degraded(last_run: Option<&engram_store::ScheduledVerifyRow>) -> bool {
     use engram_store::ScheduledVerifyOutcome as Outcome;
     last_run.is_some_and(|row| {
@@ -1816,9 +1900,19 @@ fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
         }
     }
     if scheduled_verify_degraded(snap.last_verify_run.as_ref()) {
-        conditions.push(match snap.last_verify_run.as_ref().map(|row| row.outcome) {
-            Some(engram_store::ScheduledVerifyOutcome::Failed) => {
-                "Backup verification failed".into()
+        let row = snap.last_verify_run.as_ref().unwrap();
+        conditions.push(match row.outcome {
+            engram_store::ScheduledVerifyOutcome::Failed => "Backup verification failed".into(),
+            engram_store::ScheduledVerifyOutcome::Inconclusive
+                if row.scope.as_deref().is_some_and(|scope| {
+                    scope.starts_with("INCONCLUSIVE: cloud_read_error:")
+                        || scope.starts_with("ERROR: cloud_read_error:")
+                }) =>
+            {
+                format!(
+                    "Daily backup check could not read the cloud ({} ago)",
+                    health_age_short(snapshot.now_unix.saturating_sub(row.attempted_at))
+                )
             }
             _ => "Backup verification was inconclusive".into(),
         });
@@ -14639,6 +14733,7 @@ impl EngramState {
             keystore: Arc::clone(&ks),
             local_reads: Default::default(),
             cloud_reads: Default::default(),
+            cloud_read_errors: Default::default(),
         };
 
         // Manifest: fetch, open, verify signature + body + identity.
@@ -14647,7 +14742,12 @@ impl EngramState {
                 .read_wire(&generation.manifest_object_id)
                 .map_err(|problem| {
                     (
-                        "objects_unavailable".to_string(),
+                        if source.cloud_read_error(&problem).is_some() {
+                            "cloud_read_error"
+                        } else {
+                            "objects_unavailable"
+                        }
+                        .to_string(),
                         format!(
                             "manifest {} could not be read: {problem}",
                             hex16(&generation.manifest_object_id)
@@ -14692,9 +14792,15 @@ impl EngramState {
         )
         .map(|loaded| loaded.entries)
         .map_err(|error| {
+            let problem = format!("manifest entries: {error}");
             (
-                "object_corrupt".into(),
-                format!("manifest entries: {error}"),
+                if source.cloud_read_error(&problem).is_some() {
+                    "cloud_read_error"
+                } else {
+                    "object_corrupt"
+                }
+                .into(),
+                problem,
             )
         })?;
 
@@ -14705,19 +14811,11 @@ impl EngramState {
         let mut encodings = std::collections::BTreeMap::<String, u64>::new();
         let mut failures: Vec<serde_json::Value> = Vec::new();
         let mut entry_reports = Vec::with_capacity(entries.len());
-        let failure = |entry: &str, path: &str, object_id: &[u8; 16], problem: String| {
-            json!({
-                "entry": entry,
-                "path": path,
-                "object": hex16(object_id),
-                "problem": problem,
-            })
-        };
         for entry in &entries {
             let plan = engram_core::restore::plan_entry_verification(entry, &source);
             map_objects += plan.map_objects_checked;
             for planned in plan.failures {
-                failures.push(failure(
+                failures.push(source.failure(
                     &entry.entry_id,
                     &planned.item_path,
                     &planned.object_id,
@@ -14762,7 +14860,7 @@ impl EngramState {
                     }
                     // The failure names the item whose bytes failed, which for
                     // a pack is the member, not the first item of the pack.
-                    Err(failed) => failures.push(failure(
+                    Err(failed) => failures.push(source.failure(
                         &entry.entry_id,
                         &failed.item_path,
                         &failed.object_id,
@@ -14785,7 +14883,16 @@ impl EngramState {
         // failure list would turn a verify that skipped every reference into a false success.
         let has_verification_coverage = referenced == 0 || checked > 0;
         let ok = failures.is_empty() && has_verification_coverage;
-        let scope = if referenced == 0 && failures.is_empty() {
+        let scope = if !failures.is_empty()
+            && failures
+                .iter()
+                .all(|failure| failure["kind"] == "cloud_read_error")
+        {
+            format!(
+                "INCONCLUSIVE: cloud_read_error: the cloud could not serve {} objects",
+                failures.len()
+            )
+        } else if referenced == 0 && failures.is_empty() {
             "EMPTY: generation contains no data references".to_string()
         } else if checked == 0 && failures.is_empty() {
             format!("INCONCLUSIVE: {referenced} data objects existed, but none were checked")
@@ -14995,6 +15102,14 @@ impl EngramState {
             {
                 skipped(format!("{code}: {message}"))
             }
+            Err((code, message))
+                if matches!(code.as_str(), "objects_unavailable" | "object_corrupt") =>
+            {
+                engram_store::ScheduledVerifyRow {
+                    scope: Some(format!("ERROR: {code}: {message}")),
+                    ..row(engram_store::ScheduledVerifyOutcome::Failed)
+                }
+            }
             Err((code, message)) => engram_store::ScheduledVerifyRow {
                 scope: Some(format!("ERROR: {code}: {message}")),
                 ..row(engram_store::ScheduledVerifyOutcome::Inconclusive)
@@ -15003,7 +15118,10 @@ impl EngramState {
                 let failures = report["failures"].as_array().cloned().unwrap_or_default();
                 let outcome = if report["ok"] == json!(true) {
                     engram_store::ScheduledVerifyOutcome::Ok
-                } else if failures.is_empty() {
+                } else if failures
+                    .iter()
+                    .all(|failure| failure["kind"] == "cloud_read_error")
+                {
                     engram_store::ScheduledVerifyOutcome::Inconclusive
                 } else {
                     engram_store::ScheduledVerifyOutcome::Failed
@@ -22078,9 +22196,9 @@ mod tests {
         }
 
         impl CloudObjectReader for PieceFailureCloud {
-            fn read_object(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
+            fn read_object(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudReadError> {
                 if *id == self.piece {
-                    self.reply.clone()
+                    self.reply.clone().map_err(CloudReadError::Unavailable)
                 } else {
                     self.directory.read_object(id)
                 }
@@ -22095,10 +22213,11 @@ mod tests {
             let piece = pieced_root_for_row(&state, &row).pieces[0].object_id;
             std::fs::remove_file(staging_dir_of(&state, &row).join(hex16(&piece))).unwrap();
             for source in ["local", "cloud"] {
-                for (reply, expected) in [
-                    (Ok(None), "index piece is missing"),
+                for (reply, code, expected) in [
+                    (Ok(None), "object_corrupt", "index piece is missing"),
                     (
                         Err("transport unavailable".into()),
+                        "cloud_read_error",
                         "index piece fetch failed: cloud read failed: transport unavailable",
                     ),
                 ] {
@@ -22111,7 +22230,7 @@ mod tests {
                     let error = state
                         .backup_verify(&json!({"generation": row.device_seq, "source": source}))
                         .unwrap_err();
-                    assert_eq!(error.0, "object_corrupt");
+                    assert_eq!(error.0, code);
                     assert!(error.1.contains(expected), "{source}: {error:?}");
                 }
             }
@@ -22257,8 +22376,8 @@ mod tests {
         struct ReplyCloud(Result<Option<Vec<u8>>, String>);
 
         impl CloudObjectReader for ReplyCloud {
-            fn read_object(&self, _: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
-                self.0.clone()
+            fn read_object(&self, _: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudReadError> {
+                self.0.clone().map_err(CloudReadError::Unavailable)
             }
         }
 
@@ -22276,6 +22395,7 @@ mod tests {
                 keystore: Arc::new(state.enrollment().unwrap()),
                 local_reads: Default::default(),
                 cloud_reads: Default::default(),
+                cloud_read_errors: Default::default(),
             }
         }
 
@@ -22297,6 +22417,15 @@ mod tests {
                     .read_wire_optional(&[1; 16])
                     .unwrap_err()
                     .contains("transport unavailable"));
+                let second = source.read_wire(&[2; 16]).unwrap_err();
+                let failure = source.failure(
+                    "entry",
+                    "database",
+                    &[9; 16],
+                    format!("page map did not materialize: page_map_chain_broken: {second}"),
+                );
+                assert_eq!(failure["kind"], "cloud_read_error");
+                assert_eq!(failure["object"], hex16(&[2; 16]));
                 let source = verify_source(&state, mode, None);
                 assert!(source
                     .read_wire_optional(&[1; 16])
@@ -34113,12 +34242,12 @@ mod tests {
     }
 
     impl CloudObjectReader for DirectoryCloud {
-        fn read_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
+        fn read_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudReadError> {
             self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             match std::fs::read(self.dir.join(hex16(object_id))) {
                 Ok(wire) => Ok(Some(wire)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(error.to_string()),
+                Err(error) => Err(CloudReadError::Unavailable(error.to_string())),
             }
         }
     }
@@ -34254,6 +34383,7 @@ mod tests {
                 keystore: Arc::clone(&ks),
                 local_reads: Default::default(),
                 cloud_reads: Default::default(),
+                cloud_read_errors: Default::default(),
             };
             let wire = source.read_wire(&self.row.manifest_object_id).unwrap();
             let staging_root = self
@@ -34651,6 +34781,132 @@ mod tests {
             status["lastVerify"]["failures"][0]["object"],
             json!(hex16(&slab))
         );
+    }
+
+    #[test]
+    fn scheduled_verify_cloud_read_errors_are_inconclusive_but_missing_or_corrupt_objects_fail() {
+        let _kdf_slot = crate::test_support::kdf();
+        let fixture = MixedGeneration::new();
+        let state = &fixture.state;
+        let map = staged_page_map_tip(state, &fixture.row, "mixed/pages").object_id;
+
+        struct FaultCloud {
+            directory: Arc<DirectoryCloud>,
+            object_id: [u8; 16],
+            fault: u16,
+        }
+        impl CloudObjectReader for FaultCloud {
+            fn read_object(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudReadError> {
+                if *id != self.object_id {
+                    return self.directory.read_object(id);
+                }
+                match self.fault {
+                    0 => {
+                        Err(cloud::CloudError::Http("connection lost after retries".into()).into())
+                    }
+                    200 => Ok(Some(b"not an authenticated page map".to_vec())),
+                    404 => Ok(None),
+                    status => {
+                        Err(cloud::CloudError::Rejected(status, "internal_error".into()).into())
+                    }
+                }
+            }
+        }
+
+        for (index, fault) in [500, 503, 0, 404, 200, 403].into_iter().enumerate() {
+            *state.verify_cloud_override.lock().unwrap() = Some(Arc::new(FaultCloud {
+                directory: Arc::clone(&fixture.cloud),
+                object_id: map,
+                fault,
+            }));
+            let now = 1_900_000_000 + index as u64 * SCHEDULED_VERIFY_INTERVAL_SECS;
+            let row = state.scheduled_verify_tick(&json!({}), now, true).unwrap();
+            let unavailable = matches!(fault, 500 | 503 | 0);
+            assert_eq!(
+                row.outcome,
+                if unavailable {
+                    engram_store::ScheduledVerifyOutcome::Inconclusive
+                } else {
+                    engram_store::ScheduledVerifyOutcome::Failed
+                },
+                "fault {fault}: {row:?}"
+            );
+            assert_eq!(row.failure_count, 1, "{row:?}");
+            let failures: serde_json::Value =
+                serde_json::from_slice(row.failures_json.as_ref().unwrap()).unwrap();
+            assert_eq!(failures[0]["object"], hex16(&map));
+            assert_eq!(
+                failures[0]["kind"],
+                if unavailable {
+                    "cloud_read_error"
+                } else {
+                    "integrity"
+                }
+            );
+            let (health, detail, metrics) = state.health_report();
+            assert_eq!(health, HealthStatus::Degraded, "{detail}");
+            if unavailable {
+                assert!(
+                    row.scope.as_deref().unwrap().contains("cloud_read_error"),
+                    "{row:?}"
+                );
+                assert!(failures[0]["problem"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("cloud read failed:"));
+                assert!(!failures[0]["problem"]
+                    .as_str()
+                    .unwrap()
+                    .contains("chain_broken"));
+                assert!(
+                    detail.contains("Daily backup check could not read the cloud"),
+                    "{detail}"
+                );
+                assert!(detail.contains("ago)"), "{detail}");
+                assert!(!detail.to_lowercase().contains("failed"), "{detail}");
+                assert_eq!(metrics["lastVerify"]["outcome"], "inconclusive");
+            } else {
+                assert!(detail.contains("Backup verification failed"), "{detail}");
+            }
+        }
+
+        // The manifest is fetched before per-entry failures can be collected.
+        // Its read errors must retain the same unavailable-versus-damage verdict.
+        for fault in [500, 404, 200] {
+            *state.verify_cloud_override.lock().unwrap() = Some(Arc::new(FaultCloud {
+                directory: Arc::clone(&fixture.cloud),
+                object_id: fixture.row.manifest_object_id,
+                fault,
+            }));
+            let row =
+                state.run_scheduled_verify(&json!({}), fixture.row.device_seq, 1_900_000_000, true);
+            assert_eq!(
+                row.outcome,
+                if fault == 500 {
+                    engram_store::ScheduledVerifyOutcome::Inconclusive
+                } else {
+                    engram_store::ScheduledVerifyOutcome::Failed
+                },
+                "manifest fault {fault}: {row:?}"
+            );
+        }
+
+        // An unavailable map must not hide independent damage in another entry.
+        *state.verify_cloud_override.lock().unwrap() = Some(Arc::new(FaultCloud {
+            directory: Arc::clone(&fixture.cloud),
+            object_id: map,
+            fault: 500,
+        }));
+        let chunk = fixture.planned_objects("mixed/whole")[0].object_id();
+        corrupt_object_file(&fixture.cloud.dir.join(hex16(&chunk)));
+        let row =
+            state.run_scheduled_verify(&json!({}), fixture.row.device_seq, 1_900_000_000, true);
+        assert_eq!(
+            row.outcome,
+            engram_store::ScheduledVerifyOutcome::Failed,
+            "{row:?}"
+        );
+        assert_eq!(row.failure_count, 2, "{row:?}");
     }
 
     #[test]
@@ -45116,7 +45372,7 @@ mod tests {
     struct PanickingCloud;
 
     impl CloudObjectReader for PanickingCloud {
-        fn read_object(&self, _object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
+        fn read_object(&self, _object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudReadError> {
             panic!("cloud reader invariant broken");
         }
     }
