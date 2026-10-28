@@ -2421,6 +2421,112 @@ fn repo_backup_repos(
     (repos, summary)
 }
 
+/// Refresh the carried flags of cached repo rows against current discovery.
+///
+/// The expensive manifest and piece reads stay cached per generation. The
+/// carried mark is a cheap set lookup: entries absent from the current plan
+/// are marked carried without reopening the manifest when discovery changes
+/// but the newest generation has not.
+fn apply_repo_carried_flags(
+    repos: &mut [serde_json::Value],
+    planned_repo_ids: &std::collections::BTreeSet<String>,
+) {
+    for repo in repos.iter_mut() {
+        let checkout = repo["checkout"].as_str().unwrap_or_default().to_string();
+        let Some(entries) = repo
+            .get_mut("entries")
+            .and_then(|value| value.as_array_mut())
+        else {
+            continue;
+        };
+        for entry in entries.iter_mut() {
+            let path = entry["path"].as_str().unwrap_or_default();
+            let kind = entry["kind"].as_str().unwrap_or_default();
+            let entry_id = if kind == "file" {
+                repos::file_entry_id(std::path::Path::new(&checkout), path)
+            } else {
+                repos::entry_id(std::path::Path::new(&checkout), path)
+            };
+            let carried = !planned_repo_ids.contains(&entry_id);
+            if let Some(object) = entry.as_object_mut() {
+                if carried {
+                    object.insert("carried".to_string(), serde_json::Value::Bool(true));
+                } else {
+                    object.remove("carried");
+                }
+            }
+        }
+    }
+}
+
+impl EngramState {
+    /// Cached readable repo listing for `backup.status`.
+    ///
+    /// The manifest root is opened and verified and the repo index pieces are
+    /// decrypted once per newest generation identity (device sequence plus
+    /// manifest object id). Later status calls reuse the cached rows while the
+    /// identity is unchanged. A listing with unreadable counts is recomputed
+    /// once the cached rows are older than ten minutes, in case staging holds
+    /// the pieces again; a complete listing never recomputes until the
+    /// generation changes.
+    fn cached_repo_backup_repos(
+        &self,
+        row: Option<&engram_store::GenerationRow>,
+        kf: Option<&keystore::KeystoreFile>,
+        ks: Option<&keystore::Keystore>,
+        planned_repo_ids: &std::collections::BTreeSet<String>,
+        read_errors: &mut Vec<String>,
+    ) -> (Vec<serde_json::Value>, String) {
+        let (Some(row), Some(_), Some(_)) = (row, kf, ks) else {
+            return repo_backup_repos(row, kf, ks, planned_repo_ids, read_errors);
+        };
+        if let Some(cached) = self
+            .repo_listing_cache
+            .lock()
+            .map(|cache| cache.clone())
+            .unwrap_or(None)
+        {
+            let same_generation = cached.device_seq == row.device_seq
+                && cached.manifest_object_id == row.manifest_object_id;
+            if same_generation {
+                let nulls_fresh =
+                    cached.has_nulls && cached.computed_at.elapsed() < REPO_LISTING_NULL_RETRY;
+                if !cached.has_nulls || nulls_fresh {
+                    if let Some(error) = cached.read_error.clone() {
+                        read_errors.push(error);
+                    }
+                    let mut repos = cached.repos.clone();
+                    apply_repo_carried_flags(&mut repos, planned_repo_ids);
+                    return (repos, cached.summary.clone());
+                }
+            }
+        }
+        let errors_before = read_errors.len();
+        let (repos, summary) = repo_backup_repos(Some(row), kf, ks, planned_repo_ids, read_errors);
+        let read_error = if read_errors.len() > errors_before {
+            read_errors.last().cloned()
+        } else {
+            None
+        };
+        let has_nulls = read_error.is_some() || repos.iter().any(|repo| repo["files"].is_null());
+        if let Ok(mut slot) = self.repo_listing_cache.lock() {
+            *slot = Some(RepoListingCache {
+                device_seq: row.device_seq,
+                manifest_object_id: row.manifest_object_id,
+                repos: repos.clone(),
+                summary: summary.clone(),
+                has_nulls,
+                read_error,
+                computed_at: std::time::Instant::now(),
+            });
+        }
+        #[cfg(test)]
+        self.repo_piece_decode_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (repos, summary)
+    }
+}
+
 fn published_manifest_coverage_for_entries(
     row: &engram_store::GenerationRow,
     entries: &[engram_core::commit::Entry],
@@ -3238,6 +3344,28 @@ const MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS: u32 = 3;
 /// persistence (still honest — store presence is itself reported).
 /// The keystore holds enrollment (device keys, BMKs) in a 0600 file
 /// outside every catalog root.
+/// One cached repo listing for `backup.status`, keyed by the newest
+/// generation identity. The manifest root plus the small index pieces that
+/// hold repo file metadata are read once per generation; later status calls
+/// reuse the cached rows while the generation identity is unchanged. A
+/// listing whose file counts were unreadable is retried at most once per
+/// ten minutes, in case staging holds the pieces again.
+#[derive(Clone)]
+struct RepoListingCache {
+    device_seq: u64,
+    manifest_object_id: [u8; 16],
+    repos: Vec<serde_json::Value>,
+    summary: String,
+    has_nulls: bool,
+    read_error: Option<String>,
+    computed_at: std::time::Instant,
+}
+
+/// How long a listing with unreadable counts stays cached before one retry.
+/// Ten minutes avoids re-reading the manifest on every status call while
+/// allowing a retry if the missing pieces reappear.
+const REPO_LISTING_NULL_RETRY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 struct EngramState {
     operator: operator_confirm::Connection,
     /// The scheduler's most recent power and network-cost sample, reported by
@@ -3317,6 +3445,16 @@ struct EngramState {
     agent_sync_chain: agent_sync::ChainCache,
     agent_records: agent_sync::LocalRecords,
     agent_routes: std::sync::Mutex<std::collections::HashMap<u16, agent_sync::Binding>>,
+    /// The last computed readable repo listing, keyed by newest generation
+    /// identity. Status reuses the cached rows while the generation is
+    /// unchanged instead of reopening the manifest root and index pieces on
+    /// every call.
+    repo_listing_cache: std::sync::Mutex<Option<RepoListingCache>>,
+    /// Counts repo listing recomputations from the manifest and pieces.
+    /// Test-only: two status calls on one generation must not increment the
+    /// counter a second time, while a new generation must.
+    #[cfg(test)]
+    repo_piece_decode_count: std::sync::atomic::AtomicUsize,
     /// Why the daemon refused this module's readiness declaration, as
     /// `code: message`, or `None` when it has not. While set, the daemon
     /// refuses every route.open to engram as warming, so health reports
@@ -3353,6 +3491,8 @@ impl Default for EngramState {
             agent_sync_chain: Default::default(),
             agent_records: Default::default(),
             agent_routes: Default::default(),
+            repo_listing_cache: Default::default(),
+            repo_piece_decode_count: std::sync::atomic::AtomicUsize::new(0),
             readiness_refusal: Default::default(),
             catalog_write_error: None,
         }
@@ -5666,14 +5806,16 @@ impl EngramState {
         // Readable repo listing next to the skips. The planned id set marks
         // carried entries: an id in the newest manifest but not in the
         // current plan persists from an earlier generation while a fresh
-        // capture would not recapture the path now.
+        // capture would not recapture the path now. The manifest root and
+        // repo pieces are read once per newest generation; later status calls
+        // reuse the cached rows.
         let planned_repo_ids: std::collections::BTreeSet<String> = discovery
             .plan
             .include
             .iter()
             .map(|entry| entry.entry_id.clone())
             .collect();
-        let (repo_repos, repo_summary) = repo_backup_repos(
+        let (repo_repos, repo_summary) = self.cached_repo_backup_repos(
             latest_row.as_ref(),
             self.keystore.as_ref(),
             enrollment.as_ref(),
@@ -19602,6 +19744,9 @@ where
         agent_sync_chain: Default::default(),
         agent_records: Default::default(),
         agent_routes: Default::default(),
+        repo_listing_cache: Default::default(),
+        #[cfg(test)]
+        repo_piece_decode_count: Default::default(),
         consecutive_stale_dedup_self_heals: Default::default(),
         readiness_refusal: Default::default(),
     });
@@ -30565,6 +30710,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_home);
     }
 
+    /// The repo listing is read once per newest generation. Two status calls
+    /// on one generation reuse the cached rows without reopening the manifest
+    /// or pieces; a new generation refreshes the listing.
+    #[test]
+    fn repo_backup_status_caches_listing_per_generation() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let root = repos::tests::unlinked_dir(&data_home).join("checkout");
+        repos::tests::init_repo(&root, "docs/\n");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/a.txt"), b"hello").unwrap();
+        std::fs::write(root.join("docs/b.txt"), b"world").unwrap();
+        register_test_roots(&state, vec![root.clone()]);
+        let first_run = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("repo must capture");
+        let first_generation = first_run["generation"].as_u64().unwrap();
+        assert_eq!(
+            state
+                .repo_piece_decode_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        let first_status = state.status(&json!({}));
+        assert_eq!(
+            state
+                .repo_piece_decode_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the first status on a generation decodes the pieces"
+        );
+        let second_status = state.status(&json!({}));
+        assert_eq!(
+            state
+                .repo_piece_decode_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the second status on the same generation must reuse the cache"
+        );
+        assert_eq!(
+            second_status["repoBackup"]["repos"],
+            first_status["repoBackup"]["repos"]
+        );
+        assert_eq!(
+            second_status["repoBackup"]["summary"],
+            first_status["repoBackup"]["summary"]
+        );
+        std::fs::write(root.join("docs/c.txt"), b"new!").unwrap();
+        let second_run = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("second capture must refresh the listing");
+        let second_generation = second_run["generation"].as_u64().unwrap();
+        assert!(second_generation > first_generation);
+        let third_status = state.status(&json!({}));
+        assert_eq!(
+            state
+                .repo_piece_decode_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "a new generation must decode the pieces again"
+        );
+        let repos = third_status["repoBackup"]["repos"].as_array().unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0]["entries"][0]["files"], 3);
+        assert_eq!(repos[0]["entries"][0]["generation"], second_generation);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
     #[test]
     fn entorhinal_down_skips_repos_but_module_data_still_publishes() {
         let _kdf_slot = crate::test_support::kdf();
@@ -34752,6 +34966,8 @@ mod tests {
                 agent_sync_chain: Default::default(),
                 agent_records: Default::default(),
                 agent_routes: Default::default(),
+                repo_listing_cache: Default::default(),
+                repo_piece_decode_count: Default::default(),
                 consecutive_stale_dedup_self_heals: Default::default(),
                 readiness_refusal: Default::default(),
                 catalog_write_error: None,
