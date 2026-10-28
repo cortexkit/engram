@@ -93,6 +93,9 @@ and neither broca nor MC can see the other's data.
    the temp. The same-generation rule lives where the generation
    authority lives. Participating modules per kind come from
    engram.jsonc (`restore_kinds`) or the caller — never from content.
+   A participant module `M` owns exactly the manifest entries whose ids start
+   with `M/`: absent `paths`, restore selects all its entries and refuses if
+   none exist; explicit paths may select only items in its own entries.
 
 ## Wire-draft pins (channel rm_toolu_01QTW6ihcxHX8b5MU5UbFzBa, 2026-07-17)
 

@@ -227,6 +227,13 @@ pub enum CatalogError {
     /// Unknown schema version: fail-closed skip + loud status (§3.4).
     UnsupportedSchema(u32),
     Malformed(String),
+    /// Entry ownership must be recoverable from the ID without a descriptor.
+    InvalidEntryOwner {
+        entry_id: String,
+        module_id: String,
+    },
+    /// Engram supplies repo entries itself; module catalogs cannot claim them.
+    ReservedModuleId(String),
     /// Path escapes the declared root (absolute, `..`, or empty).
     PathEscape(String),
     /// OwnerExport entry without an export contract version.
@@ -311,11 +318,24 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
     if !SUPPORTED_SCHEMA.contains(&d.schema_version) {
         return Err(CatalogError::UnsupportedSchema(d.schema_version));
     }
+    if d.module_id == "repo" {
+        return Err(CatalogError::ReservedModuleId(d.module_id));
+    }
+    let owner_prefix = format!("{}/", d.module_id);
     let mut include = Vec::new();
     let mut excluded = BTreeMap::new();
     let mut excluded_filetrees = Vec::new();
     let mut entry_ids = BTreeMap::new();
     for e in d.entries {
+        if e.entry_id
+            .strip_prefix(&owner_prefix)
+            .is_none_or(str::is_empty)
+        {
+            return Err(CatalogError::InvalidEntryOwner {
+                entry_id: e.entry_id,
+                module_id: d.module_id,
+            });
+        }
         if entry_ids
             .insert(e.entry_id.clone(), e.class)
             .is_some_and(|prior| prior != Class::Portable || e.class != Class::Portable)
@@ -626,10 +646,47 @@ mod tests {
     }
 
     #[test]
+    fn entry_ids_require_the_declaring_module_and_a_nonempty_name() {
+        for entry_id in ["db", "thalamus/", "thalamusx/db", "other/db"] {
+            for class in ["portable", "device-local", "rebuild", "excluded"] {
+                let json = base(&format!(
+                    r#"{{"entry_id":"{entry_id}","class":"{class}","mechanism":"filetree","path":"state","reason":"test data"}}"#
+                ));
+                assert_eq!(
+                    plan(&json).unwrap_err(),
+                    CatalogError::InvalidEntryOwner {
+                        entry_id: entry_id.into(),
+                        module_id: "thalamus".into(),
+                    }
+                );
+            }
+        }
+        let json = base(
+            r#"{"entry_id":"thalamus/db","class":"portable","mechanism":"filetree","path":"state"}"#,
+        );
+        assert_eq!(plan(&json).unwrap().include[0].entry_id, "thalamus/db");
+    }
+
+    #[test]
+    fn repo_module_id_is_reserved_even_without_entries() {
+        for entries in [
+            "",
+            r#"{"entry_id":"repo/config","class":"portable","mechanism":"filetree","path":"config"}"#,
+        ] {
+            let json =
+                format!(r#"{{"schema_version":1,"module_id":"repo","entries":[{entries}]}}"#);
+            assert_eq!(
+                plan(&json).unwrap_err(),
+                CatalogError::ReservedModuleId("repo".into())
+            );
+        }
+    }
+
+    #[test]
     fn nonportable_page_db_needs_no_reader_consent() {
         for class in ["device-local", "rebuild", "excluded"] {
             let json = base(&format!(
-                r#"{{"entry_id":"db","class":"{class}","mechanism":"page-db","path":"state.db","reason":"not captured"}}"#
+                r#"{{"entry_id":"thalamus/db","class":"{class}","mechanism":"page-db","path":"state.db","reason":"not captured"}}"#
             ));
             assert!(plan(&json).unwrap().include.is_empty());
         }
@@ -637,15 +694,16 @@ mod tests {
 
     #[test]
     fn page_db_requires_explicit_held_read_transaction_consent() {
-        let missing =
-            base(r#"{"entry_id":"db","class":"portable","mechanism":"page-db","path":"state.db"}"#);
+        let missing = base(
+            r#"{"entry_id":"thalamus/db","class":"portable","mechanism":"page-db","path":"state.db"}"#,
+        );
         assert!(matches!(
             plan(&missing),
             Err(CatalogError::Malformed(message))
                 if message.contains("page-db requires writer-interaction=read-transaction-live")
         ));
         let consented = base(
-            r#"{"entry_id":"db","class":"portable","mechanism":"page-db","path":"state.db","writer_interaction":"read-transaction-live"}"#,
+            r#"{"entry_id":"thalamus/db","class":"portable","mechanism":"page-db","path":"state.db","writer_interaction":"read-transaction-live"}"#,
         );
         let planned = plan(&consented).unwrap();
         assert_eq!(
@@ -659,14 +717,14 @@ mod tests {
 
     fn page_db_entry(extra: &str) -> String {
         base(&format!(
-            r#"{{"entry_id":"db","class":"portable","mechanism":"page-db","path":"state.db","writer_interaction":"read-transaction-live"{extra}}}"#
+            r#"{{"entry_id":"thalamus/db","class":"portable","mechanism":"page-db","path":"state.db","writer_interaction":"read-transaction-live"{extra}}}"#
         ))
     }
 
     fn exclude_tables_refusal(json: &str) -> String {
         match plan(json) {
             Err(CatalogError::InvalidExcludeTables { entry_id, reason }) => {
-                assert_eq!(entry_id, "db");
+                assert_eq!(entry_id, "thalamus/db");
                 reason
             }
             other => panic!("expected an exclude_tables refusal, got {other:?}"),
@@ -695,8 +753,8 @@ mod tests {
         assert_eq!(
             unknown_entry_keys(&json).unwrap(),
             [
-                ("db".to_string(), "excludeTables".to_string()),
-                ("db".to_string(), "writer_interactoin".to_string()),
+                ("thalamus/db".to_string(), "excludeTables".to_string()),
+                ("thalamus/db".to_string(), "writer_interactoin".to_string()),
             ]
         );
         assert_eq!(
@@ -708,9 +766,9 @@ mod tests {
     #[test]
     fn exclude_tables_is_refused_on_every_other_mechanism() {
         for entry in [
-            r#"{"entry_id":"db","class":"portable","mechanism":"whole-db","path":"a.db","exclude_tables":["log"]}"#,
-            r#"{"entry_id":"db","class":"portable","mechanism":"filetree","path":"tree","exclude_tables":["log"]}"#,
-            r#"{"entry_id":"db","class":"device-local","path":"a.db","exclude_tables":["log"]}"#,
+            r#"{"entry_id":"thalamus/db","class":"portable","mechanism":"whole-db","path":"a.db","exclude_tables":["log"]}"#,
+            r#"{"entry_id":"thalamus/db","class":"portable","mechanism":"filetree","path":"tree","exclude_tables":["log"]}"#,
+            r#"{"entry_id":"thalamus/db","class":"device-local","path":"a.db","exclude_tables":["log"]}"#,
         ] {
             let reason = exclude_tables_refusal(&base(entry));
             assert!(reason.contains("only valid on page-db entries"), "{reason}");
@@ -752,7 +810,7 @@ mod tests {
     #[test]
     fn after_databases_capture_is_limited_to_captured_filetrees() {
         let filetree = base(
-            r#"{"entry_id":"journal","class":"portable","mechanism":"filetree","path":"removals/journal","capture":"after_databases"}"#,
+            r#"{"entry_id":"thalamus/journal","class":"portable","mechanism":"filetree","path":"removals/journal","capture":"after_databases"}"#,
         );
         assert_eq!(
             plan(&filetree).unwrap().include[0].capture,
@@ -767,28 +825,28 @@ mod tests {
             ),
         ] {
             let json = base(&format!(
-                r#"{{"entry_id":"journal","class":"portable","mechanism":"{mechanism}","path":"state.db"{extra},"capture":"after_databases"}}"#
+                r#"{{"entry_id":"thalamus/journal","class":"portable","mechanism":"{mechanism}","path":"state.db"{extra},"capture":"after_databases"}}"#
             ));
             assert!(matches!(
                 plan(&json),
                 Err(CatalogError::InvalidCapture { entry_id, reason })
-                    if entry_id == "journal"
+                    if entry_id == "thalamus/journal"
                         && reason.contains("only valid on captured portable filetree entries")
             ));
         }
 
         let unknown = base(
-            r#"{"entry_id":"journal","class":"portable","mechanism":"filetree","path":"removals/journal","capture":"before_databases"}"#,
+            r#"{"entry_id":"thalamus/journal","class":"portable","mechanism":"filetree","path":"removals/journal","capture":"before_databases"}"#,
         );
         assert!(matches!(
             plan(&unknown),
             Err(CatalogError::InvalidCapture { entry_id, reason })
-                if entry_id == "journal"
+                if entry_id == "thalamus/journal"
                     && reason.contains("unknown capture value \"before_databases\"")
         ));
 
         let null = base(
-            r#"{"entry_id":"journal","class":"portable","mechanism":"filetree","path":"removals/journal","capture":null}"#,
+            r#"{"entry_id":"thalamus/journal","class":"portable","mechanism":"filetree","path":"removals/journal","capture":null}"#,
         );
         assert!(matches!(
             plan(&null),
@@ -802,13 +860,13 @@ mod tests {
         // thalamus lineage-store shape) + device-local/rebuild entries
         // sharing the same underlying file.
         let json = base(
-            r#"{"entry_id":"mid","class":"portable","mechanism":"owner-export","export_contract":{"op":"engram.export","version":1},"validate_hook":{"op":"engram.validate","version":1}},
-               {"entry_id":"lease","class":"device-local","mechanism":"whole-db","path":"store.db"},
-               {"entry_id":"index","class":"rebuild","mechanism":"whole-db","path":"idx.db"}"#,
+            r#"{"entry_id":"thalamus/mid","class":"portable","mechanism":"owner-export","export_contract":{"op":"engram.export","version":1},"validate_hook":{"op":"engram.validate","version":1}},
+               {"entry_id":"thalamus/lease","class":"device-local","mechanism":"whole-db","path":"store.db"},
+               {"entry_id":"thalamus/index","class":"rebuild","mechanism":"whole-db","path":"idx.db"}"#,
         );
         let p = plan(&json).unwrap();
         assert_eq!(p.include.len(), 1);
-        assert_eq!(p.include[0].entry_id, "mid");
+        assert_eq!(p.include[0].entry_id, "thalamus/mid");
         assert_eq!(p.include[0].rel_path, PathBuf::new());
         assert_eq!(
             p.include[0].export_contract,
@@ -818,18 +876,18 @@ mod tests {
             })
         );
         assert_eq!(p.excluded.len(), 2);
-        assert_eq!(p.excluded["lease"].class, Class::DeviceLocal);
+        assert_eq!(p.excluded["thalamus/lease"].class, Class::DeviceLocal);
     }
 
     #[test]
     fn pathless_non_export_rejected_and_typed_roots_parse() {
         // A filetree entry without a path is malformed…
-        let json = base(r#"{"entry_id":"a","class":"portable","mechanism":"filetree"}"#);
+        let json = base(r#"{"entry_id":"thalamus/a","class":"portable","mechanism":"filetree"}"#);
         assert!(matches!(plan(&json), Err(CatalogError::Malformed(_))));
         // …while typed roots + writer_interaction round-trip.
         let json = base(
-            r#"{"entry_id":"cfg","class":"portable","mechanism":"filetree","path":"cortexkit","root":"config-home"},
-               {"entry_id":"db","class":"portable","mechanism":"whole-db","path":"ctx.db","writer_interaction":"backup-api-live"}"#,
+            r#"{"entry_id":"thalamus/cfg","class":"portable","mechanism":"filetree","path":"cortexkit","root":"config-home"},
+               {"entry_id":"thalamus/db","class":"portable","mechanism":"whole-db","path":"ctx.db","writer_interaction":"backup-api-live"}"#,
         );
         let p = plan(&json).unwrap();
         assert_eq!(p.include[0].root, EntryRoot::ConfigHome);
@@ -852,8 +910,9 @@ mod tests {
     #[test]
     fn unknown_class_fails_closed() {
         // A future class name must not silently degrade to skip-or-include.
-        let json =
-            base(r#"{"entry_id":"a","class":"portable-v2","mechanism":"whole-db","path":"a.db"}"#);
+        let json = base(
+            r#"{"entry_id":"thalamus/a","class":"portable-v2","mechanism":"whole-db","path":"a.db"}"#,
+        );
         assert!(matches!(plan(&json), Err(CatalogError::Malformed(_))));
     }
 
@@ -861,7 +920,7 @@ mod tests {
     fn path_escapes_rejected() {
         for bad in ["../up.db", "/abs/path.db", ""] {
             let json = base(&format!(
-                r#"{{"entry_id":"a","class":"portable","mechanism":"whole-db","path":"{bad}"}}"#
+                r#"{{"entry_id":"thalamus/a","class":"portable","mechanism":"whole-db","path":"{bad}"}}"#
             ));
             assert!(
                 matches!(
@@ -892,8 +951,8 @@ mod tests {
     #[test]
     fn portable_entry_id_filesystem_folding_refuses_case_and_unicode_collisions() {
         for (first, second) in [
-            ("Case/Entry", "case/entry"),
-            ("caf\u{e9}/entry", "cafe\u{301}/entry"),
+            ("thalamus/Case", "thalamus/case"),
+            ("thalamus/caf\u{e9}", "thalamus/cafe\u{301}"),
         ] {
             let json = base(&format!(
                 r#"{{"entry_id":"{first}","class":"portable","mechanism":"filetree","path":"state-a"}},
@@ -914,28 +973,29 @@ mod tests {
     #[test]
     fn restore_derived_entry_key_collision_is_refused_at_plan_time() {
         let json = base(
-            r#"{"entry_id":"probe/a/b","class":"portable","mechanism":"filetree","path":"state-a"},
-               {"entry_id":"probe/a_b","class":"portable","mechanism":"filetree","path":"state-b"}"#,
+            r#"{"entry_id":"thalamus/a/b","class":"portable","mechanism":"filetree","path":"state-a"},
+               {"entry_id":"thalamus/a_b","class":"portable","mechanism":"filetree","path":"state-b"}"#,
         );
 
         assert_eq!(
             plan(&json).unwrap_err(),
             CatalogError::PortableEntryIdCollision {
-                key: "probe_a_b".into(),
-                first: "probe/a/b".into(),
-                second: "probe/a_b".into(),
+                key: "thalamus_a_b".into(),
+                first: "thalamus/a/b".into(),
+                second: "thalamus/a_b".into(),
             }
         );
     }
 
     #[test]
     fn portable_entry_ids_must_be_restore_canonical_at_plan_time() {
-        for entry_id in ["", ".", "..", "/a", "a/", "a//b", "a/./b", r"a\b", "C:/a"] {
+        for name in [".", "..", "/a", "a/", "a//b", "a/./b", r"a\b"] {
+            let entry_id = format!("thalamus/{name}");
             let json = serde_json::json!({
                 "schema_version": 1,
                 "module_id": "thalamus",
                 "entries": [{
-                    "entry_id": entry_id,
+                    "entry_id": &entry_id,
                     "class": "portable",
                     "mechanism": "filetree",
                     "path": "state",
@@ -945,10 +1005,19 @@ mod tests {
 
             assert_eq!(
                 plan(&json).unwrap_err(),
-                CatalogError::InvalidPortableEntryId(entry_id.into()),
+                CatalogError::InvalidPortableEntryId(entry_id.clone()),
                 "unsafe restore entry ID {entry_id:?} must fail during planning"
             );
         }
+        assert_eq!(
+            plan(
+                r#"{"schema_version":1,"module_id":"C:","entries":[
+                    {"entry_id":"C:/a","class":"portable","mechanism":"filetree","path":"state"}
+                ]}"#
+            )
+            .unwrap_err(),
+            CatalogError::InvalidPortableEntryId("C:/a".into())
+        );
     }
 
     #[test]
@@ -965,38 +1034,46 @@ mod tests {
             "a/b",
             "a/bc",
         ];
-        let declarations = entry_ids
-            .iter()
-            .enumerate()
-            .map(|(index, entry_id)| {
-                format!(
-                    r#"{{"entry_id":"{entry_id}","class":"portable","mechanism":"filetree","path":"state-{index}"}}"#
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-
-        let capture_plan = plan(&base(&declarations)).unwrap();
-        assert_eq!(capture_plan.include.len(), entry_ids.len());
-        assert_eq!(
-            capture_plan
-                .include
+        for module_id in ["broca", "magic-context", "a"] {
+            let owned_ids = entry_ids
                 .iter()
-                .map(|entry| entry.entry_id.as_str())
-                .collect::<Vec<_>>(),
-            entry_ids
-        );
+                .filter(|entry_id| entry_id.starts_with(&format!("{module_id}/")))
+                .copied()
+                .collect::<Vec<_>>();
+            let declarations = owned_ids
+                .iter()
+                .enumerate()
+                .map(|(index, entry_id)| {
+                    format!(
+                        r#"{{"entry_id":"{entry_id}","class":"portable","mechanism":"filetree","path":"state-{index}"}}"#
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let json = format!(
+                r#"{{"schema_version":1,"module_id":"{module_id}","entries":[{declarations}]}}"#
+            );
+            let capture_plan = plan(&json).unwrap();
+            assert_eq!(
+                capture_plan
+                    .include
+                    .iter()
+                    .map(|entry| entry.entry_id.as_str())
+                    .collect::<Vec<_>>(),
+                owned_ids
+            );
+        }
     }
 
     #[test]
     fn duplicate_excluded_entry_ids_are_rejected_by_name() {
         let json = base(
-            r#"{"entry_id":"scratch","class":"device-local","mechanism":"filetree","path":"cache-a"},
-               {"entry_id":"scratch","class":"rebuild","mechanism":"filetree","path":"cache-b"}"#,
+            r#"{"entry_id":"thalamus/scratch","class":"device-local","mechanism":"filetree","path":"cache-a"},
+               {"entry_id":"thalamus/scratch","class":"rebuild","mechanism":"filetree","path":"cache-b"}"#,
         );
         assert_eq!(
             plan(&json).unwrap_err(),
-            CatalogError::Malformed("duplicate entry id: scratch".into())
+            CatalogError::Malformed("duplicate entry id: thalamus/scratch".into())
         );
     }
 
@@ -1006,14 +1083,14 @@ mod tests {
         // refusal here fails the whole fleet capture.
         for class in ["rebuild", "device-local"] {
             let json = base(&format!(
-                r#"{{"entry_id":"blobs","class":"{class}","mechanism":"filetree","path":"."}}"#
+                r#"{{"entry_id":"thalamus/blobs","class":"{class}","mechanism":"filetree","path":"."}}"#
             ));
             let plan = plan(&json).unwrap();
-            assert!(plan.excluded.contains_key("blobs"), "{class}");
+            assert!(plan.excluded.contains_key("thalamus/blobs"), "{class}");
             assert!(plan.excluded_filetrees.is_empty(), "{class}");
         }
         let json = base(
-            r#"{"entry_id":"scratch","class":"excluded","mechanism":"filetree","path":".","reason":"temp"}"#,
+            r#"{"entry_id":"thalamus/scratch","class":"excluded","mechanism":"filetree","path":".","reason":"temp"}"#,
         );
         assert_eq!(
             plan(&json).unwrap_err(),
@@ -1026,16 +1103,16 @@ mod tests {
         for reason in [None, Some(""), Some("  ")] {
             let json = serde_json::json!({
                 "schema_version": 1, "module_id": "thalamus",
-                "entries": [{"entry_id": "scratch", "class": "excluded",
+                "entries": [{"entry_id": "thalamus/scratch", "class": "excluded",
                     "mechanism": "filetree", "path": "scratch", "reason": reason}]
             });
             assert_eq!(
                 plan(&json.to_string()).unwrap_err(),
-                CatalogError::MissingExclusionReason("scratch".into())
+                CatalogError::MissingExclusionReason("thalamus/scratch".into())
             );
         }
         let json = base(
-            r#"{"entry_id":"scratch","class":"excluded","mechanism":"filetree","reason":"ephemeral"}"#,
+            r#"{"entry_id":"thalamus/scratch","class":"excluded","mechanism":"filetree","reason":"ephemeral"}"#,
         );
         assert!(
             matches!(plan(&json), Err(CatalogError::Malformed(message)) if message.contains("scratch"))
@@ -1045,28 +1122,28 @@ mod tests {
     #[test]
     fn excluded_and_other_class_reasons_survive_planning() {
         let json = base(
-            r#"{"entry_id":"docs","class":"portable","mechanism":"filetree","path":"docs","reason":"user documents"},
-               {"entry_id":"scratch","class":"excluded","mechanism":"filetree","path":"scratch","reason":"temporary output"},
-               {"entry_id":"lease","class":"device-local","mechanism":"filetree","reason":"bound to device"},
-               {"entry_id":"index","class":"rebuild","mechanism":"filetree","reason":"derived index"}"#,
+            r#"{"entry_id":"thalamus/docs","class":"portable","mechanism":"filetree","path":"docs","reason":"user documents"},
+               {"entry_id":"thalamus/scratch","class":"excluded","mechanism":"filetree","path":"scratch","reason":"temporary output"},
+               {"entry_id":"thalamus/lease","class":"device-local","mechanism":"filetree","reason":"bound to device"},
+               {"entry_id":"thalamus/index","class":"rebuild","mechanism":"filetree","reason":"derived index"}"#,
         );
         let plan = plan(&json).unwrap();
         assert_eq!(plan.include.len(), 1);
         assert_eq!(plan.include[0].reason.as_deref(), Some("user documents"));
         assert_eq!(plan.excluded.len(), 3);
         assert_eq!(
-            plan.excluded["scratch"],
+            plan.excluded["thalamus/scratch"],
             Exclusion {
                 class: Class::Excluded,
                 reason: Some("temporary output".into())
             }
         );
         assert_eq!(
-            plan.excluded["lease"].reason.as_deref(),
+            plan.excluded["thalamus/lease"].reason.as_deref(),
             Some("bound to device")
         );
         assert_eq!(
-            plan.excluded["index"].reason.as_deref(),
+            plan.excluded["thalamus/index"].reason.as_deref(),
             Some("derived index")
         );
         assert_eq!(plan.excluded_filetrees.len(), 1);
@@ -1077,20 +1154,20 @@ mod tests {
     #[test]
     fn non_captured_classes_parse_without_mechanism() {
         let json = base(
-            r#"{"entry_id":"vault","class":"excluded","path":"secrets","reason":"credentials never leave the device"},
-               {"entry_id":"lease","class":"device-local","path":"lease.db"},
-               {"entry_id":"index","class":"rebuild"}"#,
+            r#"{"entry_id":"thalamus/vault","class":"excluded","path":"secrets","reason":"credentials never leave the device"},
+               {"entry_id":"thalamus/lease","class":"device-local","path":"lease.db"},
+               {"entry_id":"thalamus/index","class":"rebuild"}"#,
         );
         let plan = plan(&json).expect("non-captured entries need no mechanism");
         assert!(plan.include.is_empty());
-        assert_eq!(plan.excluded["vault"].class, Class::Excluded);
-        assert_eq!(plan.excluded["lease"].class, Class::DeviceLocal);
-        assert_eq!(plan.excluded["index"].class, Class::Rebuild);
+        assert_eq!(plan.excluded["thalamus/vault"].class, Class::Excluded);
+        assert_eq!(plan.excluded["thalamus/lease"].class, Class::DeviceLocal);
+        assert_eq!(plan.excluded["thalamus/index"].class, Class::Rebuild);
         // The excluded path still feeds the absence preflight, with no
         // mechanism recorded; the device-local path is not listed because it
         // declares no `filetree` mechanism.
         assert_eq!(plan.excluded_filetrees.len(), 1);
-        assert_eq!(plan.excluded_filetrees[0].entry_id, "vault");
+        assert_eq!(plan.excluded_filetrees[0].entry_id, "thalamus/vault");
         assert_eq!(plan.excluded_filetrees[0].mechanism, None);
     }
 
@@ -1099,8 +1176,8 @@ mod tests {
     #[test]
     fn non_captured_classes_still_accept_a_declared_mechanism() {
         let json = base(
-            r#"{"entry_id":"vault","class":"excluded","mechanism":"filetree","path":"secrets","reason":"credentials"},
-               {"entry_id":"lease","class":"device-local","mechanism":"filetree","path":"leases"}"#,
+            r#"{"entry_id":"thalamus/vault","class":"excluded","mechanism":"filetree","path":"secrets","reason":"credentials"},
+               {"entry_id":"thalamus/lease","class":"device-local","mechanism":"filetree","path":"leases"}"#,
         );
         let plan = plan(&json).unwrap();
         assert_eq!(plan.excluded.len(), 2);
@@ -1112,8 +1189,8 @@ mod tests {
         assert_eq!(
             mechanisms,
             [
-                ("vault", Some(CaptureMechanism::Filetree)),
-                ("lease", Some(CaptureMechanism::Filetree))
+                ("thalamus/vault", Some(CaptureMechanism::Filetree)),
+                ("thalamus/lease", Some(CaptureMechanism::Filetree))
             ]
         );
     }
@@ -1122,17 +1199,17 @@ mod tests {
     /// way to keep it, so planning refuses it and names the entry.
     #[test]
     fn portable_entry_without_mechanism_is_rejected_by_name() {
-        let json = base(r#"{"entry_id":"docs","class":"portable","path":"docs"}"#);
+        let json = base(r#"{"entry_id":"thalamus/docs","class":"portable","path":"docs"}"#);
         assert_eq!(
             plan(&json).unwrap_err(),
-            CatalogError::MissingMechanism("docs".into())
+            CatalogError::MissingMechanism("thalamus/docs".into())
         );
     }
 
     #[test]
     fn owner_export_requires_contract() {
         let json = base(
-            r#"{"entry_id":"mid","class":"portable","mechanism":"owner-export","path":"store.db"}"#,
+            r#"{"entry_id":"thalamus/mid","class":"portable","mechanism":"owner-export","path":"store.db"}"#,
         );
         assert!(matches!(
             plan(&json),

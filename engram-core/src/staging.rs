@@ -2854,8 +2854,8 @@ mod two_pass_tests {
         fs::write(root.join("docs/note"), b"optional document").unwrap();
         fs::write(root.join("module-tree/state"), b"critical module bytes").unwrap();
         let mut plan = crate::catalog::plan(r#"{"schema_version":1,"module_id":"engram","entries":[
-            {"entry_id":"workspace/Projects/repo/internal-docs","class":"portable","mechanism":"filetree","path":"docs"},
-            {"entry_id":"module/state","class":"portable","mechanism":"filetree","path":"module-tree"}
+            {"entry_id":"engram/workspace/Projects/repo/internal-docs","class":"portable","mechanism":"filetree","path":"docs"},
+            {"entry_id":"engram/module/state","class":"portable","mechanism":"filetree","path":"module-tree"}
         ]}"#).unwrap();
         plan.include[0].root = EntryRoot::Workspace(0);
         let workspaces = [root.clone()];
@@ -2907,21 +2907,22 @@ mod two_pass_tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["module/state"]
+            ["engram/module/state"]
         );
         assert_eq!(
             staging
-                .read_item(&journal.entries["module/state"][0])
+                .read_item(&journal.entries["engram/module/state"][0])
                 .unwrap(),
             b"critical module bytes"
         );
         assert_eq!(
-            journal.skip_reports["workspace/Projects/repo/internal-docs"][0].0,
+            journal.skip_reports["engram/workspace/Projects/repo/internal-docs"][0].0,
             CaptureSkipCause::WorkspaceUnavailable
         );
         assert!(roots.absent_portable_sources(&plan).unwrap().is_empty());
         assert_eq!(
-            roots.filetree_pack_reserves(&plan).unwrap()["workspace/Projects/repo/internal-docs"]
+            roots.filetree_pack_reserves(&plan).unwrap()
+                ["engram/workspace/Projects/repo/internal-docs"]
                 .minimum,
             0
         );
@@ -2934,7 +2935,7 @@ mod two_pass_tests {
         fs::create_dir_all(root.join("docs")).unwrap();
         fs::write(root.join("docs/note"), b"optional document").unwrap();
         let mut plan = crate::catalog::plan(r#"{"schema_version":1,"module_id":"engram","entries":[
-            {"entry_id":"workspace/Projects/repo/internal-docs","class":"portable","mechanism":"filetree","path":"docs"}
+            {"entry_id":"engram/workspace/Projects/repo/internal-docs","class":"portable","mechanism":"filetree","path":"docs"}
         ]}"#).unwrap();
         plan.include[0].root = EntryRoot::Workspace(0);
         let workspaces = [root.clone()];
@@ -5274,7 +5275,7 @@ mod regression_tests {
     }
 
     fn plan() -> CapturePlan {
-        crate::catalog::plan(r#"{"schema_version":1,"module_id":"m","entries":[{"entry_id":"files","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap()
+        crate::catalog::plan(r#"{"schema_version":1,"module_id":"m","entries":[{"entry_id":"m/files","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap()
     }
 
     #[test]
@@ -5285,10 +5286,10 @@ mod regression_tests {
         fs::write(root.join("tree/a"), &bytes).unwrap();
         fs::write(root.join("tree/b"), &bytes).unwrap();
         let journal = capture(&root, &[3; 32], &[3; 32], 0, None);
-        let items = &journal.entries["files"];
+        let items = &journal.entries["m/files"];
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].chunks, items[1].chunks);
-        assert_eq!(journal.filetree["files"].closure_objects, 1);
+        assert_eq!(journal.filetree["m/files"].closure_objects, 1);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -5344,25 +5345,25 @@ mod regression_tests {
         fs::write(&backslash, b"bad").unwrap();
         let journal = capture(&root, &[3; 32], &[3; 32], 0, None);
         assert_eq!(
-            journal.entries["files"]
+            journal.entries["m/files"]
                 .iter()
                 .map(|i| i.path.as_str())
                 .collect::<Vec<_>>(),
             vec!["good"]
         );
         assert_eq!(
-            journal.skip_reports["files"][0].0,
+            journal.skip_reports["m/files"][0].0,
             CaptureSkipCause::UnrepresentableItemPath
         );
-        assert!(journal.skip_reports["files"][0]
+        assert!(journal.skip_reports["m/files"][0]
             .1
             .contains(&hex(backslash.as_os_str().as_encoded_bytes())));
         if invalid_supported {
-            assert!(journal.skip_reports["files"][0]
+            assert!(journal.skip_reports["m/files"][0]
                 .1
                 .contains(&hex(invalid.as_os_str().as_encoded_bytes())));
         }
-        assert!(journal.skip_reports["files"][0].1.len() < 17 * 1024);
+        assert!(journal.skip_reports["m/files"][0].1.len() < 17 * 1024);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -5393,7 +5394,7 @@ mod regression_tests {
             modes,
             BTreeMap::from([("exec", 0o755), ("empty", 0o640), ("large", 0o750)])
         );
-        let mut legacy = serde_json::to_value(&journal.entries["files"][0]).unwrap();
+        let mut legacy = serde_json::to_value(&journal.entries["m/files"][0]).unwrap();
         legacy.as_object_mut().unwrap().remove("mode");
         assert_eq!(
             serde_json::from_value::<StagedItem>(legacy).unwrap().mode,
@@ -5450,7 +5451,7 @@ mod regression_tests {
                 candidates.push((path, format!("{group}-{copy}")));
             }
         }
-        head.entries.insert("files".into(), items);
+        head.entries.insert("m/files".into(), items);
         let mut dedup = DedupMap::default();
         dedup.warm_filetree_members(
             &crate::publish::journal_to_entries(&head, &dedup, 0, 0)
@@ -5459,7 +5460,7 @@ mod regression_tests {
         );
         let mut minted = 0u128;
         let result = staging.capture_filetree_candidates(
-            "files",
+            "m/files",
             Path::new("tree"),
             candidates,
             &mut || {
@@ -5528,7 +5529,7 @@ mod regression_tests {
             );
         }
         let identity = |journal: &Journal| {
-            journal.entries["files"][0]
+            journal.entries["m/files"][0]
                 .chunks
                 .iter()
                 .map(|r| (r.digest, r.raw_len))
@@ -5553,7 +5554,7 @@ mod regression_tests {
                 .entries,
         );
         let reused = capture(&root, &[4; 32], &[3; 32], 2, Some(&dedup));
-        assert!(reused.entries["files"][0]
+        assert!(reused.entries["m/files"][0]
             .chunks
             .iter()
             .all(|r| !r.staged_locally && r.key_epoch == 0));

@@ -1525,6 +1525,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn an_entry_owner_mismatch_is_reported_by_name_and_rejects_only_its_descriptor() {
+        let root = tempdir();
+        write_descriptor(&root, "goodmod", "goodmod");
+        let broken = root.join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(
+            broken.join(DESCRIPTOR_FILENAME),
+            r#"{"schema_version":1,"module_id":"broken","entries":[
+                {"entry_id":"goodmod/data","class":"portable","mechanism":"filetree","path":"data"}
+            ]}"#,
+        )
+        .unwrap();
+        let preflight = preflight(&root, ScanCoverage::WholeFleet).unwrap();
+        assert_eq!(preflight.counts().rejected, 1);
+        assert_ne!(preflight.exit_code(), 0);
+        let report = preflight.report();
+        assert!(report.contains("REJECTED broken"), "{report}");
+        assert!(report.contains("InvalidEntryOwner"), "{report}");
+        assert!(report.contains("goodmod/data"), "{report}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// The pre-flight's original job, unchanged: a descriptor the parser
     /// refuses is still fatal, and a directory with no descriptor is not a
     /// finding at all.

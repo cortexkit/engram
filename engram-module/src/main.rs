@@ -27580,7 +27580,12 @@ mod tests {
         use engram_core::envelope::{ObjectContext, ObjectType};
 
         let (data_home, state) = fleet_backup_test_fixture();
-        write_fleet_module(&data_home, "magic-db", "magic-context/context-db", 0x33);
+        write_fleet_module(
+            &data_home,
+            "magic-context",
+            "magic-context/context-db",
+            0x33,
+        );
         let ks = state.enrollment().expect("fixture enrollment");
         let store = state.store.as_ref().expect("fixture store");
 
@@ -27677,13 +27682,18 @@ mod tests {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let entries = [
-            ("broca-wals", "broca/session-wals", 0x11),
-            ("broca-index", "broca/run-index", 0x22),
-            ("magic-db", "magic-context/context-db", 0x33),
-            ("magic-store", "magic-context/module-store", 0x44),
+            ("broca", "broca/session-wals", 0x11),
+            ("broca", "broca/run-index", 0x22),
+            ("magic-context", "magic-context/context-db", 0x33),
+            ("magic-context", "magic-context/module-store", 0x44),
         ];
-        for (module_id, entry_id, byte) in entries {
-            write_fleet_module(&data_home, module_id, entry_id, byte);
+        for module_id in ["broca", "magic-context"] {
+            let declarations = entries
+                .iter()
+                .filter(|(owner, _, _)| *owner == module_id)
+                .map(|(_, entry_id, byte)| (*entry_id, entry_id.split_once('/').unwrap().1, *byte))
+                .collect::<Vec<_>>();
+            write_fleet_module_entries(&data_home, module_id, &declarations);
         }
         state
             .backup_run_management(&json!({"captureOnly": true}))
@@ -27751,7 +27761,7 @@ mod tests {
     fn windows_restore_under_a_path_longer_than_max_path_succeeds() {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
-        write_fleet_module(&data_home, "deep-mod", "deep/entry", 0x5d);
+        write_fleet_module(&data_home, "deep", "deep/entry", 0x5d);
         state
             .backup_run_management(&json!({"captureOnly": true}))
             .unwrap();
@@ -27849,9 +27859,9 @@ mod tests {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let entries = [
-            ("a-mod", "a/one", 0x11u8),
-            ("b-mod", "b/two", 0x22),
-            ("c-mod", "c/three", 0x33),
+            ("a", "a/one", 0x11u8),
+            ("b", "b/two", 0x22),
+            ("c", "c/three", 0x33),
         ];
         for (module_id, entry_id, byte) in entries {
             write_fleet_module(&data_home, module_id, entry_id, byte);
@@ -33773,29 +33783,24 @@ mod tests {
     }
 
     #[test]
-    fn fleet_entry_id_collision_names_both_modules_and_fails_generation() {
+    fn fleet_entry_names_are_scoped_to_their_declaring_modules() {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
-        write_fleet_module(&data_home, "alpha", "shared/state", 0x11);
-        write_fleet_module(&data_home, "beta", "shared/state", 0x22);
+        write_fleet_module(&data_home, "alpha", "alpha/shared/state", 0x11);
+        write_fleet_module(&data_home, "beta", "beta/shared/state", 0x22);
 
-        let error = state
+        let result = state
             .backup_run_management(&json!({"captureOnly": true}))
-            .unwrap_err();
-        assert_eq!(error.0, "capture_failed");
-        assert!(error.1.contains("shared/state"));
-        assert!(error.1.contains("alpha"));
-        assert!(error.1.contains("beta"));
-        assert!(
-            state
-                .store
-                .as_ref()
-                .unwrap()
-                .list_unpublished_generations()
-                .unwrap()
-                .is_empty(),
-            "a colliding fleet must not record a generation"
-        );
+            .unwrap();
+        assert_eq!(result["entries"], json!(2));
+        let generations = state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_unpublished_generations()
+            .unwrap();
+        assert_eq!(generations.len(), 1);
+        assert_eq!(generations[0].entry_count, 2);
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
@@ -33805,8 +33810,8 @@ mod tests {
     fn fleet_refuses_restore_derived_entry_key_collision_before_staging_or_generation() {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
-        write_fleet_module(&data_home, "alpha", "probe/a/b", 0x11);
-        write_fleet_module(&data_home, "beta", "probe/a_b", 0x22);
+        write_fleet_module(&data_home, "probe", "probe/a/b", 0x11);
+        write_fleet_module(&data_home, "probe_a", "probe_a/b", 0x22);
 
         let error = state
             .backup_run_management(&json!({"captureOnly": true}))
@@ -33814,10 +33819,10 @@ mod tests {
 
         assert_eq!(error.0, "capture_failed");
         assert!(error.1.contains("probe/a/b"));
-        assert!(error.1.contains("probe/a_b"));
+        assert!(error.1.contains("probe_a/b"));
         assert!(error.1.contains("probe_a_b"));
-        assert!(error.1.contains("alpha"));
-        assert!(error.1.contains("beta"));
+        assert!(error.1.contains("probe"));
+        assert!(error.1.contains("probe_a"));
         let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
         assert!(
             !staging_root.exists(),
@@ -33842,18 +33847,20 @@ mod tests {
     fn fleet_refuses_case_folded_entry_id_collision_before_recording_generation() {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
-        write_fleet_module(&data_home, "alpha", "Case/Entry", 0x11);
-        write_fleet_module(&data_home, "beta", "case/entry", 0x22);
+        // Distinct directory names keep the fixture valid on case-insensitive
+        // hosts, while the derived restore keys still differ only by case.
+        write_fleet_module(&data_home, "Case", "Case/_Entry", 0x11);
+        write_fleet_module(&data_home, "case_", "case_/Entry", 0x22);
 
         let error = state
             .backup_run_management(&json!({"captureOnly": true}))
             .unwrap_err();
 
         assert_eq!(error.0, "capture_failed");
-        assert!(error.1.contains("Case/Entry"));
-        assert!(error.1.contains("case/entry"));
-        assert!(error.1.contains("alpha"));
-        assert!(error.1.contains("beta"));
+        assert!(error.1.contains("Case/_Entry"));
+        assert!(error.1.contains("case_/Entry"));
+        assert!(error.1.contains("Case"));
+        assert!(error.1.contains("case_"));
         assert!(
             state
                 .store
@@ -33873,16 +33880,18 @@ mod tests {
     fn fleet_refuses_canonically_equivalent_entry_id_collision() {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
-        write_fleet_module(&data_home, "alpha", "caf\u{e9}/entry", 0x11);
-        write_fleet_module(&data_home, "beta", "cafe\u{301}/entry", 0x22);
+        // The underscore distinguishes directories even on normalization-
+        // insensitive hosts but leaves canonically equivalent restore keys.
+        write_fleet_module(&data_home, "caf\u{e9}", "caf\u{e9}/_entry", 0x11);
+        write_fleet_module(&data_home, "cafe\u{301}_", "cafe\u{301}_/entry", 0x22);
 
         let error = state
             .backup_run_management(&json!({"captureOnly": true}))
             .unwrap_err();
 
         assert_eq!(error.0, "capture_failed");
-        assert!(error.1.contains("caf\u{e9}/entry"));
-        assert!(error.1.contains("cafe\u{301}/entry"));
+        assert!(error.1.contains("caf\u{e9}/_entry"));
+        assert!(error.1.contains("cafe\u{301}_/entry"));
         assert!(
             state
                 .store

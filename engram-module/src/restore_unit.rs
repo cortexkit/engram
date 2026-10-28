@@ -191,6 +191,44 @@ fn resolve_participant_plan(
         .collect()
 }
 
+fn participant_entries(
+    participant: &ResolvedParticipant,
+    entries: &[Entry],
+) -> Result<Vec<Entry>, (String, String)> {
+    let owner_prefix = format!("{}/", participant.module);
+    if let Some(paths) = &participant.paths {
+        for entry in entries
+            .iter()
+            .filter(|entry| !entry.entry_id.starts_with(&owner_prefix))
+        {
+            if let Some(item) = entry.items.iter().find(|item| paths.contains(&item.path)) {
+                return Err((
+                    "entry_owner_mismatch".into(),
+                    format!(
+                        "{}: path '{}' belongs to entry '{}' owned by another module",
+                        participant.module, item.path, entry.entry_id
+                    ),
+                ));
+            }
+        }
+    }
+    let owned = entries
+        .iter()
+        .filter(|entry| entry.entry_id.starts_with(&owner_prefix))
+        .cloned()
+        .collect::<Vec<_>>();
+    if owned.is_empty() {
+        return Err((
+            "no_owned_entries".into(),
+            format!(
+                "{}: no owned entries in this generation",
+                participant.module
+            ),
+        ));
+    }
+    Ok(owned)
+}
+
 fn hash_framed_bytes(hasher: &mut blake3::Hasher, value: &[u8]) {
     let len = u64::try_from(value.len()).expect("participant plan field length fits u64");
     hasher.update(&len.to_le_bytes());
@@ -711,12 +749,12 @@ fn execute_with_caller(
     ))?;
     let resolved_plan = resolve_participant_plan(participants, id)
         .map_err(|error| ("template_invalid".into(), error))?;
-    if let Some(participant) = resolved_plan
+    // Check every participant before persisting a run or exposing plaintext to
+    // an owner, so a foreign path cannot cause a partial cross-module handoff.
+    let owned_entries = resolved_plan
         .iter()
-        .find(|participant| participant.paths.is_none())
-    {
-        return Err(("paths_required".into(), format!("{}: explicit paths are required because the manifest does not record entry ownership", participant.module)));
-    }
+        .map(|participant| participant_entries(participant, entries))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut request_hasher = blake3::Hasher::new();
     request_hasher.update(b"engram/restore-unit/request-plan/v2");
     request_hasher.update(&participant_plan_digest(&resolved_plan));
@@ -857,13 +895,18 @@ fn execute_with_caller(
             continue;
         }
         let root = temp_root.join(format!("participant-{index}"));
-        restore::materialize_selected(entries, participant.paths.as_deref(), source, &root)
-            .map_err(|error| {
-                (
-                    "materialization_failed".into(),
-                    format!("{}: {error:?}", participant.module),
-                )
-            })?;
+        restore::materialize_selected(
+            &owned_entries[index],
+            participant.paths.as_deref(),
+            source,
+            &root,
+        )
+        .map_err(|error| {
+            (
+                "materialization_failed".into(),
+                format!("{}: {error:?}", participant.module),
+            )
+        })?;
         let source = match participant.source.as_deref() {
             Some(path) => root.join(path),
             None => root.clone(),
@@ -1299,7 +1342,11 @@ mod tests {
             let digest = *blake3::hash(content).as_bytes();
             source.insert(object_id, content.to_vec());
             entries.push(Entry {
-                entry_id: format!("entry-{index}"),
+                entry_id: match index {
+                    0 => "subconscious-broca/transcript",
+                    _ => "magic-context/state",
+                }
+                .into(),
                 adapter_version: 1,
                 class: 2,
                 capture_stamp: 1,
@@ -1405,12 +1452,72 @@ mod tests {
     }
 
     #[test]
-    fn participant_without_paths_is_refused_before_plaintext_or_owner_calls() {
+    fn participant_without_paths_restores_only_its_slash_delimited_owner_entries() {
+        struct InspectOwner(usize);
+        impl OwnerCaller for InspectOwner {
+            fn call(
+                &mut self,
+                module: &str,
+                _unit_id: &str,
+                _project_root: &Path,
+                params: Value,
+            ) -> Result<OwnerReply, OwnerWireError> {
+                assert_eq!(module, "m");
+                let root = Path::new(params["source"].as_str().unwrap());
+                assert_eq!(fs::read(root.join("wal/s-1.wal")).unwrap(), b"transcript");
+                assert_eq!(fs::read(root.join("wal/extra.wal")).unwrap(), b"transcript");
+                assert!(
+                    !root.join("state/mc.sqlite3").exists(),
+                    "module m must not receive mx/state"
+                );
+                assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+                assert_eq!(fs::read_dir(root.join("wal")).unwrap().count(), 2);
+                self.0 += 1;
+                Ok(OwnerReply::Imported)
+            }
+        }
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (mut entries, source) = fixture();
+        entries[0].entry_id = "m/transcript".into();
+        entries[1].entry_id = "mx/state".into();
+        let mut extra = entries[0].clone();
+        extra.entry_id = "m/extra".into();
+        extra.items[0].path = "wal/extra.wal".into();
+        entries.push(extra);
+        let mut cfg = broca_only_config();
+        cfg.restore_kinds.get_mut("session").unwrap()[0] = RestoreParticipant {
+            module: "m".into(),
+            paths: None,
+            source: None,
+        };
+        let mut owner = InspectOwner(0);
+        let result = execute_with_caller(
+            &params(),
+            &cfg,
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owner,
+        )
+        .unwrap();
+        assert_eq!(owner.0, 1);
+        assert_eq!(result["owners"][0]["status"], "imported");
+        assert!(!staging
+            .join("restore-unit")
+            .join(result["runId"].as_str().unwrap())
+            .exists());
+    }
+
+    #[test]
+    fn participant_with_no_owned_entries_is_refused_before_plaintext_or_owner_calls() {
         let (store_dir, store) = store();
         let staging = store_dir.join("staging");
         let (entries, source) = fixture();
         let mut cfg = broca_only_config();
         cfg.restore_kinds.get_mut("session").unwrap()[0].paths = None;
+        cfg.restore_kinds.get_mut("session").unwrap()[0].module = "absent".into();
         let mut owners = SimOwners::with(Vec::<(String, SimResponse)>::new());
         let error = execute_with_caller(
             &params(),
@@ -1422,7 +1529,35 @@ mod tests {
             &mut owners,
         )
         .unwrap_err();
-        assert_eq!(error.0, "paths_required");
+        assert_eq!(error.0, "no_owned_entries");
+        assert!(error.1.contains("absent"));
+        assert!(owners.calls.is_empty());
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn explicit_path_owned_by_another_module_is_refused_before_owner_calls() {
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
+        let mut cfg = broca_only_config();
+        cfg.restore_kinds.get_mut("session").unwrap()[0].paths =
+            Some(vec!["state/mc.sqlite3".into()]);
+        let mut owners = SimOwners::with(Vec::<(String, SimResponse)>::new());
+        let error = execute_with_caller(
+            &params(),
+            &cfg,
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "entry_owner_mismatch");
+        assert!(error.1.contains("subconscious-broca"));
+        assert!(error.1.contains("magic-context/state"));
+        assert!(error.1.contains("state/mc.sqlite3"));
         assert!(owners.calls.is_empty());
         assert!(!staging.exists());
     }

@@ -86,6 +86,7 @@ settlement outbox.
 ## Flows
 
 **Capture.** `fleet.rs` walks `<data_home>/cortexkit/*/engram-catalog.json`.
+Catalog entry ids are `<module_id>/<name>` with a non-empty name; engram refuses other ids per module, and reserves `repo/` for its own repo entries.
 Repo capture separately calls Entorhinal's management `enumerate {}` as the
 daemon-attested `reserved:engram` on every capture. Only projects' currently
 `bound` root records qualify, never workspace roots or worker worktrees. No

@@ -468,8 +468,8 @@ async fn selective_restore_filters_entries_and_fails_closed() {
     std::fs::write(
         &descriptor_path,
         r#"{"schema_version":1,"module_id":"broca","entries":[
-            {"entry_id":"wal/selected.wal","class":"portable","mechanism":"filetree","path":"selected"},
-            {"entry_id":"wal/unselected.wal","class":"portable","mechanism":"filetree","path":"unselected"}
+            {"entry_id":"broca/wal/selected.wal","class":"portable","mechanism":"filetree","path":"selected"},
+            {"entry_id":"broca/wal/unselected.wal","class":"portable","mechanism":"filetree","path":"unselected"}
         ]}"#,
     )
     .unwrap();
@@ -525,7 +525,7 @@ async fn selective_restore_filters_entries_and_fails_closed() {
         serde_json::json!({ "method": "restore.run", "params": {
             "generation": 1,
             "targetRoot": selected_root.to_string_lossy(),
-            "paths": ["wal/selected.wal"],
+            "paths": ["broca/wal/selected.wal"],
         }}),
     )
     .await;
@@ -538,14 +538,14 @@ async fn selective_restore_filters_entries_and_fails_closed() {
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(
         body["result"]["paths"],
-        serde_json::json!(["wal/selected.wal"])
+        serde_json::json!(["broca/wal/selected.wal"])
     );
     assert_eq!(
         body["result"]["restored"],
-        serde_json::json!(["wal/selected.wal"])
+        serde_json::json!(["broca/wal/selected.wal"])
     );
     assert_eq!(
-        std::fs::read(selected_root.join("wal_selected.wal/selected.wal")).unwrap(),
+        std::fs::read(selected_root.join("broca_wal_selected.wal/selected.wal")).unwrap(),
         b"selected wal\n"
     );
     assert_eq!(std::fs::read_dir(&selected_root).unwrap().count(), 1);
@@ -558,7 +558,7 @@ async fn selective_restore_filters_entries_and_fails_closed() {
         serde_json::json!({ "method": "restore.run", "params": {
             "generation": 1,
             "targetRoot": dry_root.to_string_lossy(),
-            "paths": ["wal/selected.wal"],
+            "paths": ["broca/wal/selected.wal"],
             "dryRun": true,
         }}),
     )
@@ -573,13 +573,13 @@ async fn selective_restore_filters_entries_and_fails_closed() {
     assert_eq!(body["result"]["dryRun"], serde_json::json!(true));
     assert_eq!(
         body["result"]["paths"],
-        serde_json::json!(["wal/selected.wal"])
+        serde_json::json!(["broca/wal/selected.wal"])
     );
     assert!(body["result"]["plan"]
         .as_array()
         .unwrap()
         .iter()
-        .all(|change| change["entry"] == "wal/selected.wal"));
+        .all(|change| change["entry"] == "broca/wal/selected.wal"));
     assert!(!dry_root.exists(), "dry run must not mutate the target");
 
     let unmatched_root = daemon.temp_dir.join("unmatched-restore");
@@ -1206,6 +1206,25 @@ async fn fleet_discovery_backup() {
 /// health reads degraded and names the module and the parse error.
 #[tokio::test]
 async fn a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_capturing() {
+    rejected_descriptor_carries_module_forward(
+        r#"{"schema_version":1,"module_id":"flakymod"}"#,
+        "missing field `entries`",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_mismatched_entry_owner_rejects_only_its_module_and_carries_previous_entries() {
+    rejected_descriptor_carries_module_forward(
+        r#"{"schema_version":1,"module_id":"flakymod","entries":[
+            {"entry_id":"goodmod/notes","class":"portable","mechanism":"filetree","path":"notes"}
+        ]}"#,
+        "InvalidEntryOwner",
+    )
+    .await;
+}
+
+async fn rejected_descriptor_carries_module_forward(bad_descriptor: &str, expected_error: &str) {
     if crate::support::run_as_ckdev_test() {
         return;
     }
@@ -1275,17 +1294,13 @@ async fn a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_ca
     assert_eq!(first["result"]["generation"], serde_json::json!(1));
     assert_eq!(first["result"]["entries"], serde_json::json!(2), "{first}");
 
-    // Both modules change on disk, and the flaky module's descriptor loses a
-    // required field. Its new bytes must not reach the next generation: a
+    // Both modules change on disk, and the flaky module's descriptor becomes
+    // invalid. Its new bytes must not reach the next generation: a
     // rejected descriptor says nothing trustworthy about what to read.
     std::fs::write(good.join("docs/readme.md"), b"good v2\n").unwrap();
     std::fs::write(flaky.join("notes/a.txt"), b"written after the break\n").unwrap();
     std::fs::write(flaky.join("notes/b.bin"), b"also after the break\n").unwrap();
-    std::fs::write(
-        flaky.join("engram-catalog.json"),
-        r#"{"schema_version":1,"module_id":"flakymod"}"#,
-    )
-    .unwrap();
+    std::fs::write(flaky.join("engram-catalog.json"), bad_descriptor).unwrap();
 
     let frame = route_request(
         &mut consumer,
@@ -1373,7 +1388,7 @@ async fn a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_ca
         flaky_status["error"]
             .as_str()
             .unwrap()
-            .contains("missing field `entries`"),
+            .contains(expected_error),
         "{flaky_status}"
     );
     assert_eq!(
@@ -1435,7 +1450,7 @@ async fn a_rejected_descriptor_carries_its_module_forward_and_the_fleet_keeps_ca
         health["metrics"]["descriptorRejections"][0]["reason"]
             .as_str()
             .unwrap()
-            .contains("missing field `entries`"),
+            .contains(expected_error),
         "{health}"
     );
 }
