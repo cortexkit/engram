@@ -2027,6 +2027,400 @@ fn manifest_object_count(
     Some(manifest_object_count_from_entries(&entries))
 }
 
+/// Decode a repo entry id into its checkout path, repo-relative path and kind.
+///
+/// Repo entry ids encode the absolute checkout path and the repo-relative
+/// path as lowercase hex (`repo/<hex checkout>/tree/<hex relative>` for a
+/// directory include, `repo/<hex checkout>/file/<hex relative>` for a file
+/// include). Decoding the hex here lets status show the paths a module owner
+/// recognizes instead of the encoded ids. The decoded pair is validated by
+/// parsing the relative path with the `.engram` include grammar and by
+/// rebuilding the entry id from the decoded parts: only a canonical id
+/// produced by repo discovery passes, so a malformed ledger row cannot
+/// produce a misleading checkout listing.
+fn decode_repo_entry_id(entry_id: &str) -> Option<(String, String, String)> {
+    let parts: Vec<&str> = entry_id.split('/').collect();
+    if parts.len() != 4 || parts[0] != "repo" {
+        return None;
+    }
+    let kind = parts[2];
+    if kind != "tree" && kind != "file" {
+        return None;
+    }
+    let checkout_bytes = hex_decode(parts[1])?;
+    let relative_bytes = hex_decode(parts[3])?;
+    let checkout = String::from_utf8(checkout_bytes).ok()?;
+    let relative = String::from_utf8(relative_bytes).ok()?;
+    if !std::path::Path::new(&checkout).is_absolute() {
+        return None;
+    }
+    let includes = engram_core::repo_backup::parse(&relative).ok()?;
+    if includes.len() != 1 || includes[0].path != relative {
+        return None;
+    }
+    let rebuilt = if kind == "file" {
+        repos::file_entry_id(std::path::Path::new(&checkout), &relative)
+    } else {
+        repos::entry_id(std::path::Path::new(&checkout), &relative)
+    };
+    if rebuilt != entry_id {
+        return None;
+    }
+    Some((checkout, relative, kind.to_string()))
+}
+
+/// Authenticate the newest generation manifest from local staging only.
+///
+/// The returned value holds the verified root table (entry metadata and
+/// index-piece rows) without any entry items. Item bytes are loaded later
+/// only for the repo entries the caller selects, so a large module fleet
+/// does not pay for a full manifest decode on every status read. Only the
+/// staged manifest copy is read: no cloud fetch happens here, and no payload
+/// chunk object is opened. Index pieces hold file metadata, not file
+/// contents, and chunk objects are never requested by this path.
+fn authenticate_repo_manifest_root(
+    row: &engram_store::GenerationRow,
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+) -> Result<engram_core::commit::AuthenticatedManifest, String> {
+    let bmk = ks
+        .bmk_for_epoch(row.key_epoch)
+        .ok_or_else(|| format!("generation {} key epoch is unavailable", row.device_seq))?;
+    let context = engram_core::envelope::ObjectContext {
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        object_id: row.manifest_object_id,
+        object_type: engram_core::envelope::ObjectType::Manifest,
+        key_epoch: row.key_epoch,
+        encoding: engram_core::envelope::Encoding::Zstd,
+    };
+    let manifest_path = kf
+        .data_dir()
+        .join("staging")
+        .join(hex16(&row.pub_id))
+        .join(hex16(&row.manifest_object_id));
+    let wire = std::fs::read(&manifest_path).map_err(|error| {
+        format!(
+            "reading local manifest {}: {error}",
+            manifest_path.display()
+        )
+    })?;
+    let plaintext = engram_core::envelope::open(&bmk, &context, &wire)
+        .map_err(|error| format!("opening manifest envelope: {error:?}"))?;
+    verify_root_with_available_chain(
+        row.manifest_object_id,
+        &plaintext,
+        &generation_commit_ref(row),
+        None,
+        ks,
+    )
+    .map_err(|(code, detail)| format!("verifying manifest [{code}]: {detail}"))
+}
+
+/// Count files and bytes for one checkout group from locally staged pieces.
+///
+/// Each file in a repo tree or file include is one manifest item, so the
+/// file count is the item count and the byte count is the sum of item
+/// `raw_len` values. Pieces are read only from the generation staging
+/// directory and its siblings on local disk; a piece that is no longer
+/// staged (swept staging, pruned directory) yields `None` for every entry
+/// that needs the piece. A missing count is reported as null, never as
+/// zero, so an unreadable listing cannot pass for an empty checkout.
+fn count_repo_checkout_entries(
+    authenticated: &engram_core::commit::AuthenticatedManifest,
+    piece_keys: &engram_core::commit::PieceKeys,
+    staging_root: &SiblingDirs,
+    staging_dir: &std::path::Path,
+    wanted: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeMap<String, (Option<u64>, Option<u64>)> {
+    let mut counts = std::collections::BTreeMap::new();
+    let mark_unknown =
+        |counts: &mut std::collections::BTreeMap<String, (Option<u64>, Option<u64>)>| {
+            for entry_id in wanted.iter() {
+                counts.insert(entry_id.clone(), (None, None));
+            }
+        };
+    let mut fetch_piece =
+        |object_id: [u8; 16]| staging_root.read_optional(Some(staging_dir), &hex16(&object_id));
+    match engram_core::commit::load_entries(
+        authenticated,
+        piece_keys,
+        &mut fetch_piece,
+        engram_core::commit::Selection::Subset(wanted.clone()),
+    ) {
+        Ok(loaded) => {
+            let mut by_id = std::collections::BTreeMap::new();
+            for entry in loaded.entries {
+                by_id.insert(entry.entry_id.clone(), entry);
+            }
+            for entry_id in wanted.iter() {
+                match by_id.get(entry_id) {
+                    Some(entry) => {
+                        let mut bytes: Option<u64> = Some(0);
+                        for item in &entry.items {
+                            bytes = bytes.and_then(|total| total.checked_add(item.raw_len));
+                            if bytes.is_none() {
+                                break;
+                            }
+                        }
+                        match bytes {
+                            Some(total) => {
+                                counts.insert(
+                                    entry_id.clone(),
+                                    (Some(entry.items.len() as u64), Some(total)),
+                                );
+                            }
+                            None => {
+                                counts.insert(entry_id.clone(), (None, None));
+                            }
+                        }
+                    }
+                    None => {
+                        counts.insert(entry_id.clone(), (None, None));
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            mark_unknown(&mut counts);
+        }
+    }
+    counts
+}
+
+/// Format an integer with thousands separators for the one-line summary.
+/// The separators are display-only; the machine-readable `files` fields
+/// stay plain numbers.
+fn format_thousands(value: u64) -> String {
+    let text = value.to_string();
+    let mut grouped = String::with_capacity(text.len() + text.len() / 3);
+    for (index, digit) in text.bytes().enumerate() {
+        if index > 0 && (text.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit as char);
+    }
+    grouped
+}
+
+/// Build the readable repo listing for `backup.status` from the newest row.
+///
+/// The listing covers only the newest generation manifest: earlier
+/// generations stay out of the response so the cost stays bounded to one
+/// manifest root plus the small index pieces that hold repo file metadata.
+/// Payload chunk objects are never read. An entry whose pieces are no
+/// longer staged reports null file and byte counts. An entry that the
+/// current repo discovery no longer plans (a checkout that is unbound, a
+/// `.engram` line that was removed, an Entorhinal outage) is marked
+/// carried, because the newest backup still holds the last good copy while
+/// a fresh capture would not recapture the path now.
+fn repo_backup_repos(
+    row: Option<&engram_store::GenerationRow>,
+    kf: Option<&keystore::KeystoreFile>,
+    ks: Option<&keystore::Keystore>,
+    planned_repo_ids: &std::collections::BTreeSet<String>,
+    read_errors: &mut Vec<String>,
+) -> (Vec<serde_json::Value>, String) {
+    let Some(row) = row else {
+        return (Vec::new(), "no repo backups yet".to_string());
+    };
+    let (Some(kf), Some(ks)) = (kf, ks) else {
+        return (
+            Vec::new(),
+            format!(
+                "repo listing unavailable in generation {}: enrollment unavailable",
+                row.device_seq
+            ),
+        );
+    };
+    let authenticated = match authenticate_repo_manifest_root(row, kf, ks) {
+        Ok(authenticated) => authenticated,
+        Err(error) => {
+            read_errors.push(format!("repo backup listing: {error}"));
+            return (
+                Vec::new(),
+                format!("repo listing unavailable in generation {}", row.device_seq),
+            );
+        }
+    };
+    // Entry ids, decoded checkout paths and kinds for every well-formed
+    // repo entry in the newest manifest. A malformed id is skipped rather
+    // than failing the whole status read.
+    let mut decoded: Vec<(String, String, String, String)> = Vec::new();
+    match &authenticated {
+        engram_core::commit::AuthenticatedManifest::Unpieced(verified) => {
+            for entry in &verified.entries {
+                if !entry.entry_id.starts_with("repo/") {
+                    continue;
+                }
+                if let Some((checkout, relative, kind)) = decode_repo_entry_id(&entry.entry_id) {
+                    decoded.push((entry.entry_id.clone(), checkout, relative, kind));
+                }
+            }
+        }
+        engram_core::commit::AuthenticatedManifest::Pieced(authenticated) => {
+            for root_entry in &authenticated.root.entries {
+                if !root_entry.entry_id.starts_with("repo/") {
+                    continue;
+                }
+                if let Some((checkout, relative, kind)) = decode_repo_entry_id(&root_entry.entry_id)
+                {
+                    decoded.push((root_entry.entry_id.clone(), checkout, relative, kind));
+                }
+            }
+        }
+    }
+    // File and byte counts per entry id. Unpieced manifests already hold
+    // items; pieced manifests load only the repo entries checkout by
+    // checkout from local staging, so one missing piece cannot fail the
+    // entries of another checkout.
+    let mut counts: std::collections::BTreeMap<String, (Option<u64>, Option<u64>)> =
+        std::collections::BTreeMap::new();
+    match &authenticated {
+        engram_core::commit::AuthenticatedManifest::Unpieced(verified) => {
+            for entry in &verified.entries {
+                if !entry.entry_id.starts_with("repo/") {
+                    continue;
+                }
+                if decode_repo_entry_id(&entry.entry_id).is_none() {
+                    continue;
+                }
+                let mut bytes: Option<u64> = Some(0);
+                for item in &entry.items {
+                    bytes = bytes.and_then(|total| total.checked_add(item.raw_len));
+                    if bytes.is_none() {
+                        break;
+                    }
+                }
+                match bytes {
+                    Some(total) => {
+                        counts.insert(
+                            entry.entry_id.clone(),
+                            (Some(entry.items.len() as u64), Some(total)),
+                        );
+                    }
+                    None => {
+                        counts.insert(entry.entry_id.clone(), (None, None));
+                    }
+                }
+            }
+        }
+        engram_core::commit::AuthenticatedManifest::Pieced(_) => {
+            let piece_keys = pieced_keys_from_keystore(ks);
+            let staging_root = SiblingDirs::from(kf.data_dir().join("staging"));
+            let staging_dir = staging_root.root.join(hex16(&row.pub_id));
+            let mut by_checkout: std::collections::BTreeMap<
+                String,
+                std::collections::BTreeSet<String>,
+            > = std::collections::BTreeMap::new();
+            for (entry_id, checkout, _, _) in &decoded {
+                by_checkout
+                    .entry(checkout.clone())
+                    .or_default()
+                    .insert(entry_id.clone());
+            }
+            for wanted in by_checkout.values() {
+                for (entry_id, count) in count_repo_checkout_entries(
+                    &authenticated,
+                    &piece_keys,
+                    &staging_root,
+                    &staging_dir,
+                    wanted,
+                ) {
+                    counts.insert(entry_id, count);
+                }
+            }
+            for (entry_id, _, _, _) in &decoded {
+                counts.entry(entry_id.clone()).or_insert((None, None));
+            }
+        }
+    }
+    // Group decoded entries by checkout for the sorted response shape.
+    type GroupedEntry = (String, String, String, Option<u64>, Option<u64>, bool);
+    let mut grouped: std::collections::BTreeMap<String, Vec<GroupedEntry>> =
+        std::collections::BTreeMap::new();
+    for (entry_id, checkout, relative, kind) in decoded {
+        let (files, bytes) = counts.get(&entry_id).copied().unwrap_or((None, None));
+        let carried = !planned_repo_ids.contains(&entry_id);
+        grouped
+            .entry(checkout)
+            .or_default()
+            .push((entry_id, relative, kind, files, bytes, carried));
+    }
+    let mut repos = Vec::with_capacity(grouped.len());
+    let mut total_paths: u64 = 0;
+    let mut total_files: Option<u64> = Some(0);
+    let mut unknown_paths: u64 = 0;
+    for (checkout, mut entries) in grouped {
+        entries.sort_by(|left, right| left.1.cmp(&right.1));
+        total_paths = total_paths.saturating_add(entries.len() as u64);
+        let mut checkout_files: Option<u64> = Some(0);
+        let mut checkout_bytes: Option<u64> = Some(0);
+        let mut entry_values = Vec::with_capacity(entries.len());
+        for (_, relative, kind, files, bytes, carried) in entries {
+            match (files, bytes) {
+                (Some(file_count), Some(byte_count)) => {
+                    checkout_files = checkout_files.and_then(|total| total.checked_add(file_count));
+                    checkout_bytes = checkout_bytes.and_then(|total| total.checked_add(byte_count));
+                    total_files = total_files.and_then(|total| total.checked_add(file_count));
+                }
+                _ => {
+                    checkout_files = None;
+                    checkout_bytes = None;
+                    total_files = None;
+                    unknown_paths = unknown_paths.saturating_add(1);
+                }
+            }
+            let mut value = serde_json::json!({
+                "path": relative,
+                "kind": kind,
+                "files": files,
+                "bytes": bytes,
+                "generation": row.device_seq,
+                "capturedAt": row.created_at,
+            });
+            if carried {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("carried".to_string(), serde_json::Value::Bool(true));
+                }
+            }
+            entry_values.push(value);
+        }
+        repos.push(serde_json::json!({
+            "checkout": checkout,
+            "entries": entry_values,
+            "files": checkout_files,
+            "bytes": checkout_bytes,
+        }));
+    }
+    let summary = match total_files {
+        Some(files) if unknown_paths == 0 => format!(
+            "{} repos, {} paths, {} files backed up in generation {}",
+            repos.len(),
+            total_paths,
+            format_thousands(files),
+            row.device_seq
+        ),
+        _ => {
+            if total_paths == 0 {
+                format!(
+                    "0 repos, 0 paths backed up in generation {}",
+                    row.device_seq
+                )
+            } else {
+                format!(
+                    "{} repos, {} paths backed up in generation {} (file counts unavailable for {} paths)",
+                    repos.len(),
+                    total_paths,
+                    row.device_seq,
+                    unknown_paths
+                )
+            }
+        }
+    };
+    (repos, summary)
+}
+
 fn published_manifest_coverage_for_entries(
     row: &engram_store::GenerationRow,
     entries: &[engram_core::commit::Entry],
@@ -5269,6 +5663,24 @@ impl EngramState {
             skips.extend(captured.iter().filter(|skip| skip.cause == engram_store::GenerationCaptureSkipCause::ManifestUploadLimit).map(|skip| json!({"entryId": skip.entry_id, "cause": skip.cause.as_str(), "reason": skip.reason})));
         }
 
+        // Readable repo listing next to the skips. The planned id set marks
+        // carried entries: an id in the newest manifest but not in the
+        // current plan persists from an earlier generation while a fresh
+        // capture would not recapture the path now.
+        let planned_repo_ids: std::collections::BTreeSet<String> = discovery
+            .plan
+            .include
+            .iter()
+            .map(|entry| entry.entry_id.clone())
+            .collect();
+        let (repo_repos, repo_summary) = repo_backup_repos(
+            latest_row.as_ref(),
+            self.keystore.as_ref(),
+            enrollment.as_ref(),
+            &planned_repo_ids,
+            &mut read_errors,
+        );
+
         // The capture gauge an operator reads at a glance. Three honest states
         // plus SILENCE: a row older than a couple of cadences means the loop
         // stopped reaching the funnel, which is the state nothing on this box
@@ -5652,7 +6064,7 @@ impl EngramState {
             "invalidDescriptors": invalid_descriptor_count,
             "skippedDescriptorCopies": skipped_descriptor_copies,
             "fleet": fleet,
-            "repoBackup": {"skips": skips},
+            "repoBackup": {"skips": skips, "repos": repo_repos, "summary": repo_summary},
             "excludedEntries": excluded,
             "gc": gc,
             "saturationAlarm": saturation_alarm,
@@ -29975,6 +30387,182 @@ mod tests {
         );
         drop(state);
         std::fs::remove_dir_all(data_home).unwrap();
+    }
+
+    /// The readable repo listing shows decoded checkout paths with exact
+    /// file and byte counts from the newest generation manifest. Two bound
+    /// checkouts back the assertion: one recursive tree include and one
+    /// single-file include.
+    #[test]
+    fn repo_backup_status_lists_two_checkouts_with_exact_counts() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let first = repos::tests::unlinked_dir(&data_home).join("first-checkout");
+        repos::tests::init_repo(&first, "docs/\n");
+        std::fs::create_dir_all(first.join("docs/sub")).unwrap();
+        std::fs::write(first.join("docs/a.txt"), b"hello tree").unwrap();
+        std::fs::write(first.join("docs/sub/b.txt"), b"12345").unwrap();
+        let second = repos::tests::unlinked_dir(&data_home).join("second-checkout");
+        repos::tests::init_repo(&second, "tool.sh\n");
+        std::fs::write(second.join("tool.sh"), b"#!/bin/sh\n").unwrap();
+        register_test_roots(&state, vec![first.clone(), second.clone()]);
+        let run = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("two bound repos must capture");
+        assert_eq!(run["entries"], 2);
+        let generation = run["generation"].as_u64().unwrap();
+        let status = state.status(&json!({}));
+        // Skips stay exactly as before: the new listing adds fields
+        // beside them rather than replacing them.
+        assert!(status["repoBackup"]["skips"].as_array().unwrap().is_empty());
+        let repos = status["repoBackup"]["repos"]
+            .as_array()
+            .expect("repoBackup.repos must be an array")
+            .clone();
+        assert_eq!(repos.len(), 2, "one element per checkout: {repos:?}");
+        let checkouts: Vec<&str> = repos
+            .iter()
+            .map(|repo| repo["checkout"].as_str().unwrap())
+            .collect();
+        let mut sorted = checkouts.clone();
+        sorted.sort();
+        assert_eq!(checkouts, sorted, "repos must be sorted by checkout path");
+        let first_repo = repos
+            .iter()
+            .find(|repo| repo["checkout"].as_str() == Some(first.to_string_lossy().as_ref()))
+            .expect("first checkout must be listed by absolute path");
+        let first_entries = first_repo["entries"].as_array().unwrap();
+        assert_eq!(first_entries.len(), 1);
+        assert_eq!(first_entries[0]["path"], "docs");
+        assert_eq!(first_entries[0]["kind"], "tree");
+        assert_eq!(first_entries[0]["files"], 2);
+        assert_eq!(first_entries[0]["bytes"], 10 + 5);
+        assert_eq!(first_entries[0]["generation"], generation);
+        assert!(first_entries[0]["capturedAt"].as_u64().unwrap() > 0);
+        assert!(first_entries[0].get("carried").is_none());
+        assert_eq!(first_repo["files"], 2);
+        assert_eq!(first_repo["bytes"], 15);
+        let second_repo = repos
+            .iter()
+            .find(|repo| repo["checkout"].as_str() == Some(second.to_string_lossy().as_ref()))
+            .expect("second checkout must be listed by absolute path");
+        let second_entries = second_repo["entries"].as_array().unwrap();
+        assert_eq!(second_entries.len(), 1);
+        assert_eq!(second_entries[0]["path"], "tool.sh");
+        assert_eq!(second_entries[0]["kind"], "file");
+        assert_eq!(second_entries[0]["files"], 1);
+        assert_eq!(second_entries[0]["bytes"], 10);
+        assert_eq!(second_entries[0]["generation"], generation);
+        assert_eq!(second_repo["files"], 1);
+        assert_eq!(second_repo["bytes"], 10);
+        let summary = status["repoBackup"]["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("2 repos") && summary.contains("2 paths"),
+            "summary must name the repo and path totals: {summary}"
+        );
+        assert!(
+            summary.contains(&generation.to_string()),
+            "summary must name the newest generation: {summary}"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// An entry in the newest manifest but not in the current discovery plan
+    /// persists from an earlier capture while fresh discovery would not
+    /// recapture the path now. Status marks exactly those entries carried so
+    /// a reader can tell a held last-good copy from a freshly captured path.
+    #[test]
+    fn repo_backup_status_marks_unplanned_entry_carried() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let first = repos::tests::unlinked_dir(&data_home).join("first-checkout");
+        repos::tests::init_repo(&first, "docs/\n");
+        std::fs::create_dir_all(first.join("docs")).unwrap();
+        std::fs::write(first.join("docs/note"), b"first").unwrap();
+        let second = repos::tests::unlinked_dir(&data_home).join("second-checkout");
+        repos::tests::init_repo(&second, "tool.sh\n");
+        std::fs::write(second.join("tool.sh"), b"second").unwrap();
+        register_test_roots(&state, vec![first.clone(), second.clone()]);
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("both repos must capture");
+        // Unbind the second checkout without capturing again. The newest
+        // generation still holds the second checkout backup, while current
+        // discovery no longer plans the id.
+        register_test_roots(&state, vec![first.clone()]);
+        let status = state.status(&json!({}));
+        let repos = status["repoBackup"]["repos"].as_array().unwrap().clone();
+        assert_eq!(repos.len(), 2);
+        let first_repo = repos
+            .iter()
+            .find(|repo| repo["checkout"].as_str() == Some(first.to_string_lossy().as_ref()))
+            .unwrap();
+        assert!(first_repo["entries"][0].get("carried").is_none());
+        let second_repo = repos
+            .iter()
+            .find(|repo| repo["checkout"].as_str() == Some(second.to_string_lossy().as_ref()))
+            .unwrap();
+        assert_eq!(
+            second_repo["entries"][0]["carried"],
+            serde_json::Value::Bool(true),
+            "the unplanned entry persists from the earlier capture"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// A repo entry whose index pieces are no longer staged reports null
+    /// counts. Null means the bytes could not be read; zero would claim the
+    /// checkout backs up nothing, which is the false all-clear this guards.
+    #[test]
+    fn repo_backup_status_reports_null_when_pieces_unavailable() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let root = repos::tests::unlinked_dir(&data_home).join("checkout");
+        repos::tests::init_repo(&root, "docs/\n");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/note"), b"counted bytes").unwrap();
+        register_test_roots(&state, vec![root.clone()]);
+        let run = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("repo must capture");
+        let store = state.store.as_ref().unwrap();
+        let row = store
+            .generation(Some(run["generation"].as_u64().unwrap()))
+            .unwrap()
+            .unwrap();
+        let kf = state.keystore.as_ref().unwrap();
+        let staging_dir = kf.data_dir().join("staging").join(hex16(&row.pub_id));
+        let manifest_name = hex16(&row.manifest_object_id);
+        for entry in std::fs::read_dir(&staging_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.file_name().and_then(|name| name.to_str()) != Some(&manifest_name) {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        let status = state.status(&json!({}));
+        let repos = status["repoBackup"]["repos"].as_array().unwrap().clone();
+        assert_eq!(repos.len(), 1);
+        let entries = repos[0]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0]["files"].is_null(),
+            "unreadable files must be null"
+        );
+        assert!(
+            entries[0]["bytes"].is_null(),
+            "unreadable bytes must be null"
+        );
+        assert!(repos[0]["files"].is_null());
+        assert!(repos[0]["bytes"].is_null());
+        let summary = status["repoBackup"]["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("file counts unavailable"),
+            "summary must not claim a total it could not read: {summary}"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
     }
 
     #[test]
