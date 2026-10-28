@@ -38606,19 +38606,42 @@ mod tests {
         calls: std::rc::Rc<std::cell::Cell<usize>>,
         old_ids: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
         identity: ([u8; 32], [u8; 32], u32),
+        index_children: bool,
     ) {
         session::lease_driver::TOKEN_CAS_TEST_HOOK.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
                 calls.set(calls.get() + 1);
+                let claimed_sql = if index_children {
+                    "SELECT lower(hex(object_id)),EXISTS(SELECT 1 FROM v2_index_members m WHERE m.child_id=o.object_id) FROM v2_objects o WHERE state=0 AND session_provenance IS NOT NULL"
+                } else {
+                    "SELECT lower(hex(object_id)),1 FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL"
+                };
                 let rows = worker.borrow_mut().read_then_age_account_clock(account,
-                    "SELECT lower(hex(object_id)) FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL",
+                    claimed_sql,
                     20*60*1000).unwrap();
-                old_ids.borrow_mut().extend(rows.into_iter().filter_map(|row| row[0].clone()));
+                let expiry_ids: Vec<_> = rows.iter().filter(|row| row[1].as_deref() == Some("1")).filter_map(|row| row[0].clone()).collect();
+                let claimed_ids: Vec<_> = rows.into_iter().filter_map(|row| row[0].clone()).collect();
+                assert!(!expiry_ids.is_empty(), "expiry injection needs fresh session claims of the requested kind");
+                old_ids.borrow_mut().extend(claimed_ids.iter().cloned());
                 let mut client = worker.borrow().client_for_account(account).unwrap();
                 client.mint_worker_token(account, &ed25519_dalek::SigningKey::from_bytes(&identity.0), identity.1, identity.2).unwrap();
-                let sweep = client.post_v2(account, "test-usage?quiet=1", &json!({"op":"account_alarm"}), engram_worker_harness::V2Credential::WorkerToken).unwrap();
-                assert_eq!(sweep.status, 200, "{}", sweep.text());
-                if remaining > 1 { expire_session_claims_at_cas(worker, account, remaining-1, calls, old_ids, identity); }
+                // Each alarm runs one bounded task; earlier work can defer claim expiry.
+                // Abandoned session uploads skip deletion grace, so automatic alarms
+                // may advance DeletePending to Deleted before the SQL read stops the
+                // runtime. Only captured claims count; a previous CAS's expired rows
+                // must not satisfy this injection. Head-named claims may stay protected.
+                let expired_sql = "SELECT lower(hex(object_id)) FROM v2_objects WHERE state IN (2,4) AND session_provenance IS NOT NULL";
+                const MAX_EXPIRY_ALARMS: usize = 32;
+                let mut expired = false;
+                for _ in 0..MAX_EXPIRY_ALARMS {
+                    let sweep = client.post_v2(account, "test-usage?quiet=1", &json!({"op":"account_alarm"}), engram_worker_harness::V2Credential::WorkerToken).unwrap();
+                    assert_eq!(sweep.status, 200, "{}", sweep.text());
+                    let expired_rows = worker.borrow_mut().account_rows(account, expired_sql).unwrap();
+                    expired = expiry_ids.iter().any(|id| expired_rows.iter().any(|row| row[0].as_ref() == Some(id)));
+                    if expired { break; }
+                }
+                assert!(expired, "captured session claims did not become DeletePending or Deleted before CAS after {MAX_EXPIRY_ALARMS} account_alarm calls");
+                if remaining > 1 { expire_session_claims_at_cas(worker, account, remaining-1, calls, old_ids, identity, index_children); }
             }));
         });
     }
@@ -38658,6 +38681,7 @@ mod tests {
             std::rc::Rc::clone(&calls),
             std::rc::Rc::clone(&old_ids),
             (ks.device_seed, ks.control_head, ks.account_generation),
+            false,
         );
         state.drive_session_writer(&target, &ks, id, false).unwrap();
         let (_, token) = read_current_session_token(&target, &ks, id)
@@ -38720,17 +38744,20 @@ mod tests {
             std::rc::Rc::clone(&calls),
             std::rc::Rc::clone(&old_ids),
             (ks.device_seed, ks.control_head, ks.account_generation),
+            true,
         );
         let membership_worker = std::rc::Rc::clone(&worker);
         let account = ks.account_id;
         session::lease_driver::TOKEN_CAS_TEST_HOOK.with(|hook| {
             let expire = hook.borrow_mut().take().unwrap();
             *hook.borrow_mut() = Some(Box::new(move || {
-                let members = membership_worker.borrow_mut().account_rows(account,"SELECT count(*) FROM v2_index_members m JOIN v2_objects o ON o.object_id=m.child_id WHERE o.state=0 AND o.session_provenance IS NOT NULL").unwrap();
-                assert!(members[0][0].as_deref().unwrap().parse::<u64>().unwrap() > 0,"fresh index must have a claimed child before expiry");
+                let members = membership_worker.borrow_mut().account_rows(account,"SELECT lower(hex(o.object_id)) FROM v2_index_members m JOIN v2_objects o ON o.object_id=m.child_id WHERE o.state=0 AND o.session_provenance IS NOT NULL").unwrap();
+                assert!(!members.is_empty(),"fresh index must have a claimed child before expiry");
                 expire();
-                let expired = membership_worker.borrow_mut().account_rows(account,"SELECT count(*) FROM v2_index_members m JOIN v2_objects o ON o.object_id=m.child_id WHERE o.state=2 AND o.session_provenance IS NOT NULL").unwrap();
-                assert!(expired[0][0].as_deref().unwrap().parse::<u64>().unwrap() > 0,"fresh index child must actually become DeletePending before CAS");
+                // Automatic alarms can already have deleted an abandoned child by
+                // this read; either post-expiry state proves the captured claim died.
+                let expired = membership_worker.borrow_mut().account_rows(account,"SELECT lower(hex(object_id)) FROM v2_objects WHERE state IN (2,4) AND session_provenance IS NOT NULL").unwrap();
+                assert!(members.iter().any(|member| expired.iter().any(|row| row[0] == member[0])),"a captured fresh index child must actually become DeletePending or Deleted before CAS");
             }));
         });
         state
@@ -38895,6 +38922,7 @@ mod tests {
             std::rc::Rc::clone(&calls),
             std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             (ks.device_seed, ks.control_head, ks.account_generation),
+            false,
         );
         let error = state
             .drive_session_writer(&target, &ks, id, false)
