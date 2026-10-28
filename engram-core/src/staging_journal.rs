@@ -265,6 +265,8 @@ struct Layout<R> {
     /// missing from an older journal with its default.
     #[serde(default)]
     page_db_exclusions: BTreeMap<String, PageDbExclusionStatus>,
+    #[serde(default)]
+    page_db_deaths: BTreeMap<String, PageDbDeathState>,
 }
 
 impl<R> Layout<R> {
@@ -304,6 +306,7 @@ impl<R> Layout<R> {
             capture_cost: journal.capture_cost,
             complete: journal.complete,
             page_db_exclusions: journal.page_db_exclusions.clone(),
+            page_db_deaths: journal.page_db_deaths.clone(),
         }
     }
 }
@@ -375,6 +378,7 @@ pub(super) fn decode(body: &[u8]) -> std::io::Result<Journal> {
         publication: layout.publication.map(PublicationPlan::from),
         page_db: layout.page_db,
         page_db_exclusions: layout.page_db_exclusions,
+        page_db_deaths: layout.page_db_deaths,
         filetree: layout.filetree,
         capture_cost: layout.capture_cost,
         complete: layout.complete,
@@ -465,6 +469,8 @@ mod tests {
                     slabs_written: 128,
                     slabs_reused: 7_808,
                     repacked_slabs: 4,
+                    age_repacked_slabs: 0,
+                    oldest_dead_page_version_age_days: None,
                     head_map_source: Some(HeadMapSource::Cache),
                     closure_objects: 8_000,
                     cap_escalation: None,

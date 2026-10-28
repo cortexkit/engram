@@ -123,7 +123,14 @@ by its `CaptureMechanism`:
   when the `-wal` companion is missing. Changed pages are packed into
   encrypted slabs. A page map (a `Base`, or a `Patch` chained by `prev`/`seq`)
   records each page's digest, slab and offset. Page maps are object type
-  `PageMap` and are split into chunks under the edge ceiling.
+  `PageMap` and are split into chunks under the edge ceiling. Per-entry slab
+  death times are stored atomically with the head map. In addition to the
+  liveness and closure-cap repack rules, a capture repacks live slabs whose
+  still-dead slots were first observed at least 14 days ago. Missing death
+  times start at the current capture, so upgrades and restores do not cause
+  mass repacks. Once a slab leaves the newest head, cloud retention (7 days)
+  and reclamation grace (7 days) can delete it. Status reports the oldest
+  known still-dead page-version age in days, or null when unknown.
 
 Sealed objects, the manifest root, its newly sealed index pieces and an
 encrypted staging journal land in a staging directory behind one fsync

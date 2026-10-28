@@ -1268,7 +1268,33 @@ const MIGRATIONS: &[Migration] = &[
         ALTER TABLE writer_fold_state ADD COLUMN compaction_cursor INTEGER CHECK(compaction_cursor>0);
         "#,
     },
+    Migration {
+        version: 55,
+        statements: r#"
+        CREATE TABLE page_db_slab_deaths (
+            entry_id TEXT NOT NULL,
+            slab_object_id BLOB NOT NULL CHECK(length(slab_object_id) = 16),
+            dead_since_ms INTEGER NOT NULL CHECK(dead_since_ms >= 0),
+            PRIMARY KEY(entry_id, slab_object_id)
+        ) STRICT;
+        "#,
+    },
 ];
+
+/// Captured dead-slot observations to apply when the new head is published.
+#[derive(Debug, Default)]
+pub struct PageDbHeadDeaths {
+    /// PageDb entries in the entire new head, including carried entries.
+    pub entries: std::collections::BTreeSet<String>,
+    pub captured: Vec<PageDbSlabDeaths>,
+}
+
+#[derive(Debug)]
+pub struct PageDbSlabDeaths {
+    pub entry_id: String,
+    pub capture_time_ms: u64,
+    pub dead_slabs: std::collections::BTreeSet<[u8; 16]>,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngramStoreError {
@@ -2941,6 +2967,43 @@ impl EngramStore {
         next_journal_seq: u64,
         previous_journal_object_id: [u8; 16],
     ) -> Result<(), EngramStoreError> {
+        self.complete_publication_with_page_db_deaths(
+            device_seq,
+            uploaded_bytes,
+            uploaded_objects,
+            next_journal_seq,
+            previous_journal_object_id,
+            None,
+        )
+    }
+
+    /// Read the first observation of still-dead slots, keyed by slab for one entry.
+    pub fn page_db_death_times(
+        &self,
+        entry_id: &str,
+    ) -> Result<std::collections::BTreeMap<[u8; 16], u64>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT slab_object_id, dead_since_ms FROM page_db_slab_deaths WHERE entry_id = ?1 ORDER BY slab_object_id"
+            )?;
+            let times = statement.query_map([entry_id], |row| {
+                Ok((fixed_bytes::<16>(row.get(0)?, "slab object id must be 16 bytes")?, row.get(1)?))
+            })?.collect();
+            times
+        }).map_err(Into::into)
+    }
+
+    /// Advance the published head and its dead-slot observations atomically.
+    /// Carried entries retain their observations; absent entries lose them.
+    pub fn complete_publication_with_page_db_deaths(
+        &self,
+        device_seq: u64,
+        uploaded_bytes: u64,
+        uploaded_objects: u64,
+        next_journal_seq: u64,
+        previous_journal_object_id: [u8; 16],
+        deaths: Option<&PageDbHeadDeaths>,
+    ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             let changed = conn.execute(
                 "UPDATE generations
@@ -2955,6 +3018,30 @@ impl EngramStore {
             )?;
             if changed != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            if let Some(deaths) = deaths {
+                let mut statement = conn.prepare("SELECT DISTINCT entry_id FROM page_db_slab_deaths")?;
+                let entries: Vec<String> = statement.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+                for entry in entries {
+                    if !deaths.entries.contains(&entry) {
+                        conn.execute("DELETE FROM page_db_slab_deaths WHERE entry_id = ?1", [&entry])?;
+                    }
+                }
+                for capture in &deaths.captured {
+                    let mut statement = conn.prepare("SELECT slab_object_id, dead_since_ms FROM page_db_slab_deaths WHERE entry_id = ?1")?;
+                    let previous: std::collections::BTreeMap<[u8; 16], u64> = statement.query_map([&capture.entry_id], |row| {
+                        Ok((fixed_bytes::<16>(row.get(0)?, "slab object id must be 16 bytes")?, row.get(1)?))
+                    })?.collect::<Result<_, _>>()?;
+                    conn.execute("DELETE FROM page_db_slab_deaths WHERE entry_id = ?1", [&capture.entry_id])?;
+                    for slab in &capture.dead_slabs {
+                        // Upgrades, restored stores and new machines have no
+                        // history. Start at this capture, not the slab's birth,
+                        // so missing observations never cause a mass repack.
+                        let death = previous.get(slab).copied().unwrap_or(capture.capture_time_ms);
+                        conn.execute("INSERT INTO page_db_slab_deaths (entry_id, slab_object_id, dead_since_ms) VALUES (?1, ?2, ?3)",
+                            params![capture.entry_id, slab, sql_u64(death)?])?;
+                    }
+                }
             }
             conn.execute(
                 "INSERT INTO journal_chain (id, next_seq, prev_object_id)
@@ -8892,6 +8979,80 @@ mod tests {
     }
 
     #[test]
+    fn page_db_slab_death_times_follow_published_head_lifecycle() {
+        let dir = store_dir();
+        let descriptor = descriptor_at(&dir);
+        {
+            let older = open_sqlite(&descriptor).unwrap();
+            older.migrate(NS, migrations_before(55)).unwrap();
+        }
+        let s = EngramStore::open(&descriptor).unwrap();
+        assert!(s.page_db_death_times("a").unwrap().is_empty());
+        let publish = |time, a: &[[u8; 16]], b: &[[u8; 16]]| {
+            let seq = s
+                .record_generation_full(
+                    s.reserve_generation().unwrap(),
+                    [time as u8; 16],
+                    [time as u8; 32],
+                    [time as u8; 16],
+                    0,
+                    ChunkPolicy::ContentDefined,
+                    2,
+                    0,
+                    &[],
+                    None,
+                )
+                .unwrap();
+            s.complete_publication_with_page_db_deaths(
+                seq,
+                0,
+                0,
+                seq,
+                [1; 16],
+                Some(&PageDbHeadDeaths {
+                    entries: ["a".to_string(), "b".to_string()].into(),
+                    captured: [("a", a), ("b", b)]
+                        .into_iter()
+                        .map(|(entry, slabs)| PageDbSlabDeaths {
+                            entry_id: entry.into(),
+                            capture_time_ms: time,
+                            dead_slabs: slabs.iter().copied().collect(),
+                        })
+                        .collect(),
+                }),
+            )
+            .unwrap();
+        };
+        publish(10, &[], &[]);
+        assert!(s.page_db_death_times("a").unwrap().is_empty());
+        // A slot first dies in slab 1; the same slab id in another entry is independent.
+        publish(20, &[[1; 16]], &[[1; 16]]);
+        assert_eq!(s.page_db_death_times("a").unwrap(), [([1; 16], 20)].into());
+        publish(30, &[[1; 16], [2; 16]], &[[1; 16]]);
+        assert_eq!(
+            s.page_db_death_times("a").unwrap(),
+            [([1; 16], 20), ([2; 16], 30)].into()
+        );
+        // Slab 1 leaves the head; slab 2 remains dead and keeps its first observation.
+        publish(40, &[[2; 16]], &[[1; 16]]);
+        assert_eq!(s.page_db_death_times("a").unwrap(), [([2; 16], 30)].into());
+        // Every slot of slab 2 is live again, so it has no death record.
+        publish(50, &[], &[[1; 16]]);
+        assert!(s.page_db_death_times("a").unwrap().is_empty());
+        assert_eq!(s.page_db_death_times("b").unwrap(), [([1; 16], 20)].into());
+        // A later death starts a fresh window, rather than reviving the old age.
+        publish(60, &[[2; 16]], &[]);
+        assert_eq!(s.page_db_death_times("a").unwrap(), [([2; 16], 60)].into());
+        assert!(s.page_db_death_times("b").unwrap().is_empty());
+        drop(s);
+        let reopened = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(
+            reopened.page_db_death_times("a").unwrap(),
+            [([2; 16], 60)].into()
+        );
+    }
+
+    #[test]
     fn complete_publication_moves_generation_and_cursor_together() {
         let (_dir, s) = store();
         let seq = s
@@ -9059,7 +9220,24 @@ mod tests {
             })
             .unwrap();
 
-        assert!(s.complete_publication(seq, 700, 4, 12, [0xC4; 16]).is_err());
+        assert!(s
+            .complete_publication_with_page_db_deaths(
+                seq,
+                700,
+                4,
+                12,
+                [0xC4; 16],
+                Some(&PageDbHeadDeaths {
+                    entries: ["db".into()].into(),
+                    captured: vec![PageDbSlabDeaths {
+                        entry_id: "db".into(),
+                        capture_time_ms: 100,
+                        dead_slabs: [[1; 16]].into()
+                    }],
+                })
+            )
+            .is_err());
+        assert!(s.page_db_death_times("db").unwrap().is_empty());
 
         let generation = s.generation(Some(seq)).unwrap().unwrap();
         assert!(!generation.published);

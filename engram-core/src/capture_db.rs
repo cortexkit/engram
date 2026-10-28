@@ -733,6 +733,7 @@ fn remove_plaintext_snapshot_dir(snapshot_dir: &Path) -> Result<(), DbCaptureErr
 pub struct PageDbCapture {
     pub items: Vec<StagedItem>,
     pub status: PageDbStatus,
+    pub dead_slabs: BTreeSet<[u8; 16]>,
     pub capture_cost: CaptureCost,
     /// Wall time from BEGIN through COMMIT. Packing, sealing, integrity check,
     /// and plaintext cleanup all occur after this interval.
@@ -1166,6 +1167,8 @@ pub fn materialize_page_map_onto(
 #[derive(Debug, Clone, Default)]
 pub struct RepackSelection {
     pub selected_slabs: BTreeSet<[u8; 16]>,
+    /// Slabs added by the page-version age rule, after the `2C` selection.
+    pub age_rule_slabs: usize,
     /// Live pages of selected slabs that are copied into new slabs (dirty
     /// pages are not counted: they are written whatever the selection).
     pub moved_pages: usize,
@@ -1178,8 +1181,7 @@ pub struct RepackSelection {
     /// its chain, counted the way the generation closure gate counts them.
     pub projected_closure: u64,
     /// The same projection for the selection the ordinary repack rule alone
-    /// makes (the `2C` rule: repack only while more than twice the minimum slab
-    /// count `C` would stay live).
+    /// makes (the `2C` rule followed by the page-version age rule).
     pub unescalated_closure: u64,
     /// Whether the selection was extended past the `2C` rule to meet a
     /// closure target (cap escalation).
@@ -1192,6 +1194,42 @@ pub struct RepackSelection {
     pub escalation_pages: usize,
     /// Whether the capture must emit a Base map rather than a Patch.
     pub is_base: bool,
+}
+
+/// A superseded page version may remain in the newest backup for 14 days.
+pub const PAGE_VERSION_MAX_AGE_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+
+/// Durable first observations of dead slab slots, and this capture's clock.
+#[derive(Clone, Copy)]
+pub struct PageVersionAge<'a> {
+    pub death_times: &'a BTreeMap<[u8; 16], u64>,
+    pub capture_time_ms: u64,
+}
+
+/// Slabs with unreferenced physical slots in a materialized head. Multiple
+/// pages may reference the same offset, so row counts cannot measure death.
+pub fn dead_page_slabs(map: &MaterializedPageMap) -> BTreeSet<[u8; 16]> {
+    dead_slabs_from_rows(map.rows.values(), map.header.page_bytes)
+}
+
+fn dead_slabs_from_rows<'a>(
+    rows: impl Iterator<Item = &'a PageMapRow>,
+    page_bytes: u32,
+) -> BTreeSet<[u8; 16]> {
+    let mut slots: BTreeMap<[u8; 16], (u64, BTreeSet<u16>)> = BTreeMap::new();
+    for row in rows {
+        if let Some(slab) = &row.slab {
+            slots
+                .entry(slab.object_id)
+                .or_insert_with(|| (slab.raw_len / u64::from(page_bytes), BTreeSet::new()))
+                .1
+                .insert(row.offset);
+        }
+    }
+    slots
+        .into_iter()
+        .filter_map(|(id, (total, live))| ((live.len() as u64) < total).then_some(id))
+        .collect()
 }
 
 /// Objects `split_page_map` seals for a map of `rows` rows besides the root
@@ -1451,6 +1489,35 @@ pub fn plan_repack_selection(
     slab_pages: usize,
     closure_target: Option<u64>,
 ) -> RepackSelection {
+    plan_repack_selection_with_age(
+        head_map,
+        dirty_indices,
+        page_digests,
+        new_page_count,
+        page_bytes,
+        slab_pages,
+        closure_target,
+        PageVersionAge {
+            death_times: &BTreeMap::new(),
+            capture_time_ms: 0,
+        },
+    )
+}
+
+/// The ordinary repack planner plus a deterministic page-version age rule.
+/// Missing death times never trigger age repacking; the store starts their
+/// observation window when it records the capture's new head.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_repack_selection_with_age(
+    head_map: &MaterializedPageMap,
+    dirty_indices: &BTreeSet<u32>,
+    page_digests: Option<&[[u8; 32]]>,
+    new_page_count: u32,
+    page_bytes: u32,
+    slab_pages: usize,
+    closure_target: Option<u64>,
+    age: PageVersionAge<'_>,
+) -> RepackSelection {
     let mut model = CaptureClosureModel::new(
         head_map,
         dirty_indices,
@@ -1485,6 +1552,25 @@ pub fn plan_repack_selection(
             }
         }
     }
+
+    // Reuse can only reference slots already live in the head, so a dead
+    // head slot cannot revive during this capture. Exclude every expired
+    // dead slab, even one with no projected survivors: cap escalation can
+    // otherwise revive it as a fallback reuse candidate later. Excluding a
+    // slab with no surviving rows costs no additional live-page copies.
+    let before_age = model.selected.len();
+    if !age.death_times.is_empty() {
+        for slab in dead_page_slabs(head_map) {
+            if age.death_times.get(&slab).is_some_and(|&death| {
+                age.capture_time_ms
+                    .checked_sub(death)
+                    .is_some_and(|elapsed| elapsed >= PAGE_VERSION_MAX_AGE_MS)
+            }) {
+                model.select(slab);
+            }
+        }
+    }
+    let age_rule_slabs = model.selected.len() - before_age;
 
     let unescalated = model.project(false);
     let rule_slabs = model.selected.len();
@@ -1531,6 +1617,7 @@ pub fn plan_repack_selection(
 
     let projection = model.project(escalated);
     RepackSelection {
+        age_rule_slabs,
         escalation_slabs: model.selected.len() - rule_slabs,
         escalation_pages: projection.stream_pages - unescalated.stream_pages,
         selected_slabs: model.selected,
@@ -2607,6 +2694,33 @@ impl Staging<'_> {
         cap: Option<PageDbClosureCap>,
         exclude_tables: &[String],
     ) -> Result<PageDbCapture, DbCaptureError> {
+        self.capture_page_db_excluding_with_age(
+            entry_id,
+            source_db,
+            mint_object_id,
+            head_map,
+            cap,
+            exclude_tables,
+            PageVersionAge {
+                death_times: &BTreeMap::new(),
+                capture_time_ms: 0,
+            },
+        )
+    }
+
+    /// Capture with durable dead-slot observations and an explicit clock for
+    /// the page-version age rule. Other capture entry points have no history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_page_db_excluding_with_age(
+        &self,
+        entry_id: &str,
+        source_db: &Path,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        head_map: Option<&MaterializedPageMap>,
+        cap: Option<PageDbClosureCap>,
+        exclude_tables: &[String],
+        age: PageVersionAge<'_>,
+    ) -> Result<PageDbCapture, DbCaptureError> {
         let snapshot_dir = self.dir.join("snapshot");
 
         let result = (|| {
@@ -2664,7 +2778,7 @@ impl Staging<'_> {
                 sweep_page_digests(&transaction, page_count, page_size, head_map, &overrides)?;
 
             let repack = match head_map {
-                Some(head) => plan_repack_selection(
+                Some(head) => plan_repack_selection_with_age(
                     head,
                     &dirty_indices,
                     Some(&page_digests),
@@ -2672,6 +2786,7 @@ impl Staging<'_> {
                     page_size as u32,
                     slab_pages,
                     cap.map(|cap| cap.target),
+                    age,
                 ),
                 None => RepackSelection::default(),
             };
@@ -2872,6 +2987,7 @@ impl Staging<'_> {
             }
 
             let mut patch_rows = Vec::new();
+            let dead_slabs = dead_slabs_from_rows(final_rows.iter(), page_size as u32);
             // The selection decided the map kind, so the closure it projected
             // and the map emitted here count the same objects.
             let is_base = match head_map {
@@ -3067,6 +3183,17 @@ impl Staging<'_> {
                 slabs_written: sealed_slabs.len(),
                 slabs_reused: reused_slabs_set.len(),
                 repacked_slabs: repack.selected_slabs.len(),
+                age_repacked_slabs: repack.age_rule_slabs,
+                oldest_dead_page_version_age_days: dead_slabs
+                    .iter()
+                    .map(|slab| {
+                        age.death_times
+                            .get(slab)
+                            .copied()
+                            .unwrap_or(age.capture_time_ms)
+                    })
+                    .min()
+                    .map(|death| age.capture_time_ms.saturating_sub(death) / (24 * 60 * 60 * 1000)),
                 // Set by the caller, which knows where the head map came from.
                 head_map_source: None,
                 closure_objects,
@@ -3090,6 +3217,7 @@ impl Staging<'_> {
             Ok(PageDbCapture {
                 items: vec![staged_item],
                 status,
+                dead_slabs,
                 capture_cost,
                 read_transaction_hold,
                 page_digests,
@@ -4260,6 +4388,119 @@ mod tests {
         eprintln!("root scale: {} -> {} bytes", sizes[0], sizes[1]);
         assert!(sizes[0] <= 30_252 && sizes[1] <= 30_252);
         assert!(sizes[1] <= sizes[0] * 2);
+    }
+
+    #[test]
+    fn dead_slots_count_distinct_offsets_and_short_slab_length() {
+        let mut map = shape_map(3);
+        for row in &mut map.rows {
+            Arc::make_mut(row.slab.as_mut().unwrap()).raw_len = 3 * 4096;
+        }
+        let id = map.rows[0].slab.as_ref().unwrap().object_id;
+        let mut head = MaterializedPageMap {
+            header: map.header,
+            rows: map.rows.into_iter().map(|r| (r.page_index, r)).collect(),
+            tip_ref: shape_map(1).rows[0].slab.as_ref().unwrap().to_obj_ref(),
+            map_objects: Vec::new(),
+            map_object_count: 1,
+        };
+        assert!(
+            dead_page_slabs(&head).is_empty(),
+            "short tail is fully live"
+        );
+        head.rows.get_mut(&2).unwrap().offset = 1;
+        assert_eq!(dead_page_slabs(&head), BTreeSet::from([id]));
+    }
+
+    #[test]
+    fn page_version_age_repack_boundary_and_live_slots() {
+        let mut map = shape_map(768);
+        for row in &mut map.rows {
+            Arc::make_mut(row.slab.as_mut().unwrap()).raw_len = 256 * 4096;
+        }
+        let ids: Vec<_> = [0, 256, 512]
+            .map(|i| map.rows[i].slab.as_ref().unwrap().object_id)
+            .into();
+        // The first two slabs each have one dead slot; the third is full.
+        map.rows
+            .retain(|row| row.page_index != 0 && row.page_index != 256);
+        let head = MaterializedPageMap {
+            header: map.header,
+            rows: map.rows.into_iter().map(|r| (r.page_index, r)).collect(),
+            tip_ref: shape_map(1).rows[0].slab.as_ref().unwrap().to_obj_ref(),
+            map_objects: Vec::new(),
+            map_object_count: 1,
+        };
+        let fourteen_days_ms = 1_209_600_000;
+        assert_eq!(PAGE_VERSION_MAX_AGE_MS, fourteen_days_ms);
+        let now = 2 * fourteen_days_ms;
+        let deaths = BTreeMap::from([
+            (ids[0], now - fourteen_days_ms - 1),
+            (ids[1], now - fourteen_days_ms + 1),
+            (ids[2], 0),
+        ]);
+        let selection = plan_repack_selection_with_age(
+            &head,
+            &BTreeSet::new(),
+            None,
+            768,
+            4096,
+            256,
+            None,
+            PageVersionAge {
+                death_times: &deaths,
+                capture_time_ms: now,
+            },
+        );
+        assert_eq!(selection.selected_slabs, BTreeSet::from([ids[0]]));
+        assert_eq!(selection.age_rule_slabs, 1);
+        assert_eq!(selection.moved_pages, 255);
+    }
+
+    #[test]
+    fn page_version_age_excludes_cap_escalation_reuse_fallbacks() {
+        let mut map = shape_map(6);
+        let live = map.rows[0].slab.as_ref().unwrap().object_id;
+        let expired = [42; 16];
+        let digests = [map.rows[0].page_digest, map.rows[1].page_digest];
+        for row in &mut map.rows {
+            let slab = Arc::make_mut(row.slab.as_mut().unwrap());
+            slab.raw_len = 4 * 4096;
+            if row.page_index >= 4 {
+                slab.object_id = expired;
+                row.offset = (row.page_index - 4) as u16;
+                row.page_digest = digests[row.offset as usize];
+            }
+        }
+        let mut swept: Vec<_> = map.rows.iter().map(|row| row.page_digest).collect();
+        swept.swap(4, 5);
+        let head = MaterializedPageMap {
+            header: map.header,
+            rows: map.rows.into_iter().map(|r| (r.page_index, r)).collect(),
+            tip_ref: shape_map(1).rows[0].slab.as_ref().unwrap().to_obj_ref(),
+            map_objects: Vec::new(),
+            map_object_count: 10,
+        };
+        // Both changed pages initially reuse the full slab. Consolidating it
+        // to shed the long map chain must not fall back into the expired slab.
+        let selection = plan_repack_selection_with_age(
+            &head,
+            &BTreeSet::from([4, 5]),
+            Some(&swept),
+            6,
+            4096,
+            4,
+            Some(4),
+            PageVersionAge {
+                death_times: &BTreeMap::from([(expired, 0)]),
+                capture_time_ms: PAGE_VERSION_MAX_AGE_MS,
+            },
+        );
+        assert_eq!(selection.selected_slabs, BTreeSet::from([live, expired]));
+        assert_eq!(selection.age_rule_slabs, 1);
+        assert_eq!(selection.escalation_slabs, 1);
+        assert!(selection.escalated);
+        assert_eq!(selection.projected_closure, 3);
     }
 
     #[test]

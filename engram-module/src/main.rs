@@ -2483,7 +2483,7 @@ fn page_db_capture_log_line(
 ) -> String {
     let mut line = format!(
         "engram: page-db capture {entry_id} pages={} copied={} ranges={} zeroed={} \
-         read_began={} read_ended={} read_hold_ms={:.3}",
+         read_began={} read_ended={} read_hold_ms={:.3} age_repacked_slabs={}",
         status.page_count,
         status.selected_pages,
         status.selected_ranges,
@@ -2491,6 +2491,7 @@ fn page_db_capture_log_line(
         page_db_timestamp(status.read_began),
         page_db_timestamp(status.read_ended),
         status.read_transaction_hold.as_secs_f64() * 1000.0,
+        status.age_repacked_slabs,
     );
     if let Some(exclusion) = exclusion {
         line.push_str(&format!(
@@ -3474,6 +3475,48 @@ fn materialize_and_cache_head_map(
     Ok(map)
 }
 
+#[cfg(test)]
+thread_local! {
+    static PAGE_DB_CAPTURE_TIME_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn page_db_capture_time_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = PAGE_DB_CAPTURE_TIME_MS.with(|clock| clock.get()) {
+        return now;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn page_db_head_deaths(journal: &engram_core::staging::Journal) -> engram_store::PageDbHeadDeaths {
+    engram_store::PageDbHeadDeaths {
+        entries: journal
+            .entries
+            .iter()
+            .filter(|(_, items)| {
+                items.iter().any(|item| {
+                    item.chunks.iter().any(|chunk| {
+                        chunk.object_type == engram_core::envelope::ObjectType::PageMap
+                    })
+                })
+            })
+            .map(|(entry, _)| entry.clone())
+            .collect(),
+        captured: journal
+            .page_db_deaths
+            .iter()
+            .map(|(entry_id, state)| engram_store::PageDbSlabDeaths {
+                entry_id: entry_id.clone(),
+                capture_time_ms: state.capture_time_ms,
+                dead_slabs: state.dead_slabs.clone(),
+            })
+            .collect(),
+    }
+}
+
 /// Supplies capture with the device's published head maps, entry by entry.
 ///
 /// The head is the newest publication head in the local ledger, which is the
@@ -3481,6 +3524,8 @@ fn materialize_and_cache_head_map(
 /// is therefore that head's tip, and a head that moved in the meantime is
 /// refused by the cloud's expected-head fence rather than forked.
 struct PublishedHeadMaps<'a> {
+    store: &'a engram_store::EngramStore,
+    capture_time_ms: u64,
     reader: MapObjectReader<'a>,
     cache: engram_core::capture_db::PageMapCache<'a>,
     head: engram_core::commit::CommitRef,
@@ -3488,6 +3533,19 @@ struct PublishedHeadMaps<'a> {
 }
 
 impl engram_core::staging::PageDbHeadMaps for PublishedHeadMaps<'_> {
+    fn page_version_age(
+        &mut self,
+        entry_id: &str,
+    ) -> Result<engram_core::staging::PageDbAge, engram_core::capture_db::PageMapError> {
+        Ok(engram_core::staging::PageDbAge {
+            death_times: self.store.page_db_death_times(entry_id).map_err(|error| {
+                engram_core::capture_db::PageMapError::ChainBroken(format!(
+                    "read slab death times: {error}"
+                ))
+            })?,
+            capture_time_ms: self.capture_time_ms,
+        })
+    }
     fn head_map(
         &mut self,
         entry_id: &str,
@@ -4800,6 +4858,7 @@ impl EngramState {
                                     "slabsWritten": status.slabs_written,
                                     "slabsReused": status.slabs_reused,
                                     "repackedSlabs": status.repacked_slabs,
+                                    "ageRepackedSlabs": status.age_repacked_slabs,
                                     "closureObjects": status.closure_objects,
                                     "capEscalation": cap_escalation_json(status.cap_escalation),
                                     // A Base on every capture is a full re-upload of
@@ -4822,6 +4881,36 @@ impl EngramState {
                     "error": format!("generation {} key epoch is unavailable", row.device_seq),
                 }),
             },
+            _ => json!({"state": "none", "entries": []}),
+        };
+        // Age describes the published head, including carried PageDb entries,
+        // not the latest capture's prospective map or fragmentation counters.
+        let page_db_version_ages = match (newest_published.as_ref(), enrollment.as_ref(), store) {
+            (Some(row), Some(ks), Some(store)) => match self.resume_generation_journal(row, ks) {
+                Ok((journal, _)) => {
+                    let now = page_db_capture_time_ms();
+                    let entries = page_db_head_deaths(&journal)
+                        .entries
+                        .into_iter()
+                        .map(|entry_id| {
+                            let age = status_read(
+                                &mut read_errors,
+                                "page-db death times",
+                                store.page_db_death_times(&entry_id),
+                            )
+                            .and_then(|times| times.values().min().copied())
+                            .and_then(|death| now.checked_sub(death))
+                            .map(|elapsed| elapsed / 86_400_000);
+                            json!({"entryId": entry_id, "oldestDeadPageVersionAgeDays": age})
+                        })
+                        .collect::<Vec<_>>();
+                    json!({"state": "observed", "generation": row.device_seq, "entries": entries})
+                }
+                Err(error) => {
+                    json!({"state": "unknown", "error": format!("published staging journal is unavailable: {error:?}")})
+                }
+            },
+            _ if ever_published.is_none() => json!({"state": "unknown"}),
             _ => json!({"state": "none", "entries": []}),
         };
         let descriptor_rejection = match self
@@ -5610,6 +5699,7 @@ impl EngramState {
         // after the literal above, which is at serde_json's macro recursion
         // limit.
         status["refusedTableExclusions"] = refused_table_exclusions_json(latest_row.as_ref());
+        status["pageDbVersionAges"] = page_db_version_ages;
         // The scheduler's last power and network-cost sample, with the
         // provider that produced each value. Reported from memory: a probe
         // here can block for its whole timeout, so status never samples. Null
@@ -15441,6 +15531,8 @@ impl EngramState {
                     .as_ref()
                     .map(|row| kf.data_dir().join("staging").join(hex16(&row.pub_id)));
                 published_head_maps = PublishedHeadMaps {
+                    store,
+                    capture_time_ms: page_db_capture_time_ms(),
                     reader: MapObjectReader {
                         keystore: &ks,
                         staging_root: kf.data_dir().join("staging").into(),
@@ -15531,6 +15623,7 @@ impl EngramState {
                     journal.page_db.insert(entry_id, status);
                 }
                 journal.page_db_exclusions.extend(one.page_db_exclusions);
+                journal.page_db_deaths.extend(one.page_db_deaths);
                 journal.filetree.extend(one.filetree);
                 // Carry every module's skipped entries into the fleet
                 // journal so the honesty report is complete across modules. Causes
@@ -16360,6 +16453,8 @@ impl EngramState {
                     "slabsWritten": status.slabs_written,
                     "slabsReused": status.slabs_reused,
                     "repackedSlabs": status.repacked_slabs,
+                    "ageRepackedSlabs": status.age_repacked_slabs,
+                    "oldestDeadPageVersionAgeDays": status.oldest_dead_page_version_age_days,
                     "closureObjects": status.closure_objects,
                     "capEscalation": cap_escalation_json(status.cap_escalation),
                     "capture": if status.is_base { "base" } else { "patch" },
@@ -16835,12 +16930,13 @@ impl EngramState {
                 "v2 publish reply omitted uploadedObjects".into(),
             ))?;
         store
-            .complete_publication(
+            .complete_publication_with_page_db_deaths(
                 generation.device_seq,
                 uploaded_bytes,
                 uploaded_objects,
                 advanced_cursor.0,
                 advanced_cursor.1,
+                Some(&page_db_head_deaths(&journal)),
             )
             .map_err(store_error)?;
         // A successful publish proves the dedup plan was sound, so clear the
@@ -21832,6 +21928,8 @@ mod tests {
             slabs_written: 3,
             slabs_reused: 9_000,
             repacked_slabs: 1,
+            age_repacked_slabs: 2,
+            oldest_dead_page_version_age_days: None,
             head_map_source: None,
             closure_objects: 9_010,
             cap_escalation: None,
@@ -21846,7 +21944,7 @@ mod tests {
             page_db_capture_log_line("astrocyte/store", &status, None),
             "engram: page-db capture astrocyte/store pages=2418432 copied=517 ranges=42 \
              zeroed=14523 read_began=1970-01-01T00:00:00.123Z \
-             read_ended=1970-01-01T00:00:18.373Z read_hold_ms=18.250"
+             read_ended=1970-01-01T00:00:18.373Z read_hold_ms=18.250 age_repacked_slabs=2"
         );
         let exclusion = engram_core::staging::PageDbExclusionStatus {
             tables: vec!["room_events".into(), "bus_outbox".into()],
@@ -21864,7 +21962,7 @@ mod tests {
             page_db_capture_log_line("astrocyte/store", &status, Some(&exclusion)),
             "engram: page-db capture astrocyte/store pages=2418432 copied=517 ranges=42 \
              zeroed=14523 read_began=1970-01-01T00:00:00.123Z \
-             read_ended=1970-01-01T00:00:18.373Z read_hold_ms=18.250 \
+             read_ended=1970-01-01T00:00:18.373Z read_hold_ms=18.250 age_repacked_slabs=2 \
              excluded_tables=room_events,bus_outbox excluded_trees=3 \
              excluded_tree_pages=60311 free_pages=60340 warnings=1 \
              warning=\"trigger t on rooms writes room_events: why\""
@@ -30796,7 +30894,16 @@ mod tests {
         let run = state.backup_run_inner(params, &mut capture_cost).unwrap();
         let store = state.store.as_ref().unwrap();
         let seq = run["generation"].as_u64().unwrap();
-        store.complete_publication(seq, 0, 0, 1, [1; 16]).unwrap();
+        store
+            .complete_publication_with_page_db_deaths(
+                seq,
+                0,
+                0,
+                1,
+                [1; 16],
+                Some(&page_db_head_deaths(&run_journal(state, &run))),
+            )
+            .unwrap();
         (run, store.generation(Some(seq)).unwrap().unwrap())
     }
 
@@ -31069,6 +31176,126 @@ mod tests {
         (0..900i64)
             .map(|i| ((id * 131 + i * 7 + round * 17 + (i * id) % 97) % 251) as u8)
             .collect()
+    }
+
+    #[test]
+    fn pagedb_age_repack_expires_dead_versions_and_restores_exactly() {
+        use engram_core::envelope::ObjectType;
+        let fourteen_days_ms = 1_209_600_000;
+        let _kdf_slot = crate::test_support::kdf();
+        struct ResetClock;
+        impl Drop for ResetClock {
+            fn drop(&mut self) {
+                PAGE_DB_CAPTURE_TIME_MS.with(|clock| clock.set(None));
+            }
+        }
+        let _clock = ResetClock;
+        let (data_home, state) = fleet_backup_test_fixture();
+        let (connection, params) = page_db_fixture(&data_home);
+        let (a, a_row) = capture_and_mark_published(&state, &params);
+        let a_journal = run_journal(&state, &a);
+        let a_slab = a_journal.entries["page-test/db"][0]
+            .closure_only
+            .iter()
+            .find(|reference| reference.object_type == ObjectType::Slab)
+            .unwrap()
+            .object_id;
+        let store = state.store.as_ref().unwrap();
+        assert!(store
+            .page_db_death_times("page-test/db")
+            .unwrap()
+            .is_empty());
+        assert_eq!(a["pageDb"][0]["oldestDeadPageVersionAgeDays"], json!(null));
+
+        touch_a_few_pages(&connection, 0xD5);
+        let expected = std::fs::read(data_home.join("page-source/state.db")).unwrap();
+        let death = 10_000_000_000;
+        PAGE_DB_CAPTURE_TIME_MS.with(|clock| clock.set(Some(death)));
+        // The changed image first observes the dead slots; time before that
+        // observation cannot count against the conservative age window.
+        capture_and_mark_published(&state, &params);
+        assert_eq!(
+            store
+                .page_db_death_times("page-test/db")
+                .unwrap()
+                .get(&a_slab),
+            Some(&death)
+        );
+
+        PAGE_DB_CAPTURE_TIME_MS.with(|clock| clock.set(Some(death + fourteen_days_ms - 1)));
+        let (young, _) = capture_and_mark_published(&state, &params);
+        assert_eq!(young["pageDb"][0]["ageRepackedSlabs"], json!(0));
+        assert!(engram_core::staging::entry_closure(
+            &run_journal(&state, &young).entries["page-test/db"]
+        )
+        .any(|reference| reference.object_id == a_slab));
+        assert_eq!(
+            state.status(&json!({}))["pageDbVersionAges"]["entries"][0]
+                ["oldestDeadPageVersionAgeDays"],
+            json!(13)
+        );
+
+        PAGE_DB_CAPTURE_TIME_MS.with(|clock| clock.set(Some(death + fourteen_days_ms + 1)));
+        let (b, b_row) = capture_and_mark_published(&state, &params);
+        assert_eq!(b["pageDb"][0]["ageRepackedSlabs"], json!(1), "{b}");
+        let b_journal = run_journal(&state, &b);
+        assert!(
+            !engram_core::staging::entry_closure(&b_journal.entries["page-test/db"])
+                .any(|reference| reference.object_id == a_slab),
+            "expired slab remains in B's closure"
+        );
+        assert!(!store
+            .page_db_death_times("page-test/db")
+            .unwrap()
+            .contains_key(&a_slab));
+        assert_eq!(
+            state.status(&json!({}))["pageDbVersionAges"]["entries"][0]
+                ["oldestDeadPageVersionAgeDays"],
+            json!(null)
+        );
+
+        // A restore of B must not fetch the retired slab, even through a
+        // predecessor map that still describes A's old slots.
+        std::fs::remove_file(staging_dir_of(&state, &a_row).join(hex16(&a_slab))).unwrap();
+        let source = StagingSource {
+            staging_dir: staging_dir_of(&state, &b_row),
+            staging_root: state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging")
+                .into(),
+            cloud: None,
+            restore_pin: None,
+            keystore: Arc::new(state.enrollment().unwrap()),
+            missing_cloud_objects: Default::default(),
+        };
+        let tip = staged_page_map_tip(&state, &b_row, "page-test/db");
+        let tip = engram_core::commit::ObjRef {
+            object_id: tip.object_id,
+            digest: tip.digest,
+            raw_len: tip.raw_len,
+            encoding_id: tip.encoding_id,
+            key_epoch: tip.key_epoch,
+            wire_len: tip.wire_len.unwrap(),
+            wire_b3: tip.wire_b3.unwrap(),
+        };
+        let restored = data_home.join("restored.db");
+        engram_core::restore::restore_page_db(&source, &tip, &restored).unwrap();
+        assert_eq!(std::fs::read(&restored).unwrap(), expected);
+        let restored = rusqlite::Connection::open(restored).unwrap();
+        assert_eq!(
+            restored
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        drop(restored);
+        drop(connection);
+        drop(source);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
     }
 
     /// Cap escalation through the real `backup.run` path: the preflight

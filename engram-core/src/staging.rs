@@ -284,6 +284,13 @@ pub struct PageDbStatus {
     /// timer. Absent from older journals.
     #[serde(default)]
     pub read_ended: Option<std::time::SystemTime>,
+    /// Slabs selected by the age rule after the liveness rule.
+    #[serde(default)]
+    pub age_repacked_slabs: usize,
+    /// Whole days since the oldest still-dead slab slot was first observed in
+    /// the newest head. Unknown ages (including older journals) are null.
+    #[serde(default)]
+    pub oldest_dead_page_version_age_days: Option<u64>,
 }
 
 /// What table exclusion did for one PageDb capture whose entry declares
@@ -389,6 +396,21 @@ impl HeadMapSource {
 /// silently re-upload the whole database.
 #[cfg(feature = "capture-db")]
 pub trait PageDbHeadMaps {
+    /// Durable death observations paired with the capture's millisecond clock.
+    /// Without history, the current capture starts a new observation window.
+    fn page_version_age(
+        &mut self,
+        _entry_id: &str,
+    ) -> Result<PageDbAge, crate::capture_db::PageMapError> {
+        Ok(PageDbAge {
+            death_times: BTreeMap::new(),
+            capture_time_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+        })
+    }
+
     #[allow(clippy::type_complexity)]
     fn head_map(
         &mut self,
@@ -434,6 +456,13 @@ pub struct BudgetedHeadMaps<'h> {
 }
 
 impl PageDbHeadMaps for BudgetedHeadMaps<'_> {
+    #[cfg(feature = "capture-db")]
+    fn page_version_age(
+        &mut self,
+        entry_id: &str,
+    ) -> Result<PageDbAge, crate::capture_db::PageMapError> {
+        self.head_maps.page_version_age(entry_id)
+    }
     #[cfg(feature = "capture-db")]
     fn head_map(
         &mut self,
@@ -501,6 +530,21 @@ impl CapturePass {
 /// For captures with no published head: every PageDb entry is a Base.
 pub struct NoPublishedHead;
 
+/// Local observations used to plan one entry's age repack.
+#[derive(Debug, Default)]
+pub struct PageDbAge {
+    pub death_times: BTreeMap<[u8; 16], u64>,
+    pub capture_time_ms: u64,
+}
+
+/// Dead slots of a prospective head, persisted with the sealed staging journal
+/// so publication retries update death times for exactly the captured image.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PageDbDeathState {
+    pub capture_time_ms: u64,
+    pub dead_slabs: std::collections::BTreeSet<[u8; 16]>,
+}
+
 #[cfg(feature = "capture-db")]
 impl PageDbHeadMaps for NoPublishedHead {
     fn head_map(
@@ -537,6 +581,8 @@ pub struct Journal {
     /// an explicit record when fragmentation forced a WholeDb fallback.
     #[serde(default)]
     pub page_db: BTreeMap<String, PageDbStatus>,
+    #[serde(default)]
+    pub page_db_deaths: BTreeMap<String, PageDbDeathState>,
     /// What table exclusion did, per PageDb entry that declares
     /// `exclude_tables`. Absent in journals written before table exclusion.
     #[serde(default)]
@@ -582,6 +628,8 @@ struct JournalRead {
     #[serde(default)]
     page_db: BTreeMap<String, PageDbStatus>,
     #[serde(default)]
+    page_db_deaths: BTreeMap<String, PageDbDeathState>,
+    #[serde(default)]
     page_db_exclusions: BTreeMap<String, PageDbExclusionStatus>,
     #[serde(default)]
     filetree: BTreeMap<String, FiletreeStatus>,
@@ -608,6 +656,7 @@ impl From<JournalRead> for Journal {
             skip_reports: read.skip_reports,
             publication: read.publication,
             page_db: read.page_db,
+            page_db_deaths: read.page_db_deaths,
             page_db_exclusions: read.page_db_exclusions,
             filetree: read.filetree,
             capture_cost: read.capture_cost,
@@ -1479,13 +1528,23 @@ impl Staging<'_> {
                         }
                     })?;
                     let cap = head_maps.closure_cap(&entry.entry_id);
-                    let capture = match self.capture_page_db_excluding(
+                    let age = head_maps
+                        .page_version_age(&entry.entry_id)
+                        .map_err(|error| StageError::HeadPageMapUnavailable {
+                            entry_id: entry.entry_id.clone(),
+                            error,
+                        })?;
+                    let capture = match self.capture_page_db_excluding_with_age(
                         &entry.entry_id,
                         &db_path,
                         mint_object_id,
                         head.as_ref().map(|(map, _)| map),
                         cap,
                         &entry.exclude_tables,
+                        crate::capture_db::PageVersionAge {
+                            death_times: &age.death_times,
+                            capture_time_ms: age.capture_time_ms,
+                        },
                     ) {
                         // Only this entry is skipped: the rest of the fleet
                         // is still captured. Backing it up unmasked would copy
@@ -1531,6 +1590,13 @@ impl Staging<'_> {
                     let mut status = capture.status;
                     status.head_map_source = head.as_ref().map(|(_, source)| *source);
                     journal.page_db.insert(entry.entry_id.clone(), status);
+                    journal.page_db_deaths.insert(
+                        entry.entry_id.clone(),
+                        PageDbDeathState {
+                            capture_time_ms: age.capture_time_ms,
+                            dead_slabs: capture.dead_slabs,
+                        },
+                    );
                     if let Some(exclusion) = capture.exclusion {
                         journal
                             .page_db_exclusions

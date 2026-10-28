@@ -391,6 +391,20 @@ most of each such slab is dead weight in R2. So:
   other units — `ΔΦ = SLAB_PAGES·ΔL` up to the tail — and was only worth
   stating because draft 4's budget rule could sit at `ΔΦ = 0` for two
   captures; the predicate rule cannot.)
+- **Page-version age.** After the `2C` rule, also select every still-live
+  slab with dead slots first observed at least 14 days before the capture
+  (`PAGE_VERSION_MAX_AGE_MS`, a product rule, not configuration). Death times
+  are durable per entry and slab, updated in the same store transaction as
+  the new head map: preserve the first observation while dead slots remain,
+  clear it on full revival or when the slab leaves the head. Count distinct
+  referenced offsets, not map rows, against the slab's actual slot count
+  (including short tail slabs). Missing records start at the current capture;
+  this deliberately gives upgraded, restored and new machines a conservative
+  observation window rather than triggering a mass repack. Status exposes
+  the oldest known still-dead version's age in days (null when unknown), and
+  each capture logs its age-rule slab count. Repacking removes the old slab
+  from the newest backup's closure; the cloud's existing 7-day retention and
+  7-day reclamation grace then allow its deletion.
 - **Cap escalation.** The §3 generation-wide projection runs AFTER sweep 1
   (when `D`, hence the new-slab count, is known) and before any byte is
   staged. If the projected closure would exceed 65,536, the selection is
