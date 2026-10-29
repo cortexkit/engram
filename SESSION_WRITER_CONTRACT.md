@@ -532,6 +532,18 @@ unknown method name is refused `invalid_request` before parameter validation,
 with `detail.method` and `detail.service`; it is not a refusal from one of the
 named methods.
 
+An empty published cut can be released with `cut.release {cutId}` on any member
+machine. After the plane-version probe, a member with no local cut row, recorded
+release outcome or confirmed container commit listing the cut reads and verifies
+the published manifest, then returns
+`{"outcome":"published","reservationDropped":false}` without writing local or
+cloud state. An empty cut names no containers and therefore reserves nothing;
+there is no reservation-dropping fold to wait for. Local serving conditions are
+checked first, so ordinary releases make no extra cloud request and keep their
+existing replies. A nonempty manifest, or an unpublished, aborted or unknown cut,
+still refuses `cut_release_unknown` on a member holding nothing; a cloud read or
+verification failure is retryable `unavailable`.
+
 ### Stream method refusals
 
 `Retry` means the unchanged request may succeed after the stated condition
@@ -572,7 +584,7 @@ carried in the protocol error's `detail` object.
 | `invalid_request` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | A parameter is missing, malformed or out of range; `detail.field` names it. | Stop |
 | `caller_forbidden` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | The caller is not a daemon-attested module on an unscoped door binding (cut.release additionally admits only Entorhinal). | Stop |
 | `stream_label_too_long` | `session.checkpoint`, `session.trim`, `session.digest` | The caller's module ID makes a stream label longer than 64 bytes. | Stop |
-| `unavailable` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | Local storage failed, or, for cloud-backed retention methods, the cloud is unreachable and nothing local proves the retention plane is enabled. | Retry |
+| `unavailable` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | Local storage failed, or, for cloud-backed retention methods, the cloud is unreachable and nothing local proves the retention plane is enabled. For `cut.release`, a cloud receipt write or manifest read/verification failed. | Retry |
 | `offset_out_of_range` | `session.digest` | The requested end exceeds the durable end; `detail.streamEnd` names it. | Stop |
 | `below_floor` | `session.digest` | The requested end precedes the committed trim floor; `detail.floor` names it. | Stop |
 | `digest_unindexed` | `session.digest` | No running-hash index row ends at the requested end, or its hash chain is unknown; verification is impossible. | Stop |
@@ -586,7 +598,7 @@ carried in the protocol error's `detail` object.
 | `container_handed_off` | `session.trim` | This device handed the container to another device; trim on the new holder. | Stop |
 | `lease_not_active` | `session.trim`, `cut.release` | `session.trim`: This device's lease for the container is not Active; retry once it becomes Active or call the current lease holder. `cut.release`: A confirmed container commit lists the cut, but this device has no Active lease for any such container, no local cut record and no recorded `cut.release` outcome; reacquire an Active lease or call a device holding the Active lease or the local cut record. | Retry |
 | `trim_unavailable_legacy` | `session.trim` | The confirmed head does not carry this stream in a retention-aware commit; can clear after a later fold, but a session whose history predates the record index stays untrimmable. | Retry |
-| `cut_release_unknown` | `cut.release` | This device has no local cut record, no recorded `cut.release` outcome and no locally confirmed container commit listing the cut; call a device holding the local cut record or the Active lease of a container whose confirmed commit lists the cut. | Stop |
+| `cut_release_unknown` | `cut.release` | This device has no local cut record, no recorded `cut.release` outcome and no locally confirmed container commit listing the cut, and the cloud has no verified empty published manifest for it; call a device holding the local cut record or the Active lease of a container whose confirmed commit lists the cut. | Stop |
 
 ### Per-record index
 

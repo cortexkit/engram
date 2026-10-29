@@ -236,6 +236,7 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
                 id,
                 plane,
                 ks.device_pseudonym,
+                || agent_sync::cut_read(state, id),
                 |author| agent_sync::cut_write(state, id, CutKind::Abort, &[], author),
                 |session| forced_fold(state, &target, &ks, session),
             )
@@ -342,11 +343,16 @@ fn release_error(error: engram_store::EngramStoreError) -> Value {
 ///
 /// The device serves the call when it holds the `Active` lease of a session
 /// whose confirmed commit lists the cut, when it holds a row for the cut, or
-/// when it already released it. Otherwise it refuses before writing anything:
+/// when it already released it. With no local row or listing container, a
+/// verified empty published manifest also suffices: reservations live only in
+/// the containers a cut names, so an empty cut has nothing to release. That
+/// read-only path returns `published` with `reservationDropped: false`.
+/// Otherwise it refuses before writing anything:
 /// `lease_not_active` when a confirmed commit lists the cut but the lease is
 /// not `Active`, else `cut_release_unknown`.
 ///
-/// Unless already released, the call writes an `Abort` receipt for the cut.
+/// For an eligible call, unless already released or using the empty-manifest
+/// path, the handler attempts to write an `Abort` receipt for the cut.
 /// The cloud keeps the first receipt for a cut id forever, so the write is
 /// also the probe: success or an existing abort means the cut is aborted (a
 /// sealer that sends its manifest later gets `id_reused` and reconciles to
@@ -367,6 +373,7 @@ fn release_with(
     id: [u8; 16],
     plane: u64,
     author: [u8; 16],
+    read: impl FnOnce() -> Result<CutBody>,
     write: impl FnOnce([u8; 16]) -> Result<Value>,
     mut drive: impl FnMut([u8; 16]),
 ) -> Result<Value> {
@@ -377,6 +384,16 @@ fn release_with(
         None => {
             let held = store.session_cut(id).map_err(storage)?;
             if held.is_none() && !listing.iter().any(|(_, active)| *active) {
+                if listing.is_empty() {
+                    match read() {
+                        Ok(body) if body.items.is_empty() => {
+                            return Ok(json!({"outcome":"published","reservationDropped":false}));
+                        }
+                        Ok(_) => {}
+                        Err(error) if error["error"] == "not_found" => {}
+                        Err(_) => return Err(refusal("unavailable")),
+                    }
+                }
                 return Err(refusal(if listing.is_empty() {
                     "cut_release_unknown"
                 } else {
@@ -1317,12 +1334,129 @@ mod tests {
         panic!("a refused or repeated release must not write a receipt")
     }
 
+    fn no_read() -> Result<CutBody> {
+        panic!("a locally known cut must not need a cloud read")
+    }
+
+    #[test]
+    fn cut_release_of_an_empty_published_cut_on_a_receiver_writes_nothing() {
+        let (_dir, store) = container(0);
+        let reply = release_with(
+            &store,
+            ID,
+            3,
+            [7; 16],
+            || {
+                Ok(CutBody {
+                    author: [2; 16],
+                    items: vec![],
+                })
+            },
+            no_receipt,
+            |_| panic!("an empty cut has no reservation to fold away"),
+        );
+        assert_eq!(
+            reply,
+            Ok(json!({"outcome":"published","reservationDropped":false}))
+        );
+        assert!(store.session_cut(ID).unwrap().is_none());
+        assert!(store.released_session_cut(ID).unwrap().is_none());
+        assert!(store.lease_states().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cut_release_of_a_published_cut_with_items_on_a_receiver_still_refuses() {
+        let (_dir, store) = container(0);
+        assert_eq!(
+            code(release_with(
+                &store,
+                ID,
+                3,
+                [7; 16],
+                || {
+                    Ok(CutBody {
+                        author: [2; 16],
+                        items: vec![CutItem {
+                            session_ref: SESSION,
+                            stream: MC.into(),
+                            end_offset: 50,
+                            digest: Sha256::digest([b'a'; 50]).into(),
+                        }],
+                    })
+                },
+                no_receipt,
+                |_| panic!("a refused release must not drive a fold"),
+            )),
+            "cut_release_unknown"
+        );
+        assert!(store.session_cut(ID).unwrap().is_none());
+        assert!(store.released_session_cut(ID).unwrap().is_none());
+    }
+
+    #[test]
+    fn cut_release_of_an_aborted_empty_cut_on_a_receiver_still_refuses() {
+        let (_dir, store) = container(0);
+        assert_eq!(
+            code(release_with(
+                &store,
+                ID,
+                3,
+                [7; 16],
+                // The cloud serves an Abort receipt as not_found, not as an
+                // empty published manifest.
+                || Err(refusal("not_found")),
+                no_receipt,
+                |_| panic!("a refused release must not drive a fold"),
+            )),
+            "cut_release_unknown"
+        );
+        assert!(store.session_cut(ID).unwrap().is_none());
+        assert!(store.released_session_cut(ID).unwrap().is_none());
+    }
+
+    #[test]
+    fn cut_release_on_a_receiver_maps_cloud_read_failures_to_unavailable() {
+        let (_dir, store) = container(0);
+        for error in ["unavailable", "verify_failed"] {
+            assert_eq!(
+                code(release_with(
+                    &store,
+                    ID,
+                    3,
+                    [7; 16],
+                    || Err(refusal(error)),
+                    no_receipt,
+                    |_| panic!("an unanswered release must not drive a fold"),
+                )),
+                "unavailable"
+            );
+        }
+        assert!(store.session_cut(ID).unwrap().is_none());
+        assert!(store.released_session_cut(ID).unwrap().is_none());
+    }
+
     #[test]
     fn release_refusals_are_documented_and_write_no_receipt() {
         let (_dir, store) = container(1);
         let mut codes = vec![
-            code(release_with(&store, ID, 2, [2; 16], no_receipt, |_| {})),
-            code(release_with(&store, ID, 3, [2; 16], no_receipt, |_| {})),
+            code(release_with(
+                &store,
+                ID,
+                2,
+                [2; 16],
+                no_read,
+                no_receipt,
+                |_| {},
+            )),
+            code(release_with(
+                &store,
+                ID,
+                3,
+                [2; 16],
+                || Err(refusal("not_found")),
+                no_receipt,
+                |_| {},
+            )),
         ];
         // A confirmed commit lists the cut, but this device neither holds
         // the lease as Active nor a row for the cut.
@@ -1332,6 +1466,7 @@ mod tests {
             ID,
             3,
             [2; 16],
+            no_read,
             no_receipt,
             |_| {},
         )));
@@ -1341,6 +1476,7 @@ mod tests {
             ID,
             3,
             [2; 16],
+            no_read,
             |_| Err(refusal("unavailable")),
             |_| panic!("no fold after an unanswered receipt"),
         )));
@@ -1349,6 +1485,7 @@ mod tests {
             ID,
             3,
             [2; 16],
+            no_read,
             |_| Err(json!({"error":"id_reused"})),
             |_| panic!("no fold after an unreadable receipt"),
         )));
@@ -1386,6 +1523,7 @@ mod tests {
             ID,
             3,
             [2; 16],
+            no_read,
             |author| {
                 assert_eq!(author, [2; 16], "with no row the receipt names this device");
                 Ok(json!({}))
@@ -1410,7 +1548,7 @@ mod tests {
         // A repeat after the dropping fold, still with no row, answers from
         // the released-cut set.
         assert_eq!(
-            release_with(&store, ID, 3, [2; 16], no_receipt, |_| panic!(
+            release_with(&store, ID, 3, [2; 16], no_read, no_receipt, |_| panic!(
                 "nothing left to fold"
             ))
             .unwrap(),
@@ -1423,7 +1561,8 @@ mod tests {
         let (_dir, store) = container(1);
         confirm(&store, 1, 50, &[ID], LeaseState::Active);
         // The forced fold does not land, as when the cloud is unreachable.
-        let reply = release_with(&store, ID, 3, [2; 16], |_| Ok(json!({})), |_| {}).unwrap();
+        let reply =
+            release_with(&store, ID, 3, [2; 16], no_read, |_| Ok(json!({})), |_| {}).unwrap();
         assert_eq!(
             reply,
             json!({"outcome":"aborted","reservationDropped":false}),
@@ -1435,7 +1574,7 @@ mod tests {
         );
         assert_eq!(listed(&store), vec![ID]);
         // The retry writes no second receipt and forces another fold.
-        let reply = release_with(&store, ID, 3, [2; 16], no_receipt, |_| {
+        let reply = release_with(&store, ID, 3, [2; 16], no_read, no_receipt, |_| {
             confirm(&store, 1, 50, &[], LeaseState::Active)
         })
         .unwrap();
@@ -1463,6 +1602,7 @@ mod tests {
             ID,
             3,
             [7; 16],
+            no_read,
             |author| {
                 assert_eq!(author, [2; 16], "the receipt names the cut's sealer");
                 Err(manifest)
@@ -1484,7 +1624,7 @@ mod tests {
             Some(ReleasedCutOutcome::Published)
         );
         assert_eq!(
-            release_with(&store, ID, 3, [7; 16], no_receipt, |_| {}).unwrap(),
+            release_with(&store, ID, 3, [7; 16], no_read, no_receipt, |_| {}).unwrap(),
             reply
         );
     }
@@ -1503,6 +1643,7 @@ mod tests {
                     ID,
                     3,
                     [7; 16],
+                    no_read,
                     |_| Ok(json!({})),
                     |_| panic!("no forced fold without the active lease"),
                 )
