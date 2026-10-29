@@ -136,11 +136,16 @@ pub(crate) async fn send(_: &worker::Env, _: &str) -> worker::Result<Option<Refu
 mod tests {
     use super::*;
 
+    /// The expected text is the `accepted` body from the account service's
+    /// receiver vectors (cortexkit-cloud
+    /// `test-vectors/engram-account-state/vectors.json`, sha256 d92e9f5d…),
+    /// produced by its real strict parser. The receiver refuses unknown
+    /// members, so any drift in names or nesting here breaks ingestion.
     #[test]
     fn account_state_exact_json_text() {
         let record = AccountState {
             schema: "engram-account-state/v1",
-            account: "01K9C6X0000000000000000000".into(),
+            account: "01JTESTACCT000000000000001".into(),
             at_ms: 1793280000000,
             used_bytes: 72800000000,
             quota_bytes: 128849018880,
@@ -154,14 +159,14 @@ mod tests {
                 at_ms: 1793272860000,
             }),
             devices: vec![Device {
-                device_ref: "abcdef0123456789abcdef0123456789".into(),
+                device_ref: "0123456789abcdef0123456789abcdef".into(),
                 head_generation: 58,
                 last_publish_ms: 1793272860000,
             }],
         };
         assert_eq!(
             serde_json::to_string(&record).unwrap(),
-            r#"{"schema":"engram-account-state/v1","account":"01K9C6X0000000000000000000","at_ms":1793280000000,"used_bytes":72800000000,"quota_bytes":128849018880,"objects":{"live":1234,"delete_pending":5,"claimed":0},"newest_generation":{"number":58,"at_ms":1793272860000},"devices":[{"device_ref":"abcdef0123456789abcdef0123456789","head_generation":58,"last_publish_ms":1793272860000}]}"#
+            r#"{"schema":"engram-account-state/v1","account":"01JTESTACCT000000000000001","at_ms":1793280000000,"used_bytes":72800000000,"quota_bytes":128849018880,"objects":{"live":1234,"delete_pending":5,"claimed":0},"newest_generation":{"number":58,"at_ms":1793272860000},"devices":[{"device_ref":"0123456789abcdef0123456789abcdef","head_generation":58,"last_publish_ms":1793272860000}]}"#
         );
     }
 }
