@@ -374,6 +374,10 @@ impl EngramAccountDo {
             .map_err(|e| Error::RustError(e.to_string()))?
             .into_iter()
             .chain(followup_deadline)
+            .chain(self.account_state_enabled().then(|| {
+                let hour = crate::account_state::HOUR_MS;
+                (Date::now().as_millis() / hour + 1) * hour + rows_sql::usage_rows::DRAIN_SLACK_MS
+            }))
             .min();
         if let Some(deadline) = deadline {
             self.state
@@ -1487,6 +1491,8 @@ impl EngramAccountDo {
             let report = self.usage_drain(&mut rows, now).await?;
             format!("usage drain: {report}")
         } else {
+            // A state-only wake is reporting overhead, not billable account work.
+            drained = self.account_state_enabled();
             "no row task due".to_owned()
         };
         // An alarm invocation is a billed Durable Object request, so every
@@ -1504,6 +1510,7 @@ impl EngramAccountDo {
                 console_error!("alarm usage not recorded: {error}");
             }
         }
+        self.maybe_send_account_state(&mut rows, now).await;
         self.rearm_publish_alarm(&rows).await?;
         Response::ok(message)
     }
@@ -1513,6 +1520,88 @@ impl EngramAccountDo {
     /// the per-fact outcome vector, and set the next deadline. Returns a
     /// one-line report.
     async fn usage_drain<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &mut rows_sql::SqlRows<B>,
+        now: u64,
+    ) -> Result<serde_json::Value> {
+        let result = self.usage_facts_drain(rows, now).await;
+        self.maybe_send_account_state(rows, now).await;
+        result
+    }
+
+    fn account_state_enabled(&self) -> bool {
+        self.env
+            .var("ENGRAM_ACCOUNT_STATE")
+            .is_ok_and(|value| value.to_string() == "1")
+    }
+
+    async fn maybe_send_account_state<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &mut rows_sql::SqlRows<B>,
+        now: u64,
+    ) {
+        if !self.account_state_enabled() {
+            return;
+        }
+        let mut account = "unknown".to_owned();
+        let prepared = (|| -> rows_sql::R<Option<String>> {
+            if !rows.account_exists()? || rows.registers()?.purging {
+                return Ok(None);
+            }
+            let Some(identity) = rows.account_identity()? else {
+                return Ok(None);
+            };
+            account = rows_sql::metering::account_ulid(crate::decode_hex(&identity).ok_or_else(
+                || rows_sql::RowsError::InvalidInput("invalid account identity".into()),
+            )?);
+            let hour = now / crate::account_state::HOUR_MS;
+            if rows
+                .account_state_attempt_hour()?
+                .is_some_and(|last| last >= hour)
+            {
+                return Ok(None);
+            }
+            // Persist before the call: refusals, timeouts and restarts must not
+            // retry inside an hour. Missed hours are never backfilled.
+            rows.apply(&[rows_sql::Effect::AccountStateAttempt(hour)])?;
+            let started = rows_sql::wall_clock_ms();
+            let record = crate::account_state::build(rows, account.clone(), now)?;
+            if rows_sql::wall_clock_ms().saturating_sub(started)
+                > crate::account_state::READ_BUDGET_MS
+            {
+                return Err(rows_sql::RowsError::Storage(
+                    "account_state_read_budget_exceeded".into(),
+                ));
+            }
+            serde_json::to_string(&record)
+                .map(Some)
+                .map_err(|error| rows_sql::RowsError::Storage(error.to_string()))
+        })();
+        match prepared {
+            Ok(Some(body)) => match crate::account_state::send(&self.env, &body).await {
+                Ok(None) => {}
+                Ok(Some(refusal)) => console_error!(
+                    "account_state_refused account={} status={} code={}",
+                    account,
+                    refusal.status,
+                    refusal.code
+                ),
+                Err(error) => console_error!(
+                    "account_state_rpc_error account={} status=0 code=rpc_error error={}",
+                    account,
+                    error
+                ),
+            },
+            Ok(None) => {}
+            Err(error) => console_error!(
+                "account_state_snapshot_error account={} status=0 code=snapshot_error error={}",
+                account,
+                error
+            ),
+        }
+    }
+
+    async fn usage_facts_drain<B: rows_sql::SqlBackend + 'static>(
         &self,
         rows: &mut rows_sql::SqlRows<B>,
         now: u64,

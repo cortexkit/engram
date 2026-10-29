@@ -47,6 +47,11 @@ async function main() {
   if (fs.existsSync(path.join(persistence, "product-meters-enabled"))) {
     worker.bindings.ENGRAM_PRODUCT_METERS = "1";
   }
+  // Exercise deployment ordering with the actual binding, not a Rust test override.
+  delete worker.bindings.ENGRAM_ACCOUNT_STATE;
+  if (fs.existsSync(path.join(persistence, "account-state-enabled"))) {
+    worker.bindings.ENGRAM_ACCOUNT_STATE = "1";
+  }
   const stub = resolveWorker(stubConfig);
   stub.name = "cortexkit-account";
   const runtime = new Miniflare(convertV4MiniflareOptions({

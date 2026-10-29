@@ -310,6 +310,52 @@ floor, the drain deadline, `usage.metered_since` (ms, ISO, and source),
 `usage.ledger_watermark`: `{outcome, stored, at, incident}`, where a null
 outcome means no batch carried the field yet.
 
+## Account storage snapshots
+
+`ENGRAM_ACCOUNT_STATE=1` enables an independent `accountState(body: string)`
+RPC on the same `USAGE_INGEST` binding. Leave it unset until the account
+service ships that method. It is separate from `ENGRAM_PRODUCT_METERS`:
+when off, no snapshot reads, metadata, indexes or calls are made.
+
+The JSON text has exactly the `engram-account-state/v1` members: `schema`,
+`account` (the facts' ULID), `at_ms`, `used_bytes`, `quota_bytes`, `objects`
+(`live`, `delete_pending`, `claimed`), `newest_generation` (null before any
+publish, otherwise `number` and `at_ms`), and `devices` (`device_ref`,
+`head_generation`, `last_publish_ms`). Used bytes come from the register,
+including bytes awaiting deletion; quota uses the effective ceiling (stored
+zero means 10 GiB). Device refs are the roster's lowercase-hex pseudonyms,
+not hashes. No object ids, names or paths are sent. Newest means the greatest
+stored publish timestamp across all non-staged generations, including revoked
+devices; device heads include only current roster members with published heads.
+Timestamps use the generation's stored `published_at` (publication begin time).
+
+Counts are three primary-key reads of `v2_object_totals`, the exact aggregates
+already maintained transactionally on object transitions. There is no general
+object-state index, and no new one is needed: these reads cost the same for
+300,000 objects as for three. They do not materialize object rows or build an
+index over them. Device reads join keyed roster/head/generation rows with a
+65-row guard; a roster exceeding 64, or a corrupt head, drops the snapshot.
+A lazy partial index on generation publish time supports the single newest
+generation read; it indexes generation metadata only, not the object population.
+The total snapshot-read budget is one second, including that index's first
+build. An over-budget or failed read drops the hour rather than reusing counts.
+
+Snapshots piggyback on the existing account alarm and drain. Enabling the switch
+also includes the next hour close plus the drain's five-minute slack in the
+same alarm's minimum deadline so an idle account still reports without adding
+a second wake when the drain is hourly. There is no second alarm mechanism.
+Snapshot-only wakes are reporting overhead, like drain-only wakes. `v2_account_state` persists
+the last attempted hour before building or sending: repeated drains and cold
+restarts cannot resend it, missed hours are not backfilled, and a refused or
+failed call waits for the next hour. Attempts are not delivery acknowledgements.
+Purging and absent accounts do not report snapshots.
+
+The raw Rust/wasm RPC bridge is isolated in `account_state::send`: it calls the
+named method with the binding as `this`, passing JSON text, and awaits its
+promise with a five-second timeout. It never puts a state record in a facts request. Facts drain first;
+refusals and RPC/read errors are logged with account, status and code, then
+dropped without changing the drain outcome or failing the alarm.
+
 ## Decimal quantities
 
 Quantities are ASCII decimal strings built with integer arithmetic. A
@@ -362,3 +408,9 @@ process, under the production service name, so the `USAGE_INGEST` binding
 resolves to it unchanged. A test-only route (`test-usage`, honoured only
 in a `test-hooks` build with the `TEST_ROW_COUNTERS` binding) runs the drain at a supplied clock,
 scripts the stub's outcomes, and can refuse meter posts.
+`account_state_exact_json_text` pins the snapshot bytes. The account-state
+SQLite integration tests compare MemRows and SqlRows for empty, staged and
+published accounts, quota defaults, state transitions, roster bounds and keyed
+aggregate plans. The real-Worker account-state trial toggles the actual deploy
+binding across restarts and checks hourly deduplication, exact values, separate
+RPC delivery, refusal/exception isolation and latest-only reporting.

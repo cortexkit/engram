@@ -52,6 +52,7 @@ settlement outbox.
   Nothing loads the whole account. Work that can exceed one page is split into
   pages whose progress lives in a staged or task row, not in a larger
   transaction.
+- **Account storage snapshots** use the independent hourly `engram-account-state/v1` `USAGE_INGEST.accountState` RPC only with `ENGRAM_ACCOUNT_STATE=1`; refusals never share or gate usage-facts delivery.
 - **One row or register per fact.** There are rows for each object, pending
   binding, reservation, reservation hold, generation, generation entry, support
   edge, head, pin, journal record and nonce. The account-wide scalars

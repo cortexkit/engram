@@ -27,6 +27,11 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered",
+        account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered,
+        &["usage", "account-state"],
+    ),
+    (
         "shorter_grace_reconciles_the_cold_account_alarm_before_selecting_work",
         shorter_grace_reconciles_the_cold_account_alarm_before_selecting_work,
         &["reclamation"],
@@ -759,6 +764,7 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
     use engram_worker_harness::RuntimeAccess::{Exclusive, Shared};
     match name {
         "product_meters_runtime_counts_pins_uploads_and_coverage"
+        | "account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered"
         | "shorter_grace_reconciles_the_cold_account_alarm_before_selecting_work"
         | "session_foreign_union_refused_before_hold_or_forward"
         | "stale_purge_followup_cannot_fence_reenrolled_account"
@@ -12018,4 +12024,184 @@ fn stream_routes_refuse_account_jwt_and_create_tables_lazily(
         Some(1),
         "the refused fenced append stored nothing",
     )
+}
+
+fn account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0xe7, 0)?;
+    let chunk = gen_object(account.id, 0xe7, 1);
+    let manifest = account.publish_roster_generation(
+        1,
+        None,
+        0xe7,
+        &[([0xe7; 16], PublicationDisposition::Captured, vec![&chunk])],
+    )?;
+    wait_for(&account, "account state publication", |account| {
+        Ok(
+            account.client.state(account.id)?.json()?["object_states"]["Claimed"]["objects"]
+                .as_u64()
+                == Some(0),
+        )
+    })?;
+    let hour = hour_of(now_ms());
+    quiet_drain(&account, hour + HOUR_MS + 1)?;
+    assert_equal(
+        stub(&account, "received", serde_json::json!({}))?["accountStates"].clone(),
+        serde_json::json!([]),
+        "switch off sends no state",
+    )?;
+    let flag = harness.persist_dir().join("account-state-enabled");
+    let published_at = harness.with_worker_stopped(|persist| {
+        let (db, _) = real_worker::open_account_do(persist, account.id)?;
+        let tables: u64 = db.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('v2_account_state','v2_generations_published_at')", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+        assert_equal(tables, 0, "switch off computes no snapshot metadata or index")?;
+        let at: u64 = db.query_row("SELECT published_at FROM v2_generations WHERE device=? AND rank=1", [account.pseudonym.to_vec()], |row| row.get(0)).map_err(|e| e.to_string())?;
+        std::fs::write(&flag, b"1").map_err(|e| e.to_string())?;
+        Ok(at)
+    })?;
+    let result = (|| {
+        let at = hour + 2 * HOUR_MS + 10;
+        usage_state(&account)?;
+        quiet_drain(&account, at)?;
+        let received = stub(&account, "received", serde_json::json!({}))?;
+        let records = received["accountStates"]
+            .as_array()
+            .ok_or("missing state attempts")?;
+        assert_equal(records.len(), 1, "one accountState RPC in the hour")?;
+        let record: serde_json::Value =
+            serde_json::from_str(records[0].as_str().ok_or("RPC body was not text")?)
+                .map_err(|e| e.to_string())?;
+        assert_equal(
+            record,
+            serde_json::json!({
+                "schema":"engram-account-state/v1", "account":engram_core::ulid::encode(account.id), "at_ms":at,
+                "used_bytes":manifest.wire.len() + chunk.wire.len(), "quota_bytes":10 * 1024 * 1024 * 1024u64,
+                "objects":{"live":2,"delete_pending":0,"claimed":0},
+                "newest_generation":{"number":1,"at_ms":published_at},
+                "devices":[{"device_ref":hex(&account.pseudonym),"head_generation":1,"last_publish_ms":published_at}]
+            }),
+            "exact state values and privacy shape",
+        )?;
+        let batches = received["batches"]
+            .as_array()
+            .ok_or("missing facts calls")?;
+        if batches.is_empty()
+            || batches.iter().any(|batch| {
+                batch["schemaVersion"] != "cortexkit-cloud-usage-fact/v1"
+                    || batch.get("objects").is_some()
+                    || batch.get("accountState").is_some()
+            })
+        {
+            return Err("state was mixed into the usage-facts path".into());
+        }
+        quiet_drain(&account, at + 100)?;
+        assert_equal(
+            stub(&account, "received", serde_json::json!({}))?["accountStates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "same-hour drain does not resend",
+        )?;
+
+        // Restart discards the stub's memory but not the account's attempt hour.
+        harness.with_worker_stopped(|_| Ok(()))?;
+        quiet_drain(&account, at + 200)?;
+        assert_equal(
+            stub(&account, "received", serde_json::json!({}))?["accountStates"].clone(),
+            serde_json::json!([]),
+            "cold instance does not resend the same hour",
+        )?;
+        stub(
+            &account,
+            "rules",
+            serde_json::json!({"stateStatus":403,"stateCode":"state_disabled"}),
+        )?;
+        usage_state(&account)?;
+        quiet_drain(&account, at + HOUR_MS)?;
+        assert_equal(
+            stub(&account, "received", serde_json::json!({}))?["accountStates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "refused state attempt is recorded separately",
+        )?;
+        let ledger = stub(&account, "ledger", serde_json::json!({}))?;
+        if ledger["facts"]
+            .as_object()
+            .is_none_or(|facts| facts.is_empty())
+        {
+            return Err("state refusal lost the usage facts".into());
+        }
+        assert_equal(
+            usage_state(&account)?["pending_facts"].as_u64(),
+            Some(0),
+            "facts settle despite state refusal",
+        )?;
+        quiet_drain(&account, at + HOUR_MS + 100)?;
+        assert_equal(
+            stub(&account, "received", serde_json::json!({}))?["accountStates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "refusal is dropped until next hour",
+        )?;
+        let refusal_log = format!(
+            "account_state_refused account={} status=403 code=state_disabled",
+            engram_core::ulid::encode(account.id)
+        );
+        if !harness.logs().contains(&refusal_log) {
+            return Err(format!("missing named refusal log: {refusal_log}"));
+        }
+
+        stub(&account, "rules", serde_json::json!({"stateThrow":true}))?;
+        usage_state(&account)?;
+        quiet_drain(&account, at + 2 * HOUR_MS)?;
+        assert_equal(
+            usage_state(&account)?["pending_facts"].as_u64(),
+            Some(0),
+            "RPC exception also leaves facts settled",
+        )?;
+        if !harness.logs().contains(&format!(
+            "account_state_rpc_error account={} status=0 code=rpc_error",
+            engram_core::ulid::encode(account.id)
+        )) {
+            return Err("missing named RPC exception log".into());
+        }
+        stub(&account, "rules", serde_json::json!({"stateDelayMs":6000}))?;
+        usage_state(&account)?;
+        quiet_drain(&account, at + 3 * HOUR_MS)?;
+        assert_equal(
+            usage_state(&account)?["pending_facts"].as_u64(),
+            Some(0),
+            "RPC timeout leaves facts settled",
+        )?;
+        if !harness.logs().contains("accountState RPC timed out") {
+            return Err("unresolved state RPC did not time out".into());
+        }
+        stub(&account, "rules", serde_json::json!({}))?;
+        quiet_drain(&account, at + 6 * HOUR_MS)?;
+        let received = stub(&account, "received", serde_json::json!({}))?;
+        let states = received["accountStates"].as_array().unwrap();
+        assert_equal(
+            states.len(),
+            4,
+            "missed hours send only the latest snapshot",
+        )?;
+        let latest: serde_json::Value =
+            serde_json::from_str(states[3].as_str().unwrap()).map_err(|e| e.to_string())?;
+        assert_equal(
+            latest["at_ms"].as_u64(),
+            Some(at + 6 * HOUR_MS),
+            "latest timestamp after missed hours",
+        )?;
+        Ok(())
+    })();
+    let reset =
+        harness.with_worker_stopped(|_| std::fs::remove_file(&flag).map_err(|e| e.to_string()));
+    result.and(reset)
 }

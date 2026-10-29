@@ -1,4 +1,5 @@
 // Mount the production SQL layer once so its embedded tests run once.
+mod account_state;
 #[path = "../../src/rows_sql.rs"]
 pub mod rows_sql;
 mod sqlite;

@@ -1,0 +1,167 @@
+//! Hourly storage snapshots, sent independently of the billable usage ledger.
+
+use engram_core::cloud::rows::{effective_quota, AccountRows, ObjectState, R};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub(crate) struct AccountState {
+    schema: &'static str,
+    account: String,
+    at_ms: u64,
+    used_bytes: u64,
+    quota_bytes: u64,
+    objects: ObjectCounts,
+    newest_generation: Option<Generation>,
+    devices: Vec<Device>,
+}
+
+#[derive(Debug, Serialize)]
+struct ObjectCounts {
+    live: u64,
+    delete_pending: u64,
+    claimed: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct Generation {
+    number: u64,
+    at_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct Device {
+    device_ref: String,
+    head_generation: u64,
+    last_publish_ms: u64,
+}
+
+pub(crate) const HOUR_MS: u64 = 3_600_000;
+/// Includes a possible first-use index build. Late snapshots are dropped, not cached.
+pub(crate) const READ_BUDGET_MS: u64 = 1_000;
+
+pub(crate) fn build<S: AccountRows>(rows: &S, account: String, at_ms: u64) -> R<AccountState> {
+    let registers = rows.registers()?;
+    let objects = ObjectCounts {
+        live: rows.object_state_count(ObjectState::Live)?,
+        delete_pending: rows.object_state_count(ObjectState::DeletePending)?,
+        claimed: rows.object_state_count(ObjectState::Claimed)?,
+    };
+    let newest_generation = rows.newest_published_generation()?.map(|head| Generation {
+        number: head.number,
+        at_ms: head.at_ms,
+    });
+    let devices = rows
+        .published_device_heads()?
+        .into_iter()
+        .map(|head| Device {
+            device_ref: head
+                .device
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            head_generation: head.number,
+            last_publish_ms: head.at_ms,
+        })
+        .collect();
+    Ok(AccountState {
+        schema: "engram-account-state/v1",
+        account,
+        at_ms,
+        used_bytes: registers.used_bytes,
+        quota_bytes: effective_quota(registers.quota_bytes),
+        objects,
+        newest_generation,
+        devices,
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    pub status: u16,
+    pub code: String,
+}
+
+/// workers-rs exposes fetch on service bindings, but not named JS RPC methods.
+/// Keep the raw bridge here: preserve the binding as `this`, pass JSON *text*,
+/// and await the RPC promise without ever adding state to a usage-facts batch.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn send(env: &worker::Env, body: &str) -> worker::Result<Option<Refusal>> {
+    use worker::{
+        js_sys::{Array, Function, Promise, Reflect},
+        wasm_bindgen::{JsCast, JsValue},
+        wasm_bindgen_futures::JsFuture,
+    };
+    let binding = Reflect::get(env, &JsValue::from_str("USAGE_INGEST"))?;
+    let method = Reflect::get(&binding, &JsValue::from_str("accountState"))?
+        .dyn_into::<Function>()
+        .map_err(|_| worker::Error::RustError("accountState RPC is unavailable".into()))?;
+    // RPC callables proxy property access: `method.call(...)` would invoke a
+    // remote method named `call`, not Function.prototype.call.
+    let pending = Reflect::apply(&method, &binding, &Array::of1(&JsValue::from_str(body)))?;
+    // A receiver that never resolves must not keep the account alarm alive.
+    let reply = match futures_util::future::select(
+        Box::pin(JsFuture::from(Promise::resolve(&pending))),
+        Box::pin(worker::Delay::from(std::time::Duration::from_secs(5))),
+    )
+    .await
+    {
+        futures_util::future::Either::Left((reply, _)) => reply?,
+        futures_util::future::Either::Right(_) => {
+            return Err(worker::Error::RustError(
+                "accountState RPC timed out".into(),
+            ))
+        }
+    };
+    if Reflect::get(&reply, &JsValue::from_str("ok"))?.as_bool() == Some(true) {
+        return Ok(None);
+    }
+    Ok(Some(Refusal {
+        status: Reflect::get(&reply, &JsValue::from_str("status"))?
+            .as_f64()
+            .unwrap_or(0.0) as u16,
+        code: Reflect::get(&reply, &JsValue::from_str("code"))?
+            .as_string()
+            .unwrap_or_else(|| "invalid_reply".into()),
+    }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn send(_: &worker::Env, _: &str) -> worker::Result<Option<Refusal>> {
+    Err(worker::Error::RustError(
+        "accountState requires the Worker runtime".into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_state_exact_json_text() {
+        let record = AccountState {
+            schema: "engram-account-state/v1",
+            account: "01K9C6X0000000000000000000".into(),
+            at_ms: 1793280000000,
+            used_bytes: 72800000000,
+            quota_bytes: 128849018880,
+            objects: ObjectCounts {
+                live: 1234,
+                delete_pending: 5,
+                claimed: 0,
+            },
+            newest_generation: Some(Generation {
+                number: 58,
+                at_ms: 1793272860000,
+            }),
+            devices: vec![Device {
+                device_ref: "abcdef0123456789abcdef0123456789".into(),
+                head_generation: 58,
+                last_publish_ms: 1793272860000,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_string(&record).unwrap(),
+            r#"{"schema":"engram-account-state/v1","account":"01K9C6X0000000000000000000","at_ms":1793280000000,"used_bytes":72800000000,"quota_bytes":128849018880,"objects":{"live":1234,"delete_pending":5,"claimed":0},"newest_generation":{"number":58,"at_ms":1793272860000},"devices":[{"device_ref":"abcdef0123456789abcdef0123456789","head_generation":58,"last_publish_ms":1793272860000}]}"#
+        );
+    }
+}

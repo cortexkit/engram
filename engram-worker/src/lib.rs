@@ -31,6 +31,7 @@ use worker::*;
 use crate::metering::MeterDelta;
 
 mod account_do;
+mod account_state;
 mod auth;
 mod objects;
 mod session_do;

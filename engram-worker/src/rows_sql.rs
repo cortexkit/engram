@@ -2096,6 +2096,9 @@ struct V2CountSqlRow {
     count: Option<i64>,
 }
 
+pub(crate) const ACCOUNT_STATE_COUNT_SQL: &str =
+    "SELECT objects AS count FROM v2_object_totals WHERE state=?";
+
 #[derive(Debug, Clone, Deserialize)]
 struct V2RosterSqlRow {
     #[serde(with = "serde_bytes")]
@@ -3406,6 +3409,9 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     fn apply_publish_effect(&self, effect: &Effect, publication_task_key: Option<&str>) -> R<()> {
+        if let Effect::AccountStateAttempt(_) = effect {
+            self.counting.exec_direct("CREATE TABLE IF NOT EXISTS v2_account_state (id INTEGER PRIMARY KEY CHECK(id=1), attempt_hour INTEGER NOT NULL)", &[]).map_err(RowsError::Storage)?;
+        }
         if let Effect::UpdateRegisters(row) = effect {
             self.counting
                 .exec_direct(
@@ -3683,6 +3689,7 @@ impl<B: SqlBackend> SqlRows<B> {
             }
         }
         let (sql, params) = match effect {
+            Effect::AccountStateAttempt(hour) => ("INSERT INTO v2_account_state(id,attempt_hour) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET attempt_hour=MAX(attempt_hour,excluded.attempt_hour)", vec![SqlParam::Integer(sql_i64(*hour)?)]),
             Effect::InsertStreamEntry(r) => ("INSERT INTO v2_stream_entries(writer,module_tag,seq,digest,wire) VALUES(?,?,?,?,?)", vec![SqlParam::Blob(r.writer.to_vec()),SqlParam::Blob(r.module_tag.to_vec()),SqlParam::Integer(sql_i64(r.seq)?),SqlParam::Blob(r.digest.to_vec()),SqlParam::Blob(r.wire.clone())]),
             Effect::SetStreamHead { writer, module_tag, head } => ("INSERT INTO v2_stream_heads(writer,module_tag,head) VALUES(?,?,?) ON CONFLICT(writer,module_tag) DO UPDATE SET head=excluded.head", vec![SqlParam::Blob(writer.to_vec()),SqlParam::Blob(module_tag.to_vec()),SqlParam::Integer(sql_i64(*head)?)]),
             Effect::InsertIdentityEntry(r) => ("INSERT INTO v2_identity_entries (position,wire) VALUES (?,?)", vec![SqlParam::Integer(sql_i64(r.position)?),SqlParam::Blob(r.wire.clone())]),
@@ -3864,6 +3871,94 @@ impl<B: SqlBackend> SqlRows<B> {
 }
 
 impl<B: SqlBackend> AccountRows for SqlRows<B> {
+    fn object_state_count(&self, state: ObjectState) -> R<u64> {
+        // Exact aggregates are already maintained with every object transition;
+        // their state primary key avoids a new index build over object payloads.
+        let rows = self
+            .counting
+            .query_typed::<V2CountSqlRow>(
+                ACCOUNT_STATE_COUNT_SQL,
+                &[SqlParam::Integer(object_state_code(state))],
+            )
+            .map_err(RowsError::Storage)?;
+        u64::try_from(rows.first().and_then(|row| row.count).unwrap_or(0))
+            .map_err(|_| RowsError::Storage("negative object count".into()))
+    }
+
+    fn published_device_heads(&self) -> R<Vec<PublishedDeviceHead>> {
+        #[derive(Deserialize)]
+        struct Head {
+            #[serde(with = "serde_bytes")]
+            device: Vec<u8>,
+            rank: Option<u64>,
+            published_at: Option<u64>,
+            state: Option<i64>,
+        }
+        let rows = self.counting.query_typed::<Head>(
+            "SELECT r.device,h.rank,g.published_at,g.state FROM v2_roster r LEFT JOIN v2_heads h ON h.device=r.device LEFT JOIN v2_generations g ON g.device=h.device AND g.rank=h.rank ORDER BY r.device LIMIT 65", &[]
+        ).map_err(RowsError::Storage)?;
+        if rows.len() > 64 {
+            return Err(RowsError::InvalidInput(
+                "account state roster exceeds 64 devices".into(),
+            ));
+        }
+        rows.into_iter()
+            .filter(|row| row.rank.is_some())
+            .map(|row| {
+                let row = row.into_inner();
+                if row.state != Some(1) {
+                    return Err(RowsError::Storage(
+                        "published head generation missing or not retained".into(),
+                    ));
+                }
+                Ok(PublishedDeviceHead {
+                    device: fixed(row.device, "device")?,
+                    number: row.rank.unwrap(),
+                    at_ms: row.published_at.ok_or_else(|| {
+                        RowsError::Storage("published head timestamp missing".into())
+                    })?,
+                })
+            })
+            .collect()
+    }
+
+    fn newest_published_generation(&self) -> R<Option<PublishedDeviceHead>> {
+        // This index contains generation metadata only, never object rows.
+        self.counting.exec_direct("CREATE INDEX IF NOT EXISTS v2_generations_published_at ON v2_generations(published_at,device,rank) WHERE state<>0", &[]).map_err(RowsError::Storage)?;
+        #[derive(Deserialize)]
+        struct Published {
+            #[serde(with = "serde_bytes")]
+            device: Vec<u8>,
+            rank: u64,
+            published_at: u64,
+        }
+        self.counting.query_typed::<Published>(
+            "SELECT device,rank,published_at FROM v2_generations INDEXED BY v2_generations_published_at WHERE state<>0 ORDER BY published_at DESC,device DESC,rank DESC LIMIT 1", &[]
+        ).map_err(RowsError::Storage)?.into_iter().next().map(|row| {
+            let row = row.into_inner();
+            Ok(PublishedDeviceHead { device: fixed(row.device, "device")?, number: row.rank, at_ms: row.published_at })
+        }).transpose()
+    }
+
+    fn account_state_attempt_hour(&self) -> R<Option<u64>> {
+        #[derive(Deserialize)]
+        struct Exists {
+            n: u64,
+        }
+        if self.counting.query_typed::<Exists>("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='v2_account_state'", &[]).map_err(RowsError::Storage)?.first().is_none_or(|row| row.n == 0) {
+            return Ok(None);
+        }
+        #[derive(Deserialize)]
+        struct Hour {
+            attempt_hour: u64,
+        }
+        Ok(self
+            .counting
+            .query_typed::<Hour>("SELECT attempt_hour FROM v2_account_state WHERE id=1", &[])
+            .map_err(RowsError::Storage)?
+            .first()
+            .map(|row| row.attempt_hour))
+    }
     fn stream_head(&self, writer: &Pseudonym, module_tag: &[u8; 32]) -> R<u64> {
         Ok(self
             .counting

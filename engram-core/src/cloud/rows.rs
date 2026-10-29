@@ -437,6 +437,42 @@ pub struct HeadRow {
     pub head_hash: [u8; 32],
 }
 
+/// A published device head, without manifest ids or other content identifiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedDeviceHead {
+    pub device: Pseudonym,
+    pub number: u64,
+    pub at_ms: u64,
+}
+
+/// Roster membership is capped before doing keyed head and generation reads.
+pub fn published_roster_heads<S: AccountRows>(rows: &S) -> R<Vec<PublishedDeviceHead>> {
+    let mut devices = rows.roster()?.devices;
+    if devices.len() > 64 {
+        return Err(RowsError::InvalidInput(
+            "account state roster exceeds 64 devices".into(),
+        ));
+    }
+    devices.sort();
+    let mut heads = Vec::new();
+    for device in devices {
+        if let Some(head) = rows.head(&device)? {
+            let generation = rows
+                .generation(&device, head.rank)?
+                .ok_or_else(|| RowsError::Storage("published head generation missing".into()))?;
+            if generation.state != GenerationState::Retained {
+                return Err(RowsError::Storage("published head is not retained".into()));
+            }
+            heads.push(PublishedDeviceHead {
+                device,
+                number: head.rank,
+                at_ms: generation.published_at,
+            });
+        }
+    }
+    Ok(heads)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReservationState {
     Open,
@@ -1163,6 +1199,7 @@ pub struct DeleteRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
+    AccountStateAttempt(u64),
     UpsertIndexRegistration(IndexRegistration),
     ClearIndexChildren(ObjectId),
     DeleteUnfinishedIndex(ObjectId),
@@ -1812,6 +1849,21 @@ fn validate_stream_range(from: u64, through: u64) -> R<()> {
 
 /// The AccountRows trait: CP2 §2 normative interface.
 pub trait AccountRows {
+    /// Indexed aggregate; object payload rows must not be materialized to count them.
+    fn object_state_count(&self, _state: ObjectState) -> R<u64> {
+        Err(RowsError::Unimplemented("object_state_count"))
+    }
+    /// Published heads for the current roster only, ordered by device; at most 64.
+    fn published_device_heads(&self) -> R<Vec<PublishedDeviceHead>> {
+        Err(RowsError::Unimplemented("published_device_heads"))
+    }
+    /// Most recent publish, including devices no longer in the roster.
+    fn newest_published_generation(&self) -> R<Option<PublishedDeviceHead>> {
+        Err(RowsError::Unimplemented("newest_published_generation"))
+    }
+    fn account_state_attempt_hour(&self) -> R<Option<u64>> {
+        Err(RowsError::Unimplemented("account_state_attempt_hour"))
+    }
     fn stream_head(&self, _writer: &Pseudonym, _module_tag: &[u8; 32]) -> R<u64> {
         Err(RowsError::Unimplemented("stream_head"))
     }
@@ -2083,6 +2135,7 @@ pub trait AccountRows {
 /// In-memory implementation of AccountRows using BTreeMaps.
 #[derive(Debug, Clone, Default)]
 pub struct MemRows {
+    pub account_state_attempt_hour: Option<u64>,
     pub session_claim_expiry_sweep: Option<SessionClaimExpirySweep>,
     /// Test/storage-adapter fault hook: reject the next batch before any effects.
     pub fail_next_batch: bool,
@@ -2181,6 +2234,34 @@ impl MemRows {
 }
 
 impl AccountRows for MemRows {
+    fn object_state_count(&self, state: ObjectState) -> R<u64> {
+        Ok(self
+            .objects
+            .values()
+            .filter(|row| row.state == state)
+            .count() as u64)
+    }
+
+    fn published_device_heads(&self) -> R<Vec<PublishedDeviceHead>> {
+        published_roster_heads(self)
+    }
+
+    fn newest_published_generation(&self) -> R<Option<PublishedDeviceHead>> {
+        Ok(self
+            .generations
+            .values()
+            .filter(|row| row.state != GenerationState::Staged)
+            .max_by_key(|row| (row.published_at, row.device, row.rank))
+            .map(|row| PublishedDeviceHead {
+                device: row.device,
+                number: row.rank,
+                at_ms: row.published_at,
+            }))
+    }
+
+    fn account_state_attempt_hour(&self) -> R<Option<u64>> {
+        Ok(self.account_state_attempt_hour)
+    }
     fn stream_head(&self, writer: &Pseudonym, module_tag: &[u8; 32]) -> R<u64> {
         Ok(self
             .stream_heads
@@ -2908,6 +2989,10 @@ impl MemRows {
     fn apply_inner(&mut self, effects: &[Effect]) -> R<()> {
         for effect in effects {
             match effect {
+                Effect::AccountStateAttempt(hour) => {
+                    self.account_state_attempt_hour =
+                        Some(self.account_state_attempt_hour.unwrap_or(0).max(*hour));
+                }
                 Effect::ClearIndexChildren(id) | Effect::DeleteUnfinishedIndex(id) => {
                     if self
                         .index_registrations

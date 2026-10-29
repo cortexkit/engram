@@ -39,7 +39,7 @@
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 
-const state = { batches: [], rules: new Map(), ledger: new Map(), since: new Map(), resourceSince: new Map(), watermarks: new Map() };
+const state = { batches: [], accountStates: [], rules: new Map(), ledger: new Map(), since: new Map(), resourceSince: new Map(), watermarks: new Map() };
 const REGISTERED_RESOURCES = new Set([
   "r2_storage_byte_hours", "r2_class_a_ops", "r2_class_b_ops", "do_sql_rows_written",
   "do_sql_rows_read", "do_requests", "worker_requests", "egress_bytes",
@@ -121,7 +121,7 @@ async function control(op, request) {
     return json({ status: "set" });
   }
   if (op === "received") {
-    return json({ batches: state.batches.filter(owns) });
+    return json({ batches: state.batches.filter(owns), accountStates: state.accountStates.filter((body) => JSON.parse(body).account === account) });
   }
   if (op === "ledger") {
     return json({
@@ -132,6 +132,7 @@ async function control(op, request) {
   }
   if (op === "reset") {
     state.batches = state.batches.filter((batch) => !owns(batch));
+    state.accountStates = state.accountStates.filter((body) => JSON.parse(body).account !== account);
     state.rules.delete(account);
     for (const key of [...state.ledger.keys()]) {
       if (key.startsWith(`${account}:`)) state.ledger.delete(key);
@@ -230,6 +231,32 @@ async function handle(request) {
 }
 
 export class EngramUsageIngest extends WorkerEntrypoint {
+  async accountState(body) {
+    const refused = { ok: false, status: 400, code: "invalid_account_state" };
+    if (typeof body !== "string") return refused;
+    let record;
+    try { record = JSON.parse(body); } catch { return refused; }
+    const keys = (value, expected) => value && typeof value === "object" && !Array.isArray(value) &&
+      Object.keys(value).sort().join(",") === [...expected].sort().join(",");
+    const number = (value) => Number.isSafeInteger(value) && value >= 0;
+    const generation = (value) => keys(value, ["number", "at_ms"]) && number(value.number) && number(value.at_ms);
+    if (!keys(record, ["schema", "account", "at_ms", "used_bytes", "quota_bytes", "objects", "newest_generation", "devices"]) ||
+        record.schema !== "engram-account-state/v1" || !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(record.account) ||
+        ![record.at_ms, record.used_bytes, record.quota_bytes].every(number) ||
+        !keys(record.objects, ["live", "delete_pending", "claimed"]) || !Object.values(record.objects).every(number) ||
+        (record.newest_generation !== null && !generation(record.newest_generation)) ||
+        !Array.isArray(record.devices) || record.devices.length > 64 || record.devices.some((device) =>
+          !keys(device, ["device_ref", "head_generation", "last_publish_ms"]) || !/^[0-9a-f]{32}$/.test(device.device_ref) ||
+          !number(device.head_generation) || !number(device.last_publish_ms))) return refused;
+    // Attempts are recorded even when refused, independently of accepted facts.
+    state.accountStates.push(body);
+    const rules = rulesFor(record.account);
+    if (rules.stateDelayMs) await new Promise((resolve) => setTimeout(resolve, rules.stateDelayMs));
+    if (rules.stateThrow) throw new Error("scripted accountState RPC failure");
+    if (rules.stateStatus) return { ok: false, status: rules.stateStatus, code: rules.stateCode ?? "state_unavailable" };
+    return { ok: true };
+  }
+
   async fetch(request) {
     return handle(request);
   }

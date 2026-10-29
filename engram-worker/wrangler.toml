@@ -73,6 +73,8 @@ ENGRAM_ENFORCE_ATTESTATION = "1"
 # (METERING.md, "Product activation and coverage"). Keep this set in the
 # committed config: dropping it on a later deploy stops product reporting.
 ENGRAM_PRODUCT_METERS = "1"
+# Set ENGRAM_ACCOUNT_STATE="1" only after the ingest entrypoint supports the
+# independent accountState RPC. Unset means no snapshots or snapshot reads.
 # Session plane 3: signed checkpoints and trim floors, so a module can drop
 # session history it no longer needs. Set only once every enrolled device
 # runs a build that reads plane-3 formats and no unfinished move depends on
