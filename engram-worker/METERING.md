@@ -313,8 +313,8 @@ outcome means no batch carried the field yet.
 ## Account storage snapshots
 
 `ENGRAM_ACCOUNT_STATE=1` enables an independent `accountState(body: string)`
-RPC on the same `USAGE_INGEST` binding. Leave it unset until the account
-service ships that method. It is separate from `ENGRAM_PRODUCT_METERS`:
+RPC on the same `USAGE_INGEST` binding. It is set in the committed
+`wrangler.toml`, because the account service serves that method. It is separate from `ENGRAM_PRODUCT_METERS`:
 when off, no snapshot reads, metadata, indexes or calls are made.
 
 The JSON text has exactly the `engram-account-state/v1` members: `schema`,
@@ -328,6 +328,10 @@ not hashes. No object ids, names or paths are sent. Newest means the greatest
 stored publish timestamp across all non-staged generations, including revoked
 devices; device heads include only current roster members with published heads.
 Timestamps use the generation's stored `published_at` (publication begin time).
+`number` and `head_generation` are the cloud's per-device publication rank,
+which counts publications since the account moved to this cloud plane. They
+are not the generation number a machine shows in its own backup status: that
+local number never reaches the cloud, so the two differ for the same backup.
 
 Counts are three primary-key reads of `v2_object_totals`, the exact aggregates
 already maintained transactionally on object transitions. There is no general
