@@ -29,7 +29,9 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
         "account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered",
         account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered,
-        &["usage", "account-state"],
+        // Alarm-driven, like the other alarm trials: it exercises no HTTP
+        // route family.
+        &[],
     ),
     (
         "shorter_grace_reconciles_the_cold_account_alarm_before_selecting_work",
