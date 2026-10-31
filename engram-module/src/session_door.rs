@@ -225,7 +225,7 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
         code: "unavailable",
         methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST],
         meaning: "Local storage failed, or, for cloud-backed retention methods, the cloud is unreachable and nothing local proves \
-                  the retention plane is enabled.",
+                  the retention plane is enabled. For `cut.release`, a cloud receipt write or manifest read/verification failed.",
         next: RefusalNext::Retry,
     },
     RetentionRefusal {
@@ -325,7 +325,8 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
         code: "cut_release_unknown",
         methods: &[RELEASE],
         meaning: "This device has no local cut record, no recorded `cut.release` outcome \
-                  and no locally confirmed container commit listing the cut; call a device \
+                  and no locally confirmed container commit listing the cut, and the cloud has \
+                  no verified empty published manifest for it; call a device \
                   holding the local cut record or the Active lease of a container whose \
                   confirmed commit lists the cut.",
         next: RefusalNext::Stop,
