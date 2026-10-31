@@ -62,9 +62,13 @@ writer rebuilds rather than retrying condemned bindings. A refused token CAS
 does not commit its head or settlement outbox. The writer verifies the confirmed
 head, removes only provably uncommitted upload/fold bindings, and rebuilds once
 with fresh claims from durable WAL/fallback bytes. It keeps claim watermarks
-and all local bytes. The local protected union is cleared only when its token
-object id and sequence match the exact refused pending fold; a different union
-is refused as `root_rebuild_union_binding_mismatch` and left intact.
+and all local bytes. A fold's planned union stays in its durable publication
+payload until signed ancestry proves its token committed, including after a lost
+reply or restart. Only then does it replace the local protected union used for
+attestation. Rebuilding a refused fold preserves an older confirmed union. A
+legacy speculative union is cleared only when its token object id and sequence
+match the exact refused pending fold; a different union at that sequence or
+later is refused as `root_rebuild_union_binding_mismatch` and left intact.
 The fold-recovery journal records `root_rebuild_pending` in the same store
 transaction that drops the refused attempt's uncommitted upload and fold
 bindings: a restart resumes the fresh publication rather than the refused plan,

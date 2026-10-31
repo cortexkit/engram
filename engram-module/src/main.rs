@@ -10545,11 +10545,16 @@ impl EngramState {
         let rows = store.lease_states().map_err(store_error)?;
         let mut unattested = Vec::new();
         for row in rows.into_iter().filter(|row| {
+            // Takeover attests only the session whose head was just verified.
+            // Another session's stale local binding must not hold its lease closed.
+            if let Some((session_ref, _)) = cache {
+                return row.session_ref == session_ref
+                    && row.state == engram_store::LeaseState::TakeoverVerify;
+            }
             matches!(
                 row.state,
                 engram_store::LeaseState::Active | engram_store::LeaseState::Uncertain
-            ) || (row.state == engram_store::LeaseState::TakeoverVerify
-                && cache.is_some_and(|(id, _)| id == row.session_ref))
+            )
         }) {
             let persisted = match store
                 .session_protected_union(row.session_ref)
@@ -12244,19 +12249,21 @@ fn import_verified_session_head(
         // (CAS) request sent under the old lease term. Re-read the
         // current head under the acquired successor lease before replacing a
         // speculative local binding; the store rechecks the local lease too.
-        if status["term"].as_u64() != Some(term)
-            || status["holder"].as_str().and_then(hex_to_16) != Some(ks.device_pseudonym)
-            || !status["expiryDoMs"]
-                .as_u64()
-                .zip(status["nowDoMs"].as_u64())
-                .is_some_and(|(expiry, now)| expiry > now)
-            || status["tokenSeq"].as_u64() != Some(token.body.token_seq)
-            || status["currentObjectId"].as_str().and_then(hex_to_16) != Some(blob.object_id)
-            || status["currentBlobB3"].as_str().and_then(hex_to_32) != Some(blob.wire_b3())
-        {
+        let changes = takeover_import_status_changes(
+            &status,
+            term,
+            ks.device_pseudonym,
+            token.body.token_seq,
+            blob.object_id,
+            blob.wire_b3(),
+        );
+        if !changes.is_empty() {
             return Err((
                 "takeover_verification_failed".into(),
-                "cloud head or acquired lease changed during takeover import".into(),
+                format!(
+                    "cloud head or acquired lease changed during takeover import: {}",
+                    changes.join("; ")
+                ),
             ));
         }
     }
@@ -12299,6 +12306,58 @@ fn import_verified_session_head(
     }
     confirm_session_coverage(store, session_ref, token.body.last_seq)
         .map_err(|error| ("takeover_verification_failed".into(), error))
+}
+
+fn takeover_import_status_changes(
+    status: &serde_json::Value,
+    term: u64,
+    holder: [u8; 16],
+    token_seq: u64,
+    object_id: [u8; 16],
+    blob_b3: [u8; 32],
+) -> Vec<String> {
+    let mut changes = Vec::new();
+    for (field, expected, agrees) in [
+        ("term", json!(term), status["term"].as_u64() == Some(term)),
+        (
+            "holder",
+            json!(hex16(&holder)),
+            status["holder"].as_str().and_then(hex_to_16) == Some(holder),
+        ),
+        (
+            "tokenSeq",
+            json!(token_seq),
+            status["tokenSeq"].as_u64() == Some(token_seq),
+        ),
+        (
+            "currentObjectId",
+            json!(hex16(&object_id)),
+            status["currentObjectId"].as_str().and_then(hex_to_16) == Some(object_id),
+        ),
+        (
+            "currentBlobB3",
+            json!(hex32(&blob_b3)),
+            status["currentBlobB3"].as_str().and_then(hex_to_32) == Some(blob_b3),
+        ),
+    ] {
+        if !agrees {
+            changes.push(format!(
+                "{field} expected={expected} observed={}",
+                status[field]
+            ));
+        }
+    }
+    if !status["expiryDoMs"]
+        .as_u64()
+        .zip(status["nowDoMs"].as_u64())
+        .is_some_and(|(expiry, now)| expiry > now)
+    {
+        changes.push(format!(
+            "expiryDoMs expected=>nowDoMs (unsigned clock) observed={}; nowDoMs observed={}",
+            status["expiryDoMs"], status["nowDoMs"]
+        ));
+    }
+    changes
 }
 
 fn read_session_header_interval(
@@ -13237,14 +13296,6 @@ fn resume_writer_fold(
                 .finalize_session_index(ks, session_ref, *id, index)
                 .map_err(|e| format!("index finalize: {e:?}"))?;
         }
-        store
-            .put_session_protected_union(
-                session_ref,
-                request.new_blob.object_id,
-                plan.token_seq,
-                &request.protected_union,
-            )
-            .map_err(|e| e.to_string())?;
         let cas = json!({"operation": "token_head_cas", "session_ref": session_ref,
             "object_id": request.new_blob.object_id, "holder": request.ancestry_header.body.holder, "term": plan.lease_term,
             "expected_seq": if request.expected_blob_b3 == [0; 32] { None } else { plan.token_seq.checked_sub(1) },
@@ -13909,6 +13960,33 @@ fn reconcile_pending_fold(
             write_fold_journal(store, session_ref, &journal)?;
         }
         return Ok(());
+    }
+    // The frozen publication keeps the planned union until signed ancestry
+    // proves its CAS landed, including after a lost reply or restart. The
+    // account's provisional hold protects the candidate while CAS is in flight;
+    // the local attestation row must keep naming a confirmed token instead.
+    // Save it before clearing the plan so an interrupted completion can retry.
+    {
+        let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
+        let journal = read_fold_journal(store, session_ref)?;
+        let publication = journal
+            .publications
+            .iter()
+            .find(|publication| publication.plan == pending)
+            .ok_or("fold publication missing")?;
+        let request =
+            engram_core::cloud::session_gateway::TokenCasRequest::decode_with_optional_ack(
+                &publication.cas_payload,
+            )
+            .map_err(|error| format!("saved CAS: {error:?}"))?;
+        store
+            .put_session_protected_union(
+                session_ref,
+                request.new_blob.object_id,
+                pending.token_seq,
+                &request.protected_union,
+            )
+            .map_err(|error| error.to_string())?;
     }
     confirm_session_coverage(store, session_ref, planned.body.last_seq)?;
     store
@@ -35978,6 +36056,75 @@ mod tests {
         }
 
         #[test]
+        fn fold_union_is_confirmed_only_and_recovers_a_lost_cas_reply() {
+            let _kdf_slot = crate::test_support::kdf();
+            for lost_reply in [false, true] {
+                let mut f = Fixture::new();
+                f.append(b"confirmed");
+                f.drive(true).unwrap();
+                let before = f.store().session_protected_union(SESSION).unwrap().unwrap();
+                f.append(b"planned");
+                f.crash("after_cas_sent");
+                let plan = f.pending();
+                assert_eq!(plan.token_seq, before.token_seq + 1);
+                assert_eq!(
+                    f.store().session_protected_union(SESSION).unwrap(),
+                    Some(before.clone()),
+                    "a pre-CAS fold must not replace the confirmed attestation union"
+                );
+                assert_eq!(
+                    f.server
+                        .remote
+                        .lock()
+                        .unwrap()
+                        .current
+                        .as_ref()
+                        .unwrap()
+                        .ancestry_header
+                        .body
+                        .token_seq,
+                    before.token_seq
+                );
+                if lost_reply {
+                    f.server.remote.lock().unwrap().lose_cas_reply = true;
+                    f.crash("after_cas");
+                    assert_eq!(
+                        f.store().session_protected_union(SESSION).unwrap(),
+                        Some(before),
+                        "a lost reply must leave the union unchanged until ancestry is verified"
+                    );
+                    f.restart();
+                    reconcile_pending_fold(f.store(), &f.server.target, &f.ks, SESSION).unwrap();
+                } else {
+                    f.drive(false).unwrap();
+                }
+                assert!(f
+                    .store()
+                    .pending_writer_fold_plan(SESSION)
+                    .unwrap()
+                    .is_none());
+                let after = f.store().session_protected_union(SESSION).unwrap().unwrap();
+                let remote = f.server.remote.lock().unwrap();
+                let confirmed = remote.current.as_ref().unwrap();
+                assert_eq!(after.token_seq, plan.token_seq);
+                assert_eq!(after.token_object_id, confirmed.new_blob.object_id);
+                assert_eq!(after.roots, confirmed.protected_union);
+                assert_eq!(
+                    remote
+                        .requests
+                        .iter()
+                        .filter(|(_, _, body)| {
+                            serde_json::from_slice::<serde_json::Value>(body)
+                                .is_ok_and(|value| value["operation"] == "token_head_cas")
+                        })
+                        .count(),
+                    2,
+                    "recovery must prove the accepted CAS, not send a replacement"
+                );
+            }
+        }
+
+        #[test]
         fn fold_recovery_pending_plan_blocks_checkpoint_and_lost_cas_reply_recovers() {
             let _kdf_slot = crate::test_support::kdf();
             let f = Fixture::new();
@@ -40103,13 +40250,98 @@ mod tests {
     }
 
     #[test]
+    fn takeover_import_guard_names_changed_fields_and_values() {
+        let status = json!({
+            "term": 7,
+            "holder": hex16(&[1; 16]),
+            "expiryDoMs": 200,
+            "nowDoMs": 100,
+            "tokenSeq": 9,
+            "currentObjectId": hex16(&[2; 16]),
+            "currentBlobB3": hex32(&[3; 32]),
+        });
+        let changes = |status: &serde_json::Value| {
+            takeover_import_status_changes(status, 7, [1; 16], 9, [2; 16], [3; 32])
+        };
+        assert!(changes(&status).is_empty());
+        for field in [
+            "term",
+            "holder",
+            "tokenSeq",
+            "currentObjectId",
+            "currentBlobB3",
+        ] {
+            let mut changed = status.clone();
+            changed[field] = serde_json::Value::Null;
+            assert_eq!(
+                changes(&changed),
+                [format!("{field} expected={} observed=null", status[field])]
+            );
+        }
+        for (expiry, now) in [
+            (json!(100), json!(100)),
+            (json!(200), json!(null)),
+            (json!(null), json!(100)),
+        ] {
+            let mut changed = status.clone();
+            changed["expiryDoMs"] = expiry.clone();
+            changed["nowDoMs"] = now.clone();
+            assert_eq!(changes(&changed), [format!(
+                "expiryDoMs expected=>nowDoMs (unsigned clock) observed={expiry}; nowDoMs observed={now}"
+            )]);
+        }
+    }
+
+    #[test]
     fn session_takeover_reconciles_uncommitted_union_and_reopens_admission_real_worker() {
+        run_takeover_with_legacy_union(false);
+    }
+
+    #[test]
+    fn session_takeover_ignores_another_active_speculative_union_real_worker() {
+        run_takeover_with_legacy_union(true);
+    }
+
+    fn seed_legacy_speculative_fold_union(
+        store: &engram_store::EngramStore,
+        session_ref: [u8; 16],
+    ) -> engram_store::SessionProtectedUnionRow {
+        let plan = store
+            .pending_writer_fold_plan(session_ref)
+            .unwrap()
+            .unwrap();
+        let journal = read_fold_journal(store, session_ref).unwrap();
+        let publication = journal
+            .publications
+            .iter()
+            .find(|publication| publication.plan == plan)
+            .unwrap();
+        let request =
+            engram_core::cloud::session_gateway::TokenCasRequest::decode_with_optional_ack(
+                &publication.cas_payload,
+            )
+            .unwrap();
+        // Older writers persisted this binding before CAS. Seed that on-disk
+        // state explicitly so the takeover repair remains covered after writers
+        // stop publishing speculative unions to the attestation table.
+        store
+            .put_session_protected_union(
+                session_ref,
+                request.new_blob.object_id,
+                plan.token_seq,
+                &request.protected_union,
+            )
+            .unwrap();
+        store.session_protected_union(session_ref).unwrap().unwrap()
+    }
+
+    fn run_takeover_with_legacy_union(with_active_speculative: bool) {
         let _kdf_slot = crate::test_support::kdf();
         let _serial = SESSION_FIX_TESTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let marker = *b"takeover-union!!";
-        let Some((worker, path, state, target, _params)) = session_fix_worker(marker) else {
+        let Some((worker, path, state, target, params)) = session_fix_worker(marker) else {
             return;
         };
         session_fix_acquire(&state, &target, marker);
@@ -40186,6 +40418,49 @@ mod tests {
         assert!(confirmed_objects.iter().all(|id| before.contains(id)));
         assert_cloud_protection();
 
+        let active = [0xa7; 16];
+        let active_before = if with_active_speculative {
+            let mut params = params.clone();
+            params["sessionRef"] = json!(hex16(&active));
+            state.session_register(&params).unwrap();
+            session_fix_acquire(&state, &target, active);
+            session_fix_pub(&state, active, engram_store::LeasePubOk::Ok);
+            store
+                .put_writer_fold_state(&engram_store::WriterFoldState {
+                    session_ref: active,
+                    barrier_count: 0,
+                    tail_bytes: 0,
+                    last_fold_unix_ms: session_wall_now_ms(),
+                })
+                .unwrap();
+            door_admit(&state, active, 0, b"xx").unwrap();
+            state
+                .drive_session_writer(&target, &ks, active, false)
+                .unwrap();
+            let status = target.session_status(ks.account_id, active).unwrap();
+            door_admit(&state, active, 2, b"yy").unwrap();
+            WRITER_FOLD_CRASH.with(|point| point.set(Some("after_cas_sent")));
+            let interrupted = state.drive_session_writer(&target, &ks, active, true);
+            WRITER_FOLD_CRASH.with(|point| point.set(None));
+            assert!(interrupted
+                .err()
+                .expect("Active fold interruption must be reached")
+                .1
+                .contains("after_cas_sent"));
+            let speculative = seed_legacy_speculative_fold_union(store, active);
+            assert_eq!(
+                speculative.token_seq,
+                status["tokenSeq"].as_u64().unwrap() + 1
+            );
+            Some((
+                speculative,
+                status,
+                store.pending_writer_fold_plan(active).unwrap(),
+            ))
+        } else {
+            None
+        };
+
         door_admit(&state, marker, 2, b"bb").unwrap();
         WRITER_FOLD_CRASH.with(|point| point.set(Some("after_cas_sent")));
         let interrupted = state.drive_session_writer(&target, &ks, marker, true);
@@ -40196,7 +40471,7 @@ mod tests {
             .1
             .contains("after_cas_sent"));
         let pending = store.pending_writer_fold_plan(marker).unwrap().unwrap();
-        let speculative = store.session_protected_union(marker).unwrap().unwrap();
+        let speculative = seed_legacy_speculative_fold_union(store, marker);
         assert_eq!(speculative.token_seq, confirmed.body.token_seq + 1);
         assert_eq!(speculative.token_seq, pending.token_seq);
         assert_eq!(
@@ -40280,6 +40555,39 @@ mod tests {
         let admitted = door_admit(&state, marker, 4, b"cc").unwrap();
         assert_eq!(admitted["durableOffset"], 6);
         assert_eq!(door_offsets(&state, marker).unwrap()["durableOffset"], 6);
+        if let Some((speculative, status, pending)) = active_before {
+            assert_eq!(
+                store.get_lease_state(active).unwrap().unwrap().state,
+                engram_store::LeaseState::Active
+            );
+            assert_eq!(
+                store.session_protected_union(active).unwrap(),
+                Some(speculative)
+            );
+            assert_eq!(store.pending_writer_fold_plan(active).unwrap(), pending);
+            assert_eq!(
+                store.session_root(active).unwrap().unwrap().token_seq,
+                status["tokenSeq"]
+            );
+            let after = target.session_status(ks.account_id, active).unwrap();
+            for field in [
+                "tokenSeq",
+                "currentObjectId",
+                "currentBlobB3",
+                "attestedRoots",
+                "term",
+                "holder",
+            ] {
+                assert_eq!(
+                    after[field], status[field],
+                    "Active session changed: {field}"
+                );
+            }
+            assert_eq!(
+                door_admit(&state, active, 4, b"zz").unwrap()["durableOffset"],
+                6
+            );
+        }
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }

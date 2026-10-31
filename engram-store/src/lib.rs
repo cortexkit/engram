@@ -5988,14 +5988,17 @@ impl EngramStore {
             if plan.as_ref().map(|plan| plan.token_header_hash) != pending_header { return Err(store_conflict("pending fold changed during root recovery")); }
             if let Some(plan) = &plan {
                 let union: Option<(Vec<u8>, u64)> = conn.query_row("SELECT token_object_id,token_seq FROM session_protected_unions WHERE session_ref=?1", params![session_ref], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
-                if let Some(stored) = union {
+                // A pending fold now keeps its planned union outside this table.
+                // Preserve an older confirmed binding while rebuilding; only a
+                // legacy speculative binding at the refused sequence needs removal.
+                if let Some(stored) = union.filter(|(_, seq)| *seq >= plan.token_seq) {
                     // Token objects carry wire tag 4 in the envelope header.
                     // The number is used directly so this store crate does not
                     // depend on the envelope implementation.
                     let token = plan.objects.iter().find(|object| object.object_type == 4).ok_or_else(|| store_conflict("root_rebuild_pending_token_missing"))?;
                     if stored != (token.object_id.to_vec(), plan.token_seq) { return Err(store_conflict("root_rebuild_union_binding_mismatch")); }
-                    // The refused pending fold saved this token's protected
-                    // union before asking the cloud to commit its head. The
+                    // Older writers saved this token's protected union before
+                    // asking the cloud to commit its head. The
                     // caller verified that the token never committed. Removing
                     // only its matching union lets a fresh token reuse the next
                     // sequence without relaxing other callers' binding checks.
@@ -10524,6 +10527,28 @@ mod tests {
         assert_eq!(restored.wire_len, tail.wire_len);
         assert_eq!(restored.wire_b3, tail.wire_b3);
         assert_eq!(restored, tail);
+    }
+
+    #[test]
+    fn root_rebuild_preserves_confirmed_union_behind_pending_fold() {
+        let (_dir, store) = store();
+        let session = [0x46; 16];
+        let mut plan = sample_fold_plan();
+        plan.objects[0].object_type = 4;
+        store.put_writer_fold_plan(session, &plan, &[]).unwrap();
+        store
+            .put_session_protected_union(session, [0x47; 16], plan.token_seq - 1, &[[0x48; 16]])
+            .unwrap();
+        let before = store.session_protected_union(session).unwrap();
+        store
+            .prepare_writer_root_rebuild(session, 0, Some(plan.token_header_hash), b"retry")
+            .unwrap();
+        assert_eq!(store.session_protected_union(session).unwrap(), before);
+        assert!(store.pending_writer_fold_plan(session).unwrap().is_none());
+        assert_eq!(
+            store.writer_fold_recovery_journal(session).unwrap(),
+            Some(b"retry".to_vec())
+        );
     }
 
     #[test]
