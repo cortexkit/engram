@@ -40044,6 +40044,188 @@ mod tests {
     }
 
     #[test]
+    fn session_takeover_reconciles_uncommitted_union_and_reopens_admission_real_worker() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"takeover-union!!";
+        let Some((worker, path, state, target, _params)) = session_fix_worker(marker) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, marker);
+        session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        store
+            .put_writer_fold_state(&engram_store::WriterFoldState {
+                session_ref: marker,
+                barrier_count: 0,
+                tail_bytes: 0,
+                last_fold_unix_ms: session_wall_now_ms(),
+            })
+            .unwrap();
+        door_admit(&state, marker, 0, b"aa").unwrap();
+        state
+            .drive_session_writer(&target, &ks, marker, false)
+            .unwrap();
+        let (confirmed_blob, confirmed) = read_current_session_token(&target, &ks, marker)
+            .unwrap()
+            .unwrap();
+        assert!(confirmed.body.folded_commit.is_none());
+        assert_eq!(confirmed.body.tails.len(), 1);
+        // This head names just its token object and one data tail. Keep an
+        // independent list so a faulty union reconstruction cannot bless itself.
+        let confirmed_objects = [confirmed_blob.object_id, confirmed.body.tails[0].object_id];
+        let mut client = worker.client_for_account(ks.account_id).unwrap();
+        client
+            .mint_worker_token(
+                ks.account_id,
+                &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+                ks.control_head,
+                ks.account_generation,
+            )
+            .unwrap();
+        let assert_cloud_protection = || {
+            let response = client
+                .post_v2(
+                    ks.account_id,
+                    "test-session-state",
+                    &json!({"session_ref": marker, "device": ks.device_pseudonym,
+                    "object_ids": confirmed_objects}),
+                    engram_worker_harness::V2Credential::WorkerToken,
+                )
+                .unwrap();
+            assert_eq!(response.status, 200, "protection read: {}", response.text());
+            let protection = response.json().unwrap();
+            assert_eq!(
+                protection["objects"].as_array().unwrap().len(),
+                confirmed_objects.len()
+            );
+            for object in protection["objects"].as_array().unwrap() {
+                assert!(
+                    object["root_protected"] == true || object["hold_protected"] == true,
+                    "confirmed object must remain protected from deletion: {object}"
+                );
+                assert!(
+                    object["scheduled_at"].is_null(),
+                    "confirmed object scheduled for deletion: {object}"
+                );
+            }
+        };
+        let read_roots = || {
+            let readback = target
+                .session_request(
+                    ks.account_id,
+                    &json!({"operation": "lease_read",
+                    "session_ref": marker, "device": ks.device_pseudonym}),
+                )
+                .unwrap();
+            serde_json::from_value::<Vec<[u8; 16]>>(readback["attestedRoots"].clone()).unwrap()
+        };
+        let before = read_roots();
+        assert!(confirmed_objects.iter().all(|id| before.contains(id)));
+        assert_cloud_protection();
+
+        door_admit(&state, marker, 2, b"bb").unwrap();
+        WRITER_FOLD_CRASH.with(|point| point.set(Some("after_cas_sent")));
+        let interrupted = state.drive_session_writer(&target, &ks, marker, true);
+        WRITER_FOLD_CRASH.with(|point| point.set(None));
+        assert!(interrupted
+            .err()
+            .expect("fold interruption must be reached")
+            .1
+            .contains("after_cas_sent"));
+        let pending = store.pending_writer_fold_plan(marker).unwrap().unwrap();
+        let speculative = store.session_protected_union(marker).unwrap().unwrap();
+        assert_eq!(speculative.token_seq, confirmed.body.token_seq + 1);
+        assert_eq!(speculative.token_seq, pending.token_seq);
+        assert_eq!(
+            store.session_root(marker).unwrap().unwrap().token_seq,
+            confirmed.body.token_seq
+        );
+        assert_eq!(
+            target.session_status(ks.account_id, marker).unwrap()["tokenSeq"],
+            confirmed.body.token_seq
+        );
+
+        // Release fences the old term without relying on a wall-clock sleep.
+        // Seed the LocalOnly/Expired state that renewal readback records after
+        // sleep, then use the real expired-lease acquisition and verifier.
+        target
+            .session_request(
+                ks.account_id,
+                &json!({"operation": "lease_release",
+                "session_ref": marker, "holder": ks.device_pseudonym, "term": pending.lease_term}),
+            )
+            .unwrap();
+        let mut row = store.get_lease_state(marker).unwrap().unwrap();
+        row.state = engram_store::LeaseState::LocalOnly;
+        row.renewal_deadline_unix_ms = None;
+        store.put_lease_state(&row).unwrap();
+        store
+            .put_lease_loss_cause(marker, Some(engram_store::LeaseLossCause::Expired))
+            .unwrap();
+        // An expired attempt can already have been discarded by the normal
+        // writer's reconciliation. Its protected-union row still survives.
+        reconcile_pending_fold(store, &target, &ks, marker).unwrap();
+        assert!(store.pending_writer_fold_plan(marker).unwrap().is_none());
+        assert_eq!(
+            store.session_protected_union(marker).unwrap(),
+            Some(speculative)
+        );
+        let transport = session::lease_driver::CloudLeaseTransport {
+            target: target.clone(),
+            account_id: ks.account_id,
+            session_ref: marker,
+            holder: ks.device_pseudonym,
+        };
+        session::lease_driver::LeaseDriver::load(store, marker, transport)
+            .unwrap()
+            .recover_expired()
+            .unwrap();
+        assert_eq!(
+            store.get_lease_state(marker).unwrap().unwrap().state,
+            engram_store::LeaseState::TakeoverVerify
+        );
+        assert_eq!(
+            door_admit(&state, marker, 4, b"cc").unwrap_err()["error"],
+            "lease_acquiring"
+        );
+
+        assert_cloud_protection();
+        let verification = state.complete_takeover_verify(&target, &ks, marker);
+        assert!(verification.is_ok(), "takeover must adopt the confirmed head despite a newer uncommitted local union: {verification:?}");
+        assert_eq!(
+            store.get_lease_state(marker).unwrap().unwrap().state,
+            engram_store::LeaseState::Active
+        );
+        assert_eq!(store.lease_loss_cause(marker).unwrap(), None);
+        let inherited = store.session_protected_union(marker).unwrap().unwrap();
+        assert_eq!(inherited.token_seq, confirmed.body.token_seq);
+        assert_eq!(inherited.token_object_id, confirmed_blob.object_id);
+        let after = read_roots();
+        for object in confirmed_objects {
+            assert!(
+                inherited.roots.contains(&object),
+                "confirmed object lost local protection: {}",
+                hex16(&object)
+            );
+            assert!(
+                after.contains(&object),
+                "confirmed object lost cloud protection: {}",
+                hex16(&object)
+            );
+        }
+        assert_cloud_protection();
+        let admitted = door_admit(&state, marker, 4, b"cc").unwrap();
+        assert_eq!(admitted["durableOffset"], 6);
+        assert_eq!(door_offsets(&state, marker).unwrap()["durableOffset"], 6);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn session_expired_backlog_recovers_on_writer_tick_real_worker() {
         let _kdf_slot = crate::test_support::kdf();
         let _serial = SESSION_FIX_TESTS
