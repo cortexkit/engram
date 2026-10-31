@@ -50,10 +50,11 @@ use serde::Deserialize;
 use serde_json::json;
 use subc_protocol::{
     manifest::{
-        build_provenance_from_source, BuildGitShaSource, Concurrency, IdentityScope,
-        ManagementOperation, ManagementOperationKind, ManifestProvenance, ModuleManifest,
-        ProviderRole,
+        build_provenance_from_source, BuildGitShaSource, CapabilityDeclarations, Concurrency,
+        IdentityScope, ManagementOperation, ManagementOperationKind, ManifestProvenance,
+        ModuleManifest, ProviderRole,
     },
+    scope::BIND_NO_PROJECT_CAPABILITY,
     session::{
         HealthStatus, ModuleControlRequest, ModuleControlRequestFromModule, ModuleControlResponse,
         MODULE_CONTROL_OP_HEALTH_CHECK,
@@ -5413,12 +5414,7 @@ impl EngramState {
         if let Some(reply) = self.repo_roots_override.lock().unwrap().clone() {
             return reply;
         }
-        let bind_root = self
-            .keystore
-            .as_ref()
-            .map(|kf| kf.data_dir())
-            .unwrap_or_else(|| PathBuf::from("/"));
-        repos::enumerate(&self.connection_file_path, &bind_root)
+        repos::enumerate(&self.connection_file_path)
     }
 
     fn status(&self, params: &serde_json::Value) -> serde_json::Value {
@@ -16174,15 +16170,7 @@ impl EngramState {
         // import uses. The publication id is the hold's correlation: the
         // generation sequence does not exist until after the walk.
         let capture_id = hex16(&pub_id);
-        // The bind identity's project root is the fleet data home (parent of
-        // engram's own data dir); it names the fleet the hold belongs to, not
-        // any one module.
-        let fleet_root = kf
-            .data_dir()
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| kf.data_dir().to_path_buf());
-        let mut hold = capture_hold::wire_capture_hold(&self.connection_file_path, &fleet_root);
+        let mut hold = capture_hold::wire_capture_hold(&self.connection_file_path);
         // PageDb entries patch against the PUBLISHED head's page map. The head
         // is read here, before capture, and is the same one the publish below
         // names as `expected_head`. With no head every PageDb entry is a Base.
@@ -21781,18 +21769,15 @@ fn manifest(module_id: &str) -> ModuleManifest {
             observability: Vec::new(),
             identity_scope: vec![IdentityScope::Project],
         }])
-    // consumes, capabilities and self_signals are left at their builder
-    // defaults, and each of those means UNDECLARED rather than "measured and
-    // empty".
-    //
-    // Engram consumes nothing and has no capability-grammar claims: it provides
-    // no capability another module consumes and requires none, since its cloud
-    // plane is reached over HTTPS rather than through the mesh and its inputs
-    // are descriptor files read from disk. An empty CapabilityDeclarations
-    // would assert "I have declared my capabilities, and there are none";
-    // absence asserts nothing, which is the honest state until one exists to
-    // name. Same reasoning for self_signals (none designed): a fabricated value
-    // is worse than absence, because the point of the field is to be trusted.
+    // Route callers are keyed by the daemon-attested principal, never by a
+    // project field in the bind identity.
+    .capabilities(Some(CapabilityDeclarations {
+        provides: vec![BIND_NO_PROJECT_CAPABILITY.to_string()],
+        requires: Vec::new(),
+        must_never_reach: Vec::new(),
+    }))
+    // consumes and self_signals remain undeclared rather than asserting an
+    // authoritative empty list.
     .provenance(Some(manifest_provenance()))
     .build()
 }
@@ -22770,6 +22755,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn manifest_declares_project_free_binds() {
+        let capabilities = manifest("engram")
+            .capabilities
+            .expect("engram must declare its bind capabilities");
+        assert!(
+            capabilities
+                .provides
+                .iter()
+                .any(|capability| capability == BIND_NO_PROJECT_CAPABILITY),
+            "engram must declare {BIND_NO_PROJECT_CAPABILITY}"
+        );
+    }
+
     /// The manifest's provenance must carry only facts this binary can vouch
     /// for. The expected schema version comes from a real store migrated to
     /// head, not from the migration list the implementation reads, so a
@@ -23531,7 +23530,7 @@ mod tests {
             "route_channel": 9,
             "epoch": 3,
             "target": {"kind": "management_surface", "module_id": "engram"},
-            "identity": subc_protocol::BindIdentity::new("/tmp", "engram-test", "session-1"),
+            "identity": subc_protocol::BindIdentity::new("engram-test", "session-1"),
             "principal": principal,
             "scope": scope
         }))

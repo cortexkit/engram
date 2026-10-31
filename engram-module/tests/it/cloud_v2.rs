@@ -6525,7 +6525,7 @@ async fn start_supervised_door(
     )
     .await;
     let mut stream = support::connect_consumer(&daemon.connection_file_path).await;
-    let route = support::route_open(&mut stream, &daemon.temp_dir, 1).await;
+    let route = support::route_open(&mut stream, 1).await;
     (module, stream, route)
 }
 
@@ -6644,7 +6644,7 @@ async fn open_door_participant(
 ) {
     let (child, identity) = spawn_participant(daemon, handle, id, None).await;
     let mut stream = support::connect_consumer(&daemon.connection_file_path).await;
-    let route = open_door_route(&mut stream, &daemon.temp_dir, Some(identity)).await;
+    let route = open_door_route(&mut stream, Some(identity)).await;
     (child, stream, route)
 }
 
@@ -6708,22 +6708,20 @@ async fn spawn_participant(
 
 async fn open_door_route(
     stream: &mut tokio::net::TcpStream,
-    root: &std::path::Path,
     consumer: Option<Value>,
 ) -> (u16, u32) {
-    open_service_route(stream, root, consumer, "session-door", None).await
+    open_service_route(stream, consumer, "session-door", None).await
 }
 
 /// Open a route to engram's internal service `service`, as `consumer` (none
 /// for a direct caller) and, with `scope`, under that scope selector.
 async fn open_service_route(
     stream: &mut tokio::net::TcpStream,
-    root: &std::path::Path,
     consumer: Option<Value>,
     service: &str,
     scope: Option<Value>,
 ) -> (u16, u32) {
-    let mut request = json!({"op":"route.open","target":{"kind":"internal_service","module_id":MODULE_ID,"service_id":service},"identity":subc_protocol::BindIdentity::new(root,"door-test","session-1")});
+    let mut request = json!({"op":"route.open","target":{"kind":"internal_service","module_id":MODULE_ID,"service_id":service},"identity":subc_protocol::BindIdentity::new("door-test","session-1")});
     if let Some(consumer) = consumer {
         request["consumer_identity"] = consumer;
     }
@@ -6772,7 +6770,7 @@ fn session_door_digest_daemon_dispatch_refuses_a_direct_caller() {
         .block_on(async {
             let (daemon, module, operator, _, handle) = open_supervised_engram_for_door().await;
             let mut direct = support::connect_consumer(&daemon.connection_file_path).await;
-            let route = open_door_route(&mut direct, &daemon.temp_dir, None).await;
+            let route = open_door_route(&mut direct, None).await;
             let error = rpc_error(
                 &mut direct,
                 route,
@@ -6831,7 +6829,7 @@ fn session_door_two_principals_replay_and_cache_from_real_worker() {
         let (broca,mut broca_stream,broca_route) = open_door_participant(&a,&a_handle,"broca").await;
         let id = hex(&[0x68;16]); let mut expected_mc = Vec::new(); let mut expected_broca = Vec::new();
         let mut direct = support::connect_consumer(&a.connection_file_path).await;
-        let direct_route = open_door_route(&mut direct,&a.temp_dir,None).await;
+        let direct_route = open_door_route(&mut direct, None).await;
         let refused = rpc_error(&mut direct,direct_route,2,"session.admit",json!({"sessionRef":id,"fromOffset":0,"bytes":"aa"})).await;
         assert_eq!(refused["code"],"caller_forbidden");
         let operator_refusal = rpc_error(&mut operator,a_route,3,"session.admit",json!({"sessionRef":id,"stream":"reserved:mc","fromOffset":0,"walBytes":"aa"})).await;
@@ -7154,15 +7152,15 @@ fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
         a_module.restart(Some(0)).await.unwrap();
         support::wait_for_registration(&a.registry,MODULE_ID,std::time::Duration::from_secs(60)).await;
         let mut operator=support::connect_consumer(&a.connection_file_path).await;
-        let a_route=support::route_open(&mut operator,&a.temp_dir,1).await;
+        let a_route=support::route_open(&mut operator,1).await;
         let identity:Value=serde_json::from_slice(&std::fs::read(a.connection_file_path.with_extension("entorhinal.identity")).unwrap()).unwrap();
-        let mut a_cut=support::connect_consumer(&a.connection_file_path).await;let a_cut_route=open_door_route(&mut a_cut,&a.temp_dir,Some(identity)).await;
+        let mut a_cut=support::connect_consumer(&a.connection_file_path).await;let a_cut_route=open_door_route(&mut a_cut, Some(identity)).await;
         proxy.take_requests();
         let handoff=rpc(&mut a_cut,a_cut_route,42,"cut.handoff",json!({"cutId":hex(&cut_id)})).await;
         assert!(matches!(handoff["result"]["state"].as_str(),Some("in_progress"|"taken_over")));
         await_cut(&mut a_cut,a_cut_route,cut_id,"handoff","taken_over").await;
         let identity:Value=serde_json::from_slice(&std::fs::read(a.connection_file_path.with_extension("mc.identity")).unwrap()).unwrap();
-        let mut a_stream=support::connect_consumer(&a.connection_file_path).await;let a_stream_route=open_door_route(&mut a_stream,&a.temp_dir,Some(identity)).await;
+        let mut a_stream=support::connect_consumer(&a.connection_file_path).await;let a_stream_route=open_door_route(&mut a_stream, Some(identity)).await;
         assert_eq!(rpc_error(&mut a_stream,a_stream_route,43,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len(),"bytes":"ff"})).await["code"],"container_handed_off");
         assert_eq!(rpc_error(&mut a_cut,a_cut_route,44,"cut.abort",json!({"cutId":hex(&cut_id)})).await["code"],"cut_handoff_started");
         assert!(proxy.take_requests().iter().all(|r|r.method!="PUT" || r.path.contains("/cut/")),"waking source must not upload container objects after takeover");
@@ -7285,8 +7283,7 @@ fn cut_zero_item_move_two_device_real_worker() {
             .unwrap();
             let mut a_sync = support::connect_consumer(&a.connection_file_path).await;
             let a_sync_route =
-                open_service_route(&mut a_sync, &a.temp_dir, Some(identity), "agent-sync", None)
-                    .await;
+                open_service_route(&mut a_sync, Some(identity), "agent-sync", None).await;
             let wrong = rpc_error(&mut a_sync, a_sync_route, 10, "cut.seal", seal.clone()).await;
             assert_eq!(wrong["code"], "invalid_request");
             assert_eq!(
@@ -7469,7 +7466,7 @@ async fn existing_participant(
     )
     .unwrap();
     let mut stream = support::connect_consumer(&daemon.connection_file_path).await;
-    let route = open_door_route(&mut stream, &daemon.temp_dir, Some(identity)).await;
+    let route = open_door_route(&mut stream, Some(identity)).await;
     (stream, route)
 }
 
@@ -8025,7 +8022,7 @@ async fn device_streams_route(
     scope: Option<Value>,
 ) -> (tokio::net::TcpStream, (u16, u32)) {
     let mut stream = support::connect_consumer(&daemon.connection_file_path).await;
-    let route = open_service_route(&mut stream, &daemon.temp_dir, consumer, service, scope).await;
+    let route = open_service_route(&mut stream, consumer, service, scope).await;
     (stream, route)
 }
 

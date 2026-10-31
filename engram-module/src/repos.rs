@@ -66,7 +66,7 @@ pub fn bound_roots(reply: Value) -> Result<Vec<PathBuf>, String> {
     Ok(roots)
 }
 
-pub fn enumerate(connection: &Path, bind_root: &Path) -> RootReply {
+pub fn enumerate(connection: &Path) -> RootReply {
     subc_transport::connection_file::read(connection).map_err(|e| {
         (
             Cause::EntorhinalUnavailable,
@@ -78,7 +78,7 @@ pub fn enumerate(connection: &Path, bind_root: &Path) -> RootReply {
         crate::restore_unit::call_owner_method(
             connection,
             "entorhinal",
-            subc_protocol::BindIdentity::new(bind_root, "engram-repo-backup", "enumerate"),
+            subc_protocol::BindIdentity::new("engram-repo-backup", "enumerate"),
             "enumerate",
             json!({}),
         ),

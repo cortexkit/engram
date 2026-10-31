@@ -103,7 +103,7 @@ async fn route_open_waits_for_engram_to_declare_ready_after_opening_its_store() 
         json!({
             "op": "route.open",
             "target": RouteTarget::ManagementSurface { module_id: MODULE_ID.into() },
-            "identity": BindIdentity::new(&daemon.temp_dir, "engram-e2e", "early"),
+            "identity": BindIdentity::new("engram-e2e", "early"),
         }),
     )
     .await;
@@ -137,7 +137,7 @@ async fn route_open_waits_for_engram_to_declare_ready_after_opening_its_store() 
     let harness_setup = async {
         support::wait_for_registration(&daemon.registry, MODULE_ID, Duration::from_secs(60)).await;
         let mut consumer = support::connect_consumer(&daemon.connection_file_path).await;
-        support::route_open(&mut consumer, &daemon.temp_dir, 1).await
+        support::route_open(&mut consumer, 1).await
     };
     let ((), route) = tokio::join!(release_store, harness_setup);
     assert_ne!(route.0, 0, "route.open after readiness must bind a channel");

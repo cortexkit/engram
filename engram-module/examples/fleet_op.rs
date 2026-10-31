@@ -129,7 +129,6 @@ async fn run(connection_path: &Path, method: &str, params: Value) -> OpResult<Va
                 Err(_) => RouteTarget::ManagementSurface { module_id: "engram".into() },
             },
             "identity": BindIdentity::new(
-                std::env::temp_dir().join("engram-fleet-op"),
                 "engram-fleet-op",
                 format!("op-{}", std::process::id()),
             )

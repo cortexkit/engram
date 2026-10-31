@@ -288,7 +288,7 @@ fn ordinary_params(method: &str, daemon: &TestDaemon, code: Option<&str>) -> Val
             json!({"generation":1,"targetRoot":daemon.temp_dir.join("targets"),"paths":["magic-context/store"],"overwrite":true,"keepBackup":false})
         }
         "restore.unit" => {
-            json!({"generation":1,"kind":"session","id":"test","projectRoot":daemon.temp_dir.join("targets")})
+            json!({"generation":1,"kind":"session","id":"test"})
         }
         "session.force_take" => json!({"sessionRef":"55".repeat(16),"confirm":true}),
         "session.park_repair" => json!({"sessionRef":"55".repeat(16),"abandon":true}),
@@ -408,7 +408,7 @@ async fn decline_preserves_state(method: &str, kind: Setup) {
         }
         "restore.unit" => {
             assert!(text.contains("session"));
-            assert!(shows_path(text, &params["projectRoot"]));
+            assert!(text.contains("into configured owners"));
         }
         "engram.retention_set" => {
             assert!(text.contains("3 generations"));

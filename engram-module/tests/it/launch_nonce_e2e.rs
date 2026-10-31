@@ -488,7 +488,7 @@ async fn open_owner_route(
     let mut body = json!({
         "op": "route.open",
         "target": RouteTarget::ManagementSurface { module_id: OWNER_ID.into() },
-        "identity": BindIdentity::new(daemon.temp_dir.clone(), "launch-nonce-e2e", "direct"),
+        "identity": BindIdentity::new("launch-nonce-e2e", "direct"),
     });
     if let Some(consumer_identity) = consumer_identity {
         body["consumer_identity"] = consumer_identity;
@@ -500,9 +500,7 @@ async fn open_owner_route(
 /// Enroll engram locally and return a route to its management surface.
 async fn enrolled_engram_route(daemon: &TestDaemon) -> (TcpStream, (u16, u32)) {
     let mut consumer = connect_consumer(&daemon.connection_file_path).await;
-    let project_root = daemon.temp_dir.join("project");
-    std::fs::create_dir_all(&project_root).unwrap();
-    let route = route_open(&mut consumer, &project_root, 2).await;
+    let route = route_open(&mut consumer, 2).await;
     let frame = route_request(
         &mut consumer,
         route,

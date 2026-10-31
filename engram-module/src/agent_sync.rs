@@ -1432,8 +1432,8 @@ mod daemon_tests {
         .await
         .expect("agent RPC never received its correlated reply")
     }
-    async fn open(stream: &mut TcpStream, path: &Path, consumer: Option<Value>) -> (u16, u32) {
-        let mut body = json!({"op":"route.open","target":{"kind":"internal_service","module_id":"engram","service_id":SERVICE_ID},"identity":BindIdentity::new(path,"agent-sync-test","direct")});
+    async fn open(stream: &mut TcpStream, consumer: Option<Value>) -> (u16, u32) {
+        let mut body = json!({"op":"route.open","target":{"kind":"internal_service","module_id":"engram","service_id":SERVICE_ID},"identity":BindIdentity::new("agent-sync-test","direct")});
         if let Some(value) = consumer {
             body["consumer_identity"] = value;
         }
@@ -1602,7 +1602,6 @@ mod daemon_tests {
         let mut stream = connect(&path).await;
         let (channel, epoch) = open(
             &mut stream,
-            &path,
             Some(json!({"kind":"module","module_id":module_id,"launch_nonce":nonce.value})),
         )
         .await;
@@ -1846,7 +1845,7 @@ mod daemon_tests {
         .await
         .expect("reserved client must finish its real route assertions");
         let mut direct = connect(&path).await;
-        let (channel, epoch) = open(&mut direct, &path, None).await;
+        let (channel, epoch) = open(&mut direct, None).await;
         let frame = rpc(
             &mut direct,
             channel,

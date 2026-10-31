@@ -1635,7 +1635,7 @@ async fn agent_service_route(
 ) -> (tokio::net::TcpStream, (u16, u32)) {
     let mut stream = connect_consumer(&daemon.connection_file_path).await;
     let mut body = serde_json::json!({"op":"route.open","target":{"kind":"internal_service","module_id":"engram","service_id":"agent-sync"},
-        "identity":subc_protocol::BindIdentity::new(&daemon.temp_dir,"agent-sync-e2e","direct")});
+        "identity":subc_protocol::BindIdentity::new("agent-sync-e2e","direct")});
     if let Some(id) = module_id {
         let nonce = std::fs::read_to_string(daemon.temp_dir.join(format!("{id}.nonce"))).unwrap();
         body["consumer_identity"] =

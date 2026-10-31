@@ -88,7 +88,6 @@ impl OwnerWire for DaemonWire {
 }
 
 pub struct WireCaptureHold {
-    project_root: PathBuf,
     wire: Box<dyn OwnerWire>,
     /// The capture each granted hold belongs to, so its release is sent on the
     /// same bind identity and names the capture as well as the hold.
@@ -108,13 +107,7 @@ enum ReleaseOutcome {
 
 impl WireCaptureHold {
     fn identity(&self, capture_id: &str) -> BindIdentity {
-        // No registered project id on capture-hold binds, for the same reason as
-        // restore_unit: engram cannot resolve one consistently, so it sends none.
-        BindIdentity::new(
-            self.project_root.clone(),
-            "engram-capture-hold",
-            format!("capture-{capture_id}"),
-        )
+        BindIdentity::new("engram-capture-hold", format!("capture-{capture_id}"))
     }
 
     fn call(
@@ -272,9 +265,8 @@ pub(crate) fn parse_hold_reply(body: &Value, capture_id: &str) -> HoldOutcome {
     }
 }
 
-pub fn wire_capture_hold(connection_file_path: &Path, project_root: &Path) -> WireCaptureHold {
+pub fn wire_capture_hold(connection_file_path: &Path) -> WireCaptureHold {
     WireCaptureHold {
-        project_root: project_root.to_path_buf(),
         wire: Box::new(DaemonWire {
             connection_file_path: connection_file_path.to_path_buf(),
         }),
@@ -395,7 +387,6 @@ mod tests {
     fn scripted(script: HoldScript) -> (WireCaptureHold, Seen) {
         let seen = Seen::default();
         let hold = WireCaptureHold {
-            project_root: PathBuf::from("/fleet"),
             wire: Box::new(ScriptedOwner {
                 seen: Arc::clone(&seen),
                 hold: script,
@@ -489,7 +480,6 @@ mod tests {
             }
         }
         let hold = WireCaptureHold {
-            project_root: PathBuf::from("/fleet"),
             wire: Box::new(RefusingOwner),
             held: BTreeMap::new(),
         };

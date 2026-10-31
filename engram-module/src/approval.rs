@@ -300,15 +300,6 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             let kind = text(params, "kind")?;
             let id = text(params, "id")?;
             restore_unit::sanitize_unit_id(id).map_err(|error| ("id_invalid".into(), error))?;
-            let root = if params.get("projectRoot").is_some() {
-                let path = text(params, "projectRoot")?;
-                if !Path::new(path).is_absolute() {
-                    return Err(invalid("projectRoot must be an absolute path"));
-                }
-                quoted(path)
-            } else {
-                "configured owners".into()
-            };
             if params.get("runId").is_some() {
                 restore_unit::id_from_param(Some(text(params, "runId")?))?;
             }
@@ -316,7 +307,7 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
                 .get("mode")
                 .map(|mode| quoted(&mode.to_string()))
                 .unwrap_or_else(|| "owner default".into());
-            format!("restore unit {} id {} generation {generation} into {root}, replacing owner data; mode={mode}", quoted(kind), quoted(id))
+            format!("restore unit {} id {} generation {generation} into configured owners, replacing owner data; mode={mode}", quoted(kind), quoted(id))
         }
         SESSION_FORCE_TAKE_OP => {
             confirmation(params)?;

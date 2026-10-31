@@ -643,15 +643,11 @@ async fn catalog_list(stream: &mut TcpStream, corr: u64) -> Vec<Value> {
     value["modules"].as_array().cloned().unwrap_or_default()
 }
 
-pub(crate) async fn route_open(
-    stream: &mut TcpStream,
-    project_root: &Path,
-    corr: u64,
-) -> (u16, u32) {
+pub(crate) async fn route_open(stream: &mut TcpStream, corr: u64) -> (u16, u32) {
     let target = RouteTarget::ManagementSurface {
         module_id: MODULE_ID.to_string(),
     };
-    let identity = BindIdentity::new(project_root, "engram-e2e", "session-1");
+    let identity = BindIdentity::new("engram-e2e", "session-1");
     let sent_unix = unix_now_secs();
     let frame = control_rpc(
         stream,
@@ -841,8 +837,6 @@ async fn start_module_route_with(
 ) -> (ModuleProcess, TcpStream, (u16, u32)) {
     let module = spawn_supervised_engram(daemon, log);
     wait_for_registration(&daemon.registry, MODULE_ID, SETUP_TIMEOUT).await;
-    let project_root = unique_temp_dir("engram-e2e-project");
-    std::fs::create_dir_all(&project_root).unwrap();
     let mut consumer = connect_consumer(&daemon.connection_file_path).await;
     let modules = catalog_list(&mut consumer, 1).await;
     assert!(
@@ -851,8 +845,7 @@ async fn start_module_route_with(
             .any(|module| module["module_id"] == MODULE_ID),
         "engram should be in the catalog: {modules:?}"
     );
-    let route = route_open(&mut consumer, &project_root, 2).await;
-    let _ = std::fs::remove_dir_all(&project_root);
+    let route = route_open(&mut consumer, 2).await;
     (module, consumer, route)
 }
 

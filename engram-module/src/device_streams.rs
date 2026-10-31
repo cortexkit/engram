@@ -1912,7 +1912,7 @@ mod tests {
         let bind: crate::ModuleControlRequest = serde_json::from_value(json!({
             "op":"route.bind","route_channel":9,"epoch":3,
             "target":{"kind":"internal_service","module_id":"engram","service_id":SERVICE_ID},
-            "identity":subc_protocol::BindIdentity::new("/tmp","stream-test","session-1"),
+            "identity":subc_protocol::BindIdentity::new("stream-test","session-1"),
             "principal":{"kind":"reserved","module_id":ALLOWED_MODULE},"scope":null
         }))
         .unwrap();

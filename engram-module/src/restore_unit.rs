@@ -60,7 +60,6 @@ trait OwnerCaller {
         &mut self,
         module: &str,
         unit_id: &str,
-        project_root: &Path,
         params: Value,
     ) -> Result<OwnerReply, OwnerWireError>;
 }
@@ -75,18 +74,11 @@ impl OwnerCaller for WireOwnerCaller {
         &mut self,
         module: &str,
         unit_id: &str,
-        project_root: &Path,
         params: Value,
     ) -> Result<OwnerReply, OwnerWireError> {
         block_on_bounded(
             self.deadline,
-            call_owner_wire(
-                &self.connection_file_path,
-                module,
-                unit_id,
-                project_root,
-                params,
-            ),
+            call_owner_wire(&self.connection_file_path, module, unit_id, params),
         )
         .map_err(|elapsed| {
             OwnerWireError::Transport(format!(
@@ -519,13 +511,9 @@ async fn call_owner_wire(
     connection_file_path: &Path,
     module: &str,
     unit_id: &str,
-    project_root: &Path,
     params: Value,
 ) -> Result<OwnerReply, OwnerWireError> {
-    // Engram never resolves a registered project id for its restore binds (the
-    // fleet-wide rule: a producer that cannot answer consistently answers None
-    // consistently), so the constructor's absent id is the honest value.
-    let identity = BindIdentity::new(project_root, "engram-restore-unit", unit_id);
+    let identity = BindIdentity::new("engram-restore-unit", unit_id);
     match call_owner_method(
         connection_file_path,
         module,
@@ -771,18 +759,6 @@ fn execute_with_caller(
         }
     }
     let plan_digest = *request_hasher.finalize().as_bytes();
-    let project_root = match params.get("projectRoot") {
-        None => fleet_root(staging_root)?,
-        Some(value) => match value.as_str().map(PathBuf::from) {
-            Some(root) if root.is_absolute() => root,
-            _ => {
-                return Err((
-                    "invalid_request".into(),
-                    "projectRoot must be an absolute path".into(),
-                ))
-            }
-        },
-    };
 
     let run_id = match params.get("runId").and_then(Value::as_str) {
         Some(value) => id_from_param(Some(value))?,
@@ -946,7 +922,7 @@ fn execute_with_caller(
         if let Some(mode) = params.get("mode") {
             owner_params["mode"] = mode.clone();
         }
-        let reply = caller.call(&participant.module, id, &project_root, owner_params);
+        let reply = caller.call(&participant.module, id, owner_params);
         let outcome = match reply {
             Ok(OwnerReply::Imported) => outcome_imported(&participant.module),
             Ok(OwnerReply::Refused(refusal)) => outcome_refused(&participant.module, refusal),
@@ -993,22 +969,6 @@ fn execute_with_caller(
         &command_id,
         &outcomes,
     ))
-}
-
-/// The project root an owner bind names when the caller gives none: the fleet
-/// data home, the parent of this module's data directory, which `staging_root`
-/// sits directly under. The capture-hold bracket names the same root. The
-/// process's working directory is not an identity: it is wherever the daemon
-/// happened to start the module.
-fn fleet_root(staging_root: &Path) -> Result<PathBuf, (String, String)> {
-    staging_root
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .ok_or((
-            "invalid_request".into(),
-            "projectRoot is required: the staging root has no fleet data home above it".into(),
-        ))
 }
 
 struct TempTreeGuard(PathBuf);
@@ -1174,7 +1134,6 @@ mod tests {
     struct SimOwners {
         responses: BTreeMap<String, VecDeque<SimResponse>>,
         calls: Vec<(String, Value)>,
-        project_roots: Vec<PathBuf>,
         #[cfg(unix)]
         cleanup_obstruction: Option<PathBuf>,
         require_live_source: bool,
@@ -1193,7 +1152,6 @@ mod tests {
             Self {
                 responses: queued,
                 calls: Vec::new(),
-                project_roots: Vec::new(),
                 #[cfg(unix)]
                 cleanup_obstruction: None,
                 require_live_source: true,
@@ -1221,10 +1179,8 @@ mod tests {
             &mut self,
             module: &str,
             _unit_id: &str,
-            project_root: &Path,
             params: Value,
         ) -> Result<OwnerReply, OwnerWireError> {
-            self.project_roots.push(project_root.to_path_buf());
             if self.require_live_source {
                 let source = params["source"].as_str().expect("source path");
                 let source = Path::new(source);
@@ -1459,7 +1415,6 @@ mod tests {
                 &mut self,
                 module: &str,
                 _unit_id: &str,
-                _project_root: &Path,
                 params: Value,
             ) -> Result<OwnerReply, OwnerWireError> {
                 assert_eq!(module, "m");
@@ -2370,7 +2325,6 @@ mod tests {
             let reply = caller.call(
                 "subconscious-broca",
                 "s-1",
-                Path::new("/fleet"),
                 json!({"kind": "session", "id": "s-1"}),
             );
             let _ = sent.send(reply.map_err(|OwnerWireError::Transport(text)| text));
@@ -2423,40 +2377,5 @@ mod tests {
             id_from_param(Some("nightly-restore")).unwrap(),
             id_from_param(Some("nightly-restore")).unwrap()
         );
-    }
-
-    /// Without a projectRoot the owner bind names the fleet data home, never
-    /// the directory the module process happened to start in; a relative
-    /// projectRoot is refused before any run is recorded.
-    #[test]
-    fn an_absent_project_root_names_the_fleet_not_the_process_directory() {
-        let mut owners = SimOwners::with(Vec::<(String, SimResponse)>::new());
-        let (_, staging, store_dir) = run(&params(), &mut owners);
-        let fleet = staging.parent().unwrap().parent().unwrap().to_path_buf();
-        assert!(!owners.project_roots.is_empty());
-        assert!(
-            owners.project_roots.iter().all(|root| *root == fleet),
-            "{:?}",
-            owners.project_roots
-        );
-        let _ = fs::remove_dir_all(store_dir);
-
-        let (store_dir, store) = store();
-        let (entries, source) = fixture();
-        let mut relative = params();
-        relative["projectRoot"] = json!("relative/root");
-        let error = execute_with_caller(
-            &relative,
-            &config(),
-            &entries,
-            &source,
-            &store_dir.join("staging"),
-            &store,
-            &mut SimOwners::with(Vec::<(String, SimResponse)>::new()),
-        )
-        .unwrap_err();
-        assert_eq!(error.0, "invalid_request");
-        drop(store);
-        let _ = fs::remove_dir_all(store_dir);
     }
 }
