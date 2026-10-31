@@ -12212,9 +12212,53 @@ fn import_verified_session_head(
     store
         .put_writer_uploaded_through(session_ref, token.body.last_seq)
         .map_err(store_error)?;
+    let observed_union = store
+        .session_protected_union(session_ref)
+        .map_err(store_error)?;
+    let restore_term = if observed_union
+        .as_ref()
+        .is_some_and(|row| row.token_seq > token.body.token_seq)
+    {
+        Some(
+            store
+                .get_lease_state(session_ref)
+                .map_err(store_error)?
+                .filter(|row| {
+                    row.state == engram_store::LeaseState::TakeoverVerify
+                        && row.acquire_id.is_none()
+                })
+                .and_then(|row| row.classification_term)
+                .ok_or((
+                    "takeover_verification_failed".into(),
+                    "takeover import no longer holds a completed acquisition".into(),
+                ))?,
+        )
+    } else {
+        None
+    };
     let status = target
         .session_status(ks.account_id, session_ref)
         .map_err(cloud_route_error)?;
+    if let Some(term) = restore_term {
+        // A signed old token alone cannot fence a delayed CAS. Re-read the
+        // current head under the acquired successor lease before replacing a
+        // speculative local binding; the store rechecks the local lease too.
+        if status["term"].as_u64() != Some(term)
+            || status["holder"].as_str().and_then(hex_to_16) != Some(ks.device_pseudonym)
+            || !status["expiryDoMs"]
+                .as_u64()
+                .zip(status["nowDoMs"].as_u64())
+                .is_some_and(|(expiry, now)| expiry > now)
+            || status["tokenSeq"].as_u64() != Some(token.body.token_seq)
+            || status["currentObjectId"].as_str().and_then(hex_to_16) != Some(blob.object_id)
+            || status["currentBlobB3"].as_str().and_then(hex_to_32) != Some(blob.wire_b3())
+        {
+            return Err((
+                "takeover_verification_failed".into(),
+                "cloud head or acquired lease changed during takeover import".into(),
+            ));
+        }
+    }
     let mut union = engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
         &token.body,
         None,
@@ -12235,9 +12279,23 @@ fn import_verified_session_head(
     }
     union.sort_unstable();
     union.dedup();
-    store
-        .put_session_protected_union(session_ref, blob.object_id, token.body.token_seq, &union)
-        .map_err(store_error)?;
+    if let Some(term) = restore_term {
+        store
+            .restore_takeover_session_protected_union(
+                observed_union
+                    .as_ref()
+                    .expect("restore requires an observed union"),
+                term,
+                blob.object_id,
+                token.body.token_seq,
+                &union,
+            )
+            .map_err(store_error)?;
+    } else {
+        store
+            .put_session_protected_union(session_ref, blob.object_id, token.body.token_seq, &union)
+            .map_err(store_error)?;
+    }
     confirm_session_coverage(store, session_ref, token.body.last_seq)
         .map_err(|error| ("takeover_verification_failed".into(), error))
 }

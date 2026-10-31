@@ -5596,6 +5596,66 @@ impl EngramStore {
         Ok(())
     }
 
+    /// Replace a speculative publication binding with an authenticated cloud
+    /// head after takeover. The caller must revalidate that head under its
+    /// acquired lease; this transaction fences the local lease and the exact
+    /// union snapshot, without releasing cloud holds or changing recovery data.
+    pub fn restore_takeover_session_protected_union(
+        &self,
+        expected: &SessionProtectedUnionRow,
+        expected_term: u64,
+        token_object_id: [u8; 16],
+        token_seq: u64,
+        roots: &[[u8; 16]],
+    ) -> Result<(), EngramStoreError> {
+        let expected_roots: Vec<u8> = expected.roots.iter().flatten().copied().collect();
+        let mut roots = roots.to_vec();
+        roots.sort_unstable();
+        roots.dedup();
+        let roots_wire: Vec<u8> = roots.iter().flatten().copied().collect();
+        self.with_conn_fenced(|conn| {
+            let acquired: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM lease_state WHERE session_ref=?1
+                 AND state='takeover_verify' AND acquire_id IS NULL AND classification_term=?2)",
+                params![expected.session_ref, sql_u64(expected_term)?],
+                |row| row.get(0),
+            )?;
+            if !acquired {
+                return Err(store_conflict("takeover protected union lease changed or acquisition incomplete"));
+            }
+            let stored = conn.query_row(
+                "SELECT token_object_id,token_seq,roots FROM session_protected_unions WHERE session_ref=?1",
+                params![expected.session_ref],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, u64>(1)?, row.get::<_, Vec<u8>>(2)?)),
+            ).optional()?;
+            if stored != Some((expected.token_object_id.to_vec(), expected.token_seq, expected_roots.clone())) {
+                return Err(store_conflict("takeover protected union snapshot changed"));
+            }
+            let sent: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM writer_fold_state WHERE session_ref=?1
+                 AND pending_fold IS NOT NULL AND cas_sent=1)",
+                params![expected.session_ref],
+                |row| row.get(0),
+            )?;
+            if sent {
+                return Err(store_conflict("takeover protected union has a sent pending fold"));
+            }
+            if expected.token_seq <= token_seq {
+                return Err(store_conflict("takeover protected union is not ahead of cloud head"));
+            }
+            let changed = conn.execute(
+                "UPDATE session_protected_unions SET token_object_id=?2,token_seq=?3,roots=?4
+                 WHERE session_ref=?1 AND token_object_id=?5 AND token_seq=?6 AND roots=?7",
+                params![expected.session_ref, token_object_id, sql_u64(token_seq)?, roots_wire,
+                    expected.token_object_id, sql_u64(expected.token_seq)?, expected_roots],
+            )?;
+            if changed != 1 {
+                return Err(store_conflict("takeover protected union snapshot changed"));
+            }
+            Ok(())
+        })
+    }
+
     pub fn session_protected_union(
         &self,
         session_ref: [u8; 16],
@@ -7778,6 +7838,217 @@ mod tests {
             .put_session_protected_union([1; 16], [2; 16], 1, &[[3; 16]])
             .is_err());
         assert!(s.session_protected_union([1; 16]).unwrap().is_none());
+    }
+
+    fn seed_takeover_protected_union(s: &EngramStore, seq: u64) -> SessionProtectedUnionRow {
+        s.put_lease_state(&LeaseRow {
+            session_ref: [1; 16],
+            state: LeaseState::TakeoverVerify,
+            pub_ok: LeasePubOk::Ok,
+            classification_term: Some(7),
+            classification_token_hash: None,
+            classification_cloud_durable: None,
+            last_token_hash: None,
+            acquire_id: None,
+            ack_through_seq: 0,
+            renewal_deadline_unix_ms: None,
+        })
+        .unwrap();
+        s.put_session_protected_union([1; 16], [2; 16], seq, &[[3; 16]])
+            .unwrap();
+        s.session_protected_union([1; 16]).unwrap().unwrap()
+    }
+
+    fn assert_takeover_protected_union_refused(
+        s: &EngramStore,
+        observed: &SessionProtectedUnionRow,
+        term: u64,
+        cloud_seq: u64,
+        reason: &str,
+    ) {
+        let before = s.session_protected_union(observed.session_ref).unwrap();
+        let error = s
+            .restore_takeover_session_protected_union(
+                observed,
+                term,
+                [4; 16],
+                cloud_seq,
+                &[[5; 16]],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, EngramStoreError::Conflict(conflict) if conflict.reason == reason),
+            "{error:?}"
+        );
+        assert_eq!(
+            s.session_protected_union(observed.session_ref).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn takeover_protected_union_restore_requires_takeover_verify() {
+        for state in [
+            LeaseState::Active,
+            LeaseState::Uncertain,
+            LeaseState::LocalOnly,
+        ] {
+            let (_dir, s) = store();
+            let observed = seed_takeover_protected_union(&s, 9);
+            let mut lease = s.get_lease_state(observed.session_ref).unwrap().unwrap();
+            lease.state = state;
+            s.put_lease_state(&lease).unwrap();
+            assert_takeover_protected_union_refused(
+                &s,
+                &observed,
+                7,
+                8,
+                "takeover protected union lease changed or acquisition incomplete",
+            );
+        }
+    }
+
+    #[test]
+    fn takeover_protected_union_restore_requires_expected_term() {
+        let (_dir, s) = store();
+        let observed = seed_takeover_protected_union(&s, 9);
+        assert_takeover_protected_union_refused(
+            &s,
+            &observed,
+            8,
+            8,
+            "takeover protected union lease changed or acquisition incomplete",
+        );
+    }
+
+    #[test]
+    fn takeover_protected_union_restore_requires_completed_acquisition() {
+        let (_dir, s) = store();
+        let observed = seed_takeover_protected_union(&s, 9);
+        let mut lease = s.get_lease_state(observed.session_ref).unwrap().unwrap();
+        lease.acquire_id = Some([9; 16]);
+        s.put_lease_state(&lease).unwrap();
+        assert_takeover_protected_union_refused(
+            &s,
+            &observed,
+            7,
+            8,
+            "takeover protected union lease changed or acquisition incomplete",
+        );
+    }
+
+    #[test]
+    fn takeover_protected_union_restore_refuses_changed_snapshot() {
+        for column in ["token_object_id", "token_seq", "roots"] {
+            let (_dir, s) = store();
+            let observed = seed_takeover_protected_union(&s, 9);
+            // Simulate a different fenced writer changing each binding field
+            // after the takeover importer read its snapshot.
+            s.inner
+                .with_conn_fenced(|conn| match column {
+                    "token_object_id" => conn.execute(
+                        "UPDATE session_protected_unions SET token_object_id=?1",
+                        params![[6u8; 16]],
+                    ),
+                    "token_seq" => {
+                        conn.execute("UPDATE session_protected_unions SET token_seq=10", [])
+                    }
+                    "roots" => conn.execute(
+                        "UPDATE session_protected_unions SET roots=?1",
+                        params![[6u8; 16]],
+                    ),
+                    _ => unreachable!(),
+                })
+                .unwrap();
+            assert_takeover_protected_union_refused(
+                &s,
+                &observed,
+                7,
+                8,
+                "takeover protected union snapshot changed",
+            );
+        }
+    }
+
+    #[test]
+    fn takeover_protected_union_restore_refuses_sent_pending_fold() {
+        let (_dir, s) = store();
+        let observed = seed_takeover_protected_union(&s, 20);
+        let plan = sample_fold_plan();
+        s.put_writer_fold_plan(observed.session_ref, &plan, &[])
+            .unwrap();
+        s.mark_writer_fold_cas_sent(observed.session_ref, plan.token_header_hash)
+            .unwrap();
+        assert_takeover_protected_union_refused(
+            &s,
+            &observed,
+            7,
+            18,
+            "takeover protected union has a sent pending fold",
+        );
+        assert_eq!(
+            s.pending_writer_fold_plan(observed.session_ref).unwrap(),
+            Some(plan)
+        );
+        assert!(s.writer_fold_cas_sent(observed.session_ref).unwrap());
+    }
+
+    #[test]
+    fn takeover_protected_union_restore_requires_sequence_above_cloud() {
+        for cloud_seq in [9, 10] {
+            let (_dir, s) = store();
+            let observed = seed_takeover_protected_union(&s, 9);
+            assert_takeover_protected_union_refused(
+                &s,
+                &observed,
+                7,
+                cloud_seq,
+                "takeover protected union is not ahead of cloud head",
+            );
+        }
+    }
+
+    #[test]
+    fn takeover_protected_union_restore_accepts_distant_orphan() {
+        let (_dir, s) = store();
+        let observed = seed_takeover_protected_union(&s, 42);
+        assert!(s
+            .pending_writer_fold_plan(observed.session_ref)
+            .unwrap()
+            .is_none());
+        s.restore_takeover_session_protected_union(
+            &observed,
+            7,
+            [4; 16],
+            3,
+            &[[6; 16], [5; 16], [6; 16]],
+        )
+        .unwrap();
+        assert_eq!(
+            s.session_protected_union(observed.session_ref).unwrap(),
+            Some(SessionProtectedUnionRow {
+                session_ref: observed.session_ref,
+                token_object_id: [4; 16],
+                token_seq: 3,
+                roots: vec![[5; 16], [6; 16]],
+            })
+        );
+    }
+
+    #[test]
+    fn takeover_protected_union_restore_preserves_unsent_pending_fold() {
+        let (_dir, s) = store();
+        let observed = seed_takeover_protected_union(&s, 20);
+        let plan = sample_fold_plan();
+        s.put_writer_fold_plan(observed.session_ref, &plan, &[])
+            .unwrap();
+        s.restore_takeover_session_protected_union(&observed, 7, [4; 16], 18, &[[5; 16]])
+            .unwrap();
+        assert_eq!(
+            s.pending_writer_fold_plan(observed.session_ref).unwrap(),
+            Some(plan)
+        );
+        assert!(!s.writer_fold_cas_sent(observed.session_ref).unwrap());
     }
 
     #[test]
