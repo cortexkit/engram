@@ -12240,7 +12240,8 @@ fn import_verified_session_head(
         .session_status(ks.account_id, session_ref)
         .map_err(cloud_route_error)?;
     if let Some(term) = restore_term {
-        // A signed old token alone cannot fence a delayed CAS. Re-read the
+        // A signed old token alone cannot fence a delayed token compare-and-swap
+        // (CAS) request sent under the old lease term. Re-read the
         // current head under the acquired successor lease before replacing a
         // speculative local binding; the store rechecks the local lease too.
         if status["term"].as_u64() != Some(term)

@@ -268,9 +268,11 @@ fn probe(
                 .map(|reference| reference.object_id),
         );
     }
-    // Match takeover import: token tails/commit + token object + archive roots
-    // + folded commit roots. Finalized session indexes protect their slab and
-    // archive children through the account's stored index memberships.
+    // Build the union exactly as the daemon does when it adopts a cloud head
+    // after re-taking a lease (`import_verified_session_head` in main.rs):
+    // token tails and folded commit, the token object, archive roots, and the
+    // folded commit's top-level roots. Finalized session indexes protect their
+    // slab and archive children through the account's stored index memberships.
     let mut union = roots.clone();
     union.push(object_id);
     union.extend(&archives);
