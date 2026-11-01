@@ -40266,6 +40266,91 @@ mod tests {
     }
 
     #[test]
+    fn active_tail_replaces_orphaned_union_and_attests_real_worker() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = *b"tail-orphan!!!!!";
+        let Some((_worker, path, state, target, _params)) = session_fix_worker(id) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        // Keep the small publications on the tail path rather than triggering
+        // the age-based fold, which has a separate confirmation path.
+        store
+            .put_writer_fold_state(&engram_store::WriterFoldState {
+                session_ref: id,
+                barrier_count: 0,
+                tail_bytes: 0,
+                last_fold_unix_ms: session_wall_now_ms(),
+            })
+            .unwrap();
+        door_admit(&state, id, 0, b"aa").unwrap();
+        state.drive_session_writer(&target, &ks, id, false).unwrap();
+        let (_, before) = read_current_session_token(&target, &ks, id)
+            .unwrap()
+            .unwrap();
+        assert!(before.body.folded_commit.is_none());
+        assert!(store.pending_writer_fold_plan(id).unwrap().is_none());
+        assert_eq!(
+            store.get_lease_state(id).unwrap().unwrap().state,
+            engram_store::LeaseState::Active
+        );
+        // Older writers could leave an unaccepted next-token binding behind
+        // after discarding a refused publication's plan.
+        store
+            .put_session_protected_union(id, [0xee; 16], before.body.token_seq + 1, &[[0xee; 16]])
+            .unwrap();
+        door_admit(&state, id, 2, b"bb").unwrap();
+        let outcome = state.drive_session_writer(&target, &ks, id, false);
+        let (blob, confirmed) = read_current_session_token(&target, &ks, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(confirmed.body.token_seq, before.body.token_seq + 1);
+        assert!(confirmed.body.folded_commit.is_none());
+        assert_eq!(confirmed.body.tails.len(), 2);
+        assert!(
+            outcome.is_ok(),
+            "readback-confirmed tail must replace the legacy orphan after CAS: {:?}",
+            outcome.as_ref().err()
+        );
+        assert!(store.pending_writer_fold_plan(id).unwrap().is_none());
+        let union = store.session_protected_union(id).unwrap().unwrap();
+        assert_eq!(union.token_seq, confirmed.body.token_seq);
+        assert_eq!(union.token_object_id, blob.object_id);
+        let mut expected_roots = vec![blob.object_id];
+        expected_roots.extend(confirmed.body.tails.iter().map(|tail| tail.object_id));
+        expected_roots.sort_unstable();
+        assert_eq!(union.roots, expected_roots);
+        let status = target
+            .session_request(
+                ks.account_id,
+                &json!({
+                    "operation": "lease_read", "session_ref": id, "device": ks.device_pseudonym,
+                }),
+            )
+            .unwrap();
+        assert_eq!(status["attestedRoots"], json!(expected_roots));
+        state
+            .attest_reseed_session_index_with_cache(&target, None)
+            .unwrap();
+        assert_eq!(
+            store.get_lease_state(id).unwrap().unwrap().state,
+            engram_store::LeaseState::Active
+        );
+        assert_eq!(
+            door_admit(&state, id, 4, b"cc").unwrap()["durableOffset"],
+            6
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn active_fold_replaces_orphaned_union_and_attests_real_worker() {
         let _kdf_slot = crate::test_support::kdf();
         let _serial = SESSION_FIX_TESTS

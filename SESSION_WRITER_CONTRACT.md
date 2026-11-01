@@ -74,6 +74,12 @@ an orphaned legacy binding at the same or a later sequence. This repair fences
 the exact observed row and completing plan in one store transaction; another
 pending plan or local confirmation watermarks prevent overwriting a live or
 confirmed binding. Ordinary union writes keep their monotonic binding checks.
+The tail/checkpoint publisher uses the same repair after an authenticated
+`lease_read` matches the accepted token's sequence, object id, blob hash and
+header hash. That exact tuple proves acceptance of the candidate bytes and
+signed header, rather than relying on the CAS response alone. Tail repair has
+no completing fold plan and refuses if any fold plan is pending; the same
+snapshot and confirmation-watermark fences protect live and confirmed unions.
 The fold-recovery journal records `root_rebuild_pending` in the same store
 transaction that drops the refused attempt's uncommitted upload and fold
 bindings: a restart resumes the fresh publication rather than the refused plan,

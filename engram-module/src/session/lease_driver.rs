@@ -1065,8 +1065,29 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
         // after the previous one, the retry builds a fresh token at the same
         // sequence; a record saved for the refused token would make that
         // retry look like a conflicting second binding and block it.
+        // The exact readback above proves this token committed just as signed
+        // ancestry does for a fold: it binds the sequence to this object, its
+        // encrypted bytes and its signed header, not merely a successful CAS
+        // response. It can therefore repair an older speculative union, but
+        // only while the store's snapshot, plan and confirmation fences hold.
         self.store
-            .put_session_protected_union(self.session_ref, object_id, seq, &request.protected_union)
+            .session_protected_union(self.session_ref)
+            .and_then(|stored| match stored {
+                Some(stored) if stored.token_seq >= seq && stored.token_object_id != object_id => {
+                    self.store.restore_confirmed_tail_session_protected_union(
+                        &stored,
+                        object_id,
+                        seq,
+                        &request.protected_union,
+                    )
+                }
+                _ => self.store.put_session_protected_union(
+                    self.session_ref,
+                    object_id,
+                    seq,
+                    &request.protected_union,
+                ),
+            })
             .map_err(|error| {
                 UploadError::Rejected(format!(
                     "protected-union intent persistence failed: {error:?}"
