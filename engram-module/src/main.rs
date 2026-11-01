@@ -10024,6 +10024,32 @@ impl EngramState {
         session_ref: [u8; 16],
         store: &engram_store::EngramStore,
     ) -> Result<(), (String, String)> {
+        // A completed acquisition can expire while verification is pending.
+        // Check authority before importing anything, even for an empty session
+        // or a head whose protected union already matches the local binding.
+        {
+            let _lease = session_door::VERIFY_LEASE_LANE
+                .lock()
+                .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target: target.clone(),
+                account_id: ks.account_id,
+                session_ref,
+                holder: ks.device_pseudonym,
+            };
+            let mut driver =
+                session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+                    .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            if !driver
+                .takeover_lease_is_live()
+                .map_err(|error| ("takeover_verification_failed".into(), format!("{error:?}")))?
+            {
+                return Err((
+                    "takeover_verification_failed".into(),
+                    "the acquired lease lapsed before takeover verification".into(),
+                ));
+            }
+        }
         let cache = session_door::read_cache(self, ks, session_ref)?;
         let verified =
             match read_current_session_token_cached(target, ks, session_ref, Some(&cache)) {
@@ -10165,6 +10191,17 @@ impl EngramState {
         };
         let mut driver = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
             .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+        // Import and attestation may take most of a lease's lifetime. Do not
+        // open admission if that term expired while verification was running.
+        if !driver
+            .takeover_lease_is_live()
+            .map_err(|error| ("takeover_verification_failed".into(), format!("{error:?}")))?
+        {
+            return Err((
+                "takeover_verification_failed".into(),
+                "the acquired lease lapsed during takeover verification".into(),
+            ));
+        }
         driver
             .takeover_verified()
             .map_err(|error| ("takeover_verify_failed".into(), format!("{error:?}")))?;
@@ -10441,6 +10478,40 @@ impl EngramState {
             };
             if row.state == engram_store::LeaseState::TakeoverVerify {
                 if row.acquire_id.is_some() {
+                    continue;
+                }
+                let acquisition = (|| {
+                    let _lease = session_door::VERIFY_LEASE_LANE.lock().ok()?;
+                    let transport = session::lease_driver::CloudLeaseTransport {
+                        target: target.clone(),
+                        account_id: ks.account_id,
+                        session_ref: row.session_ref,
+                        holder: ks.device_pseudonym,
+                    };
+                    let mut driver =
+                        session::lease_driver::LeaseDriver::load(store, row.session_ref, transport)
+                            .ok()?;
+                    if !driver.takeover_lease_is_live().ok()? {
+                        if recoveries >= 4
+                            || scheduler
+                                .retry_after
+                                .get(&row.session_ref)
+                                .is_some_and(|deadline| now < *deadline)
+                        {
+                            return None;
+                        }
+                        recoveries += 1;
+                        scheduler.recovery_cursor = Some(row.session_ref);
+                        scheduler
+                            .retry_after
+                            .insert(row.session_ref, now.saturating_add(30_000));
+                        // Verification cannot renew a lapsed acquisition. Use a
+                        // fresh id and term rather than replaying its old grant.
+                        driver.acquire_takeover(false).ok()?;
+                    }
+                    Some(())
+                })();
+                if acquisition.is_none() {
                     continue;
                 }
                 if let Err((code, detail)) =
@@ -40261,6 +40332,162 @@ mod tests {
             "session_history_unrepairable"
         );
         assert_eq!(store.session_wal_watermark(id).unwrap(), 1);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn expired_takeover_verification_reacquires_before_import_real_worker() {
+        use session::lease_driver::{
+            AcquireReply, CloudLeaseTransport, LeaseDriver, LeaseRead, LeaseTransport, RenewReply,
+            TransportError,
+        };
+
+        struct ClockedAcquire<'a> {
+            inner: CloudLeaseTransport,
+            client: &'a engram_worker_harness::WorkerClient,
+            account: [u8; 16],
+            now_ms: u64,
+        }
+        impl LeaseTransport for ClockedAcquire<'_> {
+            fn holder(&self) -> [u8; 16] {
+                self.inner.holder()
+            }
+            fn acquire(
+                &mut self,
+                session_ref: [u8; 16],
+                acquire_id: [u8; 16],
+                force: bool,
+            ) -> Result<AcquireReply, TransportError> {
+                let reply = self
+                    .client
+                    .post_v2_with_header(
+                        self.account,
+                        "session",
+                        &json!({"operation": "lease_acquire", "session_ref": session_ref,
+                            "holder": self.holder(), "acquire_id": acquire_id,
+                            "expires_at": self.now_ms + 60_000, "force": force}),
+                        engram_worker_harness::V2Credential::WorkerToken,
+                        "x-engram-test-now-ms",
+                        &self.now_ms.to_string(),
+                    )
+                    .unwrap();
+                assert_eq!(reply.status, 200, "{}", reply.text());
+                let status = reply.json().unwrap();
+                Ok(AcquireReply {
+                    term: status["term"].as_u64().unwrap(),
+                    expiry_do_ms: status["expiryDoMs"].as_u64().unwrap(),
+                    now_do_ms: status["nowDoMs"].as_u64().unwrap(),
+                })
+            }
+            fn renew(
+                &mut self,
+                session: [u8; 16],
+                term: u64,
+            ) -> Result<RenewReply, TransportError> {
+                self.inner.renew(session, term)
+            }
+            fn release(&mut self, session: [u8; 16], term: u64) -> Result<(), TransportError> {
+                self.inner.release(session, term)
+            }
+            fn signed_read(&mut self, session: [u8; 16]) -> Result<LeaseRead, TransportError> {
+                self.inner.signed_read(session)
+            }
+        }
+
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = *b"expired-verify!!";
+        let Some((worker, path, state, target, _params)) = session_fix_worker(id) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        door_admit(&state, id, 0, b"aa").unwrap();
+        state.drive_session_writer(&target, &ks, id, true).unwrap();
+        let confirmed = store.session_protected_union(id).unwrap().unwrap();
+        // Older writers saved the next token's binding before cloud acceptance.
+        // That speculative row forces takeover to restore the proven head, an
+        // import operation that must remain fenced by a live lease.
+        store
+            .put_session_protected_union(id, [0xee; 16], confirmed.token_seq + 1, &[[0xee; 16]])
+            .unwrap();
+        let orphan = store.session_protected_union(id).unwrap().unwrap();
+        let transport = || CloudLeaseTransport {
+            target: target.clone(),
+            account_id: ks.account_id,
+            session_ref: id,
+            holder: ks.device_pseudonym,
+        };
+        LeaseDriver::load(store, id, transport())
+            .unwrap()
+            .release()
+            .unwrap();
+        let mut client = worker.client_for_account(ks.account_id).unwrap();
+        client
+            .mint_worker_token(
+                ks.account_id,
+                &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+                ks.control_head,
+                ks.account_generation,
+            )
+            .unwrap();
+        // Acquire under the Worker's earlier test clock, then resume under its
+        // real clock after that lease's TTL. No sleeping or local expiry guess
+        // is needed: lease_read itself proves that the acquired term lapsed.
+        let old = LeaseDriver::load(
+            store,
+            id,
+            ClockedAcquire {
+                inner: transport(),
+                client: &client,
+                account: ks.account_id,
+                now_ms: session_wall_now_ms() - 120_000,
+            },
+        )
+        .unwrap()
+        .acquire(false)
+        .unwrap();
+        store
+            .put_lease_loss_cause(id, Some(engram_store::LeaseLossCause::Expired))
+            .unwrap();
+        let row = store.get_lease_state(id).unwrap().unwrap();
+        assert_eq!(row.state, engram_store::LeaseState::TakeoverVerify);
+        assert_eq!(row.classification_term, Some(old.term));
+        assert!(row.acquire_id.is_none());
+        let expired = transport().signed_read(id).unwrap();
+        assert_eq!(expired.term, old.term);
+        assert!(!expired.unexpired);
+        assert!(door_admit(&state, id, 2, b"bb").is_err());
+        let (blob, token) = read_current_session_token(&target, &ks, id)
+            .unwrap()
+            .unwrap();
+        let cache = session_door::read_cache(&state, &ks, id).unwrap();
+        let error = import_verified_session_head(store, &target, &ks, id, &blob, &token, &cache)
+            .unwrap_err();
+        assert_eq!(error.0, "takeover_verification_failed");
+        assert!(error.1.contains("expiryDoMs expected=>nowDoMs"));
+        assert_eq!(store.session_protected_union(id).unwrap(), Some(orphan));
+        assert!(state.complete_takeover_verify(&target, &ks, id).is_err());
+        state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+        let row = store.get_lease_state(id).unwrap().unwrap();
+        assert_eq!(row.state, engram_store::LeaseState::Active);
+        assert_eq!(row.classification_term, Some(old.term + 1));
+        assert!(row.acquire_id.is_none());
+        let read = transport().signed_read(id).unwrap();
+        assert_eq!(read.term, old.term + 1);
+        assert!(read.unexpired);
+        assert!(read.expiry_do_ms > old.expiry_do_ms);
+        assert_eq!(store.session_protected_union(id).unwrap(), Some(confirmed));
+        assert_eq!(store.lease_loss_cause(id).unwrap(), None);
+        assert_eq!(
+            door_admit(&state, id, 2, b"bb").unwrap()["durableOffset"],
+            4
+        );
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }

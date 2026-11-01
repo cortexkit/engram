@@ -244,6 +244,23 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         result
     }
 
+    /// Check the completed acquisition against the server's clock. A lapsed
+    /// lease at this exact term and holder can be reacquired before verification;
+    /// a changed holder or term is not authority to continue the import.
+    pub fn takeover_lease_is_live(&mut self) -> Result<bool, DriverError> {
+        if self.state.lease != LeaseState::TakeoverVerify || self.acquire_id.is_some() {
+            return Err(DriverError::AdmissionRefused);
+        }
+        let read = self
+            .transport
+            .signed_read(self.session_ref)
+            .map_err(DriverError::Transport)?;
+        if read.term != self.state.term || read.holder != self.transport.holder() {
+            return Err(DriverError::AdmissionRefused);
+        }
+        Ok(read.unexpired && read.expiry_do_ms > read.now_do_ms)
+    }
+
     pub fn acquire_takeover(&mut self, force: bool) -> Result<AcquireReply, DriverError> {
         if self.state.lease != LeaseState::TakeoverVerify {
             return Err(DriverError::AdmissionRefused);
@@ -1357,6 +1374,48 @@ mod tests {
         driver.state.lease = LeaseState::Active;
         driver.state.term = term;
         driver.persist().unwrap();
+    }
+
+    #[test]
+    fn takeover_liveness_requires_completed_matching_acquisition_and_server_time() {
+        let mut expired = read_at(7, [1; 16]);
+        expired.unexpired = false;
+        expired.expiry_do_ms = 100;
+        expired.now_do_ms = 100;
+        let mut inconsistent = expired;
+        inconsistent.unexpired = true;
+        for (read, pending, expected) in [
+            (read_at(7, [1; 16]), false, Some(true)),
+            (expired, false, Some(false)),
+            (inconsistent, false, Some(false)),
+            (read_at(8, [1; 16]), false, None),
+            (read_at(7, [2; 16]), false, None),
+            (read_at(7, [1; 16]), true, None),
+        ] {
+            let (_dir, store) = store();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut driver = LeaseDriver::load(
+                &store,
+                [1; 16],
+                release_transport(calls.clone(), [1; 16], [Ok(read)]),
+            )
+            .unwrap();
+            driver.state.lease = LeaseState::TakeoverVerify;
+            driver.state.term = 7;
+            driver.acquire_id = pending.then_some([3; 16]);
+            driver.persist().unwrap();
+            let before = store.get_lease_state([1; 16]).unwrap();
+            assert_eq!(driver.takeover_lease_is_live().ok(), expected);
+            assert_eq!(store.get_lease_state([1; 16]).unwrap(), before);
+            assert_eq!(
+                *calls.lock().unwrap(),
+                if pending {
+                    Vec::<String>::new()
+                } else {
+                    vec!["read".to_string()]
+                }
+            );
+        }
     }
 
     #[test]
