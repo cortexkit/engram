@@ -69,6 +69,11 @@ attestation. Rebuilding a refused fold preserves an older confirmed union. A
 legacy speculative union is cleared only when its token object id and sequence
 match the exact refused pending fold; a different union at that sequence or
 later is refused as `root_rebuild_union_binding_mismatch` and left intact.
+When authenticated ancestry confirms a new fold, its proven union may replace
+an orphaned legacy binding at the same or a later sequence. This repair fences
+the exact observed row and completing plan in one store transaction; another
+pending plan or local confirmation watermarks prevent overwriting a live or
+confirmed binding. Ordinary union writes keep their monotonic binding checks.
 The fold-recovery journal records `root_rebuild_pending` in the same store
 transaction that drops the refused attempt's uncommitted upload and fold
 bindings: a restart resumes the fresh publication rather than the refused plan,

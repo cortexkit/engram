@@ -5656,6 +5656,79 @@ impl EngramStore {
         })
     }
 
+    /// Replace a legacy orphan with the union of a fold whose signed header the
+    /// caller has found in authenticated cloud ancestry. Unlike takeover, that
+    /// proof does not require a newly acquired lease. Fence the exact union and
+    /// completing plan so delayed recovery cannot overwrite another live plan
+    /// or a binding already covered by local confirmation watermarks.
+    pub fn restore_confirmed_fold_session_protected_union(
+        &self,
+        expected: &SessionProtectedUnionRow,
+        completing: &WriterFoldPlan,
+        token_object_id: [u8; 16],
+        roots: &[[u8; 16]],
+    ) -> Result<(), EngramStoreError> {
+        let expected_roots: Vec<u8> = expected.roots.iter().flatten().copied().collect();
+        let mut roots = roots.to_vec();
+        roots.sort_unstable();
+        roots.dedup();
+        let roots_wire: Vec<u8> = roots.iter().flatten().copied().collect();
+        self.with_conn_fenced(|conn| {
+            let stored = conn.query_row(
+                "SELECT token_object_id,token_seq,roots FROM session_protected_unions WHERE session_ref=?1",
+                params![expected.session_ref],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, u64>(1)?, row.get::<_, Vec<u8>>(2)?)),
+            ).optional()?;
+            if stored != Some((expected.token_object_id.to_vec(), expected.token_seq, expected_roots.clone())) {
+                return Err(store_conflict("confirmed fold protected union snapshot changed"));
+            }
+            let pending: Option<(Option<Vec<u8>>, bool)> = conn.query_row(
+                "SELECT pending_fold,cas_sent FROM writer_fold_state WHERE session_ref=?1",
+                params![expected.session_ref],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?;
+            let Some((Some(bytes), sent)) = pending else {
+                return Err(store_conflict("confirmed fold protected union has no completing plan"));
+            };
+            let StoredWriterFold::Plan(plan) = serde_json::from_slice(&bytes)
+                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(e)))?;
+            if plan != *completing {
+                return Err(store_conflict(if sent {
+                    "confirmed fold protected union has another sent pending fold"
+                } else {
+                    "confirmed fold protected union pending plan changed"
+                }));
+            }
+            if !plan.objects.iter().any(|object| object.object_type == 4 && object.object_id == token_object_id) {
+                return Err(store_conflict("confirmed fold protected union token differs from plan"));
+            }
+            if expected.token_seq < plan.token_seq || expected.token_object_id == token_object_id {
+                return Err(store_conflict("confirmed fold protected union is not an orphaned binding"));
+            }
+            let confirmed: u64 = conn.query_row(
+                "SELECT MAX(seq) FROM (
+                   SELECT token_seq AS seq FROM session_roots WHERE session_ref=?1
+                   UNION ALL SELECT completed_token_seq FROM writer_fold_watermarks WHERE session_ref=?1
+                   UNION ALL SELECT 0)",
+                params![expected.session_ref],
+                |row| row.get(0),
+            )?;
+            if confirmed > plan.token_seq || confirmed >= expected.token_seq {
+                return Err(store_conflict("confirmed fold protected union would overwrite confirmed binding"));
+            }
+            let changed = conn.execute(
+                "UPDATE session_protected_unions SET token_object_id=?2,token_seq=?3,roots=?4
+                 WHERE session_ref=?1 AND token_object_id=?5 AND token_seq=?6 AND roots=?7",
+                params![expected.session_ref, token_object_id, sql_u64(plan.token_seq)?, roots_wire,
+                    expected.token_object_id, sql_u64(expected.token_seq)?, expected_roots],
+            )?;
+            if changed != 1 {
+                return Err(store_conflict("confirmed fold protected union snapshot changed"));
+            }
+            Ok(())
+        })
+    }
+
     pub fn session_protected_union(
         &self,
         session_ref: [u8; 16],
@@ -7886,6 +7959,205 @@ mod tests {
         assert_eq!(
             s.session_protected_union(observed.session_ref).unwrap(),
             before
+        );
+    }
+
+    #[test]
+    fn confirmed_fold_union_restore_accepts_same_sequence_and_later_orphans() {
+        for ahead in [0, 8] {
+            let (_dir, store) = store();
+            let session = [0x75; 16];
+            let mut plan = sample_fold_plan();
+            plan.objects[0].object_type = 4;
+            store.put_writer_fold_plan(session, &plan, &[]).unwrap();
+            store
+                .mark_writer_fold_cas_sent(session, plan.token_header_hash)
+                .unwrap();
+            store
+                .put_session_protected_union(
+                    session,
+                    [0x76; 16],
+                    plan.token_seq + ahead,
+                    &[[0x77; 16]],
+                )
+                .unwrap();
+            let observed = store.session_protected_union(session).unwrap().unwrap();
+            store
+                .restore_confirmed_fold_session_protected_union(
+                    &observed,
+                    &plan,
+                    plan.objects[0].object_id,
+                    &[[0x79; 16], [0x78; 16], [0x79; 16]],
+                )
+                .unwrap();
+            assert_eq!(
+                store.session_protected_union(session).unwrap(),
+                Some(SessionProtectedUnionRow {
+                    session_ref: session,
+                    token_object_id: plan.objects[0].object_id,
+                    token_seq: plan.token_seq,
+                    roots: vec![[0x78; 16], [0x79; 16]],
+                })
+            );
+            assert_eq!(store.pending_writer_fold_plan(session).unwrap(), Some(plan));
+            assert!(store.writer_fold_cas_sent(session).unwrap());
+        }
+    }
+
+    #[test]
+    fn confirmed_fold_union_restore_preserves_live_pending_binding() {
+        for sent in [false, true] {
+            let (_dir, store) = store();
+            let session = [0x75; 16];
+            let mut completing = sample_fold_plan();
+            completing.objects[0].object_type = 4;
+            let mut live = completing.clone();
+            live.token_seq += 1;
+            live.token_header_hash = [0x76; 32];
+            live.objects[0].object_id = [0x77; 16];
+            store.put_writer_fold_plan(session, &live, &[]).unwrap();
+            if sent {
+                store
+                    .mark_writer_fold_cas_sent(session, live.token_header_hash)
+                    .unwrap();
+            }
+            store
+                .put_session_protected_union(
+                    session,
+                    live.objects[0].object_id,
+                    live.token_seq,
+                    &[[0x78; 16]],
+                )
+                .unwrap();
+            let observed = store.session_protected_union(session).unwrap().unwrap();
+            let error = store
+                .restore_confirmed_fold_session_protected_union(
+                    &observed,
+                    &completing,
+                    completing.objects[0].object_id,
+                    &[[0x79; 16]],
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains(if sent {
+                "another sent pending fold"
+            } else {
+                "pending plan changed"
+            }));
+            assert_eq!(
+                store.session_protected_union(session).unwrap(),
+                Some(observed)
+            );
+            assert_eq!(store.pending_writer_fold_plan(session).unwrap(), Some(live));
+            assert_eq!(store.writer_fold_cas_sent(session).unwrap(), sent);
+        }
+    }
+
+    #[test]
+    fn confirmed_fold_union_restore_refuses_confirmed_binding_or_regression() {
+        for (root_ahead, completed) in [(0, false), (1, false), (0, true)] {
+            let (_dir, store) = store();
+            let session = [0x75; 16];
+            let mut plan = sample_fold_plan();
+            plan.objects[0].object_type = 4;
+            store.put_writer_fold_plan(session, &plan, &[]).unwrap();
+            store
+                .put_session_protected_union(
+                    session,
+                    [0x76; 16],
+                    plan.token_seq + root_ahead,
+                    &[[0x77; 16]],
+                )
+                .unwrap();
+            if completed {
+                store
+                    .complete_writer_fold_plan(session, plan.token_header_hash)
+                    .unwrap();
+                store.put_writer_fold_plan(session, &plan, &[]).unwrap();
+            } else {
+                store
+                    .put_session_root(&SessionRootRow {
+                        session_ref: session,
+                        token_seq: plan.token_seq + root_ahead,
+                        last_verified_token_hash: [0x78; 32],
+                    })
+                    .unwrap();
+            }
+            let observed = store.session_protected_union(session).unwrap().unwrap();
+            let error = store
+                .restore_confirmed_fold_session_protected_union(
+                    &observed,
+                    &plan,
+                    plan.objects[0].object_id,
+                    &[[0x79; 16]],
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("overwrite confirmed binding"));
+            assert_eq!(
+                store.session_protected_union(session).unwrap(),
+                Some(observed)
+            );
+            assert_eq!(store.pending_writer_fold_plan(session).unwrap(), Some(plan));
+        }
+    }
+
+    #[test]
+    fn confirmed_fold_union_restore_fences_snapshot_and_token_without_weakening_setter() {
+        let (_dir, store) = store();
+        let session = [0x75; 16];
+        let mut plan = sample_fold_plan();
+        plan.objects[0].object_type = 4;
+        store.put_writer_fold_plan(session, &plan, &[]).unwrap();
+        store
+            .put_session_protected_union(session, [0x76; 16], plan.token_seq, &[[0x77; 16]])
+            .unwrap();
+        let observed = store.session_protected_union(session).unwrap().unwrap();
+        for (id, seq) in [
+            (plan.objects[0].object_id, plan.token_seq),
+            ([0x78; 16], plan.token_seq - 1),
+        ] {
+            assert!(store
+                .put_session_protected_union(session, id, seq, &[[0x79; 16]])
+                .is_err());
+            assert_eq!(
+                store.session_protected_union(session).unwrap(),
+                Some(observed.clone())
+            );
+        }
+        let mut stale = observed.clone();
+        stale.roots.push([0x78; 16]);
+        let error = store
+            .restore_confirmed_fold_session_protected_union(
+                &stale,
+                &plan,
+                plan.objects[0].object_id,
+                &[[0x79; 16]],
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("snapshot changed"));
+        let error = store
+            .restore_confirmed_fold_session_protected_union(
+                &observed,
+                &plan,
+                [0x78; 16],
+                &[[0x79; 16]],
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("token differs from plan"));
+        store
+            .discard_writer_fold_plan(session, plan.token_header_hash)
+            .unwrap();
+        let error = store
+            .restore_confirmed_fold_session_protected_union(
+                &observed,
+                &plan,
+                plan.objects[0].object_id,
+                &[[0x79; 16]],
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("no completing plan"));
+        assert_eq!(
+            store.session_protected_union(session).unwrap(),
+            Some(observed)
         );
     }
 

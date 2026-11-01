@@ -13979,14 +13979,30 @@ fn reconcile_pending_fold(
                 &publication.cas_payload,
             )
             .map_err(|error| format!("saved CAS: {error:?}"))?;
-        store
-            .put_session_protected_union(
+        let observed = store
+            .session_protected_union(session_ref)
+            .map_err(|error| error.to_string())?;
+        if let Some(orphan) = observed.as_ref().filter(|row| {
+            row.token_seq >= pending.token_seq && row.token_object_id != request.new_blob.object_id
+        }) {
+            // Older writers could discard a plan without removing its speculative
+            // union. Authenticated ancestry, not that orphan's sequence, decides
+            // which binding won; the store fences the snapshot and completing plan.
+            store.restore_confirmed_fold_session_protected_union(
+                orphan,
+                &pending,
+                request.new_blob.object_id,
+                &request.protected_union,
+            )
+        } else {
+            store.put_session_protected_union(
                 session_ref,
                 request.new_blob.object_id,
                 pending.token_seq,
                 &request.protected_union,
             )
-            .map_err(|error| error.to_string())?;
+        }
+        .map_err(|error| error.to_string())?;
     }
     confirm_session_coverage(store, session_ref, planned.body.last_seq)?;
     store
@@ -40245,6 +40261,71 @@ mod tests {
             "session_history_unrepairable"
         );
         assert_eq!(store.session_wal_watermark(id).unwrap(), 1);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn active_fold_replaces_orphaned_union_and_attests_real_worker() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = *b"active-orphan!!!";
+        let Some((_worker, path, state, target, _params)) = session_fix_worker(id) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        door_admit(&state, id, 0, b"aa").unwrap();
+        state.drive_session_writer(&target, &ks, id, true).unwrap();
+        let (_, before) = read_current_session_token(&target, &ks, id)
+            .unwrap()
+            .unwrap();
+        assert!(store.pending_writer_fold_plan(id).unwrap().is_none());
+        // An older writer could discard its plan after a refused CAS but leave
+        // this next-sequence binding behind while the session became Active.
+        store
+            .put_session_protected_union(id, [0xee; 16], before.body.token_seq + 1, &[[0xee; 16]])
+            .unwrap();
+        assert!(!store.writer_fold_cas_sent(id).unwrap());
+        door_admit(&state, id, 2, b"bb").unwrap();
+        let outcome = state.drive_session_writer(&target, &ks, id, true);
+        let (blob, confirmed) = read_current_session_token(&target, &ks, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(confirmed.body.token_seq, before.body.token_seq + 1);
+        assert!(
+            outcome.is_ok(),
+            "ancestry-confirmed fold must replace the legacy orphan after CAS: {:?}",
+            outcome.as_ref().err()
+        );
+        assert!(store.pending_writer_fold_plan(id).unwrap().is_none());
+        let union = store.session_protected_union(id).unwrap().unwrap();
+        assert_eq!(union.token_seq, confirmed.body.token_seq);
+        assert_eq!(union.token_object_id, blob.object_id);
+        state
+            .attest_reseed_session_index_with_cache(&target, None)
+            .unwrap();
+        let status = target
+            .session_request(
+                ks.account_id,
+                &json!({
+                    "operation": "lease_read", "session_ref": id, "device": ks.device_pseudonym,
+                }),
+            )
+            .unwrap();
+        assert_eq!(status["attestedRoots"], json!(union.roots));
+        assert_eq!(
+            store.get_lease_state(id).unwrap().unwrap().state,
+            engram_store::LeaseState::Active
+        );
+        assert_eq!(
+            door_admit(&state, id, 4, b"cc").unwrap()["durableOffset"],
+            6
+        );
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
