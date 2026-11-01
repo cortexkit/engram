@@ -1539,6 +1539,18 @@ fn index_session_record(
     seq: u64,
     frame: &engram_core::session_index::RecordFrame<'_>,
 ) -> Result<(), rusqlite::Error> {
+    let Some(running) = session_record_running_state(conn, session_ref, seq, frame)? else {
+        return Ok(());
+    };
+    insert_session_record_index(conn, session_ref, seq, frame, &running)
+}
+
+fn session_record_running_state(
+    conn: &rusqlite::Connection,
+    session_ref: [u8; 16],
+    seq: u64,
+    frame: &engram_core::session_index::RecordFrame<'_>,
+) -> rusqlite::Result<Option<engram_core::session_index::RunningSha256>> {
     let floor = retention::floor_state(conn, session_ref, frame.stream)?;
     let floor_offset = floor.as_ref().map_or(0, |(offset, _, _)| *offset);
     let end = frame
@@ -1549,7 +1561,7 @@ fn index_session_record(
         return Err(store_conflict("record_straddles_floor"));
     }
     if floor.is_some() && end <= floor_offset {
-        return Ok(());
+        return Ok(None);
     }
     let previous = if frame.offset == floor_offset && floor.is_some() {
         floor
@@ -1571,8 +1583,8 @@ fn index_session_record(
     };
     let mut running = match previous {
         None if frame.offset == 0 => engram_core::session_index::RunningSha256::new(),
-        None => return Ok(()),
-        Some((end, _, _)) if end != frame.offset => return Ok(()),
+        None => return Ok(None),
+        Some((end, _, _)) if end != frame.offset => return Ok(None),
         Some((end, chaining, tail)) => {
             let chaining: [u8; 32] = chaining
                 .try_into()
@@ -1582,6 +1594,16 @@ fn index_session_record(
         }
     };
     running.update(frame.payload);
+    Ok(Some(running))
+}
+
+fn insert_session_record_index(
+    conn: &rusqlite::Connection,
+    session_ref: [u8; 16],
+    seq: u64,
+    frame: &engram_core::session_index::RecordFrame<'_>,
+    running: &engram_core::session_index::RunningSha256,
+) -> rusqlite::Result<()> {
     let end_offset =
         i64::try_from(running.len()).map_err(|_| index_error("session stream offset overflow"))?;
     conn.execute(
@@ -4994,7 +5016,7 @@ impl EngramStore {
         offsets: &std::collections::BTreeMap<String, u64>,
     ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
-            let mut insert = conn.prepare("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)")?;
+            let mut insert = conn.prepare("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset WHERE end_offset<excluded.end_offset")?;
             for (stream, offset) in offsets {
                 let end = i64::try_from(*offset).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
                 insert.execute(params![session_ref, stream, end])?;

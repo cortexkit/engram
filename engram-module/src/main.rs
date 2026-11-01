@@ -12426,17 +12426,8 @@ fn import_verified_session_head(
             if retention.is_some() {
                 // Compaction may have dropped whole slabs, so the history can
                 // have sequence gaps: import each record at its original seq.
-                // Bytes this store still holds must agree.
-                if seq <= local_end {
-                    if let Some(held) = store
-                        .read_held_session_wal(session_ref, seq)
-                        .map_err(|error| error.to_string())?
-                    {
-                        if held != encoded {
-                            return Err("local session records diverge from cloud".into());
-                        }
-                    }
-                }
+                // The store compares held records and refuses divergent bytes
+                // in the same transaction as any missing record/index writes.
                 return store
                     .import_session_record(session_ref, seq, &encoded)
                     .map_err(|error| error.to_string());
@@ -37642,6 +37633,130 @@ mod tests {
                 );
                 set_lease(to, LeaseState::Active);
                 imported
+            }
+
+            // Triggers observe writes made by the store's own connection, not
+            // just changes in final row counts (a delete/reinsert keeps those).
+            fn watch_takeover_writes(f: &Fixture) -> rusqlite::Connection {
+                let db = rusqlite::Connection::open(f.path.join("store.db")).unwrap();
+                db.execute_batch(
+                    "CREATE TABLE takeover_writes(kind TEXT, seq INTEGER, bytes INTEGER);
+                     CREATE TRIGGER takeover_wal_insert AFTER INSERT ON session_wal_records
+                     BEGIN INSERT INTO takeover_writes VALUES('wal',NEW.seq,length(NEW.bytes)); END;
+                     CREATE TRIGGER takeover_wal_update AFTER UPDATE ON session_wal_records
+                     BEGIN INSERT INTO takeover_writes VALUES('wal',NEW.seq,length(NEW.bytes)); END;
+                     CREATE TRIGGER takeover_index_insert AFTER INSERT ON session_record_index
+                     BEGIN INSERT INTO takeover_writes VALUES('index',NEW.seq,32+length(NEW.sha_tail)); END;
+                     CREATE TRIGGER takeover_index_delete AFTER DELETE ON session_record_index
+                     BEGIN INSERT INTO takeover_writes VALUES('index',OLD.seq,32+length(OLD.sha_tail)); END;
+                     CREATE TRIGGER takeover_offset_insert AFTER INSERT ON session_stream_offsets
+                     BEGIN INSERT INTO takeover_writes VALUES('offset',0,0); END;
+                     CREATE TRIGGER takeover_offset_update AFTER UPDATE ON session_stream_offsets
+                     BEGIN INSERT INTO takeover_writes VALUES('offset',0,0); END;",
+                )
+                .unwrap();
+                db
+            }
+
+            fn check_takeover_import_writes(held: usize) {
+                let _kdf_slot = crate::test_support::kdf();
+                let cloud = Fixture::new();
+                plane3(&cloud);
+                small_folds();
+                history(&cloud, 0, 6);
+                cloud.append(&payload(6));
+                cloud.drive(false).unwrap();
+                assert!(!token(&cloud).body.tails.is_empty());
+                assert!(closed_slabs(&cloud) > 0);
+
+                let local = Fixture::new();
+                for at in 0..held {
+                    local.append(&payload(at));
+                }
+                local
+                    .store()
+                    .put_writer_uploaded_through(SESSION, held as u64)
+                    .unwrap();
+                let db = watch_takeover_writes(&local);
+                takeover(&cloud, &local).unwrap();
+                let counts: Vec<(String, u64, u64)> = db
+                    .prepare("SELECT kind,count(*),sum(bytes) FROM takeover_writes GROUP BY kind ORDER BY kind")
+                    .unwrap()
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                eprintln!("takeover held={held}/7 writes (kind, rows, bytes): {counts:?}");
+                let missing = (7 - held) as u64;
+                let count = |kind: &str| {
+                    counts
+                        .iter()
+                        .find(|row| row.0 == kind)
+                        .map_or(0, |row| row.1)
+                };
+                assert_eq!(count("wal"), missing, "only missing WAL rows are written");
+                assert_eq!(count("index"), missing, "held index rows are not rewritten");
+                assert!(
+                    count("offset") <= missing + 1,
+                    "at most one confirmed-snapshot refresh plus missing record advances"
+                );
+                let written_seqs: Vec<u64> = db
+                    .prepare("SELECT seq FROM takeover_writes WHERE kind='wal' ORDER BY seq")
+                    .unwrap()
+                    .query_map([], |row| row.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                assert_eq!(written_seqs, ((held as u64 + 1)..=7).collect::<Vec<_>>());
+                let records = session::records::decode(
+                    &local.store().read_session_wal(SESSION, 1, 7).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(records.len(), 7);
+                assert_eq!(
+                    records
+                        .into_iter()
+                        .flat_map(|r| r.bytes)
+                        .collect::<Vec<_>>(),
+                    prefix(7)
+                );
+                assert_eq!(
+                    local.store().writer_uploaded_through(SESSION).unwrap(),
+                    Some(7)
+                );
+                assert_eq!(
+                    local.store().session_stream_offsets(SESSION).unwrap()[STREAM],
+                    (7 * RECORD) as u64
+                );
+            }
+
+            #[test]
+            fn retention_takeover_import_held_history_does_not_rewrite_records() {
+                check_takeover_import_writes(7);
+            }
+
+            #[test]
+            fn retention_takeover_import_prefix_writes_only_missing_suffix() {
+                check_takeover_import_writes(3);
+            }
+
+            #[test]
+            fn retention_takeover_import_refuses_different_held_bytes() {
+                let _kdf_slot = crate::test_support::kdf();
+                let cloud = Fixture::new();
+                plane3(&cloud);
+                history(&cloud, 0, 2);
+                let local = Fixture::new();
+                local.append(&payload(0));
+                local.append(&[99; RECORD]);
+                let error = takeover(&cloud, &local).unwrap_err();
+                assert_eq!(error.0, "takeover_verification_failed");
+                assert!(error.1.contains("import WAL bytes conflict"), "{error:?}");
+                let records = session::records::decode(
+                    &local.store().read_session_wal(SESSION, 1, 2).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(records[1].bytes, vec![99; RECORD]);
             }
 
             #[test]
