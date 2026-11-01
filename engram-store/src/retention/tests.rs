@@ -601,6 +601,88 @@ fn signed_floor_overrides_stale_prefix_rows_including_an_exact_floor_row() {
 }
 
 #[test]
+fn import_identical_records_changes_nothing_and_repairs_only_missing_rows() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let bytes = frame(STREAM, 0, b"abc");
+    s.import_session_record(SESSION, 5, &bytes).unwrap();
+    let changes = || {
+        s.inner
+            .with_conn(|conn| {
+                conn.query_row("SELECT total_changes()", [], |row| row.get::<_, u64>(0))
+            })
+            .unwrap()
+    };
+    let before = changes();
+    s.import_session_record(SESSION, 5, &bytes).unwrap();
+    assert_eq!(changes() - before, 0);
+
+    // Fold pruning keeps the digest but removes the payload. An equal digest
+    // must not prevent restoring the missing WAL row.
+    s.inner
+        .with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=5",
+                params![SESSION],
+            )
+        })
+        .unwrap();
+    let before = changes();
+    s.import_session_record(SESSION, 5, &bytes).unwrap();
+    assert_eq!(changes() - before, 1, "restore only the missing payload");
+    assert_eq!(
+        s.read_held_session_wal(SESSION, 5).unwrap(),
+        Some(bytes.clone())
+    );
+
+    // Stores predating the index still need a byte comparison and index repair.
+    s.inner
+        .with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM session_record_index WHERE session_ref=?1 AND seq=5",
+                params![SESSION],
+            )
+        })
+        .unwrap();
+    let before = changes();
+    assert_code(
+        s.import_session_record(SESSION, 5, &frame(STREAM, 0, b"xyz")),
+        "import WAL bytes conflict",
+    );
+    assert_eq!(changes() - before, 0);
+    s.import_session_record(SESSION, 5, &bytes).unwrap();
+    assert_eq!(changes() - before, 1, "restore only the missing index");
+}
+
+#[test]
+fn import_repairs_a_held_index_chained_from_a_stale_prefix() {
+    let f = Fixture::new();
+    let s = &f.store;
+    s.import_session_record(SESSION, 1, &frame(STREAM, 0, &[b'x'; 200]))
+        .unwrap();
+    let suffix = frame(STREAM, 200, b"suffix");
+    s.import_session_record(SESSION, 9, &suffix).unwrap();
+    mirror(
+        s,
+        &SessionConfirmedState {
+            last_seq: 9,
+            streams: vec![stream(STREAM, &[b'a'; 200], 206)],
+            reservations: vec![],
+        },
+    );
+    s.import_session_record(SESSION, 9, &suffix).unwrap();
+    let mut verified = vec![b'a'; 200];
+    verified.extend_from_slice(b"suffix");
+    assert_eq!(
+        s.session_stream_digest(SESSION, STREAM, 206)
+            .unwrap()
+            .unwrap()
+            .digest,
+        running(&verified).finish()
+    );
+}
+
+#[test]
 fn import_keeps_visited_sequences_and_indexes_in_the_same_transaction() {
     let f = Fixture::new();
     let s = &f.store;

@@ -537,15 +537,40 @@ impl EngramStore {
             .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
         self.with_conn_fenced(|conn| {
             if seq==0 { return Err(store_conflict("invalid_import_sequence")); }
-            let held: Option<Vec<u8>> = conn.query_row("SELECT bytes FROM session_wal_records WHERE session_ref=?1 AND seq=?2",params![session,sql_u64(seq)?],|r|r.get(0)).optional()?;
-            if held.as_deref().is_some_and(|v|v!=bytes) { return Err(store_conflict("import WAL bytes conflict")); }
-            conn.execute("INSERT OR IGNORE INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",params![session,sql_u64(seq)?,bytes])?;
-            // Rebuild even an existing index row: a returning holder may have
-            // chained it from a stale prefix instead of the signed floor.
-            conn.execute("DELETE FROM session_record_index WHERE session_ref=?1 AND seq=?2",params![session,sql_u64(seq)?])?;
-            index_session_record(conn,session,seq,&frame)?;
+            let running = session_record_running_state(conn, session, seq, &frame)?;
+            // The index and WAL are committed together. Matching the frame's
+            // boundaries and running SHA state proves equality without loading
+            // the held payload. Recompute from the signed floor or preceding
+            // imported row so a stale local prefix still gets repaired.
+            let indexed_matches = match &running {
+                Some(running) => conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_record_index i
+                     WHERE i.session_ref=?1 AND i.seq=?2 AND i.stream=?3
+                     AND i.start_offset=?4 AND i.end_offset=?5
+                     AND i.sha_chaining=?6 AND i.sha_tail=?7)",
+                    params![session,sql_u64(seq)?,frame.stream,sql_u64(frame.offset)?,sql_u64(running.len())?,running.chaining_value(),running.tail()],
+                    |r| r.get::<_, bool>(0),
+                )?,
+                None => false,
+            };
+            let held_len: Option<i64> = conn.query_row("SELECT length(bytes) FROM session_wal_records WHERE session_ref=?1 AND seq=?2",params![session,sql_u64(seq)?],|r|r.get(0)).optional()?;
+            if held_len.is_some() && (!indexed_matches || held_len != Some(sql_u64(bytes.len())?)) {
+                let held: Option<Vec<u8>> = conn.query_row("SELECT bytes FROM session_wal_records WHERE session_ref=?1 AND seq=?2",params![session,sql_u64(seq)?],|r|r.get(0)).optional()?;
+                if held.as_deref().is_some_and(|v|v!=bytes) { return Err(store_conflict("import WAL bytes conflict")); }
+            }
+            if held_len.is_none() {
+                conn.execute("INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",params![session,sql_u64(seq)?,bytes])?;
+            }
+            if !indexed_matches {
+                // Unindexed legacy bytes and stale SHA state cannot use the
+                // digest fast path. Restore their index from the verified chain.
+                conn.execute("DELETE FROM session_record_index WHERE session_ref=?1 AND seq=?2",params![session,sql_u64(seq)?])?;
+                if let Some(running) = &running {
+                    insert_session_record_index(conn,session,seq,&frame,running)?;
+                }
+            }
             let end = frame.offset.checked_add(frame.payload.len() as u64).ok_or_else(||index_error("session stream offset overflow"))?;
-            conn.execute("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)",params![session,frame.stream,sql_u64(end)?])?;
+            conn.execute("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset WHERE end_offset<excluded.end_offset",params![session,frame.stream,sql_u64(end)?])?;
             Ok(())
         })
     }
