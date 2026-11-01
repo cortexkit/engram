@@ -23,6 +23,12 @@ use tokio_util::bytes::Bytes;
 const MIN_CLOUD_PLANE_VERSION: u64 = 2;
 const CLOUD_REQUEST_TIMEOUT_MS: u64 = 120_000;
 
+#[cfg(test)]
+thread_local! {
+    // Local Worker tests send this clock through x-engram-test-now-ms.
+    pub(crate) static SESSION_TEST_NOW_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// Mirrors the Worker's `MAX_EDGE_UPLOAD_MS` admission window. Checking this
 /// locally before every object attempt prevents a retry from spending its
 /// entire timeout on a receipt the edge is already required to refuse.
@@ -1965,15 +1971,20 @@ impl CloudTarget {
         let wire = serde_json::to_vec(body).map_err(|error| CloudError::Http(error.to_string()))?;
         let bearer = self.bearer()?;
         let timeout = timeout()?;
-        let reply = exchange(
-            self.client()
-                .post(format!("{}/a/{}/session", self.base_url, hex(&account_id)))
-                .timeout(timeout)
-                .bearer_auth(bearer)
-                .header("content-type", "application/json")
-                .header("x-engram-device-pseudonym", hex(&pseudonym))
-                .body(wire),
-        )?;
+        let request = self
+            .client()
+            .post(format!("{}/a/{}/session", self.base_url, hex(&account_id)))
+            .timeout(timeout)
+            .bearer_auth(bearer)
+            .header("content-type", "application/json")
+            .header("x-engram-device-pseudonym", hex(&pseudonym))
+            .body(wire);
+        #[cfg(test)]
+        let request = SESSION_TEST_NOW_MS.with(|clock| match clock.get() {
+            Some(now) => request.header("x-engram-test-now-ms", now.to_string()),
+            None => request,
+        });
+        let reply = exchange(request)?;
         if reply.status != 200 {
             return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
         }

@@ -10051,6 +10051,7 @@ impl EngramState {
             }
         }
         let cache = session_door::read_cache(self, ks, session_ref)?;
+        let mut expected_head = None;
         let verified =
             match read_current_session_token_cached(target, ks, session_ref, Some(&cache)) {
                 // An empty session has no existing cloud token or records to verify.
@@ -10094,15 +10095,39 @@ impl EngramState {
                                 "signed head header disagrees with token body".into(),
                             ));
                         }
+                        #[cfg(test)]
+                        TAKEOVER_VERIFY_BEFORE_IMPORT.with(|hook| {
+                            if let Some(hook) = hook.borrow_mut().as_mut() {
+                                hook();
+                            }
+                        });
+                        let identity = (token.body.token_seq, blob.object_id, blob.wire_b3());
+                        let mut fence = TakeoverImportFence::new(
+                            store,
+                            target,
+                            ks,
+                            session_ref,
+                            Some(identity),
+                        );
                         import_verified_session_head(
                             store,
                             target,
                             ks,
                             session_ref,
-                            &blob,
-                            &token,
+                            (&blob, &token),
                             &cache,
+                            &mut |force| {
+                                fence.check(force)?;
+                                #[cfg(test)]
+                                TAKEOVER_VERIFY_WRITE_AUTHORITY.with(|hook| {
+                                    if let Some(hook) = hook.borrow_mut().as_mut() {
+                                        hook();
+                                    }
+                                });
+                                Ok(force.then(|| fence.status.clone().unwrap()))
+                            },
                         )?;
+                        expected_head = Some(identity);
                         true
                     } else {
                         false
@@ -10147,6 +10172,8 @@ impl EngramState {
             "cloud_state_invalid".into(),
             "account state omitted quota_bytes".into(),
         ))?;
+        let mut fence = TakeoverImportFence::new(store, target, ks, session_ref, expected_head);
+        fence.check(true)?;
         {
             let _lease = session_door::VERIFY_LEASE_LANE
                 .lock()
@@ -10180,6 +10207,16 @@ impl EngramState {
         cache
             .clear()
             .map_err(|error| ("takeover_verification_failed".into(), error))?;
+        // Attestation also reads cloud history and can outlive a grant. Reuse
+        // the verified head, but re-fence it under fresh authority before
+        // opening admission; reacquisition must not restart the history walk.
+        #[cfg(test)]
+        TAKEOVER_VERIFY_BEFORE_ACTIVATE.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+        fence.check(true)?;
         let _lease = session_door::VERIFY_LEASE_LANE
             .lock()
             .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
@@ -12185,20 +12222,153 @@ fn session_archive_ids(status: &serde_json::Value) -> Result<Vec<[u8; 16]>, Stri
         .collect()
 }
 
-/// Takeover import of an authenticated cloud head into the local store, run
-/// while the lease is in `TakeoverVerify`. For an ESC2 head the signed
-/// confirmed state (stream floors, ends, reservations) is saved first as the
-/// local mirror and floor rows, then every visited record is imported at its
-/// original cloud sequence; an ESC1 head keeps the dense append import.
+#[cfg(test)]
+thread_local! {
+    static TAKEOVER_VERIFY_BEFORE_IMPORT: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    static TAKEOVER_VERIFY_BEFORE_RECORD: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    static TAKEOVER_VERIFY_BEFORE_ACTIVATE: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    static TAKEOVER_VERIFY_WRITE_AUTHORITY: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Cloud objects are immutable, so history reads need no live lease. Fence
+/// only local import writes, renewing near expiry or reacquiring a lapsed
+/// grant, then compare the head under that term before using verified bytes.
+struct TakeoverImportFence<'a> {
+    store: &'a engram_store::EngramStore,
+    target: &'a cloud::CloudTarget,
+    ks: &'a keystore::Keystore,
+    session_ref: [u8; 16],
+    head: Option<(u64, [u8; 16], [u8; 32])>,
+    checked: Option<(u64, std::time::Instant, u64)>,
+    status: Option<serde_json::Value>,
+}
+
+fn takeover_import_now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = cloud::SESSION_TEST_NOW_MS.with(|clock| clock.get()) {
+        return now;
+    }
+    session_wall_now_ms()
+}
+
+impl<'a> TakeoverImportFence<'a> {
+    fn new(
+        store: &'a engram_store::EngramStore,
+        target: &'a cloud::CloudTarget,
+        ks: &'a keystore::Keystore,
+        session_ref: [u8; 16],
+        head: Option<(u64, [u8; 16], [u8; 32])>,
+    ) -> Self {
+        Self {
+            store,
+            target,
+            ks,
+            session_ref,
+            head,
+            checked: None,
+            status: None,
+        }
+    }
+
+    fn check(&mut self, force: bool) -> Result<(), (String, String)> {
+        let row = self
+            .store
+            .get_lease_state(self.session_ref)
+            .map_err(store_error)?;
+        if !force
+            && self.checked.is_some_and(|(term, deadline, wall_deadline)| {
+                std::time::Instant::now() < deadline
+                    && takeover_import_now_ms() < wall_deadline
+                    && row.as_ref().is_some_and(|row| {
+                        row.state == engram_store::LeaseState::TakeoverVerify
+                            && row.acquire_id.is_none()
+                            && row.classification_term == Some(term)
+                    })
+            })
+        {
+            return Ok(());
+        }
+        let _lease = session_door::VERIFY_LEASE_LANE
+            .lock()
+            .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+        let transport = session::lease_driver::CloudLeaseTransport {
+            target: self.target.clone(),
+            account_id: self.ks.account_id,
+            session_ref: self.session_ref,
+            holder: self.ks.device_pseudonym,
+        };
+        let mut driver =
+            session::lease_driver::LeaseDriver::load(self.store, self.session_ref, transport)
+                .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+        // Include request time in the local validity bound. Check both elapsed
+        // and wall time: on platforms where Instant pauses during sleep, wall
+        // time still forces a signed read before any more import writes.
+        let started = std::time::Instant::now();
+        let wall = takeover_import_now_ms();
+        let term = driver
+            .refresh_takeover_lease()
+            .map_err(|error| ("takeover_verification_failed".into(), format!("{error:?}")))?;
+        let status = self
+            .target
+            .session_status(self.ks.account_id, self.session_ref)
+            .map_err(cloud_route_error)?;
+        let changes =
+            takeover_import_fence_changes(&status, term, self.ks.device_pseudonym, self.head);
+        if !changes.is_empty() {
+            return Err((
+                "takeover_verification_failed".into(),
+                format!(
+                    "cloud head or acquired lease changed during takeover import: {}",
+                    changes.join("; ")
+                ),
+            ));
+        }
+        // Refresh at most every five seconds while importing locally, leaving
+        // a generous expiry margin. No lease lane is held during history reads.
+        let remaining = status["expiryDoMs"]
+            .as_u64()
+            .unwrap()
+            .saturating_sub(status["nowDoMs"].as_u64().unwrap())
+            .saturating_sub(5_000);
+        let duration = std::time::Duration::from_millis(remaining);
+        let deadline = started + duration;
+        let wall_deadline = wall.saturating_add(remaining);
+        if remaining == 0
+            || std::time::Instant::now() >= deadline
+            || takeover_import_now_ms() >= wall_deadline
+        {
+            return Err((
+                "takeover_verification_failed".into(),
+                "takeover authority read exhausted its expiry margin".into(),
+            ));
+        }
+        self.checked = Some((
+            term,
+            deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(5)),
+            wall_deadline.min(takeover_import_now_ms().saturating_add(5_000)),
+        ));
+        self.status = Some(status);
+        Ok(())
+    }
+}
+
+/// Import immutable authenticated records, fencing every local write batch.
+/// Retention-aware session commits (ESC2) retain original sequences and signed
+/// stream floors, including gaps left by compaction. Older commits (ESC1)
+/// append only contiguous records beyond the already-uploaded sequence floor.
 fn import_verified_session_head(
     store: &engram_store::EngramStore,
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
     session_ref: [u8; 16],
-    blob: &engram_core::cloud::token::TokenBlob,
-    token: &engram_core::cloud::token::SignedToken,
+    head: (
+        &engram_core::cloud::token::TokenBlob,
+        &engram_core::cloud::token::SignedToken,
+    ),
     cache: &session::read_cache::ReadCache,
+    before_write: &mut impl FnMut(bool) -> Result<Option<serde_json::Value>, (String, String)>,
 ) -> Result<(), (String, String)> {
+    let (blob, token) = head;
     let local_end = store
         .session_wal_watermark(session_ref)
         .map_err(store_error)?;
@@ -12227,6 +12397,7 @@ fn import_verified_session_head(
         }
         None => None,
     };
+    before_write(true)?;
     if let Some(state) = &retention {
         store
             .put_takeover_confirmed_state(
@@ -12237,6 +12408,13 @@ fn import_verified_session_head(
     }
     let offsets =
         session::state::visit_records(target, ks, &token.body, Some(cache), |seq, record| {
+            #[cfg(test)]
+            TAKEOVER_VERIFY_BEFORE_RECORD.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
+            before_write(false).map_err(|(_, detail)| detail)?;
             if store
                 .get_lease_state(session_ref)
                 .map_err(|error| error.to_string())?
@@ -12282,12 +12460,36 @@ fn import_verified_session_head(
             Ok(())
         })
         .map_err(|error| ("takeover_verification_failed".into(), error))?;
+    before_write(true)?;
     store
         .import_session_stream_offsets(session_ref, &offsets)
         .map_err(store_error)?;
     store
         .put_writer_uploaded_through(session_ref, token.body.last_seq)
         .map_err(store_error)?;
+    let mut union = engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
+        &token.body,
+        None,
+    )
+    .map_err(|error| ("takeover_verification_failed".into(), format!("{error:?}")))?;
+    union.push(blob.object_id);
+    if let Some(reference) = &token.body.folded_commit {
+        union.extend(
+            session::state::fold_refs_cached(target, ks, reference, cache)
+                .map_err(|error| ("takeover_verification_failed".into(), error))?
+                .iter()
+                .map(|reference| reference.object_id),
+        );
+    }
+    // Resolve every cloud reference before fencing the final binding. If a
+    // history read outlived the lease, the fence reuses those verified objects
+    // after checking the unchanged head under the new term.
+    let status = match before_write(true)? {
+        Some(status) => status,
+        None => target
+            .session_status(ks.account_id, session_ref)
+            .map_err(cloud_route_error)?,
+    };
     let observed_union = store
         .session_protected_union(session_ref)
         .map_err(store_error)?;
@@ -12312,9 +12514,6 @@ fn import_verified_session_head(
     } else {
         None
     };
-    let status = target
-        .session_status(ks.account_id, session_ref)
-        .map_err(cloud_route_error)?;
     if let Some(term) = restore_term {
         // A signed old token alone cannot fence a delayed token compare-and-swap
         // (CAS) request sent under the old lease term. Re-read the
@@ -12338,24 +12537,10 @@ fn import_verified_session_head(
             ));
         }
     }
-    let mut union = engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
-        &token.body,
-        None,
-    )
-    .map_err(|error| ("takeover_verification_failed".into(), format!("{error:?}")))?;
-    union.push(blob.object_id);
     union.extend(
         session_archive_ids(&status)
             .map_err(|error| ("takeover_verification_failed".into(), error))?,
     );
-    if let Some(reference) = &token.body.folded_commit {
-        union.extend(
-            session::state::fold_refs_cached(target, ks, reference, cache)
-                .map_err(|error| ("takeover_verification_failed".into(), error))?
-                .iter()
-                .map(|reference| reference.object_id),
-        );
-    }
     union.sort_unstable();
     union.dedup();
     if let Some(term) = restore_term {
@@ -12387,6 +12572,16 @@ fn takeover_import_status_changes(
     object_id: [u8; 16],
     blob_b3: [u8; 32],
 ) -> Vec<String> {
+    takeover_import_fence_changes(status, term, holder, Some((token_seq, object_id, blob_b3)))
+}
+
+fn takeover_import_fence_changes(
+    status: &serde_json::Value,
+    term: u64,
+    holder: [u8; 16],
+    head: Option<(u64, [u8; 16], [u8; 32])>,
+) -> Vec<String> {
+    let token_seq = head.map_or(0, |(seq, _, _)| seq);
     let mut changes = Vec::new();
     for (field, expected, agrees) in [
         ("term", json!(term), status["term"].as_u64() == Some(term)),
@@ -12402,13 +12597,21 @@ fn takeover_import_status_changes(
         ),
         (
             "currentObjectId",
-            json!(hex16(&object_id)),
-            status["currentObjectId"].as_str().and_then(hex_to_16) == Some(object_id),
+            head.map(|(_, id, _)| json!(hex16(&id)))
+                .unwrap_or(serde_json::Value::Null),
+            head.map_or_else(
+                || status["currentObjectId"].is_null(),
+                |(_, id, _)| status["currentObjectId"].as_str().and_then(hex_to_16) == Some(id),
+            ),
         ),
         (
             "currentBlobB3",
-            json!(hex32(&blob_b3)),
-            status["currentBlobB3"].as_str().and_then(hex_to_32) == Some(blob_b3),
+            head.map(|(_, _, hash)| json!(hex32(&hash)))
+                .unwrap_or(serde_json::Value::Null),
+            head.map_or_else(
+                || status["currentBlobB3"].is_null(),
+                |(_, _, hash)| status["currentBlobB3"].as_str().and_then(hex_to_32) == Some(hash),
+            ),
         ),
     ] {
         if !agrees {
@@ -37433,9 +37636,9 @@ mod tests {
                     &cloud.server.target,
                     &to.ks,
                     SESSION,
-                    &blob,
-                    &token,
+                    (&blob, &token),
                     &cache,
+                    &mut |_| Ok(None),
                 );
                 set_lease(to, LeaseState::Active);
                 imported
@@ -40467,8 +40670,16 @@ mod tests {
             .unwrap()
             .unwrap();
         let cache = session_door::read_cache(&state, &ks, id).unwrap();
-        let error = import_verified_session_head(store, &target, &ks, id, &blob, &token, &cache)
-            .unwrap_err();
+        let error = import_verified_session_head(
+            store,
+            &target,
+            &ks,
+            id,
+            (&blob, &token),
+            &cache,
+            &mut |_| Ok(None),
+        )
+        .unwrap_err();
         assert_eq!(error.0, "takeover_verification_failed");
         assert!(error.1.contains("expiryDoMs expected=>nowDoMs"));
         assert_eq!(store.session_protected_union(id).unwrap(), Some(orphan));
@@ -40490,6 +40701,285 @@ mod tests {
         );
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn long_takeover_verification_reacquires_without_reverifying_real_worker() {
+        use session::lease_driver::{CloudLeaseTransport, LeaseDriver, LeaseTransport};
+        struct ResetClock;
+        impl Drop for ResetClock {
+            fn drop(&mut self) {
+                cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(None));
+                TAKEOVER_VERIFY_BEFORE_IMPORT.with(|hook| hook.borrow_mut().take());
+                TAKEOVER_VERIFY_BEFORE_RECORD.with(|hook| hook.borrow_mut().take());
+                TAKEOVER_VERIFY_BEFORE_ACTIVATE.with(|hook| hook.borrow_mut().take());
+                TAKEOVER_VERIFY_WRITE_AUTHORITY.with(|hook| hook.borrow_mut().take());
+            }
+        }
+        let _reset = ResetClock;
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = *b"long-verify!!!!!";
+        let Some((_worker, path, state, target, _params)) = session_fix_worker(id) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        door_admit(&state, id, 0, b"aa").unwrap();
+        door_admit(&state, id, 2, b"bb").unwrap();
+        state.drive_session_writer(&target, &ks, id, true).unwrap();
+        let confirmed = store.session_protected_union(id).unwrap().unwrap();
+        let proxy =
+            engram_worker_harness::proxy::RecordingProxy::start(target.base_url.clone()).unwrap();
+        let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+        target.ensure_worker_token(&ks).unwrap();
+        store
+            .put_session_protected_union(id, [0xee; 16], confirmed.token_seq + 1, &[[0xee; 16]])
+            .unwrap();
+        let transport = || CloudLeaseTransport {
+            target: target.clone(),
+            account_id: ks.account_id,
+            session_ref: id,
+            holder: ks.device_pseudonym,
+        };
+        LeaseDriver::load(store, id, transport())
+            .unwrap()
+            .release()
+            .unwrap();
+        let now = session_wall_now_ms();
+        cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(Some(now)));
+        let old = LeaseDriver::load(store, id, transport())
+            .unwrap()
+            .acquire(false)
+            .unwrap();
+        let elapsed = engram_core::cloud::session_lease::LEASE_TTL_MS * 6;
+        proxy.take_requests();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = calls.clone();
+        TAKEOVER_VERIFY_BEFORE_IMPORT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert_eq!(observed.get(), 0, "verification must not restart");
+                observed.set(observed.get() + 1);
+                cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(Some(now + elapsed)));
+            }));
+        });
+        let records = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = records.clone();
+        TAKEOVER_VERIFY_BEFORE_RECORD.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                observed.set(observed.get() + 1);
+                if observed.get() == 2 {
+                    cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(Some(now + elapsed * 2)));
+                }
+            }));
+        });
+        TAKEOVER_VERIFY_BEFORE_ACTIVATE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(Some(now + elapsed * 3)));
+            }));
+        });
+        let audit_store = store.enrollment_scope().unwrap();
+        let audit_target = target.clone();
+        let account = ks.account_id;
+        let holder = ks.device_pseudonym;
+        let checks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = checks.clone();
+        TAKEOVER_VERIFY_WRITE_AUTHORITY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let status = audit_target.session_status(account, id).unwrap();
+                assert!(
+                    status["expiryDoMs"].as_u64().unwrap() > status["nowDoMs"].as_u64().unwrap(),
+                    "import write under lapsed lease: {status}"
+                );
+                assert_eq!(status["holder"], hex16(&holder));
+                assert_eq!(
+                    status["term"].as_u64(),
+                    audit_store
+                        .get_lease_state(id)
+                        .unwrap()
+                        .unwrap()
+                        .classification_term
+                );
+                observed.set(observed.get() + 1);
+            }));
+        });
+        let started = std::time::Instant::now();
+        state.complete_takeover_verify(&target, &ks, id).unwrap();
+        let requests = proxy.take_requests();
+        let object_gets = requests
+            .iter()
+            .filter(|r| r.method == "GET" && r.path.starts_with("/o/"))
+            .count();
+        let token_path = format!("/o/{}", hex16(&confirmed.token_object_id));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method == "GET" && r.path == token_path)
+                .count(),
+            1
+        );
+        let acquisitions: Vec<_> = requests
+            .iter()
+            .filter_map(|r| r.json_body.as_ref())
+            .filter(|b| b["operation"] == "lease_acquire")
+            .collect();
+        assert_eq!(acquisitions.len(), 3);
+        assert!(acquisitions.iter().all(|b| b["force"] == false));
+        eprintln!(
+            "long takeover: clock_advance_ms={} wall_ms={} object_gets={object_gets} verification_walks={} records={} authority_checks={} acquisitions={}",
+            elapsed * 3, started.elapsed().as_millis(), calls.get(), records.get(), checks.get(), acquisitions.len()
+        );
+        let row = store.get_lease_state(id).unwrap().unwrap();
+        assert_eq!(row.state, engram_store::LeaseState::Active);
+        assert_eq!(row.classification_term, Some(old.term + 3));
+        assert_eq!(
+            calls.get(),
+            1,
+            "verified history must not be replayed after reacquisition"
+        );
+        let read = transport().signed_read(id).unwrap();
+        assert_eq!(read.term, old.term + 3);
+        assert!(read.unexpired);
+        assert!(read.expiry_do_ms > now + elapsed * 3);
+        assert!(records.get() >= 2);
+        assert!(checks.get() >= records.get() + 3);
+        assert_eq!(store.session_protected_union(id).unwrap(), Some(confirmed));
+        assert_eq!(
+            door_admit(&state, id, 4, b"cc").unwrap()["durableOffset"],
+            6
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn long_takeover_verification_refuses_another_holders_cas_real_worker() {
+        use session::lease_driver::{CloudLeaseTransport, LeaseDriver};
+        struct ResetClock;
+        impl Drop for ResetClock {
+            fn drop(&mut self) {
+                cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(None));
+                TAKEOVER_VERIFY_BEFORE_IMPORT.with(|hook| hook.borrow_mut().take());
+            }
+        }
+        let _reset = ResetClock;
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = *b"moved-verify!!!!";
+        let Some((worker, path, state, target, params)) = session_fix_worker(id) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        let first_ks = state.enrollment().unwrap();
+        door_admit(&state, id, 0, b"aa").unwrap();
+        state
+            .drive_session_writer(&target, &first_ks, id, true)
+            .unwrap();
+        let other_ks = fold_scale_worker::second_device(&worker, &state);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        let confirmed = store.session_protected_union(id).unwrap().unwrap();
+        store
+            .put_session_protected_union(id, [0xee; 16], confirmed.token_seq + 1, &[[0xee; 16]])
+            .unwrap();
+        let orphan = store.session_protected_union(id).unwrap();
+        let floor = store.writer_uploaded_through(id).unwrap();
+        let watermark = store.session_wal_watermark(id).unwrap();
+        let transport = || CloudLeaseTransport {
+            target: target.clone(),
+            account_id: ks.account_id,
+            session_ref: id,
+            holder: ks.device_pseudonym,
+        };
+        LeaseDriver::load(store, id, transport())
+            .unwrap()
+            .release()
+            .unwrap();
+        let now = session_wall_now_ms();
+        cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(Some(now)));
+        let old = LeaseDriver::load(store, id, transport())
+            .unwrap()
+            .acquire(false)
+            .unwrap();
+        let (other_path, other) = ceremony_test_state();
+        other
+            .keystore
+            .as_ref()
+            .unwrap()
+            .store_recovered(&other_ks)
+            .unwrap();
+        other.session_register(&params).unwrap();
+        let other_target =
+            cloud::CloudTarget::new(target.base_url.clone(), target.jwt.clone(), None);
+        other_target.ensure_worker_token(&other_ks).unwrap();
+        let moved = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = moved.clone();
+        let mut peer = Some((other, other_ks, other_target));
+        let future = now + engram_core::cloud::session_lease::LEASE_TTL_MS * 6;
+        TAKEOVER_VERIFY_BEFORE_IMPORT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(Some(future)));
+                let (other, other_ks, other_target) =
+                    peer.take().expect("only one verification walk");
+                // The peer runs on its own thread so its real takeover does not
+                // inherit the paused verifier's thread-local injection hook.
+                std::thread::spawn(move || {
+                    cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(Some(future)));
+                    let transport = CloudLeaseTransport {
+                        target: other_target.clone(),
+                        account_id: other_ks.account_id,
+                        session_ref: id,
+                        holder: other_ks.device_pseudonym,
+                    };
+                    let acquired = LeaseDriver::load(other.store.as_ref().unwrap(), id, transport)
+                        .unwrap()
+                        .acquire(false)
+                        .unwrap();
+                    assert_eq!(acquired.term, old.term + 1);
+                    other
+                        .complete_takeover_verify(&other_target, &other_ks, id)
+                        .unwrap();
+                    door_admit(&other, id, 2, b"bb").unwrap();
+                    other
+                        .drive_session_writer(&other_target, &other_ks, id, true)
+                        .unwrap();
+                    let status = other_target
+                        .session_status(other_ks.account_id, id)
+                        .unwrap();
+                    assert_eq!(status["tokenSeq"].as_u64(), Some(confirmed.token_seq + 1));
+                    assert_eq!(status["holder"], hex16(&other_ks.device_pseudonym));
+                    drop(other);
+                })
+                .join()
+                .unwrap();
+                observed.set(true);
+            }));
+        });
+        let error = state
+            .complete_takeover_verify(&target, &ks, id)
+            .unwrap_err();
+        assert_eq!(error.0, "takeover_verification_failed");
+        assert!(
+            moved.get(),
+            "the other holder must commit its CAS before import resumes"
+        );
+        assert_eq!(store.session_protected_union(id).unwrap(), orphan);
+        assert_eq!(store.writer_uploaded_through(id).unwrap(), floor);
+        assert_eq!(store.session_wal_watermark(id).unwrap(), watermark);
+        let row = store.get_lease_state(id).unwrap().unwrap();
+        assert_eq!(row.state, engram_store::LeaseState::TakeoverVerify);
+        assert_eq!(row.classification_term, Some(old.term));
+        assert!(door_admit(&state, id, 2, b"cc").is_err());
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(other_path).unwrap();
     }
 
     #[test]
@@ -42261,7 +42751,7 @@ mod tests {
             plan
         }
 
-        fn second_device(
+        pub(super) fn second_device(
             worker: &engram_worker_harness::WorkerHarness,
             state: &EngramState,
         ) -> keystore::Keystore {

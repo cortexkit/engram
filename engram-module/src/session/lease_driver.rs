@@ -248,6 +248,11 @@ impl<T: LeaseTransport> LeaseDriver<T> {
     /// lease at this exact term and holder can be reacquired before verification;
     /// a changed holder or term is not authority to continue the import.
     pub fn takeover_lease_is_live(&mut self) -> Result<bool, DriverError> {
+        let read = self.read_takeover_lease()?;
+        Ok(read.unexpired && read.expiry_do_ms > read.now_do_ms)
+    }
+
+    fn read_takeover_lease(&mut self) -> Result<LeaseRead, DriverError> {
         if self.state.lease != LeaseState::TakeoverVerify || self.acquire_id.is_some() {
             return Err(DriverError::AdmissionRefused);
         }
@@ -258,7 +263,48 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         if read.term != self.state.term || read.holder != self.transport.holder() {
             return Err(DriverError::AdmissionRefused);
         }
-        Ok(read.unexpired && read.expiry_do_ms > read.now_do_ms)
+        Ok(read)
+    }
+
+    /// Read-only verification can outlive the acquisition. Refresh authority
+    /// only when verified data is about to be imported, keeping TakeoverVerify
+    /// closed to admission. A lapsed grant needs a fresh non-forced acquisition,
+    /// not renewal; the caller must recheck the head under the returned term.
+    pub fn refresh_takeover_lease(&mut self) -> Result<u64, DriverError> {
+        let read = self.read_takeover_lease()?;
+        if !read.unexpired || read.expiry_do_ms <= read.now_do_ms {
+            return self.acquire_takeover(false).map(|reply| reply.term);
+        }
+        if read.expiry_do_ms - read.now_do_ms <= LEASE_TTL_MS / 2 {
+            let renewed = self.transport.renew(self.session_ref, self.state.term);
+            let (expiry, now) = match renewed {
+                Ok(reply)
+                    if reply.term == self.state.term
+                        && reply.same_holder
+                        && reply.unexpired
+                        && reply.expiry_do_ms > reply.now_do_ms =>
+                {
+                    (reply.expiry_do_ms, reply.now_do_ms)
+                }
+                Ok(_) => return Err(DriverError::AdmissionRefused),
+                Err(error) => {
+                    // A lost reply may have renewed successfully, or the old
+                    // grant may have expired in transit. Signed readback tells
+                    // those cases apart without renewing an expired lease.
+                    let read = self.read_takeover_lease()?;
+                    if !read.unexpired || read.expiry_do_ms <= read.now_do_ms {
+                        return self.acquire_takeover(false).map(|reply| reply.term);
+                    }
+                    if read.expiry_do_ms <= read.now_do_ms.saturating_add(LEASE_TTL_MS / 2) {
+                        return Err(DriverError::Transport(error));
+                    }
+                    (read.expiry_do_ms, read.now_do_ms)
+                }
+            };
+            self.observe_expiry(expiry, now, wall_now_ms());
+            self.persist()?;
+        }
+        Ok(self.state.term)
     }
 
     pub fn acquire_takeover(&mut self, force: bool) -> Result<AcquireReply, DriverError> {
@@ -1415,6 +1461,92 @@ mod tests {
                     vec!["read".to_string()]
                 }
             );
+        }
+    }
+
+    #[test]
+    fn takeover_refresh_renews_live_grants_and_reacquires_only_after_expiry() {
+        for (expired, lost_reply) in [(false, false), (true, false), (false, true)] {
+            let (_dir, store) = store();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut read = read_at(7, [1; 16]);
+            read.expiry_do_ms = 10_000;
+            read.now_do_ms = if expired { 10_000 } else { 1_000 };
+            read.unexpired = !expired;
+            let mut transport = release_transport(calls.clone(), [1; 16], [Ok(read)]);
+            transport.acquire_results.push(Ok(AcquireReply {
+                term: 8,
+                expiry_do_ms: 70_000,
+                now_do_ms: 10_000,
+            }));
+            transport.renew_results.push_back(if lost_reply {
+                let mut lapsed = read;
+                lapsed.now_do_ms = 10_000;
+                lapsed.unexpired = false;
+                transport.read_results.push_back(Ok(lapsed));
+                Err(TransportError::Timeout)
+            } else {
+                Ok(RenewReply {
+                    term: 7,
+                    same_holder: true,
+                    unexpired: true,
+                    expiry_do_ms: 61_000,
+                    now_do_ms: 1_000,
+                })
+            });
+            let mut driver = LeaseDriver::load(&store, [1; 16], transport).unwrap();
+            driver.state.lease = LeaseState::TakeoverVerify;
+            driver.state.term = 7;
+            driver.persist().unwrap();
+            let term = driver.refresh_takeover_lease().unwrap();
+            assert_eq!(term, if expired || lost_reply { 8 } else { 7 });
+            assert_eq!(driver.state.lease, LeaseState::TakeoverVerify);
+            assert!(driver.acquire_id.is_none());
+            assert_eq!(
+                store
+                    .get_lease_state([1; 16])
+                    .unwrap()
+                    .unwrap()
+                    .classification_term,
+                Some(term)
+            );
+            assert_eq!(
+                *calls.lock().unwrap(),
+                if expired {
+                    vec!["read", "network"]
+                } else if lost_reply {
+                    vec!["read", "renew", "read", "network"]
+                } else {
+                    vec!["read", "renew"]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn takeover_refresh_refuses_changed_authority_even_after_expiry() {
+        for (term, holder) in [(8, [1; 16]), (7, [2; 16])] {
+            let (_dir, store) = store();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut read = read_at(term, holder);
+            read.unexpired = false;
+            read.expiry_do_ms = 0;
+            let mut driver = LeaseDriver::load(
+                &store,
+                [1; 16],
+                release_transport(calls.clone(), [1; 16], [Ok(read)]),
+            )
+            .unwrap();
+            driver.state.lease = LeaseState::TakeoverVerify;
+            driver.state.term = 7;
+            driver.persist().unwrap();
+            let before = store.get_lease_state([1; 16]).unwrap();
+            assert!(matches!(
+                driver.refresh_takeover_lease(),
+                Err(DriverError::AdmissionRefused)
+            ));
+            assert_eq!(store.get_lease_state([1; 16]).unwrap(), before);
+            assert_eq!(*calls.lock().unwrap(), vec!["read"]);
         }
     }
 
