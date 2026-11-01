@@ -10,6 +10,7 @@
 !/.cortexkit/release-notes/
 !/.cortexkit/skills/
 !/.cortexkit/rules/
+!/.cortexkit/WORKER.md
 .DS_Store
 staging/
 
