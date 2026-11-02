@@ -11,7 +11,11 @@ Run only what proves your change, and keep it to minutes:
   path, for example
   `cargo test -p engram-module --bin ck-engram -- session::lease_driver::tests`.
 - For a bug fix, one test that fails without the fix. Show it failing once, then
-  passing.
+  passing. To show it failing, make the change locally and push it, or apply it
+  to a scratch copy under `$TMPDIR` inside the job. Never edit, restore or
+  check out a tracked file inside a build-server job: Linux jobs can't write
+  tracked files, so the edit fails and the test would run against the fix and
+  read as a false red-first proof.
 - If a test you didn't touch fails, rerun that one test by name on the base
   commit. Never rerun a whole suite to compare.
 
@@ -31,6 +35,10 @@ the filter is too broad. Narrow it rather than waiting on it, and don't loop
   job, not once per test process.
 - Keep the normal build directory. Don't set your own `CARGO_TARGET_DIR`, which
   forces a cold build every run.
+- In build-server jobs, run cargo with `--locked` and formatting as
+  `cargo fmt --check`. A job must not rewrite any tracked file. To regenerate a
+  tracked fixture or vector remotely, name it in `return_paths`, or regenerate
+  it locally.
 
 ## Writing the change
 
