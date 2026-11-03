@@ -210,6 +210,11 @@ generation has finished reading its source. A missing source still follows the
 normal carry-forward and skip-report behavior. This field is capture timing,
 not a cross-entry restore transaction.
 
+Within each capture pass, a module's entries are captured serially in the order
+of its catalog's `entries` array, never reordered by entry id. One entry's source
+walk finishes before the next starts. The current directory-name order across
+modules is not part of this promise.
+
 **Publish** (`cloud.rs::publish`, `rows_sql.rs::process_publish`). Every request
 is `POST /a/:id/publish` with a worker token and a JSON `PublishEnvelope` that
 carries the expected control head. A mismatch refuses with

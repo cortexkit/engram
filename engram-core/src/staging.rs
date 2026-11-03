@@ -500,6 +500,10 @@ pub enum CapturePass {
 /// The fleet's capture-pass order. Promise: an after_databases filetree
 /// entry's capture starts after every WholeDb and PageDb entry of the
 /// generation has finished reading its source.
+/// Within each pass, a module's entries are captured serially in its catalog's
+/// `entries` array order, never reordered by entry id: one entry's source walk
+/// finishes before the next starts. The current directory-name order across
+/// modules is not part of this promise.
 pub const FLEET_CAPTURE_PASSES: [CapturePass; 4] = [
     CapturePass::Unbudgeted,
     CapturePass::FiletreeOnly,
@@ -1295,6 +1299,8 @@ impl Staging<'_> {
             Self::record_excluded_skips(plan, roots, &mut journal)?;
         }
 
+        // Filtering preserves catalog declaration order. Keep each source walk
+        // synchronous so it finishes before the next entry in this pass starts.
         for entry in plan.include.iter().filter(|entry| pass.walks(entry)) {
             // A quiesce-required entry is read only inside an owner-granted
             // hold: taken here, immediately before the walk, and released after
@@ -5190,6 +5196,131 @@ mod capture_hold_tests {
             "walk must run while the hold is granted; captured: {:?}",
             items.iter().map(|i| i.path.clone()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn filetrees_capture_serially_in_catalog_order_within_each_pass() {
+        use std::time::Instant;
+
+        struct Walk {
+            entry_id: String,
+            started: Instant,
+            finished: Option<Instant>,
+        }
+
+        struct ObservedHold {
+            source: PathBuf,
+            walks: Vec<Walk>,
+        }
+
+        impl CaptureHold for ObservedHold {
+            fn hold(
+                &mut self,
+                _: &str,
+                entry_id: &str,
+                _: &str,
+                _: std::time::Duration,
+            ) -> HoldOutcome {
+                let path = entry_id.strip_prefix("owner/").unwrap();
+                fs::write(self.source.join(path).join("held.marker"), entry_id).unwrap();
+                self.walks.push(Walk {
+                    entry_id: entry_id.to_owned(),
+                    started: Instant::now(),
+                    finished: None,
+                });
+                HoldOutcome::Held {
+                    hold_id: entry_id.to_owned(),
+                }
+            }
+
+            fn release(&mut self, _: &str, hold_id: &str) {
+                let path = hold_id.strip_prefix("owner/").unwrap();
+                fs::remove_file(self.source.join(path).join("held.marker")).unwrap();
+                let walk = self
+                    .walks
+                    .iter_mut()
+                    .find(|walk| walk.entry_id == hold_id)
+                    .unwrap();
+                walk.finished = Some(Instant::now());
+            }
+        }
+
+        // Hold/release bracket the real source walk. Each marker exists only
+        // inside that bracket, so its captured digest also proves the source
+        // was read between the recorded start and finish, not just queued.
+        let source = tempdir("entry-order-src");
+        let stage = tempdir("entry-order-stage");
+        for path in ["z-tree", "a-tree", "z-late", "a-late"] {
+            fs::create_dir_all(source.join(path)).unwrap();
+        }
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"owner","entries":[
+                {"entry_id":"owner/z-tree","class":"portable","mechanism":"filetree","path":"z-tree","writer_interaction":"quiesce-required"},
+                {"entry_id":"owner/z-late","class":"portable","mechanism":"filetree","path":"z-late","writer_interaction":"quiesce-required","capture":"after_databases"},
+                {"entry_id":"owner/a-tree","class":"portable","mechanism":"filetree","path":"a-tree","writer_interaction":"quiesce-required"},
+                {"entry_id":"owner/a-late","class":"portable","mechanism":"filetree","path":"a-late","writer_interaction":"quiesce-required","capture":"after_databases"}
+            ]}"#,
+        )
+        .unwrap();
+        let mut hold = ObservedHold {
+            source: source.clone(),
+            walks: Vec::new(),
+        };
+        let mut next_id = 0u8;
+        let mut mint = || {
+            next_id += 1;
+            [next_id; 16]
+        };
+        for (pass, expected) in [
+            (CapturePass::FiletreeOnly, ["owner/z-tree", "owner/a-tree"]),
+            (
+                CapturePass::AfterDatabasesFiletreeOnly,
+                ["owner/z-late", "owner/a-late"],
+            ),
+        ] {
+            hold.walks.clear();
+            let journal = staging(&stage)
+                .capture_pass_uncommitted(
+                    &plan,
+                    CaptureRoots::data(&source),
+                    &mut mint,
+                    None,
+                    CaptureHoldContext {
+                        hold: &mut hold,
+                        capture_id: "entry-order",
+                    },
+                    &mut NoPublishedHead,
+                    pass,
+                )
+                .unwrap();
+            assert_eq!(
+                hold.walks
+                    .iter()
+                    .map(|walk| walk.entry_id.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{pass:?} must preserve catalog order, not entry-id sort order"
+            );
+            for walk in &hold.walks {
+                assert!(walk.started <= walk.finished.expect("the source walk finished"));
+            }
+            assert!(
+                hold.walks[0].finished.unwrap() <= hold.walks[1].started,
+                "{pass:?}: the previous source walk must finish before the next starts"
+            );
+            assert_eq!(journal.entries.len(), 2);
+            for entry_id in expected {
+                let items = &journal.entries[entry_id];
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].path, "held.marker");
+                assert_eq!(
+                    items[0].digest,
+                    *blake3::hash(entry_id.as_bytes()).as_bytes()
+                );
+            }
+        }
+        fs::remove_dir_all(source).unwrap();
+        fs::remove_dir_all(stage).unwrap();
     }
 
     #[test]
