@@ -6,7 +6,19 @@ checker="$PWD/scripts/check-train-preconditions.sh"
 original="$PWD/.github/workflows/ci.yml"
 tmpdir="$(mktemp -d)"
 workflow="$tmpdir/ci.yml"
-trap 'rm -rf "$tmpdir"' EXIT
+# Under bash 3.2 with -e, -u and an EXIT trap, an unbound name exits 0, so a
+# self-test that died early would read as passed. Only a run that reaches the
+# end sets finished; any other exit status 0 becomes 1.
+finished=
+finish() {
+  local status=$?
+  rm -rf "$tmpdir"
+  if [[ $status -eq 0 && -z "${finished:-}" ]]; then
+    status=1
+  fi
+  exit "$status"
+}
+trap finish EXIT
 
 fail() {
   printf 'selftest FAILED: %s\n' "$1" >&2
@@ -133,3 +145,4 @@ assert_refused m5 ""
 reset_fixture
 
 printf 'selftest: control=ok m1=refused m2=refused m3=refused m4=refused m5=refused\n'
+finished=1

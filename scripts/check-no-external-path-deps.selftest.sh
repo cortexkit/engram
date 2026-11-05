@@ -3,7 +3,19 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 checker="$script_dir/check-no-external-path-deps.sh"
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+# Under bash 3.2 with -e, -u and an EXIT trap, an unbound name exits 0, so a
+# self-test that died early would read as passed. Only a run that reaches the
+# end sets finished; any other exit status 0 becomes 1.
+finished=
+finish() {
+  local status=$?
+  rm -rf "$tmp"
+  if [[ $status -eq 0 && -z "${finished:-}" ]]; then
+    status=1
+  fi
+  exit "$status"
+}
+trap finish EXIT
 workspace="$tmp/workspace"
 outside="$tmp/outside-crate"
 mkdir -p "$workspace/first/src" "$workspace/second/src" "$outside/src"
@@ -92,3 +104,4 @@ second = { path = "../second" }
 EOF
 expect_pass inside-path-dependency
 echo "all external path dependency self-tests passed"
+finished=1

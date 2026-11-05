@@ -7,7 +7,19 @@ tmpdir="$(mktemp -d)"
 stub_dir="$tmpdir/bin"
 npx_log="$tmpdir/npx.log"
 mkdir -p "$stub_dir"
-trap 'rm -rf "$tmpdir"' EXIT
+# Under bash 3.2 with -e, -u and an EXIT trap, an unbound name exits 0, so a
+# self-test that died early would read as passed. Only a run that reaches the
+# end sets finished; any other exit status 0 becomes 1.
+finished=
+finish() {
+  local status=$?
+  rm -rf "$tmpdir"
+  if [[ $status -eq 0 && -z "${finished:-}" ]]; then
+    status=1
+  fi
+  exit "$status"
+}
+trap finish EXIT
 
 fail() {
   printf 'deploy-worker selftest FAILED: %s\n' "$1" >&2
@@ -229,3 +241,4 @@ fi
 assert_contains 'local-gate' "$gate_output" \
   'gate: local gate attested for 0123456789abcdef0123456789abcdef01234567'
 printf 'selftest: local-gate=deployed-without-ci\n'
+finished=1
