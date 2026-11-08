@@ -98,6 +98,28 @@ fn backed_up(age: u64) -> HealthSnapshot {
     }
 }
 
+#[test]
+fn repo_over_backup_limit_health_sentence_and_metrics() {
+    let mut budget = repo_budget::RepoBudget::default();
+    let id = repos::entry_id(
+        std::path::Path::new("/projects/broca"),
+        ".cortexkit/internal-docs",
+    );
+    budget.skipped.insert(id, (73_253, true));
+    let mut snap = backed_up(60);
+    snap.repo_limit_skips = budget.skips(&Default::default(), 65_484);
+    assert_eq!(summary(&snap), "Repo folder broca/.cortexkit/internal-docs wasn't backed up: it needs 73,253 objects, over the backup limit of 65,484.");
+    let state = EngramState::default();
+    state.record_capture_failure_gate_evaluation(false);
+    *state.health_cache.write().unwrap() = snap;
+    let (health, detail, metrics) = state.health_report();
+    assert_eq!(health, HealthStatus::Degraded);
+    assert!(!detail.contains("repo_over_backup_limit"));
+    assert_eq!(metrics["repoBackupSkips"][0]["projectedObjects"], 73_253);
+    assert_eq!(metrics["repoBackupSkips"][0]["limit"], 65_484);
+    assert_eq!(metrics["repoBackupSkips"][0]["carried"], false);
+}
+
 fn absent_source(ever_captured: bool) -> AbsentPortableSourceMetric {
     AbsentPortableSourceMetric {
         entry_id: "alpha/data".into(),
