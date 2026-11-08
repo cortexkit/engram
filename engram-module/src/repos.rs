@@ -102,6 +102,7 @@ pub struct Discovery {
 
 fn skip(skips: &mut Vec<GenerationCaptureSkip>, id: &str, cause: Cause, reason: impl Into<String>) {
     skips.push(GenerationCaptureSkip {
+        repo_limit: None,
         entry_id: id.into(),
         cause,
         reason: reason.into(),

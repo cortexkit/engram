@@ -1810,6 +1810,7 @@ pub enum GenerationCaptureSkipCause {
     RepoInvalidInclude,
     RepoUntrackedInclude,
     ManifestUploadLimit,
+    RepoOverBackupLimit,
     ExcludedRootSymlink,
     ExcludedPathAbsent,
     NonRegularFilesystemEntry,
@@ -1852,6 +1853,7 @@ impl GenerationCaptureSkipCause {
             Self::RepoInvalidInclude => "repo_invalid_include",
             Self::RepoUntrackedInclude => "repo_untracked_include",
             Self::ManifestUploadLimit => "manifest_upload_limit",
+            Self::RepoOverBackupLimit => "repo_over_backup_limit",
             Self::ExcludedRootSymlink => "excluded_root_symlink",
             Self::ExcludedPathAbsent => "excluded_path_absent",
             Self::NonRegularFilesystemEntry => "non_regular_filesystem_entry",
@@ -1877,6 +1879,19 @@ pub struct GenerationCaptureSkip {
     pub entry_id: String,
     pub cause: GenerationCaptureSkipCause,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_limit: Option<RepoBackupLimitSkip>,
+}
+
+/// Object-cap measurements for a repo path omitted from a capture.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoBackupLimitSkip {
+    pub checkout_path: String,
+    pub included_path: String,
+    pub projected_objects: u64,
+    pub limit: u64,
+    pub carried: bool,
 }
 
 /// Fresh capture accounting for an entry.
@@ -8980,18 +8995,33 @@ mod tests {
         let expected = vec![
             GenerationCaptureSkip {
                 entry_id: "alpha/export".into(),
+                repo_limit: None,
                 cause: GenerationCaptureSkipCause::UnimplementedMechanism,
                 reason: "owner-export capture is unimplemented".into(),
             },
             GenerationCaptureSkip {
                 entry_id: "alpha/local".into(),
+                repo_limit: None,
                 cause: GenerationCaptureSkipCause::ExcludedRootSymlink,
                 reason: "device-local root was a symlink".into(),
             },
             GenerationCaptureSkip {
                 entry_id: "alpha/tree".into(),
+                repo_limit: None,
                 cause: GenerationCaptureSkipCause::NonRegularFilesystemEntry,
                 reason: "events.fifo has no restorable file content".into(),
+            },
+            GenerationCaptureSkip {
+                entry_id: "repo/aa/tree/bb".into(),
+                cause: GenerationCaptureSkipCause::RepoOverBackupLimit,
+                reason: "Repo folder checkout/docs wasn't backed up".into(),
+                repo_limit: Some(RepoBackupLimitSkip {
+                    checkout_path: "/projects/checkout".into(),
+                    included_path: "docs".into(),
+                    projected_objects: 73_253,
+                    limit: 65_484,
+                    carried: true,
+                }),
             },
         ];
         let skipped = store

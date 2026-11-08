@@ -32,6 +32,7 @@ mod keystore;
 mod operator_confirm;
 mod private_data;
 mod reply;
+mod repo_budget;
 mod repos;
 mod restore_unit;
 mod session;
@@ -1541,6 +1542,7 @@ struct HealthSnapshot {
     /// their last good copy stands in, so new writes are not backed up. Any
     /// entry degrades health.
     refused_exclusions: Vec<(String, String)>,
+    repo_limit_skips: Vec<engram_store::GenerationCaptureSkip>,
 }
 
 #[derive(Clone)]
@@ -1926,6 +1928,9 @@ fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
     }
     if !snap.refused_exclusions.is_empty() {
         conditions.push("Table exclusions were refused".into());
+    }
+    for skip in &snap.repo_limit_skips {
+        conditions.push(skip.reason.clone());
     }
     if snapshot.catalog_write_failed {
         conditions.push("The backup catalog could not be written".into());
@@ -2762,6 +2767,7 @@ impl CarriedModules {
                 };
                 engram_store::GenerationCaptureSkip {
                     entry_id: module_id.clone(),
+                    repo_limit: None,
                     cause: engram_store::GenerationCaptureSkipCause::DescriptorRejected,
                     reason: format!("{error}; {carried}"),
                 }
@@ -2795,6 +2801,7 @@ impl CarriedModules {
                 };
                 engram_store::GenerationCaptureSkip {
                     entry_id: source.entry_id.clone(),
+                    repo_limit: None,
                     cause: engram_store::GenerationCaptureSkipCause::PortableSourceAbsent,
                     reason: format!(
                         "portable source of module {} is absent at {}; {carried}",
@@ -4667,6 +4674,7 @@ impl EngramState {
             && snap.descriptor_rejections.is_empty()
             && !absent_sources_degrade_health(&snap.absent_sources)
             && snap.refused_exclusions.is_empty()
+            && snap.repo_limit_skips.is_empty()
             && readiness_refusal.is_none()
             && self.catalog_write_error.is_none()
         {
@@ -4703,6 +4711,7 @@ impl EngramState {
             "descriptorRejections": snap.descriptor_rejections.iter().map(|(module_id, reason)| json!({"module": module_id, "reason": reason})).collect::<Vec<_>>(),
             "absentPortableSources": snap.absent_sources.iter().map(|source| json!({"entryId": source.entry_id, "reason": source.reason, "everCaptured": source.ever_captured})).collect::<Vec<_>>(),
             "refusedTableExclusions": snap.refused_exclusions.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
+            "repoBackupSkips": snap.repo_limit_skips.iter().map(repo_budget::skip_json).collect::<Vec<_>>(),
             "sessionHistoryErrors": snap.session_history_errors.iter().map(|(session, message)| json!({"sessionRef":hex16(session),"code":session_writer_stop_code(message),"message":message})).collect::<Vec<_>>(),
             "capturesRunning": captures_running,
             "stagedUnpublished": snap.staged_unpublished,
@@ -5129,14 +5138,22 @@ impl EngramState {
         };
         // A failed read keeps the previous list: an empty one would read as
         // "every portable source is present".
-        let (absent_sources, refused_exclusions) =
+        let (absent_sources, refused_exclusions, repo_limit_skips) =
             match self.store.as_ref().map(|store| store.generation(None)) {
-                None | Some(Ok(None)) => (Vec::new(), Vec::new()),
+                None | Some(Ok(None)) => (Vec::new(), Vec::new(), Vec::new()),
                 Some(Ok(Some(row))) => {
                     let skips = row.capture_skips.as_deref().unwrap_or_default();
                     (
                         absent_portable_sources(skips),
                         refused_table_exclusions(skips),
+                        skips
+                            .iter()
+                            .filter(|skip| {
+                                skip.cause
+                                    == engram_store::GenerationCaptureSkipCause::RepoOverBackupLimit
+                            })
+                            .cloned()
+                            .collect(),
                     )
                 }
                 Some(Err(error)) => {
@@ -5150,6 +5167,7 @@ impl EngramState {
                             (
                                 previous.absent_sources.clone(),
                                 previous.refused_exclusions.clone(),
+                                previous.repo_limit_skips.clone(),
                             )
                         })
                         .unwrap_or_default()
@@ -5185,6 +5203,7 @@ impl EngramState {
             descriptor_rejections,
             absent_sources,
             refused_exclusions,
+            repo_limit_skips,
         };
         install_health_refresh(
             &self.health_cache,
@@ -5885,12 +5904,23 @@ impl EngramState {
             fleet.push(json!({"module": "engram", "status": "enrolled", "entries": planned.len(), "capturable": planned.len(), "plannedEntries": planned, "discoverySkips": skips}));
         }
         // Discovery cannot see omissions decided after capture. Keep the latest
-        // generation's manifest-size skips visible until another capture replaces it.
+        // generation's size skips visible until another capture replaces it.
         if let Some(captured) = latest_row
             .as_ref()
             .and_then(|row| row.capture_skips.as_ref())
         {
-            skips.extend(captured.iter().filter(|skip| skip.cause == engram_store::GenerationCaptureSkipCause::ManifestUploadLimit).map(|skip| json!({"entryId": skip.entry_id, "cause": skip.cause.as_str(), "reason": skip.reason})));
+            skips.extend(
+                captured
+                    .iter()
+                    .filter(|skip| {
+                        matches!(
+                            skip.cause,
+                            engram_store::GenerationCaptureSkipCause::ManifestUploadLimit
+                                | engram_store::GenerationCaptureSkipCause::RepoOverBackupLimit
+                        )
+                    })
+                    .map(repo_budget::skip_json),
+            );
         }
 
         // Readable repo listing next to the skips. The planned id set marks
@@ -5903,6 +5933,18 @@ impl EngramState {
             .plan
             .include
             .iter()
+            .filter(|entry| {
+                !latest_row
+                    .as_ref()
+                    .and_then(|row| row.capture_skips.as_ref())
+                    .is_some_and(|skips| {
+                        skips.iter().any(|skip| {
+                            skip.entry_id == entry.entry_id
+                                && skip.cause
+                                    == engram_store::GenerationCaptureSkipCause::RepoOverBackupLimit
+                        })
+                    })
+            })
             .map(|entry| entry.entry_id.clone())
             .collect();
         let (repo_repos, repo_summary) = self.cached_repo_backup_repos(
@@ -16057,6 +16099,28 @@ impl EngramState {
         capture_cost: &mut Option<engram_core::staging::CaptureCost>,
         manifest_upload_limit: u64,
     ) -> Result<serde_json::Value, (String, String)> {
+        let mut repo_budget = repo_budget::RepoBudget::default();
+        loop {
+            repo_budget.changed = false;
+            let result = self.backup_run_attempt(
+                params,
+                capture_cost,
+                manifest_upload_limit,
+                &mut repo_budget,
+            );
+            if !repo_budget.changed {
+                return result;
+            }
+        }
+    }
+
+    fn backup_run_attempt(
+        &self,
+        params: &serde_json::Value,
+        capture_cost: &mut Option<engram_core::staging::CaptureCost>,
+        manifest_upload_limit: u64,
+        repo_budget: &mut repo_budget::RepoBudget,
+    ) -> Result<serde_json::Value, (String, String)> {
         if self.enrollment_checked()?.is_none() {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         }
@@ -16271,7 +16335,7 @@ impl EngramState {
                 });
             }
         }
-        let carried = if invalid_descriptors.is_empty() && absent_sources.is_empty() {
+        let mut carried = if invalid_descriptors.is_empty() && absent_sources.is_empty() {
             CarriedModules::default()
         } else {
             self.carry_forward_rejected_modules(
@@ -16282,6 +16346,40 @@ impl EngramState {
                 &absent_sources,
             )?
         };
+        // Use the same last-good journal and carried-item representation as
+        // descriptor rejection. Only repo entries can be removed by this plan.
+        if !repo_budget.skipped.is_empty() {
+            for (_, plan, _) in &mut capture_set {
+                plan.include
+                    .retain(|entry| !repo_budget.skipped.contains_key(&entry.entry_id));
+            }
+            let ids = repo_budget
+                .skipped
+                .iter()
+                .filter(|(_, (_, carry))| *carry)
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>();
+            if !ids.is_empty() {
+                match self.carry_base_journal(store, &ks, published_head.as_ref(), &ids) {
+                    Ok(Some(base)) => {
+                        for id in ids {
+                            if let Some(items) = base.journal.entries.get(id) {
+                                carried.entries.insert(
+                                    id.to_string(),
+                                    ("engram".into(), carried_items(items, base.key_epoch)),
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err((_, reason)) => {
+                        // Repo carry is optional; an unavailable older copy
+                        // must not block publication of the module fleet.
+                        eprintln!("engram: omitting oversized repo paths: {reason}");
+                    }
+                }
+            }
+        }
         for status in &mut fleet_status {
             if status["status"] == "invalid" {
                 let module_id = status["module"].as_str().unwrap_or_default().to_string();
@@ -16522,12 +16620,26 @@ impl EngramState {
                     .map_err(preflight_failed)?,
             );
         }
+        let mut budget_projection: std::collections::BTreeMap<String, u64> = budget_needs
+            .iter()
+            .map(|(id, need)| (id.clone(), need.minimum))
+            .collect();
+        for (id, (_, items)) in &carried.entries {
+            budget_projection.insert(
+                id.clone(),
+                engram_core::staging::entry_closure(items)
+                    .map(|reference| reference.object_id)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len() as u64,
+            );
+        }
+        budget_projection.insert("(index pieces)".into(), piece_reserve);
         engram_core::staging::PageDbClosureBudget::new(
             payload_closure_limit,
             &std::collections::BTreeMap::new(),
             budget_needs.clone(),
         )
-        .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
+        .map_err(|error| repo_budget.refusal(&budget_projection, error))?;
 
         // Staging under the keystore's data dir (module-owned space) begins only
         // after the fleet-wide projection has proved this generation feasible.
@@ -16639,7 +16751,8 @@ impl EngramState {
         // `FILETREE_PACKING.md`, apportioned by `PageDbClosureBudget`).
         let mut capture_pass = |pass: engram_core::staging::CapturePass,
                                 head_maps: &mut dyn engram_core::staging::PageDbHeadMaps,
-                                journal: &mut engram_core::staging::Journal|
+                                journal: &mut engram_core::staging::Journal,
+                                repo_budget: &mut repo_budget::RepoBudget|
          -> Result<(), (String, String)> {
             #[cfg(test)]
             capture_pass_test_hook::notify(pass, false, journal);
@@ -16675,10 +16788,14 @@ impl EngramState {
                                  the whole database"
                             ),
                         ),
-                        engram_core::staging::StageError::GenerationClosureOverCap(refusal) => (
-                            "generation_closure_over_cap".to_string(),
-                            format!("capture {module_id}: {refusal}"),
-                        ),
+                        engram_core::staging::StageError::GenerationClosureOverCap(refusal) => {
+                            let mut projection = budget_projection.clone();
+                            projection.extend(generation_closure_by_entry(journal, &dedup));
+                            for consumer in &refusal.top_consumers {
+                                projection.insert(consumer.entry_id.clone(), consumer.objects);
+                            }
+                            repo_budget.refusal(&projection, refusal)
+                        }
                         e => (
                             "capture_failed".to_string(),
                             format!("capture {module_id}: {e:?}"),
@@ -16723,16 +16840,19 @@ impl EngramState {
             .next()
             .expect("fleet capture sequence starts with its unbudgeted pass");
         debug_assert_eq!(unbudgeted, engram_core::staging::CapturePass::Unbudgeted);
-        capture_pass(unbudgeted, &mut *head_maps, &mut journal)?;
+        capture_pass(unbudgeted, &mut *head_maps, &mut journal, repo_budget)?;
         // Charge the closure of every entry captured so far, counted exactly as
         // the gate below counts it, and reserve every budgeted entry's minimum
         // closure before any of them is captured.
+        let fixed_closure = generation_closure_by_entry(&journal, &dedup);
+        let mut fixed_projection = budget_projection.clone();
+        fixed_projection.extend(fixed_closure.clone());
         let budget = engram_core::staging::PageDbClosureBudget::new(
             payload_closure_limit,
-            &generation_closure_by_entry(&journal, &dedup),
+            &fixed_closure,
             budget_needs,
         )
-        .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
+        .map_err(|error| repo_budget.refusal(&fixed_projection, error))?;
         let mut budgeted = engram_core::staging::BudgetedHeadMaps {
             head_maps: &mut *head_maps,
             budget,
@@ -16740,7 +16860,7 @@ impl EngramState {
         // The named sequence's remaining passes include ordinary filetrees,
         // PageDb, and finally filetrees that declare `capture=after_databases`.
         for pass in fleet_passes {
-            capture_pass(pass, &mut budgeted, &mut journal)?;
+            capture_pass(pass, &mut budgeted, &mut journal, repo_budget)?;
         }
         // A PageDb entry whose exclude_tables could not be emptied in this
         // snapshot was skipped by capture, alone: the rest of the fleet is
@@ -16855,6 +16975,7 @@ impl EngramState {
                             .unwrap_or("nothing carried");
                         return Ok(engram_store::GenerationCaptureSkip {
                             entry_id: entry_id.clone(),
+                            repo_limit: None,
                             cause: engram_store::GenerationCaptureSkipCause::PageDbExclusionRefused,
                             reason: format!("{reason}; {carried}"),
                         });
@@ -16862,6 +16983,7 @@ impl EngramState {
                 };
                 Ok(engram_store::GenerationCaptureSkip {
                     entry_id: entry_id.clone(),
+                    repo_limit: None,
                     cause,
                     reason: reason.clone(),
                 })
@@ -16870,15 +16992,17 @@ impl EngramState {
         capture_skips.extend(repo_discovery.skips);
         capture_skips.extend(carried.skips(&invalid_descriptors));
         capture_skips.extend(carried.absent_skips(&absent_sources));
+        capture_skips.extend(repo_budget.skips(&journal, closure_limit));
         note_capture_phase(store, "sealing_manifest");
-        // Refuse a generation with too many referenced objects before consuming
-        // a sequence number, as before. If manifest size later forces repo entries
-        // out, count the retained objects again for the generation ledger.
+        // Object pressure may omit repo entries, never module entries. Index
+        // piece and manifest size refusals remain independent hard limits.
         engram_core::staging::generation_closure_within(
             &generation_closure_by_entry(&journal, &dedup),
             closure_limit,
         )
-        .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
+        .map_err(|error| {
+            repo_budget.refusal(&generation_closure_by_entry(&journal, &dedup), error)
+        })?;
         // Reserve the signed identity before building the commit. The same
         // fenced read snapshots the newest surviving parent, while the durable
         // watermark retains sequences of swept generations. A swept manifest
@@ -17183,7 +17307,25 @@ impl EngramState {
         closure_by_entry.insert("(index pieces)".to_string(), piece_ids.len() as u64);
         let closure_projection =
             engram_core::staging::generation_closure_within(&closure_by_entry, closure_limit)
-                .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
+                .map_err(|error| {
+                    // Rank repo entries by all of their supporting objects,
+                    // including index pieces. Empty-file trees can exhaust the
+                    // object limit through metadata alone.
+                    let mut projection = closure_by_entry.clone();
+                    for (id, references) in &extended_closure {
+                        if id.starts_with("repo/") {
+                            projection.insert(
+                                id.clone(),
+                                references
+                                    .iter()
+                                    .map(|reference| reference.object_id)
+                                    .collect::<std::collections::BTreeSet<_>>()
+                                    .len() as u64,
+                            );
+                        }
+                    }
+                    repo_budget.refusal(&projection, error)
+                })?;
         journal.publication = Some(engram_core::staging::PublicationPlan {
             declaration,
             upload_ids: extended_upload_ids.clone(),
@@ -26570,6 +26712,7 @@ mod tests {
             .unwrap()
             .expect("the autonomous capture must stage a generation");
         let expected = vec![engram_store::GenerationCaptureSkip {
+            repo_limit: None,
             entry_id: "configs/export".into(),
             cause: engram_store::GenerationCaptureSkipCause::UnimplementedMechanism,
             reason: "owner-export capture is unimplemented: nothing invokes the owning module's export op, so a declared owner-export entry is never captured".into(),
@@ -31382,6 +31525,224 @@ mod tests {
             std::fs::read(target.join("critical_state/data.bin")).unwrap(),
             vec![0x42; 96_000]
         );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn repo_over_backup_limit_does_not_block_module_publication() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((worker, path, state, _, mut params)) = session_fix_worker([0xce; 16]) else {
+            return;
+        };
+        write_fleet_module(&path, "critical", "critical/state", 0x42);
+        params["descriptorPath"] = json!(path.join("critical/engram-catalog.json"));
+        params["sourceRoot"] = json!(path.join("critical"));
+        params["testGenerationClosureLimit"] = json!(3);
+        let root = repos::tests::unlinked_dir(&path).join("repo");
+        repos::tests::init_repo(&root, "docs\n");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/note"), b"optional repo bytes").unwrap();
+        register_test_roots(&state, vec![root.clone()]);
+        let mut impossible = params.clone();
+        impossible["testGenerationClosureLimit"] = json!(1);
+        assert_eq!(
+            state.backup_run_management(&impossible).unwrap_err().0,
+            "generation_closure_over_cap"
+        );
+        let response = state
+            .backup_run_management(&params)
+            .expect("repo object pressure must not block module publication");
+        assert_eq!(response["published"], true);
+        let journal = run_journal(&state, &response);
+        assert!(journal.entries.contains_key("critical/state"));
+        assert!(!journal
+            .entries
+            .contains_key(&repos::entry_id(&root, "docs")));
+        let status = state.status(&json!({}));
+        let skip = status["repoBackup"]["skips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|skip| skip["cause"] == "repo_over_backup_limit")
+            .expect("the omitted repo must have a typed skip");
+        assert_eq!(skip["entryId"], repos::entry_id(&root, "docs"));
+        assert!(skip["projectedObjects"].as_u64().unwrap() > 0);
+        assert_eq!(skip["limit"], 3);
+        assert_eq!(skip["carried"], false);
+        assert_eq!(skip["checkoutPath"], root.to_string_lossy().as_ref());
+        assert_eq!(skip["includedPath"], "docs");
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(None)
+                .unwrap()
+                .unwrap()
+                .published
+        );
+        assert_eq!(status["captureAttempt"]["consecutiveFailures"], 0);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+        drop(worker);
+    }
+
+    #[test]
+    fn repo_over_backup_limit_carries_published_copy_and_restores_it() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((worker, path, state, _, mut params)) = session_fix_worker([0xcf; 16]) else {
+            return;
+        };
+        write_fleet_module(&path, "critical", "critical/state", 0x42);
+        params["descriptorPath"] = json!(path.join("critical/engram-catalog.json"));
+        params["sourceRoot"] = json!(path.join("critical"));
+        let root = repos::tests::unlinked_dir(&path).join("repo");
+        repos::tests::init_repo(&root, "docs\n");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/note"), b"generation A").unwrap();
+        register_test_roots(&state, vec![root.clone()]);
+        let first = state.backup_run_management(&params).unwrap();
+        assert_eq!(first["published"], true);
+        let id = repos::entry_id(&root, "docs");
+        for i in 0..40 {
+            std::fs::write(root.join(format!("docs/grown-{i}")), vec![i as u8; 500_000]).unwrap();
+        }
+        std::fs::write(root.join("docs/note"), b"generation B").unwrap();
+        params["testGenerationClosureLimit"] = json!(4);
+        let second = state.backup_run_management(&params).unwrap();
+        assert_eq!(second["published"], true);
+        let journal = run_journal(&state, &second);
+        assert!(journal.entries.contains_key("critical/state"));
+        assert!(journal.entries.contains_key(&id));
+        let status = state.status(&json!({}));
+        let skip = status["repoBackup"]["skips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|skip| skip["cause"] == "repo_over_backup_limit")
+            .unwrap();
+        assert!(skip["projectedObjects"].as_u64().unwrap() > 4);
+        assert_eq!(skip["carried"], true);
+        assert_eq!(
+            status["repoBackup"]["repos"][0]["entries"][0]["carried"],
+            true
+        );
+        let target = path.join("restored-repo");
+        state
+            .restore_run(&json!({
+                "generation": second["generation"], "entry": id, "targetRoot": target,
+                "workerUrl": worker.base_url(), "accountJwt": params["accountJwt"],
+            }))
+            .unwrap();
+        let key = engram_core::restore::restore_entry_key(&id).unwrap();
+        assert_eq!(
+            std::fs::read(target.join(&key).join("note")).unwrap(),
+            b"generation A"
+        );
+        assert!(!target.join(&key).join("grown-0").exists());
+        params["testGenerationClosureLimit"] = json!(3);
+        let third = state.backup_run_management(&params).unwrap();
+        assert_eq!(third["published"], true);
+        assert!(!run_journal(&state, &third).entries.contains_key(&id));
+        let status = state.status(&json!({}));
+        assert_eq!(status["repoBackup"]["skips"][0]["carried"], false);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+        drop(worker);
+    }
+
+    #[test]
+    fn repo_over_backup_limit_never_omits_module_entries() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state) = fleet_backup_test_fixture();
+        write_fleet_module(&path, "critical", "critical/state", 0x42);
+        let error = state
+            .backup_run_management(&json!({
+                "captureOnly": true, "testGenerationClosureLimit": 1,
+            }))
+            .unwrap_err();
+        assert_eq!(error.0, "generation_closure_over_cap");
+        assert!(error.1.contains("critical/state"));
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(None)
+            .unwrap()
+            .is_none());
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn repo_over_backup_limit_large_file_chunks_are_skipped_after_preflight() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state) = fleet_backup_test_fixture();
+        write_fleet_module(&path, "critical", "critical/state", 0x42);
+        let root = repos::tests::unlinked_dir(&path).join("repo");
+        repos::tests::init_repo(&root, "docs\n");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/large"), noise(29, 8 * 1024 * 1024)).unwrap();
+        register_test_roots(&state, vec![root.clone()]);
+        let run = state
+            .backup_run_management(&json!({
+                "captureOnly": true, "testGenerationClosureLimit": 4,
+            }))
+            .unwrap();
+        let journal = run_journal(&state, &run);
+        assert!(journal.entries.contains_key("critical/state"));
+        assert!(!journal
+            .entries
+            .contains_key(&repos::entry_id(&root, "docs")));
+        let status = state.status(&json!({}));
+        let skip = status["repoBackup"]["skips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|skip| skip["cause"] == "repo_over_backup_limit")
+            .unwrap();
+        assert!(skip["projectedObjects"].as_u64().unwrap() > 4, "{skip}");
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn repo_over_backup_limit_counts_index_pieces_for_empty_files() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state) = fleet_backup_test_fixture();
+        write_fleet_module(&path, "critical", "critical/state", 0x42);
+        let root = repos::tests::unlinked_dir(&path).join("repo");
+        repos::tests::init_repo(&root, "docs\n");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        for i in 0..7_000 {
+            std::fs::write(root.join(format!("docs/{i:04}-{}", "x".repeat(210))), b"").unwrap();
+        }
+        register_test_roots(&state, vec![root.clone()]);
+        let run = state
+            .backup_run_management(&json!({
+                "captureOnly": true, "testGenerationClosureLimit": 3,
+            }))
+            .unwrap();
+        let journal = run_journal(&state, &run);
+        assert!(journal.entries.contains_key("critical/state"));
+        assert!(!journal
+            .entries
+            .contains_key(&repos::entry_id(&root, "docs")));
+        let status = state.status(&json!({}));
+        let skip = status["repoBackup"]["skips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|skip| skip["cause"] == "repo_over_backup_limit")
+            .unwrap();
+        assert!(skip["projectedObjects"].as_u64().unwrap() >= 2, "{skip}");
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }

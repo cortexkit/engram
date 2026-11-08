@@ -167,7 +167,12 @@ format; readers read both forever.
   no span and no segment. An item too large for an empty piece refuses the
   capture with `index_item_over_piece_budget`, and a root over the edge
   ceiling refuses with `manifest_exceeds_upload_limit`. Neither drops
-  entries: there is no repo-dropping fallback.
+  entries. The generation object cap is different: repo entries are left out
+  largest projected object count first (ties by entry id), never module entries.
+  An omitted repo path carries its newest published copy when that still fits;
+  otherwise the generation has no copy of that path. The successful capture
+  publishes the remaining fleet and records `repo_over_backup_limit` skips,
+  including the projected count, limit, and whether an older copy was carried.
 - *Reuse.* A piece whose digest matches a row in the newest published
   generation's authenticated root reuses that row unchanged (object id, key
   epoch, encoding, lengths, wire BLAKE3), with no re-seal and no upload. A
