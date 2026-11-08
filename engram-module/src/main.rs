@@ -4611,17 +4611,23 @@ impl EngramState {
             .map(|guard| guard.clone())
             .unwrap_or_default();
         let capture_failure_gate = self.capture_failure_gate_evaluation();
-        // A refreshed snapshot below the failure ceiling proves the gate open
-        // even before the scheduler's first due capture evaluates it. A real
-        // failure streak at the ceiling stays unknown until that evaluation.
-        let capture_failure_halted = capture_failure_gate.halted().or_else(|| {
-            (snap.computed_at.is_some()
-                && !failure_streak_can_close_capture_gate(
-                    snap.capture_outcome_code.as_deref(),
-                    snap.capture_failure_count,
-                ))
-            .then_some(false)
-        });
+        // A refreshed snapshot below the failure ceiling proves the gate open:
+        // the gate can only hold at the ceiling. That proof wins over the
+        // scheduler's cached verdict, which is only re-evaluated when a capture
+        // is due. A manual `backup.run` that succeeds resets the streak, and
+        // without this the cached "halted" verdict would stay on health until
+        // the next due capture, about a day later. A real failure streak at the
+        // ceiling keeps the cached verdict, or unknown before the first one.
+        let streak_below_ceiling = snap.computed_at.is_some()
+            && !failure_streak_can_close_capture_gate(
+                snap.capture_outcome_code.as_deref(),
+                snap.capture_failure_count,
+            );
+        let capture_failure_halted = if streak_below_ceiling {
+            Some(false)
+        } else {
+            capture_failure_gate.halted()
+        };
         let active_run = self.active_run.load(std::sync::atomic::Ordering::Acquire);
         let captures_running = (active_run == RunKind::Backup.metric_code()) as u8;
         let oldest_op = self.in_flight_ops.lock().ok().and_then(|ops| {

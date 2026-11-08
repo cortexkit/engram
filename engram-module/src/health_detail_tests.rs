@@ -263,6 +263,30 @@ fn capture_halt_reasons_are_plain_words() {
     );
 }
 
+/// The scheduler caches its gate verdict and re-evaluates it only when a
+/// capture is due. A manual backup that succeeds resets the streak in the
+/// refreshed snapshot, and health must follow the snapshot rather than the
+/// stale cached "halted" verdict.
+#[test]
+fn a_reset_streak_clears_a_cached_halt_from_health() {
+    let state = EngramState::default();
+    state.record_capture_failure_gate_evaluation(true);
+    // health_report reads the real clock, so the publish time must be real too.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut backup = backed_up(0);
+    backup.last_publish_unix = Some(now - 60);
+    backup.capture_failure_count = 0;
+    backup.capture_outcome_code = Some("ok".into());
+    backup.computed_at = Some(std::time::Instant::now());
+    *state.health_cache.write().unwrap() = backup;
+    let (status, detail, _) = state.health_report();
+    assert!(!detail.contains("Capture halted"), "{detail}");
+    assert_eq!(status, HealthStatus::Ok, "{detail}");
+}
+
 #[test]
 fn other_blockers_use_plain_words() {
     let mut backup = backed_up(0);
