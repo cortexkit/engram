@@ -31,7 +31,11 @@ case "${1:?expected versions, install or activate}" in
     tools="$(cd "$2" && pwd)"
     cargo install wasm-bindgen-cli --version "$wasm_bindgen_version" --locked --root "$tools"
     archive="binaryen-version_${binaryen_version}-${target}.tar.gz"
+    # Only a cache miss reaches this download. GitHub release assets return
+    # transient 504s during its incidents, so retry long enough to ride one out;
+    # once cached, no run downloads again.
     curl --fail --location --silent --show-error \
+      --retry 10 --retry-delay 30 --retry-all-errors \
       "https://github.com/WebAssembly/binaryen/releases/download/version_${binaryen_version}/$archive" \
       --output "$tools/binaryen.tar.gz"
     mkdir -p "$tools/binaryen"
