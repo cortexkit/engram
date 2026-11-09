@@ -186,6 +186,9 @@ struct GcSupportRow {
     active_entries: i64,
     state: Option<i64>,
     refcount: Option<i64>,
+    unreferenced_since: Option<i64>,
+    session_claim_fate: Option<i64>,
+    object_type: Option<i64>,
 }
 
 impl<B: SqlBackend> SqlRows<B> {
@@ -1911,26 +1914,48 @@ pub fn generation_gc_page<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<P
             let after = cursor_blob::<16>(cursor.page.clone())?;
             let page = match after {
                 Some(after) => rows.counting.query_typed::<GcSupportRow>(
-                    "SELECT s.object_id,s.active_entries,o.state,o.refcount FROM v2_support s LEFT JOIN v2_objects o ON o.object_id=s.object_id WHERE s.device=? AND s.rank=? AND s.object_id>? ORDER BY s.object_id LIMIT ?",
+                    "SELECT s.object_id,s.active_entries,o.state,o.refcount,o.unreferenced_since,o.session_claim_fate,o.object_type FROM v2_support s LEFT JOIN v2_objects o ON o.object_id=s.object_id WHERE s.device=? AND s.rank=? AND s.object_id>? ORDER BY s.object_id LIMIT ?",
                     &[blob(&device), int(rank), blob(&after), int(PAGE_CAP as u64)],
                 ),
                 None => rows.counting.query_typed::<GcSupportRow>(
-                    "SELECT s.object_id,s.active_entries,o.state,o.refcount FROM v2_support s LEFT JOIN v2_objects o ON o.object_id=s.object_id WHERE s.device=? AND s.rank=? ORDER BY s.object_id LIMIT ?",
+                    "SELECT s.object_id,s.active_entries,o.state,o.refcount,o.unreferenced_since,o.session_claim_fate,o.object_type FROM v2_support s LEFT JOIN v2_objects o ON o.object_id=s.object_id WHERE s.device=? AND s.rank=? ORDER BY s.object_id LIMIT ?",
                     &[blob(&device), int(rank), int(PAGE_CAP as u64)],
                 ),
             }
             .map_err(storage)?;
             report.examined = page.len();
             let deleted = object_state_code(ObjectState::Deleted);
-            let ready = page.iter().all(|row| {
-                row.active_entries == 0
+            let mut blockers = page.iter().filter(|row| {
+                !(row.active_entries == 0
                     && match (row.state, row.refcount) {
                         (Some(state), _) if state == deleted => true,
                         (Some(_), Some(refcount)) => refcount > 0,
                         _ => false,
-                    }
+                    })
             });
-            if !ready {
+            if let Some(first) = blockers.next() {
+                // Leaving Check at the first blocked page limits this event
+                // to one line per generation per walk, even across alarms.
+                crate::do_rows::log_line(
+                    &serde_json::json!({
+                        "engram_generation_gc_blocked": 1,
+                        "device": cursor.device,
+                        "rank": rank,
+                        "blocking_support_rows_on_page": 1 + blockers.count(),
+                        "first_blocker": {
+                            "object_id": hex_of(&first.object_id),
+                            "state": first.state.and_then(|code| object_state(code).ok()),
+                            "state_code": first.state,
+                            "refcount": first.refcount,
+                            "active_entries": first.active_entries,
+                            "unreferenced_since": first.unreferenced_since,
+                            "claim_fate": first.session_claim_fate.and_then(|code| SessionClaimFate::from_code(code).ok().flatten()),
+                            "claim_fate_code": first.session_claim_fate,
+                            "object_type": first.object_type,
+                        },
+                    })
+                    .to_string(),
+                );
                 // Some object this generation released is not confirmed
                 // deleted yet; revisit the generation on a later walk.
                 rows.apply(&[continue_effect(
