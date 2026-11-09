@@ -2507,6 +2507,8 @@ fn destructive_lifecycle_acts_need_a_device_signature(
             &format!("{label}: the record is the new head"),
         )?;
         match on_chain {
+            // BackupWipe is applied by the clean-start wipe; until that exists, refuse it.
+            LifecycleAct::BackupWipe => return Err("control_record_invalid".into()),
             LifecycleAct::RetentionPolicySet {
                 keep_generations,
                 keep_days,
