@@ -348,10 +348,6 @@ impl Context<'_> {
         } else {
             vec![reply]
         };
-        let chain = match transport.chain() {
-            Err(e) if e["error"] == "unavailable" => return self.record_cached(row_keys, many),
-            other => other?,
-        };
         // Decode the whole Worker prefix before replaying: all signed heads
         // share one verification pass, including when one row is malformed.
         let decoded = rows
@@ -380,7 +376,10 @@ impl Context<'_> {
                 .ok()
                 .and_then(|(_, envelope)| envelope.as_ref().map(|e| e.header.common.control_head))
         }));
-        let verified = VerifiedChain::replay(&chain, &heads);
+        let verified = match transport.verified_chain(&heads) {
+            Err(e) if e["error"] == "unavailable" => return self.record_cached(row_keys, many),
+            other => other,
+        };
         let mut entries = Vec::new();
         let mut used = 0;
         for ((row_key, decoded), floor) in row_keys.iter().zip(decoded).zip(floors) {

@@ -130,9 +130,19 @@ pub fn admit(principal: Option<&subc_protocol::Principal>, scoped: bool, method:
     expected == Some(module_id.as_str())
 }
 
-/// The verified control-chain tail shared by identity-log and record calls.
+/// The control chain and verified rosters shared by identity-log and record calls.
 #[derive(Default)]
-pub struct ChainCache(Mutex<Option<CachedChain>>);
+pub struct ChainCache(
+    Mutex<Option<CachedChain>>,
+    Mutex<Option<CachedVerifiedChain>>,
+);
+
+struct CachedVerifiedChain {
+    base_url: String,
+    account_id: [u8; 16],
+    control_head: [u8; 32],
+    verified: std::sync::Arc<VerifiedChain>,
+}
 
 struct CachedChain {
     account_id: [u8; 16],
@@ -140,6 +150,49 @@ struct CachedChain {
 }
 
 impl ChainCache {
+    /// A fixed persisted head needs the same historical signer rosters on every
+    /// read. Fetch and verify the tail when a sync moves our persisted head or
+    /// an envelope names a newer signing head that has not been verified yet.
+    fn verified(
+        &self,
+        base_url: &str,
+        account_id: [u8; 16],
+        control_head: [u8; 32],
+        heads: &BTreeSet<[u8; 32]>,
+        fetch: impl FnOnce() -> Result<Vec<engram_core::control::ControlRecord>>,
+    ) -> Result<std::sync::Arc<VerifiedChain>> {
+        let mut cache = self.1.lock().map_err(|_| refusal("unavailable"))?;
+        if let Some(cached) = cache.as_ref().filter(|cached| {
+            cached.base_url == base_url
+                && cached.account_id == account_id
+                && cached.control_head == control_head
+                && heads
+                    .iter()
+                    .all(|head| cached.verified.rosters.contains_key(head))
+        }) {
+            return Ok(cached.verified.clone());
+        }
+        let records = fetch()?;
+        let verified = match VerifiedChain::replay_selected(&records, None) {
+            Ok(verified) => std::sync::Arc::new(verified),
+            Err(error) => {
+                *self.0.lock().map_err(|_| refusal("unavailable"))? = None;
+                return Err(error);
+            }
+        };
+        if verified.account_id != account_id || !verified.rosters.contains_key(&control_head) {
+            *self.0.lock().map_err(|_| refusal("unavailable"))? = None;
+            return Err(refusal("verify_failed"));
+        }
+        *cache = Some(CachedVerifiedChain {
+            base_url: base_url.to_owned(),
+            account_id,
+            control_head,
+            verified: verified.clone(),
+        });
+        Ok(verified)
+    }
+
     /// The account's whole chain: the cached prefix plus whatever `fetch_from`
     /// returns past it. A tail that does not extend the cached prefix (the
     /// cloud's chain diverged from what was cached) discards the cache and
@@ -180,14 +233,14 @@ impl ChainCache {
     }
 }
 
-/// The rosters one call needs, from a single replay of the control chain.
+/// Historical rosters from a single verified replay of the control chain.
 ///
 /// Verifying an envelope needs the whole chain verified plus the roster at
 /// two heads (the persisted one and the one the envelope was signed under).
 /// Doing each as its own replay cost three full replays per envelope, 384 for
-/// a full identity-log page; this replays once and keeps only the heads asked
-/// for.
-struct VerifiedChain {
+/// a full identity-log page. Uncached transports keep only the requested heads;
+/// the shared cache keeps all historical heads so later envelopes need no replay.
+pub struct VerifiedChain {
     account_id: [u8; 16],
     rosters: BTreeMap<[u8; 32], RosterAtHead>,
 }
@@ -203,6 +256,13 @@ impl VerifiedChain {
         chain: &[engram_core::control::ControlRecord],
         heads: &BTreeSet<[u8; 32]>,
     ) -> Result<Self> {
+        Self::replay_selected(chain, Some(heads))
+    }
+
+    fn replay_selected(
+        chain: &[engram_core::control::ControlRecord],
+        heads: Option<&BTreeSet<[u8; 32]>>,
+    ) -> Result<Self> {
         #[cfg(test)]
         CHAIN_REPLAYS.with(|count| count.set(count.get() + 1));
         let mut fold = engram_core::control::RosterFold::default();
@@ -210,7 +270,7 @@ impl VerifiedChain {
         for record in chain {
             fold.push(record).map_err(|_| refusal("verify_failed"))?;
             let state = fold.state();
-            if heads.contains(&state.head) {
+            if heads.is_none_or(|heads| heads.contains(&state.head)) {
                 rosters.insert(state.head, (state.head_seq, state.devices.clone()));
             }
         }
@@ -224,6 +284,9 @@ impl VerifiedChain {
 pub trait Transport {
     fn request(&self, path: &str, body: Option<Vec<u8>>) -> Result<Value>;
     fn chain(&self) -> Result<Vec<engram_core::control::ControlRecord>>;
+    fn verified_chain(&self, heads: &BTreeSet<[u8; 32]>) -> Result<std::sync::Arc<VerifiedChain>> {
+        VerifiedChain::replay(&self.chain()?, heads).map(std::sync::Arc::new)
+    }
     fn prepare(&self) -> Result<Option<crate::keystore::Keystore>> {
         Ok(None)
     }
@@ -388,7 +451,6 @@ impl Context<'_> {
                 }
                 let reply = transport
                     .request(&format!("identity-log?after={after}&limit={limit}"), None)?;
-                let chain = transport.chain()?;
                 let mut entries = Vec::new();
                 let mut previous = after;
                 let rows = reply["entries"]
@@ -424,7 +486,10 @@ impl Context<'_> {
                         .ok()
                         .map(|envelope| envelope.header.common().control_head)
                 }));
-                let verified = VerifiedChain::replay(&chain, &heads);
+                let verified = match transport.verified_chain(&heads) {
+                    Err(error) if error["error"] == "unavailable" => return Err(error),
+                    other => other,
+                };
                 for (position, envelope) in decoded {
                     let decode = || -> Result<Value> {
                         let envelope = envelope?;
@@ -555,6 +620,15 @@ impl Transport for CloudTransport<'_> {
                 })
                 .collect()
         })
+    }
+    fn verified_chain(&self, heads: &BTreeSet<[u8; 32]>) -> Result<std::sync::Arc<VerifiedChain>> {
+        self.chain.verified(
+            &self.target()?.base_url,
+            self.ks.account_id,
+            self.ks.control_head,
+            heads,
+            || self.chain(),
+        )
     }
 }
 pub fn execute(state: &crate::EngramState, method: &str, params: &Value) -> Result<Value> {
@@ -875,6 +949,88 @@ mod tests {
         }
     }
     type RequestHook<'a> = dyn Fn(&str, Option<Vec<u8>>) -> Result<Value> + 'a;
+
+    #[test]
+    fn ten_agent_sync_reads_share_one_worker_token_and_verified_chain() {
+        use engram_worker_harness::{
+            proxy::RecordingProxy, RuntimeAvailability, V2Credential, WorkerHarness,
+        };
+        let runtime = match engram_worker_harness::runtime_availability() {
+            RuntimeAvailability::Available(path) => path,
+            RuntimeAvailability::Missing(reason) => {
+                assert!(
+                    !engram_worker_harness::worker_runtime_required(),
+                    "{reason}"
+                );
+                eprintln!("SKIP real Worker agent-sync request counts: {reason}");
+                return;
+            }
+        };
+        let worker = WorkerHarness::start(runtime, &[]).unwrap();
+        let mut fixture = Fixture::new();
+        fixture.ks.account_generation = 1;
+        let client = worker.client_for_account(fixture.ks.account_id).unwrap();
+        let created = client
+            .post_v2(
+                fixture.ks.account_id,
+                "lifecycle",
+                &json!({
+                    "operation":"genesis_create", "account_generation":1, "quota_bytes":1_000_000,
+                    "control_head":fixture.ks.control_head,
+                    "control_record":engram_core::control::record_to_bytes(&fixture.chain[0]),
+                    "device":fixture.ks.device_pseudonym,
+                }),
+                V2Credential::AccountJwt,
+            )
+            .unwrap();
+        assert_eq!(created.status, 200, "{}", created.text());
+        let kf = crate::keystore::KeystoreFile::new(fixture.dir.path());
+        kf.store_recovered(&fixture.ks).unwrap();
+        let state = crate::EngramState {
+            keystore: Some(kf),
+            ..Default::default()
+        };
+        // Seed an authenticated envelope outside the measured endpoint, so the
+        // first measured read starts with cold token and roster caches.
+        execute(
+            &state,
+            "identity_log.append",
+            &json!({
+                "workerUrl":worker.base_url(), "expected_head":0, "entry_id":hex(&[0x21;16]),
+                "entry":{"kind":"change", "data":hex(b"cached roster")},
+            }),
+        )
+        .unwrap();
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        for _ in 0..10 {
+            let reply = execute(
+                &state,
+                "identity_log.read",
+                &json!({
+                    "workerUrl":proxy.url(), "after":0, "limit":1,
+                }),
+            )
+            .unwrap();
+            assert_eq!(reply["entries"][0]["entry"], hex(b"cached roster"));
+        }
+        let mut counts = BTreeMap::new();
+        for request in proxy.take_requests() {
+            assert!(!request.refused);
+            let route = request.path.split('?').next().unwrap().to_owned();
+            *counts.entry((request.method, route)).or_insert(0) += 1;
+        }
+        eprintln!("ten agent-sync reads: {counts:?}");
+        let account = hex(&fixture.ks.account_id);
+        assert_eq!(
+            counts,
+            BTreeMap::from([
+                (("POST".into(), format!("/a/{account}/auth")), 1),
+                (("GET".into(), format!("/a/{account}/chain")), 1),
+                (("GET".into(), format!("/a/{account}/identity-log")), 10),
+            ])
+        );
+    }
+
     struct Stub<'a> {
         chain: &'a [ControlRecord],
         request: Box<RequestHook<'a>>,

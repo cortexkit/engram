@@ -103,6 +103,51 @@ impl std::fmt::Debug for TokenState {
 /// whichever path asks for it.
 const TOKEN_REFRESH_MARGIN_SECS: u64 = 90;
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct WorkerTokenKey {
+    base_url: String,
+    account_id: [u8; 16],
+    device_pseudonym: [u8; 16],
+    control_head: [u8; 32],
+}
+
+type WorkerTokenSlot = std::sync::Arc<std::sync::Mutex<Option<TokenState>>>;
+
+/// A CloudTarget is short-lived, but a device's token is not. Keep mint results
+/// process-wide, isolated by endpoint as well as account, device and head.
+/// Each slot serializes matching mints when the caller allows waiting;
+/// unrelated accounts never wait on one another's network requests.
+/// Each CloudTarget's captured credentials remain independent.
+fn worker_token_slot(base_url: &str, creds: &MintCreds) -> WorkerTokenSlot {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<WorkerTokenKey, WorkerTokenSlot>>,
+    > = std::sync::OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .expect("shared worker token cache mutex");
+    let now = now_ms() / 1_000;
+    // Do not retain slots with expired cached tokens indefinitely. A slot in use
+    // cannot be removed while a mint or invalidation is working with it.
+    cache.retain(|_, slot| {
+        std::sync::Arc::strong_count(slot) > 1
+            || slot
+                .lock()
+                .expect("shared worker token slot mutex")
+                .as_ref()
+                .is_some_and(|state| state.exp_unix > now)
+    });
+    cache
+        .entry(WorkerTokenKey {
+            base_url: base_url.to_owned(),
+            account_id: creds.account_id,
+            device_pseudonym: creds.device_pseudonym,
+            control_head: creds.control_head,
+        })
+        .or_default()
+        .clone()
+}
+
 /// The device seed the mint credentials carry, held once per capture.
 ///
 /// The credentials live for the whole process and are cloned on every
@@ -449,7 +494,9 @@ impl CloudTarget {
         retry: bool,
     ) -> Result<String, CloudError> {
         if retry {
-            self.mint_worker_token_with(creds, |attempt| retrying("worker token mint", attempt))
+            self.mint_worker_token_with(creds, true, |attempt| {
+                retrying("worker token mint", attempt)
+            })
         } else {
             self.mint_worker_token_once(creds)
                 .map_err(AttemptError::into_cloud_error)
@@ -460,7 +507,7 @@ impl CloudTarget {
     /// the caller decides whether to retry.
     fn mint_worker_token_once(&self, creds: &MintCreds) -> Result<String, AttemptError> {
         let mut transport = None;
-        let minted = self.mint_worker_token_with(creds, |attempt| {
+        let minted = self.mint_worker_token_with(creds, false, |attempt| {
             attempt().map_err(|error| match error {
                 AttemptError::Transport(detail) => {
                     transport = Some(detail.clone());
@@ -480,10 +527,28 @@ impl CloudTarget {
     fn mint_worker_token_with(
         &self,
         creds: &MintCreds,
+        wait_for_mint: bool,
         send: impl FnOnce(
             &mut dyn FnMut() -> Result<HttpReply, AttemptError>,
         ) -> Result<HttpReply, CloudError>,
     ) -> Result<String, CloudError> {
+        let slot = worker_token_slot(&self.base_url, creds);
+        // Single-attempt clients include session renewals with a five-second
+        // deadline. They may share a ready token, but must not wait behind a
+        // different CloudTarget's longer network timeout.
+        let mut shared = if wait_for_mint {
+            Some(slot.lock().expect("shared worker token slot mutex"))
+        } else {
+            slot.try_lock().ok()
+        };
+        let now = now_ms() / 1_000;
+        if let Some(state) = shared.as_deref().and_then(Option::as_ref).filter(|state| {
+            state.exp_unix >= now.saturating_add(TOKEN_REFRESH_MARGIN_SECS)
+                && state.credentials == *creds
+        }) {
+            *self.token.lock().expect("worker token mutex") = Some(state.clone());
+            return Ok(state.token.clone());
+        }
         let key = ed25519_dalek::SigningKey::from_bytes(creds.device_seed.bytes());
         let url = format!("{}/a/{}/auth", self.base_url, hex(&creds.account_id));
         // Every attempt signs a fresh request. The Worker records each mint's
@@ -530,11 +595,15 @@ impl CloudTarget {
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .and_then(|claims| claims["exp"].as_u64())
             .ok_or_else(|| CloudError::Http("worker token has no expiry".into()))?;
-        *self.token.lock().expect("worker token mutex") = Some(TokenState {
+        let state = TokenState {
             token: token.clone(),
             exp_unix,
             credentials: creds.clone(),
-        });
+        };
+        *self.token.lock().expect("worker token mutex") = Some(state.clone());
+        if let Some(shared) = shared.as_deref_mut() {
+            *shared = Some(state);
+        }
         Ok(token)
     }
 
@@ -643,7 +712,18 @@ impl CloudTarget {
     }
 
     pub fn discard_worker_token(&self) {
-        *self.token.lock().expect("worker token mutex") = None;
+        let discarded = self.token.lock().expect("worker token mutex").take();
+        if let Some(discarded) = discarded {
+            let slot = worker_token_slot(&self.base_url, &discarded.credentials);
+            let mut shared = slot.lock().expect("shared worker token slot mutex");
+            // A different CloudTarget may already have replaced the refused token.
+            if shared
+                .as_ref()
+                .is_some_and(|state| state.token == discarded.token)
+            {
+                *shared = None;
+            }
+        }
     }
 
     /// Structural stale-credential detection for cached worker tokens.
@@ -6624,6 +6704,41 @@ mod tests {
             account_generation: 4,
             device_pseudonym: [5; 16],
         }
+    }
+
+    #[test]
+    fn shared_worker_token_cache_mints_again_after_the_control_head_changes() {
+        let new_token = FAR_FUTURE_WORKER_TOKEN.replace(".sig", ".new");
+        let (target, server) = scripted_server(
+            [
+                FAR_FUTURE_WORKER_TOKEN,
+                new_token.as_str(),
+                "unexpected-third-mint",
+            ]
+            .into_iter()
+            .map(|token| json_step(200, serde_json::json!({"token": token})))
+            .collect(),
+        );
+        let old_head = keystore_at([3; 32]);
+        assert_eq!(
+            target.ensure_worker_token(&old_head).unwrap(),
+            FAR_FUTURE_WORKER_TOKEN
+        );
+        let next = CloudTarget::new(target.base_url.clone(), String::new(), None);
+        assert_eq!(
+            next.ensure_worker_token(&old_head).unwrap(),
+            FAR_FUTURE_WORKER_TOKEN
+        );
+        let changed = CloudTarget::new(target.base_url.clone(), String::new(), None);
+        assert_eq!(
+            changed.ensure_worker_token(&keystore_at([6; 32])).unwrap(),
+            new_token
+        );
+        let seen = engram_worker_harness::join_test_thread(server).unwrap();
+        assert_eq!(seen.len(), 2, "one mint per control head, not per target");
+        assert!(seen
+            .iter()
+            .all(|(method, path, _)| method == "POST" && path.ends_with("/auth")));
     }
 
     #[test]
