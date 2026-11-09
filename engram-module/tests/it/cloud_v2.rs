@@ -3221,24 +3221,16 @@ fn second_device_enrollment(complete: bool) {
                 .temp_dir
                 .join("data/cortexkit/engram/keystore.json")
                 .exists());
-            let first_attempt = proxy.take_requests();
-            assert!(first_attempt
+            assert!(proxy
+                .take_requests()
                 .iter()
                 .any(|request| request.refused && request.path.contains("/chain?")));
-            // The joining device has no account JWT, so its chain read needs a
-            // worker token minted with its own device key. The first attempt
-            // mints it; the retry may reuse it from the daemon's shared token
-            // cache, so `/auth` is required across both attempts, not in each.
-            assert!(
-                first_attempt.iter().any(|request| request.path.ends_with("/auth")),
-                "missing /auth: {first_attempt:?}"
-            );
             proxy.set_refusal(None);
             let completed = rpc(&mut consumer2, route2, 24, "engram.enroll_complete", blobs).await;
             assert_eq!(completed["result"]["enrolled"], true, "{completed}");
             assert_eq!(completed["result"]["devicePseudonym"], hex(&new_pseudonym));
             let requests = proxy.take_requests();
-            for suffix in ["/sync-challenge", "/sync", "/chain?from=0"] {
+            for suffix in ["/sync-challenge", "/sync", "/auth", "/chain?from=0"] {
                 assert!(
                     requests.iter().any(|request| request.path.ends_with(suffix)),
                     "missing {suffix}: {requests:?}"

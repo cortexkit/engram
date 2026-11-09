@@ -545,11 +545,22 @@ struct CloudTransport<'a> {
     kf: &'a crate::keystore::KeystoreFile,
     target: std::cell::OnceCell<crate::cloud::CloudTarget>,
     chain: &'a ChainCache,
+    share_worker_tokens: bool,
 }
 impl CloudTransport<'_> {
     fn target(&self) -> Result<&crate::cloud::CloudTarget> {
         if self.target.get().is_none() {
-            let target = crate::cloud_worker_target_or_reason(self.params, self.ks, Some(self.kf))
+            let target = crate::cloud_target(self.params).ok_or_else(|| refusal("unavailable"))?;
+            let target = if self.share_worker_tokens {
+                // Only identity-log and record calls share tokens. Other cloud
+                // paths need a fresh target's stale-head mint refusal to sync
+                // the persisted control head; sharing would hide that refusal
+                // until the cached token expires.
+                target.with_shared_worker_tokens()
+            } else {
+                target
+            };
+            crate::ensure_worker_token_resyncing(&target, self.ks, Some(self.kf))
                 .map_err(|_| refusal("unavailable"))?;
             self.target
                 .set(target)
@@ -643,6 +654,7 @@ pub fn execute(state: &crate::EngramState, method: &str, params: &Value) -> Resu
         kf,
         target: std::cell::OnceCell::new(),
         chain: &state.agent_sync_chain,
+        share_worker_tokens: true,
     };
     Context {
         ks: &ks,
@@ -717,6 +729,7 @@ fn cut_cloud<T>(
         kf,
         target: std::cell::OnceCell::new(),
         chain: &state.agent_sync_chain,
+        share_worker_tokens: false,
     };
     let prepared = transport.prepare()?;
     let context = Context {

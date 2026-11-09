@@ -11582,10 +11582,15 @@ fn stream_fence_versions_follow_do_commit_order(
     let confirmed = AtomicU64::new(2);
     let requested = AtomicU64::new(2);
     let done = AtomicBool::new(false);
+    // A current fence can legitimately lose every race with the CAS loop.
+    // Reserve occasional admission windows without serializing the other
+    // appends: those still contend with record advances in the Durable Object.
+    let advance_gate = std::sync::Mutex::new(());
     let (attempts, observations) = std::thread::scope(|scope| {
         let advancer = scope.spawn(|| -> Result<(), String> {
             let mut version = 2u64;
             while !done.load(SeqCst) && version < 1_000 {
+                let advancing = advance_gate.lock().map_err(|_| "advance gate poisoned")?;
                 let mut request_id = [0x5a; 16];
                 request_id[..8].copy_from_slice(&version.to_le_bytes());
                 let request = a.sealed_record(request_id, version, key, b"", &STREAM_BMK);
@@ -11598,6 +11603,7 @@ fn stream_fence_versions_follow_do_commit_order(
                 )?;
                 version += 1;
                 confirmed.store(version, SeqCst);
+                drop(advancing);
                 std::thread::sleep(std::time::Duration::from_millis(7));
             }
             Ok(())
@@ -11617,6 +11623,14 @@ fn stream_fence_versions_follow_do_commit_order(
             let mut head = 0;
             let mut attempts = Vec::new();
             for index in 0..20u64 {
+                // Every fourth append holds off CAS from the confirmed-version
+                // read through the append reply, including any in-flight CAS.
+                // Other even appends race freely; odd ones are always stale.
+                let admission_window = if index % 4 == 0 {
+                    Some(advance_gate.lock().map_err(|_| "advance gate poisoned")?)
+                } else {
+                    None
+                };
                 let confirmed_before = confirmed.load(SeqCst);
                 // Odd attempts fence on a version already replaced, so they
                 // must be refused; even ones fence on the newest version known.
@@ -11639,6 +11653,7 @@ fn stream_fence_versions_follow_do_commit_order(
                     wire: request.entries[0].clone(),
                     reply,
                 });
+                drop(admission_window);
                 std::thread::sleep(std::time::Duration::from_millis(3));
             }
             Ok(attempts)
@@ -11722,8 +11737,20 @@ fn stream_fence_versions_follow_do_commit_order(
         }
     }
     if admitted.is_empty() || admitted.len() == attempts.len() {
+        let replies = attempts
+            .iter()
+            .enumerate()
+            .map(|(index, attempt)| {
+                format!(
+                    "append {index}: seq={} fence={} confirmed_before={} requested_after={} HTTP {} {}",
+                    attempt.seq, attempt.fence, attempt.confirmed_before,
+                    attempt.requested_after, attempt.reply.0, attempt.reply.1
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         return Err(format!(
-            "expected both admitted and refused fenced appends, got {} of {} admitted",
+            "expected both admitted and refused fenced appends, got {} of {} admitted\n{replies}",
             admitted.len(),
             attempts.len()
         ));
