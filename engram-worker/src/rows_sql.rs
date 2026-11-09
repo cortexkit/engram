@@ -3199,12 +3199,66 @@ impl<B: SqlBackend> SqlRows<B> {
                 .map_err(RowsError::Storage)?;
         }
         self.ensure_session_claim_fate_schema()?;
+        self.ensure_v3_columns()?;
         // The usage buffer's schema is metering bookkeeping: metered, but
         // kept out of the per-route row budgets like the buffer's other rows.
         for statement in usage_rows::USAGE_SCHEMA {
             self.counting
                 .exec_usage(statement, &[])
                 .map_err(RowsError::Storage)?;
+        }
+        Ok(())
+    }
+
+    // Additive columns preserve the creation code and contents of the kept tables.
+    // Existing accounts stay unready until BackupWipe clears the old backup data.
+    fn ensure_v3_columns(&self) -> R<()> {
+        #[derive(Deserialize)]
+        struct Column {
+            name: String,
+        }
+        for (table, definitions) in [
+            (
+                "v2_registers",
+                &[
+                    "stream_bytes INTEGER NOT NULL DEFAULT 0",
+                    "wrapper_bytes INTEGER NOT NULL DEFAULT 0",
+                    "v3_ready INTEGER NOT NULL DEFAULT 0",
+                    "unspent_allotment INTEGER NOT NULL DEFAULT 0",
+                    "claimed_bytes INTEGER NOT NULL DEFAULT 0",
+                    "claimed_objects INTEGER NOT NULL DEFAULT 0",
+                    "pending_claim_bytes INTEGER NOT NULL DEFAULT 0",
+                    "pending_claim_objects INTEGER NOT NULL DEFAULT 0",
+                    "abandoned_kept_bytes INTEGER NOT NULL DEFAULT 0",
+                    "abandoned_kept_objects INTEGER NOT NULL DEFAULT 0",
+                    "deleting_bytes INTEGER NOT NULL DEFAULT 0",
+                    "deleting_objects INTEGER NOT NULL DEFAULT 0",
+                    "unknown_bytes INTEGER NOT NULL DEFAULT 0 CHECK(unknown_bytes=0)",
+                    "unknown_objects INTEGER NOT NULL DEFAULT 0 CHECK(unknown_objects=0)",
+                    "open_claim_count INTEGER NOT NULL DEFAULT 0",
+                    "in_flight_deletion_count INTEGER NOT NULL DEFAULT 0",
+                    "event_seq INTEGER NOT NULL DEFAULT 0",
+                    "watermark INTEGER NOT NULL DEFAULT 0",
+                    "halted INTEGER NOT NULL DEFAULT 0",
+                ][..],
+            ),
+            ("v2_pins", &["scope BLOB NOT NULL DEFAULT x''"][..]),
+        ] {
+            let columns = self
+                .counting
+                .query_typed::<Column>(
+                    &format!("SELECT name FROM pragma_table_info('{table}') LIMIT 256"),
+                    &[],
+                )
+                .map_err(RowsError::Storage)?;
+            for definition in definitions {
+                let name = definition.split_whitespace().next().unwrap();
+                if !columns.iter().any(|column| column.name == name) {
+                    self.counting
+                        .exec_direct(&format!("ALTER TABLE {table} ADD COLUMN {definition}"), &[])
+                        .map_err(RowsError::Storage)?;
+                }
+            }
         }
         Ok(())
     }
@@ -3779,7 +3833,7 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpdateSupportActiveEntries { dev, rank, id, delta } => ("UPDATE v2_support SET active_entries=active_entries+? WHERE device=? AND rank=? AND object_id=?", vec![SqlParam::Integer(*delta), SqlParam::Blob(dev.to_vec()), SqlParam::Integer(sql_i64(*rank)?), SqlParam::Blob(id.to_vec())]),
             Effect::RecordNonce { nonce, seen_at } => ("INSERT OR REPLACE INTO v2_nonces (nonce,seen_at) VALUES (?,?)", vec![SqlParam::Blob(nonce.to_vec()), SqlParam::Integer(sql_i64(*seen_at)?)]),
             Effect::RecordRate { key, timestamp } => ("INSERT INTO v2_rates (rate_key,timestamp) VALUES (?,?)", vec![SqlParam::Text(key.key.clone()), SqlParam::Integer(sql_i64(*timestamp)?)]),
-            Effect::UpdateRegisters(row) => ("INSERT OR REPLACE INTO v2_registers (id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days) VALUES (1,?,?,?,?,?,?,?,?)", vec![SqlParam::Integer(sql_i64(row.used_bytes)?), SqlParam::Integer(sql_i64(row.quota_bytes)?), SqlParam::Integer(sql_i64(row.current_rank)?), SqlParam::Integer(sql_i64(row.account_generation)?), SqlParam::Integer(sql_i64(row.delete_episode_seq)?), SqlParam::Integer(i64::from(row.purging)), SqlParam::Integer(sql_i64(row.retention_keep_generations)?), row.retention_keep_days.map_or(SqlParam::Null, |days| SqlParam::Integer(i64::from(days)))]),
+            Effect::UpdateRegisters(row) => ("INSERT INTO v2_registers (id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days) VALUES (1,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET used_bytes=excluded.used_bytes,quota_bytes=excluded.quota_bytes,current_rank=excluded.current_rank,account_generation=excluded.account_generation,delete_episode_seq=excluded.delete_episode_seq,purging=excluded.purging,retention_keep_generations=excluded.retention_keep_generations,retention_keep_days=excluded.retention_keep_days", vec![SqlParam::Integer(sql_i64(row.used_bytes)?), SqlParam::Integer(sql_i64(row.quota_bytes)?), SqlParam::Integer(sql_i64(row.current_rank)?), SqlParam::Integer(sql_i64(row.account_generation)?), SqlParam::Integer(sql_i64(row.delete_episode_seq)?), SqlParam::Integer(i64::from(row.purging)), SqlParam::Integer(sql_i64(row.retention_keep_generations)?), row.retention_keep_days.map_or(SqlParam::Null, |days| SqlParam::Integer(i64::from(days)))]),
             Effect::SetControlHead(head) => ("INSERT OR REPLACE INTO v2_control_meta (id,control_head) VALUES (1,?)", vec![SqlParam::Blob(head.to_vec())]),
             Effect::UpsertWrapper(row) => (
                 "INSERT OR REPLACE INTO v2_wrappers(locator,wire_b3,wire_len) VALUES(?,?,?)",

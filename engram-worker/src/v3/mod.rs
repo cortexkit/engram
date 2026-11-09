@@ -7,7 +7,9 @@ pub(crate) mod publish;
 pub(crate) mod retention;
 pub mod routes;
 pub(crate) mod sessions;
+pub mod set_store;
 pub(crate) mod settlement;
+pub mod store;
 pub(crate) mod sweep;
 pub(crate) mod wipe;
 
