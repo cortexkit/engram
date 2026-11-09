@@ -182,6 +182,8 @@ pub struct EngramAccountDo {
     pub(super) purge_finish_writer: futures_util::lock::Mutex<()>,
     pub(super) sync_window: Cell<(u64, u32, u32)>,
     verified_fold: std::rc::Rc<routes_v2::VerifiedFoldCache>,
+    #[cfg(feature = "test-hooks")]
+    pub(super) v3_hooks: RefCell<crate::v3::hooks::Controls>,
 }
 
 #[derive(Default)]
@@ -460,6 +462,8 @@ impl DurableObject for EngramAccountDo {
             purge_finish_writer: futures_util::lock::Mutex::new(()),
             sync_window: Cell::new((0, 0, 0)),
             verified_fold: std::rc::Rc::new(routes_v2::VerifiedFoldCache::default()),
+            #[cfg(feature = "test-hooks")]
+            v3_hooks: RefCell::new(crate::v3::hooks::Controls::default()),
         }
     }
 
@@ -597,6 +601,8 @@ impl EngramAccountDo {
 
     async fn fetch_inner(&self, mut req: Request) -> Result<Response> {
         let request_now = crate::request_now(&req, &self.env)?;
+        #[cfg(feature = "test-hooks")]
+        let request_now = self.v3_hooks.borrow().clock(&self.env, request_now);
         let sync_request = req.path().ends_with("/sync-challenge") || req.path().ends_with("/sync");
         if sync_request {
             // Public challenges and rejected signatures are server overhead,
@@ -1390,6 +1396,8 @@ impl EngramAccountDo {
             return Response::ok("alarm retry completed");
         }
         let now = Date::now().as_millis();
+        #[cfg(feature = "test-hooks")]
+        let now = self.v3_hooks.borrow().clock(&self.env, now);
         if let (Some(followup), _) = self.purge_runtime_state().await? {
             if !followup.ready || followup.deadline <= now {
                 crate::do_rows::route("purge-followup");
@@ -1426,6 +1434,9 @@ impl EngramAccountDo {
         rows.prepare_publish_schema()
             .map_err(|error| Error::RustError(error.to_string()))?;
         self.stage_metering_override(&rows);
+        if let Some(task) = crate::v3::sweep::due_task(&rows, now) {
+            return self.run_v3_alarm(task, &rows, now).await;
+        }
         if crate::do_rows::storage(&self.state)
             .get::<u64>("purge_usage_frozen_at")
             .await?
@@ -1511,6 +1522,27 @@ impl EngramAccountDo {
         self.maybe_send_account_state(&mut rows, now).await;
         self.rearm_publish_alarm(&rows).await?;
         Response::ok(message)
+    }
+
+    pub(crate) async fn run_v3_alarm<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        task: crate::v3::routes::AlarmTask,
+        rows: &rows_sql::SqlRows<B>,
+        now: u64,
+    ) -> Result<Response> {
+        use crate::v3::{self, routes::AlarmTask};
+        match task {
+            AlarmTask::PublishExpiry => v3::publish::alarm(task, rows, self, now).await,
+            AlarmTask::ResolveAbandoned => v3::settlement::alarm(task, rows, self, now).await,
+            AlarmTask::Retention | AlarmTask::PinSweep | AlarmTask::GenerationRemoval => {
+                v3::retention::alarm(task, rows, self, now).await
+            }
+            AlarmTask::Sweep => v3::sweep::alarm(task, rows, self, now).await,
+            AlarmTask::IndexExpiry => v3::sessions::alarm(task, rows, self, now).await,
+            AlarmTask::BackupWipe | AlarmTask::Purge => {
+                v3::wipe::alarm(task, rows, self, now).await
+            }
+        }
     }
 
     /// One run of the usage drain: seal completed hours into pending facts,

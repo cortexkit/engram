@@ -38,6 +38,7 @@ mod do_rows;
 mod objects;
 mod session_do;
 mod session_sql_state;
+pub mod v3;
 mod wrapper_routes;
 
 pub use account_do::rows_sql::metering;
@@ -259,7 +260,12 @@ pub(crate) const TEST_CLOCK_BINDING: &str = "TEST_CLOCK";
 /// PUT, is minted per ceremony against one specific wrapper, and is verified
 /// INSIDE the DO — so dropping it here makes account creation unreachable
 /// while every individual component reads as correct.
-pub(crate) const FORWARDED_AUTHZ_HEADERS: &[&str] = &[auth::ATTESTATION_HEADER, TEST_CLOCK_HEADER];
+pub(crate) const FORWARDED_AUTHZ_HEADERS: &[&str] = &[
+    auth::ATTESTATION_HEADER,
+    TEST_CLOCK_HEADER,
+    v3::routes::OPERATION_HEADER,
+    "content-type",
+];
 
 /// Copy the authorization headers a rebuilt internal request must preserve.
 ///
@@ -1119,6 +1125,27 @@ enum EdgeRoute<'a> {
 }
 
 fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRoute<'a> {
+    if let ["a", account_id, endpoint] = segments {
+        if v3::routes::Route::ALL.iter().any(|route| {
+            *route != v3::routes::Route::ObjectPut
+                && route.key().0 == *endpoint
+                && route.method() == method.to_string()
+        }) {
+            return EdgeRoute::AccountDo {
+                account_id,
+                route: endpoint,
+                trailing_segment: None,
+            };
+        }
+    }
+    #[cfg(feature = "test-hooks")]
+    if let (Method::Post, ["a", account_id, "test-v3"]) = (method, segments) {
+        return EdgeRoute::AccountDo {
+            account_id,
+            route: "test-v3",
+            trailing_segment: None,
+        };
+    }
     match (method, segments) {
         (Method::Get | Method::Put, ["a", account_id, "cut", cut_id])
             if canonical_account_id(cut_id) =>
@@ -1291,7 +1318,39 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 Response::error("identity backend unavailable", 503)
             }
         },
-        EdgeRoute::PutObject(object_id) => objects::put_object(req, &env, object_id).await,
+        EdgeRoute::PutObject(object_id) => {
+            let has_v3 = req
+                .headers()
+                .get(engram_core::cloud::v3::claim::CLAIM_HEADER)?
+                .is_some();
+            let mut has_v2 = false;
+            for header in [
+                CLAIM_RECEIPT_HEADER,
+                CLAIM_BATCH_HEADER,
+                CLAIM_DOMAIN_HEADER,
+            ] {
+                has_v2 |= req.headers().get(header)?.is_some();
+            }
+            match v3::routes::object_put_route(has_v3, has_v2) {
+                Ok(Some(route)) => {
+                    if let Some(response) =
+                        precheck_content_length(&req, v3_route_content_length_limit(route))
+                    {
+                        return response;
+                    }
+                    let claims = match auth::verify_request_jwt(&req, &env).await {
+                        Ok(claims) => claims,
+                        Err(response) => return response,
+                    };
+                    if let Some(code) = v3_route_credential_denial(claims.profile, route) {
+                        return typed_error(403, code);
+                    }
+                    v3::publish::put_object(req, &env, object_id).await
+                }
+                Ok(None) => objects::put_object(req, &env, object_id).await,
+                Err(code) => typed_error(400, code),
+            }
+        }
         EdgeRoute::GetObject(object_id) => objects::get_object(req, &env, &ctx, object_id).await,
         EdgeRoute::PutWrapper(locator) => wrapper_routes::put_wrapper(req, &env, locator).await,
         EdgeRoute::GetWrapper(locator) => {
@@ -1560,6 +1619,14 @@ async fn forward_to_account_do(
     trailing_segment: Option<&str>,
 ) -> Result<Response> {
     let unauthenticated_sync = is_unauthenticated_sync_route(&req.method(), route);
+    let binary_route = match v3::routes::header_route(
+        route,
+        req.headers().get(v3::routes::OPERATION_HEADER)?.as_deref(),
+        req.headers().get("content-type")?.as_deref(),
+    ) {
+        Ok(route) => route,
+        Err(code) => return typed_error(400, code),
+    };
     if unauthenticated_sync {
         // This isolate-local abuse bound is separate from account admission:
         // after repeated unverified refusals, stop this source before DO/SQL
@@ -1630,6 +1697,16 @@ async fn forward_to_account_do(
         }))?
         .with_status(403));
     }
+    if let Some(binary_route) = binary_route {
+        if let Some(code) = v3_route_credential_denial(claims.profile, binary_route) {
+            return typed_error(403, code);
+        }
+    }
+    if let Some(v3_route) = v3::routes::served_route(req.method().as_ref(), &req.path(), "") {
+        if let Some(code) = v3_route_credential_denial(claims.profile, v3_route) {
+            return typed_error(403, code);
+        }
+    }
     if route == "session-index"
         && req
             .headers()
@@ -1642,7 +1719,10 @@ async fn forward_to_account_do(
                 .with_status(411),
         );
     }
-    if let Some(limit) = account_route_content_length_limit(route) {
+    if let Some(limit) = binary_route
+        .map(v3_route_content_length_limit)
+        .or_else(|| account_route_content_length_limit(route))
+    {
         if let Some(response) = precheck_content_length(&req, limit) {
             if account_route_typed_too_large(route) {
                 return Ok(Response::from_json(
@@ -1671,7 +1751,10 @@ async fn forward_to_account_do(
     if !matches!(req.method(), Method::Get | Method::Head)
         && !(req.method() == Method::Delete && route == "purge" && req.inner().body().is_none())
     {
-        let limit = account_route_content_length_limit(route).unwrap_or(MAX_SIGNED_OP_BYTES);
+        let limit = binary_route
+            .map(v3_route_content_length_limit)
+            .or_else(|| account_route_content_length_limit(route))
+            .unwrap_or(MAX_SIGNED_OP_BYTES);
         let Some(body) = read_limited_body(&mut req, limit).await? else {
             if account_route_typed_too_large(route) {
                 return Ok(Response::from_json(
@@ -1681,9 +1764,23 @@ async fn forward_to_account_do(
             }
             return Response::error("body exceeds maximum request size", 413);
         };
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
-            if !json_integers_are_exact(&value) {
-                return typed_error(400, "sql_integer_precision_overflow");
+        if binary_route.is_none() {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
+                if !json_integers_are_exact(&value) {
+                    return typed_error(400, "sql_integer_precision_overflow");
+                }
+                match v3::json_route(route, &value) {
+                    v3::RouteProbe::InvalidRequest => return typed_error(400, "invalid_request"),
+                    v3::RouteProbe::Matched(v3_route) => {
+                        if let Some(code) = v3_route_credential_denial(claims.profile, v3_route) {
+                            return typed_error(403, code);
+                        }
+                        if body.len() as u64 > v3_route_content_length_limit(v3_route) {
+                            return typed_error(413, "body_too_large");
+                        }
+                    }
+                    v3::RouteProbe::NotV3 => {}
+                }
             }
         }
         init.with_body(Some(body.into()));
@@ -1718,6 +1815,127 @@ async fn forward_to_account_do(
     let ns = env.durable_object("ENGRAM_ACCOUNT")?;
     let stub = ns.id_from_name(account_id)?.get_stub()?;
     stub.fetch_with_request(forwarded).await
+}
+
+fn v3_route_credential_denial(
+    profile: auth::CredentialProfile,
+    route: v3::routes::Route,
+) -> Option<&'static str> {
+    match (profile, route.credential()) {
+        (auth::CredentialProfile::AccountJwt, v3::routes::Credential::Device) => {
+            Some("device_token_required")
+        }
+        (auth::CredentialProfile::WorkerToken, v3::routes::Credential::Account) => {
+            Some("worker_token_forbidden")
+        }
+        _ => None,
+    }
+}
+
+fn v3_route_content_length_limit(route: v3::routes::Route) -> u64 {
+    route.body_limit()
+}
+
+#[cfg(test)]
+mod v3_registration_tests {
+    use super::*;
+    use v3::routes::{Credential, Route};
+
+    #[test]
+    fn t_i1_edge_credentials_and_sizes_cover_every_v3_pair() {
+        for route in Route::ALL {
+            let (endpoint, _) = route.key();
+            if *route == Route::ObjectPut {
+                assert!(matches!(
+                    classify_edge_route(&Method::Put, &["o", "01010101010101010101010101010101"]),
+                    EdgeRoute::PutObject(_)
+                ));
+                assert_eq!(route.credential(), Credential::Device);
+                assert_eq!(v3_route_content_length_limit(*route), MAX_PUT_BYTES);
+                continue;
+            }
+            let method = if route.method() == "GET" {
+                Method::Get
+            } else {
+                Method::Post
+            };
+            assert!(
+                matches!(classify_edge_route(&method, &["a", "01010101010101010101010101010101", endpoint]),
+                EdgeRoute::AccountDo { route: classified, .. } if classified == endpoint)
+            );
+            let (allowed, denied, code) = match route.credential() {
+                Credential::Device => (
+                    auth::CredentialProfile::WorkerToken,
+                    auth::CredentialProfile::AccountJwt,
+                    "device_token_required",
+                ),
+                Credential::Account => (
+                    auth::CredentialProfile::AccountJwt,
+                    auth::CredentialProfile::WorkerToken,
+                    "worker_token_forbidden",
+                ),
+            };
+            assert_eq!(v3_route_credential_denial(allowed, *route), None);
+            assert_eq!(v3_route_credential_denial(denied, *route), Some(code));
+            assert_eq!(
+                v3_route_content_length_limit(*route),
+                if *route == Route::Generations {
+                    0
+                } else {
+                    MAX_SIGNED_OP_BYTES
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn t_i1_rebuilt_bodies_do_not_parse_v2_operations() {
+        for route in Route::ALL {
+            let (endpoint, operation) = route.key();
+            if !matches!(endpoint, "publish" | "session" | "restore") {
+                continue;
+            }
+            let body = if endpoint == "publish" {
+                serde_json::json!({"request":{"op":operation}})
+            } else {
+                serde_json::json!({"operation":operation})
+            };
+            assert_eq!(v3::route_in_body(endpoint, &body), Some(*route));
+            if *route == Route::CommitPage {
+                assert_eq!(
+                    v3::json_route(endpoint, &body),
+                    v3::RouteProbe::InvalidRequest
+                );
+            } else {
+                assert_eq!(
+                    v3::json_route(endpoint, &body),
+                    v3::RouteProbe::Matched(*route)
+                );
+            }
+            if let Some(old) = operation.strip_prefix("v3.") {
+                let body = if endpoint == "publish" {
+                    serde_json::json!({"request":{"op":old}})
+                } else {
+                    serde_json::json!({"operation":old})
+                };
+                assert_eq!(v3::route_in_body(endpoint, &body), None);
+            }
+        }
+        assert_eq!(
+            v3::route_in_body("lifecycle", &serde_json::json!({"operation":"backup_wipe"})),
+            None
+        );
+        assert_eq!(
+            v3::lifecycle_route(&engram_core::control::LifecycleAct::BackupWipe),
+            Some(Route::BackupWipe)
+        );
+        assert_eq!(
+            v3::lifecycle_route(&engram_core::control::LifecycleAct::ReleaseEntryFloors {
+                floors: vec![]
+            }),
+            Some(Route::ReleaseEntryFloors)
+        );
+    }
 }
 
 /// Forward the bearer-less device-auth edge route after cheap structural

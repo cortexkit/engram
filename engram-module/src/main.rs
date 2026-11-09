@@ -20,6 +20,7 @@
 
 mod agent_sync;
 mod approval;
+mod backup_wipe;
 mod capture_hold;
 mod capture_manifest;
 mod cloud;
@@ -90,6 +91,7 @@ const ENROLL_COMPLETE_OP: &str = "engram.enroll_complete";
 const REVOKE_OP: &str = "engram.revoke";
 const RECOVERY_CONFIRM_OP: &str = "engram.recovery_confirm";
 const PURGE_OP: &str = "engram.purge";
+const BACKUP_WIPE_OP: &str = "engram.backup_wipe";
 const UNENROLL_OP: &str = "engram.unenroll";
 const QUOTA_SET_OP: &str = "engram.quota_set";
 const SESSION_ADMIT_OP: &str = "session.admit";
@@ -22598,6 +22600,7 @@ const MANAGEMENT_OPS: &[&str] = &[
     REVOKE_OP,
     RECOVERY_CONFIRM_OP,
     PURGE_OP,
+    BACKUP_WIPE_OP,
     UNENROLL_OP,
     QUOTA_SET_OP,
     VERIFY_OP,
@@ -22679,6 +22682,7 @@ fn dispatch_management_op(
         REVOKE_OP => state.revoke(params),
         RECOVERY_CONFIRM_OP => state.recovery_confirm(params),
         PURGE_OP => state.purge(params),
+        BACKUP_WIPE_OP => backup_wipe::handle(state, params),
         UNENROLL_OP => state.unenroll(params),
         QUOTA_SET_OP => state.quota_set(params),
         VERIFY_OP => state.backup_verify(params),
@@ -22843,6 +22847,11 @@ fn manifest(module_id: &str) -> ModuleManifest {
                     name: BACKUP_STATUS_OP.to_string(),
                     kind: ManagementOperationKind::Query,
                     description: Some("Report capture, publish, retention and GC state for this device.".to_string()),
+                },
+                ManagementOperation {
+                    name: BACKUP_WIPE_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Wipe backup and session data while preserving account, agent sync and device streams.".to_string()),
                 },
                 ManagementOperation {
                     name: BACKUP_RUN_OP.to_string(),

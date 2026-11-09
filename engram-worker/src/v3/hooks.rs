@@ -1,0 +1,164 @@
+//! Runtime controls require both the test-hooks build and TEST_ROW_COUNTERS binding.
+
+use super::routes::{AlarmTask, SweepPhase};
+use crate::account_do::{
+    rows_sql::{AccountRows, SqlBackend, SqlRows},
+    EngramAccountDo,
+};
+use serde::{Deserialize, Serialize};
+use worker::{Env, Error, Method, Request, Response, Result};
+
+/// Await boundaries used by publish, resolution, deletion and resumable wipes.
+/// WipePage is hit after every page, not only after the last page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CrashPoint {
+    MirrorPut,
+    ResolutionHead,
+    IntentPut,
+    R2Delete,
+    WipePage,
+}
+
+impl CrashPoint {
+    pub const ALL: &'static [Self] = &[
+        Self::MirrorPut,
+        Self::ResolutionHead,
+        Self::IntentPut,
+        Self::R2Delete,
+        Self::WipePage,
+    ];
+}
+
+/// Isolate-local test state belongs to one account Durable Object, never a shared global.
+#[derive(Default)]
+pub struct Controls {
+    offset_ms: i64,
+    crash: Option<CrashPoint>,
+}
+
+impl Controls {
+    pub fn clock(&self, env: &Env, now: u64) -> u64 {
+        self.offset_clock(crate::test_hooks_enabled(env), now)
+    }
+
+    fn offset_clock(&self, enabled: bool, now: u64) -> u64 {
+        if enabled {
+            now.saturating_add_signed(self.offset_ms)
+        } else {
+            now
+        }
+    }
+
+    fn hit(&mut self, enabled: bool, point: CrashPoint) -> bool {
+        if enabled && self.crash == Some(point) {
+            self.crash = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Call immediately after the named await succeeds, before recording its result.
+pub fn after_await(account: &EngramAccountDo, point: CrashPoint) -> Result<()> {
+    if account
+        .v3_hooks
+        .borrow_mut()
+        .hit(crate::test_hooks_enabled(&account.env), point)
+    {
+        Err(Error::RustError(format!(
+            "injected v3 crash after {point:?}"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum Command {
+    ClockOffset { offset_ms: i64 },
+    CrashAfter { point: CrashPoint },
+    RunAlarm { task: AlarmTask },
+    RunSweepPhase { phase: SweepPhase },
+    Reset,
+}
+
+pub(crate) async fn dispatch<B: SqlBackend + 'static>(
+    req: &mut Request,
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+) -> Option<Result<Response>> {
+    if req.method() != Method::Post || !req.path().ends_with("/test-v3") {
+        return None;
+    }
+    if !crate::test_hooks_enabled(&account.env) {
+        return Some(Response::error("not found", 404));
+    }
+    Some(
+        async {
+            let command = req.json::<Command>().await?;
+            match command {
+                Command::ClockOffset { offset_ms } => {
+                    account.v3_hooks.borrow_mut().offset_ms = offset_ms
+                }
+                Command::CrashAfter { point } => account.v3_hooks.borrow_mut().crash = Some(point),
+                Command::RunAlarm { task } => {
+                    return account.run_v3_alarm(task, rows, rows.request_time()).await
+                }
+                Command::RunSweepPhase { phase } => {
+                    return super::sweep::run_phase(phase, rows, account, rows.request_time()).await
+                }
+                Command::Reset => *account.v3_hooks.borrow_mut() = Controls::default(),
+            }
+            Response::ok("configured")
+        }
+        .await,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v3_hooks_clock_offset_is_gated_and_saturating() {
+        let mut controls = Controls {
+            offset_ms: 250,
+            crash: None,
+        };
+        assert_eq!(controls.offset_clock(false, 1000), 1000);
+        assert_eq!(controls.offset_clock(true, 1000), 1250);
+        controls.offset_ms = -2000;
+        assert_eq!(controls.offset_clock(true, 1000), 0);
+        controls.offset_ms = 2000;
+        assert_eq!(controls.offset_clock(true, u64::MAX - 1), u64::MAX);
+    }
+
+    #[test]
+    fn v3_hooks_declare_every_trigger_and_gate_crashes() {
+        for task in AlarmTask::ALL {
+            let body = serde_json::json!({"operation":"run_alarm", "task":task});
+            assert!(matches!(
+                serde_json::from_value::<Command>(body).unwrap(),
+                Command::RunAlarm { .. }
+            ));
+        }
+        for phase in SweepPhase::ALL {
+            let body = serde_json::json!({"operation":"run_sweep_phase", "phase":phase});
+            assert!(matches!(
+                serde_json::from_value::<Command>(body).unwrap(),
+                Command::RunSweepPhase { .. }
+            ));
+        }
+        for point in CrashPoint::ALL {
+            let mut controls = Controls {
+                offset_ms: 0,
+                crash: Some(*point),
+            };
+            assert!(!controls.hit(false, *point));
+            assert!(controls.hit(true, *point));
+            assert!(!controls.hit(true, *point));
+        }
+    }
+}

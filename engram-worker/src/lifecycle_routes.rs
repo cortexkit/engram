@@ -361,8 +361,7 @@ fn act_effects(
     let current_generation = registers.account_generation;
     let refuse = |code: &str| Err(RowsError::Conflict(code.into()));
     let integers: Vec<u64> = match act {
-        // BackupWipe will clear backup and session data while keeping the account, roster and agent data. The Worker cannot do that yet, so it refuses the act.
-        LifecycleAct::BackupWipe => return refuse("control_record_invalid"),
+        LifecycleAct::BackupWipe => Vec::new(),
         LifecycleAct::QuotaLower { quota_bytes } => vec![*quota_bytes],
         LifecycleAct::RetentionPolicySet {
             keep_generations, ..
@@ -376,46 +375,14 @@ fn act_effects(
         crate::bounded_sql_integer(value).map_err(|code| RowsError::InvalidInput(code.into()))?;
     }
     match act {
-        // BackupWipe will clear backup and session data while keeping the account, roster and agent data. The Worker cannot do that yet, so it refuses the act.
-        LifecycleAct::BackupWipe => refuse("control_record_invalid"),
+        LifecycleAct::BackupWipe => crate::v3::wipe::lifecycle(rows, act),
         LifecycleAct::PurgeRequest => {
             registers.purging = true;
             Ok(vec![Effect::UpdateRegisters(registers)])
         }
-        LifecycleAct::RetentionPolicySet {
-            keep_generations,
-            keep_days,
-        } => {
-            if *keep_generations == 0 {
-                return refuse("keep_generations_zero");
-            }
-            if *keep_days == Some(0) {
-                return refuse("keep_days_zero");
-            }
-            registers.retention_keep_generations = *keep_generations;
-            registers.retention_keep_days = *keep_days;
-            // Apply the new policy on the next alarm rather than at the next
-            // periodic demotion walk (CLOUD_PLANE_V2_RECLAMATION.md §7.4).
-            Ok(vec![
-                Effect::UpdateRegisters(registers),
-                Effect::SetTask(rows_sql::TaskRow {
-                    kind: rows_sql::TaskKind::Demotion,
-                    cursor: None,
-                    deadline: rows.request_time(),
-                }),
-            ])
+        LifecycleAct::RetentionPolicySet { .. } | LifecycleAct::ReleaseEntryFloors { .. } => {
+            crate::v3::retention::lifecycle(rows, act)
         }
-        LifecycleAct::ReleaseEntryFloors { floors } => Ok(floors
-            .iter()
-            .map(|floor| Effect::SetFloorRelease {
-                dev: floor.device,
-                entry: floor.entry,
-                release: rows_sql::FloorRelease {
-                    rank: floor.rank,
-                    at: rows.request_time(),
-                },
-            })
-            .collect()),
         LifecycleAct::ReclaimUnknown { objects } => {
             // All or nothing: one ineligible object refuses the whole batch.
             let mut effects = Vec::with_capacity(objects.len() * 2);
