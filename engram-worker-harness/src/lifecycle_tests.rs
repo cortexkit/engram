@@ -108,6 +108,29 @@ fn collision_detection_ignores_previous_spawn_output() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn offline_operations_retain_action_and_restart_errors() {
+    assert_eq!(finish_offline_operation("rows", Ok(7), Ok(())), Ok(7));
+    for (action, restart, expected) in [
+        (Err("bad SQL".into()), Ok(()), "rows: bad SQL"),
+        (
+            Ok(()),
+            Err("inspector unavailable".into()),
+            "rows: restart failed: inspector unavailable",
+        ),
+        (
+            Err("bad SQL".into()),
+            Err("inspector unavailable".into()),
+            "rows: bad SQL; restart also failed: inspector unavailable",
+        ),
+    ] {
+        assert_eq!(
+            finish_offline_operation("rows", action, restart).unwrap_err(),
+            expected
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn orphan_reaper_refuses_unsafe_and_unowned_groups() {

@@ -1174,7 +1174,6 @@ pub struct WorkerHarness {
     persist_dir: PathBuf,
     log_path: PathBuf,
     port: u16,
-    inspector_port: u16,
     jwks: Option<LocalJwks>,
     worker: Option<WorkerProcess>,
     /// How many times this harness has started Wrangler; every start after
@@ -1289,7 +1288,6 @@ impl WorkerHarness {
             persist_dir,
             log_path,
             port: 0,
-            inspector_port: 0,
             jwks: Some(jwks),
             worker: None,
             wrangler_starts: 0,
@@ -1310,10 +1308,6 @@ impl WorkerHarness {
         let mut attempt = 0;
         loop {
             harness.port = available_port()?;
-            harness.inspector_port = available_port()?;
-            while harness.inspector_port == harness.port {
-                harness.inspector_port = available_port()?;
-            }
             match harness.spawn_worker() {
                 Ok(()) => return Ok(harness),
                 Err(_) if harness.spawn_collision && attempt < PORT_COLLISION_RETRIES => {
@@ -1385,13 +1379,10 @@ impl WorkerHarness {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| action(&self.persist_dir)));
         let restart = self.spawn_worker();
         match outcome {
-            Ok(Ok(value)) => restart.map(|()| value),
-            Ok(Err(error)) => {
-                let _ = restart;
-                Err(error)
-            }
+            Ok(result) => finish_offline_operation("with_worker_stopped", result, restart),
             Err(payload) => {
-                let _ = restart;
+                let _ =
+                    finish_offline_operation("with_worker_stopped after panic", Ok(()), restart);
                 std::panic::resume_unwind(payload)
             }
         }
@@ -1407,9 +1398,11 @@ impl WorkerHarness {
         let result = open_account_do(&self.persist_dir, account_id)
             .and_then(|(connection, _)| action(&connection));
         let restart = self.spawn_worker();
-        let value = result?;
-        restart?;
-        Ok(value)
+        finish_offline_operation(
+            &format!("offline account SQL for {}", hex(&account_id)),
+            result,
+            restart,
+        )
     }
 
     /// Delete every stored roster key binding, leaving the roster itself
@@ -2012,7 +2005,7 @@ impl WorkerHarness {
     }
 
     /// [`Self::account_rows`] then [`Self::age_account_clock`] in one runtime
-    /// stop: every stop rebuilds and restarts the Worker, the slow part of the
+    /// stop: every stop restarts the runtime, the slow part of the
     /// reclamation trials.
     pub fn read_then_age_account_clock(
         &mut self,
@@ -2105,7 +2098,11 @@ impl WorkerHarness {
                 .arg("--port")
                 .arg(self.port.to_string())
                 .arg("--inspector-port")
-                .arg(self.inspector_port.to_string())
+                // Keep the inspector kernel-allocated at bind time. A port
+                // selected then released here can be taken by Miniflare's
+                // loopback server before workerd starts, leaving runtime.ready
+                // waiting forever for the inspector's listen event.
+                .arg("0")
                 .arg("--persist-to")
                 .arg(&self.persist_dir)
                 // The derived config: no `[build]`, so this start compiles nothing.
@@ -2174,7 +2171,7 @@ impl WorkerHarness {
                 )
                 .arg(&self.persist_dir)
                 .arg(self.port.to_string())
-                .arg(self.inspector_port.to_string())
+                .arg("0")
                 .arg(bindings.to_string());
         }
         command
@@ -2346,7 +2343,7 @@ impl WorkerHarness {
             "owner_pid": std::process::id(),
             "wrangler_pid": self.worker.as_ref().map(|worker| worker.child.lock().unwrap_or_else(|p| p.into_inner()).id()),
             "worker_port": self.port,
-            "inspector_port": self.inspector_port,
+            "inspector_port": 0,
             "wrangler_starts": self.wrangler_starts,
             "workerds": format!("{:?}", evidence::workerds(&self.root, self.port)),
         });
@@ -3462,6 +3459,27 @@ fn age_clock(connection: &Connection, by_ms: u64) -> Result<(), String> {
         connection.execute("UPDATE v2_session_claim_expiry_sweep SET value=json_set(value,'$.wake_at',MAX(0,json_extract(value,'$.wake_at')-?1),'$.after[0]',MAX(0,json_extract(value,'$.after[0]')-?1))",params![by]).map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+// Both failures matter: a bad SQL action must not hide a failed restart, and
+// callers that handle the returned error still need its cause in captured logs.
+fn finish_offline_operation<T>(
+    operation: &str,
+    result: Result<T, String>,
+    restart: Result<(), String>,
+) -> Result<T, String> {
+    let result = match (result, restart) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(format!("{operation}: {error}")),
+        (Ok(_), Err(error)) => Err(format!("{operation}: restart failed: {error}")),
+        (Err(error), Err(restart)) => Err(format!(
+            "{operation}: {error}; restart also failed: {restart}"
+        )),
+    };
+    if let Err(error) = &result {
+        eprintln!("real_worker harness: {error}");
+    }
+    result
 }
 
 /// Run a read-only query, returning every column as text (blobs as hex).
@@ -4964,7 +4982,6 @@ mod runtime_gate_tests {
             log_path: root.join(evidence::WRANGLER_LOG),
             root,
             port: 0,
-            inspector_port: 0,
             jwks: None,
             worker: None,
             wrangler_starts: 0,
