@@ -7,12 +7,14 @@
 pub mod claim;
 pub mod closure;
 mod codec;
+pub mod decide;
 pub mod genset;
 pub mod idset;
 pub mod mirror;
 pub mod publication;
 pub mod refusal;
 pub mod session;
+pub mod store;
 
 pub type Id = [u8; 16];
 pub type Digest = [u8; 16];
