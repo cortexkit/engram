@@ -210,6 +210,18 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
     match method {
         "cut.seal" => {
             let items = parse_items(params)?;
+            // Reserve containers under their upload lanes, in canonical order,
+            // so idle release cannot pass its reservation check during a seal.
+            let sessions: std::collections::BTreeSet<_> =
+                items.iter().map(|item| item.session_ref).collect();
+            let lanes: Vec<_> = sessions
+                .iter()
+                .map(|id| state.session_lane_for(*id))
+                .collect();
+            let _lanes: Vec<_> = lanes
+                .iter()
+                .map(|lane| lane.lock().map_err(storage))
+                .collect::<Result<_>>()?;
             let author = state
                 .enrollment()
                 .ok_or_else(|| refusal("unavailable"))?

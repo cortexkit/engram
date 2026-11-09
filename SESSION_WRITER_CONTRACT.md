@@ -405,6 +405,25 @@ the lease is no longer writable. An admit that lands before that read and is
 not yet in the cloud makes the handoff refuse `handoff_not_covered` instead of
 releasing.
 
+An idle session releases its cloud writer lease after its WAL end has stayed
+unchanged for at least the writer's 30-minute idle-fold window, and only once
+the cloud confirms every durable record and the head is folded. Pending
+uploads, claims, fold publications, unreleased cuts, handoff/takeover work,
+trim requests and compaction sweeps keep the lease held. The daemon persists
+the release purpose and term and reconciles a lost release reply before
+allowing writes; the completed lease is `Inactive`, not lost data. Session
+roots and data remain protected and readable. `session.read`, `session.digest`
+and cut-bound reads do not acquire a writer lease.
+
+The next admit, or another operation that needs the writer, acquires normally
+without force. If the session already has a cloud head, acquisition can answer
+`lease_acquiring` while the scheduler verifies and imports that head; retry
+with the current stream offset after verification. A live foreign holder is
+still refused `lease_held_elsewhere`. The new term fences publications from
+the released term, so releasing an idle stream never permits two writers to
+interleave. Sealing a cut remains local; its background coverage acquires the
+lease when necessary.
+
 Door `session.cover {sessionRef}` flushes and waits: it drives one writer pass
 for the session, queuing behind any pass already holding the upload lane, and
 then returns `{durableOffset, cloudOffset}` for the caller's stream. Its

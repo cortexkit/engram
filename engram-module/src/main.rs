@@ -3543,15 +3543,16 @@ struct EngramState {
     /// the WAL watermark it read at its barrier; later records get higher
     /// sequence numbers and go in the next pass.
     session_lane: std::sync::Mutex<std::collections::HashMap<[u8; 16], Arc<std::sync::Mutex<()>>>>,
-    /// Per-session handoff fence (`session_handoff_fence_for`). Its single
-    /// purpose is to keep door admits out of a handoff's final window: from
+    /// Per-session handoff fence (`session_handoff_fence_for`). It keeps door
+    /// admits and new trim requests out of a lease release's final window: from
     /// the handoff's last read of the local WAL end, which it compares with
     /// the cloud token's coverage, until its lease release has persisted
     /// `Handoff`. On a first handoff attempt the lease is still `Active`
     /// during that window, so the store's transaction check alone would
     /// accept an admit that the released head never covers. (A retried
     /// handoff already starts in `Handoff` or `Ambiguous`, which the store
-    /// refuses.) A door admit holds it only for its local checks and append.
+    /// refuses.) Idle release uses the same fence after checking its settled
+    /// writer state. A door admit holds it only for local checks and append.
     /// See `session_handoff_in_store` for how long a handoff can hold it.
     session_handoff_fence:
         std::sync::Mutex<std::collections::HashMap<[u8; 16], Arc<std::sync::Mutex<()>>>>,
@@ -8549,7 +8550,7 @@ impl EngramState {
             "session admission requires the module store".into(),
         ))?;
         let row = store.get_lease_state(session_ref).map_err(store_error)?;
-        let row = match row {
+        let mut row = match row {
             Some(row) => row,
             None => {
                 let row = engram_store::LeaseRow {
@@ -8568,6 +8569,46 @@ impl EngramState {
                 row
             }
         };
+        if row.state == engram_store::LeaseState::Inactive
+            && read_fold_journal(store, session_ref)
+                .map_err(|error| ("writer_fold_failed".into(), error))?
+                .idle_release_term
+                .is_some_and(|term| Some(term) == row.classification_term)
+        {
+            let (ks, target) = self.enrollment().zip(cloud_target(params)).ok_or((
+                "lease_unavailable".into(),
+                "the idle writer lease must be acquired before admission".into(),
+            ))?;
+            ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
+                .map_err(|error| ("lease_unavailable".into(), format!("{error:?}")))?;
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target: target.clone(),
+                account_id: ks.account_id,
+                session_ref,
+                holder: ks.device_pseudonym,
+            };
+            let mut driver =
+                session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+                    .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            driver.acquire(false).map_err(|error| {
+                (
+                    if matches!(error, session::lease_driver::DriverError::ForeignHolder) {
+                        "lease_held_elsewhere".into()
+                    } else {
+                        "lease_unavailable".into()
+                    },
+                    format!("{error:?}"),
+                )
+            })?;
+            self.complete_takeover_verify(&target, &ks, session_ref)?;
+            row = store
+                .get_lease_state(session_ref)
+                .map_err(store_error)?
+                .ok_or((
+                    "not_found".into(),
+                    "session lease missing after acquisition".into(),
+                ))?;
+        }
         // Producer records are length-framed by engram; opaque payloads need
         // not be self-delimiting for another device to replay them exactly.
         let stream = params.get("stream").map_or(Ok("host"), |value| {
@@ -10554,26 +10595,33 @@ impl EngramState {
                 self.log_session_renewal_skip(row.session_ref, &reason);
                 continue;
             }
-            let _verification_lease = if row.state == engram_store::LeaseState::TakeoverVerify {
-                if row.acquire_id.is_some()
+            if row.state == engram_store::LeaseState::TakeoverVerify
+                && (row.acquire_id.is_some()
                     || row.renewal_deadline_unix_ms.is_none_or(|deadline| {
                         session_wall_now_ms().saturating_add(30_000) < deadline
-                    })
+                    }))
+            {
+                continue;
+            }
+            // Idle release shares this lane with renewal. Re-read after taking
+            // it so a snapshot from before release cannot renew the old term.
+            let _lease = match session_door::VERIFY_LEASE_LANE.lock() {
+                Ok(guard) => guard,
+                Err(_) => return Outcome::RetrySetup,
+            };
+            let row = match store.get_lease_state(row.session_ref) {
+                Ok(Some(current))
+                    if matches!(
+                        current.state,
+                        engram_store::LeaseState::Active
+                            | engram_store::LeaseState::Uncertain
+                            | engram_store::LeaseState::TakeoverVerify
+                    ) =>
                 {
-                    continue;
+                    current
                 }
-                match session_door::VERIFY_LEASE_LANE.lock() {
-                    Ok(guard) => Some(guard),
-                    Err(error) => {
-                        self.log_session_recovery_failure(
-                            row.session_ref,
-                            &format!("acquire takeover lease lane: {error:?}"),
-                        );
-                        return Outcome::RetrySetup;
-                    }
-                }
-            } else {
-                None
+                Ok(_) => continue,
+                Err(_) => return Outcome::RetrySetup,
             };
             let transport = session::lease_driver::CloudLeaseTransport {
                 target: target.clone(),
@@ -10683,6 +10731,170 @@ impl EngramState {
         Arc::clone(fences.entry(session_ref).or_default())
     }
 
+    /// Called with the upload lane held. An unchanged WAL for the fold idle
+    /// window proves quiet even across restarts; a fold timer alone cannot,
+    /// because active streams also fold on size and barrier thresholds.
+    fn release_idle_session(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+    ) -> Result<bool, String> {
+        use engram_store::LeaseState;
+        let store = self.store.as_ref().ok_or("session store unavailable")?;
+        let fence = self.session_handoff_fence_for(session_ref);
+        let _fence = fence.lock().map_err(|e| e.to_string())?;
+        let _lease = session_door::VERIFY_LEASE_LANE
+            .lock()
+            .map_err(|e| e.to_string())?;
+        let row = store
+            .get_lease_state(session_ref)
+            .map_err(|e| e.to_string())?
+            .ok_or("session lease missing")?;
+        let term = row.classification_term.unwrap_or(0);
+        let end = store
+            .session_wal_watermark(session_ref)
+            .map_err(|e| e.to_string())?;
+        // A busy scheduler may reach this session long after its tick began.
+        // Stamp quiet time only after the fence excludes later admissions.
+        let now = session_wall_now_ms();
+        let resuming = {
+            let _journal = FOLD_RECOVERY_LANE.lock().map_err(|e| e.to_string())?;
+            let mut journal = read_fold_journal(store, session_ref)?;
+            if journal.idle_release_term == Some(term) && row.state == LeaseState::Inactive {
+                if let Ok(mut progress) = self.session_progress_health.lock() {
+                    progress.renewal_errors.remove(&session_ref);
+                    progress.upload_errors.remove(&session_ref);
+                }
+                return Ok(true);
+            }
+            let resuming = journal.idle_release_term == Some(term)
+                && matches!(row.state, LeaseState::Handoff | LeaseState::Ambiguous);
+            if !resuming {
+                if row.state != LeaseState::Active {
+                    return Ok(false);
+                }
+                if journal.idle_observation.as_ref().is_none_or(|observation| {
+                    observation.term != term
+                        || observation.last_seq != end
+                        || now < observation.since_unix_ms
+                }) {
+                    journal.idle_observation = Some(IdleSessionObservation {
+                        term,
+                        last_seq: end,
+                        since_unix_ms: now,
+                    });
+                    journal.idle_release_term = None;
+                    write_fold_journal(store, session_ref, &journal)?;
+                    return Ok(false);
+                }
+                let quiet_ms = session::writer::FOLD_IDLE.as_millis() as u64;
+                if now.saturating_sub(journal.idle_observation.as_ref().unwrap().since_unix_ms)
+                    < quiet_ms
+                    || row.pub_ok != engram_store::LeasePubOk::Ok
+                    || row.acquire_id.is_some()
+                    || journal.refresh_failed
+                    || journal.root_rebuild_pending
+                    || journal.history_unrepairable.is_some()
+                    || !journal.publications.is_empty()
+                    || !journal.expiries.is_empty()
+                    || journal.confirmed_last_seq != end
+                    || store
+                        .durable_watermark(session_ref)
+                        .map_err(|e| e.to_string())?
+                        != Some(end)
+                    || store
+                        .writer_uploaded_through(session_ref)
+                        .map_err(|e| e.to_string())?
+                        != Some(end)
+                    || store
+                        .pending_writer_fold_plan(session_ref)
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                    || store
+                        .pending_tail_claim(session_ref)
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                    || !store
+                        .completed_tail_uploads(session_ref)
+                        .map_err(|e| e.to_string())?
+                        .is_empty()
+                    || store
+                        .compaction_cursor(session_ref)
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                    || store
+                        .session_cut_fence(session_ref)
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                    || !store
+                        .session_reserving_cuts(session_ref)
+                        .map_err(|e| e.to_string())?
+                        .is_empty()
+                {
+                    return Ok(false);
+                }
+                let Some(fold) = store
+                    .writer_fold_state(session_ref)
+                    .map_err(|e| e.to_string())?
+                else {
+                    return Ok(false);
+                };
+                if fold.tail_bytes != 0 || fold.last_fold_unix_ms == 0 {
+                    return Ok(false);
+                }
+                for stream in store
+                    .session_stream_offsets(session_ref)
+                    .map_err(|e| e.to_string())?
+                    .keys()
+                {
+                    let trim = store
+                        .session_trim_status(session_ref, stream)
+                        .map_err(|e| e.to_string())?;
+                    if trim.requested_floor != trim.committed_floor {
+                        return Ok(false);
+                    }
+                }
+            }
+            resuming
+        };
+        if !resuming {
+            let status = target
+                .session_status(ks.account_id, session_ref)
+                .map_err(|e| format!("{e:?}"))?;
+            if status["lastCasWasFold"] != true
+                || status["term"].as_u64() != Some(term)
+                || status["holder"].as_str().and_then(hex_to_16) != Some(ks.device_pseudonym)
+                || status["unexpired"] != true
+                || read_session_token_fields(target, ks, session_ref)?.1 != end
+            {
+                return Ok(false);
+            }
+            // Persist the purpose before the release driver enters Handoff.
+            // Only that term may resume this release after a lost reply or boot.
+            let _journal = FOLD_RECOVERY_LANE.lock().map_err(|e| e.to_string())?;
+            let mut journal = read_fold_journal(store, session_ref)?;
+            journal.idle_release_term = Some(term);
+            write_fold_journal(store, session_ref, &journal)?;
+        }
+        let transport = session::lease_driver::CloudLeaseTransport {
+            target: target.clone(),
+            account_id: ks.account_id,
+            session_ref,
+            holder: ks.device_pseudonym,
+        };
+        let mut driver = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+            .map_err(|e| format!("idle release driver: {e:?}"))?;
+        driver
+            .release()
+            .map_err(|e| format!("idle release: {e:?}"))?;
+        if let Ok(mut progress) = self.session_progress_health.lock() {
+            progress.renewal_errors.remove(&session_ref);
+            progress.upload_errors.remove(&session_ref);
+        }
+        Ok(true)
+    }
+
     fn session_writer_scheduler_tick(
         &self,
         target: &cloud::CloudTarget,
@@ -10730,6 +10942,14 @@ impl EngramState {
                     error.into_inner()
                 }
             };
+            match self.release_idle_session(target, &ks, row.session_ref) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(reason) => {
+                    self.log_session_recovery_failure(row.session_ref, &reason);
+                    continue;
+                }
+            }
             if let Err(error) = observe_failed_claim_lease_expiry(store, target, &ks, &row, now) {
                 self.log_session_recovery_failure(row.session_ref, &error);
                 continue;
@@ -10901,6 +11121,9 @@ impl EngramState {
                         row.session_ref,
                         &format!("writer: {code}: {detail}"),
                     );
+                } else if let Err(reason) = self.release_idle_session(target, &ks, row.session_ref)
+                {
+                    self.log_session_recovery_failure(row.session_ref, &reason);
                 }
             }
         }
@@ -13089,6 +13312,17 @@ struct FoldRecoveryJournal {
     history_unrepairable: Option<String>,
     #[serde(default)]
     confirmed_last_seq: u64,
+    #[serde(default)]
+    idle_observation: Option<IdleSessionObservation>,
+    #[serde(default)]
+    idle_release_term: Option<u64>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct IdleSessionObservation {
+    term: u64,
+    last_seq: u64,
+    since_unix_ms: u64,
 }
 
 fn confirm_session_coverage(
@@ -42298,6 +42532,255 @@ mod tests {
                 6
             );
         }
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    fn session_idle_settle(state: &EngramState, target: &cloud::CloudTarget, session: [u8; 16]) {
+        let store = state.store.as_ref().unwrap();
+        let ks = state.enrollment().unwrap();
+        state
+            .drive_session_writer(target, &ks, session, true)
+            .unwrap()
+            .require_upload()
+            .unwrap();
+        for _ in 0..32 {
+            reconcile_pending_fold(store, target, &ks, session).unwrap();
+            refresh_writer_claims(store, target, &ks, session, session_wall_now_ms()).unwrap();
+            let journal = read_fold_journal(store, session).unwrap();
+            if journal.publications.is_empty()
+                && journal.expiries.is_empty()
+                && store.pending_writer_fold_plan(session).unwrap().is_none()
+            {
+                assert_eq!(
+                    journal.confirmed_last_seq,
+                    store.session_wal_watermark(session).unwrap()
+                );
+                if target.session_status(ks.account_id, session).unwrap()["lastCasWasFold"] == true
+                {
+                    return;
+                }
+                state
+                    .drive_session_writer(target, &ks, session, true)
+                    .unwrap()
+                    .require_upload()
+                    .unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("fold settlement did not finish");
+    }
+
+    fn session_idle_age(state: &EngramState, session: [u8; 16]) {
+        let store = state.store.as_ref().unwrap();
+        let _journal = FOLD_RECOVERY_LANE.lock().unwrap();
+        let mut journal = read_fold_journal(store, session).unwrap();
+        journal.idle_observation = Some(IdleSessionObservation {
+            term: store
+                .get_lease_state(session)
+                .unwrap()
+                .unwrap()
+                .classification_term
+                .unwrap(),
+            last_seq: store.session_wal_watermark(session).unwrap(),
+            since_unix_ms: session_wall_now_ms()
+                - session::writer::FOLD_IDLE.as_millis() as u64
+                - 1_000,
+        });
+        write_fold_journal(store, session, &journal).unwrap();
+    }
+
+    #[test]
+    fn session_idle_release_reacquires_on_admit_real_worker() {
+        use engram_worker_harness::proxy::RecordingProxy;
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"idle-lease-00001";
+        let Some((worker, path, state, target, params)) = session_fix_worker(marker) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, marker);
+        session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+        door_admit(&state, marker, 0, b"aa").unwrap();
+        session_idle_settle(&state, &target, marker);
+        let store = state.store.as_ref().unwrap();
+        let term = store
+            .get_lease_state(marker)
+            .unwrap()
+            .unwrap()
+            .classification_term
+            .unwrap();
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        let observed = cloud::CloudTarget::new(
+            proxy.url(),
+            params["accountJwt"].as_str().unwrap().into(),
+            None,
+        );
+        state.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
+        assert_eq!(
+            store.get_lease_state(marker).unwrap().unwrap().state,
+            engram_store::LeaseState::Active,
+            "a fresh observation must not release a recently admitted stream"
+        );
+        session_idle_age(&state, marker);
+        state.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
+        assert_eq!(
+            store.get_lease_state(marker).unwrap().unwrap().state,
+            engram_store::LeaseState::Inactive,
+            "an idle, settled, folded session must release its writer lease: journal={} durable={:?} uploaded={:?} fold={:?} tail={:?} completed={} cursor={:?} status={}",
+            String::from_utf8(store.writer_fold_recovery_journal(marker).unwrap().unwrap()).unwrap(),
+            store.durable_watermark(marker).unwrap(), store.writer_uploaded_through(marker).unwrap(),
+            store.writer_fold_state(marker).unwrap(), store.pending_tail_claim(marker).unwrap(),
+            store.completed_tail_uploads(marker).unwrap().len(), store.compaction_cursor(marker).unwrap(),
+            target.session_status(state.enrollment().unwrap().account_id, marker).unwrap(),
+        );
+        let released = target
+            .session_status(state.enrollment().unwrap().account_id, marker)
+            .unwrap();
+        assert_eq!(released["unexpired"], false);
+        assert_eq!(released["holder"], serde_json::Value::Null);
+        assert!(proxy.take_requests().iter().any(|request| request
+            .json_body
+            .as_ref()
+            .is_some_and(|body| body["operation"] == "lease_release")));
+        assert!(!state.session_backup_blocked());
+        for _ in 0..3 {
+            assert!(matches!(
+                state.session_renewal_tick_with_target(&mut None, || Some(observed.clone())),
+                session::renewal::Outcome::Idle
+            ));
+        }
+        assert!(
+            proxy.take_requests().is_empty(),
+            "released sessions must not make renewal requests"
+        );
+        assert_eq!(
+            state.session_read(&params).unwrap()["records"],
+            json!([{"stream":"reserved:mc","offset":0,"walBytes":hex_bytes(b"aa")}]),
+            "release must leave all cloud data readable"
+        );
+
+        let config_path = config::default_path().unwrap();
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        std::fs::write(&config_path, json!({"workerUrl":proxy.url()}).to_string()).unwrap();
+        let read = session_door::execute(
+            &state,
+            "reserved:mc",
+            "session.read",
+            &json!({"sessionRef":hex16(&marker),"fromOffset":0,"limit":4}),
+        )
+        .unwrap();
+        assert_eq!(read["bytes"], hex_bytes(b"aa"));
+        let digest = session_door::execute(
+            &state,
+            "reserved:mc",
+            "session.digest",
+            &json!({"sessionRef":hex16(&marker)}),
+        )
+        .unwrap();
+        use sha2::{Digest, Sha256};
+        assert_eq!(digest["digest"], hex_bytes(&Sha256::digest(b"aa")));
+        assert!(proxy.take_requests().iter().all(|request| request
+            .json_body
+            .as_ref()
+            .is_none_or(|body| body["operation"] != "lease_acquire")));
+
+        assert_eq!(
+            door_admit(&state, marker, 2, b"bb").unwrap_err()["error"],
+            "lease_acquiring"
+        );
+        assert_eq!(
+            store.session_wal_watermark(marker).unwrap(),
+            1,
+            "acquisition must verify the head before appending"
+        );
+        state.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
+        assert_eq!(
+            door_admit(&state, marker, 2, b"bb").unwrap()["durableOffset"],
+            4
+        );
+        session_idle_settle(&state, &observed, marker);
+        let row = store.get_lease_state(marker).unwrap().unwrap();
+        assert_eq!(row.state, engram_store::LeaseState::Active);
+        assert!(row.classification_term.unwrap() > term);
+        assert!(proxy.take_requests().iter().any(|request| request
+            .json_body
+            .as_ref()
+            .is_some_and(|body| body["operation"] == "lease_acquire" && body["force"] == false)));
+        assert_eq!(
+            state.session_read(&params).unwrap()["records"],
+            json!([
+                {"stream":"reserved:mc","offset":0,"walBytes":hex_bytes(b"aa")},
+                {"stream":"reserved:mc","offset":2,"walBytes":hex_bytes(b"bb")},
+            ]),
+            "the reacquired stream must contain each record exactly once"
+        );
+        std::fs::remove_file(config_path).unwrap();
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn session_idle_release_keeps_unuploaded_bytes_and_pending_cut_real_worker() {
+        use engram_worker_harness::proxy::RecordingProxy;
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"idle-lease-00002";
+        let Some((worker, path, state, target, params)) = session_fix_worker(marker) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, marker);
+        session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+        door_admit(&state, marker, 0, b"aa").unwrap();
+        session_idle_settle(&state, &target, marker);
+        door_admit(&state, marker, 2, b"bb").unwrap();
+        session_idle_age(&state, marker);
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        let observed = cloud::CloudTarget::new(
+            proxy.url(),
+            params["accountJwt"].as_str().unwrap().into(),
+            None,
+        );
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        assert!(
+            store.writer_uploaded_through(marker).unwrap().unwrap()
+                < store.session_wal_watermark(marker).unwrap()
+        );
+        let lane = state.session_lane_for(marker);
+        {
+            let _lane = lane.lock().unwrap();
+            assert!(!state.release_idle_session(&observed, &ks, marker).unwrap());
+        }
+        session_idle_settle(&state, &target, marker);
+        session_idle_age(&state, marker);
+        use sha2::{Digest, Sha256};
+        let cut = [0x78; 16];
+        let sealed = session_door::execute(&state, "reserved:entorhinal", "cut.seal",
+            &json!({"cutId":hex16(&cut),"items":[{"sessionRef":hex16(&marker),"stream":"reserved:mc",
+                "endOffset":4,"digest":hex_bytes(&Sha256::digest(b"aabb"))}]})).unwrap();
+        assert_eq!(sealed["state"], "pending");
+        assert!(!store.session_reserving_cuts(marker).unwrap().is_empty());
+        {
+            let _lane = lane.lock().unwrap();
+            assert!(!state.release_idle_session(&observed, &ks, marker).unwrap());
+        }
+        assert_eq!(
+            store.get_lease_state(marker).unwrap().unwrap().state,
+            engram_store::LeaseState::Active
+        );
+        assert_eq!(
+            target.session_status(ks.account_id, marker).unwrap()["unexpired"],
+            true
+        );
+        assert!(!proxy.take_requests().iter().any(|request| request
+            .json_body
+            .as_ref()
+            .is_some_and(|body| body["operation"] == "lease_release")));
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
