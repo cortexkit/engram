@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 #[path = "../../src/account_state.rs"]
 #[allow(dead_code)]
-mod record;
+pub(super) mod record;
 
 fn sql_rows() -> SqlRows<Sqlite> {
     let counters = RequestCounters::new(Arc::new(InstanceGauge::new("account-state".into())));

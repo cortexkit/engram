@@ -1,5 +1,8 @@
 //! Real Durable Object regressions for protection of committed session heads.
 use super::*;
+
+#[path = "row_cost.rs"]
+pub(super) mod row_cost;
 use ed25519_dalek::Signer;
 use engram_core::cloud::rows::{
     encode_index_chunk, encode_index_finalize, IndexChild, IndexChildKind, IndexLevel,

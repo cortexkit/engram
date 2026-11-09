@@ -757,6 +757,13 @@ fn main() -> ExitCode {
             .iter()
             .map(|(name, scenario, _)| trial(name, Arc::clone(&fixture), *scenario)),
     );
+    if std::env::var("ENGRAM_ROW_COST_MEASURE").as_deref() == Ok("1") {
+        trials.push(trial(
+            "do_row_cost_measurement",
+            Arc::clone(&fixture),
+            session_deletion_safety::row_cost::measure,
+        ));
+    }
     libtest_mimic::run(&arguments, trials).exit_code()
 }
 
@@ -765,7 +772,8 @@ fn main() -> ExitCode {
 fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
     use engram_worker_harness::RuntimeAccess::{Exclusive, Shared};
     match name {
-        "product_meters_runtime_counts_pins_uploads_and_coverage"
+        "do_row_cost_measurement"
+        | "product_meters_runtime_counts_pins_uploads_and_coverage"
         | "account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered"
         | "shorter_grace_reconciles_the_cold_account_alarm_before_selecting_work"
         | "session_foreign_union_refused_before_hold_or_forward"
