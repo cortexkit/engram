@@ -414,6 +414,9 @@ the release purpose and term and reconciles a lost release reply before
 allowing writes; the completed lease is `Inactive`, not lost data. Session
 roots and data remain protected and readable. `session.read`, `session.digest`
 and cut-bound reads do not acquire a writer lease.
+An otherwise eligible non-fold head gets an on-demand final fold, confirmed on
+a later scheduler tick. Other negative cloud checks restart the quiet window
+instead of polling for release on every tick.
 
 The next admit, or another operation that needs the writer, acquires normally
 without force. If the session already has a cloud head, acquisition can answer
