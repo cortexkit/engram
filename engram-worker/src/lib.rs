@@ -29,10 +29,12 @@
 use worker::*;
 
 use crate::metering::MeterDelta;
+use account_do::rows_sql;
 
 mod account_do;
 mod account_state;
 mod auth;
+mod do_rows;
 mod objects;
 mod session_do;
 mod session_sql_state;

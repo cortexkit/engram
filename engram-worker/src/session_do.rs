@@ -53,20 +53,42 @@ impl DurableObject for EngramSessionDo {
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
+        crate::do_rows::invocation(
+            "session",
+            "fetch",
+            crate::do_rows::fetch_route(&req.path()),
+            self.fetch_observed(req),
+        )
+        .await
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        crate::do_rows::invocation("session", "alarm", "outbox", self.alarm_observed()).await
+    }
+}
+
+impl EngramSessionDo {
+    async fn fetch_observed(&self, req: Request) -> Result<Response> {
         if session_alarm_test_hook(&req.path(), crate::test_hooks_enabled(&self.env)) {
             if req.method() == Method::Post {
                 if req.path().ends_with("/test-alarm-release") {
                     // Release an existing alarm without running its handler
                     // inline, preserving the runtime's real delivery path.
-                    if self.state.storage().get_alarm().await?.is_some() {
-                        self.state.storage().set_alarm(1i64).await?;
+                    if crate::do_rows::storage(&self.state)
+                        .get_alarm()
+                        .await?
+                        .is_some()
+                    {
+                        crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
                     }
                 } else {
-                    self.state.storage().set_alarm(600_000i64).await?;
+                    crate::do_rows::storage(&self.state)
+                        .set_alarm(600_000i64)
+                        .await?;
                 }
             }
             return Response::from_json(
-                &serde_json::json!({"alarm":self.state.storage().get_alarm().await?}),
+                &serde_json::json!({"alarm":crate::do_rows::storage(&self.state).get_alarm().await?}),
             );
         }
         if req.method() == Method::Delete && req.path().ends_with("/purge") {
@@ -82,15 +104,15 @@ impl DurableObject for EngramSessionDo {
                     },
                 )
                 .await?;
-                self.state.storage().delete_alarm().await?;
+                crate::do_rows::storage(&self.state).delete_alarm().await?;
                 // Deleting this store cannot recall a settlement request this
                 // object already sent to the account. The account refuses it if
                 // its account incarnation no longer matches. When a reply comes
                 // back, the outbox row is acknowledged only if it is still the
                 // same entry that was sent.
-                self.state.storage().delete_all().await?;
+                crate::do_rows::storage(&self.state).delete_all().await?;
                 self.meter_account.borrow_mut().take();
-                self.state.storage().delete_alarm().await?;
+                crate::do_rows::storage(&self.state).delete_alarm().await?;
                 Response::ok("session purged")
             }
             .await;
@@ -104,15 +126,15 @@ impl DurableObject for EngramSessionDo {
         if let Some(account) = &account {
             let cached = self.meter_account.borrow().as_ref() == Some(account);
             if !cached {
-                if self
-                    .state
-                    .storage()
+                if crate::do_rows::storage(&self.state)
                     .get::<String>("meter_account")
                     .await?
                     .as_ref()
                     != Some(account)
                 {
-                    self.state.storage().put("meter_account", account).await?;
+                    crate::do_rows::storage(&self.state)
+                        .put("meter_account", account)
+                        .await?;
                 }
                 *self.meter_account.borrow_mut() = Some(account.clone());
             }
@@ -132,10 +154,13 @@ impl DurableObject for EngramSessionDo {
         Ok(response)
     }
 
-    async fn alarm(&self) -> Result<Response> {
+    async fn alarm_observed(&self) -> Result<Response> {
         let counters = RequestCounters::new(Arc::new(InstanceGauge::new("session".into())));
         let response = self.alarm_inner(counters.clone()).await;
-        if let Some(account) = self.state.storage().get::<String>("meter_account").await? {
+        if let Some(account) = crate::do_rows::storage(&self.state)
+            .get::<String>("meter_account")
+            .await?
+        {
             self.report_usage(&account, &counters).await;
         }
         response
@@ -160,6 +185,17 @@ impl EngramSessionDo {
             Ok(request) => request,
             Err(_) => return Response::error("malformed_session_request", 400),
         };
+        crate::do_rows::route(match &request {
+            SessionRequest::CancelCandidate { .. } => "cancel-candidate",
+            SessionRequest::IndexMembership { .. } => "index-membership",
+            SessionRequest::LeaseAcquire { .. } => "lease-acquire",
+            SessionRequest::LeaseRead { .. } => "lease-read",
+            SessionRequest::LeaseRenew { .. } => "lease-renew",
+            SessionRequest::LeaseRelease { .. } => "lease-release",
+            SessionRequest::TokenHeadCas { .. } => "token-head-cas",
+            SessionRequest::SessionRootsAttest { .. } => "session-roots-attest",
+            SessionRequest::OutboxRead => "outbox-read",
+        });
         let membership_update = matches!(&request, SessionRequest::IndexMembership { .. });
         let token_cas = matches!(&request, SessionRequest::TokenHeadCas { .. });
         let (roots_device, include_pending_outbox) = match &request {
@@ -283,12 +319,12 @@ impl EngramSessionDo {
         let backend = Arc::new(CountingSql::new(self.backend(), counters));
         let rows = SqlSessionRows::new(Arc::clone(&backend)).map_err(rows_error)?;
         let Some(identity) = rows.identity().map_err(rows_error)? else {
-            self.state.storage().delete_alarm().await?;
+            crate::do_rows::storage(&self.state).delete_alarm().await?;
             return Response::ok("no session outbox");
         };
         let plan = outbox_plan(&rows, &identity).map_err(rows_error)?;
         if plan.entries.is_empty() {
-            self.state.storage().delete_alarm().await?;
+            crate::do_rows::storage(&self.state).delete_alarm().await?;
             return Response::ok("session outbox empty");
         }
         let receipt_key = crate::receipt_key(&self.env)?;
@@ -303,23 +339,27 @@ impl EngramSessionDo {
         .await;
         match drained {
             Ok(AlarmNext::RetryAfter(delay)) => {
+                crate::do_rows::outcome("retry");
                 // workers-rs interprets integer alarm times as delays.
-                self.state.storage().set_alarm(delay as i64).await?;
+                crate::do_rows::storage(&self.state)
+                    .set_alarm(delay as i64)
+                    .await?;
             }
             Ok(AlarmNext::PageDone) => {
                 if rows.pending_outbox(1).map_err(rows_error)?.is_empty() {
-                    self.state.storage().delete_alarm().await?;
+                    crate::do_rows::storage(&self.state).delete_alarm().await?;
                 } else {
-                    self.state.storage().set_alarm(1i64).await?;
+                    crate::do_rows::page(false);
+                    crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
                 }
             }
             Err(error) => {
                 // This object's own storage failed. Retry later rather than
                 // throwing, which the runtime would retry at its own pace.
                 console_error!("session outbox delivery could not record its outcome: {error}");
+                crate::do_rows::outcome("retry");
                 let failures = rows.delivery_failures().unwrap_or(0).saturating_add(1);
-                self.state
-                    .storage()
+                crate::do_rows::storage(&self.state)
                     .set_alarm(crate::session_sql_state::delivery_retry_delay(failures) as i64)
                     .await?;
             }
@@ -362,8 +402,12 @@ impl EngramSessionDo {
     /// set may be a backoff after a failed delivery; a new token CAS does
     /// not cut it short.
     async fn arm_delivery(&self) -> Result<()> {
-        if self.state.storage().get_alarm().await?.is_none() {
-            self.state.storage().set_alarm(1i64).await?;
+        if crate::do_rows::storage(&self.state)
+            .get_alarm()
+            .await?
+            .is_none()
+        {
+            crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
         }
         Ok(())
     }
@@ -506,9 +550,7 @@ impl EngramSessionDo {
         {
             let outcome = std::rc::Rc::new(std::cell::RefCell::new(None));
             let captured = std::rc::Rc::clone(&outcome);
-            let transaction = self
-                .state
-                .storage()
+            let transaction = crate::do_rows::storage(&self.state)
                 .transaction(move |_txn| async move {
                     let result = work();
                     let refused = result.is_err();

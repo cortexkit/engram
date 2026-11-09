@@ -332,15 +332,14 @@ impl EngramAccountDo {
             }
         }
         if followup.as_ref().is_some_and(|f| !f.ready) {
-            self.state.storage().set_alarm(1i64).await?;
+            crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
             return Ok(());
         }
         if frozen {
             let deadline = rows_sql::usage_rows::ledger_alarm_deadline(rows)
                 .map_err(|error| Error::RustError(error.to_string()))?
                 .unwrap_or_else(|| Date::now().as_millis() + rows_sql::usage_rows::DRAIN_RETRY_MS);
-            self.state
-                .storage()
+            crate::do_rows::storage(&self.state)
                 .set_alarm(deadline.saturating_sub(Date::now().as_millis()).max(1) as i64)
                 .await?;
             return Ok(());
@@ -356,12 +355,11 @@ impl EngramAccountDo {
                     .map_err(|e| Error::RustError(e.to_string()))?
             {
                 if let Some(deadline) = followup_deadline {
-                    self.state
-                        .storage()
+                    crate::do_rows::storage(&self.state)
                         .set_alarm(deadline.saturating_sub(Date::now().as_millis()).max(1) as i64)
                         .await?;
                 } else {
-                    self.state.storage().delete_alarm().await?;
+                    crate::do_rows::storage(&self.state).delete_alarm().await?;
                 }
                 return Ok(());
             }
@@ -380,12 +378,11 @@ impl EngramAccountDo {
             }))
             .min();
         if let Some(deadline) = deadline {
-            self.state
-                .storage()
+            crate::do_rows::storage(&self.state)
                 .set_alarm(deadline.saturating_sub(Date::now().as_millis()).max(1) as i64)
                 .await?;
         } else {
-            self.state.storage().delete_alarm().await?;
+            crate::do_rows::storage(&self.state).delete_alarm().await?;
         }
         Ok(())
     }
@@ -479,7 +476,14 @@ impl DurableObject for EngramAccountDo {
     /// log line retains the internal detail without exposing it to clients.
     async fn fetch(&self, req: Request) -> Result<Response> {
         let route = req.path();
-        match self.fetch_inner(req).await {
+        let result = crate::do_rows::invocation(
+            "account",
+            "fetch",
+            crate::do_rows::fetch_route(&route),
+            self.fetch_inner(req),
+        )
+        .await;
+        match result {
             Ok(response) => Ok(response),
             Err(error) if crate::is_agent_sync_path(&route) => {
                 console_error!("agent sync account request unavailable: {error}");
@@ -490,7 +494,7 @@ impl DurableObject for EngramAccountDo {
     }
 
     async fn alarm(&self) -> Result<Response> {
-        match self.alarm_inner().await {
+        match crate::do_rows::invocation("account", "alarm", "idle", self.alarm_inner()).await {
             Ok(response) => Ok(response),
             Err(error) => {
                 console_error!("account /alarm failed: {error}");
@@ -559,9 +563,7 @@ impl EngramAccountDo {
         let result = {
             let outcome = std::rc::Rc::new(RefCell::new(None));
             let captured = std::rc::Rc::clone(&outcome);
-            let transaction = self
-                .state
-                .storage()
+            let transaction = crate::do_rows::storage(&self.state)
                 .transaction(move |txn| async move {
                     let fences = txn
                         .get_multiple(vec!["purge_followup", "purge_usage_frozen"])
@@ -659,9 +661,7 @@ impl EngramAccountDo {
                 || req.path().ends_with("/restore")
                 || req.path().contains("/session-index/"));
         if ownership_request {
-            let pending = self
-                .state
-                .storage()
+            let pending = crate::do_rows::storage(&self.state)
                 .get::<purge_lifecycle::Followup>("purge_followup")
                 .await?
                 .is_some();
@@ -741,7 +741,11 @@ impl EngramAccountDo {
                 if crate::test_hooks_enabled(&self.env) {
                     response.headers_mut().set(
                         "x-engram-test-alarm",
-                        if self.state.storage().get_alarm().await?.is_some() {
+                        if crate::do_rows::storage(&self.state)
+                            .get_alarm()
+                            .await?
+                            .is_some()
+                        {
                             "armed"
                         } else {
                             "none"
@@ -1012,8 +1016,7 @@ impl EngramAccountDo {
             Some("session_hold_fence") => {
                 if body["enabled"].as_bool() == Some(true) {
                     let account = req.path().split('/').nth(2).unwrap_or_default().to_owned();
-                    self.state
-                        .storage()
+                    crate::do_rows::storage(&self.state)
                         .put(
                             "purge_followup",
                             purge_lifecycle::Followup {
@@ -1028,7 +1031,9 @@ impl EngramAccountDo {
                         )
                         .await?;
                 } else {
-                    self.state.storage().delete("purge_followup").await?;
+                    crate::do_rows::storage(&self.state)
+                        .delete("purge_followup")
+                        .await?;
                 }
                 self.purge_cache_epoch
                     .set(self.purge_cache_epoch.get().saturating_add(1));
@@ -1076,15 +1081,14 @@ impl EngramAccountDo {
             }
             Some("account_alarm") => {
                 self.alarm().await?;
-                let deadline = self.state.storage().get_alarm().await?;
+                let deadline = crate::do_rows::storage(&self.state).get_alarm().await?;
                 Response::from_json(
                     &serde_json::json!({"armed":deadline.is_some(),"deadline":deadline}),
                 )
             }
             Some("seed_purge_kv") => {
                 for index in 0..150 {
-                    self.state
-                        .storage()
+                    crate::do_rows::storage(&self.state)
                         .put(&format!("zz_purge_fixture_{index:03}"), true)
                         .await?;
                 }
@@ -1121,9 +1125,7 @@ impl EngramAccountDo {
                 Ok(Response::from_bytes(response.bytes().await?)?.with_status(status))
             }
             Some("followup") => {
-                let Some(followup) = self
-                    .state
-                    .storage()
+                let Some(followup) = crate::do_rows::storage(&self.state)
                     .get::<purge_lifecycle::Followup>("purge_followup")
                     .await?
                 else {
@@ -1136,9 +1138,7 @@ impl EngramAccountDo {
                     }
                     self.purge_followup(followup, rows.request_time()).await?;
                 }
-                let pending = self
-                    .state
-                    .storage()
+                let pending = crate::do_rows::storage(&self.state)
                     .get::<purge_lifecycle::Followup>("purge_followup")
                     .await?
                     .is_some();
@@ -1150,21 +1150,21 @@ impl EngramAccountDo {
                     .await
             }
             Some("alarm_fail_once") => {
-                self.state
-                    .storage()
+                crate::do_rows::storage(&self.state)
                     .put("test_alarm_attempts", 0u64)
                     .await?;
-                self.state
-                    .storage()
+                crate::do_rows::storage(&self.state)
                     .put("test_alarm_fail_once", true)
                     .await?;
-                self.state.storage().put("test_alarm_probe", true).await?;
+                crate::do_rows::storage(&self.state)
+                    .put("test_alarm_probe", true)
+                    .await?;
                 rows_sql::usage_rows::set_drain_deadline(rows, Some(Date::now().as_millis() + 100))
                     .map_err(|e| Error::RustError(e.to_string()))?;
                 Response::from_json(&serde_json::json!({"status":"armed"}))
             }
             Some("alarm_attempts") => Response::from_json(
-                &serde_json::json!({"attempts": self.state.storage().get::<u64>("test_alarm_attempts").await?.unwrap_or(0),"retry_delay_ms":self.state.storage().get::<u64>("test_alarm_retry_delay").await?}),
+                &serde_json::json!({"attempts": crate::do_rows::storage(&self.state).get::<u64>("test_alarm_attempts").await?.unwrap_or(0),"retry_delay_ms":crate::do_rows::storage(&self.state).get::<u64>("test_alarm_retry_delay").await?}),
             ),
             Some("publication_failure") => {
                 let sql = if body["on"].as_bool() == Some(true) {
@@ -1249,8 +1249,7 @@ impl EngramAccountDo {
                 return Err(Error::RustError("inner failure was swallowed".into()));
             }
             let page = rows.fork();
-            self.state
-                .storage()
+            crate::do_rows::storage(&self.state)
                 .transaction(move |_| async move {
                     let failed: rows_sql::R<()> = page.atomic(|| {
                         page.counting()
@@ -1268,9 +1267,7 @@ impl EngramAccountDo {
                 })
                 .await?;
             let page = rows.fork();
-            let failed = self
-                .state
-                .storage()
+            let failed = crate::do_rows::storage(&self.state)
                 .transaction(move |_| async move {
                     page.atomic(|| {
                         page.counting()
@@ -1285,8 +1282,7 @@ impl EngramAccountDo {
                 return Err(Error::RustError("outer failure was swallowed".into()));
             }
             let page = rows.fork();
-            self.state
-                .storage()
+            crate::do_rows::storage(&self.state)
                 .transaction(move |_| async move {
                     page.atomic(|| {
                         page.atomic(|| {
@@ -1334,8 +1330,10 @@ impl EngramAccountDo {
             if !page.unfinished_index_alarm_due(now)? {
                 return Ok(None);
             }
-            let (effects, _) = rows_sql::sweep_unfinished_indexes(&*page, now, None)?;
+            crate::do_rows::route("unfinished-indexes");
+            let (effects, next) = rows_sql::sweep_unfinished_indexes(&*page, now, None)?;
             page.apply(&effects)?;
+            crate::do_rows::page(next.is_none());
             if effects.is_empty() {
                 page.refresh_unfinished_index_alarm()?;
             }
@@ -1347,59 +1345,59 @@ impl EngramAccountDo {
 
     async fn alarm_inner(&self) -> Result<Response> {
         if crate::test_hooks_enabled(&self.env)
-            && self.state.storage().get::<bool>("test_alarm_probe").await? == Some(true)
+            && crate::do_rows::storage(&self.state)
+                .get::<bool>("test_alarm_probe")
+                .await?
+                == Some(true)
         {
-            let attempts = self
-                .state
-                .storage()
+            crate::do_rows::route("test-alarm-probe");
+            let attempts = crate::do_rows::storage(&self.state)
                 .get::<u64>("test_alarm_attempts")
                 .await?
                 .unwrap_or(0)
                 + 1;
             if attempts == 1 {
-                self.state
-                    .storage()
+                crate::do_rows::storage(&self.state)
                     .put("test_alarm_first_at", Date::now().as_millis())
                     .await?;
-            } else if let Some(first) = self
-                .state
-                .storage()
+            } else if let Some(first) = crate::do_rows::storage(&self.state)
                 .get::<u64>("test_alarm_first_at")
                 .await?
             {
-                self.state
-                    .storage()
+                crate::do_rows::storage(&self.state)
                     .put(
                         "test_alarm_retry_delay",
                         Date::now().as_millis().saturating_sub(first),
                     )
                     .await?;
             }
-            self.state
-                .storage()
+            crate::do_rows::storage(&self.state)
                 .put("test_alarm_attempts", attempts)
                 .await?;
-            if self
-                .state
-                .storage()
+            if crate::do_rows::storage(&self.state)
                 .get::<bool>("test_alarm_fail_once")
                 .await?
                 == Some(true)
             {
-                self.state.storage().delete("test_alarm_fail_once").await?;
+                crate::do_rows::storage(&self.state)
+                    .delete("test_alarm_fail_once")
+                    .await?;
                 return Err(Error::RustError("injected early alarm failure".into()));
             }
-            self.state.storage().delete("test_alarm_probe").await?;
+            crate::do_rows::storage(&self.state)
+                .delete("test_alarm_probe")
+                .await?;
             return Response::ok("alarm retry completed");
         }
         let now = Date::now().as_millis();
         if let (Some(followup), _) = self.purge_runtime_state().await? {
             if !followup.ready || followup.deadline <= now {
+                crate::do_rows::route("purge-followup");
+                crate::do_rows::page(false);
                 return self.purge_followup(followup, now).await;
             }
             // A wiped account still owns its delayed late-upload sweep.
-            self.state
-                .storage()
+            crate::do_rows::storage(&self.state)
                 .set_alarm(followup.deadline.saturating_sub(now).max(1) as i64)
                 .await?;
         }
@@ -1415,28 +1413,25 @@ impl EngramAccountDo {
         if !rows
             .account_exists()
             .map_err(|e| Error::RustError(e.to_string()))?
-            && self
-                .state
-                .storage()
+            && crate::do_rows::storage(&self.state)
                 .get::<u64>("purge_usage_frozen_at")
                 .await?
                 .is_none()
         {
             if self.purge_runtime_state().await?.0.is_none() {
-                self.state.storage().delete_alarm().await?;
+                crate::do_rows::storage(&self.state).delete_alarm().await?;
             }
             return Response::ok("account not found");
         }
         rows.prepare_publish_schema()
             .map_err(|error| Error::RustError(error.to_string()))?;
         self.stage_metering_override(&rows);
-        if self
-            .state
-            .storage()
+        if crate::do_rows::storage(&self.state)
             .get::<u64>("purge_usage_frozen_at")
             .await?
             .is_some()
         {
+            crate::do_rows::route("purge-usage");
             self.usage_drain(&mut rows, now).await?;
             self.rearm_publish_alarm(&rows).await?;
             return Response::ok("terminal purge usage retry");
@@ -1476,6 +1471,7 @@ impl EngramAccountDo {
         } else if pin_sweep_due {
             // Ahead of the claim walk, so a claim that runs next already sees
             // the lapsed pins gone.
+            crate::do_rows::route("pin-sweep");
             self.pin_sweep_page(&mut rows, now).await?
         } else if let Some(kind) = due {
             self.run_reclamation_page(&mut rows, kind, now).await?
@@ -1488,11 +1484,13 @@ impl EngramAccountDo {
             // Lowest priority: late facts are legal, so the drain yields to
             // every storage obligation.
             drained = true;
+            crate::do_rows::route("usage-drain");
             let report = self.usage_drain(&mut rows, now).await?;
             format!("usage drain: {report}")
         } else {
             // A state-only wake is reporting overhead, not billable account work.
             drained = self.account_state_enabled();
+            crate::do_rows::route(if drained { "account-state" } else { "idle" });
             "no row task due".to_owned()
         };
         // An alarm invocation is a billed Durable Object request, so every
@@ -1610,9 +1608,7 @@ impl EngramAccountDo {
         use rows_sql::usage_rows as usage;
         let failed = |error: rows_sql::RowsError| Error::RustError(error.to_string());
         let watermark_before_seal = rows.usage_meta().map_err(failed)?.watermark;
-        let seal_at = self
-            .state
-            .storage()
+        let seal_at = crate::do_rows::storage(&self.state)
             .get::<u64>("purge_usage_frozen_at")
             .await?
             .unwrap_or(now);
@@ -1624,6 +1620,7 @@ impl EngramAccountDo {
             // The factId embeds the account id, which no request has named
             // yet. Wait for one rather than guess.
             usage::set_drain_deadline(rows, Some(now + usage::DRAIN_RETRY_MS)).map_err(failed)?;
+            crate::do_rows::outcome("retry");
             return Ok(
                 serde_json::json!({"sealed": sealed.facts_added, "sent": 0, "waiting": "account identity"}),
             );
@@ -1632,6 +1629,7 @@ impl EngramAccountDo {
         let meta = rows.usage_meta().map_err(failed)?;
         if let Some(deadline) = usage::held_recheck_deadline(&meta) {
             usage::schedule_held_seal(rows, now).map_err(failed)?;
+            crate::do_rows::outcome("retry");
             if deadline > now {
                 usage::set_drain_deadline(rows, Some(deadline)).map_err(failed)?;
                 return Ok(
@@ -1667,6 +1665,7 @@ impl EngramAccountDo {
             }
             Ok(UsageBatchReply::AccountNotActive) => {
                 usage::hold_inactive_ledger(rows, now, watermark_before_seal).map_err(failed)?;
+                crate::do_rows::outcome("retry");
                 return Ok(
                     serde_json::json!({"sealed":sealed.facts_added,"sent":batch.events.len(),"held":rows.usage_meta().map_err(failed)?.refused,"next":now.saturating_add(usage::LEDGER_RECHECK_MS)}),
                 );
@@ -1682,10 +1681,11 @@ impl EngramAccountDo {
                     .in_row_transaction(rows, move |page| {
                         let report = usage::apply_outcomes(page, &sent, &response, fields, now)?;
                         let progressed = report.settled + report.flagged > 0;
-                        usage::set_drain_deadline(
-                            page,
-                            usage::next_drain_deadline(page, now, progressed)?,
-                        )?;
+                        let next = usage::next_drain_deadline(page, now, progressed)?;
+                        usage::set_drain_deadline(page, next)?;
+                        crate::do_rows::page(
+                            next.is_none_or(|deadline| deadline > now.saturating_add(1)),
+                        );
                         Ok(report)
                     })
                     .await
@@ -1750,6 +1750,7 @@ impl EngramAccountDo {
             }
             Err(error) => {
                 // Nothing was settled: every fact stays pending for the retry.
+                crate::do_rows::outcome("retry");
                 console_error!("usage ingest unavailable: {error}");
                 usage::set_drain_deadline(rows, Some(now + usage::DRAIN_RETRY_MS))
                     .map_err(failed)?;
@@ -1810,8 +1811,15 @@ impl EngramAccountDo {
                     .ok_or_else(|| Error::RustError("invalid expiry task".into()))?;
                 let pub_id = hex_to_array::<16>(publication)
                     .ok_or_else(|| Error::RustError("invalid expiry publication".into()))?;
-                rows_sql::expire_staged_publication_page(rows, pub_id, Some(phase.to_owned()), now)
-                    .map_err(|error| Error::RustError(error.to_string()))?;
+                crate::do_rows::route("expiry-sweep");
+                let next = rows_sql::expire_staged_publication_page(
+                    rows,
+                    pub_id,
+                    Some(phase.to_owned()),
+                    now,
+                )
+                .map_err(|error| Error::RustError(error.to_string()))?;
+                crate::do_rows::page(next.is_none());
                 return Ok(Some("publication expiry advanced"));
             }
         }
@@ -1828,8 +1836,10 @@ impl EngramAccountDo {
                     .ok_or_else(|| Error::RustError("invalid head CAS task".into()))?;
                 let pub_id = hex_to_array::<16>(publication)
                     .ok_or_else(|| Error::RustError("invalid head CAS publication".into()))?;
-                rows_sql::expire_staged_publication_page(rows, pub_id, None, now)
+                crate::do_rows::route("head-cas-expiry");
+                let next = rows_sql::expire_staged_publication_page(rows, pub_id, None, now)
                     .map_err(|error| Error::RustError(error.to_string()))?;
+                crate::do_rows::page(next.is_none());
                 return Ok(Some("publication expiry started"));
             }
         }
@@ -1841,13 +1851,15 @@ impl EngramAccountDo {
                 let (publication, after) = cursor.split_once(':').unwrap_or((&cursor, ""));
                 let pub_id = hex_to_array::<16>(publication)
                     .ok_or_else(|| Error::RustError("invalid materialization task".into()))?;
-                rows_sql::materialize_publication_page(
+                crate::do_rows::route("publication-materialize");
+                let next = rows_sql::materialize_publication_page(
                     rows,
                     pub_id,
                     (!after.is_empty()).then(|| after.to_owned()),
                     now,
                 )
                 .map_err(|error| Error::RustError(error.to_string()))?;
+                crate::do_rows::page(next.is_none());
                 return Ok(Some("publication materialization advanced"));
             }
         }
@@ -1866,6 +1878,15 @@ impl EngramAccountDo {
         now: u64,
     ) -> Result<String> {
         use rows_sql::reclamation_tasks as tasks;
+        crate::do_rows::route(match kind {
+            rows_sql::TaskKind::Retirement => "retirement",
+            rows_sql::TaskKind::Demotion => "demotion",
+            rows_sql::TaskKind::DeleteClaim => "delete-claim",
+            rows_sql::TaskKind::GenerationGc => "generation-gc",
+            rows_sql::TaskKind::DeleteExecute => "delete-execute",
+            rows_sql::TaskKind::IntentRevoke => "intent-revoke",
+            _ => "other-reclamation",
+        });
         let outcome = match kind {
             rows_sql::TaskKind::Retirement => {
                 self.in_row_transaction(rows, move |page| tasks::retirement_page(page, now))
@@ -1893,6 +1914,7 @@ impl EngramAccountDo {
         };
         match outcome {
             Ok(report) => {
+                crate::do_rows::page(report.complete);
                 console_log!(
                     "reclamation {kind:?}: examined {} changed {} complete {}",
                     report.examined,
@@ -1905,6 +1927,7 @@ impl EngramAccountDo {
                 ))
             }
             Err(error) => {
+                crate::do_rows::outcome("retry");
                 console_error!("reclamation {kind:?} page failed: {error}");
                 tasks::defer_failed_task(rows, kind, now)
                     .map_err(|error| Error::RustError(error.to_string()))?;
@@ -1926,6 +1949,7 @@ impl EngramAccountDo {
             .await
         {
             Ok(report) => {
+                crate::do_rows::page(report.complete);
                 console_log!(
                     "pin sweep: removed {} complete {}",
                     report.changed,
@@ -1934,6 +1958,7 @@ impl EngramAccountDo {
                 Ok(format!("PinSweep page: removed {}", report.changed))
             }
             Err(error) => {
+                crate::do_rows::outcome("retry");
                 console_error!("pin sweep page failed: {error}");
                 tasks::defer_pin_sweep(rows, now)
                     .map_err(|error| Error::RustError(error.to_string()))?;
@@ -1988,9 +2013,7 @@ impl EngramAccountDo {
             let outcome = std::rc::Rc::new(RefCell::new(None));
             let captured = std::rc::Rc::clone(&outcome);
             let mut write_rows = rows.fork();
-            let transaction = self
-                .state
-                .storage()
+            let transaction = crate::do_rows::storage(&self.state)
                 .transaction(move |txn| async move {
                     if ownership {
                         let entries = txn

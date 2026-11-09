@@ -50,8 +50,7 @@ pub(super) fn refuse_ownership(pending: bool) -> rows_sql::R<()> {
 impl EngramAccountDo {
     async fn arm_session_purge_fence(&self, account: &str) -> Result<()> {
         let account = account.to_owned();
-        self.state
-            .storage()
+        crate::do_rows::storage(&self.state)
             .transaction(move |txn| async move {
                 if !txn
                     .list_with_options(ListOptions::new().prefix("purge_followup").limit(1))
@@ -76,7 +75,7 @@ impl EngramAccountDo {
             })
             .await?;
         self.invalidate_purge_runtime_state();
-        self.state.storage().set_alarm(1i64).await
+        crate::do_rows::storage(&self.state).set_alarm(1i64).await
     }
     pub(super) async fn purge_runtime_state(&self) -> Result<(Option<Followup>, bool)> {
         loop {
@@ -85,12 +84,10 @@ impl EngramAccountDo {
             }
             let epoch = self.purge_cache_epoch.get();
             let state = (
-                self.state
-                    .storage()
+                crate::do_rows::storage(&self.state)
                     .get::<Followup>("purge_followup")
                     .await?,
-                self.state
-                    .storage()
+                crate::do_rows::storage(&self.state)
                     .get::<bool>("purge_usage_frozen")
                     .await?
                     == Some(true),
@@ -120,9 +117,7 @@ impl EngramAccountDo {
         // The caller holds purge_finish_writer through all page awaits. A
         // missing checkpoint authorizes initial finish only while the current
         // account rows still request purge; it cannot fence a re-enrolled account.
-        if let Some(followup) = self
-            .state
-            .storage()
+        if let Some(followup) = crate::do_rows::storage(&self.state)
             .get::<Followup>("purge_followup")
             .await?
         {
@@ -230,9 +225,7 @@ impl EngramAccountDo {
             // before the fence. A short snapshot is not evidence of an empty set.
         }
         drop(session_writer);
-        let frozen_at = match self
-            .state
-            .storage()
+        let frozen_at = match crate::do_rows::storage(&self.state)
             .get::<u64>("purge_usage_frozen_at")
             .await?
         {
@@ -250,8 +243,7 @@ impl EngramAccountDo {
                         ..Default::default()
                     });
                 let snapshot = rows.fork();
-                self.state
-                    .storage()
+                crate::do_rows::storage(&self.state)
                     .transaction(move |txn| async move {
                         txn.put("purge_usage_frozen", true).await?;
                         txn.put("purge_usage_frozen_at", now).await?;
@@ -291,9 +283,7 @@ impl EngramAccountDo {
             .counting()
             .query_typed::<Deadline>("SELECT expires_at FROM v2_receipt_deadline WHERE id=1", &[])
             .map_err(Error::RustError)?;
-        let prior = self
-            .state
-            .storage()
+        let prior = crate::do_rows::storage(&self.state)
             .get::<Followup>("purge_followup")
             .await?;
         let expiry = deadline.first().map_or(0, |row| {
@@ -302,8 +292,7 @@ impl EngramAccountDo {
         let deadline = expiry
             .max(prior.as_ref().map_or(0, |f| f.deadline))
             .max(Date::now().as_millis() + 1);
-        self.state
-            .storage()
+        crate::do_rows::storage(&self.state)
             .put(
                 "purge_followup",
                 Followup {
@@ -318,8 +307,7 @@ impl EngramAccountDo {
             )
             .await?;
         self.invalidate_purge_runtime_state();
-        self.state
-            .storage()
+        crate::do_rows::storage(&self.state)
             .set_alarm(deadline.saturating_sub(Date::now().as_millis()).max(1) as i64)
             .await?;
         self.delete_all_state(rows).await
@@ -337,8 +325,7 @@ impl EngramAccountDo {
             let counting = rows.fork();
             let completed = std::rc::Rc::new(RefCell::new(false));
             let captured = std::rc::Rc::clone(&completed);
-            self.state
-                .storage()
+            crate::do_rows::storage(&self.state)
                 .transaction(move |txn| async move {
                     let mut followup: Followup = txn.get("purge_followup").await?;
                     let progress = followup
@@ -392,14 +379,11 @@ impl EngramAccountDo {
             // only after the wipe has finished, never between deletion pages.
             self.publish_schema_ready
                 .store(false, std::sync::atomic::Ordering::Release);
-            let followup = self
-                .state
-                .storage()
+            let followup = crate::do_rows::storage(&self.state)
                 .get::<Followup>("purge_followup")
                 .await?
                 .ok_or_else(|| Error::RustError("purge follow-up missing after wipe".into()))?;
-            self.state
-                .storage()
+            crate::do_rows::storage(&self.state)
                 .set_alarm(
                     followup
                         .deadline
@@ -409,7 +393,7 @@ impl EngramAccountDo {
                 .await?;
         } else {
             // The checkpoint owns progress even after the initiating client disconnects.
-            self.state.storage().set_alarm(1i64).await?;
+            crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
         }
         Ok(complete)
     }
@@ -419,9 +403,7 @@ impl EngramAccountDo {
         rows: &rows_sql::SqlRows<B>,
     ) -> Result<Response> {
         let _finish = self.purge_finish_writer.lock().await;
-        let followup = self
-            .state
-            .storage()
+        let followup = crate::do_rows::storage(&self.state)
             .get::<Followup>("purge_followup")
             .await?;
         let complete = if followup.is_none_or(|followup| followup.ready) {
@@ -439,12 +421,11 @@ impl EngramAccountDo {
         // checkpoint was removed. Serialize every phase and use only the live
         // checkpoint so that snapshot cannot resurrect purge after enrollment.
         let _continuation = self.purge_finish_writer.lock().await;
-        let current = self
-            .state
-            .storage()
+        let current = crate::do_rows::storage(&self.state)
             .get::<Followup>("purge_followup")
             .await?;
         let Some(mut followup) = current else {
+            crate::do_rows::page(true);
             return Response::ok("purge follow-up already complete");
         };
         if !followup.ready {
@@ -508,8 +489,7 @@ impl EngramAccountDo {
         // entry before purge. Re-read owners after the durable write so no
         // intervening commit can turn a selected orphan into an owned key.
         followup.candidates = page.keys.clone();
-        self.state
-            .storage()
+        crate::do_rows::storage(&self.state)
             .put("purge_followup", &*followup)
             .await?;
         self.invalidate_purge_runtime_state();
@@ -583,12 +563,11 @@ impl EngramAccountDo {
                 Some(page.cursor.ok_or_else(|| {
                     Error::RustError("truncated follow-up without cursor".into())
                 })?);
-            self.state
-                .storage()
+            crate::do_rows::storage(&self.state)
                 .put("purge_followup", &*followup)
                 .await?;
             self.invalidate_purge_runtime_state();
-            self.state.storage().set_alarm(1i64).await?;
+            crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
         } else if !followup.wrappers_only {
             if crate::test_hooks_enabled(&self.env) {
                 self.test_followup_drain_pause.wait().await?;
@@ -601,14 +580,16 @@ impl EngramAccountDo {
             followup.wrappers_only = true;
             followup.cursor = None;
             followup.candidates.clear();
-            self.state
-                .storage()
+            crate::do_rows::storage(&self.state)
                 .put("purge_followup", &*followup)
                 .await?;
             self.invalidate_purge_runtime_state();
-            self.state.storage().set_alarm(1i64).await?;
+            crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
         } else {
-            self.state.storage().delete("purge_followup").await?;
+            crate::do_rows::storage(&self.state)
+                .delete("purge_followup")
+                .await?;
+            crate::do_rows::page(true);
             self.invalidate_purge_runtime_state();
             self.rearm_publish_alarm(&rows).await?;
         }

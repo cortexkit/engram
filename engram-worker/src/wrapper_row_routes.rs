@@ -100,9 +100,7 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
     // Hold only wrapper writers across the R2 await. Different locators share
     // an account cap; identical locators must never race different ciphertext.
     let _writer = account_do.wrapper_writer.lock().await;
-    let pending = account_do
-        .state
-        .storage()
+    let pending = crate::do_rows::storage(&account_do.state)
         .get::<super::super::purge_lifecycle::Followup>("purge_followup")
         .await?
         .is_some();

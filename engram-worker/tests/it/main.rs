@@ -1,5 +1,8 @@
 // Mount the production SQL layer once so its embedded tests run once.
 mod account_state;
+#[path = "../../src/do_rows.rs"]
+#[allow(dead_code)]
+mod do_rows;
 mod row_cost;
 #[path = "../../src/rows_sql.rs"]
 pub mod rows_sql;

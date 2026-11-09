@@ -747,6 +747,11 @@ fn main() -> ExitCode {
             a2a_local_row_proxy_gate_at_scale,
         ),
         trial(
+            "invocation_row_log_includes_consumed_sql_and_kv",
+            Arc::clone(&fixture),
+            invocation_row_log_includes_consumed_sql_and_kv,
+        ),
+        trial(
             "enumerated_op_coverage_check",
             Arc::clone(&fixture),
             enumerated_op_coverage_check,
@@ -4083,6 +4088,119 @@ fn a1_grading_at_scale_and_size_invariance(
         }
     }
     Ok(())
+}
+
+fn invocation_row_log_includes_consumed_sql_and_kv(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0x8e, 2_000_000)?;
+    let before = harness.logs().len();
+    let mut response_reads = Vec::new();
+    for _ in 0..2 {
+        let response = account.client.state(account.id)?;
+        assert_response(&response, 200, "invocation row log state")?;
+        response_reads.push(require_counters(&response, "invocation row log state")?.rows_read);
+    }
+    let session = [0x8e; 16];
+    assert_response(
+        &account.client.post_v2(
+            account.id,
+            "session",
+            &serde_json::json!({"operation":"lease_read","session_ref":session}),
+            V2Credential::WorkerToken,
+        )?,
+        200,
+        "invocation row log session read",
+    )?;
+    test_usage(
+        &account,
+        serde_json::json!({"op":"session_alarm","session":hex(&session),"arm":true}),
+    )?;
+    test_usage(
+        &account,
+        serde_json::json!({"op":"session_alarm","session":hex(&session),"run":true}),
+    )?;
+    test_usage(&account, serde_json::json!({"op":"account_alarm"}))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let logs = harness.logs();
+        let records: Vec<serde_json::Value> = logs[before..]
+            .lines()
+            .filter_map(|line| {
+                let start = line.find("{\"engram_do_rows\":1")?;
+                let end = line.rfind('}')?;
+                serde_json::from_str(&line[start..=end]).ok()
+            })
+            .collect();
+        let states: Vec<_> = records
+            .iter()
+            .filter(|record| {
+                record["class"] == "account"
+                    && record["kind"] == "fetch"
+                    && record["route"] == "state"
+            })
+            .collect();
+        let other_boundaries = [
+            ("account", "alarm", None),
+            ("session", "alarm", Some("outbox")),
+            ("session", "fetch", Some("lease-read")),
+        ];
+        let other_records: Vec<_> = other_boundaries
+            .iter()
+            .filter_map(|(class, kind, route)| {
+                records.iter().find(|record| {
+                    record["class"] == *class
+                        && record["kind"] == *kind
+                        && route.is_none_or(|route| record["route"] == route)
+                })
+            })
+            .collect();
+        if states.len() == 2 && other_records.len() == other_boundaries.len() {
+            for (record, response_reads) in states.iter().zip(&response_reads) {
+                let reads = record["reads"].as_u64().ok_or("missing SQL reads")?;
+                if reads == 0 || reads < *response_reads {
+                    return Err(format!(
+                        "invocation SQL reads did not include route reads: {record}"
+                    ));
+                }
+                for key in ["writes", "stmts", "kv_ops"] {
+                    if record[key].as_u64().unwrap_or(0) == 0 {
+                        return Err(format!("invocation {key} was empty: {record}"));
+                    }
+                }
+                assert_equal(
+                    record["outcome"].as_str(),
+                    Some("complete"),
+                    "invocation outcome",
+                )?;
+            }
+            for record in other_records {
+                for key in ["reads", "stmts", "kv_ops"] {
+                    if record[key].as_u64().unwrap_or(0) == 0 {
+                        return Err(format!("{key} missing from invocation boundary: {record}"));
+                    }
+                }
+                if record["kind"] == "alarm"
+                    && !matches!(
+                        record["outcome"].as_str(),
+                        Some("complete" | "continuation" | "retry")
+                    )
+                {
+                    return Err(format!("alarm outcome missing: {record}"));
+                }
+            }
+            return Ok(());
+        }
+        if states.len() > 2 || std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "expected two state logs and all four invocation boundaries, got {} state logs and {} other boundaries: {}",
+                states.len(), other_records.len(),
+                &logs[before..]
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 }
 
 fn a2a_local_row_proxy_gate_at_scale(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {

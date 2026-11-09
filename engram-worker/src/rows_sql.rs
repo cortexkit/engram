@@ -598,7 +598,14 @@ impl SqlBackend for WorkerSqlBackend {
             )
         };
         let cursor = self.sql.exec(sql, args).map_err(|e| e.to_string())?;
-        let written = cursor.rows_written() as u64;
+        let (_, _, written) = consume_observed_cursor(
+            || {
+                cursor
+                    .to_array::<serde::de::IgnoredAny>()
+                    .map_err(|e| e.to_string())
+            },
+            || (cursor.rows_read() as u64, cursor.rows_written() as u64),
+        )?;
         Ok(written)
     }
 
@@ -614,7 +621,15 @@ impl SqlBackend for WorkerSqlBackend {
             )
         };
         let cursor = self.sql.exec(sql, args).map_err(|e| e.to_string())?;
-        Ok((cursor.rows_written() as u64, cursor.rows_read() as u64))
+        let (_, read, written) = consume_observed_cursor(
+            || {
+                cursor
+                    .to_array::<serde::de::IgnoredAny>()
+                    .map_err(|e| e.to_string())
+            },
+            || (cursor.rows_read() as u64, cursor.rows_written() as u64),
+        )?;
+        Ok((written, read))
     }
 
     fn query_typed<T: for<'de> Deserialize<'de>>(
@@ -633,15 +648,28 @@ impl SqlBackend for WorkerSqlBackend {
             )
         };
         let cursor = self.sql.exec(sql, args).map_err(|e| e.to_string())?;
-        consume_metered_cursor(
+        let (rows, read, _) = consume_observed_cursor(
             || cursor.to_array::<T>().map_err(|e| e.to_string()),
-            || cursor.rows_read(),
-        )
+            || (cursor.rows_read() as u64, cursor.rows_written() as u64),
+        )?;
+        Ok((rows, read as usize))
     }
 }
 
-/// Materialize the cursor, then return the number of rows read for billing.
+/// Observe final cursor costs even when decoding the consumed result fails.
 #[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn consume_observed_cursor<T>(
+    materialize: impl FnOnce() -> Result<Vec<T>, String>,
+    costs: impl FnOnce() -> (u64, u64),
+) -> Result<(Vec<T>, u64, u64), String> {
+    let rows = materialize();
+    let (read, written) = costs();
+    crate::do_rows::sql(read, written);
+    Ok((rows?, read, written))
+}
+
+/// Materialize the cursor, then return the number of rows read for billing.
+#[cfg(test)]
 pub fn consume_metered_cursor<T>(
     materialize: impl FnOnce() -> Result<Vec<T>, String>,
     rows_read: impl FnOnce() -> usize,
@@ -5736,6 +5764,7 @@ pub fn sweep_reservations_page<S: AccountRows>(rows: &mut S, now: u64) -> R<bool
     {
         return Ok(false);
     }
+    crate::do_rows::route("reservation-sweep");
     let page = rows.expired_reservations(now, None)?;
     for reservation in page.rows {
         if rows.staged_settlement(&reservation.pub_id)?.is_some() {
@@ -5784,6 +5813,7 @@ pub fn sweep_reservations_page<S: AccountRows>(rows: &mut S, now: u64) -> R<bool
             effects.push(Effect::ClearPublicationReplay(reservation.pub_id));
         }
         rows.apply(&effects)?;
+        crate::do_rows::page(false);
         return Ok(true);
     }
     // Session claims that were never settled leave through the same task:
@@ -5835,6 +5865,7 @@ pub fn sweep_reservations_page<S: AccountRows>(rows: &mut S, now: u64) -> R<bool
         None => Effect::ClearTask(TaskKind::ReservationSweep),
     };
     rows.apply(&[effect])?;
+    crate::do_rows::page(earliest.is_none_or(|deadline| deadline > now.saturating_add(1)));
     Ok(swept)
 }
 
