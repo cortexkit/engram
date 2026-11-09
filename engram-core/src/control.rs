@@ -137,6 +137,9 @@ pub enum LifecycleAct {
     },
     /// Lower the account quota. Raising needs no device signature.
     QuotaLower { quota_bytes: u64 },
+    /// Clear backup and session data while preserving the account identity.
+    /// Wire tag 8, with no payload bytes.
+    BackupWipe,
 }
 
 impl LifecycleAct {
@@ -150,13 +153,14 @@ impl LifecycleAct {
             Self::ReseedConfirm { .. } => 5,
             Self::ReseedOverride { .. } => 6,
             Self::QuotaLower { .. } => 7,
+            Self::BackupWipe => 8,
         }
     }
 
     fn encode(&self, e: &mut Vec<u8>) {
         e.push(self.tag());
         match self {
-            Self::PurgeRequest => {}
+            Self::PurgeRequest | Self::BackupWipe => {}
             Self::RetentionPolicySet {
                 keep_generations,
                 keep_days,
@@ -284,6 +288,7 @@ impl LifecycleAct {
                 },
                 8,
             ),
+            8 => (Self::BackupWipe, 0),
             _ => return None,
         };
         (rest.len() == len).then_some(act)
@@ -1920,6 +1925,7 @@ mod wire_tests {
                 devices: vec![[12; 16]],
             },
             LifecycleAct::QuotaLower { quota_bytes: 13 },
+            LifecycleAct::BackupWipe,
         ]
     }
 
@@ -2012,7 +2018,24 @@ mod wire_tests {
             "batch over the cap"
         );
         let mut unknown = wire(LifecycleAct::PurgeRequest);
-        unknown[73] = 8;
+        unknown[73] = 9;
         assert!(record_from_bytes(&unknown).is_none(), "unknown act tag");
+    }
+
+    #[test]
+    fn backup_wipe_tag8_vector() {
+        let mut b = Vec::new();
+        LifecycleAct::BackupWipe.encode(&mut b);
+        assert_eq!(b, [8]);
+        assert_eq!(LifecycleAct::decode(&[8]), Some(LifecycleAct::BackupWipe));
+        assert_eq!(LifecycleAct::decode(&[8, 0]), None);
+        let d = SigningKey::from_bytes(&[1; 32]);
+        let record = sign_record(
+            [0; 32],
+            1,
+            &d,
+            RecordBody::Lifecycle(LifecycleAct::BackupWipe),
+        );
+        assert_eq!(record_from_bytes(&record_to_bytes(&record)), Some(record));
     }
 }

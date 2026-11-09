@@ -16,5 +16,6 @@ pub mod session_lease;
 pub mod sync;
 pub mod token;
 pub mod types;
+pub mod v3;
 
 pub use crate::roots;

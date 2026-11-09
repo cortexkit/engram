@@ -361,6 +361,8 @@ fn act_effects(
     let current_generation = registers.account_generation;
     let refuse = |code: &str| Err(RowsError::Conflict(code.into()));
     let integers: Vec<u64> = match act {
+        // BackupWipe is applied by the clean-start wipe; until that exists, refuse it.
+        LifecycleAct::BackupWipe => return refuse("control_record_invalid"),
         LifecycleAct::QuotaLower { quota_bytes } => vec![*quota_bytes],
         LifecycleAct::RetentionPolicySet {
             keep_generations, ..
@@ -374,6 +376,8 @@ fn act_effects(
         crate::bounded_sql_integer(value).map_err(|code| RowsError::InvalidInput(code.into()))?;
     }
     match act {
+        // BackupWipe is applied by the clean-start wipe; until that exists, refuse it.
+        LifecycleAct::BackupWipe => refuse("control_record_invalid"),
         LifecycleAct::PurgeRequest => {
             registers.purging = true;
             Ok(vec![Effect::UpdateRegisters(registers)])
@@ -767,6 +771,20 @@ mod tests {
             "control_head_mismatch",
             "a replayed record must be refused"
         );
+    }
+
+    #[test]
+    fn backup_wipe_refuses_without_changing_chain_head_or_registers() {
+        let mut fixture = Fixture::new(false);
+        let chain = fixture.rows.chain_page(0, None).unwrap().rows;
+        let head = fixture.rows.control_head().unwrap();
+        let registers = fixture.rows.registers().unwrap();
+        let wire = fixture.sign(&fixture.device, LifecycleAct::BackupWipe);
+
+        assert_eq!(fixture.land(&wire), Err("control_record_invalid".into()));
+        assert_eq!(fixture.rows.chain_page(0, None).unwrap().rows, chain);
+        assert_eq!(fixture.rows.control_head().unwrap(), head);
+        assert_eq!(fixture.rows.registers().unwrap(), registers);
     }
 
     /// A record signed by a key outside the roster, a record on a stale
