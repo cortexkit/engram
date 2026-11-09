@@ -1,0 +1,1186 @@
+//! Synchronous SQL snapshots and atomic effects for the core v3 decisions.
+//! No R2 await or admission rule belongs in this adapter.
+
+use super::set_store::{storage_error, SetStore};
+use crate::rows_sql::{SqlBackend, SqlParam, SqlRows, SQL_BIND_PARAM_CAP};
+use engram_core::client_ops::PublishClaim;
+use engram_core::cloud::v3::{
+    closure::{Index, IndexKind},
+    idset::OwnerKey,
+    refusal::Refusal,
+    session::{Head, Hex},
+    store::*,
+    Id,
+};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+const PAGE: usize = 256;
+const BLOB_CHUNK: usize = 512 * 1024;
+const MEMBERS_PER_CHUNK: usize = 8192;
+
+pub const SCHEMA: &[&str] = &[
+    super::set_store::SCHEMA,
+    "CREATE TABLE IF NOT EXISTS v3_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB, head_hash BLOB, published_at INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL, quarantined_at INTEGER, set_version INTEGER NOT NULL DEFAULT 0, object_count INTEGER NOT NULL, mirror_state INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL, PRIMARY KEY(device,rank)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_floors (device BLOB PRIMARY KEY, floors BLOB NOT NULL DEFAULT x'', head BLOB) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_reservations (pub_id BLOB PRIMARY KEY, device BLOB NOT NULL, state INTEGER NOT NULL, bytes INTEGER NOT NULL, unspent_allotment INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL, sources BLOB NOT NULL, payload BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_claim_batches (domain INTEGER NOT NULL, owner BLOB NOT NULL, seq_key BLOB NOT NULL, batch_id BLOB NOT NULL, device BLOB NOT NULL, named_seq INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL, state INTEGER NOT NULL, claims BLOB NOT NULL, states BLOB NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(domain,owner,seq_key)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_open_batches (id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_staging (pub_id BLOB NOT NULL, page INTEGER NOT NULL, bytes BLOB NOT NULL, running_hash BLOB NOT NULL, PRIMARY KEY(pub_id,page)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_sweep (id INTEGER PRIMARY KEY CHECK(id=1), epoch BLOB, phase INTEGER NOT NULL DEFAULT 0, event_seq INTEGER NOT NULL DEFAULT 0, watermark INTEGER NOT NULL DEFAULT 0, mark_time INTEGER, mark_seq INTEGER, mark_owner BLOB, candidate_owner BLOB, completed_candidate_owner BLOB, scan_cursor TEXT, output_buffer BLOB, counters BLOB, payload BLOB) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_candidates (epoch INTEGER NOT NULL, chunk INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(epoch,chunk)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_abandoned (chunk INTEGER PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_deletion_batches (epoch BLOB NOT NULL, seq INTEGER NOT NULL, batch_id BLOB NOT NULL, state INTEGER NOT NULL, members BLOB NOT NULL, bytes INTEGER NOT NULL, decremented INTEGER NOT NULL, claimed_at INTEGER, deleted_at INTEGER, PRIMARY KEY(epoch,seq)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_pin_events (event_seq INTEGER PRIMARY KEY, pin_id BLOB, device BLOB, rank INTEGER, payload BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_uncharged (chunk INTEGER PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_device_leases (device BLOB PRIMARY KEY, term INTEGER NOT NULL, instance_id BLOB NOT NULL, expires_at INTEGER NOT NULL, renewed_at INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_containers (session_ref BLOB PRIMARY KEY, holder_device BLOB NOT NULL, holder_term INTEGER NOT NULL, released INTEGER NOT NULL, bind_gen INTEGER NOT NULL, token_seq INTEGER NOT NULL, token_object_id BLOB, token_digest BLOB, header_hash BLOB, set_version INTEGER NOT NULL, closure_digest BLOB NOT NULL, plane INTEGER NOT NULL DEFAULT 3, handoff_to BLOB, cut_id BLOB, parked INTEGER NOT NULL DEFAULT 0, forked INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_index_sets (index_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, kind INTEGER NOT NULL, finalized INTEGER NOT NULL, declared_at INTEGER NOT NULL DEFAULT 0, expected_digest BLOB, expected_count INTEGER NOT NULL, last_named_at INTEGER, payload BLOB NOT NULL) WITHOUT ROWID",
+];
+
+/// Borrows the account's counting backend, including its transactionSync bridge.
+/// Call `transaction` around a load/decide/apply sequence; it cannot suspend.
+pub struct SqlStore<'a, B: SqlBackend> {
+    rows: &'a SqlRows<B>,
+}
+
+impl<'a, B: SqlBackend> SqlStore<'a, B> {
+    pub fn new(rows: &'a SqlRows<B>) -> Result<Self> {
+        rows.prepare_publish_schema().map_err(storage_error)?;
+        let store = Self { rows };
+        store.transaction(|| {
+            for statement in SCHEMA {
+                store.exec(statement, &[])?;
+            }
+            Ok(())
+        })?;
+        Ok(store)
+    }
+
+    pub fn transaction<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.rows.counting().atomic(work).map_err(storage_error)?
+    }
+
+    fn exec(&self, sql: &str, params: &[SqlParam]) -> Result<()> {
+        if params.len() > SQL_BIND_PARAM_CAP {
+            return Err(Refusal::SetCorrupt);
+        }
+        self.rows
+            .counting()
+            .exec_direct(sql, params)
+            .map_err(storage_error)?;
+        Ok(())
+    }
+
+    fn query<T: for<'de> Deserialize<'de>>(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> Result<Vec<T>> {
+        if params.len() > SQL_BIND_PARAM_CAP {
+            return Err(Refusal::SetCorrupt);
+        }
+        self.rows
+            .counting()
+            .query_typed::<T>(sql, params)
+            .map(|rows| rows.into_iter().map(|row| row.into_inner()).collect())
+            .map_err(storage_error)
+    }
+
+    fn one<T: Binary>(&self, sql: &str, params: &[SqlParam]) -> Result<Option<T>> {
+        let mut rows = self.query::<PayloadRow>(sql, params)?;
+        rows.pop()
+            .map(|row| self.decode_record(&row.payload))
+            .transpose()
+    }
+
+    // The descriptor caps reads to exactly the number of chunks written for this
+    // owner/version; a missing chunk is corruption, never an empty collection.
+    fn encode_record<T: Binary>(
+        &self,
+        owner: OwnerKey,
+        value: &T,
+        chunks: bool,
+    ) -> Result<Vec<u8>> {
+        let bytes = encode(value);
+        if !chunks && bytes.len() <= BLOB_CHUNK {
+            SetStore::prepared(self.rows).delete_set(owner)?;
+            return Ok([&[0], bytes.as_slice()].concat());
+        }
+        let pieces: Vec<_> = bytes.chunks(BLOB_CHUNK).map(<[u8]>::to_vec).collect();
+        SetStore::prepared(self.rows).put_chunks(owner, &pieces)?;
+        let mut descriptor = vec![1];
+        owner.kind.write(&mut descriptor);
+        owner.id.write(&mut descriptor);
+        owner.version.write(&mut descriptor);
+        (pieces.len() as u32).write(&mut descriptor);
+        (bytes.len() as u64).write(&mut descriptor);
+        let digest: [u8; 32] = *blake3::hash(&bytes).as_bytes();
+        digest.write(&mut descriptor);
+        Ok(descriptor)
+    }
+
+    fn decode_record<T: Binary>(&self, bytes: &[u8]) -> Result<T> {
+        let mut input = bytes;
+        match u8::read(&mut input)? {
+            0 => decode(input),
+            1 => {
+                let owner = OwnerKey {
+                    kind: u8::read(&mut input)?,
+                    id: Id::read(&mut input)?,
+                    version: u32::read(&mut input)?,
+                };
+                let count = u32::read(&mut input)?;
+                let len = u64::read(&mut input)?;
+                let digest = <[u8; 32]>::read(&mut input)?;
+                if !input.is_empty()
+                    || count == 0
+                    || len == 0
+                    || len.div_ceil(BLOB_CHUNK as u64) != u64::from(count)
+                {
+                    return Err(Refusal::SetCorrupt);
+                }
+                let sets = SetStore::prepared(self.rows);
+                let mut bytes = Vec::new();
+                for index in 0..count {
+                    let chunk = sets.get_chunk(owner, index)?.ok_or(Refusal::SetCorrupt)?;
+                    let expected = if index + 1 == count {
+                        len - u64::from(index) * BLOB_CHUNK as u64
+                    } else {
+                        BLOB_CHUNK as u64
+                    };
+                    if chunk.len() as u64 != expected {
+                        return Err(Refusal::SetCorrupt);
+                    }
+                    bytes.extend(chunk);
+                }
+                if blake3::hash(&bytes).as_bytes() != &digest {
+                    return Err(Refusal::SetCorrupt);
+                }
+                decode(&bytes)
+            }
+            _ => Err(Refusal::SetCorrupt),
+        }
+    }
+
+    fn pages<T: Binary>(
+        &self,
+        table: &str,
+        keys: &[(&str, KeyColumn)],
+        predicate: &str,
+        params: &[SqlParam],
+    ) -> Result<Vec<T>> {
+        let columns = keys
+            .iter()
+            .map(|(name, kind)| format!("{name} AS {}", kind.alias()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let order = keys
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut cursor: Option<Vec<SqlParam>> = None;
+        let mut out = Vec::new();
+        loop {
+            let mut bindings = params.to_vec();
+            let after = if let Some(cursor) = &cursor {
+                bindings.extend(cursor.clone());
+                format!(" AND ({order}) > ({})", vec!["?"; keys.len()].join(","))
+            } else {
+                String::new()
+            };
+            let page = self.query::<PageRow>(&format!("SELECT payload,{columns} FROM {table} WHERE {predicate}{after} ORDER BY {order} LIMIT {PAGE}"), &bindings)?;
+            for row in &page {
+                out.push(self.decode_record(&row.payload)?);
+            }
+            if page.len() < PAGE {
+                return Ok(out);
+            }
+            let last = page.last().ok_or(Refusal::SetCorrupt)?;
+            cursor = Some(
+                keys.iter()
+                    .map(|(_, kind)| kind.param(last))
+                    .collect::<Result<_>>()?,
+            );
+        }
+    }
+
+    fn batches_page(&self, predicate: &str, params: &[SqlParam]) -> Result<Vec<Batch>> {
+        // Batch payloads live in claims; aliasing keeps the general keyset reader
+        // shared with the other row families without a second copy of the BLOB.
+        self.pages(
+            "(SELECT domain,owner,seq_key,claims AS payload FROM v3_claim_batches)",
+            &[
+                ("domain", KeyColumn::Number),
+                ("owner", KeyColumn::BlobA),
+                ("seq_key", KeyColumn::BlobB),
+            ],
+            predicate,
+            params,
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct PayloadRow {
+    #[serde(with = "serde_bytes")]
+    payload: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct PageRow {
+    #[serde(with = "serde_bytes")]
+    payload: Vec<u8>,
+    #[serde(default)]
+    a: Option<serde_bytes::ByteBuf>,
+    #[serde(default)]
+    b: Option<serde_bytes::ByteBuf>,
+    #[serde(default)]
+    n: Option<i64>,
+}
+#[derive(Clone, Copy)]
+enum KeyColumn {
+    BlobA,
+    BlobB,
+    Number,
+}
+impl KeyColumn {
+    fn alias(self) -> &'static str {
+        match self {
+            Self::BlobA => "a",
+            Self::BlobB => "b",
+            Self::Number => "n",
+        }
+    }
+    fn param(self, row: &PageRow) -> Result<SqlParam> {
+        Ok(match self {
+            Self::BlobA => SqlParam::Blob(row.a.as_ref().ok_or(Refusal::SetCorrupt)?.to_vec()),
+            Self::BlobB => SqlParam::Blob(row.b.as_ref().ok_or(Refusal::SetCorrupt)?.to_vec()),
+            Self::Number => SqlParam::Integer(row.n.ok_or(Refusal::SetCorrupt)?),
+        })
+    }
+}
+fn blob(bytes: impl AsRef<[u8]>) -> SqlParam {
+    SqlParam::Blob(bytes.as_ref().to_vec())
+}
+fn number(n: u64) -> Result<SqlParam> {
+    // SQLite integers must also survive the runtime's JavaScript Number bridge.
+    if n > (1u64 << 53) - 1 {
+        return Err(Refusal::SetCorrupt);
+    }
+    Ok(SqlParam::Integer(n as i64))
+}
+fn domain(d: Domain) -> SqlParam {
+    SqlParam::Integer(match d {
+        Domain::Publish => 0,
+        Domain::Session => 1,
+    })
+}
+fn seq_key(key: SeqKey) -> Vec<u8> {
+    match key {
+        SeqKey::BatchSeq(seq) => [&[0][..], &seq.to_be_bytes()].concat(),
+        SeqKey::ClientKey(id) => [&[1][..], &id].concat(),
+    }
+}
+fn batch_params(key: BatchKey) -> Vec<SqlParam> {
+    vec![
+        domain(key.domain),
+        blob(key.owner),
+        blob(seq_key(key.seq_key)),
+    ]
+}
+fn owner(kind: u8, id: Id) -> OwnerKey {
+    OwnerKey {
+        kind,
+        id,
+        version: 0,
+    }
+}
+
+// The persistence codec is local to this adapter, not a client wire format.
+// Lengths are checked against remaining input before allocating collections.
+trait Binary: Sized {
+    fn write(&self, out: &mut Vec<u8>);
+    fn read(input: &mut &[u8]) -> Result<Self>;
+}
+fn take<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
+    let (head, tail) = input.split_at_checked(len).ok_or(Refusal::SetCorrupt)?;
+    *input = tail;
+    Ok(head)
+}
+fn encode<T: Binary>(value: &T) -> Vec<u8> {
+    let mut out = vec![1];
+    value.write(&mut out);
+    out
+}
+fn decode<T: Binary>(bytes: &[u8]) -> Result<T> {
+    let mut input = bytes;
+    if u8::read(&mut input)? != 1 {
+        return Err(Refusal::SetCorrupt);
+    }
+    let value = T::read(&mut input)?;
+    if !input.is_empty() {
+        return Err(Refusal::SetCorrupt);
+    }
+    Ok(value)
+}
+macro_rules! integer {
+    ($($ty:ty),*) => {$ (impl Binary for $ty {
+        fn write(&self, out: &mut Vec<u8>) { out.extend(self.to_le_bytes()); }
+        fn read(input: &mut &[u8]) -> Result<Self> { Ok(Self::from_le_bytes(take(input, std::mem::size_of::<Self>())?.try_into().map_err(storage_error)?)) }
+    })*};
+}
+integer!(u8, u32, u64);
+impl Binary for bool {
+    fn write(&self, out: &mut Vec<u8>) {
+        u8::from(*self).write(out);
+    }
+    fn read(input: &mut &[u8]) -> Result<Self> {
+        match u8::read(input)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Refusal::SetCorrupt),
+        }
+    }
+}
+impl<const N: usize> Binary for [u8; N] {
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend(self);
+    }
+    fn read(input: &mut &[u8]) -> Result<Self> {
+        take(input, N)?.try_into().map_err(storage_error)
+    }
+}
+impl<const N: usize> Binary for Hex<N> {
+    fn write(&self, out: &mut Vec<u8>) {
+        self.0.write(out)
+    }
+    fn read(input: &mut &[u8]) -> Result<Self> {
+        Ok(Self(Binary::read(input)?))
+    }
+}
+impl<T: Binary> Binary for Vec<T> {
+    fn write(&self, out: &mut Vec<u8>) {
+        (self.len() as u64).write(out);
+        for v in self {
+            v.write(out)
+        }
+    }
+    fn read(input: &mut &[u8]) -> Result<Self> {
+        let n = usize::try_from(u64::read(input)?).map_err(storage_error)?;
+        if n > input.len() {
+            return Err(Refusal::SetCorrupt);
+        }
+        (0..n).map(|_| T::read(input)).collect()
+    }
+}
+impl<T: Binary> Binary for Option<T> {
+    fn write(&self, out: &mut Vec<u8>) {
+        self.is_some().write(out);
+        if let Some(v) = self {
+            v.write(out)
+        }
+    }
+    fn read(input: &mut &[u8]) -> Result<Self> {
+        if bool::read(input)? {
+            Ok(Some(T::read(input)?))
+        } else {
+            Ok(None)
+        }
+    }
+}
+impl<T: Binary + Ord> Binary for BTreeSet<T> {
+    fn write(&self, out: &mut Vec<u8>) {
+        (self.len() as u64).write(out);
+        for v in self {
+            v.write(out)
+        }
+    }
+    fn read(input: &mut &[u8]) -> Result<Self> {
+        let values = Vec::<T>::read(input)?;
+        let n = values.len();
+        let set: Self = values.into_iter().collect();
+        if set.len() != n {
+            return Err(Refusal::SetCorrupt);
+        }
+        Ok(set)
+    }
+}
+impl<K: Binary + Ord, V: Binary> Binary for BTreeMap<K, V> {
+    fn write(&self, out: &mut Vec<u8>) {
+        (self.len() as u64).write(out);
+        for (k, v) in self {
+            k.write(out);
+            v.write(out)
+        }
+    }
+    fn read(input: &mut &[u8]) -> Result<Self> {
+        let n = usize::try_from(u64::read(input)?).map_err(storage_error)?;
+        if n > input.len() {
+            return Err(Refusal::SetCorrupt);
+        }
+        let mut map = Self::new();
+        for _ in 0..n {
+            if map.insert(K::read(input)?, V::read(input)?).is_some() {
+                return Err(Refusal::SetCorrupt);
+            }
+        }
+        Ok(map)
+    }
+}
+macro_rules! record {
+    ($ty:ident {$($field:ident),*}) => {impl Binary for $ty {
+        fn write(&self,out:&mut Vec<u8>){$(self.$field.write(out);)*}
+        fn read(input:&mut &[u8])->Result<Self>{Ok(Self{$($field:Binary::read(input)?),*})}
+    }};
+}
+macro_rules! variants {
+    ($ty:ident {$($tag:literal=>$variant:ident),*}) => {impl Binary for $ty {
+        fn write(&self,out:&mut Vec<u8>){let tag:u8=match self{$(Self::$variant=>$tag),*};tag.write(out)}
+        fn read(input:&mut &[u8])->Result<Self>{match u8::read(input)?{$($tag=>Ok(Self::$variant),)*_=>Err(Refusal::SetCorrupt)}}
+    }};
+}
+variants!(Domain{0=>Publish,1=>Session});
+variants!(Settlement{0=>Pending,1=>Named,2=>Refunded,3=>Kept});
+variants!(BatchState{0=>Open,1=>Committed,2=>Resolving,3=>Resolved});
+variants!(ReservationState{0=>Open,1=>Committed,2=>Expired});
+variants!(DeleteState{0=>Claimed,1=>IntentWritten,2=>Deleted});
+variants!(IndexKind{0=>Leaf,1=>Super});
+impl Binary for SeqKey {
+    fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::BatchSeq(n) => {
+                0u8.write(out);
+                n.write(out)
+            }
+            Self::ClientKey(id) => {
+                1u8.write(out);
+                id.write(out)
+            }
+        }
+    }
+    fn read(input: &mut &[u8]) -> Result<Self> {
+        match u8::read(input)? {
+            0 => Ok(Self::BatchSeq(Binary::read(input)?)),
+            1 => Ok(Self::ClientKey(Binary::read(input)?)),
+            _ => Err(Refusal::SetCorrupt),
+        }
+    }
+}
+impl Binary for GenerationState {
+    fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Retained => 0u8.write(out),
+            Self::Quarantined(at) => {
+                1u8.write(out);
+                at.write(out)
+            }
+            Self::Retired => 2u8.write(out),
+            Self::Removing => 3u8.write(out),
+        }
+    }
+    fn read(input: &mut &[u8]) -> Result<Self> {
+        match u8::read(input)? {
+            0 => Ok(Self::Retained),
+            1 => Ok(Self::Quarantined(Binary::read(input)?)),
+            2 => Ok(Self::Retired),
+            3 => Ok(Self::Removing),
+            _ => Err(Refusal::SetCorrupt),
+        }
+    }
+}
+record!(BatchKey {
+    domain,
+    owner,
+    seq_key
+});
+record!(Batch {
+    key,
+    batch_id,
+    device,
+    expires_at,
+    claims,
+    settlements,
+    state,
+    named_seq
+});
+record!(PublishClaim {
+    object_id,
+    object_type,
+    wire_len,
+    wire_b3
+});
+record!(GenerationKey { device, rank });
+record!(Generation {
+    key,
+    state,
+    manifest,
+    full,
+    generation_section,
+    sections,
+    floors
+});
+record!(Reservation {
+    pub_id,
+    device,
+    expires_at,
+    unspent,
+    sources,
+    state
+});
+record!(Lease {
+    term,
+    instance,
+    expires_at
+});
+record!(Head {
+    seq,
+    token_object_id,
+    token_digest,
+    header_hash
+});
+record!(Container {
+    session_ref,
+    holder_device,
+    holder_term,
+    released,
+    bind_gen,
+    head,
+    set,
+    set_version,
+    closure_digest,
+    handoff_to
+});
+record!(Index {
+    session_ref,
+    kind,
+    finalized,
+    members
+});
+record!(Pin {
+    pin_id,
+    generation,
+    expires_at,
+    scope
+});
+record!(PinEvent { seq, scope });
+record!(Object {
+    id,
+    wire_len,
+    uploaded_at
+});
+record!(Candidate {
+    object,
+    first_seen,
+    uncharged,
+    abandoned
+});
+record!(Deletion {
+    batch_id,
+    members,
+    state,
+    decremented,
+    deleted_at
+});
+record!(Mark { at, seq, ids });
+
+impl<B: SqlBackend> Store for SqlStore<'_, B> {
+    fn registers(&self) -> Result<Registers> {
+        #[derive(Deserialize)]
+        struct Row {
+            used_bytes: u64,
+            quota_bytes: u64,
+            stream_bytes: u64,
+            wrapper_bytes: u64,
+            event_seq: u64,
+            watermark: u64,
+            halted: i64,
+        }
+        let mut rows=self.query::<Row>("SELECT used_bytes,quota_bytes,stream_bytes,wrapper_bytes,event_seq,watermark,halted FROM v2_registers WHERE id=1",&[])?;
+        Ok(rows
+            .pop()
+            .map(|r| Registers {
+                used_bytes: r.used_bytes,
+                quota_bytes: r.quota_bytes,
+                stream_bytes: r.stream_bytes,
+                wrapper_bytes: r.wrapper_bytes,
+                event_seq: r.event_seq,
+                watermark: r.watermark,
+                halted: r.halted != 0,
+            })
+            .unwrap_or_default())
+    }
+    fn reservation(&self, id: Id) -> Result<Option<Reservation>> {
+        self.one(
+            "SELECT payload FROM v3_reservations WHERE pub_id=?",
+            &[blob(id)],
+        )
+    }
+    fn open_batches(&self) -> Result<BTreeSet<BatchKey>> {
+        Ok(self
+            .one("SELECT payload FROM v3_open_batches WHERE id=1", &[])?
+            .unwrap_or_default())
+    }
+    fn batch(&self, key: BatchKey) -> Result<Option<Batch>> {
+        self.one("SELECT claims AS payload FROM v3_claim_batches WHERE domain=? AND owner=? AND seq_key=?",&batch_params(key))
+    }
+    fn owner_batches(&self, d: Domain, id: Id) -> Result<Vec<Batch>> {
+        self.batches_page("domain=? AND owner=?", &[domain(d), blob(id)])
+    }
+    fn event_batches(&self) -> Result<Vec<Batch>> {
+        self.batches_page("1", &[])
+    }
+    fn generation(&self, key: GenerationKey) -> Result<Option<Generation>> {
+        self.one(
+            "SELECT payload FROM v3_generations WHERE device=? AND rank=?",
+            &[blob(key.device), number(key.rank)?],
+        )
+    }
+    fn generations(&self) -> Result<Vec<Generation>> {
+        self.pages(
+            "v3_generations",
+            &[("device", KeyColumn::BlobA), ("rank", KeyColumn::Number)],
+            "1",
+            &[],
+        )
+    }
+    fn head(&self, device: Id) -> Result<Option<Id>> {
+        #[derive(Deserialize)]
+        struct Row {
+            #[serde(with = "serde_bytes")]
+            head: Vec<u8>,
+        }
+        self.query::<Row>(
+            "SELECT head FROM v3_floors WHERE device=? AND head IS NOT NULL",
+            &[blob(device)],
+        )?
+        .pop()
+        .map(|r| r.head.try_into().map_err(storage_error))
+        .transpose()
+    }
+    fn lease(&self, device: Id) -> Result<Option<Lease>> {
+        self.one(
+            "SELECT payload FROM v3_device_leases WHERE device=?",
+            &[blob(device)],
+        )
+    }
+    fn container(&self, id: Id) -> Result<Option<Container>> {
+        self.one(
+            "SELECT payload FROM v3_containers WHERE session_ref=?",
+            &[blob(id)],
+        )
+    }
+    fn containers(&self) -> Result<Vec<Container>> {
+        self.pages(
+            "v3_containers",
+            &[("session_ref", KeyColumn::BlobA)],
+            "1",
+            &[],
+        )
+    }
+    fn index(&self, id: Id) -> Result<Option<Index>> {
+        self.one(
+            "SELECT payload FROM v3_index_sets WHERE index_id=?",
+            &[blob(id)],
+        )
+    }
+    fn pins(&self) -> Result<Vec<Pin>> {
+        self.pages(
+            "(SELECT pin_id,scope AS payload FROM v2_pins WHERE length(scope)>0)",
+            &[("pin_id", KeyColumn::BlobA)],
+            "1",
+            &[],
+        )
+    }
+    fn pin_events(&self) -> Result<Vec<PinEvent>> {
+        self.pages(
+            "v3_pin_events",
+            &[("event_seq", KeyColumn::Number)],
+            "1",
+            &[],
+        )
+    }
+    fn uncharged(&self, id: Id) -> Result<bool> {
+        Ok(self
+            .read_chunks::<Id>("v3_uncharged", None)?
+            .binary_search(&id)
+            .is_ok())
+    }
+    fn deletions(&self) -> Result<Vec<Deletion>> {
+        self.pages(
+            "(SELECT epoch,seq,members AS payload FROM v3_deletion_batches)",
+            &[("epoch", KeyColumn::BlobA), ("seq", KeyColumn::Number)],
+            "1",
+            &[],
+        )
+    }
+    fn candidates(&self) -> Result<Vec<Candidate>> {
+        let mut values = self.read_chunks::<Candidate>("v3_candidates", Some(0))?;
+        values.extend(self.read_chunks::<Candidate>("v3_abandoned", None)?);
+        values.sort_by_key(|c| c.object.id);
+        Ok(values)
+    }
+    fn scan_candidates(&self) -> Result<Vec<Candidate>> {
+        self.read_chunks("v3_candidates", Some(1))
+    }
+    fn mark(&self) -> Result<Option<Mark>> {
+        self.one(
+            "SELECT payload FROM v3_sweep WHERE id=1 AND payload IS NOT NULL",
+            &[],
+        )
+    }
+}
+
+impl<B: SqlBackend> SqlStore<'_, B> {
+    fn read_chunks<T: Binary>(&self, table: &str, epoch: Option<i64>) -> Result<Vec<T>> {
+        #[derive(Deserialize)]
+        struct Row {
+            chunk: i64,
+            #[serde(with = "serde_bytes")]
+            bytes: Vec<u8>,
+        }
+        let mut cursor = -1;
+        let mut out = Vec::new();
+        loop {
+            let mut params = vec![SqlParam::Integer(cursor)];
+            let predicate = if let Some(epoch) = epoch {
+                params.push(SqlParam::Integer(epoch));
+                " AND epoch=?"
+            } else {
+                ""
+            };
+            let page=self.query::<Row>(&format!("SELECT chunk,bytes FROM {table} WHERE chunk>?{predicate} ORDER BY chunk LIMIT {PAGE}"),&params)?;
+            for row in &page {
+                out.extend(decode::<Vec<T>>(&row.bytes)?);
+            }
+            if page.len() < PAGE {
+                return Ok(out);
+            }
+            cursor = page.last().ok_or(Refusal::SetCorrupt)?.chunk;
+        }
+    }
+    fn write_chunks<T: Binary>(&self, table: &str, epoch: Option<i64>, values: &[T]) -> Result<()> {
+        let predicate = if epoch.is_some() {
+            " WHERE epoch=?"
+        } else {
+            ""
+        };
+        let params = epoch.into_iter().map(SqlParam::Integer).collect::<Vec<_>>();
+        self.exec(&format!("DELETE FROM {table}{predicate}"), &params)?;
+        for (index, chunk) in values.chunks(MEMBERS_PER_CHUNK).enumerate() {
+            let mut bytes = vec![1];
+            (chunk.len() as u64).write(&mut bytes);
+            for value in chunk {
+                value.write(&mut bytes)
+            }
+            let mut params = vec![number(index as u64)?, blob(bytes)];
+            let (columns, slots) = if let Some(epoch) = epoch {
+                params.push(SqlParam::Integer(epoch));
+                ("chunk,bytes,epoch", "?,?,?")
+            } else {
+                ("chunk,bytes", "?,?")
+            };
+            self.exec(
+                &format!("INSERT INTO {table}({columns}) VALUES({slots})"),
+                &params,
+            )?;
+        }
+        Ok(())
+    }
+    /// Lease lifecycle handlers persist a row after the core has admitted it.
+    /// The core Effect enum intentionally contains no lease-admission decision.
+    pub fn put_lease(&self, device: Id, lease: &Lease) -> Result<()> {
+        self.transaction(||self.exec("INSERT INTO v3_device_leases(device,term,instance_id,expires_at,payload) VALUES(?,?,?,?,?) ON CONFLICT(device) DO UPDATE SET term=excluded.term,instance_id=excluded.instance_id,expires_at=excluded.expires_at,payload=excluded.payload",&[blob(device),number(lease.term)?,blob(lease.instance),number(lease.expires_at)?,blob(self.encode_record(owner(16,device),lease,false)?)]))
+    }
+
+    pub fn apply(&self, effects: &[Effect]) -> Result<()> {
+        self.transaction(|| {
+            let mut candidates:Option<BTreeMap<Id,Candidate>>=None;
+            let mut scan:Option<BTreeMap<Id,Candidate>>=None;
+            let mut uncharged:Option<BTreeSet<Id>>=None;
+            for effect in effects {
+                match effect {
+                    Effect::Candidate(c)=>{if candidates.is_none(){candidates=Some(self.candidates()?.into_iter().map(|c|(c.object.id,c)).collect());}candidates.as_mut().unwrap().insert(c.object.id,c.clone());}
+                    Effect::RemoveCandidate(id)=>{if candidates.is_none(){candidates=Some(self.candidates()?.into_iter().map(|c|(c.object.id,c)).collect());}candidates.as_mut().unwrap().remove(id);}
+                    Effect::ScanCandidate(c)=>{if scan.is_none(){scan=Some(self.scan_candidates()?.into_iter().map(|c|(c.object.id,c)).collect());}scan.as_mut().unwrap().insert(c.object.id,c.clone());}
+                    Effect::CompleteCandidates=>{
+                        if candidates.is_none(){candidates=Some(self.candidates()?.into_iter().map(|c|(c.object.id,c)).collect());}
+                        if scan.is_none(){scan=Some(self.scan_candidates()?.into_iter().map(|c|(c.object.id,c)).collect());}
+                        let candidates=candidates.as_mut().unwrap();candidates.retain(|_,c|c.abandoned);candidates.append(scan.as_mut().unwrap());
+                    }
+                    Effect::Uncharged(id)|Effect::RemoveUncharged(id)=>{
+                        if uncharged.is_none(){uncharged=Some(self.read_chunks::<Id>("v3_uncharged",None)?.into_iter().collect());}
+                        let set=uncharged.as_mut().unwrap();if matches!(effect,Effect::Uncharged(_)){set.insert(*id);}else{set.remove(id);}
+                    }
+                    Effect::Mark(mark)=>{
+                        scan=Some(BTreeMap::new());
+                        self.drop_previous("v3_sweep", "id=1", &[])?;
+                        let mut epoch=[0;16];epoch[..8].copy_from_slice(&mark.seq.to_be_bytes());
+                        let payload=self.encode_record(owner(4,epoch),mark,true)?;
+                        self.exec("INSERT INTO v3_sweep(id,mark_time,mark_seq,payload) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET mark_time=excluded.mark_time,mark_seq=excluded.mark_seq,payload=excluded.payload",&[number(mark.at)?,number(mark.seq)?,blob(payload)])?;
+                    }
+                    _=>self.apply_row(effect)?,
+                }
+            }
+            if let Some(values)=candidates {
+                let (abandoned,ordinary):(Vec<_>,Vec<_>)=values.into_values().partition(|c|c.abandoned);
+                self.write_chunks("v3_candidates",Some(0),&ordinary)?;
+                self.write_chunks("v3_abandoned",None,&abandoned)?;
+            }
+            if let Some(values)=scan{self.write_chunks("v3_candidates",Some(1),&values.into_values().collect::<Vec<_>>())?;}
+            if let Some(values)=uncharged{self.write_chunks("v3_uncharged",None,&values.into_iter().collect::<Vec<_>>())?;}
+            Ok(())
+        })
+    }
+}
+
+impl<B: SqlBackend> SqlStore<'_, B> {
+    fn drop_previous(&self, table: &str, predicate: &str, params: &[SqlParam]) -> Result<()> {
+        for row in self.query::<PayloadRow>(
+            &format!("SELECT payload FROM {table} WHERE {predicate} AND payload IS NOT NULL"),
+            params,
+        )? {
+            self.drop_record(&row.payload)?;
+        }
+        Ok(())
+    }
+
+    fn drop_record(&self, payload: &[u8]) -> Result<()> {
+        let mut input = payload;
+        if u8::read(&mut input)? == 1 {
+            let key = OwnerKey {
+                kind: u8::read(&mut input)?,
+                id: Id::read(&mut input)?,
+                version: u32::read(&mut input)?,
+            };
+            SetStore::prepared(self.rows).delete_set(key)?;
+        }
+        Ok(())
+    }
+    fn delete_records(
+        &self,
+        table: &str,
+        payload_column: &str,
+        predicate: &str,
+        params: &[SqlParam],
+    ) -> Result<()> {
+        // Deletion predicates here select one row, or a keyset-paged event prefix.
+        // Remove owned BLOBs before deleting the descriptors in the same transaction.
+        let mut cursor = -1;
+        loop {
+            #[derive(Deserialize)]
+            struct Row {
+                #[serde(with = "serde_bytes")]
+                payload: Vec<u8>,
+                n: i64,
+            }
+            let mut bindings = params.to_vec();
+            bindings.push(SqlParam::Integer(cursor));
+            let rows=self.query::<Row>(&format!("SELECT {payload_column} AS payload,{} AS n FROM {table} WHERE {predicate} AND {}>? ORDER BY {} LIMIT {PAGE}",if table=="v3_pin_events"{"event_seq"}else{"seq"},if table=="v3_pin_events"{"event_seq"}else{"seq"},if table=="v3_pin_events"{"event_seq"}else{"seq"}),&bindings)?;
+            for row in &rows {
+                self.drop_record(&row.payload)?;
+            }
+            if rows.len() < PAGE {
+                break;
+            }
+            cursor = rows.last().ok_or(Refusal::SetCorrupt)?.n;
+        }
+        self.exec(&format!("DELETE FROM {table} WHERE {predicate}"), params)
+    }
+    fn apply_row(&self, effect: &Effect) -> Result<()> {
+        match effect {
+            Effect::Registers(r)=>self.exec("INSERT INTO v2_registers(id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days,stream_bytes,wrapper_bytes,event_seq,watermark,halted) VALUES(1,?,?,0,0,0,0,0,NULL,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET used_bytes=excluded.used_bytes,quota_bytes=excluded.quota_bytes,stream_bytes=excluded.stream_bytes,wrapper_bytes=excluded.wrapper_bytes,event_seq=excluded.event_seq,watermark=excluded.watermark,halted=excluded.halted",&[number(r.used_bytes)?,number(r.quota_bytes)?,number(r.stream_bytes)?,number(r.wrapper_bytes)?,number(r.event_seq)?,number(r.watermark)?,SqlParam::Integer(i64::from(r.halted))]),
+            Effect::Reservation(r)=>{
+                let payload=self.encode_record(owner(15,r.pub_id),r,false)?;
+                self.exec("INSERT INTO v3_reservations(pub_id,device,state,bytes,unspent_allotment,expires_at,sources,payload) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(pub_id) DO UPDATE SET device=excluded.device,state=excluded.state,bytes=excluded.bytes,unspent_allotment=excluded.unspent_allotment,expires_at=excluded.expires_at,sources=excluded.sources,payload=excluded.payload",&[blob(r.pub_id),blob(r.device),SqlParam::Integer(match r.state{ReservationState::Open=>0,ReservationState::Committed=>1,ReservationState::Expired=>2}),number(r.unspent)?,number(r.unspent)?,number(r.expires_at)?,blob(encode(&r.sources)),blob(payload)])
+            }
+            Effect::Batches{put,remove,open}=>{
+                let previous=self.open_batches()?;
+                for b in put {
+                    let mut params=batch_params(b.key);
+                    let bytes=b.claims.iter().try_fold(0u64,|n,c|n.checked_add(c.wire_len).ok_or(Refusal::SetCorrupt))?;
+                    params.extend([blob(b.batch_id),blob(b.device),number(b.named_seq)?,number(b.expires_at)?,SqlParam::Integer(match b.state{BatchState::Open=>0,BatchState::Committed=>1,BatchState::Resolving=>2,BatchState::Resolved=>3}),blob(self.encode_record(owner(17,b.batch_id),b,false)?),blob(encode(&b.settlements)),number(bytes)?]);
+                    self.exec("INSERT INTO v3_claim_batches(domain,owner,seq_key,batch_id,device,named_seq,expires_at,state,claims,states,bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(domain,owner,seq_key) DO UPDATE SET batch_id=excluded.batch_id,device=excluded.device,named_seq=excluded.named_seq,expires_at=excluded.expires_at,state=excluded.state,claims=excluded.claims,states=excluded.states,bytes=excluded.bytes",&params)?;
+                }
+                for keys in remove.chunks(SQL_BIND_PARAM_CAP/3) {
+                    let params=keys.iter().flat_map(|key|batch_params(*key)).collect::<Vec<_>>();
+                    if !keys.is_empty(){self.exec(&format!("DELETE FROM v3_claim_batches WHERE {}",vec!["(domain=? AND owner=? AND seq_key=?)";keys.len()].join(" OR ")),&params)?;}
+                }
+                let keys=previous.into_iter().chain(open.iter().copied()).chain(put.iter().map(|b|b.key)).chain(remove.iter().copied()).collect::<BTreeSet<_>>();
+                for key in keys {
+                    let active=self.batch(key)?.is_some_and(|b|matches!(b.state,BatchState::Open|BatchState::Resolving));
+                    if active!=open.contains(&key){return Err(Refusal::SetCorrupt)}
+                }
+                let payload=self.encode_record(owner(20,[0;16]),open,false)?;
+                self.exec("INSERT INTO v3_open_batches(id,payload) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",&[blob(payload)])
+            }
+            Effect::Generation(g)=>{
+                let mut key=OwnerKey::generation(g.key.device,g.key.rank,0);key.kind|=128;
+                let payload=self.encode_record(key,g,true)?;
+                let (state,at)=match g.state{GenerationState::Retained=>(0,SqlParam::Null),GenerationState::Quarantined(at)=>(1,number(at)?),GenerationState::Retired=>(2,SqlParam::Null),GenerationState::Removing=>(3,SqlParam::Null)};
+                self.exec("INSERT INTO v3_generations(device,rank,manifest_id,state,quarantined_at,object_count,payload) VALUES(?,?,?,?,?,?,?) ON CONFLICT(device,rank) DO UPDATE SET manifest_id=excluded.manifest_id,state=excluded.state,quarantined_at=excluded.quarantined_at,object_count=excluded.object_count,payload=excluded.payload",&[blob(g.key.device),number(g.key.rank)?,blob(g.manifest),SqlParam::Integer(state),at,number(g.full.len() as u64)?,blob(payload)])
+            }
+            Effect::Head(device,id)=>self.exec("INSERT INTO v3_floors(device,head) VALUES(?,?) ON CONFLICT(device) DO UPDATE SET head=excluded.head",&[blob(device),blob(id)]),
+            Effect::Container(c)=>{
+                self.drop_previous("v3_containers", "session_ref=?", &[blob(c.session_ref)])?;
+                let mut key=owner(130,c.session_ref);key.version=c.set_version;
+                let payload=self.encode_record(key,c,true)?;
+                self.exec("INSERT INTO v3_containers(session_ref,holder_device,holder_term,released,bind_gen,token_seq,token_object_id,token_digest,header_hash,set_version,closure_digest,handoff_to,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_ref) DO UPDATE SET holder_device=excluded.holder_device,holder_term=excluded.holder_term,released=excluded.released,bind_gen=excluded.bind_gen,token_seq=excluded.token_seq,token_object_id=excluded.token_object_id,token_digest=excluded.token_digest,header_hash=excluded.header_hash,set_version=excluded.set_version,closure_digest=excluded.closure_digest,handoff_to=excluded.handoff_to,payload=excluded.payload",&[blob(c.session_ref),blob(c.holder_device),number(c.holder_term)?,SqlParam::Integer(i64::from(c.released)),number(c.bind_gen)?,number(c.head.seq)?,c.head.token_object_id.map_or(SqlParam::Null,|id|blob(id.0)),c.head.token_digest.map_or(SqlParam::Null,|id|blob(id.0)),c.head.header_hash.map_or(SqlParam::Null,|id|blob(id.0)),number(u64::from(c.set_version))?,blob(c.closure_digest),c.handoff_to.map_or(SqlParam::Null,blob),blob(payload)])
+            }
+            Effect::Index(id,index)=>{
+                let payload=self.encode_record(owner(131,*id),index,true)?;
+                self.exec("INSERT INTO v3_index_sets(index_id,session_ref,kind,finalized,expected_count,payload) VALUES(?,?,?,?,?,?) ON CONFLICT(index_id) DO UPDATE SET session_ref=excluded.session_ref,kind=excluded.kind,finalized=excluded.finalized,expected_count=excluded.expected_count,payload=excluded.payload",&[blob(id),blob(index.session_ref),SqlParam::Integer(match index.kind{IndexKind::Leaf=>0,IndexKind::Super=>1}),SqlParam::Integer(i64::from(index.finalized)),number(index.members.len() as u64)?,blob(payload)])
+            }
+            Effect::Pin(p)=>{
+                let payload=self.encode_record(owner(132,p.pin_id),p,true)?;
+                self.exec("INSERT INTO v2_pins(pin_id,device,rank,created_at,expires_at,scope) VALUES(?,?,?,0,?,?) ON CONFLICT(pin_id) DO UPDATE SET device=excluded.device,rank=excluded.rank,expires_at=excluded.expires_at,scope=excluded.scope",&[blob(p.pin_id),blob(p.generation.device),number(p.generation.rank)?,number(p.expires_at)?,blob(payload)])
+            }
+            Effect::PinEvent(event)=>{
+                let mut id=[0;16];id[..8].copy_from_slice(&event.seq.to_be_bytes());
+                let payload=self.encode_record(owner(133,id),event,true)?;
+                self.exec("INSERT INTO v3_pin_events(event_seq,payload) VALUES(?,?) ON CONFLICT(event_seq) DO UPDATE SET payload=excluded.payload",&[number(event.seq)?,blob(payload)])
+            }
+            Effect::PrunePinEvents(seq)=>self.delete_records("v3_pin_events","payload","event_seq<=?",&[number(*seq)?]),
+            Effect::Deletion(d)=>{
+                let payload=self.encode_record(owner(134,d.batch_id),d,false)?;
+                let bytes=d.members.iter().try_fold(0u64,|n,c|n.checked_add(c.object.wire_len).ok_or(Refusal::SetCorrupt))?;
+                // The core Store identifies deletion batches by random id, not sweep epoch/seq.
+                // Keep that id in the epoch slot and a fixed sequence until the
+                // sweep driver supplies its separate progress metadata.
+                self.exec("INSERT INTO v3_deletion_batches(epoch,seq,batch_id,state,members,bytes,decremented,deleted_at) VALUES(?,0,?,?,?,?,?,?) ON CONFLICT(epoch,seq) DO UPDATE SET batch_id=excluded.batch_id,state=excluded.state,members=excluded.members,bytes=excluded.bytes,decremented=excluded.decremented,deleted_at=excluded.deleted_at",&[blob(d.batch_id),blob(d.batch_id),SqlParam::Integer(match d.state{DeleteState::Claimed=>0,DeleteState::IntentWritten=>1,DeleteState::Deleted=>2}),blob(payload),number(bytes)?,SqlParam::Integer(i64::from(d.decremented)),d.deleted_at.map_or(Ok(SqlParam::Null),number)?])
+            }
+            Effect::RemoveDeletion(id)=>self.delete_records("v3_deletion_batches","members","epoch=? AND seq=0",&[blob(id)]),
+            Effect::Uncharged(_)|Effect::RemoveUncharged(_)|Effect::Candidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates|Effect::RemoveCandidate(_)|Effect::Mark(_)=>unreachable!("chunk effects are coalesced by apply"),
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[path = "../../tests/v3_store.rs"]
+mod conformance;
+
+#[cfg(feature = "test-hooks")]
+impl<B: SqlBackend> conformance::ApplyStore for SqlStore<'_, B> {
+    fn apply_case(&mut self, effects: &[Effect]) -> Result<()> {
+        self.apply(effects)
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+pub(super) fn conformance_response<B: SqlBackend>(
+    rows: &SqlRows<B>,
+) -> worker::Result<worker::Response> {
+    let result = (|| -> std::result::Result<(), String> {
+        let mut store = SqlStore::new(rows).map_err(|e| e.code().to_owned())?;
+        conformance::run(&mut store)?;
+        sql_conformance(&store).map_err(|e| format!("SQL conformance: {}", e.code()))?;
+        let reopened = SqlStore::new(rows).map_err(|e| e.code().to_owned())?;
+        if reopened.generations() != store.generations()
+            || reopened.open_batches() != store.open_batches()
+        {
+            return Err("reopened store differs".into());
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => worker::Response::from_json(&serde_json::json!({"store_conformance":"passed"})),
+        Err(error) => worker::Response::from_json(
+            &serde_json::json!({"store_conformance":"failed","error":error}),
+        )
+        .map(|r| r.with_status(500)),
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn sql_conformance<B: SqlBackend>(store: &SqlStore<B>) -> Result<()> {
+    use engram_core::cloud::v3::idset;
+    #[derive(Deserialize)]
+    struct SchemaRow {
+        name: String,
+        sql: String,
+    }
+    let schema=store.query::<SchemaRow>("SELECT name,sql FROM sqlite_master WHERE type='table' AND name>='v3_' AND name<'v3`' ORDER BY name LIMIT 256",&[])?;
+    if schema.len() != SCHEMA.len()
+        || schema
+            .iter()
+            .any(|r| r.name == "v3_unknown" || !r.sql.contains("WITHOUT ROWID"))
+    {
+        return Err(Refusal::SetCorrupt);
+    }
+    #[derive(Deserialize)]
+    struct Name {
+        name: String,
+    }
+    if !store.query::<Name>("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name>='v3_' AND tbl_name<'v3`' LIMIT 1",&[])?.is_empty(){return Err(Refusal::SetCorrupt)}
+    #[derive(Deserialize)]
+    struct Column {
+        name: String,
+        pk: i64,
+    }
+    let keys = store.query::<Column>(
+        "SELECT name,pk FROM pragma_table_info('v3_claim_batches') WHERE pk>0 ORDER BY pk LIMIT 4",
+        &[],
+    )?;
+    if keys
+        .iter()
+        .map(|r| (r.name.as_str(), r.pk))
+        .collect::<Vec<_>>()
+        != vec![("domain", 1), ("owner", 2), ("seq_key", 3)]
+    {
+        return Err(Refusal::SetCorrupt);
+    }
+    let registers = store.registers()?;
+    let result: Result<()> = store.transaction(|| {
+        let mut changed = registers.clone();
+        changed.used_bytes += 1;
+        store.apply(&[Effect::Registers(changed), Effect::Head([90; 16], [91; 16])])?;
+        Err(Refusal::SetCorrupt)
+    });
+    if result != Err(Refusal::SetCorrupt)
+        || store.registers()? != registers
+        || store.head([90; 16])?.is_some()
+    {
+        return Err(Refusal::SetCorrupt);
+    }
+    // Register updates from the kept v2 product families must not reset new fields.
+    store.exec(
+        "UPDATE v2_registers SET v3_ready=1,pending_claim_bytes=27 WHERE id=1",
+        &[],
+    )?;
+    store.apply(&[Effect::Registers(registers)])?;
+    let legacy = crate::rows_sql::AccountRows::registers(store.rows).map_err(storage_error)?;
+    crate::rows_sql::AccountRows::apply(
+        &mut store.rows.fork(),
+        &[crate::rows_sql::Effect::UpdateRegisters(legacy)],
+    )
+    .map_err(storage_error)?;
+    #[derive(Deserialize)]
+    struct Kept {
+        v3_ready: i64,
+        pending_claim_bytes: i64,
+        unknown_bytes: i64,
+    }
+    let kept = store
+        .query::<Kept>(
+            "SELECT v3_ready,pending_claim_bytes,unknown_bytes FROM v2_registers WHERE id=1",
+            &[],
+        )?
+        .pop()
+        .ok_or(Refusal::SetCorrupt)?;
+    if kept.v3_ready != 1 || kept.pending_claim_bytes != 27 || kept.unknown_bytes != 0 {
+        return Err(Refusal::SetCorrupt);
+    }
+    if store
+        .exec("UPDATE v2_registers SET unknown_bytes=1 WHERE id=1", &[])
+        .is_ok()
+    {
+        return Err(Refusal::SetCorrupt);
+    }
+    let mut ids = Vec::new();
+    for n in 0u64..32_769 {
+        let mut id = [0; 16];
+        id[..8].copy_from_slice(&n.to_be_bytes());
+        ids.push(id)
+    }
+    let a = OwnerKey::container([80; 16], 1);
+    let b = OwnerKey::container([80; 16], 2);
+    let c = OwnerKey::container([81; 16], 1);
+    let sets = SetStore::prepared(store.rows);
+    let mut session_ref = [0; 16];
+    session_ref[..8].copy_from_slice(&12u64.to_be_bytes());
+    let mut old = owner(130, session_ref);
+    old.version = 9;
+    let mut current = old;
+    current.version = 10;
+    if sets.get_chunk(old, 0)?.is_some() || sets.get_chunk(current, 0)?.is_none() {
+        return Err(Refusal::SetCorrupt);
+    }
+    let chunks = idset::encode(a, 2, &ids).map_err(storage_error)?;
+    sets.put_chunks(a, &chunks)?;
+    sets.put_chunks(b, &idset::encode(b, 2, &[]).map_err(storage_error)?)?;
+    sets.put_chunks(c, &idset::encode(c, 2, &ids).map_err(storage_error)?)?;
+    let read = |key, chunk_count, digest| {
+        idset::read(key, 2, chunk_count, digest, |index| {
+            sets.get_chunk(key, index).ok().flatten()
+        })
+        .map_err(storage_error)
+    };
+    if read(a, 2, idset::content_digest(&ids))? != ids {
+        return Err(Refusal::SetCorrupt);
+    }
+    if !read(b, 1, idset::content_digest(&[]))?.is_empty() {
+        return Err(Refusal::SetCorrupt);
+    }
+    let empty = idset::encode(a, 2, &[]).map_err(storage_error)?;
+    sets.put_chunks(a, &empty)?;
+    if sets.get_chunk(a, 1)?.is_some() || sets.get_chunk(c, 1)?.is_none() {
+        return Err(Refusal::SetCorrupt);
+    }
+    let failed: Result<()> = store.transaction(|| {
+        sets.delete_set(c)?;
+        Err(Refusal::SetCorrupt)
+    });
+    if failed.is_ok() || sets.get_chunk(c, 1)?.is_none() {
+        return Err(Refusal::SetCorrupt);
+    }
+    sets.delete_set(c)?;
+    if read(c, 2, idset::content_digest(&ids)).is_ok() {
+        return Err(Refusal::SetCorrupt);
+    }
+    // A failed multi-page chunk write must restore the old owner version.
+    let failed: Result<()> = store.transaction(|| {
+        sets.put_chunks(a, &vec![vec![1]; SQL_BIND_PARAM_CAP + 1])?;
+        Err(Refusal::SetCorrupt)
+    });
+    if failed.is_ok()
+        || sets.get_chunk(a, 0)? != Some(empty[0].clone())
+        || sets.get_chunk(a, 1)?.is_some()
+    {
+        return Err(Refusal::SetCorrupt);
+    }
+    let lease = Lease {
+        term: 5,
+        instance: [7; 16],
+        expires_at: 100,
+    };
+    store.put_lease([8; 16], &lease)?;
+    if store.lease([8; 16])? != Some(lease) {
+        return Err(Refusal::SetCorrupt);
+    }
+    // Reading the open-batch directory and its rows must not scan historical batches.
+    let before = store.rows.counting().counters().snapshot().rows_read;
+    let open = store.open_batches()?;
+    for key in &open {
+        store.batch(*key)?;
+    }
+    let after = store.rows.counting().counters().snapshot().rows_read;
+    if after - before > 1 + open.len() as u64 {
+        return Err(Refusal::SetCorrupt);
+    }
+    // Missing large-set chunks fail closed through the production Store method.
+    let generation = store.generations()?.pop().ok_or(Refusal::SetCorrupt)?;
+    let mut key = OwnerKey::generation(generation.key.device, generation.key.rank, 0);
+    key.kind |= 128;
+    let failed: Result<()> = store.transaction(|| {
+        store.exec(
+            "DELETE FROM v3_set_chunks WHERE owner_key=? AND chunk=0",
+            &[blob(key.encode())],
+        )?;
+        if store.generation(generation.key).is_ok() {
+            return Ok(());
+        }
+        Err(Refusal::SetCorrupt)
+    });
+    if failed.is_ok() || store.generation(generation.key)? != Some(generation) {
+        return Err(Refusal::SetCorrupt);
+    }
+    let _ = store
+        .query::<Name>(
+            "SELECT name FROM pragma_table_info('v2_pins') WHERE name='scope' LIMIT 1",
+            &[],
+        )?
+        .pop()
+        .ok_or(Refusal::SetCorrupt)?
+        .name;
+    Ok(())
+}
