@@ -253,8 +253,10 @@ pub fn header_route(
     }
 }
 
-/// Index staging does not make members live: only a CAS attaching the index
-/// does. Claims protect pending uploads, but do not create reader references.
+/// Index staging does not make members live: only a session token CAS
+/// (`SessionCas`, the compare-and-swap that moves a container to a new set)
+/// that attaches the index does. Claims protect pending uploads, but do not
+/// create reader references.
 pub const fn reference_kind(route: Route) -> ReferenceKind {
     match route {
         // The upload binds a receipt to fresh bytes; only commit or CAS can
