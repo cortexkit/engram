@@ -113,8 +113,8 @@ struct WorkerTokenKey {
 
 type WorkerTokenSlot = std::sync::Arc<std::sync::Mutex<Option<TokenState>>>;
 
-/// A CloudTarget is short-lived, but a device's token is not. Keep mint results
-/// process-wide, isolated by endpoint as well as account, device and head.
+/// An opted-in CloudTarget is short-lived, but a device's token is not. Keep
+/// mint results process-wide, isolated by endpoint, account, device and head.
 /// Each slot serializes matching mints when the caller allows waiting;
 /// unrelated accounts never wait on one another's network requests.
 /// Each CloudTarget's captured credentials remain independent.
@@ -245,6 +245,7 @@ pub struct CloudTarget {
     /// connect-phase hang wedged a publish for 30+ minutes).
     client: std::sync::Arc<std::sync::OnceLock<reqwest::blocking::Client>>,
     token: std::sync::Arc<std::sync::Mutex<Option<TokenState>>>,
+    share_worker_tokens: bool,
     mint_creds: std::sync::Arc<std::sync::Mutex<Option<MintCreds>>>,
     /// How `bearer()` recovers when its mid-run re-mint is refused for a stale
     /// control head. `None` until the module installs one.
@@ -262,10 +263,16 @@ impl CloudTarget {
             attestation,
             client: std::sync::Arc::new(std::sync::OnceLock::new()),
             token: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            share_worker_tokens: false,
             mint_creds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         }
+    }
+
+    pub(crate) fn with_shared_worker_tokens(mut self) -> Self {
+        self.share_worker_tokens = true;
+        self
     }
 
     /// Install the sync `bearer()` runs, once, when its mid-run re-mint is
@@ -532,14 +539,17 @@ impl CloudTarget {
             &mut dyn FnMut() -> Result<HttpReply, AttemptError>,
         ) -> Result<HttpReply, CloudError>,
     ) -> Result<String, CloudError> {
-        let slot = worker_token_slot(&self.base_url, creds);
-        // Single-attempt clients include session renewals with a five-second
-        // deadline. They may share a ready token, but must not wait behind a
-        // different CloudTarget's longer network timeout.
-        let mut shared = if wait_for_mint {
-            Some(slot.lock().expect("shared worker token slot mutex"))
-        } else {
-            slot.try_lock().ok()
+        let slot = self
+            .share_worker_tokens
+            .then(|| worker_token_slot(&self.base_url, creds));
+        // A single-attempt client's request deadline must not include waiting
+        // behind another CloudTarget's longer mint timeout.
+        let mut shared = match slot.as_ref() {
+            Some(slot) if wait_for_mint => {
+                Some(slot.lock().expect("shared worker token slot mutex"))
+            }
+            Some(slot) => slot.try_lock().ok(),
+            None => None,
         };
         let now = now_ms() / 1_000;
         if let Some(state) = shared.as_deref().and_then(Option::as_ref).filter(|state| {
@@ -713,7 +723,7 @@ impl CloudTarget {
 
     pub fn discard_worker_token(&self) {
         let discarded = self.token.lock().expect("worker token mutex").take();
-        if let Some(discarded) = discarded {
+        if let Some(discarded) = discarded.filter(|_| self.share_worker_tokens) {
             let slot = worker_token_slot(&self.base_url, &discarded.credentials);
             let mut shared = slot.lock().expect("shared worker token slot mutex");
             // A different CloudTarget may already have replaced the refused token.
@@ -1826,6 +1836,7 @@ impl CloudTarget {
             attestation: self.attestation.clone(),
             client: std::sync::Arc::new(std::sync::OnceLock::from(client)),
             token: std::sync::Arc::new(std::sync::Mutex::new(inherited)),
+            share_worker_tokens: false,
             mint_creds: std::sync::Arc::new(std::sync::Mutex::new(Some(creds.clone()))),
             stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
@@ -6709,33 +6720,46 @@ mod tests {
     #[test]
     fn shared_worker_token_cache_mints_again_after_the_control_head_changes() {
         let new_token = FAR_FUTURE_WORKER_TOKEN.replace(".sig", ".new");
+        let local_token = FAR_FUTURE_WORKER_TOKEN.replace(".sig", ".local");
         let (target, server) = scripted_server(
             [
                 FAR_FUTURE_WORKER_TOKEN,
                 new_token.as_str(),
-                "unexpected-third-mint",
+                local_token.as_str(),
             ]
             .into_iter()
             .map(|token| json_step(200, serde_json::json!({"token": token})))
             .collect(),
         );
+        let target = target.with_shared_worker_tokens();
         let old_head = keystore_at([3; 32]);
         assert_eq!(
             target.ensure_worker_token(&old_head).unwrap(),
             FAR_FUTURE_WORKER_TOKEN
         );
-        let next = CloudTarget::new(target.base_url.clone(), String::new(), None);
+        let next = CloudTarget::new(target.base_url.clone(), String::new(), None)
+            .with_shared_worker_tokens();
         assert_eq!(
             next.ensure_worker_token(&old_head).unwrap(),
             FAR_FUTURE_WORKER_TOKEN
         );
-        let changed = CloudTarget::new(target.base_url.clone(), String::new(), None);
+        let changed = CloudTarget::new(target.base_url.clone(), String::new(), None)
+            .with_shared_worker_tokens();
         assert_eq!(
             changed.ensure_worker_token(&keystore_at([6; 32])).unwrap(),
             new_token
         );
+        let local = CloudTarget::new(target.base_url.clone(), String::new(), None);
+        assert_eq!(
+            local.ensure_worker_token(&keystore_at([6; 32])).unwrap(),
+            local_token
+        );
         let seen = engram_worker_harness::join_test_thread(server).unwrap();
-        assert_eq!(seen.len(), 2, "one mint per control head, not per target");
+        assert_eq!(
+            seen.len(),
+            3,
+            "one mint per shared head, plus the target-local mint"
+        );
         assert!(seen
             .iter()
             .all(|(method, path, _)| method == "POST" && path.ends_with("/auth")));
