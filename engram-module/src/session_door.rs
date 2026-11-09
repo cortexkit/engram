@@ -573,6 +573,18 @@ fn trim(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     let floor = stored_offset(params, "floor")?;
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
     let plane = retention_plane(state, store, session_ref)?;
+    if store
+        .get_lease_state(session_ref)
+        .map_err(storage)?
+        .is_some_and(|row| row.state == LeaseState::Inactive)
+    {
+        let lane = state.session_lane_for(session_ref);
+        let _lane = lane.lock().map_err(storage)?;
+        writable(state, session_ref).map_err(|_| refusal("lease_not_active"))?;
+    }
+    // Serialize a new trim request with idle release's final local checks.
+    let fence = state.session_handoff_fence_for(session_ref);
+    let _fence = fence.lock().map_err(storage)?;
     let status = store
         .request_session_trim(session_ref, stream, floor, plane)
         .map_err(|e| retention_error(TRIM, e))?;
@@ -819,6 +831,7 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
         "session.cover" => {
             let lane = state.session_lane_for(session_ref);
             let _lane = lane.lock().map_err(storage)?;
+            writable(state, session_ref)?;
             let ks = state
                 .enrollment()
                 .ok_or_else(|| refusal("lease_unavailable"))?;
