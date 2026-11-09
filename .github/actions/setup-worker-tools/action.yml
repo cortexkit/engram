@@ -1,0 +1,26 @@
+name: Cached Worker build tools
+description: Restore pinned wasm-bindgen and Binaryen and bypass worker-build downloads
+runs:
+  using: composite
+  steps:
+    - name: Worker build tool versions
+      id: versions
+      shell: bash
+      working-directory: engram
+      run: bash scripts/ci-worker-tools.sh versions >> "$GITHUB_OUTPUT"
+    - name: Cache Worker build tools
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/engram-worker-tools
+        # No restore prefix: a different wasm-bindgen cannot process this lockfile's wasm.
+        key: worker-tools-v1-${{ runner.os }}-${{ runner.arch }}-bindgen-${{ steps.versions.outputs.wasm_bindgen }}-binaryen-${{ steps.versions.outputs.binaryen }}-${{ hashFiles('engram/scripts/ci-worker-tools.sh') }}
+    - name: Install Worker build tools on cache miss
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: engram
+      run: bash scripts/ci-worker-tools.sh install "$RUNNER_TEMP/engram-worker-tools"
+    - name: Verify and export Worker build tool overrides
+      shell: bash
+      working-directory: engram
+      run: bash scripts/ci-worker-tools.sh activate "$RUNNER_TEMP/engram-worker-tools"

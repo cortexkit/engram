@@ -120,6 +120,9 @@ jobs:
         with:
           cache-key: tests-${{ matrix.suite }}
           runtime: ${{ matrix.runtime }}
+      - name: Cached Worker build tools
+        if: matrix.runtime == 'true'
+        uses: ./engram/.github/actions/setup-worker-tools
       - name: Tests
         env:
           SUITE: ${{ matrix.suite }}
