@@ -264,6 +264,7 @@ pub(crate) const FORWARDED_AUTHZ_HEADERS: &[&str] = &[
     auth::ATTESTATION_HEADER,
     TEST_CLOCK_HEADER,
     v3::routes::OPERATION_HEADER,
+    v3::routes::PROTOCOL_HEADER,
     "content-type",
 ];
 
@@ -1125,19 +1126,6 @@ enum EdgeRoute<'a> {
 }
 
 fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRoute<'a> {
-    if let ["a", account_id, endpoint] = segments {
-        if v3::routes::Route::ALL.iter().any(|route| {
-            *route != v3::routes::Route::ObjectPut
-                && route.key().0 == *endpoint
-                && route.method() == method.to_string()
-        }) {
-            return EdgeRoute::AccountDo {
-                account_id,
-                route: endpoint,
-                trailing_segment: None,
-            };
-        }
-    }
     #[cfg(feature = "test-hooks")]
     if let (Method::Post, ["a", account_id, "test-v3"]) = (method, segments) {
         return EdgeRoute::AccountDo {
@@ -1702,7 +1690,10 @@ async fn forward_to_account_do(
             return typed_error(403, code);
         }
     }
-    if let Some(v3_route) = v3::routes::served_route(req.method().as_ref(), &req.path(), "") {
+    let protocol = req.headers().get(v3::routes::PROTOCOL_HEADER)?;
+    if let Some(v3_route) =
+        v3::routes::selected_route(req.method().as_ref(), &req.path(), "", protocol.as_deref())
+    {
         if let Some(code) = v3_route_credential_denial(claims.profile, v3_route) {
             return typed_error(403, code);
         }
@@ -1769,7 +1760,7 @@ async fn forward_to_account_do(
                 if !json_integers_are_exact(&value) {
                     return typed_error(400, "sql_integer_precision_overflow");
                 }
-                match v3::json_route(route, &value) {
+                match v3::json_route(route, &value, protocol.as_deref()) {
                     v3::RouteProbe::InvalidRequest => return typed_error(400, "invalid_request"),
                     v3::RouteProbe::Matched(v3_route) => {
                         if let Some(code) = v3_route_credential_denial(claims.profile, v3_route) {
@@ -1843,6 +1834,8 @@ mod v3_registration_tests {
 
     #[test]
     fn t_i1_edge_credentials_and_sizes_cover_every_v3_pair() {
+        assert!(FORWARDED_AUTHZ_HEADERS.contains(&v3::routes::OPERATION_HEADER));
+        assert!(FORWARDED_AUTHZ_HEADERS.contains(&v3::routes::PROTOCOL_HEADER));
         for route in Route::ALL {
             let (endpoint, _) = route.key();
             if *route == Route::ObjectPut {
@@ -1901,14 +1894,17 @@ mod v3_registration_tests {
                 serde_json::json!({"operation":operation})
             };
             assert_eq!(v3::route_in_body(endpoint, &body), Some(*route));
+            if endpoint == "restore" {
+                assert_eq!(v3::json_route(endpoint, &body, None), v3::RouteProbe::NotV3);
+            }
             if *route == Route::CommitPage {
                 assert_eq!(
-                    v3::json_route(endpoint, &body),
+                    v3::json_route(endpoint, &body, Some("3")),
                     v3::RouteProbe::InvalidRequest
                 );
             } else {
                 assert_eq!(
-                    v3::json_route(endpoint, &body),
+                    v3::json_route(endpoint, &body, Some("3")),
                     v3::RouteProbe::Matched(*route)
                 );
             }
