@@ -302,8 +302,10 @@ impl Model {
                 if !self.rows.batches.contains_key(&key) {
                     return false;
                 }
-                // The edge cannot issue a receipt for a preexisting key under a
-                // different bind. In this model the object's first claim owns it.
+                // The Worker's object PUT route writes create-if-absent, so it
+                // never issues an upload receipt for a key that already exists
+                // under a different bind. In this model the object's first
+                // claim owns it.
                 let b = &self.rows.batches[&key];
                 if b.state != BatchState::Open || self.binds.get(&target) != Some(&key) {
                     return false;
@@ -483,7 +485,8 @@ fn reference_fixture(kind: ContributorKind) -> Model {
             }
         }
         C4 | C5 | C6 | E1 => {
-            // The fixture represents a successful edge PUT under this batch.
+            // The fixture stands for a successful object upload (the Worker's
+            // PUT route) under this batch.
             let key = session_claim(&mut m.rows, 10, 1, 40, &[id(20), id(21), id(22)], m.now);
             for object in [id(20), id(21), id(22)] {
                 m.binds.insert(object, key);
