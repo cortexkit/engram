@@ -411,6 +411,20 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if let Some(response) = agent_sync_routes::dispatch(req, rows, account_do).await {
         return Some(response);
     }
+    #[cfg(feature = "test-hooks")]
+    if let Some(response) = crate::v3::hooks::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
+    match crate::v3::request_route(req).await {
+        Ok(crate::v3::RouteProbe::Matched(route)) => {
+            return Some(dispatch_v3(route, req, rows, account_do).await)
+        }
+        Ok(crate::v3::RouteProbe::NotV3) => {}
+        Ok(crate::v3::RouteProbe::InvalidRequest) => {
+            return Some(crate::typed_error(400, "invalid_request"))
+        }
+        Err(error) => return Some(Err(error)),
+    }
     if let Some(response) = cut_routes::dispatch(req, rows, account_do).await {
         return Some(response);
     }
@@ -841,6 +855,49 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         "migration_pending_count": state_counts["migration_pending_count"],
     });
     Some(Response::from_json(&payload))
+}
+
+async fn dispatch_v3<B: rows_sql::SqlBackend + 'static>(
+    route: crate::v3::routes::Route,
+    req: &mut Request,
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+) -> Result<Response> {
+    use crate::v3::{self, routes::Route};
+    match route {
+        Route::ObjectPut => v3::publish::handle(route, req, rows, account_do).await,
+        Route::Reserve
+        | Route::ClaimBatch
+        | Route::CommitBegin
+        | Route::CommitPage
+        | Route::Commit
+        | Route::JournalAppend => v3::publish::handle(route, req, rows, account_do).await,
+        Route::PinSet | Route::PinRenew | Route::PinRelease | Route::Generations => {
+            v3::retention::handle(route, req, rows, account_do).await
+        }
+        Route::DeviceLease
+        | Route::DeviceLeaseRenew
+        | Route::ContainerBind
+        | Route::ContainerRelease
+        | Route::ContainerTake
+        | Route::ContainerRead => v3::leases::handle(route, req, rows, account_do).await,
+        Route::SessionClaimBatch
+        | Route::SessionCas
+        | Route::IndexDeclare
+        | Route::IndexChunk
+        | Route::IndexFinalize
+        | Route::CutSeal
+        | Route::CutHandoff
+        | Route::CutTakeover
+        | Route::CutAccept
+        | Route::CutAbort
+        | Route::CutRelease => v3::sessions::handle(route, req, rows, account_do).await,
+        Route::ReleaseEntryFloors | Route::RetentionPolicySet | Route::BackupWipe => {
+            lifecycle_routes::dispatch(req, rows, account_do)
+                .await
+                .unwrap_or_else(|| crate::typed_error(400, "lifecycle_record_expected"))
+        }
+    }
 }
 
 #[cfg(test)]

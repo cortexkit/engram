@@ -27,6 +27,11 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "v2_publish_and_session_renewal_survive_v3_dispatch",
+        v2_publish_and_session_renewal_survive_v3_dispatch,
+        &["publish", "session", "generations"],
+    ),
+    (
         "account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered",
         account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered,
         // Alarm-driven, like the other alarm trials: it exercises no HTTP
@@ -4228,6 +4233,46 @@ fn a2a_local_row_proxy_gate_at_scale(harness: &ScenarioMutex<WorkerHarness>) -> 
         "A2a sampler instance nonce",
     )?;
     assert_equal(sampled.residual_live_rows, 0, "A2a residual rows")
+}
+
+fn v2_publish_and_session_renewal_survive_v3_dispatch(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0xf9, 1_000_000)?;
+    let session = [0xf9; 16];
+    let acquired = account.client.post_v2(
+        account.id,
+        "session",
+        &serde_json::json!({
+            "operation":"lease_acquire", "session_ref":session, "acquire_id":session,
+            "holder":account.pseudonym, "expires_at":now_ms()+60_000, "force":false,
+        }),
+        V2Credential::WorkerToken,
+    )?;
+    assert_response(&acquired, 200, "legacy session acquire")?;
+    let term = acquired.json()?["term"]
+        .as_u64()
+        .ok_or("lease term missing")?;
+    let renewed = account.client.post_v2(
+        account.id,
+        "session",
+        &serde_json::json!({
+            "operation":"lease_renew", "session_ref":session,
+            "holder":account.pseudonym, "term":term, "expires_at":now_ms()+60_000,
+        }),
+        V2Credential::WorkerToken,
+    )?;
+    assert_response(&renewed, 200, "legacy session renewal")?;
+
+    // Use the unchanged legacy client: its JSON reserve envelope is sent as
+    // application/octet-stream, so Content-Type cannot select the v3 route.
+    account.publish_skipped_generation(1, None)?;
+    let generations =
+        account
+            .client
+            .get_v2(account.id, "generations", V2Credential::WorkerToken)?;
+    assert_response(&generations, 200, "legacy published generations")
 }
 
 fn enumerated_op_coverage_check(_harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
