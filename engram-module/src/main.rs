@@ -8569,12 +8569,7 @@ impl EngramState {
                 row
             }
         };
-        if row.state == engram_store::LeaseState::Inactive
-            && read_fold_journal(store, session_ref)
-                .map_err(|error| ("writer_fold_failed".into(), error))?
-                .idle_release_term
-                .is_some_and(|term| Some(term) == row.classification_term)
-        {
+        if idle_released(store, &row).map_err(|error| ("writer_fold_failed".into(), error))? {
             let (ks, target) = self.enrollment().zip(cloud_target(params)).ok_or((
                 "lease_unavailable".into(),
                 "the idle writer lease must be acquired before admission".into(),
@@ -13451,6 +13446,22 @@ fn handoff_fence_test_point() {
 }
 const CLAIM_REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000;
 const CLAIM_LIFETIME_MS: u64 = 10 * 60 * 1000;
+
+/// True only for a lease this device released because the session went idle
+/// (`release_idle_session`): `Inactive`, with the release term persisted in the
+/// fold journal. Such a session's bytes are all in the cloud, and its next
+/// write re-takes the lease without force. A lease that is `Inactive` for any
+/// other reason, such as a container handed off to another device, is not
+/// idle-released and must keep its own refusals.
+pub(crate) fn idle_released(
+    store: &engram_store::EngramStore,
+    row: &engram_store::LeaseRow,
+) -> Result<bool, String> {
+    Ok(row.state == engram_store::LeaseState::Inactive
+        && read_fold_journal(store, row.session_ref)?
+            .idle_release_term
+            .is_some_and(|term| Some(term) == row.classification_term))
+}
 
 fn read_fold_journal(
     store: &engram_store::EngramStore,
@@ -42764,6 +42775,21 @@ mod tests {
         .unwrap();
         use sha2::{Digest, Sha256};
         assert_eq!(digest["digest"], hex_bytes(&Sha256::digest(b"aa")));
+        // Released only after everything was in the cloud, so cover answers
+        // from local offsets and leaves the lease released.
+        let covered = session_door::execute(
+            &state,
+            "reserved:mc",
+            "session.cover",
+            &json!({"sessionRef":hex16(&marker)}),
+        )
+        .unwrap();
+        assert_eq!(covered["durableOffset"], 2);
+        assert_eq!(covered["cloudOffset"], 2);
+        assert_eq!(
+            store.get_lease_state(marker).unwrap().unwrap().state,
+            engram_store::LeaseState::Inactive
+        );
         assert!(proxy.take_requests().iter().all(|request| request
             .json_body
             .as_ref()

@@ -573,14 +573,15 @@ fn trim(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     let floor = stored_offset(params, "floor")?;
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
     let plane = retention_plane(state, store, session_ref)?;
-    if store
-        .get_lease_state(session_ref)
-        .map_err(storage)?
-        .is_some_and(|row| row.state == LeaseState::Inactive)
-    {
-        let lane = state.session_lane_for(session_ref);
-        let _lane = lane.lock().map_err(storage)?;
-        writable(state, session_ref).map_err(|_| refusal("lease_not_active"))?;
+    // A trim request is applied by the writer, so an idle-released session
+    // re-takes its lease first. Any other `Inactive` lease (a handed-off
+    // container, for one) goes straight to the store, whose refusal names it.
+    if let Some(row) = store.get_lease_state(session_ref).map_err(storage)? {
+        if crate::idle_released(store, &row).map_err(storage)? {
+            let lane = state.session_lane_for(session_ref);
+            let _lane = lane.lock().map_err(storage)?;
+            writable(state, session_ref).map_err(|_| refusal("lease_not_active"))?;
+        }
     }
     // Serialize a new trim request with idle release's final local checks.
     let fence = state.session_handoff_fence_for(session_ref);
@@ -831,7 +832,16 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
         "session.cover" => {
             let lane = state.session_lane_for(session_ref);
             let _lane = lane.lock().map_err(storage)?;
-            writable(state, session_ref)?;
+            // An idle release happens only once every admitted byte is in the
+            // cloud, and any later admit re-takes the lease first, so an
+            // idle-released session is already covered: answer from local
+            // offsets without re-taking the lease.
+            let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+            if let Some(row) = store.get_lease_state(session_ref).map_err(storage)? {
+                if crate::idle_released(store, &row).map_err(storage)? {
+                    return offsets(state, session_ref, stream);
+                }
+            }
             let ks = state
                 .enrollment()
                 .ok_or_else(|| refusal("lease_unavailable"))?;
