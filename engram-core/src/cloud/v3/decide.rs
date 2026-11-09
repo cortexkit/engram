@@ -1,0 +1,1231 @@
+//! Pure admissions and reclamation decisions. Returned effects are one atomic
+//! transaction; R2 observations and server time are explicit inputs, never IO.
+
+use super::{
+    claim::{self, ReceiptKeys},
+    closure::{self, Index, IndexKind},
+    idset,
+    refusal::Refusal,
+    session::Head,
+    store::*,
+    Digest, Id,
+};
+use crate::client_ops::PublishClaim;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const MAX_RESERVATION_MS: u64 = 48 * 60 * 60 * 1000;
+pub const MAX_EDGE_UPLOAD_MS: u64 = 180_000;
+pub const GRACE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+pub const SESSION_CLAIM_TTL_MS: u64 = 15 * 60 * 1000;
+
+#[derive(Clone, Copy)]
+pub struct Receipts<'a> {
+    pub account: Id,
+    pub keys: &'a ReceiptKeys,
+}
+
+fn invalid<T>() -> Result<T> {
+    Err(Refusal::InvalidInput)
+}
+fn add(a: u64, b: u64) -> Result<u64> {
+    a.checked_add(b).ok_or(Refusal::InvalidInput)
+}
+fn sub(a: u64, b: u64) -> Result<u64> {
+    a.checked_sub(b).ok_or(Refusal::SetCorrupt)
+}
+fn ids_valid(ids: &[Id]) -> Result<()> {
+    if idset::sorted(ids) {
+        Ok(())
+    } else {
+        Err(Refusal::SetCorrupt)
+    }
+}
+fn union(streams: impl IntoIterator<Item = Vec<Id>>) -> Result<Vec<Id>> {
+    let mut ids = BTreeSet::new();
+    for stream in streams {
+        ids_valid(&stream)?;
+        ids.extend(stream);
+    }
+    Ok(ids.into_iter().collect())
+}
+fn charge(r: &mut Registers, bytes: u64) -> Result<()> {
+    r.used_bytes = add(r.used_bytes, bytes)?;
+    if r.used_bytes > r.quota_bytes {
+        return Err(Refusal::PublishStorageCeilingExceeded);
+    }
+    Ok(())
+}
+fn event(r: &mut Registers) -> Result<u64> {
+    r.event_seq = add(r.event_seq, 1)?;
+    Ok(r.event_seq)
+}
+fn batch_effect(s: &impl Store, put: Vec<Batch>, remove: Vec<BatchKey>) -> Result<Effect> {
+    let mut open = s.open_batches()?;
+    for b in &put {
+        if matches!(b.state, BatchState::Open | BatchState::Resolving) {
+            open.insert(b.key);
+        } else {
+            open.remove(&b.key);
+        }
+    }
+    for key in &remove {
+        open.remove(key);
+    }
+    Ok(Effect::Batches { put, remove, open })
+}
+fn active_deletion(s: &impl Store, id: Id) -> Result<bool> {
+    Ok(s.deletions()?
+        .iter()
+        .any(|d| d.state != DeleteState::Deleted && d.members.iter().any(|m| m.object.id == id)))
+}
+pub fn device_fence(s: &impl Store, w: Writer, now: u64) -> Result<()> {
+    let l = s.lease(w.device)?.ok_or(Refusal::DeviceLeaseNotActive)?;
+    if l.term != w.term || l.instance != w.instance || l.expires_at <= now {
+        return Err(Refusal::DeviceLeaseNotActive);
+    }
+    Ok(())
+}
+fn bound(s: &impl Store, session: Id, w: Writer, now: u64) -> Result<Container> {
+    device_fence(s, w, now)?;
+    let c = s.container(session)?.ok_or(Refusal::ContainerNotBound)?;
+    if c.holder_device != w.device || c.holder_term != w.term || c.released {
+        return Err(Refusal::TakenOver);
+    }
+    if c.handoff_to.is_some() {
+        return Err(Refusal::ContainerHandedOff);
+    }
+    Ok(c)
+}
+pub fn empty_head() -> Head {
+    Head {
+        seq: 0,
+        token_object_id: None,
+        token_digest: None,
+        header_hash: None,
+    }
+}
+pub fn container_bind(
+    s: &impl Store,
+    session: Id,
+    w: Writer,
+    expected: &Head,
+    gen: u64,
+    now: u64,
+) -> Result<Vec<Effect>> {
+    device_fence(s, w, now)?;
+    let Some(mut c) = s.container(session)? else {
+        if gen != 0 || *expected != empty_head() {
+            return Err(Refusal::HeadConflict);
+        }
+        return Ok(vec![Effect::Container(Container {
+            session_ref: session,
+            holder_device: w.device,
+            holder_term: w.term,
+            released: false,
+            bind_gen: 1,
+            head: empty_head(),
+            set: vec![],
+            set_version: 0,
+            closure_digest: idset::content_digest(&[]),
+            handoff_to: None,
+        })]);
+    };
+    if c.holder_device != w.device {
+        return Err(Refusal::TakenOver);
+    }
+    if c.handoff_to.is_some() {
+        return Err(Refusal::ContainerHandedOff);
+    }
+    if c.head != *expected {
+        return Err(Refusal::HeadConflict);
+    }
+    if c.holder_term == w.term && !c.released && gen.checked_add(1) == Some(c.bind_gen) {
+        return Ok(vec![]);
+    }
+    if c.bind_gen != gen || (!c.released && c.holder_term >= w.term) {
+        return Err(Refusal::TakenOver);
+    }
+    c.released = false;
+    c.holder_term = w.term;
+    c.bind_gen = add(c.bind_gen, 1)?;
+    Ok(vec![Effect::Container(c)])
+}
+
+pub fn source_admission(s: &impl Store, sources: &[GenerationKey]) -> Result<Vec<Generation>> {
+    sources
+        .iter()
+        .map(|key| {
+            let g = s.generation(*key)?.ok_or(Refusal::SourceNotRetained)?;
+            if g.state != GenerationState::Retained {
+                return Err(Refusal::SourceNotRetained);
+            }
+            ids_valid(&g.full)?;
+            Ok(g)
+        })
+        .collect()
+}
+pub fn reserve(s: &impl Store, reservation: Reservation, now: u64) -> Result<Vec<Effect>> {
+    if reservation.expires_at > add(now, MAX_RESERVATION_MS)? {
+        return Err(Refusal::ReservationTooLong);
+    }
+    if reservation.expires_at <= now || reservation.state != ReservationState::Open {
+        return invalid();
+    }
+    if let Some(old) = s.reservation(reservation.pub_id)? {
+        return if old == reservation {
+            Ok(vec![])
+        } else {
+            Err(Refusal::ClaimBatchConflict)
+        };
+    }
+    source_admission(s, &reservation.sources)?;
+    let mut r = s.registers()?;
+    charge(&mut r, reservation.unspent)?;
+    Ok(vec![Effect::Reservation(reservation), Effect::Registers(r)])
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaimRequest {
+    pub key: BatchKey,
+    /// Fresh randomness supplied by the Worker; retries use the `batch_id`
+    /// already stored in the claim-batch row at this request's key.
+    pub batch_id: Id,
+    pub device: Id,
+    pub claims: Vec<PublishClaim>,
+    pub writer: Option<Writer>,
+}
+pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Result<Vec<Effect>> {
+    let ClaimRequest {
+        key,
+        batch_id,
+        device,
+        claims,
+        writer,
+    } = request;
+    if key.domain == Domain::Publish && matches!(key.seq_key, SeqKey::BatchSeq(_)) {
+        if let Some(old) = s.batch(key)? {
+            return if old.device == device && old.claims == claims {
+                Ok(vec![])
+            } else {
+                Err(Refusal::ClaimBatchConflict)
+            };
+        }
+    }
+    let mut reservation = None;
+    let expires_at = match (key.domain, key.seq_key) {
+        (Domain::Publish, SeqKey::BatchSeq(_)) => {
+            let p = s.reservation(key.owner)?.ok_or(Refusal::ClaimExpired)?;
+            if p.state != ReservationState::Open || p.expires_at <= now || p.device != device {
+                return Err(Refusal::ClaimExpired);
+            }
+            let expiry = p.expires_at;
+            reservation = Some(p);
+            expiry
+        }
+        (Domain::Session, SeqKey::ClientKey(_)) => {
+            let w = writer.ok_or(Refusal::DeviceLeaseNotActive)?;
+            if w.device != device {
+                return Err(Refusal::DeviceLeaseNotActive);
+            }
+            bound(s, key.owner, w, now)?;
+            add(now, SESSION_CLAIM_TTL_MS)?
+        }
+        _ => return invalid(),
+    };
+    if let Some(old) = s.batch(key)? {
+        return if old.device == device && old.claims == claims {
+            Ok(vec![])
+        } else {
+            Err(Refusal::ClaimBatchConflict)
+        };
+    }
+    if claims.is_empty()
+        || claims.len() > 4096
+        || !claims.windows(2).all(|w| w[0].object_id < w[1].object_id)
+    {
+        return invalid();
+    }
+    let mut bytes = 0;
+    let mut open = Vec::new();
+    // Only the v3_open_batches singleton row and the batch rows it names
+    // participate in overlap; retained historical batches are never scanned.
+    for k in s.open_batches()? {
+        open.push(s.batch(k)?.ok_or(Refusal::SetCorrupt)?);
+    }
+    for c in &claims {
+        if key.domain == Domain::Publish
+            && !crate::cloud::gateway::is_publication_object_type(c.object_type)
+        {
+            return invalid();
+        }
+        if active_deletion(s, c.object_id)? {
+            return Err(Refusal::ObjectBeingDeleted);
+        }
+        if s.uncharged(c.object_id)?
+            || open
+                .iter()
+                .any(|b| b.claims.iter().any(|x| x.object_id == c.object_id))
+        {
+            return Err(Refusal::ObjectExists);
+        }
+        bytes = add(bytes, c.wire_len)?;
+    }
+    let batch = Batch {
+        key,
+        batch_id,
+        device,
+        expires_at,
+        settlements: vec![Settlement::Pending; claims.len()],
+        claims,
+        state: BatchState::Open,
+        named_seq: 0,
+    };
+    let mut effects = vec![batch_effect(s, vec![batch], vec![])?];
+    if let Some(mut p) = reservation {
+        p.unspent = p
+            .unspent
+            .checked_sub(bytes)
+            .ok_or(Refusal::PublishStorageCeilingExceeded)?;
+        effects.push(Effect::Reservation(p));
+    } else {
+        let mut r = s.registers()?;
+        charge(&mut r, bytes)?;
+        effects.push(Effect::Registers(r));
+    }
+    Ok(effects)
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadProof {
+    pub key: BatchKey,
+    pub batch_id: Id,
+    pub object_id: Id,
+    pub receipt: [u8; 16],
+}
+fn uploaded(
+    s: &impl Store,
+    p: &UploadProof,
+    receipts: Receipts<'_>,
+    now: u64,
+) -> Result<(Batch, usize)> {
+    let b = s.batch(p.key)?.ok_or(Refusal::AdditionWithoutClaim)?;
+    if b.expires_at <= now {
+        return Err(Refusal::ClaimExpired);
+    }
+    let pos = b
+        .claims
+        .iter()
+        .position(|c| c.object_id == p.object_id)
+        .ok_or(Refusal::AdditionWithoutClaim)?;
+    if b.state != BatchState::Open
+        || b.settlements.get(pos) != Some(&Settlement::Pending)
+        || b.batch_id != p.batch_id
+    {
+        return Err(Refusal::AdditionWithoutClaim);
+    }
+    if !claim::verify_upload(
+        &receipts.keys.upload,
+        receipts.account,
+        b.batch_id,
+        &b.claims[pos],
+        &p.receipt,
+    ) {
+        return Err(Refusal::ReceiptInvalid);
+    }
+    Ok((b, pos))
+}
+fn name(batches: &mut BTreeMap<BatchKey, Batch>, mut b: Batch, pos: usize, seq: u64) {
+    let row = batches.entry(b.key).or_insert_with(|| {
+        b.named_seq = seq;
+        b
+    });
+    row.settlements[pos] = Settlement::Named;
+    row.named_seq = seq;
+    if row.settlements.iter().all(|s| *s == Settlement::Named) {
+        row.state = BatchState::Committed;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Commit {
+    pub pub_id: Id,
+    pub expected_manifest: Option<Id>,
+    pub generation: Generation,
+    pub uploads: Vec<UploadProof>,
+}
+/// Page framing, counts and commitment are validated by the publication codec
+/// before this admission. Receipts and source retention are rechecked here in
+/// the transaction that installs the generation and names its claims.
+pub fn commit(s: &impl Store, c: Commit, receipts: Receipts<'_>, now: u64) -> Result<Vec<Effect>> {
+    let mut p = s.reservation(c.pub_id)?.ok_or(Refusal::ClaimExpired)?;
+    if p.state != ReservationState::Open || p.expires_at <= now {
+        return Err(Refusal::ClaimExpired);
+    }
+    let mut g = c.generation;
+    if g.key.device != p.device
+        || g.state != GenerationState::Retained
+        || s.generation(g.key)?.is_some()
+        || s.head(p.device)? != c.expected_manifest
+    {
+        return Err(Refusal::HeadConflict);
+    }
+    ids_valid(&g.full)?;
+    if g.full.len() > 65_536 || g.full.binary_search(&g.manifest).is_err() {
+        return invalid();
+    }
+    let mut sources = vec![];
+    for key in &p.sources {
+        if let Some(source) = s.generation(*key)? {
+            if source.state == GenerationState::Retained {
+                ids_valid(&source.full)?;
+                sources.push(source);
+            }
+        }
+    }
+    let sections =
+        union(std::iter::once(g.generation_section.clone()).chain(g.sections.values().cloned()))?;
+    if sections != g.full {
+        return invalid();
+    }
+    g.floors = g.sections.keys().copied().collect();
+    let mut r = s.registers()?;
+    let seq = event(&mut r)?;
+    let mut batches = BTreeMap::new();
+    let mut uploads = BTreeSet::new();
+    for proof in &c.uploads {
+        if proof.key.domain != Domain::Publish
+            || proof.key.owner != p.pub_id
+            || !uploads.insert(proof.object_id)
+        {
+            return invalid();
+        }
+        let (b, pos) = uploaded(s, proof, receipts, now)?;
+        if b.device != p.device {
+            return Err(Refusal::AdditionWithoutClaim);
+        }
+        if proof.object_id == g.manifest
+            && b.claims[pos].object_type != crate::envelope::ObjectType::Manifest as u8
+        {
+            return invalid();
+        }
+        name(&mut batches, b, pos, seq);
+    }
+    if !uploads.contains(&g.manifest) || uploads.iter().any(|id| g.full.binary_search(id).is_err())
+    {
+        return invalid();
+    }
+    for id in &g.full {
+        if active_deletion(s, *id)? {
+            return Err(Refusal::ReuseBeingDeleted);
+        }
+        if !uploads.contains(id)
+            && !sources
+                .iter()
+                .any(|source| source.full.binary_search(id).is_ok())
+        {
+            return Err(Refusal::ReuseNotInSource);
+        }
+    }
+    for mut b in s.owner_batches(Domain::Publish, p.pub_id)? {
+        if let Some(named) = batches.remove(&b.key) {
+            b = named;
+        }
+        if b.state == BatchState::Open {
+            b.state = BatchState::Resolving;
+        }
+        batches.insert(b.key, b);
+    }
+    r.used_bytes = sub(r.used_bytes, p.unspent)?;
+    p.unspent = 0;
+    p.state = ReservationState::Committed;
+    let mut effects = vec![];
+    for mut old in s.generations()? {
+        if old.key.device == g.key.device {
+            let before = old.floors.len();
+            old.floors.retain(|entry| !g.floors.contains(entry));
+            if old.floors.len() != before {
+                effects.push(Effect::Generation(old));
+            }
+        }
+    }
+    effects.extend([
+        Effect::Registers(r),
+        Effect::Reservation(p),
+        Effect::Head(g.key.device, g.manifest),
+        Effect::Generation(g),
+        batch_effect(s, batches.into_values().collect(), vec![])?,
+    ]);
+    Ok(effects)
+}
+
+pub fn expire_reservation(s: &impl Store, pub_id: Id) -> Result<Vec<Effect>> {
+    let mut p = s.reservation(pub_id)?.ok_or(Refusal::ClaimExpired)?;
+    if p.state != ReservationState::Open {
+        return Ok(vec![]);
+    }
+    let mut r = s.registers()?;
+    r.used_bytes = sub(r.used_bytes, p.unspent)?;
+    p.unspent = 0;
+    p.state = ReservationState::Expired;
+    let batches = s
+        .owner_batches(Domain::Publish, pub_id)?
+        .into_iter()
+        .map(|mut b| {
+            if b.state == BatchState::Open {
+                b.state = BatchState::Resolving;
+            }
+            b
+        })
+        .collect();
+    Ok(vec![
+        Effect::Registers(r),
+        Effect::Reservation(p),
+        batch_effect(s, batches, vec![])?,
+    ])
+}
+pub fn expire_session_batch(s: &impl Store, key: BatchKey, now: u64) -> Result<Vec<Effect>> {
+    let mut b = s.batch(key)?.ok_or(Refusal::ClaimExpired)?;
+    if key.domain != Domain::Session || now < b.expires_at {
+        return invalid();
+    }
+    if b.state != BatchState::Open {
+        return Ok(vec![]);
+    }
+    b.state = BatchState::Resolving;
+    Ok(vec![batch_effect(s, vec![b], vec![])?])
+}
+
+#[derive(Debug, Clone)]
+pub enum HeadObservation {
+    Absent,
+    OwnBind { uploaded_at: u64 },
+    ForeignBind,
+}
+/// HEADs are awaited outside the transaction; the state bits are reread here.
+pub fn settle(
+    s: &impl Store,
+    key: BatchKey,
+    observations: &[(Id, HeadObservation)],
+    now: u64,
+) -> Result<Vec<Effect>> {
+    let mut b = s.batch(key)?.ok_or(Refusal::ClaimExpired)?;
+    if b.state == BatchState::Resolved || b.state == BatchState::Committed {
+        return Ok(vec![]);
+    }
+    if b.state != BatchState::Resolving || now < add(b.expires_at, MAX_EDGE_UPLOAD_MS)? {
+        return Err(Refusal::ClaimExpired);
+    }
+    let mut effects = vec![];
+    let mut r = s.registers()?;
+    for (id, observation) in observations {
+        let pos = b
+            .claims
+            .iter()
+            .position(|c| c.object_id == *id)
+            .ok_or(Refusal::InvalidInput)?;
+        if b.settlements[pos] != Settlement::Pending {
+            continue;
+        }
+        let c = &b.claims[pos];
+        match observation {
+            HeadObservation::Absent | HeadObservation::ForeignBind => {
+                b.settlements[pos] = Settlement::Refunded;
+                r.used_bytes = sub(r.used_bytes, c.wire_len)?;
+                if matches!(observation, HeadObservation::Absent) {
+                    effects.push(Effect::Uncharged(*id));
+                }
+            }
+            HeadObservation::OwnBind { uploaded_at } => {
+                b.settlements[pos] = Settlement::Kept;
+                effects.push(Effect::Candidate(Candidate {
+                    object: Object {
+                        id: *id,
+                        wire_len: c.wire_len,
+                        uploaded_at: *uploaded_at,
+                    },
+                    first_seen: now,
+                    uncharged: false,
+                    abandoned: true,
+                }));
+            }
+        }
+    }
+    if b.settlements.iter().all(|s| *s != Settlement::Pending) {
+        b.state = BatchState::Resolved;
+    }
+    effects.push(Effect::Registers(r));
+    effects.push(batch_effect(s, vec![b], vec![])?);
+    Ok(effects)
+}
+
+fn container_closure(s: &impl Store, c: &Container) -> Result<Vec<Id>> {
+    let Some(token) = c.head.token_object_id else {
+        return if c.head == empty_head() && c.set.is_empty() {
+            Ok(vec![])
+        } else {
+            Err(Refusal::SetCorrupt)
+        };
+    };
+    let mut error = None;
+    let ids = closure::closure(c.session_ref, &c.set, token.0, |id| match s.index(*id) {
+        Ok(i) => i,
+        Err(e) => {
+            error = Some(e);
+            None
+        }
+    });
+    if let Some(e) = error {
+        return Err(e);
+    }
+    ids.map_err(|_| Refusal::SetCorrupt)
+}
+fn checked_closure(s: &impl Store, c: &Container) -> Result<Vec<Id>> {
+    let ids = container_closure(s, c)?;
+    if idset::content_digest(&ids) != c.closure_digest {
+        return Err(Refusal::ClosureDigestMismatch);
+    }
+    Ok(ids)
+}
+fn session_upload(
+    s: &impl Store,
+    session: Id,
+    w: Writer,
+    p: &UploadProof,
+    receipts: Receipts<'_>,
+    now: u64,
+) -> Result<(Batch, usize)> {
+    if p.key.domain != Domain::Session || p.key.owner != session {
+        return Err(Refusal::AdditionWithoutClaim);
+    }
+    let (b, pos) = uploaded(s, p, receipts, now)?;
+    if b.device != w.device {
+        return Err(Refusal::AdditionWithoutClaim);
+    }
+    Ok((b, pos))
+}
+
+#[derive(Debug, Clone)]
+pub struct Cas {
+    pub session_ref: Id,
+    pub writer: Writer,
+    pub expected_seq: u64,
+    pub head: Head,
+    /// The Worker expands a delta without awaits in the same transaction.
+    pub set: Vec<Id>,
+    pub set_digest: Digest,
+    pub closure_digest: Digest,
+    pub uploads: Vec<UploadProof>,
+}
+pub fn session_cas(
+    s: &impl Store,
+    cas: Cas,
+    receipts: Receipts<'_>,
+    now: u64,
+) -> Result<Vec<Effect>> {
+    let mut c = bound(s, cas.session_ref, cas.writer, now)?;
+    if c.head.seq != cas.expected_seq
+        || cas.head.seq != add(cas.expected_seq, 1)?
+        || cas.head.token_object_id.is_none()
+    {
+        return Err(Refusal::HeadConflict);
+    }
+    ids_valid(&cas.set)?;
+    if idset::content_digest(&cas.set) != cas.set_digest {
+        return Err(Refusal::SetDigestMismatch);
+    }
+    let old = checked_closure(s, &c)?;
+    c.head = cas.head;
+    c.set = cas.set;
+    let new = container_closure(s, &c)?;
+    if idset::content_digest(&new) != cas.closure_digest {
+        return Err(Refusal::ClosureDigestMismatch);
+    }
+    let mut r = s.registers()?;
+    let seq = event(&mut r)?;
+    let mut batches = BTreeMap::new();
+    for id in &new {
+        if old.binary_search(id).is_ok() {
+            continue;
+        }
+        if active_deletion(s, *id)? {
+            return Err(Refusal::ObjectBeingDeleted);
+        }
+        let proof = cas
+            .uploads
+            .iter()
+            .find(|p| p.object_id == *id)
+            .ok_or(Refusal::AdditionWithoutClaim)?;
+        let (b, pos) = session_upload(s, c.session_ref, cas.writer, proof, receipts, now)?;
+        name(&mut batches, b, pos, seq);
+    }
+    c.set_version = c.set_version.checked_add(1).ok_or(Refusal::InvalidInput)?;
+    c.closure_digest = cas.closure_digest;
+    Ok(vec![
+        Effect::Container(c),
+        Effect::Registers(r),
+        batch_effect(s, batches.into_values().collect(), vec![])?,
+    ])
+}
+
+pub fn index_declare(
+    s: &impl Store,
+    id: Id,
+    index: Index,
+    w: Writer,
+    proof: &UploadProof,
+    receipts: Receipts<'_>,
+    now: u64,
+) -> Result<Vec<Effect>> {
+    bound(s, index.session_ref, w, now)?;
+    if proof.object_id != id
+        || index.finalized
+        || !index.members.is_empty()
+        || s.index(id)?.is_some()
+    {
+        return invalid();
+    }
+    if active_deletion(s, id)? {
+        return Err(Refusal::ObjectBeingDeleted);
+    }
+    session_upload(s, index.session_ref, w, proof, receipts, now)?;
+    Ok(vec![Effect::Index(id, index)])
+}
+
+pub fn index_finalize(
+    s: &impl Store,
+    id: Id,
+    members: Vec<Id>,
+    w: Writer,
+    proofs: &[UploadProof],
+    receipts: Receipts<'_>,
+    now: u64,
+) -> Result<Vec<Effect>> {
+    let mut index = s.index(id)?.ok_or(Refusal::InvalidInput)?;
+    let c = bound(s, index.session_ref, w, now)?;
+    if active_deletion(s, id)? {
+        return Err(Refusal::ObjectBeingDeleted);
+    }
+    ids_valid(&members)?;
+    if index.finalized {
+        return if index.members == members {
+            Ok(vec![])
+        } else {
+            invalid()
+        };
+    }
+    let old = checked_closure(s, &c)?;
+    for child in &members {
+        if active_deletion(s, *child)? {
+            return Err(Refusal::ObjectBeingDeleted);
+        }
+        match (index.kind, s.index(*child)?) {
+            (IndexKind::Super, Some(leaf))
+                if leaf.kind == IndexKind::Leaf
+                    && leaf.finalized
+                    && leaf.session_ref == c.session_ref => {}
+            (IndexKind::Leaf, None) => {}
+            _ => return invalid(),
+        }
+        if old.binary_search(child).is_err() {
+            let proof = proofs
+                .iter()
+                .find(|p| p.object_id == *child)
+                .ok_or(Refusal::AdditionWithoutClaim)?;
+            session_upload(s, index.session_ref, w, proof, receipts, now)?;
+        }
+    }
+    index.members = members;
+    index.finalized = true;
+    Ok(vec![Effect::Index(id, index)])
+}
+
+fn floor_scope(g: &Generation) -> Result<Vec<Id>> {
+    let mut sections = vec![g.generation_section.clone()];
+    for entry in &g.floors {
+        sections.push(g.sections.get(entry).ok_or(Refusal::SetCorrupt)?.clone());
+    }
+    union(sections)
+}
+pub fn pin_scope(s: &impl Store, key: GenerationKey, now: u64) -> Result<Vec<Id>> {
+    let g = s.generation(key)?.ok_or(Refusal::GenerationNotRestorable)?;
+    let scope = match g.state {
+        GenerationState::Retained => g.full.clone(),
+        GenerationState::Quarantined(at) if now < add(at, GRACE_MS)? => g.full.clone(),
+        GenerationState::Retired if !g.floors.is_empty() => floor_scope(&g)?,
+        _ => return Err(Refusal::GenerationNotRestorable),
+    };
+    ids_valid(&scope)?;
+    for id in &scope {
+        if active_deletion(s, *id)? {
+            return Err(Refusal::GenerationNotRestorable);
+        }
+    }
+    Ok(scope)
+}
+pub fn pin_set(
+    s: &impl Store,
+    pin_id: Id,
+    generation: GenerationKey,
+    expires_at: u64,
+    now: u64,
+) -> Result<Vec<Effect>> {
+    if expires_at <= now || expires_at > add(now, 24 * 60 * 60 * 1000)? {
+        return invalid();
+    }
+    let scope = pin_scope(s, generation, now)?;
+    let mut r = s.registers()?;
+    let seq = event(&mut r)?;
+    Ok(vec![
+        Effect::Pin(Pin {
+            pin_id,
+            generation,
+            expires_at,
+            scope: scope.clone(),
+        }),
+        Effect::PinEvent(PinEvent { seq, scope }),
+        Effect::Registers(r),
+    ])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContributorKind {
+    C1,
+    C2,
+    C3,
+    C4,
+    C5,
+    C6,
+    C7,
+    E1,
+    E2,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contributor {
+    pub kind: ContributorKind,
+    pub ids: Vec<Id>,
+}
+/// This is the production enumeration used by both mark and the final claim
+/// check. C7 is the set of objects protected after disaster reconstruction.
+/// Reconstruction is not enabled in v3, so that source is always empty.
+pub fn live_contributors(s: &impl Store, now: u64) -> Result<Vec<Contributor>> {
+    use ContributorKind::*;
+    let mut out: BTreeMap<ContributorKind, BTreeSet<Id>> = [C1, C2, C3, C4, C5, C6, C7, E1, E2]
+        .into_iter()
+        .map(|k| (k, BTreeSet::new()))
+        .collect();
+    let mut append = |kind, ids: Vec<Id>| -> Result<()> {
+        ids_valid(&ids)?;
+        out.get_mut(&kind).unwrap().extend(ids);
+        Ok(())
+    };
+    for g in s.generations()? {
+        if g.state == GenerationState::Retained {
+            append(C1, g.full)?;
+        } else if g.state != GenerationState::Removing && !g.floors.is_empty() {
+            append(C2, floor_scope(&g)?)?;
+        }
+    }
+    for p in s.pins()? {
+        if p.expires_at > now {
+            append(C3, p.scope)?;
+        }
+    }
+    for key in s.open_batches()? {
+        let b = s.batch(key)?.ok_or(Refusal::SetCorrupt)?;
+        if b.claims.len() != b.settlements.len() {
+            return Err(Refusal::SetCorrupt);
+        }
+        append(
+            C4,
+            b.claims
+                .iter()
+                .zip(&b.settlements)
+                .filter(|(_, fate)| **fate == Settlement::Pending)
+                .map(|(c, _)| c.object_id)
+                .collect(),
+        )?;
+    }
+    for c in s.containers()? {
+        let closure = checked_closure(s, &c)?;
+        let direct = union([
+            c.set.clone(),
+            c.head
+                .token_object_id
+                .map(|t| vec![t.0])
+                .unwrap_or_default(),
+        ])?;
+        append(
+            C6,
+            closure
+                .into_iter()
+                .filter(|id| direct.binary_search(id).is_err())
+                .collect(),
+        )?;
+        append(C5, direct)?;
+    }
+    let watermark = s.registers()?.watermark;
+    for b in s.event_batches()? {
+        if b.named_seq > watermark {
+            append(
+                E1,
+                b.claims
+                    .iter()
+                    .zip(&b.settlements)
+                    .filter(|(_, fate)| **fate == Settlement::Named)
+                    .map(|(c, _)| c.object_id)
+                    .collect(),
+            )?;
+        }
+    }
+    for e in s.pin_events()? {
+        if e.seq > watermark {
+            append(E2, e.scope)?;
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|(kind, ids)| Contributor {
+            kind,
+            ids: ids.into_iter().collect(),
+        })
+        .collect())
+}
+
+pub fn mark(s: &impl Store, now: u64) -> Result<Vec<Effect>> {
+    if s.registers()?.halted {
+        return Err(Refusal::SetCorrupt);
+    }
+    let ids = match live_contributors(s, now)
+        .and_then(|streams| union(streams.into_iter().map(|c| c.ids)))
+    {
+        Ok(ids) => ids,
+        Err(_) => {
+            let mut r = s.registers()?;
+            r.halted = true;
+            return Ok(vec![Effect::Registers(r)]);
+        }
+    };
+    Ok(vec![Effect::Mark(Mark {
+        at: now,
+        seq: s.registers()?.event_seq,
+        ids,
+    })])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanMerge {
+    pub effects: Vec<Effect>,
+    /// These deletes failed to take; repeat R2 delete without charging again.
+    pub retry_delete: Vec<Id>,
+}
+/// Merge one sorted listing page. Cursor/chunk persistence belongs in the same
+/// Worker transaction as these effects. Absence needs a HEAD, not an omitted
+/// key in a possibly truncated page, so it is handled separately below.
+pub fn scan_merge(s: &impl Store, listed: &[Object]) -> Result<ScanMerge> {
+    let mark = s.mark()?.ok_or(Refusal::SetCorrupt)?;
+    ids_valid(&mark.ids)?;
+    if !listed.windows(2).all(|w| w[0].id < w[1].id) {
+        return invalid();
+    }
+    let previous: BTreeMap<_, _> = s
+        .candidates()?
+        .into_iter()
+        .map(|c| (c.object.id, c))
+        .collect();
+    let deletions = s.deletions()?;
+    let mut effects = vec![];
+    let mut retry_delete = vec![];
+    for object in listed {
+        let id = object.id;
+        if mark.ids.binary_search(&id).is_ok() {
+            continue;
+        }
+        if let Some(d) = deletions
+            .iter()
+            .find(|d| d.members.iter().any(|m| m.object.id == id))
+        {
+            if d.state != DeleteState::Deleted {
+                continue;
+            }
+            if object.uploaded_at <= d.deleted_at.ok_or(Refusal::SetCorrupt)? {
+                retry_delete.push(id);
+                continue;
+            }
+        }
+        if previous.get(&id).is_some_and(|c| c.abandoned) {
+            continue;
+        }
+        if !previous.contains_key(&id)
+            && object.uploaded_at >= mark.at.saturating_sub(MAX_EDGE_UPLOAD_MS)
+        {
+            continue;
+        }
+        let first_seen = previous.get(&id).map(|c| c.first_seen).unwrap_or(mark.at);
+        effects.push(Effect::ScanCandidate(Candidate {
+            object: object.clone(),
+            first_seen,
+            uncharged: s.uncharged(id)?,
+            abandoned: false,
+        }));
+    }
+    Ok(ScanMerge {
+        effects,
+        retry_delete,
+    })
+}
+
+/// Only a completed scan consumes events. In particular, abandoning a mark
+/// leaves both the old candidates and watermark intact.
+pub fn complete_scan(s: &impl Store) -> Result<Vec<Effect>> {
+    let m = s.mark()?.ok_or(Refusal::SetCorrupt)?;
+    let mut r = s.registers()?;
+    if r.halted {
+        return Err(Refusal::SetCorrupt);
+    }
+    r.watermark = m.seq;
+    let remove = s
+        .event_batches()?
+        .into_iter()
+        .filter(|b| {
+            matches!(b.state, BatchState::Committed | BatchState::Resolved) && b.named_seq <= m.seq
+        })
+        .map(|b| b.key)
+        .collect();
+    Ok(vec![
+        Effect::CompleteCandidates,
+        Effect::Registers(r),
+        Effect::PrunePinEvents(m.seq),
+        batch_effect(s, vec![], remove)?,
+    ])
+}
+
+/// A missing listing entry is not absence evidence. The Worker HEADs these
+/// candidates before completing the scan and passes only confirmed absences.
+pub fn missing_candidates(s: &impl Store) -> Result<Vec<Candidate>> {
+    let mark = s.mark()?.ok_or(Refusal::SetCorrupt)?;
+    let scanned: BTreeSet<_> = s.scan_candidates()?.iter().map(|c| c.object.id).collect();
+    let deleting: BTreeSet<_> = s
+        .deletions()?
+        .iter()
+        .flat_map(|d| d.members.iter().map(|m| m.object.id))
+        .collect();
+    Ok(s.candidates()?
+        .into_iter()
+        .filter(|c| {
+            !c.abandoned
+                && !scanned.contains(&c.object.id)
+                && !deleting.contains(&c.object.id)
+                && mark.ids.binary_search(&c.object.id).is_err()
+        })
+        .collect())
+}
+
+pub fn confirm_missing(s: &impl Store, id: Id, batch_id: Id, now: u64) -> Result<Vec<Effect>> {
+    if s.deletions()?
+        .iter()
+        .any(|d| d.batch_id == batch_id || d.members.iter().any(|m| m.object.id == id))
+    {
+        return Ok(vec![]);
+    }
+    let c = missing_candidates(s)?
+        .into_iter()
+        .find(|c| c.object.id == id)
+        .ok_or(Refusal::InvalidInput)?;
+    let mut r = s.registers()?;
+    if !c.uncharged {
+        r.used_bytes = sub(r.used_bytes, c.object.wire_len)?;
+    }
+    Ok(vec![
+        Effect::Registers(r),
+        Effect::RemoveCandidate(id),
+        Effect::RemoveUncharged(id),
+        Effect::Deletion(Deletion {
+            batch_id,
+            members: vec![c],
+            state: DeleteState::Deleted,
+            decremented: true,
+            deleted_at: Some(now),
+        }),
+    ])
+}
+
+/// Observations come from the next listing (or a confirming HEAD). A strictly
+/// newer upload belongs to a new incarnation of the key, not the old deletion.
+pub fn verify_deletion(
+    s: &impl Store,
+    batch_id: Id,
+    observations: &[(Id, Option<u64>)],
+) -> Result<Vec<Effect>> {
+    let Some(d) = s.deletions()?.into_iter().find(|d| d.batch_id == batch_id) else {
+        return Ok(vec![]);
+    };
+    if d.state != DeleteState::Deleted {
+        return invalid();
+    }
+    let deleted_at = d.deleted_at.ok_or(Refusal::SetCorrupt)?;
+    let verified = d.members.iter().all(|m| {
+        observations
+            .iter()
+            .any(|(id, at)| *id == m.object.id && at.is_none_or(|at| at > deleted_at))
+    });
+    Ok(if verified {
+        vec![Effect::RemoveDeletion(batch_id)]
+    } else {
+        vec![]
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimCheck {
+    Eligible,
+    Drop,
+    Anomaly,
+    Halt(ContributorKind),
+}
+pub fn deletion_claim_check(contributors: &[Contributor], id: Id) -> ClaimCheck {
+    use ContributorKind::*;
+    let hits: BTreeSet<_> = contributors
+        .iter()
+        .filter(|c| c.ids.binary_search(&id).is_ok())
+        .map(|c| c.kind)
+        .collect();
+    for kind in [E1, C1, C2, C5, C6, C7] {
+        if hits.contains(&kind) {
+            return ClaimCheck::Halt(kind);
+        }
+    }
+    if hits.contains(&C3) || hits.contains(&E2) {
+        return ClaimCheck::Drop;
+    }
+    if hits.contains(&C4) {
+        return ClaimCheck::Anomaly;
+    }
+    ClaimCheck::Eligible
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteClaim {
+    pub effects: Vec<Effect>,
+    pub anomalies: Vec<Id>,
+}
+pub fn claim_deletion(s: &impl Store, batch_id: Id, now: u64) -> Result<DeleteClaim> {
+    let mut r = s.registers()?;
+    if r.halted {
+        return Err(Refusal::SetCorrupt);
+    }
+    if s.deletions()?.iter().any(|d| d.batch_id == batch_id) {
+        return Ok(DeleteClaim {
+            effects: vec![],
+            anomalies: vec![],
+        });
+    }
+    let contributors = match live_contributors(s, now) {
+        Ok(c) => c,
+        Err(_) => {
+            r.halted = true;
+            return Ok(DeleteClaim {
+                effects: vec![Effect::Registers(r)],
+                anomalies: vec![],
+            });
+        }
+    };
+    let existing = s.deletions()?;
+    let mut effects = vec![];
+    let mut members = vec![];
+    let mut anomalies = vec![];
+    let mut candidates = s.candidates()?;
+    candidates.sort_by_key(|c| c.object.id);
+    for c in candidates {
+        if members.len() == 1000 {
+            break;
+        }
+        if !c.abandoned && add(c.first_seen, GRACE_MS)? > now {
+            continue;
+        }
+        if existing
+            .iter()
+            .any(|d| d.members.iter().any(|m| m.object.id == c.object.id))
+        {
+            effects.push(Effect::RemoveCandidate(c.object.id));
+            continue;
+        }
+        match deletion_claim_check(&contributors, c.object.id) {
+            ClaimCheck::Halt(_) => {
+                r.halted = true;
+                return Ok(DeleteClaim {
+                    effects: vec![Effect::Registers(r)],
+                    anomalies,
+                });
+            }
+            ClaimCheck::Anomaly => {
+                anomalies.push(c.object.id);
+                effects.push(Effect::RemoveCandidate(c.object.id));
+            }
+            ClaimCheck::Drop => effects.push(Effect::RemoveCandidate(c.object.id)),
+            ClaimCheck::Eligible => {
+                effects.push(Effect::RemoveCandidate(c.object.id));
+                members.push(c);
+            }
+        }
+    }
+    if !members.is_empty() {
+        effects.push(Effect::Deletion(Deletion {
+            batch_id,
+            members,
+            state: DeleteState::Claimed,
+            decremented: false,
+            deleted_at: None,
+        }));
+    }
+    Ok(DeleteClaim { effects, anomalies })
+}
+pub fn intent_written(s: &impl Store, batch_id: Id) -> Result<Vec<Effect>> {
+    let mut d = s
+        .deletions()?
+        .into_iter()
+        .find(|d| d.batch_id == batch_id)
+        .ok_or(Refusal::InvalidInput)?;
+    if d.state != DeleteState::Claimed {
+        return Ok(vec![]);
+    }
+    d.state = DeleteState::IntentWritten;
+    Ok(vec![Effect::Deletion(d)])
+}
+/// Called after R2 acknowledged the delete. The batch flag, rather than the
+/// caller's retry counter, guards the one quota decrement.
+pub fn confirm_delete(s: &impl Store, batch_id: Id, now: u64) -> Result<Vec<Effect>> {
+    let mut d = s
+        .deletions()?
+        .into_iter()
+        .find(|d| d.batch_id == batch_id)
+        .ok_or(Refusal::InvalidInput)?;
+    if d.state == DeleteState::Claimed {
+        return invalid();
+    }
+    if d.decremented {
+        return Ok(vec![]);
+    }
+    let mut r = s.registers()?;
+    if r.halted {
+        return Err(Refusal::SetCorrupt);
+    }
+    let bytes = d
+        .members
+        .iter()
+        .filter(|m| !m.uncharged)
+        .try_fold(0, |n, m| add(n, m.object.wire_len))?;
+    r.used_bytes = sub(r.used_bytes, bytes)?;
+    d.decremented = true;
+    d.state = DeleteState::Deleted;
+    d.deleted_at = Some(now);
+    let mut effects = vec![Effect::Registers(r)];
+    for m in &d.members {
+        effects.push(Effect::RemoveUncharged(m.object.id));
+    }
+    effects.push(Effect::Deletion(d));
+    Ok(effects)
+}
+
+#[cfg(test)]
+mod i3;
+#[cfg(test)]
+mod tests;

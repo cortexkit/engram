@@ -1,0 +1,418 @@
+//! Read snapshots and atomic effects for the v3 decision layer. Implementations
+//! must load and apply a decision in one transaction, without an intervening await.
+
+use super::{closure::Index, refusal::Refusal, session::Head, Digest, Id};
+use crate::client_ops::PublishClaim;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type Result<T> = std::result::Result<T, Refusal>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Domain {
+    Publish,
+    Session,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SeqKey {
+    BatchSeq(u64),
+    ClientKey(Id),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BatchKey {
+    pub domain: Domain,
+    pub owner: Id,
+    pub seq_key: SeqKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settlement {
+    Pending,
+    Named,
+    Refunded,
+    Kept,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchState {
+    Open,
+    Committed,
+    Resolving,
+    Resolved,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Batch {
+    pub key: BatchKey,
+    pub batch_id: Id,
+    pub device: Id,
+    pub expires_at: u64,
+    pub claims: Vec<PublishClaim>,
+    pub settlements: Vec<Settlement>,
+    pub state: BatchState,
+    pub named_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GenerationKey {
+    pub device: Id,
+    pub rank: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerationState {
+    Retained,
+    Quarantined(u64),
+    Retired,
+    Removing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Generation {
+    pub key: GenerationKey,
+    pub state: GenerationState,
+    pub manifest: Id,
+    pub full: Vec<Id>,
+    pub generation_section: Vec<Id>,
+    pub sections: BTreeMap<Id, Vec<Id>>,
+    pub floors: BTreeSet<Id>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReservationState {
+    Open,
+    Committed,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reservation {
+    pub pub_id: Id,
+    pub device: Id,
+    pub expires_at: u64,
+    pub unspent: u64,
+    pub sources: Vec<GenerationKey>,
+    pub state: ReservationState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lease {
+    pub term: u64,
+    pub instance: Id,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Writer {
+    pub device: Id,
+    pub term: u64,
+    pub instance: Id,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Container {
+    pub session_ref: Id,
+    pub holder_device: Id,
+    pub holder_term: u64,
+    pub released: bool,
+    pub bind_gen: u64,
+    pub head: Head,
+    pub set: Vec<Id>,
+    pub set_version: u32,
+    pub closure_digest: Digest,
+    pub handoff_to: Option<Id>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pin {
+    pub pin_id: Id,
+    pub generation: GenerationKey,
+    pub expires_at: u64,
+    /// Materialized at admission, so moving a floor cannot change a live pin.
+    pub scope: Vec<Id>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinEvent {
+    pub seq: u64,
+    pub scope: Vec<Id>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Registers {
+    pub used_bytes: u64,
+    pub quota_bytes: u64,
+    pub stream_bytes: u64,
+    pub wrapper_bytes: u64,
+    pub event_seq: u64,
+    pub watermark: u64,
+    pub halted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Object {
+    pub id: Id,
+    pub wire_len: u64,
+    pub uploaded_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub object: Object,
+    pub first_seen: u64,
+    pub uncharged: bool,
+    pub abandoned: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteState {
+    Claimed,
+    IntentWritten,
+    Deleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deletion {
+    pub batch_id: Id,
+    pub members: Vec<Candidate>,
+    pub state: DeleteState,
+    pub decremented: bool,
+    pub deleted_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mark {
+    pub at: u64,
+    pub seq: u64,
+    pub ids: Vec<Id>,
+}
+
+/// Overlap admission has deliberately no all-batches operation: it must use the
+/// open-batch directory exposed by `open_batches()` (the v3_open_batches
+/// singleton row) and keyed lookups. Historical batches are read only by
+/// their owner at settlement, or by the sweep's event enumeration.
+pub trait Store {
+    fn registers(&self) -> Result<Registers>;
+    fn reservation(&self, id: Id) -> Result<Option<Reservation>>;
+    fn open_batches(&self) -> Result<BTreeSet<BatchKey>>;
+    fn batch(&self, key: BatchKey) -> Result<Option<Batch>>;
+    fn owner_batches(&self, domain: Domain, owner: Id) -> Result<Vec<Batch>>;
+    fn event_batches(&self) -> Result<Vec<Batch>>;
+    fn generation(&self, key: GenerationKey) -> Result<Option<Generation>>;
+    fn generations(&self) -> Result<Vec<Generation>>;
+    fn head(&self, device: Id) -> Result<Option<Id>>;
+    fn lease(&self, device: Id) -> Result<Option<Lease>>;
+    fn container(&self, id: Id) -> Result<Option<Container>>;
+    fn containers(&self) -> Result<Vec<Container>>;
+    fn index(&self, id: Id) -> Result<Option<Index>>;
+    fn pins(&self) -> Result<Vec<Pin>>;
+    fn pin_events(&self) -> Result<Vec<PinEvent>>;
+    fn uncharged(&self, id: Id) -> Result<bool>;
+    fn deletions(&self) -> Result<Vec<Deletion>>;
+    fn candidates(&self) -> Result<Vec<Candidate>>;
+    fn scan_candidates(&self) -> Result<Vec<Candidate>>;
+    fn mark(&self) -> Result<Option<Mark>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    Registers(Registers),
+    Reservation(Reservation),
+    /// The row writes and directory replacement are inseparable, including when
+    /// a batch leaves Open/Resolving or is removed after a completed scan.
+    Batches {
+        put: Vec<Batch>,
+        remove: Vec<BatchKey>,
+        open: BTreeSet<BatchKey>,
+    },
+    Generation(Generation),
+    Head(Id, Id),
+    Container(Container),
+    Index(Id, Index),
+    Pin(Pin),
+    PinEvent(PinEvent),
+    PrunePinEvents(u64),
+    Uncharged(Id),
+    RemoveUncharged(Id),
+    Candidate(Candidate),
+    ScanCandidate(Candidate),
+    CompleteCandidates,
+    RemoveCandidate(Id),
+    Deletion(Deletion),
+    RemoveDeletion(Id),
+    Mark(Mark),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemStore {
+    pub registers: Registers,
+    pub reservations: BTreeMap<Id, Reservation>,
+    pub batches: BTreeMap<BatchKey, Batch>,
+    pub open_batches: BTreeSet<BatchKey>,
+    pub generations: BTreeMap<GenerationKey, Generation>,
+    pub heads: BTreeMap<Id, Id>,
+    pub leases: BTreeMap<Id, Lease>,
+    pub containers: BTreeMap<Id, Container>,
+    pub indexes: BTreeMap<Id, Index>,
+    pub pins: BTreeMap<Id, Pin>,
+    pub pin_events: Vec<PinEvent>,
+    pub uncharged: BTreeSet<Id>,
+    pub candidates: BTreeMap<Id, Candidate>,
+    pub scan_candidates: BTreeMap<Id, Candidate>,
+    pub deletions: BTreeMap<Id, Deletion>,
+    pub mark: Option<Mark>,
+}
+
+impl MemStore {
+    pub fn apply(&mut self, effects: &[Effect]) -> Result<()> {
+        let mut next = self.clone();
+        for effect in effects {
+            match effect.clone() {
+                Effect::Registers(r) => next.registers = r,
+                Effect::Reservation(r) => {
+                    next.reservations.insert(r.pub_id, r);
+                }
+                Effect::Batches { put, remove, open } => {
+                    for b in put {
+                        next.batches.insert(b.key, b);
+                    }
+                    for key in remove {
+                        next.batches.remove(&key);
+                    }
+                    next.open_batches = open;
+                }
+                Effect::Generation(g) => {
+                    next.generations.insert(g.key, g);
+                }
+                Effect::Head(d, id) => {
+                    next.heads.insert(d, id);
+                }
+                Effect::Container(c) => {
+                    next.containers.insert(c.session_ref, c);
+                }
+                Effect::Index(id, i) => {
+                    next.indexes.insert(id, i);
+                }
+                Effect::Pin(p) => {
+                    next.pins.insert(p.pin_id, p);
+                }
+                Effect::PinEvent(e) => next.pin_events.push(e),
+                Effect::PrunePinEvents(seq) => next.pin_events.retain(|e| e.seq > seq),
+                Effect::Uncharged(id) => {
+                    next.uncharged.insert(id);
+                }
+                Effect::RemoveUncharged(id) => {
+                    next.uncharged.remove(&id);
+                }
+                Effect::Candidate(c) => {
+                    next.candidates.insert(c.object.id, c);
+                }
+                Effect::ScanCandidate(c) => {
+                    next.scan_candidates.insert(c.object.id, c);
+                }
+                Effect::CompleteCandidates => {
+                    next.candidates.retain(|_, c| c.abandoned);
+                    next.candidates.append(&mut next.scan_candidates);
+                }
+                Effect::RemoveCandidate(id) => {
+                    next.candidates.remove(&id);
+                }
+                Effect::Deletion(d) => {
+                    next.deletions.insert(d.batch_id, d);
+                }
+                Effect::RemoveDeletion(id) => {
+                    next.deletions.remove(&id);
+                }
+                Effect::Mark(m) => {
+                    next.mark = Some(m);
+                    next.scan_candidates.clear();
+                }
+            }
+        }
+        let directory = next
+            .batches
+            .values()
+            .filter(|b| matches!(b.state, BatchState::Open | BatchState::Resolving))
+            .map(|b| b.key)
+            .collect();
+        if next.open_batches != directory {
+            return Err(Refusal::SetCorrupt);
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
+impl Store for MemStore {
+    fn registers(&self) -> Result<Registers> {
+        Ok(self.registers.clone())
+    }
+    fn reservation(&self, id: Id) -> Result<Option<Reservation>> {
+        Ok(self.reservations.get(&id).cloned())
+    }
+    fn open_batches(&self) -> Result<BTreeSet<BatchKey>> {
+        Ok(self.open_batches.clone())
+    }
+    fn batch(&self, key: BatchKey) -> Result<Option<Batch>> {
+        Ok(self.batches.get(&key).cloned())
+    }
+    fn owner_batches(&self, domain: Domain, owner: Id) -> Result<Vec<Batch>> {
+        let start = BatchKey {
+            domain,
+            owner,
+            seq_key: SeqKey::BatchSeq(0),
+        };
+        Ok(self
+            .batches
+            .range(start..)
+            .take_while(|(k, _)| k.domain == domain && k.owner == owner)
+            .map(|(_, b)| b.clone())
+            .collect())
+    }
+    fn event_batches(&self) -> Result<Vec<Batch>> {
+        Ok(self.batches.values().cloned().collect())
+    }
+    fn generation(&self, key: GenerationKey) -> Result<Option<Generation>> {
+        Ok(self.generations.get(&key).cloned())
+    }
+    fn generations(&self) -> Result<Vec<Generation>> {
+        Ok(self.generations.values().cloned().collect())
+    }
+    fn head(&self, device: Id) -> Result<Option<Id>> {
+        Ok(self.heads.get(&device).copied())
+    }
+    fn lease(&self, device: Id) -> Result<Option<Lease>> {
+        Ok(self.leases.get(&device).cloned())
+    }
+    fn container(&self, id: Id) -> Result<Option<Container>> {
+        Ok(self.containers.get(&id).cloned())
+    }
+    fn containers(&self) -> Result<Vec<Container>> {
+        Ok(self.containers.values().cloned().collect())
+    }
+    fn index(&self, id: Id) -> Result<Option<Index>> {
+        Ok(self.indexes.get(&id).cloned())
+    }
+    fn pins(&self) -> Result<Vec<Pin>> {
+        Ok(self.pins.values().cloned().collect())
+    }
+    fn pin_events(&self) -> Result<Vec<PinEvent>> {
+        Ok(self.pin_events.clone())
+    }
+    fn uncharged(&self, id: Id) -> Result<bool> {
+        Ok(self.uncharged.contains(&id))
+    }
+    fn deletions(&self) -> Result<Vec<Deletion>> {
+        Ok(self.deletions.values().cloned().collect())
+    }
+    fn candidates(&self) -> Result<Vec<Candidate>> {
+        Ok(self.candidates.values().cloned().collect())
+    }
+    fn scan_candidates(&self) -> Result<Vec<Candidate>> {
+        Ok(self.scan_candidates.values().cloned().collect())
+    }
+    fn mark(&self) -> Result<Option<Mark>> {
+        Ok(self.mark.clone())
+    }
+}

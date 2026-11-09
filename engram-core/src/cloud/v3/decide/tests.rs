@@ -1,0 +1,597 @@
+use super::*;
+use crate::{cloud::v3::session::Hex, envelope::ObjectType};
+
+pub(super) fn id(n: u8) -> Id {
+    [n; 16]
+}
+pub(super) fn writer(device: u8) -> Writer {
+    Writer {
+        device: id(device),
+        term: 1,
+        instance: id(device + 100),
+    }
+}
+pub(super) fn store() -> MemStore {
+    let mut s = MemStore::default();
+    s.registers.quota_bytes = u64::MAX;
+    for d in [1, 2] {
+        s.leases.insert(
+            id(d),
+            Lease {
+                term: 1,
+                instance: id(d + 100),
+                expires_at: u64::MAX,
+            },
+        );
+    }
+    s
+}
+pub(super) fn keys() -> ReceiptKeys {
+    ReceiptKeys::derive(&[9; 32])
+}
+pub(super) fn auth(keys: &ReceiptKeys) -> Receipts<'_> {
+    Receipts {
+        account: id(99),
+        keys,
+    }
+}
+pub(super) fn session_key(session: u8, seq: u8) -> BatchKey {
+    BatchKey {
+        domain: Domain::Session,
+        owner: id(session),
+        seq_key: SeqKey::ClientKey(id(seq)),
+    }
+}
+pub(super) fn claim(id: Id) -> PublishClaim {
+    PublishClaim {
+        object_id: id,
+        object_type: ObjectType::Chunk as u8,
+        wire_len: 1,
+        wire_b3: [5; 32],
+    }
+}
+pub(super) fn bind(s: &mut MemStore, session: u8, device: u8, now: u64) {
+    let effects = container_bind(s, id(session), writer(device), &empty_head(), 0, now).unwrap();
+    s.apply(&effects).unwrap();
+}
+pub(super) fn session_claim(
+    s: &mut MemStore,
+    session: u8,
+    device: u8,
+    seq: u8,
+    ids: &[Id],
+    now: u64,
+) -> BatchKey {
+    let key = session_key(session, seq);
+    let effects = claim_admission(
+        s,
+        ClaimRequest {
+            key,
+            batch_id: id(seq),
+            device: id(device),
+            claims: ids.iter().map(|id| claim(*id)).collect(),
+            writer: Some(writer(device)),
+        },
+        now,
+    )
+    .unwrap();
+    s.apply(&effects).unwrap();
+    key
+}
+pub(super) fn proof(s: &MemStore, key: BatchKey, object_id: Id) -> UploadProof {
+    let b = s.batches.get(&key).unwrap();
+    let c = b.claims.iter().find(|c| c.object_id == object_id).unwrap();
+    UploadProof {
+        key,
+        batch_id: b.batch_id,
+        object_id,
+        receipt: claim::mac(
+            &keys().upload,
+            &claim::upload_mac_input(id(99), b.batch_id, c),
+        ),
+    }
+}
+pub(super) fn cas(
+    s: &MemStore,
+    session: u8,
+    device: u8,
+    set: Vec<Id>,
+    token: Id,
+    proofs: Vec<UploadProof>,
+) -> Cas {
+    let seq = s.containers[&id(session)].head.seq;
+    let closure =
+        closure::closure(id(session), &set, token, |id| s.indexes.get(id).cloned()).unwrap();
+    Cas {
+        session_ref: id(session),
+        writer: writer(device),
+        expected_seq: seq,
+        head: Head {
+            seq: seq + 1,
+            token_object_id: Some(Hex(token)),
+            token_digest: Some(Hex([0; 32])),
+            header_hash: Some(Hex([0; 32])),
+        },
+        set_digest: idset::content_digest(&set),
+        closure_digest: idset::content_digest(&closure),
+        set,
+        uploads: proofs,
+    }
+}
+pub(super) fn generation(device: u8, rank: u64, ids: Vec<Id>) -> Generation {
+    Generation {
+        key: GenerationKey {
+            device: id(device),
+            rank,
+        },
+        state: GenerationState::Retained,
+        manifest: ids[0],
+        full: ids.clone(),
+        generation_section: ids,
+        sections: BTreeMap::new(),
+        floors: BTreeSet::new(),
+    }
+}
+
+#[test]
+fn reservation_cap_and_upload_window_fit_grace() {
+    assert!(std::hint::black_box(MAX_RESERVATION_MS + MAX_EDGE_UPLOAD_MS) < GRACE_MS);
+    let s = store();
+    let p = Reservation {
+        pub_id: id(8),
+        device: id(1),
+        expires_at: MAX_RESERVATION_MS + 10,
+        unspent: 10,
+        sources: vec![],
+        state: ReservationState::Open,
+    };
+    assert!(reserve(&s, p.clone(), 10).is_ok());
+    assert_eq!(reserve(&s, p, 9), Err(Refusal::ReservationTooLong));
+}
+
+#[test]
+fn only_bind_creates_and_lost_reply_is_idempotent() {
+    let mut s = store();
+    let request = ClaimRequest {
+        key: session_key(10, 1),
+        batch_id: id(5),
+        device: id(1),
+        claims: vec![claim(id(20))],
+        writer: Some(writer(1)),
+    };
+    assert_eq!(
+        claim_admission(&s, request.clone(), 0),
+        Err(Refusal::ContainerNotBound)
+    );
+    let absent = Cas {
+        session_ref: id(10),
+        writer: writer(1),
+        expected_seq: 0,
+        head: empty_head(),
+        set: vec![],
+        set_digest: [0; 16],
+        closure_digest: [0; 16],
+        uploads: vec![],
+    };
+    assert_eq!(
+        session_cas(&s, absent, auth(&keys()), 0),
+        Err(Refusal::ContainerNotBound)
+    );
+    bind(&mut s, 10, 1, 0);
+    let c = s.containers[&id(10)].clone();
+    assert_eq!(c.bind_gen, 1);
+    assert!(!c.released);
+    assert_eq!(c.head, empty_head());
+    assert!(c.set.is_empty());
+    assert_eq!(
+        container_bind(&s, id(10), writer(1), &empty_head(), 0, 0).unwrap(),
+        vec![]
+    );
+    assert_eq!(
+        container_bind(&s, id(10), writer(2), &empty_head(), 0, 0),
+        Err(Refusal::TakenOver)
+    );
+    assert_eq!(s.containers[&id(10)], c);
+    assert!(claim_admission(&s, request, 0).is_ok());
+    s.leases.get_mut(&id(1)).unwrap().expires_at = 1;
+    assert_eq!(
+        container_bind(&s, id(10), writer(1), &empty_head(), 0, 1),
+        Err(Refusal::DeviceLeaseNotActive)
+    );
+}
+
+#[test]
+fn admission_uses_keyed_directory_and_retries_exact_body() {
+    let mut s = store();
+    bind(&mut s, 10, 1, 0);
+    bind(&mut s, 11, 2, 0);
+    let key = session_claim(&mut s, 10, 1, 1, &[id(20)], 0);
+    for n in 0..1000 {
+        let mut b = s.batches[&key].clone();
+        b.key = BatchKey {
+            domain: Domain::Publish,
+            owner: id(60),
+            seq_key: SeqKey::BatchSeq(n),
+        };
+        b.state = BatchState::Resolved;
+        b.settlements[0] = Settlement::Refunded;
+        s.batches.insert(b.key, b);
+    }
+    let request = ClaimRequest {
+        key,
+        batch_id: id(99),
+        device: id(1),
+        claims: vec![claim(id(20))],
+        writer: Some(writer(1)),
+    };
+    assert!(claim_admission(&s, request.clone(), 0).unwrap().is_empty());
+    let mut changed = request.clone();
+    changed.claims[0].wire_len += 1;
+    assert_eq!(
+        claim_admission(&s, changed, 0),
+        Err(Refusal::ClaimBatchConflict)
+    );
+    let mut other = request;
+    other.key = session_key(11, 1);
+    other.device = id(2);
+    other.writer = Some(writer(2));
+    assert_eq!(
+        claim_admission(&s, other.clone(), 0),
+        Err(Refusal::ObjectExists)
+    );
+    let effects = expire_session_batch(&s, key, SESSION_CLAIM_TTL_MS).unwrap();
+    s.apply(&effects).unwrap();
+    assert!(s.open_batches.contains(&key));
+    let effects = settle(
+        &s,
+        key,
+        &[(id(20), HeadObservation::Absent)],
+        SESSION_CLAIM_TTL_MS + MAX_EDGE_UPLOAD_MS,
+    )
+    .unwrap();
+    s.apply(&effects).unwrap();
+    assert!(!s.open_batches.contains(&key));
+    assert_eq!(claim_admission(&s, other, 0), Err(Refusal::ObjectExists));
+}
+
+#[test]
+fn settlement_is_once_only_and_abandoned_bypasses_only_grace() {
+    let mut s = store();
+    bind(&mut s, 10, 1, 0);
+    let key = session_claim(&mut s, 10, 1, 1, &[id(20), id(21), id(22), id(23)], 0);
+    let c = cas(&s, 10, 1, vec![], id(20), vec![proof(&s, key, id(20))]);
+    s.apply(&session_cas(&s, c, auth(&keys()), 0).unwrap())
+        .unwrap();
+    s.apply(&expire_session_batch(&s, key, SESSION_CLAIM_TTL_MS).unwrap())
+        .unwrap();
+    let observations = [
+        (id(20), HeadObservation::Absent),
+        (id(21), HeadObservation::Absent),
+        (id(22), HeadObservation::ForeignBind),
+        (id(23), HeadObservation::OwnBind { uploaded_at: 0 }),
+    ];
+    let at = SESSION_CLAIM_TTL_MS + MAX_EDGE_UPLOAD_MS;
+    assert_eq!(
+        settle(&s, key, &observations, at - 1),
+        Err(Refusal::ClaimExpired)
+    );
+    s.apply(&settle(&s, key, &observations, at).unwrap())
+        .unwrap();
+    assert_eq!(
+        s.batches[&key].settlements,
+        [
+            Settlement::Named,
+            Settlement::Refunded,
+            Settlement::Refunded,
+            Settlement::Kept
+        ]
+    );
+    assert_eq!(s.batches[&key].state, BatchState::Resolved);
+    assert_eq!(s.registers.used_bytes, 2);
+    assert!(s.uncharged.contains(&id(21)));
+    assert!(!s.uncharged.contains(&id(22)));
+    assert!(settle(&s, key, &observations, at).unwrap().is_empty());
+    let deletion = claim_deletion(&s, id(70), at).unwrap();
+    s.apply(&deletion.effects).unwrap();
+    assert_eq!(s.deletions[&id(70)].members[0].object.id, id(23));
+    s.apply(&intent_written(&s, id(70)).unwrap()).unwrap();
+    s.apply(&confirm_delete(&s, id(70), at).unwrap()).unwrap();
+    assert_eq!(s.registers.used_bytes, 1);
+    assert!(confirm_delete(&s, id(70), at).unwrap().is_empty());
+}
+
+#[test]
+fn cas_index_additions_need_fresh_receipts_even_after_finalize() {
+    let mut s = store();
+    bind(&mut s, 10, 1, 0);
+    let key = session_claim(&mut s, 10, 1, 1, &[id(20), id(21), id(22)], 0);
+    let token = proof(&s, key, id(20));
+    let index = proof(&s, key, id(21));
+    let child = proof(&s, key, id(22));
+    s.apply(
+        &index_declare(
+            &s,
+            id(21),
+            Index {
+                session_ref: id(10),
+                kind: IndexKind::Leaf,
+                finalized: false,
+                members: vec![],
+            },
+            writer(1),
+            &index,
+            auth(&keys()),
+            0,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    s.apply(
+        &index_finalize(
+            &s,
+            id(21),
+            vec![id(22)],
+            writer(1),
+            std::slice::from_ref(&child),
+            auth(&keys()),
+            0,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(live_contributors(&s, 0)
+        .unwrap()
+        .iter()
+        .filter(|c| c.kind == ContributorKind::C6)
+        .all(|c| c.ids.is_empty()));
+    let c = cas(
+        &s,
+        10,
+        1,
+        vec![id(21)],
+        id(20),
+        vec![token.clone(), index.clone()],
+    );
+    assert_eq!(
+        session_cas(&s, c, auth(&keys()), 0),
+        Err(Refusal::AdditionWithoutClaim)
+    );
+    let c = cas(&s, 10, 1, vec![id(21)], id(20), vec![token, index, child]);
+    s.apply(&session_cas(&s, c, auth(&keys()), 0).unwrap())
+        .unwrap();
+    assert_eq!(s.batches[&key].state, BatchState::Committed);
+    assert!(s.open_batches.is_empty());
+    assert_eq!(
+        live_contributors(&s, 0)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.kind == ContributorKind::C6)
+            .unwrap()
+            .ids,
+        [id(22)]
+    );
+    let c = cas(&s, 10, 1, vec![], id(20), vec![]);
+    s.apply(&session_cas(&s, c, auth(&keys()), 0).unwrap())
+        .unwrap();
+    let c = cas(&s, 10, 1, vec![id(21)], id(20), vec![]);
+    assert_eq!(
+        session_cas(&s, c, auth(&keys()), 0),
+        Err(Refusal::AdditionWithoutClaim)
+    );
+}
+
+#[test]
+fn retired_pin_keeps_its_scope_when_floors_move() {
+    let mut s = store();
+    let mut g = generation(1, 1, vec![id(20), id(21)]);
+    g.state = GenerationState::Retired;
+    g.generation_section = vec![id(20)];
+    g.sections.insert(id(30), vec![id(21)]);
+    g.floors.insert(id(30));
+    s.generations.insert(g.key, g.clone());
+    s.apply(&pin_set(&s, id(40), g.key, 100, 0).unwrap())
+        .unwrap();
+    s.generations.get_mut(&g.key).unwrap().floors.clear();
+    assert_eq!(s.pins[&id(40)].scope, [id(20), id(21)]);
+    assert_eq!(
+        pin_scope(&s, g.key, 0),
+        Err(Refusal::GenerationNotRestorable)
+    );
+}
+
+#[test]
+fn claim_check_classifies_every_contributor_and_mark_halts_on_corruption() {
+    use ContributorKind::*;
+    for kind in [C1, C2, C3, C4, C5, C6, C7, E1, E2] {
+        let c = [Contributor {
+            kind,
+            ids: vec![id(20)],
+        }];
+        let expected = match kind {
+            C3 | E2 => ClaimCheck::Drop,
+            C4 => ClaimCheck::Anomaly,
+            _ => ClaimCheck::Halt(kind),
+        };
+        assert_eq!(deletion_claim_check(&c, id(20)), expected);
+    }
+    let mut s = store();
+    bind(&mut s, 10, 1, 0);
+    s.containers.get_mut(&id(10)).unwrap().closure_digest = [0; 16];
+    s.apply(&mark(&s, 1).unwrap()).unwrap();
+    assert!(s.registers.halted);
+    assert_eq!(
+        claim_deletion(&s, id(70), GRACE_MS),
+        Err(Refusal::SetCorrupt)
+    );
+}
+
+#[test]
+fn events_survive_an_abandoned_mark_and_are_consumed_only_by_scan() {
+    let mut s = store();
+    let mut g = generation(1, 1, vec![id(20)]);
+    g.state = GenerationState::Quarantined(0);
+    s.generations.insert(g.key, g.clone());
+    s.apply(&mark(&s, 1).unwrap()).unwrap();
+    s.apply(&pin_set(&s, id(30), g.key, 100, 1).unwrap())
+        .unwrap();
+    s.pins.clear();
+    s.apply(&mark(&s, 2).unwrap()).unwrap();
+    assert_eq!(s.mark.as_ref().unwrap().ids, [id(20)]);
+    assert_eq!(s.registers.watermark, 0);
+    s.apply(&complete_scan(&s).unwrap()).unwrap();
+    assert_eq!(s.registers.watermark, 1);
+    assert!(s.pin_events.is_empty());
+}
+
+#[test]
+fn commit_rechecks_source_retention_receipts_and_delete_fence() {
+    let mut s = store();
+    let source = generation(1, 1, vec![id(20)]);
+    s.generations.insert(source.key, source.clone());
+    s.heads.insert(id(1), id(20));
+    let p = Reservation {
+        pub_id: id(60),
+        device: id(1),
+        expires_at: MAX_RESERVATION_MS,
+        unspent: 2,
+        sources: vec![source.key],
+        state: ReservationState::Open,
+    };
+    s.apply(&reserve(&s, p, 0).unwrap()).unwrap();
+    let key = BatchKey {
+        domain: Domain::Publish,
+        owner: id(60),
+        seq_key: SeqKey::BatchSeq(0),
+    };
+    let mut manifest = claim(id(21));
+    manifest.object_type = ObjectType::Manifest as u8;
+    s.apply(
+        &claim_admission(
+            &s,
+            ClaimRequest {
+                key,
+                batch_id: id(70),
+                device: id(1),
+                claims: vec![manifest],
+                writer: None,
+            },
+            0,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut g = generation(1, 2, vec![id(20), id(21)]);
+    g.manifest = id(21);
+    let commit_request = Commit {
+        pub_id: id(60),
+        expected_manifest: Some(id(20)),
+        generation: g,
+        uploads: vec![proof(&s, key, id(21))],
+    };
+    let mut corrupt = commit_request.clone();
+    corrupt.uploads[0].receipt = [0; 16];
+    assert_eq!(
+        commit(&s, corrupt, auth(&keys()), 0),
+        Err(Refusal::ReceiptInvalid)
+    );
+    s.generations.get_mut(&source.key).unwrap().state = GenerationState::Quarantined(0);
+    assert_eq!(
+        source_admission(&s, &[source.key]),
+        Err(Refusal::SourceNotRetained)
+    );
+    assert_eq!(
+        commit(&s, commit_request.clone(), auth(&keys()), 0),
+        Err(Refusal::ReuseNotInSource)
+    );
+    s.generations.get_mut(&source.key).unwrap().state = GenerationState::Retained;
+    s.deletions.insert(
+        id(80),
+        Deletion {
+            batch_id: id(80),
+            members: vec![Candidate {
+                object: Object {
+                    id: id(20),
+                    wire_len: 1,
+                    uploaded_at: 0,
+                },
+                first_seen: 0,
+                uncharged: false,
+                abandoned: false,
+            }],
+            state: DeleteState::Claimed,
+            decremented: false,
+            deleted_at: None,
+        },
+    );
+    assert_eq!(
+        commit(&s, commit_request.clone(), auth(&keys()), 0),
+        Err(Refusal::ReuseBeingDeleted)
+    );
+    s.deletions.clear();
+    s.apply(&commit(&s, commit_request, auth(&keys()), 0).unwrap())
+        .unwrap();
+    assert_eq!(s.reservations[&id(60)].state, ReservationState::Committed);
+    assert_eq!(s.batches[&key].settlements, [Settlement::Named]);
+    assert_eq!(s.batches[&key].state, BatchState::Committed);
+    assert_eq!(s.registers.used_bytes, 1);
+    assert_eq!(s.heads[&id(1)], id(21));
+}
+
+#[test]
+fn scan_abandonment_keeps_completed_candidates_and_reupload_is_new() {
+    let mut s = store();
+    s.registers.used_bytes = 1;
+    let object = Object {
+        id: id(20),
+        wire_len: 1,
+        uploaded_at: 0,
+    };
+    let at = MAX_EDGE_UPLOAD_MS + 1;
+    s.apply(&mark(&s, at).unwrap()).unwrap();
+    s.apply(
+        &scan_merge(&s, std::slice::from_ref(&object))
+            .unwrap()
+            .effects,
+    )
+    .unwrap();
+    assert!(s.candidates.is_empty());
+    s.apply(&complete_scan(&s).unwrap()).unwrap();
+    assert_eq!(s.candidates[&id(20)].first_seen, at);
+    s.apply(&mark(&s, at + GRACE_MS).unwrap()).unwrap();
+    s.apply(&scan_merge(&s, &[]).unwrap().effects).unwrap();
+    assert_eq!(missing_candidates(&s).unwrap().len(), 1);
+    // An abandoned partial scan cannot replace the last completed candidates.
+    s.apply(&mark(&s, at + GRACE_MS + 1).unwrap()).unwrap();
+    assert!(s.scan_candidates.is_empty());
+    assert_eq!(s.candidates[&id(20)].first_seen, at);
+    s.apply(
+        &claim_deletion(&s, id(70), at + GRACE_MS + 1)
+            .unwrap()
+            .effects,
+    )
+    .unwrap();
+    s.apply(&intent_written(&s, id(70)).unwrap()).unwrap();
+    let deleted_at = at + GRACE_MS + 2;
+    s.apply(&confirm_delete(&s, id(70), deleted_at).unwrap())
+        .unwrap();
+    assert!(verify_deletion(&s, id(70), &[(id(20), Some(deleted_at))])
+        .unwrap()
+        .is_empty());
+    s.apply(&mark(&s, deleted_at + MAX_EDGE_UPLOAD_MS + 2).unwrap())
+        .unwrap();
+    let reupload = Object {
+        uploaded_at: deleted_at + 1,
+        ..object
+    };
+    let merged = scan_merge(&s, &[reupload]).unwrap();
+    assert!(merged.retry_delete.is_empty());
+    s.apply(&merged.effects).unwrap();
+    s.apply(&verify_deletion(&s, id(70), &[(id(20), Some(deleted_at + 1))]).unwrap())
+        .unwrap();
+    s.apply(&complete_scan(&s).unwrap()).unwrap();
+    assert_eq!(
+        s.candidates[&id(20)].first_seen,
+        deleted_at + MAX_EDGE_UPLOAD_MS + 2
+    );
+    assert_eq!(s.registers.used_bytes, 0);
+}
