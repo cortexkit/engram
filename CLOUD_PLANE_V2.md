@@ -274,19 +274,27 @@ Rules, all enforced in one transaction:
 ### 4.2 Generation deletion (the only time membership rows go away)
 
 A generation row is deleted by a scheduler task (`gc_generation`, §7.4)
-that runs strictly AFTER `delete_execute` has confirmed every object whose
-refcount reached zero through that generation and written its retired-id
-evidence. Preconditions, all CAS'd in the first page: every entry `Retired`
-and past grace; `pins_on` empty; no `task` row (staged/rescue/reattest)
-names the generation; every `support` row at `active_entries == 0`; no
-`object_generations` row of this generation points at an object still in
-`DeletePending`. Then `generations.state → Deleting(cursor)`, which
+without waiting for its ordinary objects to finish `delete_execute`.
+Preconditions: not the device's current head; every entry outside the
+protective set (`Retired` or `Lost`); `pins_on` empty, including expired pin
+rows; every `support` row at `active_entries == 0` and joined to an existing
+object in `Live`, `DeletePending`, or `Deleted`, regardless of refcount.
+Missing objects, `Claimed`, and `ProtectedUnknown` block deletion; an unknown
+object needs its generation association for conservative reclaim routing.
+After checking support page-wise, the task rechecks head, entries and pins
+in the same transaction as `generations.state → Deleting(cursor)`, which
 `PinSet` REFUSES (`generation_deleting`) — a pin cannot be admitted on a
 generation whose reverse index is being removed — and the pages remove
 `entry_support`, `support`, `object_generations`, `generation_entries`, and
 last the generation row. Cascading removal of zero-support rows never
-touches `objects.refcount` (it is already zero for them). Reconstruction
-(§7.5) treats a generation found in `Deleting` as deleted.
+touches `objects.refcount` or `unreferenced_since`: inactive membership
+contributes no refcount, but other generations may still contribute. Object
+reclamation still checks all remaining protections and waits the object's
+full grace. Waiting for zero-refcount objects here would retain an old
+generation whenever a later sharer releases an object into a fresh grace
+window. An unshared manifest is nominated as `DeletePending` with a fresh
+unreferenced timestamp and waits its own grace. Reconstruction (§7.5)
+treats a generation found in `Deleting` as deleted.
 
 Restore pins are rows over generations/entries, and pin protection is checked
 as a separate predicate at every delete decision — pins never touch refcount.

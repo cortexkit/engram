@@ -1821,12 +1821,12 @@ fn gc_eligible<B: SqlBackend>(rows: &SqlRows<B>, device: &Pseudonym, rank: u64) 
 
 /// One generation-deletion page (§4.2).
 ///
-/// A generation is deleted only when every entry has left the protective set
-/// and every object it supported is either confirmed `Deleted` or still held
-/// by another generation (refcount above zero), so it runs strictly after the
-/// delete executor for its objects. Its support and entry rows are then
-/// removed page-wise under `Deleting`, and the final page is the core
-/// `delete_generation`, which hands the manifest to the delete claim.
+/// Once every entry is non-protective and every support row is inactive,
+/// ordinary objects need not finish reclamation before membership is removed:
+/// their own refcount and unreferenced timestamp still govern deletion. Missing,
+/// unfinished, or protected-unknown objects keep the association. Support and
+/// entry rows are removed page-wise under `Deleting`; the final page is the
+/// core `delete_generation`, which nominates the manifest for its own grace.
 pub fn generation_gc_page<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<PageReport> {
     rows.set_request_time(now);
     let kind = TaskKind::GenerationGc;
@@ -1924,14 +1924,16 @@ pub fn generation_gc_page<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<P
             }
             .map_err(storage)?;
             report.examined = page.len();
-            let deleted = object_state_code(ObjectState::Deleted);
+            // Inactive membership contributes no refcount or entry protection.
+            // Object reclamation keeps its own grace clock; waiting for it here
+            // would retain old generations whenever a later sharer releases an
+            // object. Keep unknown/materializing objects and missing rows linked.
             let mut blockers = page.iter().filter(|row| {
                 !(row.active_entries == 0
-                    && match (row.state, row.refcount) {
-                        (Some(state), _) if state == deleted => true,
-                        (Some(_), Some(refcount)) => refcount > 0,
-                        _ => false,
-                    })
+                    && matches!(
+                        row.state.and_then(|code| object_state(code).ok()),
+                        Some(ObjectState::Live | ObjectState::DeletePending | ObjectState::Deleted)
+                    ))
             });
             if let Some(first) = blockers.next() {
                 // Leaving Check at the first blocked page limits this event
@@ -1956,8 +1958,8 @@ pub fn generation_gc_page<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<P
                     })
                     .to_string(),
                 );
-                // Some object this generation released is not confirmed
-                // deleted yet; revisit the generation on a later walk.
+                // Active or unresolved support still needs this association;
+                // revisit the generation on a later walk.
                 rows.apply(&[continue_effect(
                     kind,
                     encode_cursor(&scan_after(device, rank))?,

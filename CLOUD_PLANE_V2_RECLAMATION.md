@@ -74,6 +74,19 @@ and SQL cutoff derives from it.
 - Any generation or entry under a restore pin is never retired.
 - Demotion runs on the task scheduler (§7.4), server clock, independent of
   publishes; quota-full is not a deadlock.
+- Generation GC (§4.2) removes a non-head generation only after every entry
+  is `Retired` or `Lost` and there are no pin rows at all, including expired
+  ones. Each support row must have `active_entries == 0` and an existing
+  object in `Live`, `DeletePending`, or `Deleted`, regardless of refcount or
+  remaining object grace. Missing, `Claimed`, and `ProtectedUnknown` objects
+  block GC; unknown objects retain their association for conservative reclaim
+  routing. Head, entry and pin eligibility is rechecked before `Deleting`,
+  which refuses new pins. Removing inactive membership changes neither object
+  refcount nor `unreferenced_since`, so object reclamation still checks all
+  remaining protections and waits its full grace. Waiting for the objects
+  here would strand old generations whenever later sharers release objects
+  into a new grace window. The unshared manifest starts its own grace when
+  generation deletion nominates it as `DeletePending`.
 - Two-phase on rows: `Retained → Quarantined(at)` decrements support per §4;
   after `grace_days`, objects with `refcount == 0` and
   `unreferenced_since + grace ≤ now` are CLAIMED into `DeletePending` with a

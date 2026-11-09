@@ -848,11 +848,241 @@ fn claimed_retired_object() -> (SqlRows<Sqlite>, PublishClaim, u64) {
     (rows, victim, now)
 }
 
+/// A retired generation with either a still-shared object or an object row
+/// reflecting a later sharer having released its last reference. In the latter
+/// case the entry grace has ended, but the object's grace has just started.
+fn retired_generation_with_recent_release(
+    shared_with_head: bool,
+) -> (SqlRows<Sqlite>, PublishClaim, PublishClaim, u64) {
+    let mut rows = account_rows();
+    let entry = [0xf1; 16];
+    let victim = chunk(0x70, 1, 40);
+    let manifest = publish(
+        &mut rows,
+        1,
+        None,
+        vec![(
+            entry,
+            PublicationDisposition::Captured,
+            vec![victim.clone()],
+        )],
+        T0,
+    );
+    publish(
+        &mut rows,
+        2,
+        Some(manifest.object_id),
+        vec![(
+            entry,
+            PublicationDisposition::Captured,
+            vec![if shared_with_head {
+                victim.clone()
+            } else {
+                chunk(0x70, 2, 40)
+            }],
+        )],
+        T0,
+    );
+    set_retention(&mut rows, 1, T0);
+    drive(&mut rows, T0);
+    let now = T0 + PAST_GRACE;
+    tasks::retirement_page(&mut rows, now).unwrap();
+    if !shared_with_head {
+        rows.apply(&[Effect::UpdateObjectUnreferencedSince {
+            id: victim.object_id,
+            at: Some(now),
+        }])
+        .unwrap();
+    }
+    assert_eq!(entry_state(&rows, 1, entry), EntryState::Retired);
+    assert_eq!(state_of(&rows, &victim), ObjectState::Live);
+    assert_eq!(
+        rows.object(&victim.object_id).unwrap().unwrap().refcount,
+        u64::from(shared_with_head)
+    );
+    (rows, victim, manifest, now)
+}
+
+fn finish_generation_gc_walk(rows: &mut SqlRows<Sqlite>, now: u64) {
+    for _ in 0..10 {
+        if tasks::generation_gc_page(rows, now).unwrap().complete {
+            return;
+        }
+    }
+    panic!("GC walk did not finish");
+}
+
+#[test]
+fn generation_gc_removes_retired_membership_without_shortening_object_grace() {
+    let (mut rows, victim, manifest, now) = retired_generation_with_recent_release(false);
+    let ids = IdSet::new(vec![victim.object_id]).unwrap();
+    tasks::generation_gc_page(&mut rows, now).unwrap(); // Scan
+    tasks::generation_gc_page(&mut rows, now).unwrap(); // Check
+    assert!(
+        matches!(
+            rows.generation(&DEVICE, 1).unwrap().unwrap().state,
+            GenerationState::Deleting(_)
+        ),
+        "inactive Live support inside object grace must not block generation GC"
+    );
+    finish_generation_gc_walk(&mut rows, now);
+    assert!(rows.generation(&DEVICE, 1).unwrap().is_none());
+    assert!(rows.support(&DEVICE, 1, &ids).unwrap().is_empty());
+    assert!(rows.closure_page(&DEVICE, 1, None).unwrap().rows.is_empty());
+    assert!(rows
+        .generation_entries(&DEVICE, 1, None)
+        .unwrap()
+        .rows
+        .is_empty());
+    assert!(rows
+        .entry_support(&DEVICE, 1, &[0xf1; 16], None)
+        .unwrap()
+        .rows
+        .is_empty());
+    let released = rows.object(&victim.object_id).unwrap().unwrap();
+    assert_eq!(released.state, ObjectState::Live);
+    assert_eq!(released.refcount, 0);
+    assert_eq!(released.unreferenced_since, Some(now));
+    let nominated = rows.object(&manifest.object_id).unwrap().unwrap();
+    assert_eq!(nominated.state, ObjectState::DeletePending);
+    assert_eq!(nominated.unreferenced_since, Some(now));
+    for object_id in [victim.object_id, manifest.object_id] {
+        assert!(matches!(
+            engram_core::cloud::reclamation::claim_delete(
+                &rows, object_id, now + RECLAMATION_GRACE_MS - 1
+            ),
+            Err(RowsError::Conflict(code)) if code == "delete_grace_not_elapsed"
+        ));
+    }
+    tasks::delete_claim_page(&mut rows, now + RECLAMATION_GRACE_MS - 1).unwrap();
+    assert!(rows.delete_claim(&victim.object_id).unwrap().is_none());
+    assert!(rows.delete_claim(&manifest.object_id).unwrap().is_none());
+    let due = now + RECLAMATION_GRACE_MS;
+    tasks::delete_claim_page(&mut rows, due).unwrap();
+    assert!(rows.delete_claim(&victim.object_id).unwrap().is_some());
+    assert!(rows.delete_claim(&manifest.object_id).unwrap().is_some());
+    execute_page(&mut rows, due);
+    assert_eq!(state_of(&rows, &victim), ObjectState::Deleted);
+    assert_eq!(state_of(&rows, &manifest), ObjectState::Deleted);
+    assert_eq!(
+        rows.generation(&DEVICE, 2).unwrap().unwrap().state,
+        GenerationState::Retained
+    );
+
+    for state in [ObjectState::DeletePending, ObjectState::Deleted] {
+        let (mut rows, victim, _, now) = retired_generation_with_recent_release(false);
+        rows.apply(&[Effect::UpdateObjectState {
+            id: victim.object_id,
+            state,
+        }])
+        .unwrap();
+        finish_generation_gc_walk(&mut rows, now);
+        assert!(rows.generation(&DEVICE, 1).unwrap().is_none());
+        assert_eq!(state_of(&rows, &victim), state);
+    }
+
+    // Even positive refcount cannot make unknown or unfinished support safe
+    // to unlink; a missing joined object must also fail closed.
+    for state in [
+        Some(ObjectState::ProtectedUnknown),
+        Some(ObjectState::Claimed),
+        None,
+    ] {
+        let (mut rows, victim, _, now) = retired_generation_with_recent_release(false);
+        if let Some(state) = state {
+            rows.apply(&[
+                Effect::UpdateObjectState {
+                    id: victim.object_id,
+                    state,
+                },
+                Effect::UpdateObjectRefcount {
+                    id: victim.object_id,
+                    delta: 1,
+                },
+            ])
+            .unwrap();
+        } else {
+            rows.counting()
+                .exec_direct(
+                    "DELETE FROM v2_objects WHERE object_id=?",
+                    &[SqlParam::Blob(victim.object_id.to_vec())],
+                )
+                .unwrap();
+        }
+        finish_generation_gc_walk(&mut rows, now);
+        assert_eq!(
+            rows.generation(&DEVICE, 1).unwrap().unwrap().state,
+            GenerationState::Retained,
+            "blocked object state: {state:?}"
+        );
+        assert_eq!(rows.support(&DEVICE, 1, &ids).unwrap().len(), 1);
+    }
+
+    for expires_at in [now, now + PAST_GRACE] {
+        let (mut rows, _, _, now) = retired_generation_with_recent_release(false);
+        rows.apply(&[Effect::InsertPin(PinRow {
+            pin_id: [0x77; 16],
+            device: DEVICE,
+            rank: 1,
+            created_at: T0,
+            expires_at,
+        })])
+        .unwrap();
+        finish_generation_gc_walk(&mut rows, now);
+        assert_eq!(
+            rows.generation(&DEVICE, 1).unwrap().unwrap().state,
+            GenerationState::Retained,
+            "even an expired pin row blocks GC"
+        );
+    }
+
+    let (mut rows, victim, _, now) = retired_generation_with_recent_release(false);
+    rows.apply(&[Effect::UpdateSupportActiveEntries {
+        dev: DEVICE,
+        rank: 1,
+        id: victim.object_id,
+        delta: 1,
+    }])
+    .unwrap();
+    finish_generation_gc_walk(&mut rows, now);
+    assert_eq!(
+        rows.generation(&DEVICE, 1).unwrap().unwrap().state,
+        GenerationState::Retained
+    );
+
+    // A newer Retained generation keeps its own support and object protection.
+    let (mut rows, victim, _, now) = retired_generation_with_recent_release(true);
+    let newer_support = rows.support(&DEVICE, 2, &ids).unwrap();
+    let newer_entries = rows
+        .entry_support(&DEVICE, 2, &[0xf1; 16], None)
+        .unwrap()
+        .rows;
+    finish_generation_gc_walk(&mut rows, now);
+    assert!(rows.generation(&DEVICE, 1).unwrap().is_none());
+    assert_eq!(rows.support(&DEVICE, 2, &ids).unwrap(), newer_support);
+    assert_eq!(
+        rows.entry_support(&DEVICE, 2, &[0xf1; 16], None)
+            .unwrap()
+            .rows,
+        newer_entries
+    );
+    assert!(rows.protective_reference(&victim.object_id).unwrap());
+    tasks::delete_claim_page(&mut rows, now + PAST_GRACE).unwrap();
+    assert!(rows.delete_claim(&victim.object_id).unwrap().is_none());
+    assert_eq!(state_of(&rows, &victim), ObjectState::Live);
+    assert_eq!(rows.object(&victim.object_id).unwrap().unwrap().refcount, 1);
+}
+
 #[test]
 fn generation_gc_logs_blocked_page_once_per_walk_and_not_ready_generation() {
     let (mut rows, victim, now) = claimed_retired_object();
-    let other = unreferenced_live_object(0x71, T0);
+    let mut other = unreferenced_live_object(0x71, T0);
+    other.state = ObjectState::Claimed;
     let mut effects = vec![
+        Effect::UpdateObjectState {
+            id: victim.object_id,
+            state: ObjectState::ProtectedUnknown,
+        },
         Effect::SetSessionClaimFate {
             id: victim.object_id,
             fate: SessionClaimFate::HeadNamed,
@@ -898,8 +1128,11 @@ fn generation_gc_logs_blocked_page_once_per_walk_and_not_ready_generation() {
         assert_eq!(event["blocking_support_rows_on_page"], 2);
         let first = &event["first_blocker"];
         assert_eq!(first["object_id"], "70017070707070707070707070707070");
-        assert_eq!(first["state"], "DeletePending");
-        assert_eq!(first["state_code"], 2);
+        assert_eq!(first["state"], "ProtectedUnknown");
+        assert_eq!(
+            first["state_code"],
+            object_state_code(ObjectState::ProtectedUnknown)
+        );
         assert_eq!(first["refcount"], 0);
         assert_eq!(first["active_entries"], 0);
         assert_eq!(first["unreferenced_since"], T0);
@@ -920,9 +1153,9 @@ fn generation_gc_logs_blocked_page_once_per_walk_and_not_ready_generation() {
             id: victim.object_id,
             state: ObjectState::Deleted,
         },
-        Effect::UpdateObjectRefcount {
+        Effect::UpdateObjectState {
             id: other.object_id,
-            delta: 1,
+            state: ObjectState::Live,
         },
     ])
     .unwrap();
