@@ -2091,9 +2091,9 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.34.0"
+version = "0.34.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3583246114ab2ab1000d9297bd990ac42a35a1f47121353e7ff9df713cfc3631"
+checksum = "cd0af7074ac8e70aee159aae8d2c26662cc98f0ad5450541e8083ec9c715f202"
 dependencies = [
  "serde",
  "serde_json",

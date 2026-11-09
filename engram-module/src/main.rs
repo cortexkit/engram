@@ -22325,6 +22325,9 @@ fn manifest(module_id: &str) -> ModuleManifest {
     // self_signals did one wave ago.
     ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
     .protocol_ver(PROTOCOL_VERSION)
+    // The person-facing name the apps show where engram holds a grant.
+    .display_name(Some("Backup".into()))
+    .expect("the static display name is valid")
     .provides(vec![ProviderRole::InternalService {
         service_id: agent_sync::SERVICE_ID.into(),
         transport: subc_protocol::manifest::InternalTransport::Bulk,
