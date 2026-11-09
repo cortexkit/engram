@@ -3476,6 +3476,7 @@ struct SessionProgressHealth {
     renewal_errors: std::collections::BTreeSet<[u8; 16]>,
     upload_errors: std::collections::BTreeSet<[u8; 16]>,
     skip_logged_at: std::collections::BTreeMap<[u8; 16], std::time::Instant>,
+    recovery_logged_at: std::collections::BTreeMap<[u8; 16], std::time::Instant>,
 }
 
 struct EngramState {
@@ -8980,6 +8981,26 @@ impl EngramState {
         }
     }
 
+    fn log_session_recovery_failure(&self, session_ref: [u8; 16], reason: &str) {
+        let mut progress = self
+            .session_progress_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        progress.renewal_errors.insert(session_ref);
+        let now = std::time::Instant::now();
+        if progress
+            .recovery_logged_at
+            .get(&session_ref)
+            .is_none_or(|last| now.duration_since(*last) >= std::time::Duration::from_secs(60))
+        {
+            progress.recovery_logged_at.insert(session_ref, now);
+            eprintln!(
+                "engram: session {} lease recovery failed: {reason}",
+                hex16(&session_ref)
+            );
+        }
+    }
+
     #[cfg(test)]
     fn drive_session_writer_once(
         &self,
@@ -10170,6 +10191,7 @@ impl EngramState {
         }
         let cache = session_door::read_cache(self, ks, session_ref)?;
         let mut expected_head = None;
+        let mut verified_last_seq = 0;
         let verified =
             match read_current_session_token_cached(target, ks, session_ref, Some(&cache)) {
                 // An empty session has no existing cloud token or records to verify.
@@ -10246,6 +10268,7 @@ impl EngramState {
                             },
                         )?;
                         expected_head = Some(identity);
+                        verified_last_seq = token.body.last_seq;
                         true
                     } else {
                         false
@@ -10346,6 +10369,26 @@ impl EngramState {
         };
         let mut driver = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
             .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+        let journal = read_fold_journal(store, session_ref)
+            .map_err(|error| ("claim_refresh_latch_clear_failed".into(), error))?;
+        let reset_failed_refresh = journal.refresh_failed && journal.history_unrepairable.is_none();
+        if reset_failed_refresh {
+            // A successor term fences old requests. Reconcile frozen plans
+            // before replacing upload bindings that those plans might name.
+            reconcile_pending_fold(store, target, ks, session_ref)
+                .map_err(|error| ("writer_fold_reconcile_failed".into(), error))?;
+            if store
+                .pending_writer_fold_plan(session_ref)
+                .map_err(store_error)?
+                .is_some()
+            {
+                return Err((
+                    "writer_fold_reconcile_failed".into(),
+                    "the pending publication is not fenced by a successor term".into(),
+                ));
+            }
+            reset_failed_refresh_tail_uploads(store, session_ref, verified_last_seq)?;
+        }
         // Import and attestation may take most of a lease's lifetime. Do not
         // open admission if that term expired while verification was running.
         if !driver
@@ -10357,27 +10400,25 @@ impl EngramState {
                 "the acquired lease lapsed during takeover verification".into(),
             ));
         }
-        let recovering_expired = store.lease_loss_cause(session_ref).map_err(store_error)?
-            == Some(engram_store::LeaseLossCause::Expired);
-        driver
-            .takeover_verified()
-            .map_err(|error| ("takeover_verify_failed".into(), format!("{error:?}")))?;
-        if recovering_expired {
-            // The fresh, verified term fences any old publication. End the
-            // claim-expiry wait even when there was no pending fold to discard.
-            // The writer still reconciles its frozen plan before any upload.
+        {
+            // Verification, not the remembered loss cause, authorizes a fresh
+            // start. Keep admission closed if saving the cleared latch fails;
+            // otherwise an Active row could stop renewing forever again.
             let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
             let mut journal = read_fold_journal(store, session_ref)
-                .map_err(|error| ("writer_fold_failed".into(), error))?;
-            if journal.refresh_failed && journal.history_unrepairable.is_none() {
+                .map_err(|error| ("claim_refresh_latch_clear_failed".into(), error))?;
+            if reset_failed_refresh {
                 journal.refresh_failed = false;
                 journal.expiries.clear();
                 write_fold_journal(store, session_ref, &journal)
-                    .map_err(|error| ("writer_fold_failed".into(), error))?;
+                    .map_err(|error| ("claim_refresh_latch_clear_failed".into(), error))?;
             }
-            if let Ok(mut progress) = self.session_progress_health.lock() {
-                progress.renewal_errors.remove(&session_ref);
-            }
+        }
+        driver
+            .takeover_verified()
+            .map_err(|error| ("takeover_verify_failed".into(), format!("{error:?}")))?;
+        if let Ok(mut progress) = self.session_progress_health.lock() {
+            progress.renewal_errors.remove(&session_ref);
         }
         Ok(())
     }
@@ -10523,7 +10564,13 @@ impl EngramState {
                 }
                 match session_door::VERIFY_LEASE_LANE.lock() {
                     Ok(guard) => Some(guard),
-                    Err(_) => return Outcome::RetrySetup,
+                    Err(error) => {
+                        self.log_session_recovery_failure(
+                            row.session_ref,
+                            &format!("acquire takeover lease lane: {error:?}"),
+                        );
+                        return Outcome::RetrySetup;
+                    }
                 }
             } else {
                 None
@@ -10534,8 +10581,17 @@ impl EngramState {
                 session_ref: row.session_ref,
                 holder: ks.device_pseudonym,
             };
-            if let Ok(mut driver) =
-                session::lease_driver::LeaseDriver::load(store, row.session_ref, transport)
+            let mut driver =
+                match session::lease_driver::LeaseDriver::load(store, row.session_ref, transport) {
+                    Ok(driver) => driver,
+                    Err(error) => {
+                        self.log_session_recovery_failure(
+                            row.session_ref,
+                            &format!("renewal driver: {error:?}"),
+                        );
+                        return Outcome::RetrySetup;
+                    }
+                };
             {
                 let now_unix_ms = session_wall_now_ms();
                 eprintln!(
@@ -10563,7 +10619,14 @@ impl EngramState {
                     };
                 eprintln!("session lease tick reply session={} at={} result={:?} state={:?} deadline={:?}", hex16(&row.session_ref), session_wall_now_ms(), renewal, driver.state().lease, driver.renewal_deadline_unix_ms());
                 if let Err(error) = renewal {
-                    self.log_session_renewal_skip(row.session_ref, &format!("{error:?}"));
+                    if row.state == engram_store::LeaseState::TakeoverVerify {
+                        self.log_session_recovery_failure(
+                            row.session_ref,
+                            &format!("acquire takeover: {error:?}"),
+                        );
+                    } else {
+                        self.log_session_renewal_skip(row.session_ref, &format!("{error:?}"));
+                    }
                     return Outcome::RetrySetup;
                 }
                 if let Ok(mut progress) = self.session_progress_health.lock() {
@@ -10591,8 +10654,6 @@ impl EngramState {
                 );
                 // Admission and the writer upload encrypted session records
                 // separately. Renewal never waits for those network uploads.
-            } else {
-                return Outcome::RetrySetup;
             }
         }
         Outcome::Renewed(renewal_deadline.saturating_duration_since(std::time::Instant::now()))
@@ -10670,19 +10731,28 @@ impl EngramState {
                 }
             };
             if let Err(error) = observe_failed_claim_lease_expiry(store, target, &ks, &row, now) {
-                self.log_session_renewal_skip(row.session_ref, &error);
+                self.log_session_recovery_failure(row.session_ref, &error);
                 continue;
             }
             row = match store.get_lease_state(row.session_ref) {
                 Ok(Some(row)) => row,
-                _ => continue,
+                Ok(None) => continue,
+                Err(error) => {
+                    self.log_session_recovery_failure(
+                        row.session_ref,
+                        &format!("lease state read: {error}"),
+                    );
+                    continue;
+                }
             };
             if row.state == engram_store::LeaseState::TakeoverVerify {
                 if row.acquire_id.is_some() {
                     continue;
                 }
-                let acquisition = (|| {
-                    let _lease = session_door::VERIFY_LEASE_LANE.lock().ok()?;
+                let acquisition = (|| -> Result<bool, String> {
+                    let _lease = session_door::VERIFY_LEASE_LANE
+                        .lock()
+                        .map_err(|error| format!("acquire takeover lease lane: {error:?}"))?;
                     let transport = session::lease_driver::CloudLeaseTransport {
                         target: target.clone(),
                         account_id: ks.account_id,
@@ -10691,15 +10761,18 @@ impl EngramState {
                     };
                     let mut driver =
                         session::lease_driver::LeaseDriver::load(store, row.session_ref, transport)
-                            .ok()?;
-                    if !driver.takeover_lease_is_live().ok()? {
+                            .map_err(|error| format!("acquire takeover driver: {error:?}"))?;
+                    if !driver
+                        .takeover_lease_is_live()
+                        .map_err(|error| format!("acquire takeover read: {error:?}"))?
+                    {
                         if recoveries >= 4
                             || scheduler
                                 .retry_after
                                 .get(&row.session_ref)
                                 .is_some_and(|deadline| now < *deadline)
                         {
-                            return None;
+                            return Ok(false);
                         }
                         recoveries += 1;
                         scheduler.recovery_cursor = Some(row.session_ref);
@@ -10708,22 +10781,39 @@ impl EngramState {
                             .insert(row.session_ref, now.saturating_add(30_000));
                         // Verification cannot renew a lapsed acquisition. Use a
                         // fresh id and term rather than replaying its old grant.
-                        driver.acquire_takeover(false).ok()?;
+                        driver
+                            .acquire_takeover(false)
+                            .map_err(|error| format!("acquire takeover: {error:?}"))?;
                     }
-                    Some(())
+                    Ok(true)
                 })();
-                if acquisition.is_none() {
-                    continue;
+                match acquisition {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(reason) => {
+                        self.log_session_recovery_failure(row.session_ref, &reason);
+                        continue;
+                    }
                 }
                 if let Err((code, detail)) =
                     self.complete_takeover_verify(target, &ks, row.session_ref)
                 {
-                    eprintln!("session verification failed: {code}: {detail}");
+                    self.log_session_recovery_failure(
+                        row.session_ref,
+                        &format!("verification: {code}: {detail}"),
+                    );
                     continue;
                 }
                 row = match store.get_lease_state(row.session_ref) {
                     Ok(Some(row)) => row,
-                    _ => continue,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        self.log_session_recovery_failure(
+                            row.session_ref,
+                            &format!("verified lease state read: {error}"),
+                        );
+                        continue;
+                    }
                 };
                 if store.session_wal_watermark(row.session_ref).unwrap_or(0)
                     <= store
@@ -10767,21 +10857,30 @@ impl EngramState {
                     session_ref: row.session_ref,
                     holder: ks.device_pseudonym,
                 };
-                if let Ok(mut driver) =
-                    session::lease_driver::LeaseDriver::load(store, row.session_ref, transport)
-                {
-                    let acquired = if row.state == engram_store::LeaseState::TakeoverVerify {
-                        true
-                    } else {
-                        driver.recover_expired().is_ok()
-                    };
-                    if acquired
-                        && self
-                            .complete_takeover_verify(target, &ks, row.session_ref)
-                            .is_ok()
+                let recovery = (|| -> Result<(), (String, String)> {
                     {
-                        let _ = store.put_lease_loss_cause(row.session_ref, None);
+                        let _lease = session_door::VERIFY_LEASE_LANE.lock().map_err(|error| {
+                            ("lease_driver_failed".into(), format!("{error:?}"))
+                        })?;
+                        let mut driver = session::lease_driver::LeaseDriver::load(
+                            store,
+                            row.session_ref,
+                            transport,
+                        )
+                        .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+                        if row.state != engram_store::LeaseState::TakeoverVerify {
+                            driver.recover_expired().map_err(|error| {
+                                ("lease_reacquire_failed".into(), format!("{error:?}"))
+                            })?;
+                        }
                     }
+                    self.complete_takeover_verify(target, &ks, row.session_ref)
+                })();
+                if let Err((code, detail)) = recovery {
+                    self.log_session_recovery_failure(
+                        row.session_ref,
+                        &format!("{code}: {detail}"),
+                    );
                 }
                 if let Ok(Some(refreshed)) = store.get_lease_state(row.session_ref) {
                     row = refreshed;
@@ -10795,7 +10894,14 @@ impl EngramState {
                 );
             }
             if reason.is_none() {
-                let _ = self.drive_session_writer(target, &ks, row.session_ref, false);
+                if let Err((code, detail)) =
+                    self.drive_session_writer(target, &ks, row.session_ref, false)
+                {
+                    self.log_session_recovery_failure(
+                        row.session_ref,
+                        &format!("writer: {code}: {detail}"),
+                    );
+                }
             }
         }
         let blocked = self.session_backup_blocked();
@@ -13498,6 +13604,66 @@ fn fold_plan_indexes(
         indexes.push((object.object_id, index));
     }
     Ok(indexes)
+}
+
+// Completed uploads are not proof that uncommitted objects survived stopped
+// claim renewal. After verifying a successor lease, rebuild those bindings
+// from retained WAL instead of renewing ids the cloud may have reclaimed.
+fn reset_failed_refresh_tail_uploads(
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+    confirmed: u64,
+) -> Result<(), (String, String)> {
+    if store
+        .writer_uploaded_through(session_ref)
+        .map_err(store_error)?
+        .is_some_and(|uploaded| uploaded > confirmed)
+    {
+        return Err((
+            "session_history_unrepairable".into(),
+            "confirmed session coverage regressed during claim recovery".into(),
+        ));
+    }
+    let tails = store
+        .completed_tail_uploads(session_ref)
+        .map_err(store_error)?;
+    let pending = store.pending_tail_claim(session_ref).map_err(store_error)?;
+    let source = session::writer::StoreWalSource::new(store, session_ref);
+    let mut next_claim = store
+        .writer_claim_seq(session_ref)
+        .map_err(store_error)?
+        .unwrap_or(0);
+    for claim in tails.iter().map(|tail| &tail.claim).chain(pending.iter()) {
+        if claim.last_seq > confirmed {
+            session::writer::WalSource::read_sealed(
+                &source,
+                claim.first_seq.max(confirmed.saturating_add(1)),
+                claim.last_seq,
+            )
+            .map_err(|error| {
+                (
+                    "session_history_unrepairable".into(),
+                    format!("uncommitted WAL input is missing during claim recovery: {error}"),
+                )
+            })?;
+        }
+        next_claim = next_claim.max(claim.claim_seq.saturating_add(1));
+    }
+    // Save the sequence first so a crash cannot recreate a reclaimed object id.
+    store
+        .put_writer_claim_seq(session_ref, next_claim)
+        .map_err(store_error)?;
+    for tail in tails {
+        store
+            .clear_completed_tail_upload(session_ref, tail.claim.object_id)
+            .map_err(store_error)?;
+    }
+    if pending.is_some() {
+        store
+            .clear_pending_tail_claim(session_ref)
+            .map_err(store_error)?;
+    }
+    Ok(())
 }
 
 fn observe_failed_claim_lease_expiry(
@@ -42357,6 +42523,305 @@ mod tests {
         assert_eq!(token.body.last_seq, 1);
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn session_failed_claim_refresh_latch_write_retries_before_activation_real_worker() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"claim-retry-0003";
+        let Some((_worker, path, state, target, _params)) = session_fix_worker(marker) else {
+            return;
+        };
+        let ks = state.enrollment().unwrap();
+        target.ensure_worker_token(&ks).unwrap();
+        let now = target.session_status(ks.account_id, marker).unwrap()["nowDoMs"]
+            .as_u64()
+            .unwrap();
+        let acquired = target.session_request(ks.account_id, &json!({"operation": "lease_acquire", "session_ref": marker,
+            "acquire_id": vec![9; 16], "holder": ks.device_pseudonym, "expires_at": now + 100, "force": false})).unwrap();
+        let store = state.store.as_ref().unwrap();
+        let mut row = store.get_lease_state(marker).unwrap().unwrap();
+        row.state = engram_store::LeaseState::Active;
+        row.classification_term = acquired["term"].as_u64();
+        row.pub_ok = engram_store::LeasePubOk::Ok;
+        row.acquire_id = None;
+        row.renewal_deadline_unix_ms = Some(1);
+        store.put_lease_state(&row).unwrap();
+        store
+            .append_session_record(marker, "events", None, 7, |offset| {
+                session::records::encode(&session::records::Record {
+                    stream: "events".into(),
+                    offset,
+                    bytes: b"pending".to_vec(),
+                })
+            })
+            .unwrap();
+        write_fold_journal(
+            store,
+            marker,
+            &FoldRecoveryJournal {
+                refresh_failed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let raw = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER refuse_latch_clear BEFORE UPDATE OF fold_recovery_journal ON writer_fold_state
+             WHEN json_extract(OLD.fold_recovery_journal, '$.refresh_failed') = 1
+              AND json_extract(NEW.fold_recovery_journal, '$.refresh_failed') = 0
+             BEGIN SELECT RAISE(ABORT, 'forced latch clear failure'); END;",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let mut scheduler = SessionWriterScheduler::default();
+        state.session_renewal_tick_with_target(&mut None, || Some(target.clone()));
+        state.session_writer_scheduler_tick(&target, &mut scheduler);
+        let retrying = store.get_lease_state(marker).unwrap().unwrap();
+        assert_eq!(
+            retrying.state,
+            engram_store::LeaseState::TakeoverVerify,
+            "failed latch persistence must not leave admission Active"
+        );
+        assert!(retrying.classification_term > row.classification_term);
+        assert!(read_fold_journal(store, marker).unwrap().refresh_failed);
+        assert_eq!(
+            store.writer_uploaded_through(marker).unwrap().unwrap_or(0),
+            0
+        );
+        state.session_renewal_tick_with_target(&mut None, || Some(target.clone()));
+        state.session_writer_scheduler_tick(&target, &mut scheduler);
+        raw.execute_batch("DROP TRIGGER refuse_latch_clear;")
+            .unwrap();
+        // A completed acquisition must remain recoverable even without loss metadata.
+        store.put_lease_loss_cause(marker, None).unwrap();
+        state.session_renewal_tick_with_target(&mut None, || Some(target.clone()));
+        state.session_writer_scheduler_tick(&target, &mut scheduler);
+        assert_eq!(
+            store.get_lease_state(marker).unwrap().unwrap().state,
+            engram_store::LeaseState::Active
+        );
+        assert!(!read_fold_journal(store, marker).unwrap().refresh_failed);
+        assert_eq!(store.writer_uploaded_through(marker).unwrap(), Some(1));
+        state.session_renewal_tick_with_target(&mut None, || Some(target.clone()));
+        assert!(!state
+            .session_progress_health
+            .lock()
+            .unwrap()
+            .renewal_errors
+            .contains(&marker));
+        drop(raw);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn session_failed_claim_refresh_reuploads_reclaimed_tail_real_worker() {
+        use session::writer::TailUploader;
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"claim-retry-0004";
+        let Some((mut worker, path, state, target, _params)) = session_fix_worker(marker) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, marker);
+        session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        for bytes in [b"confirmed".as_slice(), b"abandoned".as_slice()] {
+            store
+                .append_session_record(marker, "events", None, bytes.len() as u64, |offset| {
+                    session::records::encode(&session::records::Record {
+                        stream: "events".into(),
+                        offset,
+                        bytes: bytes.to_vec(),
+                    })
+                })
+                .unwrap();
+            if bytes == b"confirmed" {
+                state
+                    .drive_session_writer_once(&target, &ks, marker, true)
+                    .unwrap();
+            }
+        }
+        assert_eq!(store.writer_uploaded_through(marker).unwrap(), Some(1));
+        let old_id = [0x94; 16];
+        let claim_seq = target
+            .session_request(
+                ks.account_id,
+                &json!({
+                    "operation": "session_claim_watermark", "session_ref": marker,
+                    "account_generation": ks.account_generation,
+                }),
+            )
+            .unwrap()["claim_seq"]
+            .as_u64()
+            .unwrap()
+            + 1;
+        let bytes = store.read_session_wal(marker, 2, 2).unwrap();
+        let claim = engram_store::PendingTailClaimRow {
+            session_ref: marker,
+            claim_seq,
+            first_seq: 2,
+            last_seq: 2,
+            object_id: old_id,
+            wire_len: bytes.len() as u64,
+            wire_b3: *blake3::hash(&bytes).as_bytes(),
+            account_generation: u64::from(ks.account_generation),
+            key_epoch: u64::from(ks.write_key().unwrap().0),
+        };
+        let upload = session::writer::TailUpload {
+            object_id: old_id,
+            session_ref: marker,
+            claim_seq,
+            first_seq: 2,
+            last_seq: 2,
+            bytes,
+        };
+        let (key_epoch, bmk) = ks.write_key().unwrap();
+        let mut uploader = session::lease_driver::CloudTailUploader {
+            target: target.clone(),
+            account_id: ks.account_id,
+            account_generation: ks.account_generation,
+            keyset_id: ks.keyset_id,
+            key_epoch,
+            bmk,
+        };
+        let (wire_len, wire_b3) = uploader.wire_metadata(&upload).unwrap();
+        store.put_pending_tail_claim(&claim).unwrap();
+        uploader.put_tail(upload).unwrap();
+        store
+            .complete_tail_upload(&engram_store::CompletedTailUploadRow {
+                raw_len: claim.wire_len,
+                raw_b3: claim.wire_b3,
+                claim,
+                wire_len,
+                wire_b3,
+            })
+            .unwrap();
+        store.put_writer_claim_seq(marker, claim_seq).unwrap();
+        assert!(store.pending_writer_fold_plan(marker).unwrap().is_none());
+
+        // The published session token covers only the first record, so it does
+        // not protect this abandoned second tail. Exercise the real expiry sweep
+        // and the cloud's refusal to renew the reclaimed object's claim.
+        worker
+            .age_account_clock(ks.account_id, 20 * 60 * 1000)
+            .unwrap();
+        let mut client = worker.client_for_account(ks.account_id).unwrap();
+        client
+            .mint_worker_token(
+                ks.account_id,
+                &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+                ks.control_head,
+                ks.account_generation,
+            )
+            .unwrap();
+        let sql = format!(
+            "SELECT state FROM v2_objects WHERE object_id=x'{}'",
+            hex16(&old_id)
+        );
+        let mut reclaimed = false;
+        for _ in 0..32 {
+            let sweep = client
+                .post_v2(
+                    ks.account_id,
+                    "test-usage?quiet=1",
+                    &json!({"op":"account_alarm"}),
+                    engram_worker_harness::V2Credential::WorkerToken,
+                )
+                .unwrap();
+            assert_eq!(sweep.status, 200, "{}", sweep.text());
+            let rows = worker.account_rows(ks.account_id, &sql).unwrap();
+            if rows
+                .iter()
+                .any(|row| matches!(row[0].as_deref(), Some("2" | "4")))
+            {
+                reclaimed = true;
+                break;
+            }
+        }
+        assert!(reclaimed, "the abandoned tail was not reclaimed");
+        let error =
+            refresh_writer_claims(store, &target, &ks, marker, session_wall_now_ms()).unwrap_err();
+        assert!(
+            error.contains("retired_id") || error.contains("delete_pending_reuse"),
+            "{error}"
+        );
+        assert!(read_fold_journal(store, marker).unwrap().refresh_failed);
+        assert_eq!(
+            store.writer_uploaded_through(marker).unwrap(),
+            Some(1),
+            "a refused claim is not uploaded coverage"
+        );
+
+        let mut row = store.get_lease_state(marker).unwrap().unwrap();
+        target
+            .session_request(
+                ks.account_id,
+                &json!({"operation":"lease_release", "session_ref":marker,
+            "holder":ks.device_pseudonym, "term":row.classification_term.unwrap()}),
+            )
+            .unwrap();
+        row.renewal_deadline_unix_ms = Some(1);
+        store.put_lease_state(&row).unwrap();
+        let mut scheduler = SessionWriterScheduler::default();
+        state.session_renewal_tick_with_target(&mut None, || Some(target.clone()));
+        state.session_writer_scheduler_tick(&target, &mut scheduler);
+        let recovered = store.get_lease_state(marker).unwrap().unwrap();
+        assert_eq!(recovered.state, engram_store::LeaseState::Active);
+        assert!(recovered.classification_term > row.classification_term);
+        assert!(!read_fold_journal(store, marker).unwrap().refresh_failed);
+        assert_eq!(store.writer_uploaded_through(marker).unwrap(), Some(2));
+        assert!(store
+            .completed_tail_uploads(marker)
+            .unwrap()
+            .iter()
+            .all(|tail| tail.claim.object_id != old_id));
+        let (_, token) = read_current_session_token(&target, &ks, marker)
+            .unwrap()
+            .unwrap();
+        assert_eq!(token.body.last_seq, 2);
+        assert!(token.body.tails.iter().all(|tail| tail.object_id != old_id));
+        let mut records = Vec::new();
+        session::state::visit_records(&target, &ks, &token.body, None, |seq, record| {
+            records.push((seq, record.bytes));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            records,
+            vec![(1, b"confirmed".to_vec()), (2, b"abandoned".to_vec())]
+        );
+        state.session_renewal_tick_with_target(&mut None, || Some(target.clone()));
+        assert!(!read_fold_journal(store, marker).unwrap().refresh_failed);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn session_recovery_failures_are_rate_limited_per_session() {
+        let state = EngramState::default();
+        let first = [1; 16];
+        let second = [2; 16];
+        state.log_session_recovery_failure(first, "lease acquire refused");
+        let logged_at = state
+            .session_progress_health
+            .lock()
+            .unwrap()
+            .recovery_logged_at[&first];
+        state.log_session_recovery_failure(first, "verification failed");
+        state.log_session_recovery_failure(second, "latch clear failed");
+        let progress = state.session_progress_health.lock().unwrap();
+        assert_eq!(progress.recovery_logged_at.len(), 2);
+        assert_eq!(progress.recovery_logged_at[&first], logged_at);
+        assert!(progress.renewal_errors.contains(&first));
+        assert!(progress.renewal_errors.contains(&second));
     }
 
     #[test]
