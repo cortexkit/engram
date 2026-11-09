@@ -640,6 +640,7 @@ mod transport_tests {
             consecutive_stale_dedup_self_heals: Default::default(),
             session_lane: Default::default(),
             session_handoff_fence: Default::default(),
+            session_progress_health: Default::default(),
             agent_sync_chain: Default::default(),
             agent_records: Default::default(),
             agent_routes: Default::default(),

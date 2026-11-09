@@ -327,6 +327,32 @@ fn other_blockers_use_plain_words() {
 }
 
 #[test]
+fn session_backup_wait_degrades_health_with_a_plain_sentence() {
+    let state = EngramState::default();
+    let mut backup = backed_up(0);
+    backup.last_publish_unix = Some(session_wall_now_ms() / 1000);
+    backup.computed_at = Some(std::time::Instant::now());
+    backup.session_backup_blocked = true;
+    *state.health_cache.write().unwrap() = backup;
+    let (status, detail, _) = state.health_report();
+    assert_eq!(status, HealthStatus::Degraded);
+    assert_eq!(
+        detail,
+        "Session backup is waiting for lease recovery or upload."
+    );
+    state.health_cache.write().unwrap().session_backup_blocked = false;
+    assert_eq!(state.health_report().0, HealthStatus::Ok);
+
+    state.log_session_renewal_skip([1; 16], "temporary claim failure");
+    let logged = state.session_progress_health.lock().unwrap().skip_logged_at[&[1; 16]];
+    state.log_session_renewal_skip([1; 16], "claim refresh remains stopped");
+    let progress = state.session_progress_health.lock().unwrap();
+    assert_eq!(progress.skip_logged_at[&[1; 16]], logged);
+    drop(progress);
+    assert_eq!(state.health_report().0, HealthStatus::Degraded);
+}
+
+#[test]
 fn verify_failure_survives_a_later_skipped_check() {
     let mut backup = backed_up(0);
     let failed = engram_store::ScheduledVerifyRow {

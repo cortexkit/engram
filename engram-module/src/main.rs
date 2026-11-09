@@ -1484,6 +1484,7 @@ struct PublishFailure {
 struct HealthSnapshot {
     last_journal: Option<LastJournal>,
     session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
+    session_backup_blocked: bool,
     enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
     /// refresh. `enrolled` is then false only because no enrollment could be
@@ -1935,7 +1936,9 @@ fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
     if snapshot.catalog_write_failed {
         conditions.push("The backup catalog could not be written".into());
     }
-    if !snap.session_history_errors.is_empty() {
+    if snap.session_backup_blocked {
+        conditions.push("Session backup is waiting for lease recovery or upload".into());
+    } else if !snap.session_history_errors.is_empty() {
         conditions.push("Session backup is blocked".into());
     }
     if journal_size_warning(snap.last_journal.as_ref().and_then(|last| last.sizes)) {
@@ -3468,6 +3471,13 @@ struct RepoListingCache {
 /// allowing a retry if the missing pieces reappear.
 const REPO_LISTING_NULL_RETRY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+#[derive(Default)]
+struct SessionProgressHealth {
+    renewal_errors: std::collections::BTreeSet<[u8; 16]>,
+    upload_errors: std::collections::BTreeSet<[u8; 16]>,
+    skip_logged_at: std::collections::BTreeMap<[u8; 16], std::time::Instant>,
+}
+
 struct EngramState {
     operator: operator_confirm::Connection,
     /// The scheduler's most recent power and network-cost sample, reported by
@@ -3544,6 +3554,7 @@ struct EngramState {
     /// See `session_handoff_in_store` for how long a handoff can hold it.
     session_handoff_fence:
         std::sync::Mutex<std::collections::HashMap<[u8; 16], Arc<std::sync::Mutex<()>>>>,
+    session_progress_health: std::sync::Mutex<SessionProgressHealth>,
     agent_sync_chain: agent_sync::ChainCache,
     agent_records: agent_sync::LocalRecords,
     agent_routes: std::sync::Mutex<std::collections::HashMap<u16, agent_sync::Binding>>,
@@ -3590,6 +3601,7 @@ impl Default for EngramState {
             in_flight_ops: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_lane: Default::default(),
             session_handoff_fence: Default::default(),
+            session_progress_health: Default::default(),
             agent_sync_chain: Default::default(),
             agent_records: Default::default(),
             agent_routes: Default::default(),
@@ -4612,11 +4624,15 @@ impl EngramState {
     /// keystore, or config I/O. Degraded service is reported without asking
     /// the supervisor to restart a responsive module or interrupt an upload.
     fn health_report(&self) -> (HealthStatus, String, serde_json::Value) {
-        let snap = self
+        let mut snap = self
             .health_cache
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default();
+        if let Ok(progress) = self.session_progress_health.lock() {
+            snap.session_backup_blocked |=
+                !progress.renewal_errors.is_empty() || !progress.upload_errors.is_empty();
+        }
         let capture_failure_gate = self.capture_failure_gate_evaluation();
         // A refreshed snapshot below the failure ceiling proves the gate open:
         // the gate can only hold at the ceiling. That proof wins over the
@@ -4677,6 +4693,7 @@ impl EngramState {
             && !keystore_unreadable
             && !journal_large
             && snap.session_history_errors.is_empty()
+            && !snap.session_backup_blocked
             && snap.descriptor_rejections.is_empty()
             && !absent_sources_degrade_health(&snap.absent_sources)
             && snap.refused_exclusions.is_empty()
@@ -4719,6 +4736,7 @@ impl EngramState {
             "refusedTableExclusions": snap.refused_exclusions.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
             "repoBackupSkips": snap.repo_limit_skips.iter().map(repo_budget::skip_json).collect::<Vec<_>>(),
             "sessionHistoryErrors": snap.session_history_errors.iter().map(|(session, message)| json!({"sessionRef":hex16(session),"code":session_writer_stop_code(message),"message":message})).collect::<Vec<_>>(),
+            "sessionBackupBlocked": snap.session_backup_blocked,
             "capturesRunning": captures_running,
             "stagedUnpublished": snap.staged_unpublished,
             "captureHalted": capture_halted,
@@ -5187,6 +5205,7 @@ impl EngramState {
         let snapshot = HealthSnapshot {
             last_journal,
             session_history_errors: self.session_history_errors(),
+            session_backup_blocked: self.session_backup_blocked(),
             enrolled,
             keystore_error,
             staged: stats.staged,
@@ -8853,6 +8872,13 @@ impl EngramState {
                 return Err(self.persist_session_writer_stop(store, session_ref, message));
             }
         }
+        if let Ok(mut progress) = self.session_progress_health.lock() {
+            if result.is_err() {
+                progress.upload_errors.insert(session_ref);
+            } else {
+                progress.upload_errors.remove(&session_ref);
+            }
+        }
         result
     }
 
@@ -8908,6 +8934,50 @@ impl EngramState {
             }
         }
         errors
+    }
+
+    fn session_backup_blocked(&self) -> bool {
+        let Some(store) = self.store.as_ref() else {
+            return false;
+        };
+        let Ok(rows) = store.lease_states() else {
+            return true;
+        };
+        rows.iter().any(|row| {
+            read_fold_journal(store, row.session_ref).map_or(true, |journal| journal.refresh_failed)
+                || (store.session_wal_watermark(row.session_ref).unwrap_or(0)
+                    > store
+                        .writer_uploaded_through(row.session_ref)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0)
+                    && session::WriterDeferral::for_row(row).is_some())
+                || (matches!(
+                    row.state,
+                    engram_store::LeaseState::Active | engram_store::LeaseState::Uncertain
+                ) && row
+                    .renewal_deadline_unix_ms
+                    .is_some_and(|deadline| session_wall_now_ms() >= deadline))
+        })
+    }
+
+    fn log_session_renewal_skip(&self, session_ref: [u8; 16], reason: &str) {
+        let Ok(mut progress) = self.session_progress_health.lock() else {
+            return;
+        };
+        progress.renewal_errors.insert(session_ref);
+        let now = std::time::Instant::now();
+        if progress
+            .skip_logged_at
+            .get(&session_ref)
+            .is_none_or(|last| now.duration_since(*last) >= std::time::Duration::from_secs(60))
+        {
+            progress.skip_logged_at.insert(session_ref, now);
+            eprintln!(
+                "engram: session {} lease renewal skipped: {reason}",
+                hex16(&session_ref)
+            );
+        }
     }
 
     #[cfg(test)]
@@ -10287,9 +10357,28 @@ impl EngramState {
                 "the acquired lease lapsed during takeover verification".into(),
             ));
         }
+        let recovering_expired = store.lease_loss_cause(session_ref).map_err(store_error)?
+            == Some(engram_store::LeaseLossCause::Expired);
         driver
             .takeover_verified()
             .map_err(|error| ("takeover_verify_failed".into(), format!("{error:?}")))?;
+        if recovering_expired {
+            // The fresh, verified term fences any old publication. End the
+            // claim-expiry wait even when there was no pending fold to discard.
+            // The writer still reconciles its frozen plan before any upload.
+            let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
+            let mut journal = read_fold_journal(store, session_ref)
+                .map_err(|error| ("writer_fold_failed".into(), error))?;
+            if journal.refresh_failed && journal.history_unrepairable.is_none() {
+                journal.refresh_failed = false;
+                journal.expiries.clear();
+                write_fold_journal(store, session_ref, &journal)
+                    .map_err(|error| ("writer_fold_failed".into(), error))?;
+            }
+            if let Ok(mut progress) = self.session_progress_health.lock() {
+                progress.renewal_errors.remove(&session_ref);
+            }
+        }
         Ok(())
     }
 
@@ -10380,6 +10469,19 @@ impl EngramState {
                     "session lease renewal target unavailable at {}: {error:?}",
                     session_wall_now_ms()
                 );
+                for row in &rows {
+                    if matches!(
+                        row.state,
+                        engram_store::LeaseState::Active
+                            | engram_store::LeaseState::Uncertain
+                            | engram_store::LeaseState::TakeoverVerify
+                    ) {
+                        self.log_session_renewal_skip(
+                            row.session_ref,
+                            &format!("renewal target unavailable: {error:?}"),
+                        );
+                    }
+                }
                 if matches!(error, cloud::CloudError::Rejected(_, _)) {
                     *refused_identity = Some(identity);
                     return Outcome::Refused;
@@ -10399,14 +10501,16 @@ impl EngramState {
             )
         }) {
             if self.session_history_errors().contains_key(&row.session_ref) {
+                self.log_session_renewal_skip(row.session_ref, "session history is unrepairable");
                 continue;
             }
             // Keep uploaded records claimed until the server confirms their
             // transfer to session roots. A fold uploading its new objects owns
             // their renewal; the timer must not race that fold's first claim.
-            if refresh_writer_claims(store, target, &ks, row.session_ref, session_wall_now_ms())
-                .is_err()
+            if let Err(reason) =
+                refresh_writer_claims(store, target, &ks, row.session_ref, session_wall_now_ms())
             {
+                self.log_session_renewal_skip(row.session_ref, &reason);
                 continue;
             }
             let _verification_lease = if row.state == engram_store::LeaseState::TakeoverVerify {
@@ -10458,8 +10562,12 @@ impl EngramState {
                         _ => unreachable!("scheduler filter admits only renewable lease states"),
                     };
                 eprintln!("session lease tick reply session={} at={} result={:?} state={:?} deadline={:?}", hex16(&row.session_ref), session_wall_now_ms(), renewal, driver.state().lease, driver.renewal_deadline_unix_ms());
-                if renewal.is_err() {
+                if let Err(error) = renewal {
+                    self.log_session_renewal_skip(row.session_ref, &format!("{error:?}"));
                     return Outcome::RetrySetup;
+                }
+                if let Ok(mut progress) = self.session_progress_health.lock() {
+                    progress.renewal_errors.remove(&row.session_ref);
                 }
                 // The server's absolute clock may differ from this machine's.
                 // Subtract its own reported times, then schedule monotonically.
@@ -10560,6 +10668,14 @@ impl EngramState {
                     lane.clear_poison();
                     error.into_inner()
                 }
+            };
+            if let Err(error) = observe_failed_claim_lease_expiry(store, target, &ks, &row, now) {
+                self.log_session_renewal_skip(row.session_ref, &error);
+                continue;
+            }
+            row = match store.get_lease_state(row.session_ref) {
+                Ok(Some(row)) => row,
+                _ => continue,
             };
             if row.state == engram_store::LeaseState::TakeoverVerify {
                 if row.acquire_id.is_some() {
@@ -10681,6 +10797,10 @@ impl EngramState {
             if reason.is_none() {
                 let _ = self.drive_session_writer(target, &ks, row.session_ref, false);
             }
+        }
+        let blocked = self.session_backup_blocked();
+        if let Ok(mut cache) = self.health_cache.write() {
+            cache.session_backup_blocked = blocked;
         }
     }
 
@@ -13378,6 +13498,60 @@ fn fold_plan_indexes(
         indexes.push((object.object_id, index));
     }
     Ok(indexes)
+}
+
+fn observe_failed_claim_lease_expiry(
+    store: &engram_store::EngramStore,
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    row: &engram_store::LeaseRow,
+    now: u64,
+) -> Result<(), String> {
+    use session::lease_driver::LeaseTransport;
+    if !matches!(
+        row.state,
+        engram_store::LeaseState::Active
+            | engram_store::LeaseState::Uncertain
+            | engram_store::LeaseState::TakeoverVerify
+    ) || row
+        .renewal_deadline_unix_ms
+        .is_none_or(|deadline| now < deadline)
+    {
+        return Ok(());
+    }
+    let _lease = session_door::VERIFY_LEASE_LANE
+        .lock()
+        .map_err(|e| e.to_string())?;
+    {
+        let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
+        let journal = read_fold_journal(store, row.session_ref)?;
+        if !journal.refresh_failed || journal.history_unrepairable.is_some() {
+            return Ok(());
+        }
+    }
+    // The persisted deadline only triggers a check: server time, not this
+    // machine's wall clock, proves expiry. Recording loss compares the saved
+    // term, state and deadline so a concurrent renewal or acquisition wins.
+    let mut transport = session::lease_driver::CloudLeaseTransport {
+        target: target.clone(),
+        account_id: ks.account_id,
+        session_ref: row.session_ref,
+        holder: ks.device_pseudonym,
+    };
+    let read = transport
+        .signed_read(row.session_ref)
+        .map_err(|error| format!("claim refresh recovery lease read: {error:?}"))?;
+    if !read.unexpired || read.holder != ks.device_pseudonym {
+        store
+            .record_cut_lease_loss(
+                row,
+                read.term,
+                read.token_hash,
+                read.unexpired && read.holder != ks.device_pseudonym,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn refresh_writer_claims(
@@ -20413,6 +20587,7 @@ where
         in_flight_ops: Default::default(),
         session_lane: Default::default(),
         session_handoff_fence: Default::default(),
+        session_progress_health: Default::default(),
         agent_sync_chain: Default::default(),
         agent_records: Default::default(),
         agent_routes: Default::default(),
@@ -36012,6 +36187,7 @@ mod tests {
                 in_flight_ops: Default::default(),
                 session_lane: Default::default(),
                 session_handoff_fence: Default::default(),
+                session_progress_health: Default::default(),
                 agent_sync_chain: Default::default(),
                 agent_records: Default::default(),
                 agent_routes: Default::default(),
@@ -41953,6 +42129,229 @@ mod tests {
                 6
             );
         }
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn session_failed_claim_refresh_recovers_pending_fold_real_worker() {
+        use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"claim-retry-0001";
+        let Some((_worker, path, state, target, _params)) = session_fix_worker(marker) else {
+            return;
+        };
+        let ks = state.enrollment().unwrap();
+        target.ensure_worker_token(&ks).unwrap();
+        let now = target.session_status(ks.account_id, marker).unwrap()["nowDoMs"]
+            .as_u64()
+            .unwrap();
+        let acquired = target.session_request(ks.account_id, &json!({"operation": "lease_acquire", "session_ref": marker,
+            "acquire_id": vec![9; 16], "holder": ks.device_pseudonym, "expires_at": now + 3_000, "force": false})).unwrap();
+        let store = state.store.as_ref().unwrap();
+        let mut row = store.get_lease_state(marker).unwrap().unwrap();
+        row.state = engram_store::LeaseState::Active;
+        row.classification_term = acquired["term"].as_u64();
+        row.pub_ok = engram_store::LeasePubOk::Ok;
+        row.acquire_id = None;
+        row.renewal_deadline_unix_ms = Some(session_wall_now_ms() + 3_000);
+        store.put_lease_state(&row).unwrap();
+        store
+            .append_session_record(marker, "events", None, 7, |offset| {
+                session::records::encode(&session::records::Record {
+                    stream: "events".into(),
+                    offset,
+                    bytes: b"pending".to_vec(),
+                })
+            })
+            .unwrap();
+        let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
+        let mut failing = target.clone();
+        failing.base_url = proxy.url();
+        // Upload the tail, then accept the fold's ordered claims but fail its PUTs.
+        let mut puts = 0;
+        proxy.set_fault(Some(Box::new(move |request| {
+            if request.method != "PUT" {
+                return None;
+            }
+            puts += 1;
+            (puts > 1).then_some(ProxyFault::InternalError)
+        })));
+        let interrupted = state.drive_session_writer_once(&failing, &ks, marker, true);
+        assert!(interrupted.is_err());
+        assert!(
+            store.pending_writer_fold_plan(marker).unwrap().is_some(),
+            "{:?}",
+            interrupted.as_ref().err()
+        );
+        assert!(!read_fold_journal(store, marker)
+            .unwrap()
+            .expiries
+            .is_empty());
+        proxy.set_fault(Some(Box::new(|request| {
+            request
+                .json_body
+                .as_ref()
+                .is_some_and(|body| body["operation"] == "session_claim_batch")
+                .then_some(ProxyFault::InternalError)
+        })));
+        assert!(refresh_writer_claims(
+            store,
+            &failing,
+            &ks,
+            marker,
+            session_wall_now_ms() + 301_000
+        )
+        .is_err());
+        assert!(read_fold_journal(store, marker).unwrap().refresh_failed);
+        state.drive_session_scheduler_tick(
+            store,
+            store.lease_states().unwrap(),
+            &failing,
+            &mut None,
+        );
+        assert_eq!(
+            store
+                .get_lease_state(marker)
+                .unwrap()
+                .unwrap()
+                .classification_term,
+            row.classification_term
+        );
+        assert!(!proxy.take_requests().iter().any(|request| {
+            request
+                .json_body
+                .as_ref()
+                .is_some_and(|body| body["operation"] == "lease_renew")
+        }));
+        std::thread::sleep(std::time::Duration::from_millis(3_100));
+        proxy.take_requests();
+        let mut scheduler = SessionWriterScheduler::default();
+        proxy.set_fault(Some(Box::new(|request| {
+            request
+                .json_body
+                .as_ref()
+                .is_some_and(|body| {
+                    body["operation"] == "lease_read" || body["operation"] == "session_claim_batch"
+                })
+                .then_some(ProxyFault::InternalError)
+        })));
+        assert_eq!(
+            target.session_status(ks.account_id, marker).unwrap()["unexpired"],
+            false
+        );
+        state.session_writer_scheduler_tick(&failing, &mut scheduler);
+        assert_eq!(
+            store.get_lease_state(marker).unwrap().unwrap().state,
+            engram_store::LeaseState::Active
+        );
+        assert!(
+            refresh_writer_claims(store, &failing, &ks, marker, session_wall_now_ms()).is_err()
+        );
+        assert_eq!(
+            store.writer_uploaded_through(marker).unwrap().unwrap_or(0),
+            0
+        );
+        assert!(
+            !proxy
+                .take_requests()
+                .iter()
+                .any(|request| request.method == "PUT"),
+            "failed claims must not permit an object upload after lease expiry"
+        );
+        proxy.set_fault(None);
+        scheduler.retry_after.clear();
+        state.session_writer_scheduler_tick(&target, &mut scheduler);
+        let recovered = store.get_lease_state(marker).unwrap().unwrap();
+        assert_eq!(recovered.state, engram_store::LeaseState::Active);
+        assert!(recovered.classification_term > row.classification_term);
+        assert_eq!(store.writer_uploaded_through(marker).unwrap(), Some(1));
+        assert!(!read_fold_journal(store, marker).unwrap().refresh_failed);
+        let (_, token) = read_current_session_token(&target, &ks, marker)
+            .unwrap()
+            .unwrap();
+        assert_eq!(token.body.last_seq, 1);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn session_failed_claim_refresh_recovers_existing_empty_journal_real_worker() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"claim-retry-0002";
+        let Some((_worker, path, state, target, _params)) = session_fix_worker(marker) else {
+            return;
+        };
+        let ks = state.enrollment().unwrap();
+        target.ensure_worker_token(&ks).unwrap();
+        let now = target.session_status(ks.account_id, marker).unwrap()["nowDoMs"]
+            .as_u64()
+            .unwrap();
+        let acquired = target.session_request(ks.account_id, &json!({"operation": "lease_acquire", "session_ref": marker,
+            "acquire_id": vec![9; 16], "holder": ks.device_pseudonym, "expires_at": now + 1_000, "force": false})).unwrap();
+        let store = state.store.as_ref().unwrap();
+        let mut row = store.get_lease_state(marker).unwrap().unwrap();
+        row.state = engram_store::LeaseState::Active;
+        row.classification_term = acquired["term"].as_u64();
+        row.pub_ok = engram_store::LeasePubOk::Ok;
+        row.acquire_id = None;
+        row.renewal_deadline_unix_ms = Some(1);
+        store.put_lease_state(&row).unwrap();
+        store
+            .append_session_record(marker, "events", None, 7, |offset| {
+                session::records::encode(&session::records::Record {
+                    stream: "events".into(),
+                    offset,
+                    bytes: b"pending".to_vec(),
+                })
+            })
+            .unwrap();
+        // A failed-refresh journal can persist without any pending publication.
+        write_fold_journal(
+            store,
+            marker,
+            &FoldRecoveryJournal {
+                refresh_failed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        state.refresh_health_cache();
+        assert!(state.health_cache.read().unwrap().session_backup_blocked);
+        assert_eq!(state.health_report().0, HealthStatus::Degraded);
+        // A stale local deadline cannot override a grant still live on the server.
+        state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+        assert_eq!(
+            store
+                .get_lease_state(marker)
+                .unwrap()
+                .unwrap()
+                .classification_term,
+            row.classification_term
+        );
+        assert!(read_fold_journal(store, marker).unwrap().refresh_failed);
+        assert_eq!(
+            store.writer_uploaded_through(marker).unwrap().unwrap_or(0),
+            0
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+        let recovered = store.get_lease_state(marker).unwrap().unwrap();
+        assert_eq!(recovered.state, engram_store::LeaseState::Active);
+        assert!(recovered.classification_term > row.classification_term);
+        assert_eq!(store.writer_uploaded_through(marker).unwrap(), Some(1));
+        assert!(!read_fold_journal(store, marker).unwrap().refresh_failed);
+        assert!(!state.health_cache.read().unwrap().session_backup_blocked);
+        let (_, token) = read_current_session_token(&target, &ks, marker)
+            .unwrap()
+            .unwrap();
+        assert_eq!(token.body.last_seq, 1);
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
