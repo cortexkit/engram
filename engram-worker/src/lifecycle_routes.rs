@@ -361,7 +361,7 @@ fn act_effects(
     let current_generation = registers.account_generation;
     let refuse = |code: &str| Err(RowsError::Conflict(code.into()));
     let integers: Vec<u64> = match act {
-        // BackupWipe is applied by the clean-start wipe; until that exists, refuse it.
+        // BackupWipe will clear backup and session data while keeping the account, roster and agent data. The Worker cannot do that yet, so it refuses the act.
         LifecycleAct::BackupWipe => return refuse("control_record_invalid"),
         LifecycleAct::QuotaLower { quota_bytes } => vec![*quota_bytes],
         LifecycleAct::RetentionPolicySet {
@@ -376,7 +376,7 @@ fn act_effects(
         crate::bounded_sql_integer(value).map_err(|code| RowsError::InvalidInput(code.into()))?;
     }
     match act {
-        // BackupWipe is applied by the clean-start wipe; until that exists, refuse it.
+        // BackupWipe will clear backup and session data while keeping the account, roster and agent data. The Worker cannot do that yet, so it refuses the act.
         LifecycleAct::BackupWipe => refuse("control_record_invalid"),
         LifecycleAct::PurgeRequest => {
             registers.purging = true;

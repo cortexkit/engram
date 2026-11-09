@@ -2507,7 +2507,7 @@ fn destructive_lifecycle_acts_need_a_device_signature(
             &format!("{label}: the record is the new head"),
         )?;
         match on_chain {
-            // BackupWipe is applied by the clean-start wipe; until that exists, refuse it.
+            // BackupWipe will clear backup and session data while keeping the account, roster and agent data. The Worker cannot do that yet, so it refuses the act.
             LifecycleAct::BackupWipe => return Err("control_record_invalid".into()),
             LifecycleAct::RetentionPolicySet {
                 keep_generations,
