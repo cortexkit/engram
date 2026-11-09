@@ -121,6 +121,17 @@ pub(crate) async fn invocation<T>(
         counters.route.get(), counters.reads.get(), counters.writes.get(),
         counters.stmts.get(), counters.kv_ops.get(), counters.kv_list_entries.get(),
     );
+    log_line(&line);
+    result
+}
+
+pub(crate) fn log_line(line: &str) {
+    #[cfg(test)]
+    TEST_LOGS.with(|logs| {
+        if let Some(logs) = logs.borrow_mut().as_mut() {
+            logs.push(line.to_owned());
+        }
+    });
     #[cfg(target_arch = "wasm32")]
     {
         // Call the console through a fallible bridge: a logging failure must
@@ -133,13 +144,31 @@ pub(crate) async fn invocation<T>(
             let console = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("console"))?;
             let log = js_sys::Reflect::get(&console, &JsValue::from_str("log"))?
                 .dyn_into::<js_sys::Function>()?;
-            log.call1(&console, &JsValue::from_str(&line))?;
+            log.call1(&console, &JsValue::from_str(line))?;
             Ok(())
         })();
     }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = line;
-    result
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LOGS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn capture_logs<T>(work: impl FnOnce() -> T) -> (T, Vec<String>) {
+    struct RestoreLogs(Option<Vec<String>>);
+    impl Drop for RestoreLogs {
+        fn drop(&mut self) {
+            TEST_LOGS.with(|logs| *logs.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = RestoreLogs(TEST_LOGS.with(|logs| logs.replace(Some(Vec::new()))));
+    let result = work();
+    let lines = TEST_LOGS.with(|logs| logs.take().unwrap_or_default());
+    (result, lines)
 }
 
 pub(crate) fn fetch_route(path: &str) -> &'static str {
@@ -295,6 +324,17 @@ mod tests {
     };
     use std::sync::Arc;
     use std::task::Poll;
+
+    #[test]
+    fn log_capture_restores_outer_sink() {
+        let (_, outer) = capture_logs(|| {
+            log_line("outer before");
+            let (_, inner) = capture_logs(|| log_line("inner"));
+            assert_eq!(inner, ["inner"]);
+            log_line("outer after");
+        });
+        assert_eq!(outer, ["outer before", "outer after"]);
+    }
 
     struct CursorBackend;
 

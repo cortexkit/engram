@@ -848,6 +848,99 @@ fn claimed_retired_object() -> (SqlRows<Sqlite>, PublishClaim, u64) {
     (rows, victim, now)
 }
 
+#[test]
+fn generation_gc_logs_blocked_page_once_per_walk_and_not_ready_generation() {
+    let (mut rows, victim, now) = claimed_retired_object();
+    let other = unreferenced_live_object(0x71, T0);
+    let mut effects = vec![
+        Effect::SetSessionClaimFate {
+            id: victim.object_id,
+            fate: SessionClaimFate::HeadNamed,
+        },
+        Effect::InsertObject(other.clone()),
+        Effect::InsertSupport(SupportRow {
+            device: DEVICE,
+            rank: 1,
+            object_id: other.object_id,
+            active_entries: 0,
+        }),
+    ];
+    // A whole ready page must be traversed before the two blockers. The
+    // generation's continuation spans alarms, not just one function call.
+    for n in 0..256_u64 {
+        let mut object = unreferenced_live_object(0, T0);
+        object.object_id[8..].copy_from_slice(&n.to_be_bytes());
+        object.state = ObjectState::Deleted;
+        effects.push(Effect::InsertSupport(SupportRow {
+            device: DEVICE,
+            rank: 1,
+            object_id: object.object_id,
+            active_entries: 0,
+        }));
+        effects.push(Effect::InsertObject(object));
+    }
+    rows.apply(&effects).unwrap();
+
+    for _ in 0..2 {
+        let (_, lines) = crate::do_rows::capture_logs(|| {
+            for _ in 0..10 {
+                if tasks::generation_gc_page(&mut rows, now).unwrap().complete {
+                    return;
+                }
+            }
+            panic!("GC walk did not finish");
+        });
+        assert_eq!(lines.len(), 1, "one event per generation per walk");
+        let event: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(event["engram_generation_gc_blocked"], 1);
+        assert_eq!(event["device"], "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1");
+        assert_eq!(event["rank"], 1);
+        assert_eq!(event["blocking_support_rows_on_page"], 2);
+        let first = &event["first_blocker"];
+        assert_eq!(first["object_id"], "70017070707070707070707070707070");
+        assert_eq!(first["state"], "DeletePending");
+        assert_eq!(first["state_code"], 2);
+        assert_eq!(first["refcount"], 0);
+        assert_eq!(first["active_entries"], 0);
+        assert_eq!(first["unreferenced_since"], T0);
+        assert_eq!(first["claim_fate"], "HeadNamed");
+        assert_eq!(first["claim_fate_code"], 1);
+        assert_eq!(
+            first["object_type"],
+            engram_core::envelope::ObjectType::Chunk as u8
+        );
+        assert_eq!(
+            rows.generation(&DEVICE, 1).unwrap().unwrap().state,
+            GenerationState::Retained
+        );
+    }
+
+    rows.apply(&[
+        Effect::UpdateObjectState {
+            id: victim.object_id,
+            state: ObjectState::Deleted,
+        },
+        Effect::UpdateObjectRefcount {
+            id: other.object_id,
+            delta: 1,
+        },
+    ])
+    .unwrap();
+    let (_, lines) = crate::do_rows::capture_logs(|| {
+        for _ in 0..10 {
+            tasks::generation_gc_page(&mut rows, now).unwrap();
+            if matches!(
+                rows.generation(&DEVICE, 1).unwrap().unwrap().state,
+                GenerationState::Deleting(_)
+            ) {
+                return;
+            }
+        }
+        panic!("ready generation did not enter Deleting");
+    });
+    assert!(lines.is_empty(), "ready generations must not log a blocker");
+}
+
 fn payload_key(object: &PublishClaim) -> String {
     tasks::payload_key(ACCOUNT, &object.object_id)
 }
