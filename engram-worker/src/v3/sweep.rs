@@ -22,7 +22,7 @@ const DAY: u64 = 24 * HOUR;
 // UTC 11:00 is outside the overnight capture window.
 const START_HOUR: u64 = 11 * HOUR;
 const STEPS: usize = 30;
-const MAX_BATCHES: u32 = 20;
+pub(crate) const MAX_BATCHES: u32 = 20;
 // Low kinds are IdSets; the high kinds are SqlStore's chunked record payloads.
 // Every collected kind must have its referencing table represented below.
 const OWNER_TABLES: &[(u8, &str)] = &[
@@ -109,7 +109,10 @@ fn blob(b: impl AsRef<[u8]>) -> SqlParam {
     SqlParam::Blob(b.as_ref().to_vec())
 }
 fn exec<B: SqlBackend>(rows: &SqlRows<B>, sql: &str, args: &[SqlParam]) -> R<()> {
-    rows.counting().exec_direct(sql, args).map_err(error)?;
+    let before = super::store::read_count(rows);
+    let written = rows.counting().exec_direct(sql, args).map_err(error)?;
+    super::store::note_write(rows, sql, written);
+    super::store::note_reads(rows, sql, before);
     Ok(())
 }
 fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(
@@ -117,10 +120,14 @@ fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(
     sql: &str,
     args: &[SqlParam],
 ) -> R<Vec<T>> {
-    rows.counting()
+    let before = super::store::read_count(rows);
+    let result = rows
+        .counting()
         .query_typed::<T>(sql, args)
         .map(|v| v.into_iter().map(|r| r.into_inner()).collect())
-        .map_err(error)
+        .map_err(error);
+    super::store::note_reads(rows, sql, before);
+    result
 }
 fn task<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<Task>> {
     Ok(query(
@@ -568,7 +575,19 @@ pub(crate) async fn run_phase<B: SqlBackend + 'static>(
     account: &EngramAccountDo,
     now: u64,
 ) -> Result<Response> {
-    run(rows, account, now, Some(phase)).await
+    let mut response = run(rows, account, now, Some(phase)).await?;
+    if matches!(phase, SweepPhase::Mark) {
+        let count = SqlStore::new(rows)
+            .map_err(|e| worker::Error::RustError(e.code().into()))?
+            .mark()
+            .map_err(|e| worker::Error::RustError(e.code().into()))?
+            .map(|m| m.ids.len())
+            .unwrap_or(0);
+        response
+            .headers_mut()
+            .set("x-engram-mark-count", &count.to_string())?;
+    }
+    Ok(response)
 }
 
 async fn run<B: SqlBackend + 'static>(
@@ -709,11 +728,17 @@ async fn scan_step<B: SqlBackend + 'static>(
             list = list.start_after(p.cursor.clone());
         }
         let page = list.execute().await.map_err(error)?;
+        // One list call is one Class A operation, however many keys the page holds.
+        rows.counting()
+            .counters()
+            .add_usage(crate::metering::MeterDelta {
+                r2_class_a_ops: 1,
+                ..Default::default()
+            });
         if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
             return Ok(());
         }
         let mut objects = Vec::new();
-        let mut listed = p.listed;
         let mut cursor = p.cursor.clone();
         for object in page.objects() {
             let key = object.key();
@@ -724,11 +749,6 @@ async fn scan_step<B: SqlBackend + 'static>(
                     wire_len: object.size(),
                     uploaded_at: object.uploaded().as_millis(),
                 });
-                if !store.uncharged(id).map_err(core)? {
-                    listed = listed
-                        .checked_add(object.size())
-                        .ok_or_else(|| error("set_corrupt"))?;
-                }
             } else {
                 worker::console_error!("engram_sweep_foreign_key {key}");
             }
@@ -739,7 +759,22 @@ async fn scan_step<B: SqlBackend + 'static>(
         if page.truncated() && cursor <= p.cursor {
             return Err(error("R2 listing cursor did not advance"));
         }
-        let merged = decide::scan_merge(&store, &objects).map_err(core)?;
+        // Listing awaits are over. No write or await splits this classification
+        // and merge, so all keys share one uncharged-directory endpoint and
+        // one bounded page cache from the transaction's consistent snapshot.
+        let (listed, merged) = store
+            .transaction(|| {
+                let mut listed = p.listed;
+                for object in &objects {
+                    if !store.uncharged(object.id)? {
+                        listed = listed
+                            .checked_add(object.wire_len)
+                            .ok_or(Refusal::SetCorrupt)?;
+                    }
+                }
+                Ok((listed, decide::scan_merge(&store, &objects)?))
+            })
+            .map_err(core)?;
         if !merged.retry_delete.is_empty() {
             worker::console_error!("engram_sweep_delete_retry {}", merged.retry_delete.len());
             bucket
@@ -752,6 +787,12 @@ async fn scan_step<B: SqlBackend + 'static>(
                 )
                 .await
                 .map_err(error)?;
+            rows.counting()
+                .counters()
+                .add_usage(crate::metering::MeterDelta {
+                    r2_class_a_ops: 1,
+                    ..Default::default()
+                });
             #[cfg(feature = "test-hooks")]
             super::hooks::after_await(account, super::hooks::CrashPoint::R2Delete)
                 .map_err(error)?;
@@ -1028,6 +1069,12 @@ async fn delete_step<B: SqlBackend + 'static>(
             .execute()
             .await
             .map_err(error)?;
+        rows.counting()
+            .counters()
+            .add_usage(crate::metering::MeterDelta {
+                r2_class_a_ops: 1,
+                ..Default::default()
+            });
         #[cfg(feature = "test-hooks")]
         super::hooks::after_await(account, super::hooks::CrashPoint::IntentPut).map_err(error)?;
         if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
@@ -1069,6 +1116,12 @@ async fn delete_step<B: SqlBackend + 'static>(
         )
         .await
         .map_err(error)?;
+    rows.counting()
+        .counters()
+        .add_usage(crate::metering::MeterDelta {
+            r2_class_a_ops: 1,
+            ..Default::default()
+        });
     #[cfg(feature = "test-hooks")]
     account.v3_hooks.borrow_mut().sweep_delete_ack();
     #[cfg(feature = "test-hooks")]
@@ -1139,6 +1192,8 @@ enum Fixture {
     },
     Candidates {
         count: u32,
+        #[serde(default = "candidate_bytes")]
+        bytes: u64,
     },
     Deleted {
         id: Id,
@@ -1165,6 +1220,48 @@ enum Fixture {
     Generations {
         count: u32,
     },
+    /// Clear the billed-write trace after this request's own statements.
+    TraceClear,
+    /// Return the billed-write trace accumulated since the last clear.
+    Trace,
+    /// Summed request and R2 counters in the open usage hour.
+    Usage,
+    /// Row counts of the tables a publish touches, for attributing untraced chunk writes.
+    Counts,
+    SetPages {
+        device: String,
+        rank: u64,
+    },
+    SeedRetained {
+        device: String,
+        rank: u64,
+        start: u32,
+        count: u32,
+    },
+    UploadReceipts {
+        pub_id: String,
+        batch_seq: u64,
+    },
+    RetainedBatches {
+        count: u32,
+    },
+    InflightDeletions {
+        start: u32,
+        batches: u32,
+        members: u32,
+    },
+}
+
+#[cfg(feature = "test-hooks")]
+fn seed_id(n: u32) -> Id {
+    let mut id = [0; 16];
+    id[12..].copy_from_slice(&n.to_be_bytes());
+    id
+}
+
+#[cfg(feature = "test-hooks")]
+fn candidate_bytes() -> u64 {
+    1
 }
 
 #[cfg(feature = "test-hooks")]
@@ -1208,10 +1305,10 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                     bucket.put(format!("{prefix}{}",crate::hex(&id)),vec![0;7]).execute().await.map_err(error)?;
                 }
             }
-            Fixture::Candidates{count}=>{
+            Fixture::Candidates{count,bytes}=>{
                 let effects=(0..count).map(|i|{
                     let mut id=[0;16];id[12..].copy_from_slice(&i.to_be_bytes());
-                    Effect::Candidate(Candidate{object:Object{id,wire_len:1,uploaded_at:0},first_seen:0,uncharged:false,abandoned:true})
+                    Effect::Candidate(Candidate{object:Object{id,wire_len:bytes,uploaded_at:0},first_seen:0,uncharged:false,abandoned:true})
                 }).collect::<Vec<_>>();
                 store.apply(&effects).map_err(core)?;
                 exec(rows,"UPDATE v2_registers SET claimed_bytes=?,claimed_objects=?,abandoned_kept_bytes=?,abandoned_kept_objects=? WHERE id=1",&[integer(u64::from(count))?,integer(u64::from(count))?,integer(u64::from(count))?,integer(u64::from(count))?])?;
@@ -1293,6 +1390,83 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                     _=>return Err(error("unknown fixture contributor")),
                 };
                 store.apply(&effects).map_err(core)?;
+            }
+            Fixture::TraceClear => super::store::clear_writes(),
+            Fixture::Trace => return Ok(super::store::take_writes()),
+            Fixture::Usage => {
+                #[derive(Deserialize)]
+                struct Row {
+                    do_requests: i64,
+                    worker_requests: i64,
+                    r2_class_a_ops: i64,
+                    r2_class_b_ops: i64,
+                }
+                let row = query::<_, Row>(rows, "SELECT COALESCE(SUM(do_requests),0) AS do_requests, COALESCE(SUM(worker_requests),0) AS worker_requests, COALESCE(SUM(r2_class_a_ops),0) AS r2_class_a_ops, COALESCE(SUM(r2_class_b_ops),0) AS r2_class_b_ops FROM v2_usage_open", &[]).ok().unwrap_or_default();
+                let row = row.first();
+                return Ok(serde_json::json!({
+                    "do_requests": row.map(|r| r.do_requests).unwrap_or(0),
+                    "worker_requests": row.map(|r| r.worker_requests).unwrap_or(0),
+                    "r2_class_a_ops": row.map(|r| r.r2_class_a_ops).unwrap_or(0),
+                    "r2_class_b_ops": row.map(|r| r.r2_class_b_ops).unwrap_or(0),
+                }));
+            }
+            Fixture::Counts => {
+                return Ok(serde_json::json!(query::<_, serde_json::Value>(rows, "SELECT 'chunks' AS t, COUNT(*) AS n FROM v3_set_chunks UNION ALL SELECT 'reservations', COUNT(*) FROM v3_reservations UNION ALL SELECT 'batches', COUNT(*) FROM v3_claim_batches UNION ALL SELECT 'open_batches', COUNT(*) FROM v3_open_batches UNION ALL SELECT 'staging', COUNT(*) FROM v3_staging UNION ALL SELECT 'generations', COUNT(*) FROM v3_generations UNION ALL SELECT 'tasks', COUNT(*) FROM v2_tasks", &[])?));
+            }
+            Fixture::SetPages { device, rank } => {
+                let device = crate::decode_hex::<16>(&device).ok_or_else(|| error("invalid device"))?;
+                let owner = OwnerKey::generation(device, rank, 0);
+                let mut record = owner; record.kind |= 128;
+                let owners = query::<_,serde_json::Value>(rows, "SELECT SUM(length(bytes)) AS bytes, COUNT(*) AS pages FROM v3_set_chunks WHERE owner_key IN (?,?) GROUP BY owner_key", &[blob(owner.encode()),blob(record.encode())])?;
+                return Ok(serde_json::json!({"chunk_bytes":super::store::BLOB_CHUNK,"owners":owners}));
+            }
+            Fixture::SeedRetained { device, rank, start, count } => {
+                let device = crate::decode_hex::<16>(&device).ok_or_else(|| error("invalid device"))?;
+                if count == 0 || start.checked_add(count).is_none() {
+                    return Err(error("invalid seed"));
+                }
+                let manifest = seed_id(start);
+                let full = (start..start + count).map(seed_id).collect();
+                store.apply(&[Effect::Generation(Generation {
+                    key: GenerationKey { device, rank },
+                    state: GenerationState::Retained,
+                    manifest,
+                    full,
+                    generation_section: vec![manifest],
+                    sections: Default::default(),
+                    floors: Default::default(),
+                })]).map_err(core)?;
+            }
+            Fixture::UploadReceipts { pub_id, batch_seq } => {
+                let pub_id = crate::decode_hex::<16>(&pub_id).ok_or_else(|| error("invalid pub_id"))?;
+                let (batch_id, receipts) = super::publish::upload_receipts(rows, account, pub_id, batch_seq).map_err(core)?;
+                return Ok(serde_json::json!({"batch_id": batch_id, "receipts": receipts}));
+            }
+            Fixture::RetainedBatches { count } => {
+                for i in 0..count {
+                    let mut owner = [0xAB; 16];
+                    owner[12..].copy_from_slice(&i.to_be_bytes());
+                    let state = if i % 2 == 0 { 1 } else { 3 };
+                    exec(rows, "INSERT INTO v3_claim_batches(domain,owner,seq_key,batch_id,device,named_seq,expires_at,state,claims,states,bytes) VALUES(0,?,?,?,x'00',0,1,?,x'',x'',0)", &[blob(owner), blob(owner), blob(owner), SqlParam::Integer(state)])?;
+                }
+            }
+            Fixture::InflightDeletions { start, batches, members } => {
+                if batches > MAX_BATCHES || members > 1000 { return Err(error("invalid deletion fixture")); }
+                for batch in 0..batches {
+                    let batch_id = seed_id(start + batch * members);
+                    store.apply(&[Effect::Deletion(Deletion {
+                        batch_id,
+                        members: (0..members).map(|n| Candidate {
+                            object: Object { id: seed_id(start + batch * members + n), wire_len: 64, uploaded_at: 1 },
+                            first_seen: 1,
+                            uncharged: false,
+                            abandoned: false,
+                        }).collect(),
+                        state: DeleteState::IntentWritten,
+                        decremented: false,
+                        deleted_at: None,
+                    })]).map_err(core)?;
+                }
             }
         }
         Ok(serde_json::json!({"ok":true}))

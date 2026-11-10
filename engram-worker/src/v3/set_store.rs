@@ -22,10 +22,21 @@ pub(super) fn storage_error<T>(_: T) -> Refusal {
 
 impl<'a, B: SqlBackend> SetStore<'a, B> {
     pub fn new(rows: &'a SqlRows<B>) -> Result<Self> {
-        rows.counting()
-            .exec_direct(SCHEMA, &[])
+        let store = Self { rows };
+        store.exec(SCHEMA, &[])?;
+        Ok(store)
+    }
+
+    fn exec(&self, sql: &str, params: &[SqlParam]) -> Result<()> {
+        let before = super::store::read_count(self.rows);
+        let written = self
+            .rows
+            .counting()
+            .exec_direct(sql, params)
             .map_err(storage_error)?;
-        Ok(Self { rows })
+        super::store::note_write(self.rows, sql, written);
+        super::store::note_reads(self.rows, sql, before);
+        Ok(())
     }
 
     pub(super) fn prepared(rows: &'a SqlRows<B>) -> Self {
@@ -48,38 +59,38 @@ impl<'a, B: SqlBackend> SetStore<'a, B> {
                     params.push(if bounds { SqlParam::Blob(bytes[60..76].to_vec()) } else { SqlParam::Null });
                     params.push(SqlParam::Blob(bytes.clone()));
                 }
-                self.rows.counting().exec_direct(
+                self.exec(
                     &format!("INSERT INTO v3_set_chunks(owner_key,chunk,first_id,last_id,bytes) VALUES {}", vec!["(?,?,?,?,?)"; chunks.len()].join(",")),
                     &params,
-                ).map_err(storage_error)?;
+                )?;
             }
             Ok(())
         }).map_err(storage_error)?
     }
 
     pub fn get_chunk(&self, owner: OwnerKey, chunk: u32) -> Result<Option<Vec<u8>>> {
+        let sql = "SELECT bytes FROM v3_set_chunks WHERE owner_key=? AND chunk=?";
+        let before = super::store::read_count(self.rows);
         let mut rows = self
             .rows
             .counting()
             .query_typed::<ChunkRow>(
-                "SELECT bytes FROM v3_set_chunks WHERE owner_key=? AND chunk=?",
+                sql,
                 &[
                     SqlParam::Blob(owner.encode().to_vec()),
                     SqlParam::Integer(i64::from(chunk)),
                 ],
             )
             .map_err(storage_error)?;
+        super::store::note_reads(self.rows, sql, before);
         Ok(rows.pop().map(|row| row.into_inner().bytes))
     }
 
     pub fn delete_set(&self, owner: OwnerKey) -> Result<()> {
-        self.rows
-            .counting()
-            .exec_direct(
-                "DELETE FROM v3_set_chunks WHERE owner_key=?",
-                &[SqlParam::Blob(owner.encode().to_vec())],
-            )
-            .map_err(storage_error)?;
+        self.exec(
+            "DELETE FROM v3_set_chunks WHERE owner_key=?",
+            &[SqlParam::Blob(owner.encode().to_vec())],
+        )?;
         Ok(())
     }
 }

@@ -74,9 +74,7 @@ fn batch_effect(s: &impl Store, put: Vec<Batch>, remove: Vec<BatchKey>) -> Resul
     Ok(Effect::Batches { put, remove, open })
 }
 fn active_deletion(s: &impl Store, id: Id) -> Result<bool> {
-    Ok(s.deletions()?
-        .iter()
-        .any(|d| d.state != DeleteState::Deleted && d.members.iter().any(|m| m.object.id == id)))
+    s.active_deletion(id)
 }
 pub fn device_fence(s: &impl Store, w: Writer, now: u64) -> Result<()> {
     let l = s.lease(w.device)?.ok_or(Refusal::DeviceLeaseNotActive)?;
@@ -322,8 +320,10 @@ fn uploaded(
     p: &UploadProof,
     receipts: Receipts<'_>,
     now: u64,
-) -> Result<(Batch, usize)> {
-    let b = s.batch(p.key)?.ok_or(Refusal::AdditionWithoutClaim)?;
+) -> Result<(std::sync::Arc<Batch>, usize)> {
+    let b = s
+        .batch_snapshot(p.key)?
+        .ok_or(Refusal::AdditionWithoutClaim)?;
     if b.expires_at <= now {
         return Err(Refusal::ClaimExpired);
     }
@@ -351,12 +351,13 @@ fn uploaded(
 }
 fn name(
     batches: &mut BTreeMap<BatchKey, Batch>,
-    mut b: Batch,
+    b: std::sync::Arc<Batch>,
     pos: usize,
     seq: u64,
     r: &mut Registers,
 ) -> Result<()> {
     let row = batches.entry(b.key).or_insert_with(|| {
+        let mut b = (*b).clone();
         b.named_seq = seq;
         b
     });
@@ -628,7 +629,7 @@ fn session_upload(
     p: &UploadProof,
     receipts: Receipts<'_>,
     now: u64,
-) -> Result<(Batch, usize)> {
+) -> Result<(std::sync::Arc<Batch>, usize)> {
     if p.key.domain != Domain::Session || p.key.owner != session {
         return Err(Refusal::AdditionWithoutClaim);
     }

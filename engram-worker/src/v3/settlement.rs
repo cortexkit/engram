@@ -31,10 +31,11 @@ fn number(n: u64) -> rows_sql::R<SqlParam> {
     Ok(SqlParam::Integer(i64::try_from(n).map_err(storage)?))
 }
 fn exec<B: SqlBackend>(rows: &SqlRows<B>, sql: &str, params: &[SqlParam]) -> rows_sql::R<()> {
-    rows.counting()
-        .exec_direct(sql, params)
-        .map(|_| ())
-        .map_err(storage)
+    let before = super::store::read_count(rows);
+    let written = rows.counting().exec_direct(sql, params).map_err(storage)?;
+    super::store::note_write(rows, sql, written);
+    super::store::note_reads(rows, sql, before);
+    Ok(())
 }
 
 /// Must share the transaction that expires the reservation or refuses its
@@ -46,12 +47,12 @@ pub fn expire<B: SqlBackend>(
 ) -> std::result::Result<(), Refusal> {
     store.transaction(|| {
         store.apply(&decide::expire_reservation(store, pub_id)?)?;
-        rows.counting()
-            .exec_direct(
-                "DELETE FROM v3_staging WHERE pub_id=?",
-                &[SqlParam::Blob(pub_id.to_vec())],
-            )
-            .map_err(|_| Refusal::SetCorrupt)?;
+        exec(
+            rows,
+            "DELETE FROM v3_staging WHERE pub_id=?",
+            &[SqlParam::Blob(pub_id.to_vec())],
+        )
+        .map_err(|_| Refusal::SetCorrupt)?;
         Ok(())
     })
 }
@@ -164,6 +165,13 @@ pub(crate) async fn alarm<B: SqlBackend + 'static>(
             let object = bucket
                 .head(crate::objects::object_key(&account_id, &claim.object_id))
                 .await?;
+            // One HEAD is one Class B read. Absent and present objects both paid it.
+            rows.counting()
+                .counters()
+                .add_usage(crate::metering::MeterDelta {
+                    r2_class_b_ops: 1,
+                    ..Default::default()
+                });
             #[cfg(feature = "test-hooks")]
             super::hooks::after_await(account, super::hooks::CrashPoint::ResolutionHead)?;
             heads += 1;

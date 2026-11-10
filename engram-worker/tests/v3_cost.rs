@@ -1,0 +1,1408 @@
+//! Measures SQL rows, requests and R2 operations in local workerd. Write caps
+//! name the rows observed in the baseline. Unspecified counters are report-only;
+//! background read bounds additionally catch SQL repeated per stored object.
+#![cfg(not(target_arch = "wasm32"))]
+
+use ed25519_dalek::SigningKey;
+use engram_core::{
+    client_ops::PublishClaim,
+    cloud::token::{AncestryHeader, TokenHeaderBody},
+    cloud::v3::{
+        claim::{ClaimHeader, CLAIM_HEADER},
+        idset,
+        publication::{self, Counts, Declaration, Entry, Page, Upload},
+        publish_wire::{Begin, Envelope, Reply, Request, Source},
+        session::Hex,
+        session::{Header, SessionRequest, SetUpdate, Uploaded},
+        session_wire,
+    },
+    control::{self, RecordBody},
+    envelope::{self, Encoding, ObjectContext, ObjectType},
+};
+use engram_worker_harness::{
+    local_http_client, runtime_or_skip, V2Credential, WorkerClient, WorkerHarness,
+};
+use reqwest::blocking::{Client, Response};
+use serde_json::{json, Value};
+use std::io::{self, Write};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const WIRE: u64 = 64;
+
+struct Acct {
+    client: WorkerClient,
+    http: Client,
+    base: String,
+    id: [u8; 16],
+    device: [u8; 16],
+    head: [u8; 32],
+    key: SigningKey,
+}
+
+struct Cell {
+    rows_read: u64,
+    rows_written: u64,
+    read_present: bool,
+    write_present: bool,
+    do_requests: i64,
+    worker_requests: i64,
+    class_a: i64,
+    class_b: i64,
+    trace: Value,
+    body: String,
+}
+
+impl Cell {
+    fn gate(
+        &self,
+        name: &str,
+        writes: u64,
+        do_requests: Option<i64>,
+        worker_requests: Option<i64>,
+        class_a: Option<i64>,
+        class_b: Option<i64>,
+    ) {
+        assert!(
+            self.rows_written <= writes,
+            "{name}: W={} > {writes}",
+            self.rows_written
+        );
+        if let Some(cap) = do_requests {
+            assert_eq!(self.do_requests, cap, "{name}: expected request counter");
+        }
+        if let Some(cap) = worker_requests {
+            assert_eq!(
+                self.worker_requests, cap,
+                "{name}: expected edge request counter"
+            );
+        }
+        if let Some(cap) = class_a {
+            assert_eq!(
+                self.class_a, cap,
+                "{name}: expected actual R2 Class A calls"
+            );
+        }
+        if let Some(cap) = class_b {
+            assert_eq!(
+                self.class_b, cap,
+                "{name}: expected actual R2 Class B calls"
+            );
+        }
+        assert!(
+            self.do_requests >= 0
+                && self.worker_requests >= 0
+                && self.class_a >= 0
+                && self.class_b >= 0,
+            "{name}: counter subtraction must not hide an operation"
+        );
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn id_at(n: u32) -> [u8; 16] {
+    let mut id = [0; 16];
+    id[12..].copy_from_slice(&n.to_be_bytes());
+    id
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn decode_hex<const N: usize>(text: &str) -> [u8; N] {
+    let bytes = (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect::<Vec<_>>();
+    bytes.try_into().expect("hex width")
+}
+
+fn say(line: impl AsRef<str>) {
+    eprintln!("{}", line.as_ref());
+    let _ = io::stderr().flush();
+}
+
+fn open(harness: &WorkerHarness, id: [u8; 16], secret: [u8; 32]) -> Acct {
+    let key = SigningKey::from_bytes(&secret);
+    let device = engram_core::cloud::sync::device_pseudonym(&key.verifying_key().to_bytes());
+    let record = control::sign_record(
+        [0; 32],
+        0,
+        &key,
+        RecordBody::Genesis {
+            account_id: id,
+            keyset_id: [0x21; 16],
+            device_pseudonym: device,
+            recovery_authority_pubkey: SigningKey::from_bytes(&[0x22; 32])
+                .verifying_key()
+                .to_bytes(),
+            bmk_commitment: [0x23; 32],
+            wrapper_locator: [0x24; 32],
+            ts: 1,
+        },
+    );
+    let head = control::record_hash(&record);
+    let mut client = harness.client_for_account(id).unwrap();
+    let created = client
+        .post_v2_with_timeout(
+            id,
+            "lifecycle",
+            &json!({
+                "operation": "genesis_create",
+                "account_generation": 0,
+                "quota_bytes": 1_000_000_000u64,
+                "control_head": head,
+                "control_record": control::record_to_bytes(&record),
+                "device": device
+            }),
+            V2Credential::AccountJwt,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert_eq!(created.status, 200, "{}", created.text());
+    client.mint_worker_token(id, &key, head, 0).unwrap();
+    let acct = Acct {
+        http: local_http_client()
+            .timeout(Duration::from_secs(180))
+            .build()
+            .unwrap(),
+        base: harness.base_url(),
+        client,
+        id,
+        device,
+        head,
+        key,
+    };
+    let paused = acct.post_json(
+        "test-v3",
+        &json!({"operation":"manual_alarms", "paused":true}),
+    );
+    assert_eq!(paused.status(), 200, "{}", paused.text().unwrap());
+    acct
+}
+
+impl Acct {
+    fn hook(&self, command: Value) -> Response {
+        self.post_json("test-v3", &command)
+    }
+    fn run(&self, task: &str) -> Response {
+        self.hook(json!({"operation":"run_alarm", "task":task}))
+    }
+    fn phase(&self, phase: &str) -> Response {
+        self.hook(json!({"operation":"run_sweep_phase", "phase":phase}))
+    }
+    fn offset(&self, ms: u64) {
+        let response = self.hook(json!({"operation":"clock_offset", "offset_ms":ms}));
+        assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    }
+    fn token(&self) -> &str {
+        self.client.worker_token().unwrap()
+    }
+    fn url(&self, route: &str) -> String {
+        format!("{}/a/{}/{}", self.base, hex_of(&self.id), route)
+    }
+    fn post_json(&self, route: &str, body: &Value) -> Response {
+        self.http
+            .post(self.url(route))
+            .bearer_auth(self.token())
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(body).unwrap())
+            .send()
+            .unwrap_or_else(|error| panic!("{route}: {error}"))
+    }
+    fn publish(&self, request: Request) -> Response {
+        self.post_json(
+            "publish",
+            &serde_json::to_value(Envelope {
+                control_head: Hex(self.head),
+                request,
+            })
+            .unwrap(),
+        )
+    }
+    fn fixture(&self, data: Value) -> Value {
+        let response = self.post_json(
+            "test-v3",
+            &json!({"operation": "sweep_fixture", "data": data}),
+        );
+        let status = response.status();
+        let text = response.text().unwrap();
+        assert_eq!(status, 200, "{text}");
+        serde_json::from_str(&text).unwrap_or(Value::Null)
+    }
+    fn page(&self, bytes: Vec<u8>) -> Response {
+        self.http
+            .post(self.url("publish"))
+            .bearer_auth(self.token())
+            .header("content-type", "application/octet-stream")
+            .header("x-engram-operation", "v3.commit_page")
+            .body(bytes)
+            .send()
+            .unwrap()
+    }
+}
+
+fn total(name: &str, cells: &[Cell]) -> Cell {
+    let cell = Cell {
+        rows_read: cells.iter().map(|c| c.rows_read).sum(),
+        rows_written: cells.iter().map(|c| c.rows_written).sum(),
+        read_present: true,
+        write_present: true,
+        do_requests: cells.iter().map(|c| c.do_requests).sum(),
+        worker_requests: cells.iter().map(|c| c.worker_requests).sum(),
+        class_a: cells.iter().map(|c| c.class_a).sum(),
+        class_b: cells.iter().map(|c| c.class_b).sum(),
+        trace: Value::Null,
+        body: String::new(),
+    };
+    say(format!(
+        "COST_TOTAL {name} W={} R={} Dq={} Wq={} A={} B={}",
+        cell.rows_written,
+        cell.rows_read,
+        cell.do_requests,
+        cell.worker_requests,
+        cell.class_a,
+        cell.class_b
+    ));
+    cell
+}
+
+fn header_u64(response: &Response, name: &str) -> Option<u64> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+}
+
+fn usage(acct: &Acct) -> (i64, i64, i64, i64) {
+    let value = acct.fixture(json!({"action": "usage"}));
+    (
+        value["do_requests"].as_i64().unwrap_or(0),
+        value["worker_requests"].as_i64().unwrap_or(0),
+        value["r2_class_a_ops"].as_i64().unwrap_or(0),
+        value["r2_class_b_ops"].as_i64().unwrap_or(0),
+    )
+}
+
+fn measure(acct: &Acct, name: &str, call: impl FnOnce() -> Response) -> Cell {
+    let before = usage(acct);
+    acct.fixture(json!({"action": "trace_clear"}));
+    let response = call();
+    let status = response.status();
+    let read_present = header_u64(&response, "x-engram-rows-read").is_some();
+    let write_present = header_u64(&response, "x-engram-rows-written").is_some();
+    let rows_read = header_u64(&response, "x-engram-rows-read").unwrap_or(0);
+    let rows_written = header_u64(&response, "x-engram-rows-written").unwrap_or(0);
+    let trace_id = header_u64(&response, "x-engram-v3-trace-id");
+    let attempted = response
+        .headers()
+        .get("x-engram-test-r2-put")
+        .and_then(|value| value.to_str().ok())
+        == Some("attempted");
+    let body = response.text().unwrap_or_default();
+    if status != 200 {
+        panic!("{name}: HTTP {status}: {body}");
+    }
+    let all = acct.fixture(json!({"action": "trace"}));
+    let writes = all["writes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|hit| hit["request"].as_u64() == trace_id)
+        .cloned()
+        .collect::<Vec<_>>();
+    let reads = trace_id
+        .and_then(|id| {
+            all["reads_by_statement_calls_rows"]
+                .get(id.to_string())
+                .cloned()
+        })
+        .unwrap_or_else(|| json!({}));
+    let trace = json!({"writes": writes, "reads_by_statement_calls_rows": reads});
+    assert_eq!(
+        trace["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["written"].as_u64().unwrap())
+            .sum::<u64>(),
+        rows_written,
+        "{name}: every route row write must be attributed to this request"
+    );
+    if name.ends_with("commit") {
+        let reads = trace["reads_by_statement_calls_rows"]
+            .as_object()
+            .expect("SQL read trace");
+        let scans: u64 = reads
+            .iter()
+            .filter(|(sql, _)| sql.starts_with("SELECT") && sql.contains("v3_deletion_batches"))
+            .map(|(_, value)| value[0].as_u64().unwrap())
+            .sum();
+        assert!(scans <= 3, "{name}: {scans} deletion scans; at most one per core decision, independent of closure members");
+    }
+    let after = usage(acct);
+    let cell = Cell {
+        rows_read,
+        rows_written,
+        read_present,
+        write_present,
+        // usage before, then trace-clear, the operation, trace-take, and usage
+        // after. The three probes are not part of the operation.
+        do_requests: after.0 - before.0 - 3,
+        worker_requests: after.1 - before.1 - 3 + i64::from(attempted),
+        class_a: after.2 - before.2 + i64::from(attempted),
+        class_b: after.3 - before.3,
+        trace,
+        body,
+    };
+    say(format!(
+        "COST_CELL {name} W={} R={} Dq={} Wq={} A={} B={} headers={}/{} trace={}",
+        cell.rows_written,
+        cell.rows_read,
+        cell.do_requests,
+        cell.worker_requests,
+        cell.class_a,
+        cell.class_b,
+        cell.write_present,
+        cell.read_present,
+        cell.trace
+    ));
+    if [
+        "mark ",
+        "scan ",
+        "delete ",
+        "ResolveAbandoned",
+        "idle-day",
+        "retention ",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+    {
+        say(format!("COST_BODY {name} {}", cell.body));
+    }
+    cell
+}
+
+fn claims(ids: &[u32], manifest: u32) -> Vec<PublishClaim> {
+    ids.iter()
+        .map(|n| PublishClaim {
+            object_id: id_at(*n),
+            object_type: if *n == manifest {
+                ObjectType::Manifest as u8
+            } else {
+                ObjectType::Chunk as u8
+            },
+            wire_len: WIRE,
+            wire_b3: [0; 32],
+        })
+        .collect()
+}
+
+fn measured_claim(
+    acct: &Acct,
+    name: &str,
+    pub_id: u8,
+    seq: u64,
+    ids: &[u32],
+    manifest: u32,
+) -> Cell {
+    let ids = ids.to_vec();
+    let cell = measure(acct, name, || {
+        acct.publish(Request::ClaimBatch {
+            pub_id: Hex([pub_id; 16]),
+            batch_seq: seq,
+            claims: claims(&ids, manifest),
+        })
+    });
+    // Batch, open directory, reservation and quota register, plus three task writes.
+    cell.gate("claim batch", 7, Some(1), Some(1), None, None);
+    cell
+}
+
+fn receipt_batch(acct: &Acct, pub_id: u8, seq: u64, ids: &[u32], manifest: u32) -> Vec<Upload> {
+    let value = acct.fixture(json!({
+        "action": "upload_receipts",
+        "pub_id": hex_of(&[pub_id; 16]),
+        "batch_seq": seq
+    }));
+    let batch_id = decode_hex::<16>(value["batch_id"].as_str().expect("batch id"));
+    let receipts = value["receipts"].as_array().expect("receipts");
+    assert_eq!(receipts.len(), ids.len(), "receipts for batch {seq}");
+    ids.iter()
+        .zip(receipts)
+        .map(|(n, receipt)| Upload {
+            claim: claims(&[*n], manifest).pop().unwrap(),
+            batch_id,
+            receipt: decode_hex(receipt.as_str().unwrap()),
+        })
+        .collect()
+}
+
+/// Reserve, claim, stage and commit one publication. `reused` ids already live
+/// in `source_rank`; `new_ids` are claimed. Returns billed writes of the
+/// publish steps and the committed manifest.
+fn publish_shape(
+    acct: &Acct,
+    label: &str,
+    pub_id: u8,
+    rank: u64,
+    start: u32,
+    reused: u32,
+    new_ids: u32,
+) -> (u64, [u8; 16], u64, u64) {
+    let source_rank = rank - 1;
+    let manifest = start + reused;
+    let total = reused + new_ids;
+    say(format!(
+        "COST_SHAPE {label} closure={total} new={new_ids} source_rank={source_rank}"
+    ));
+    acct.fixture(json!({
+        "action": "seed_retained",
+        "device": hex_of(&acct.device),
+        "rank": source_rank,
+        "start": start,
+        "count": reused
+    }));
+    let bytes = u64::from(new_ids) * WIRE;
+    let reserve = measure(acct, &format!("{label} reserve"), || {
+        acct.publish(Request::Reserve {
+            pub_id: Hex([pub_id; 16]),
+            bytes,
+            expires_at: now_ms() + 3_600_000,
+            sources: vec![Source {
+                device: Hex(acct.device),
+                rank: source_rank,
+            }],
+        })
+    });
+    // Reservation + quota register + four expiry/scheduler task writes.
+    reserve.gate("reserve", 6, Some(1), Some(1), None, None);
+    let ids = (start + reused..start + total).collect::<Vec<_>>();
+    let mut claim_writes = 0u64;
+    for (index, chunk) in ids.chunks(4096).enumerate() {
+        claim_writes += measured_claim(
+            acct,
+            &format!("{label} claim {}", index + 1),
+            pub_id,
+            index as u64 + 1,
+            chunk,
+            manifest,
+        )
+        .rows_written;
+    }
+    let mut uploads = Vec::new();
+    for (index, chunk) in ids.chunks(4096).enumerate() {
+        uploads.extend(receipt_batch(
+            acct,
+            pub_id,
+            index as u64 + 1,
+            chunk,
+            manifest,
+        ));
+    }
+    uploads.sort_by_key(|upload| upload.claim.object_id);
+    let members = (start..start + total).map(id_at).collect::<Vec<_>>();
+    let declaration = Declaration {
+        entries: vec![Entry {
+            pseudonym: [0x01; 16],
+            disposition: 0,
+            members,
+        }],
+        uploads,
+    };
+    let counts = Counts {
+        entries: 1,
+        members: declaration.entries[0].members.len() as u64,
+        uploads: declaration.uploads.len() as u64,
+    };
+    let payload = declaration.encode().expect("declaration");
+    let pages = payload
+        .chunks(publication::PAGE_MAX - publication::PAGE_HEADER)
+        .enumerate()
+        .map(|(index, chunk)| {
+            Page {
+                pub_id: [pub_id; 16],
+                page_index: index as u64,
+                control_head: acct.head,
+                payload: chunk.to_vec(),
+            }
+            .encode()
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let begin = Begin {
+        pub_id: Hex([pub_id; 16]),
+        device: Hex(acct.device),
+        rank,
+        manifest_id: Hex(id_at(manifest)),
+        expected_manifest_id: None,
+        head_hash: Hex([0x11; 32]),
+        entry_count: counts.entries,
+        member_count: counts.members,
+        upload_count: counts.uploads,
+        page_count: pages.len() as u64,
+        commitment: Hex(publication::commitment(
+            [pub_id; 16],
+            acct.device,
+            rank,
+            counts,
+            acct.head,
+            &pages,
+        )
+        .unwrap()),
+    };
+    let begun = measure(acct, &format!("{label} begin"), || {
+        acct.publish(Request::CommitBegin(begin.clone()))
+    });
+    // One staging header row.
+    begun.gate("begin", 1, Some(1), Some(1), None, None);
+    let mut page_writes = 0u64;
+    for (index, page) in pages.into_iter().enumerate() {
+        let cell = measure(acct, &format!("{label} page {index}"), || acct.page(page));
+        // One staging page row; reads are intentionally not capped.
+        cell.gate("page", 1, Some(1), Some(1), None, None);
+        page_writes += cell.rows_written;
+    }
+    let chunks_before =
+        acct.fixture(json!({"action": "query", "sql": "SELECT COUNT(*) AS n FROM v3_set_chunks"}));
+    let committed = measure(acct, &format!("{label} commit"), || {
+        acct.publish(Request::Commit {
+            pub_id: Hex([pub_id; 16]),
+            device: Hex(acct.device),
+            rank,
+            manifest_id: Hex(id_at(manifest)),
+            head_hash: Hex([0x11; 32]),
+        })
+    });
+    let batches = u64::from(new_ids).div_ceil(4096);
+    let batch_reads = committed.trace["reads_by_statement_calls_rows"].as_object().unwrap().iter()
+        .filter(|(sql, _)| sql.starts_with("SELECT claims AS payload FROM v3_claim_batches WHERE domain=? AND owner=? AND seq_key=?"))
+        .map(|(_, value)| value[0].as_u64().unwrap()).sum::<u64>();
+    assert!(batch_reads <= 4 * batches + 4,
+        "{label}: {batch_reads} keyed claim-batch reads for {batches} batches; must grow with batch count, not uploads");
+    let sizes =
+        acct.fixture(json!({"action":"set_pages", "device":hex_of(&acct.device), "rank":rank}));
+    let chunk_bytes = sizes["chunk_bytes"].as_u64().unwrap();
+    assert_eq!(
+        sizes["owners"].as_array().unwrap().len(),
+        2,
+        "GenSet plus immutable generation record"
+    );
+    let set_pages: u64 = sizes["owners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|owner| {
+            let pages = owner["bytes"].as_u64().unwrap().div_ceil(chunk_bytes);
+            assert_eq!(owner["pages"].as_u64().unwrap(), pages);
+            pages
+        })
+        .sum();
+    // Fixed commit rows: floors 2, registers 2, reservation 1, generation 3,
+    // open directory 1, task changes 5, staging header delete 1. Add one batch
+    // transition per batch, one staging delete per page, and the two sets'
+    // ceil(encoded bytes / production BLOB_CHUNK) pages. Mirror PUT is Class A.
+    committed.gate(
+        "commit+mirror",
+        15 + batches + begin.page_count + set_pages,
+        Some(1),
+        Some(1),
+        Some(1),
+        None,
+    );
+    let mirror_sql = "UPDATE v3_generations SET commit_hash=";
+    let mirror_writes = committed.trace["writes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|hit| {
+            hit["statement"]
+                .as_str()
+                .is_some_and(|sql| sql.starts_with(mirror_sql))
+        })
+        .map(|hit| hit["written"].as_u64().unwrap())
+        .sum::<u64>();
+    let mirror_reads = committed.trace["reads_by_statement_calls_rows"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(sql, _)| sql.starts_with(mirror_sql))
+        .map(|(_, v)| v[1].as_u64().unwrap())
+        .sum::<u64>();
+    // The mirror's metadata update and PUT share commit's request and totals.
+    assert_eq!(mirror_writes, 1, "one mirror-state metadata write");
+    say(format!("COST_MIRROR {label} W={mirror_writes} R={mirror_reads} A={} Dq=shared Wq=shared (included in commit)",committed.class_a));
+    assert_eq!(
+        committed.rows_written,
+        15 + batches + begin.page_count + set_pages
+    );
+    let chunks_after =
+        acct.fixture(json!({"action": "query", "sql": "SELECT COUNT(*) AS n FROM v3_set_chunks"}));
+    say(format!(
+        "COST_CHUNKS {label} before={chunks_before} after={chunks_after}"
+    ));
+    let total_writes = reserve.rows_written
+        + claim_writes
+        + begun.rows_written
+        + page_writes
+        + committed.rows_written;
+    // Fixed reserve/begin/commit cost is 22. Each claim adds seven rows at
+    // admission and one at commit; each declaration page is inserted/deleted.
+    // Only byte-sized SetStore pages, not per-object rows, vary with closure.
+    assert_eq!(
+        total_writes,
+        22 + 8 * batches + 2 * begin.page_count + set_pages
+    );
+    say(format!(
+        "COST_PUBLISH {label} closure={total} new={new_ids} pages={} W={total_writes} commit_body={}",
+        begin.page_count,
+        committed.body
+    ));
+    let reply: Reply = serde_json::from_str(&committed.body)
+        .unwrap_or_else(|error| panic!("{label} commit reply: {error}: {}", committed.body));
+    let Reply::HeadCasCommitted { manifest_id, .. } = reply else {
+        panic!("{label} unexpected commit reply {}", committed.body);
+    };
+    (total_writes, manifest_id.0, committed.rows_read, set_pages)
+}
+
+fn one_put(acct: &Acct) -> Upload {
+    let id = [0xEE; 16];
+    let context = ObjectContext {
+        account_id: acct.id,
+        keyset_id: [0x21; 16],
+        key_epoch: 0,
+        object_type: ObjectType::Manifest,
+        object_id: id,
+        encoding: Encoding::Raw,
+    };
+    let wire = envelope::seal(&[9; 32], &context, &[9; 24], &[9; 32]).unwrap();
+    let claim = PublishClaim {
+        object_id: id,
+        object_type: ObjectType::Manifest as u8,
+        wire_len: wire.len() as u64,
+        wire_b3: *blake3::hash(&wire).as_bytes(),
+    };
+    acct.fixture(json!({"action": "trace_clear"}));
+    let reserved = acct.publish(Request::Reserve {
+        pub_id: Hex([9; 16]),
+        bytes: claim.wire_len,
+        expires_at: now_ms() + 3_600_000,
+        sources: vec![],
+    });
+    assert_eq!(reserved.status(), 200, "{}", reserved.text().unwrap());
+    let claimed = acct.publish(Request::ClaimBatch {
+        pub_id: Hex([9; 16]),
+        batch_seq: 1,
+        claims: vec![claim.clone()],
+    });
+    let text = {
+        let status = claimed.status();
+        let text = claimed.text().unwrap();
+        assert_eq!(status, 200, "{text}");
+        text
+    };
+    let Reply::Claimed {
+        batch_id,
+        expires_at,
+        receipts,
+    } = serde_json::from_str(&text).unwrap()
+    else {
+        panic!("put claim: {text}");
+    };
+    let header = ClaimHeader {
+        batch_id: batch_id.0,
+        object_type: claim.object_type,
+        wire_len: claim.wire_len,
+        wire_b3: claim.wire_b3,
+        expires_at,
+        mac: receipts[0].0,
+    };
+    let cell = measure(acct, "object put", || {
+        acct.http
+            .put(format!("{}/o/{}", acct.base, hex_of(&id)))
+            .bearer_auth(acct.token())
+            .header(CLAIM_HEADER, header.encode())
+            .body(wire.clone())
+            .send()
+            .unwrap()
+    });
+    // Edge-only request: no DO row or request, one R2 PUT.
+    cell.gate("object put", 0, Some(0), Some(1), Some(1), None);
+    let body: Value = serde_json::from_str(&cell.body).unwrap();
+    Upload {
+        claim,
+        batch_id: batch_id.0,
+        receipt: decode_hex(body["receipt"].as_str().unwrap()),
+    }
+}
+
+fn publish_before_idle(acct: &Acct) {
+    // A real claim, PUT and commit arm retention through the production path;
+    // directly seeding a generation would omit the account's hourly obligation.
+    let upload = one_put(acct);
+    let manifest = upload.claim.object_id;
+    let payload = Declaration {
+        entries: vec![Entry {
+            pseudonym: [1; 16],
+            disposition: 0,
+            members: vec![manifest],
+        }],
+        uploads: vec![upload],
+    }
+    .encode()
+    .unwrap();
+    let page = Page {
+        pub_id: [9; 16],
+        page_index: 0,
+        control_head: acct.head,
+        payload,
+    }
+    .encode()
+    .unwrap();
+    let counts = Counts {
+        entries: 1,
+        members: 1,
+        uploads: 1,
+    };
+    let begin = Begin {
+        pub_id: Hex([9; 16]),
+        device: Hex(acct.device),
+        rank: 2,
+        manifest_id: Hex(manifest),
+        expected_manifest_id: None,
+        head_hash: Hex([0x11; 32]),
+        entry_count: 1,
+        member_count: 1,
+        upload_count: 1,
+        page_count: 1,
+        commitment: Hex(publication::commitment(
+            [9; 16],
+            acct.device,
+            2,
+            counts,
+            acct.head,
+            std::slice::from_ref(&page),
+        )
+        .unwrap()),
+    };
+    let response = acct.publish(Request::CommitBegin(begin));
+    assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    let response = acct.page(page);
+    assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    let response = acct.publish(Request::Commit {
+        pub_id: Hex([9; 16]),
+        device: Hex(acct.device),
+        rank: 2,
+        manifest_id: Hex(manifest),
+        head_hash: Hex([0x11; 32]),
+    });
+    assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    assert_eq!(
+        acct.fixture(
+            json!({"action":"query","sql":"SELECT COUNT(*) AS n FROM v2_tasks WHERE kind=100"})
+        )[0]["n"],
+        1
+    );
+}
+
+fn lease_renewal(acct: &Acct) {
+    let instance = hex_of(&[0x44; 16]);
+    let acquired = acct.post_json(
+        "session",
+        &json!({"operation": "v3.device_lease", "instance_id": instance}),
+    );
+    assert_eq!(acquired.status(), 200, "{}", acquired.text().unwrap());
+    let cell = measure(acct, "device lease renewal", || {
+        acct.post_json(
+            "session",
+            &json!({"operation": "v3.device_lease_renew", "term": 1, "instance_id": instance}),
+        )
+    });
+    // Only the keyed device-lease row changes.
+    cell.gate("device lease renewal", 1, Some(1), Some(1), None, None);
+}
+
+fn retained_claim_bound(acct: &Acct) {
+    acct.fixture(json!({"action": "trace_clear"}));
+    let reserved = acct.publish(Request::Reserve {
+        pub_id: Hex([8; 16]),
+        bytes: WIRE * 2,
+        expires_at: now_ms() + 3_600_000,
+        sources: vec![],
+    });
+    assert_eq!(reserved.status(), 200, "{}", reserved.text().unwrap());
+    let cold = measured_claim(
+        acct,
+        "claim without retained batches",
+        8,
+        1,
+        &[900_000],
+        900_000,
+    );
+    acct.fixture(json!({"action": "retained_batches", "count": 1000}));
+    let warm = measured_claim(
+        acct,
+        "claim with 1000 retained batches",
+        8,
+        2,
+        &[900_001],
+        900_001,
+    );
+    say(format!(
+        "COST_RETAINED cold_W={} warm_W={} cold_R={} warm_R={}",
+        cold.rows_written, warm.rows_written, cold.rows_read, warm.rows_read
+    ));
+    assert_eq!(
+        cold.rows_written, warm.rows_written,
+        "retained Committed/Resolved batches do not add writes"
+    );
+    // The second request sees one additional Open batch (directory and keyed
+    // reads), not the 1,000 terminal batches omitted from that directory.
+    assert!(
+        warm.rows_read <= cold.rows_read + 6,
+        "retained batch history must not become a table scan"
+    );
+}
+
+#[test]
+fn v3_cost_cells_and_closure_read_bound() {
+    let Some(runtime) = runtime_or_skip() else {
+        return;
+    };
+    let harness = WorkerHarness::start(runtime, &[]).unwrap();
+    let probe = open(&harness, [0x70; 16], [0x30; 32]);
+    probe.fixture(json!({"action": "init"}));
+    retained_claim_bound(&probe);
+    one_put(&probe);
+    lease_renewal(&probe);
+    let acct = open(&harness, [0x71; 16], [0x31; 32]);
+    acct.fixture(json!({"action": "init"}));
+    acct.fixture(json!({"action": "inflight_deletions", "start": 4_000_000_000u32, "batches": 2, "members": 1000}));
+    say("COST_READY");
+    let (small_writes, _, small_reads, small_pages) =
+        publish_shape(&acct, "growth8k", 1, 2, 0, 7_999, 1);
+    let large = open(&harness, [0x72; 16], [0x32; 32]);
+    large.fixture(json!({"action": "init"}));
+    large.fixture(json!({"action": "inflight_deletions", "start": 4_000_000_000u32, "batches": 2, "members": 1000}));
+    let (large_writes, _, large_reads, large_pages) =
+        publish_shape(&large, "growth57k", 2, 4, 100_000, 56_999, 1);
+    assert_eq!(
+        large_writes - small_writes,
+        large_pages - small_pages,
+        "only SetStore byte pages grow when the closure grows"
+    );
+    assert!(
+        large_reads <= small_reads + 2 * (large_pages - small_pages),
+        "commit reads may grow with set pages, never closure ids: {small_reads} -> {large_reads}"
+    );
+    let s1 = open(&harness, [0x73; 16], [0x33; 32]);
+    s1.fixture(json!({"action": "init"}));
+    s1.fixture(json!({"action": "inflight_deletions", "start": 4_000_000_000u32, "batches": 2, "members": 1000}));
+    let (s1_writes, _, _, _) = publish_shape(&s1, "s1", 3, 6, 1_000_000, 49_000, 8_000);
+    assert!(
+        s1_writes <= 50,
+        "S1 writes={s1_writes}, above the publish budget"
+    );
+    say(format!(
+        "COST_GROWTH small_W={small_writes} large_W={large_writes} s1_W={s1_writes}"
+    ));
+    let retention = measure(&acct, "retention alarm", || {
+        acct.post_json(
+            "test-v3",
+            &json!({"operation": "run_alarm", "task": "Retention"}),
+        )
+    });
+    // No generation changes, but the complete pass still updates three tasks.
+    retention.gate("idle retention", 3, Some(1), None, None, None);
+    say(format!(
+        "COST_DONE s1_W={s1_writes} retention_W={}",
+        retention.rows_written
+    ));
+}
+
+#[test]
+fn v3_cost_claim_batch_reads_follow_batch_count() {
+    let h = WorkerHarness::start(
+        runtime_or_skip().expect("claim scale requires workerd"),
+        &[],
+    )
+    .unwrap();
+    for (byte, label, uploads) in [(0x74, "batch8k", 8_000), (0x75, "batch57k", 57_000)] {
+        let acct = open(&h, [byte; 16], [byte; 32]);
+        acct.fixture(json!({"action":"init"}));
+        publish_shape(&acct, label, 1, 2, 0, 1, uploads);
+    }
+}
+
+fn cleanup_cells(acct: &Acct, live: u32) -> Vec<Cell> {
+    acct.fixture(json!({"action":"init"}));
+    acct.fixture(json!({"action":"seed_retained","device":hex_of(&acct.device),"rank":1,"start":1_000_000,"count":live}));
+    let sizes = acct.fixture(json!({"action":"set_pages","device":hex_of(&acct.device),"rank":1}));
+    let pages: u64 = sizes["owners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["pages"].as_u64().unwrap())
+        .sum();
+    acct.fixture(json!({"action":"objects","count":1000}));
+    acct.fixture(json!({"action":"candidates","count":1000,"bytes":7}));
+    acct.fixture(json!({"action":"sql","sql":"UPDATE v2_registers SET used_bytes=7000,claimed_bytes=7000,claimed_objects=1000,abandoned_kept_bytes=7000,abandoned_kept_objects=1000 WHERE id=1"}));
+    assert!(
+        acct.fixture(json!({"action":"inspect"}))["progress"].is_null(),
+        "manual alarm control must preserve the work until measurement"
+    );
+    let mark = measure(acct, &format!("mark {live}"), || acct.phase("Mark"));
+    let scan = measure(acct, &format!("scan 1000/{live}"), || acct.phase("Scan"));
+    let endpoint_reads = scan.trace["reads_by_statement_calls_rows"]
+        .get("SELECT MAX(chunk) AS last FROM v3_uncharged")
+        .map(|count| count[0].as_u64().unwrap())
+        .unwrap_or(0);
+    assert_eq!(
+        endpoint_reads, 1,
+        "the uncharged endpoint is read once per complete R2 page, not per listed key"
+    );
+    assert_eq!(
+        acct.fixture(json!({"action":"inspect"}))["progress"]["phase"],
+        "Delete"
+    );
+    acct.fixture(json!({"action":"step_limit","steps":1}));
+    let parts = (0..3)
+        .map(|step| {
+            measure(acct, &format!("delete {live} step {step}"), || {
+                acct.phase("Delete")
+            })
+        })
+        .collect::<Vec<_>>();
+    let deletion = total(&format!("delete1000/{live}"), &parts);
+    let stats = acct.fixture(json!({"action":"stats"}));
+    assert_eq!(stats["members"], 1000);
+    assert_eq!(stats["batches"], 1);
+    assert_eq!(
+        acct.fixture(json!({"action":"query","sql":"SELECT state FROM v3_deletion_batches"}))[0]
+            ["state"],
+        2
+    );
+    // Mark: sweep row twice, three task writes, and one BLOB row per page.
+    mark.gate("mark", 5 + pages, Some(1), None, None, None);
+    // Complete scan: sweep 2, tasks 11, register/directory 1 each, abandoned
+    // page replace 2, six first-use session-schema writes, and mark pages.
+    scan.gate("scan1000", 23 + pages, None, None, Some(1), None);
+    // Claim/intent/confirm: registers 2, deletion batch 3, abandoned page
+    // delete 1 and task writes 3. Intent PUT plus the R2 batch delete cost A=2.
+    deletion.gate("delete1000", 9, Some(3), None, Some(2), None);
+    assert!(
+        mark.rows_read <= 34 + 3 * pages,
+        "mark reads grow only with BLOB pages"
+    );
+    assert!(
+        scan.rows_read <= 83 + 6 * pages,
+        "one 1000-key page plus bounded set-page reads"
+    );
+    assert!(
+        deletion.rows_read <= 102 + 2 * pages,
+        "deletion reads grow only with BLOB pages"
+    );
+    vec![mark, scan, deletion]
+}
+
+fn retention_cell(acct: &Acct, live: u32) -> Cell {
+    acct.fixture(json!({"action":"init"}));
+    for rank in [1, 2] {
+        acct.fixture(json!({"action":"seed_retained","device":hex_of(&acct.device),"rank":rank,"start":(rank as u32)*1_000_000,"count":live}));
+    }
+    let policy = acct.hook(
+        json!({"operation":"retention_fixture","data":{"action":"policy","keep":1,"days":null}}),
+    );
+    assert_eq!(policy.status(), 200, "{}", policy.text().unwrap());
+    let cell = measure(acct, &format!("retention transition {live}"), || {
+        acct.run("Retention")
+    });
+    assert_eq!(
+        acct.fixture(
+            json!({"action":"query","sql":"SELECT COUNT(*) AS n FROM v3_generations WHERE state=1"})
+        )[0]["n"],
+        1
+    );
+    assert!(
+        !cell.trace["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["table"] == "v3_set_chunks"),
+        "state transitions leave immutable sets alone"
+    );
+    // One generation state transition and three task writes, no set writes.
+    cell.gate("retention transition", 4, Some(1), None, None, None);
+    assert!(
+        cell.rows_read <= 36,
+        "retention reads metadata, not closure members"
+    );
+    cell
+}
+
+fn resolution_cell(acct: &Acct, live: u32) -> Cell {
+    acct.fixture(json!({"action":"init"}));
+    acct.fixture(json!({"action":"seed_retained","device":hex_of(&acct.device),"rank":1,"start":1_000_000,"count":live}));
+    let expiry = now_ms() + 60_000;
+    let reserve = acct.publish(Request::Reserve {
+        pub_id: Hex([1; 16]),
+        bytes: 100 * WIRE,
+        expires_at: expiry,
+        sources: vec![],
+    });
+    assert_eq!(reserve.status(), 200, "{}", reserve.text().unwrap());
+    measured_claim(
+        acct,
+        "resolution setup claim",
+        1,
+        1,
+        &(0..100).collect::<Vec<_>>(),
+        0,
+    );
+    acct.offset(60_000 + engram_core::cloud::v3::decide::MAX_EDGE_UPLOAD_MS + 1000);
+    let expired = acct.run("PublishExpiry");
+    assert_eq!(expired.status(), 200, "{}", expired.text().unwrap());
+    let cell = measure(acct, "ResolveAbandoned100", || acct.run("ResolveAbandoned"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&cell.body).unwrap()["heads"],
+        100
+    );
+    assert_eq!(
+        acct.fixture(json!({"action":"query","sql":"SELECT state FROM v3_claim_batches"}))[0]
+            ["state"],
+        3
+    );
+    // Register, batch, directory, uncharged page and three task writes.
+    cell.gate("ResolveAbandoned100", 7, Some(1), None, None, Some(100));
+    assert!(
+        cell.rows_read <= 29,
+        "resolution does not scan stored generations"
+    );
+    cell
+}
+
+#[test]
+fn v3_cost_background_cells() {
+    let h = WorkerHarness::start(
+        runtime_or_skip().expect("background costs require workerd"),
+        &[],
+    )
+    .unwrap();
+    let small = cleanup_cells(&open(&h, [0x76; 16], [0x36; 32]), 8_000);
+    let large = cleanup_cells(&open(&h, [0x77; 16], [0x37; 32]), 57_000);
+    let s1 = cleanup_cells(&open(&h, [0x78; 16], [0x38; 32]), 171_000);
+    for (name, index) in [("mark", 0), ("scan", 1), ("delete", 2)] {
+        say(format!("COST_BACKGROUND_GROWTH {name} small_W={} large_W={} s1_W={} small_R={} large_R={} s1_R={}",small[index].rows_written,large[index].rows_written,s1[index].rows_written,small[index].rows_read,large[index].rows_read,s1[index].rows_read));
+    }
+    let small_retention = retention_cell(&open(&h, [0x79; 16], [0x39; 32]), 8_000);
+    let large_retention = retention_cell(&open(&h, [0x7A; 16], [0x3A; 32]), 57_000);
+    assert_eq!(small_retention.rows_written, large_retention.rows_written);
+    assert_eq!(small_retention.rows_read, large_retention.rows_read);
+    let a = resolution_cell(&open(&h, [0x7B; 16], [0x3B; 32]), 8_000);
+    let b = resolution_cell(&open(&h, [0x7E; 16], [0x3E; 32]), 57_000);
+    assert_eq!(a.rows_written, b.rows_written);
+    assert_eq!(a.rows_read, b.rows_read);
+}
+
+fn session_cycle(acct: &Acct, live: u32) -> Cell {
+    acct.fixture(json!({"action":"init"}));
+    acct.fixture(json!({"action":"seed_retained","device":hex_of(&acct.device),"rank":1,"start":1_000_000,"count":live}));
+    let instance = [0x44; 16];
+    let session = [0x33; 16];
+    for body in [
+        json!({"operation":"v3.device_lease","instance_id":hex_of(&instance)}),
+        json!({"operation":"v3.container_bind","session_ref":hex_of(&session),"term":1,"instance_id":hex_of(&instance),"expected_bind_gen":0,
+            "expected_head":{"seq":0,"token_object_id":null,"token_digest":null,"header_hash":null}}),
+    ] {
+        let response = acct.post_json("session", &body);
+        assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    }
+    let objects = [(1, ObjectType::Slab), (2, ObjectType::Token)].map(|(n, kind)| {
+        let context = ObjectContext {
+            account_id: acct.id,
+            keyset_id: [0x21; 16],
+            key_epoch: 0,
+            object_type: kind,
+            object_id: [n; 16],
+            encoding: Encoding::Raw,
+        };
+        let wire = envelope::seal(&[9; 32], &context, &[n; 24], &[n; 32]).unwrap();
+        (
+            PublishClaim {
+                object_id: [n; 16],
+                object_type: kind as u8,
+                wire_len: wire.len() as u64,
+                wire_b3: *blake3::hash(&wire).as_bytes(),
+            },
+            wire,
+        )
+    });
+    let request = serde_json::to_value(session_wire::Envelope {
+        session_ref: Hex(session),
+        term: 1,
+        instance_id: Hex(instance),
+        request: session_wire::Request::ClaimBatch {
+            client_key: Hex([1; 16]),
+            claims: objects.iter().map(|(c, _)| c.clone()).collect(),
+        },
+    })
+    .unwrap();
+    let claim = measure(acct, &format!("session claim/{live}"), || {
+        acct.post_json("session", &request)
+    });
+    let session_wire::Reply::Claimed {
+        batch_id,
+        expires_at,
+        receipts,
+    } = serde_json::from_str(&claim.body).unwrap()
+    else {
+        panic!("session claim reply");
+    };
+    let mut cells = vec![claim];
+    let mut uploads = Vec::new();
+    for ((object, wire), receipt) in objects.iter().zip(receipts) {
+        let header = ClaimHeader {
+            batch_id: batch_id.0,
+            object_type: object.object_type,
+            wire_len: object.wire_len,
+            wire_b3: object.wire_b3,
+            expires_at,
+            mac: receipt.0,
+        };
+        let cell = measure(acct, &format!("session PUT/{live}"), || {
+            acct.http
+                .put(format!("{}/o/{}", acct.base, hex_of(&object.object_id)))
+                .bearer_auth(acct.token())
+                .header(CLAIM_HEADER, header.encode())
+                .body(wire.clone())
+                .send()
+                .unwrap()
+        });
+        let body: Value = serde_json::from_str(&cell.body).unwrap();
+        uploads.push(Uploaded {
+            object_id: Hex(object.object_id),
+            batch_id,
+            receipt: serde_json::from_value(body["receipt"].clone()).unwrap(),
+        });
+        cells.push(cell);
+    }
+    let header = AncestryHeader::sign(
+        TokenHeaderBody {
+            fmt: 1,
+            account_id: acct.id,
+            session_ref: session,
+            term: 1,
+            account_generation: 0,
+            holder: acct.device,
+            token_seq: 1,
+            predecessor_token_hash: [0; 32],
+            predecessor_header_hash: [0; 32],
+            control_head: acct.head,
+            lineage_id: [0; 16],
+            last_seq: 0,
+            fence_epoch: 0,
+            folded_commit: None,
+        },
+        objects[1].0.wire_b3,
+        None,
+        &acct.key,
+    )
+    .unwrap();
+    let request = SessionRequest::SessionCas {
+        session_ref: Hex(session),
+        term: 1,
+        instance_id: Hex(instance),
+        expected_seq: 0,
+        seq: 1,
+        token: uploads[1].clone(),
+        header: Box::new(Header(header)),
+        fold_marker: None,
+        set: SetUpdate::Full(vec![Hex([1; 16])]),
+        receipts: vec![uploads[0].clone()],
+        new_set_digest: Hex(idset::content_digest(&[[1; 16]])),
+        closure_digest: Hex(idset::content_digest(&[[1; 16], [2; 16]])),
+    };
+    let mut request = serde_json::to_value(request).unwrap();
+    request.as_object_mut().unwrap().remove("op");
+    request["operation"] = "v3.session_cas".into();
+    cells.push(measure(acct, &format!("session CAS/{live}"), || {
+        acct.post_json("session", &request)
+    }));
+    let cycle = total(&format!("session flush/{live}"), &cells);
+    // First claim creates three session tables (six SQLite schema writes),
+    // then writes batch/directory/register and four tasks. CAS writes two
+    // set pages, container/register/batch/directory and the ancestry header.
+    cycle.gate("session flush", 20, Some(2), Some(4), Some(2), None);
+    assert!(
+        cycle.rows_read <= 58,
+        "session reads are independent of unrelated generations"
+    );
+    let released = acct.post_json(
+        "session",
+        &json!({"operation":"v3.container_release","session_ref":hex_of(&session),"term":1,
+        "instance_id":hex_of(&instance),"expected_seq":1,"expected_bind_gen":1}),
+    );
+    assert_eq!(released.status(), 200, "{}", released.text().unwrap());
+    cycle
+}
+
+fn idle_day(acct: &Acct) -> Cell {
+    publish_before_idle(acct);
+    let start = acct.fixture(json!({"action":"inspect"}))["now"]
+        .as_u64()
+        .unwrap();
+    let end = start + 24 * 60 * 60 * 1000;
+    let mut offset = 0;
+    let mut alarms = Vec::new();
+    let mut marks = 0;
+    let mut fired = std::collections::BTreeMap::<u64, usize>::new();
+    for _ in 0..32 {
+        let tasks = acct.fixture(json!({"action":"query","sql":"SELECT kind,deadline FROM v2_tasks WHERE kind BETWEEN 100 AND 129 ORDER BY deadline,kind LIMIT 1"}));
+        let Some(task) = tasks.as_array().unwrap().first() else {
+            break;
+        };
+        let deadline = task["deadline"].as_u64().unwrap();
+        if deadline > end {
+            break;
+        }
+        let current = acct.fixture(json!({"action":"inspect"}))["now"]
+            .as_u64()
+            .unwrap();
+        offset += deadline.saturating_sub(current) + 1;
+        acct.offset(offset);
+        let observed = acct.fixture(json!({"action":"inspect"}))["now"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            observed >= deadline,
+            "the server clock must reach the selected deadline"
+        );
+        assert!(
+            observed <= deadline.max(current) + 5000,
+            "clock advances must not skip hourly deadlines"
+        );
+        let kind = task["kind"].as_u64().unwrap();
+        *fired.entry(kind).or_default() += 1;
+        let name = match kind {
+            100 => "Retention",
+            101 => "PublishExpiry",
+            102 => "ResolveAbandoned",
+            110 => "Sweep",
+            120 | 121 => "IndexExpiry",
+            _ => panic!("unknown v3 alarm kind {kind}"),
+        };
+        let cell = measure(acct, &format!("idle-day alarm {name}"), || acct.run(name));
+        if kind == 100 {
+            // An idle retention pass changes three task rows, not generations.
+            cell.gate("idle retention pass", 3, Some(1), None, None, None);
+            assert!(
+                cell.rows_read <= 38,
+                "two generations' metadata, never their closure members"
+            );
+        }
+        assert!(
+            !cell.trace["writes"].as_array().unwrap().iter().any(|hit| [
+                "v3_containers",
+                "v3_session_headers"
+            ]
+            .contains(&hit["table"].as_str().unwrap())
+                && hit["written"].as_u64().unwrap() > 0),
+            "a released container does not flush during maintenance"
+        );
+        marks += usize::from(cell.body == "sweep marked");
+        alarms.push(cell);
+    }
+    let current = acct.fixture(json!({"action":"inspect"}))["now"]
+        .as_u64()
+        .unwrap();
+    acct.offset(offset + end.saturating_sub(current) + 1);
+    let reached = acct.fixture(json!({"action":"inspect"}))["now"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        reached >= end && reached <= end + 5000,
+        "the complete server-clock day must elapse"
+    );
+    let next = acct.fixture(json!({"action":"query","sql":"SELECT MIN(deadline) AS deadline FROM v2_tasks WHERE kind BETWEEN 100 AND 129"}));
+    assert!(
+        next[0]["deadline"].is_null() || next[0]["deadline"].as_u64().unwrap() > end,
+        "idle account must not spin its alarm"
+    );
+    assert_eq!(
+        marks, 1,
+        "exactly one daily cleanup begins during the idle day"
+    );
+    let retention = fired.get(&100).copied().unwrap_or(0);
+    assert!(
+        [24, 25].contains(&retention),
+        "hourly retention plus a possible immediate pass after cleanup: {fired:?}"
+    );
+    assert_eq!(
+        fired.get(&110),
+        Some(&2),
+        "one mark and one scan/verify invocation"
+    );
+    assert_eq!(
+        fired.get(&120).copied().unwrap_or(0) + fired.get(&121).copied().unwrap_or(0),
+        1
+    );
+    assert_eq!(
+        alarms.len(),
+        retention + 3,
+        "every idle-day alarm is explained by its cadence: {fired:?}"
+    );
+    say(format!(
+        "COST_IDLE_DAY alarms={} tasks={fired:?} daily_marks={marks} container_requests=0 simulated_hours=24 start={start} end={end}",
+        alarms.len()
+    ));
+    total("idle day", &alarms)
+}
+
+#[test]
+fn v3_cost_session_flush_and_idle_day() {
+    let h = WorkerHarness::start(
+        runtime_or_skip().expect("session costs require workerd"),
+        &[],
+    )
+    .unwrap();
+    let small = open(&h, [0x7C; 16], [0x3C; 32]);
+    let large = open(&h, [0x7D; 16], [0x3D; 32]);
+    let a = session_cycle(&small, 8_000);
+    let b = session_cycle(&large, 57_000);
+    assert_eq!(
+        a.rows_written, b.rows_written,
+        "unrelated stored objects do not add session writes"
+    );
+    assert_eq!(
+        a.rows_read, b.rows_read,
+        "unrelated stored objects do not add session reads"
+    );
+    let idle = idle_day(&large);
+    // One index-expiry task delete, two sweep invocations (31 rows), and
+    // 24 hourly retention firings plus at most one immediate pass after the
+    // cleanup (three task rows each). No container flush requests occur.
+    idle.gate(
+        "idle day including cleanup",
+        107,
+        None,
+        None,
+        Some(1),
+        Some(0),
+    );
+    assert!(
+        idle.do_requests <= 28,
+        "at most one expiry, two sweep and 25 retention firings"
+    );
+    assert!(
+        idle.rows_read <= 1185,
+        "idle-day work is bounded by one cleanup and fixed task passes"
+    );
+}

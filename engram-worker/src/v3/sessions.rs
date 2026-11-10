@@ -46,10 +46,12 @@ fn number(v: u64) -> Decision<SqlParam> {
         .map_err(storage_error)
 }
 fn exec<B: SqlBackend>(rows: &SqlRows<B>, sql: &str, params: &[SqlParam]) -> Decision<()> {
-    rows.counting()
+    let written = rows
+        .counting()
         .exec_direct(sql, params)
-        .map(|_| ())
-        .map_err(storage_error)
+        .map_err(storage_error)?;
+    super::store::note_write(rows, sql, written);
+    Ok(())
 }
 fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(
     rows: &SqlRows<B>,
