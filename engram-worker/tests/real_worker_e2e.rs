@@ -4872,9 +4872,24 @@ impl V2Account {
     }
 }
 
-/// Poll the account until `done` holds, sending a request each time so the
-/// Durable Object re-arms its alarm after a restart. The alarm itself does the
-/// work; the requests only observe it.
+fn pinned_object_get(
+    harness: &WorkerHarness,
+    account: &V2Account,
+    object_id: &[u8; 16],
+    pin: &[u8; 16],
+) -> Result<real_worker::HttpResponse, String> {
+    let http = real_worker::local_http_client()
+        .build()
+        .map_err(|e| e.to_string())?;
+    send_http(
+        http.get(format!("{}/o/{}", harness.base_url(), hex(object_id)))
+            .bearer_auth(account.client.account_jwt())
+            .header("x-engram-restore-pin", hex(pin)),
+    )
+}
+
+/// Poll until `done` holds. Account alarms do the work; these requests only
+/// observe it. An edge-only object GET does not wake the account's alarms.
 fn wait_for(
     account: &V2Account,
     label: &str,
@@ -5732,13 +5747,26 @@ fn usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact(
     let marker = 0xd0;
     let manifest_id = [marker + 1; 16];
     let (_, object_id) = account.publish_captured_generation(1, None, marker)?;
-    // Restore: fetch every object of the generation through the edge.
+    let pin = [0xa7; 16];
+    assert_response(
+        &account.client.post_v2(
+            account.id,
+            "restore",
+            &serde_json::json!({
+                "operation":"pin_set", "pin_id":pin, "device":account.pseudonym,
+                "rank":1, "expires_at":now_ms()+600_000,
+            }),
+            V2Credential::WorkerToken,
+        )?,
+        200,
+        "pin the restored generation",
+    )?;
+    // Restore: pinned GETs report usage; ordinary verify/readback GETs do not.
     let mut restored_bytes = 0u64;
     for id in [manifest_id, object_id] {
-        let body = account
-            .r2_object(&id)?
-            .ok_or("restored object is missing")?;
-        restored_bytes += body.len() as u64;
+        let response = pinned_object_get(&harness, &account, &id, &pin)?;
+        assert_response(&response, 200, "restored object GET")?;
+        restored_bytes += response.body.len() as u64;
     }
     let used_bytes = account.used_bytes()?;
     if used_bytes == 0 {
@@ -5846,7 +5874,9 @@ fn usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact(
         "rules",
         serde_json::json!({"do_requests": "rejected"}),
     )?;
-    let object = account.r2_object(&object_id)?.ok_or("object vanished")?;
+    let response = pinned_object_get(&harness, &account, &object_id, &pin)?;
+    assert_response(&response, 200, "single pinned GET")?;
+    let object = response.body;
     wait_for(&account, "the coalesced single GET meter", |account| {
         let counts = test_usage(account, serde_json::json!({"op":"counts"}))?;
         Ok(counts["egress_bytes"].as_u64() == Some(object.len() as u64))
@@ -6469,15 +6499,31 @@ fn state_capture_for_the_module_gc_status_matches_its_fixture(
 }
 
 /// The edge's meter post is fail-open: when the account object refuses it,
-/// the object GET is still served, whole, and the refused GET is simply not
-/// counted.
+/// the pinned object GET is still served, whole, and the refused GET is simply
+/// not counted. Unpinned GETs send no account meter request at all.
 fn object_get_is_served_when_the_meter_post_fails(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0xa9, 1_000_000)?;
     let (_, object_id) = account.publish_captured_generation(1, None, 0xd8)?;
-    let expected = account.r2_object(&object_id)?.ok_or("object missing")?;
+    let pin = [0xa9; 16];
+    assert_response(
+        &account.client.post_v2(
+            account.id,
+            "restore",
+            &serde_json::json!({
+                "operation":"pin_set", "pin_id":pin, "device":account.pseudonym,
+                "rank":1, "expires_at":now_ms()+600_000,
+            }),
+            V2Credential::WorkerToken,
+        )?,
+        200,
+        "pin the metered generation",
+    )?;
+    let initial = pinned_object_get(&harness, &account, &object_id, &pin)?;
+    assert_response(&initial, 200, "initial pinned GET")?;
+    let expected = initial.body;
     wait_for(&account, "the initial GET meter", |account| {
         Ok(quiet_usage_counts(account)?["egress_bytes"].as_u64() == Some(expected.len() as u64))
     })?;
@@ -6486,7 +6532,7 @@ fn object_get_is_served_when_the_meter_post_fails(
         &account,
         serde_json::json!({"op": "refuse_meter", "on": true}),
     )?;
-    let refused = account.client.get_object(&real_worker::hex(&object_id))?;
+    let refused = pinned_object_get(&harness, &account, &object_id, &pin)?;
     wait_for(&account, "the failed asynchronous meter", |account| {
         Ok(quiet_usage_counts(account)?["meter_refusals"].as_u64() == Some(1))
     })?;
@@ -7698,7 +7744,9 @@ fn get_does_not_wait_for_a_failing_meter(
                 .client
                 .get_wrapper(&locator, V2Credential::AccountJwt)?
         } else {
-            account.client.get_object(&real_worker::hex(&id))?
+            // The pin header selects object metering. No restore attribution
+            // can occur because the account is configured to refuse the meter.
+            pinned_object_get(&harness, &account, &id, &[0xa8; 16])?
         };
         assert_response(&response, 200, "GET with delayed failing meter")?;
         assert_equal(response.body, bytes.clone(), "streamed body is unchanged")?;
@@ -10735,10 +10783,12 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
             assert_equal(response.status().as_u16(), 200, name)?;
             let _ = response.bytes().map_err(|e| e.to_string())?;
         }
-        wait_for(&uploads, "all product GET reports", |account| {
+        // Only the three GETs carrying pin headers report to the account. Plain
+        // verify, publication readback and session GETs stay entirely at the edge.
+        wait_for(&uploads, "pinned product GET reports", |account| {
             Ok(
                 test_usage(account, serde_json::json!({"op":"counts"}))?["egress_bytes"].as_u64()
-                    == Some(6 * chunk.wire.len() as u64),
+                    == Some(3 * chunk.wire.len() as u64),
             )
         })?;
         assert_equal(
