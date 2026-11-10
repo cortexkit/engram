@@ -978,3 +978,24 @@ fn v3_sweep_release_halt_stops_an_already_claimed_delete() {
     assert_eq!(t.reg("used_bytes"), 7);
     assert_eq!(t.reg("deleting_bytes"), 7);
 }
+
+#[test]
+fn v3_sweep_state_helpers_are_read_only() {
+    let (_h, t) = setup();
+    for ready in [0, 1] {
+        t.sql(format!(
+            "UPDATE v2_registers SET v3_ready={ready} WHERE id=1"
+        ));
+        let measured = t.fixture(json!({"action":"state_read_cost"}));
+        assert_eq!(measured["writes"], 0);
+        assert_eq!(measured["v3"].is_null(), ready == 0);
+        assert_eq!(measured["sweep_halted"], Value::Null);
+    }
+    t.prepare_delete();
+    t.contributor("C1");
+    t.run("Delete");
+    let measured = t.fixture(json!({"action":"state_read_cost"}));
+    assert_eq!(measured["writes"], 0);
+    assert_eq!(measured["sweep_halted"]["reason"], "C1");
+    assert_eq!(measured["v3"]["sweep"]["phase"], "delete");
+}

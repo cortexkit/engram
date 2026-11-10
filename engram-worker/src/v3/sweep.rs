@@ -1099,6 +1099,7 @@ fn finish<B: SqlBackend>(rows: &SqlRows<B>, mut p: Progress, now: u64) -> R<()> 
 enum Fixture {
     Init,
     Inspect,
+    StateReadCost,
     Sql {
         sql: String,
     },
@@ -1178,6 +1179,13 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
             Fixture::Init=>{
                 exec(rows,"UPDATE v2_registers SET v3_ready=1,used_bytes=0,stream_bytes=0,wrapper_bytes=0,halted=0 WHERE id=1",&[])?;
                 arm(rows,rows.request_time())?;
+            }
+            Fixture::StateReadCost=>{
+                let counters=rows.counting().counters();
+                let before=counters.rows_written.load(std::sync::atomic::Ordering::SeqCst);
+                let v3=state(rows)?;
+                let halted=halted_status(rows)?;
+                return Ok(serde_json::json!({"v3":v3,"sweep_halted":halted,"writes":counters.rows_written.load(std::sync::atomic::Ordering::SeqCst)-before}));
             }
             Fixture::DeleteAdvance{ms}=>{account.v3_hooks.borrow_mut().sweep_delete_advance=ms;}
             Fixture::StepLimit{steps}=>{account.v3_hooks.borrow_mut().sweep_steps=Some(steps);}
