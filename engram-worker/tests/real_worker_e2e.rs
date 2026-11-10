@@ -4964,7 +4964,7 @@ fn retention_scheduler_retires_generations_and_deletes_unshared_objects(
 
     // Past grace: entries retire, their unshared chunks are claimed and deleted,
     // then the two generations are deleted and hand their manifests over.
-    harness.age_account_clock(account.id, PAST_GRACE_MS)?;
+    harness.age_account_clock_and_wake(account.id, PAST_GRACE_MS)?;
     wait_for(&account, "the retired chunks to leave R2", |account| {
         Ok(account.r2_object(&only_first.id)?.is_none()
             && account.r2_object(&only_second.id)?.is_none())
@@ -4983,7 +4983,7 @@ fn retention_scheduler_retires_generations_and_deletes_unshared_objects(
     )?;
     // The manifests are unreferenced from generation deletion on: one more
     // grace window and they go too.
-    harness.age_account_clock(account.id, PAST_GRACE_MS)?;
+    harness.age_account_clock_and_wake(account.id, PAST_GRACE_MS)?;
     wait_for(&account, "the retired manifests to leave R2", |account| {
         Ok(account.r2_object(&first.id)?.is_none() && account.r2_object(&second.id)?.is_none())
     })?;
@@ -5083,7 +5083,7 @@ fn abandoned_publication_uploads_are_deleted_and_not_charged(
     )?;
     // Let the reservation lapse unfinished; the existing reservation sweep
     // refunds the abandoned upload at expiry.
-    harness.age_account_clock(account.id, 700_000)?;
+    harness.age_account_clock_and_wake(account.id, 700_000)?;
     wait_for(&account, "the reservation refund", |account| {
         let state = account.client.state(account.id)?.json()?;
         Ok(state["used_bytes"].as_u64() == Some(0)
@@ -5111,7 +5111,7 @@ fn abandoned_publication_uploads_are_deleted_and_not_charged(
         "a caller-supplied clock does not open the grace window",
     )?;
 
-    harness.age_account_clock(account.id, PAST_GRACE_MS)?;
+    harness.age_account_clock_and_wake(account.id, PAST_GRACE_MS)?;
     wait_for(&account, "the abandoned upload to leave R2", |account| {
         Ok(account.r2_object(&upload.id)?.is_none())
     })?;
@@ -5199,7 +5199,7 @@ fn abandoned_session_tail_is_deleted_without_waiting_for_grace(
 
     // Past the claim expiry and the edge upload window behind it, but nowhere
     // near the seven-day grace.
-    harness.age_account_clock(account.id, 20 * 60 * 1000)?;
+    harness.age_account_clock_and_wake(account.id, 20 * 60 * 1000)?;
     wait_for(&account, "the lapsed tail to leave R2", |account| {
         Ok(account.r2_object(&tail_id)?.is_none())
     })?;
@@ -5356,7 +5356,7 @@ fn pinned_generation_and_last_entry_copy_survive_retention(
         "the demotion walk after the release",
         demotion_walk_finished,
     )?;
-    harness.age_account_clock(account.id, PAST_GRACE_MS)?;
+    harness.age_account_clock_and_wake(account.id, PAST_GRACE_MS)?;
     wait_for(
         &account,
         "the formerly pinned chunk to leave R2",
