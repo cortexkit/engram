@@ -65,10 +65,12 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
         if params.len() > SQL_BIND_PARAM_CAP {
             return Err(Refusal::SetCorrupt);
         }
-        self.rows
+        let written = self
+            .rows
             .counting()
             .exec_direct(sql, params)
             .map_err(storage_error)?;
+        note_write(sql, written);
         Ok(())
     }
 
@@ -1125,6 +1127,92 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             Effect::Uncharged(_,_)|Effect::RemoveUncharged(_)|Effect::Candidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates|Effect::RemoveCandidate(_)|Effect::Mark(_)=>unreachable!("chunk effects are coalesced by apply"),
         }
     }
+}
+
+/// Names each billed SQL write so a cost measurement can say which row it
+/// touched. Production builds drop the record; the counter itself is unchanged.
+#[cfg(feature = "test-hooks")]
+mod write_trace {
+    use std::sync::Mutex;
+
+    #[derive(Clone, serde::Serialize)]
+    pub struct Hit {
+        pub table: String,
+        pub kind: &'static str,
+        pub written: u64,
+    }
+
+    static HITS: Mutex<Vec<Hit>> = Mutex::new(Vec::new());
+
+    pub fn note(sql: &str, written: u64) {
+        if written == 0 {
+            return;
+        }
+        let lower = sql.trim_start().to_ascii_lowercase();
+        let kind = if lower.contains("on conflict") {
+            "upsert"
+        } else if lower.starts_with("insert") {
+            "insert"
+        } else if lower.starts_with("update") {
+            "update"
+        } else if lower.starts_with("delete") {
+            "delete"
+        } else if lower.starts_with("create") {
+            "create"
+        } else {
+            "other"
+        };
+        let table = [
+            "insert into ",
+            "update ",
+            "delete from ",
+            "create table if not exists ",
+            "create table ",
+        ]
+        .iter()
+        .find_map(|key| {
+            let start = lower.find(key)? + key.len();
+            let rest = sql.trim_start()[start..].trim_start();
+            Some(
+                rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("unknown")
+                    .to_string(),
+            )
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+        HITS.lock().unwrap_or_else(|p| p.into_inner()).push(Hit {
+            table,
+            kind,
+            written,
+        });
+    }
+
+    pub fn take() -> Vec<Hit> {
+        std::mem::take(&mut *HITS.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    pub fn clear() {
+        HITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+pub(crate) fn note_write(sql: &str, written: u64) {
+    write_trace::note(sql, written);
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn note_write(_sql: &str, _written: u64) {}
+
+#[cfg(feature = "test-hooks")]
+pub(crate) fn take_writes() -> serde_json::Value {
+    serde_json::json!(write_trace::take())
+}
+
+#[cfg(feature = "test-hooks")]
+pub(crate) fn clear_writes() {
+    write_trace::clear();
 }
 
 #[cfg(feature = "test-hooks")]

@@ -31,9 +31,11 @@ fn blob(value: impl AsRef<[u8]>) -> SqlParam {
     SqlParam::Blob(value.as_ref().to_vec())
 }
 fn exec<B: SqlBackend>(rows: &SqlRows<B>, sql: &str, args: &[SqlParam]) -> R<()> {
-    rows.counting()
+    let written = rows
+        .counting()
         .exec_direct(sql, args)
         .map_err(RowsError::Storage)?;
+    super::store::note_write(sql, written);
     Ok(())
 }
 fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(

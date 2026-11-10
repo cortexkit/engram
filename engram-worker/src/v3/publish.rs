@@ -37,10 +37,9 @@ fn number(value: u64) -> Decision<SqlParam> {
     i64::try_from(value).map(SqlParam::Integer).map_err(invalid)
 }
 fn exec<B: SqlBackend>(rows: &SqlRows<B>, sql: &str, params: &[SqlParam]) -> Decision<()> {
-    rows.counting()
-        .exec_direct(sql, params)
-        .map(|_| ())
-        .map_err(corrupt)
+    let written = rows.counting().exec_direct(sql, params).map_err(corrupt)?;
+    super::store::note_write(sql, written);
+    Ok(())
 }
 fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(
     rows: &SqlRows<B>,
@@ -243,6 +242,43 @@ pub(crate) async fn put_object(
     object_id: &str,
 ) -> Result<Response> {
     crate::objects::put_object_v3(req, env, object_id).await
+}
+
+/// Upload receipts the edge would mint after R2 accepted these claims.
+/// A cost measurement uses them so commit can check the same MACs without one
+/// PUT per object; the Durable Object writes do not depend on those PUTs.
+#[cfg(feature = "test-hooks")]
+pub(crate) fn upload_receipts<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    pub_id: Id,
+    batch_seq: u64,
+) -> Decision<(String, Vec<String>)> {
+    let store = SqlStore::new(rows)?;
+    let batch = store
+        .batch(BatchKey {
+            domain: Domain::Publish,
+            owner: pub_id,
+            seq_key: SeqKey::BatchSeq(batch_seq),
+        })?
+        .ok_or(Refusal::AdditionWithoutClaim)?;
+    let account_id = rows
+        .account_identity()
+        .map_err(corrupt)?
+        .and_then(|id| crate::decode_hex::<16>(&id))
+        .ok_or(Refusal::InvalidInput)?;
+    let keys = ReceiptKeys::derive(&crate::receipt_key(&account.env).map_err(corrupt)?);
+    let receipts = batch
+        .claims
+        .iter()
+        .map(|claim| {
+            crate::hex(&claim::mac(
+                &keys.upload,
+                &claim::upload_mac_input(account_id, batch.batch_id, claim),
+            ))
+        })
+        .collect();
+    Ok((crate::hex(&batch.batch_id), receipts))
 }
 
 pub(crate) async fn handle<B: SqlBackend + 'static>(
@@ -712,6 +748,14 @@ async fn commit<B: SqlBackend>(
         .put(mirror_key, bytes)
         .execute()
         .await?;
+    // The mirror is one Class A write. Record it on this request so the usage
+    // hour shows the put the commit just performed.
+    rows.counting()
+        .counters()
+        .add_usage(crate::metering::MeterDelta {
+            r2_class_a_ops: 1,
+            ..Default::default()
+        });
     #[cfg(feature = "test-hooks")]
     super::hooks::after_await(account, super::hooks::CrashPoint::MirrorPut)?;
     let result = store.transaction(|| {
