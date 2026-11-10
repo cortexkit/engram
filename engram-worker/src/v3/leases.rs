@@ -105,7 +105,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
     _account: &EngramAccountDo,
 ) -> Result<Response> {
     if route == Route::ContainerRead {
-        return super::unimplemented(route.key().1);
+        return super::sessions::handle(route, req, rows, _account).await;
     }
     let Some(device) = req
         .headers()

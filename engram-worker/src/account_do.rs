@@ -1438,6 +1438,9 @@ impl EngramAccountDo {
             self.rearm_publish_alarm(&rows).await?;
             return Ok(response);
         }
+        if let Some(response) = crate::v3::sessions::run_due(&rows, self, now).await {
+            return response;
+        }
         if let Some(task) = crate::v3::sweep::due_task(&rows, now) {
             return self.run_v3_alarm(task, &rows, now).await;
         }

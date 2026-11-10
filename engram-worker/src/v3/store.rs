@@ -561,11 +561,31 @@ record!(Container {
     closure_digest,
     handoff_to
 });
+struct ContainerRecord {
+    metadata: Container,
+    chunks: u32,
+    digest: Id,
+}
+record!(ContainerRecord {
+    metadata,
+    chunks,
+    digest
+});
 record!(Index {
     session_ref,
     kind,
     finalized,
     members
+});
+struct IndexRecord {
+    metadata: Index,
+    chunks: u32,
+    digest: Id,
+}
+record!(IndexRecord {
+    metadata,
+    chunks,
+    digest
 });
 record!(Pin {
     pin_id,
@@ -667,24 +687,49 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
         )
     }
     fn container(&self, id: Id) -> Result<Option<Container>> {
-        self.one(
+        let container = self.one::<ContainerRecord>(
             "SELECT payload FROM v3_containers WHERE session_ref=?",
             &[blob(id)],
-        )
+        )?;
+        container.map(|c| self.container_set(c)).transpose()
     }
     fn containers(&self) -> Result<Vec<Container>> {
-        self.pages(
+        self.pages::<ContainerRecord>(
             "v3_containers",
             &[("session_ref", KeyColumn::BlobA)],
             "1",
             &[],
-        )
+        )?
+        .into_iter()
+        .map(|c| self.container_set(c))
+        .collect()
     }
     fn index(&self, id: Id) -> Result<Option<Index>> {
-        self.one(
+        self.one::<IndexRecord>(
             "SELECT payload FROM v3_index_sets WHERE index_id=?",
             &[blob(id)],
-        )
+        )?
+        .map(|record| {
+            let mut index = record.metadata;
+            if index.finalized {
+                let key = OwnerKey::index(id);
+                index.members = engram_core::cloud::v3::idset::read(
+                    key,
+                    0,
+                    record.chunks,
+                    record.digest,
+                    |chunk| {
+                        SetStore::prepared(self.rows)
+                            .get_chunk(key, chunk)
+                            .ok()
+                            .flatten()
+                    },
+                )
+                .map_err(storage_error)?;
+            }
+            Ok(index)
+        })
+        .transpose()
     }
     fn pins(&self) -> Result<Vec<Pin>> {
         self.pages(
@@ -755,6 +800,100 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             .map(|(_, at)| at.saturating_add(30 * 24 * 60 * 60 * 1000))
             .min())
     }
+
+    fn put_index(&self, id: Id, index: &Index) -> Result<()> {
+        if let Some(old) = self.index(id)? {
+            if old.finalized {
+                return if old == *index {
+                    Ok(())
+                } else {
+                    Err(Refusal::InvalidInput)
+                };
+            }
+        }
+        let chunks = u32::try_from(
+            index
+                .members
+                .len()
+                .div_ceil(engram_core::cloud::v3::idset::IDSET_CHUNK_IDS)
+                .max(1),
+        )
+        .map_err(storage_error)?;
+        if index.finalized {
+            let key = OwnerKey::index(id);
+            SetStore::prepared(self.rows).put_chunks(
+                key,
+                &engram_core::cloud::v3::idset::encode(key, 0, &index.members)
+                    .map_err(storage_error)?,
+            )?;
+        } else if !index.members.is_empty() {
+            return Err(Refusal::InvalidInput);
+        }
+        let mut metadata = index.clone();
+        metadata.members.clear();
+        let record = IndexRecord {
+            metadata,
+            chunks,
+            digest: engram_core::cloud::v3::idset::content_digest(&index.members),
+        };
+        let payload = [&[0], encode(&record).as_slice()].concat();
+        self.exec("INSERT INTO v3_index_sets(index_id,session_ref,kind,finalized,expected_count,payload) VALUES(?,?,?,?,?,?) ON CONFLICT(index_id) DO UPDATE SET session_ref=excluded.session_ref,kind=excluded.kind,finalized=excluded.finalized,expected_count=excluded.expected_count,payload=excluded.payload",&[blob(id),blob(index.session_ref),SqlParam::Integer(match index.kind{IndexKind::Leaf=>0,IndexKind::Super=>1}),SqlParam::Integer(i64::from(index.finalized)),number(index.members.len() as u64)?,blob(payload)])
+    }
+    fn container_set(&self, record: ContainerRecord) -> Result<Container> {
+        let mut c = record.metadata;
+        let key = OwnerKey::container(c.session_ref, c.set_version);
+        let sets = SetStore::prepared(self.rows);
+        c.set =
+            engram_core::cloud::v3::idset::read(key, 0, record.chunks, record.digest, |chunk| {
+                sets.get_chunk(key, chunk).ok().flatten()
+            })
+            .map_err(storage_error)?;
+        Ok(c)
+    }
+
+    fn put_container(&self, c: &Container) -> Result<()> {
+        let old = self.one::<ContainerRecord>(
+            "SELECT payload FROM v3_containers WHERE session_ref=?",
+            &[blob(c.session_ref)],
+        )?;
+        let sets = SetStore::prepared(self.rows);
+        if old
+            .as_ref()
+            .is_none_or(|old| old.metadata.set_version != c.set_version)
+        {
+            let key = OwnerKey::container(c.session_ref, c.set_version);
+            sets.put_chunks(
+                key,
+                &engram_core::cloud::v3::idset::encode(key, 0, &c.set).map_err(storage_error)?,
+            )?;
+            if let Some(old) = &old {
+                sets.delete_set(OwnerKey::container(c.session_ref, old.metadata.set_version))?;
+            }
+        }
+        // Binding-only changes must not rewrite the protected set. The small
+        // container payload holds metadata; immutable IdSet chunks hold its ids.
+        let mut metadata = c.clone();
+        metadata.set.clear();
+        let record = ContainerRecord {
+            metadata,
+            chunks: u32::try_from(
+                c.set
+                    .len()
+                    .div_ceil(engram_core::cloud::v3::idset::IDSET_CHUNK_IDS)
+                    .max(1),
+            )
+            .map_err(storage_error)?,
+            digest: engram_core::cloud::v3::idset::content_digest(&c.set),
+        };
+        if let Some(old) = old.filter(|old| old.metadata.set_version == c.set_version) {
+            if old.chunks != record.chunks || old.digest != record.digest {
+                return Err(Refusal::SetCorrupt);
+            }
+        }
+        let payload = [&[0], encode(&record).as_slice()].concat();
+        self.exec("INSERT INTO v3_containers(session_ref,holder_device,holder_term,released,bind_gen,token_seq,token_object_id,token_digest,header_hash,set_version,closure_digest,handoff_to,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_ref) DO UPDATE SET holder_device=excluded.holder_device,holder_term=excluded.holder_term,released=excluded.released,bind_gen=excluded.bind_gen,token_seq=excluded.token_seq,token_object_id=excluded.token_object_id,token_digest=excluded.token_digest,header_hash=excluded.header_hash,set_version=excluded.set_version,closure_digest=excluded.closure_digest,handoff_to=excluded.handoff_to,payload=excluded.payload",&[blob(c.session_ref),blob(c.holder_device),number(c.holder_term)?,SqlParam::Integer(i64::from(c.released)),number(c.bind_gen)?,number(c.head.seq)?,c.head.token_object_id.map_or(SqlParam::Null,|id|blob(id.0)),c.head.token_digest.map_or(SqlParam::Null,|id|blob(id.0)),c.head.header_hash.map_or(SqlParam::Null,|id|blob(id.0)),number(u64::from(c.set_version))?,blob(c.closure_digest),c.handoff_to.map_or(SqlParam::Null,blob),blob(payload)])
+    }
+
     fn read_chunks<T: Binary>(&self, table: &str, epoch: Option<i64>) -> Result<Vec<T>> {
         #[derive(Deserialize)]
         struct Row {
@@ -962,16 +1101,8 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                 self.exec("INSERT INTO v3_generations(device,rank,manifest_id,state,quarantined_at,object_count,payload) VALUES(?,?,?,?,?,?,?) ON CONFLICT(device,rank) DO UPDATE SET manifest_id=excluded.manifest_id,state=excluded.state,quarantined_at=excluded.quarantined_at,object_count=excluded.object_count,payload=excluded.payload",&[blob(g.key.device),number(g.key.rank)?,blob(g.manifest),SqlParam::Integer(state),at,number(g.full.len() as u64)?,blob(payload)])
             }
             Effect::Head(device,id)=>self.exec("INSERT INTO v3_floors(device,head) VALUES(?,?) ON CONFLICT(device) DO UPDATE SET head=excluded.head",&[blob(device),blob(id)]),
-            Effect::Container(c)=>{
-                self.drop_previous("v3_containers", "session_ref=?", &[blob(c.session_ref)])?;
-                let mut key=owner(130,c.session_ref);key.version=c.set_version;
-                let payload=self.encode_record(key,c,true)?;
-                self.exec("INSERT INTO v3_containers(session_ref,holder_device,holder_term,released,bind_gen,token_seq,token_object_id,token_digest,header_hash,set_version,closure_digest,handoff_to,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_ref) DO UPDATE SET holder_device=excluded.holder_device,holder_term=excluded.holder_term,released=excluded.released,bind_gen=excluded.bind_gen,token_seq=excluded.token_seq,token_object_id=excluded.token_object_id,token_digest=excluded.token_digest,header_hash=excluded.header_hash,set_version=excluded.set_version,closure_digest=excluded.closure_digest,handoff_to=excluded.handoff_to,payload=excluded.payload",&[blob(c.session_ref),blob(c.holder_device),number(c.holder_term)?,SqlParam::Integer(i64::from(c.released)),number(c.bind_gen)?,number(c.head.seq)?,c.head.token_object_id.map_or(SqlParam::Null,|id|blob(id.0)),c.head.token_digest.map_or(SqlParam::Null,|id|blob(id.0)),c.head.header_hash.map_or(SqlParam::Null,|id|blob(id.0)),number(u64::from(c.set_version))?,blob(c.closure_digest),c.handoff_to.map_or(SqlParam::Null,blob),blob(payload)])
-            }
-            Effect::Index(id,index)=>{
-                let payload=self.encode_record(owner(131,*id),index,true)?;
-                self.exec("INSERT INTO v3_index_sets(index_id,session_ref,kind,finalized,expected_count,payload) VALUES(?,?,?,?,?,?) ON CONFLICT(index_id) DO UPDATE SET session_ref=excluded.session_ref,kind=excluded.kind,finalized=excluded.finalized,expected_count=excluded.expected_count,payload=excluded.payload",&[blob(id),blob(index.session_ref),SqlParam::Integer(match index.kind{IndexKind::Leaf=>0,IndexKind::Super=>1}),SqlParam::Integer(i64::from(index.finalized)),number(index.members.len() as u64)?,blob(payload)])
-            }
+            Effect::Container(c)=>self.put_container(c),
+            Effect::Index(id,index)=>self.put_index(*id,index),
             Effect::Pin(p)=>{
                 let payload=self.encode_record(owner(132,p.pin_id),p,true)?;
                 self.exec("INSERT INTO v2_pins(pin_id,device,rank,created_at,expires_at,scope) VALUES(?,?,?,0,?,?) ON CONFLICT(pin_id) DO UPDATE SET device=excluded.device,rank=excluded.rank,expires_at=excluded.expires_at,scope=excluded.scope",&[blob(p.pin_id),blob(p.generation.device),number(p.generation.rank)?,number(p.expires_at)?,blob(payload)])
@@ -1130,11 +1261,13 @@ fn sql_conformance<B: SqlBackend>(store: &SqlStore<B>) -> Result<()> {
     let sets = SetStore::prepared(store.rows);
     let mut session_ref = [0; 16];
     session_ref[..8].copy_from_slice(&12u64.to_be_bytes());
-    let mut old = owner(130, session_ref);
-    old.version = 9;
+    let old = OwnerKey::container(session_ref, 9);
     let mut current = old;
     current.version = 10;
     if sets.get_chunk(old, 0)?.is_some() || sets.get_chunk(current, 0)?.is_none() {
+        return Err(Refusal::SetCorrupt);
+    }
+    if !store.query::<PayloadRow>("SELECT bytes AS payload FROM v3_set_chunks WHERE substr(owner_key,1,1)=x'82' AND substr(owner_key,5,16)=? LIMIT 1", &[blob(session_ref)])?.is_empty() {
         return Err(Refusal::SetCorrupt);
     }
     let chunks = idset::encode(a, 2, &ids).map_err(storage_error)?;

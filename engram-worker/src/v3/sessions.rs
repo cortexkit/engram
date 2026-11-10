@@ -1,24 +1,1687 @@
-use super::routes::Route;
+//! Account Durable Object session transactions. All awaits finish before checking
+//! the writer's active device lease, term and instance. Closure admission and the
+//! associated SQL writes after that check cannot suspend.
+
+use super::{
+    leases,
+    routes::{AlarmTask, Route},
+    set_store::{storage_error, SetStore},
+    store::SqlStore,
+};
 use crate::account_do::{
-    rows_sql::{SqlBackend, SqlRows},
+    rows_sql::{AccountRows, SqlBackend, SqlParam, SqlRows},
     EngramAccountDo,
 };
+use engram_core::cloud::v3::{
+    claim::{self, ReceiptContext, ReceiptKeys},
+    closure::{self, Index, IndexKind},
+    decide::{self, Receipts, UploadProof},
+    idset::{self, OwnerKey},
+    refusal::Refusal,
+    session::{self, Head, Header, Hex, SessionReply, SessionRequest, SetUpdate, Uploaded},
+    session_wire::{self as wire, Reply},
+    store::*,
+    Id,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use worker::{Request, Response, Result};
+
+type Decision<T> = std::result::Result<T, Refusal>;
+const DAY: u64 = 86_400_000;
+const PAGE: usize = 256;
+const SESSION_BATCH_EXPIRY: i64 = 120;
+const SESSION_INDEX_EXPIRY: i64 = 121;
+const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS v3_session_headers (session_ref BLOB PRIMARY KEY, payload BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_session_indexes (index_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, declared_at INTEGER NOT NULL, payload BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_session_index_chunks (index_id BLOB NOT NULL, chunk INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(index_id,chunk)) WITHOUT ROWID",
+];
+fn blob(v: impl AsRef<[u8]>) -> SqlParam {
+    SqlParam::Blob(v.as_ref().to_vec())
+}
+fn number(v: u64) -> Decision<SqlParam> {
+    i64::try_from(v)
+        .map(SqlParam::Integer)
+        .map_err(storage_error)
+}
+fn exec<B: SqlBackend>(rows: &SqlRows<B>, sql: &str, params: &[SqlParam]) -> Decision<()> {
+    rows.counting()
+        .exec_direct(sql, params)
+        .map(|_| ())
+        .map_err(storage_error)
+}
+fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(
+    rows: &SqlRows<B>,
+    sql: &str,
+    params: &[SqlParam],
+) -> Decision<Vec<T>> {
+    rows.counting()
+        .query_typed::<T>(sql, params)
+        .map(|rs| rs.into_iter().map(|r| r.into_inner()).collect())
+        .map_err(storage_error)
+}
+#[derive(Deserialize)]
+struct Payload {
+    #[serde(with = "serde_bytes")]
+    payload: Vec<u8>,
+}
+fn load<B: SqlBackend, T: for<'de> Deserialize<'de>>(
+    rows: &SqlRows<B>,
+    sql: &str,
+    params: &[SqlParam],
+) -> Decision<Option<T>> {
+    query::<_, Payload>(rows, sql, params)?
+        .pop()
+        .map(|r| serde_json::from_slice(&r.payload).map_err(storage_error))
+        .transpose()
+}
+fn json<T: Serialize>(v: &T) -> Decision<SqlParam> {
+    Ok(blob(serde_json::to_vec(v).map_err(storage_error)?))
+}
+fn prepare<B: SqlBackend>(rows: &SqlRows<B>) -> Decision<()> {
+    for sql in SCHEMA {
+        exec(rows, sql, &[])?;
+    }
+    Ok(())
+}
+fn schedule<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    kind: i64,
+    key: String,
+    deadline: u64,
+    payload: serde_json::Value,
+) -> Decision<()> {
+    exec(rows,"INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(?,?,?,?) ON CONFLICT(kind,task_key) DO NOTHING", &[SqlParam::Integer(kind),SqlParam::Text(key),SqlParam::Text(payload.to_string()),number(deadline)?])
+}
+fn response<T: Serialize>(r: Decision<T>) -> Result<Response> {
+    match r {
+        Ok(reply) => Response::from_json(&reply),
+        Err(code) => {
+            if matches!(
+                code,
+                Refusal::ObjectBeingDeleted | Refusal::ClosureDigestMismatch
+            ) {
+                worker::console_error!("v3 session invariant breach: {}", code.code());
+            }
+            crate::typed_error(code.http_status(), code.code())
+        }
+    }
+}
+fn bound<B: SqlBackend>(s: &SqlStore<'_, B>, id: Id, w: Writer) -> Decision<Container> {
+    let c = s.container(id)?.ok_or(Refusal::ContainerNotBound)?;
+    if c.holder_device != w.device || c.holder_term != w.term || c.released {
+        return Err(Refusal::TakenOver);
+    }
+    if c.handoff_to.is_some() {
+        return Err(Refusal::ContainerHandedOff);
+    }
+    Ok(c)
+}
+fn proof<B: SqlBackend>(s: &SqlStore<'_, B>, owner: Id, u: &Uploaded) -> Decision<UploadProof> {
+    let batch = s
+        .owner_batches(Domain::Session, owner)?
+        .into_iter()
+        .find(|b| b.batch_id == u.batch_id.0)
+        .ok_or(Refusal::AdditionWithoutClaim)?;
+    Ok(UploadProof {
+        key: batch.key,
+        batch_id: u.batch_id.0,
+        object_id: u.object_id.0,
+        receipt: u.receipt.0,
+    })
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Headers {
+    interval: Vec<Header>,
+    archives: Vec<Hex<16>>,
+    last_fold: bool,
+    cut_id: Option<Hex<16>>,
+    sender: Option<Hex<16>>,
+}
+fn headers<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> Decision<Headers> {
+    Ok(load(
+        rows,
+        "SELECT payload FROM v3_session_headers WHERE session_ref=?",
+        &[blob(id)],
+    )?
+    .unwrap_or_default())
+}
+fn save_headers<B: SqlBackend>(rows: &SqlRows<B>, id: Id, h: &Headers) -> Decision<()> {
+    exec(rows,"INSERT INTO v3_session_headers(session_ref,payload) VALUES(?,?) ON CONFLICT(session_ref) DO UPDATE SET payload=excluded.payload", &[blob(id),json(h)?])
+}
+#[derive(Serialize, Deserialize)]
+struct IndexMeta {
+    session_ref: Hex<16>,
+    index: Uploaded,
+    count: u32,
+    digest: Hex<16>,
+    finalized: bool,
+}
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct Chunk {
+    members: Vec<Hex<16>>,
+    receipts: Vec<Uploaded>,
+}
+fn index_meta<B: SqlBackend>(rows: &SqlRows<B>, id: Id, owner: Id) -> Decision<IndexMeta> {
+    let m: IndexMeta = load(
+        rows,
+        "SELECT payload FROM v3_session_indexes WHERE index_id=?",
+        &[blob(id)],
+    )?
+    .ok_or(Refusal::InvalidInput)?;
+    if m.session_ref.0 != owner {
+        return Err(Refusal::InvalidInput);
+    }
+    Ok(m)
+}
+fn closure_ids<B: SqlBackend>(store: &SqlStore<'_, B>, c: &Container) -> Decision<Vec<Id>> {
+    let Some(token) = c.head.token_object_id else {
+        return Ok(vec![]);
+    };
+    let mut error = None;
+    let ids = closure::closure(c.session_ref, &c.set, token.0, |id| {
+        match store.index(*id) {
+            Ok(i) => i,
+            Err(e) => {
+                error = Some(e);
+                None
+            }
+        }
+    })
+    .map_err(storage_error)?;
+    if let Some(e) = error {
+        return Err(e);
+    }
+    Ok(ids)
+}
+fn read_container<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    store: &SqlStore<'_, B>,
+    id: Id,
+    now: u64,
+) -> Decision<SessionReply> {
+    let container = if let Some(c) = store.container(id)? {
+        let lease = store.lease(c.holder_device)?;
+        let h = headers(rows, id)?;
+        Some(session::Container {
+            holder_device: Hex(c.holder_device),
+            holder_term: c.holder_term,
+            holder_instance_id: Hex(lease.as_ref().map_or([0; 16], |l| l.instance)),
+            holder_lease_expires_at: lease.as_ref().map_or(0, |l| l.expires_at),
+            holder_lease_unexpired: lease.is_some_and(|l| l.expires_at > now),
+            released: c.released,
+            bind_gen: c.bind_gen,
+            head: c.head,
+            set_version: c.set_version,
+            set: c.set.into_iter().map(Hex).collect(),
+            closure_digest: Hex(c.closure_digest),
+            header_interval: h.interval,
+            cumulative_archive_index: h.archives,
+            last_cas_was_fold: h.last_fold,
+            plane: 3,
+            handoff_to: c.handoff_to.map(Hex),
+            cut_id: h.cut_id,
+            parked: false,
+            forked: false,
+        })
+    } else {
+        None
+    };
+    Ok(SessionReply::ContainerRead {
+        now_do_ms: now,
+        container,
+    })
+}
+
+fn cas<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    store: &SqlStore<'_, B>,
+    request: SessionRequest,
+    writer: Writer,
+    receipts: Receipts<'_>,
+    generation: u32,
+    now: u64,
+) -> Decision<SessionReply> {
+    let SessionRequest::SessionCas {
+        session_ref,
+        expected_seq,
+        seq,
+        token,
+        header,
+        fold_marker,
+        set,
+        receipts: uploaded,
+        new_set_digest,
+        closure_digest,
+        ..
+    } = request
+    else {
+        return Err(Refusal::InvalidInput);
+    };
+    let mut h = headers(rows, session_ref.0)?;
+    let old = match bound(store, session_ref.0, writer) {
+        Err(Refusal::TakenOver) if h.sender == Some(Hex(writer.device)) => {
+            return Err(Refusal::ContainerHandedOff)
+        }
+        result => result?,
+    };
+    let set = match set {
+        SetUpdate::Full(ids) => ids.into_iter().map(|id| id.0).collect(),
+        SetUpdate::Delta { added, removed } => {
+            if !added.windows(2).all(|w| w[0].0 < w[1].0)
+                || !removed.windows(2).all(|w| w[0].0 < w[1].0)
+            {
+                return Err(Refusal::InvalidInput);
+            }
+            let mut set = old.set.iter().copied().collect::<BTreeSet<_>>();
+            for id in removed {
+                set.remove(&id.0);
+            }
+            for id in added {
+                set.insert(id.0);
+            }
+            set.into_iter().collect()
+        }
+    };
+    let uploads = uploaded
+        .iter()
+        .chain([&token])
+        .filter_map(|u| proof(store, session_ref.0, u).ok())
+        .collect();
+    let head = Head {
+        seq,
+        token_object_id: Some(token.object_id),
+        token_digest: Some(Hex(header.0.token_blob_b3)),
+        header_hash: Some(Hex(header.0.hash().map_err(storage_error)?)),
+    };
+    let effects = decide::session_cas(
+        store,
+        decide::Cas {
+            session_ref: session_ref.0,
+            writer,
+            expected_seq,
+            head: head.clone(),
+            set,
+            set_digest: new_set_digest.0,
+            closure_digest: closure_digest.0,
+            uploads,
+        },
+        receipts,
+        now,
+    )?;
+    #[derive(Deserialize)]
+    struct Key {
+        #[serde(with = "serde_bytes")]
+        pubkey: Vec<u8>,
+    }
+    let key = query::<_, Key>(
+        rows,
+        "SELECT pubkey FROM v2_roster_keys WHERE device=?",
+        &[blob(writer.device)],
+    )?
+    .into_iter()
+    .any(|k| {
+        k.pubkey
+            .as_slice()
+            .try_into()
+            .ok()
+            .and_then(|b| ed25519_dalek::VerifyingKey::from_bytes(b).ok())
+            .is_some_and(|k| header.0.verify(&k))
+    });
+    if !key {
+        return Err(Refusal::InvalidInput);
+    }
+    let body = &header.0.body;
+    if body.session_ref != session_ref.0
+        || body.holder != writer.device
+        || body.term != writer.term
+        || body.token_seq != seq
+        || body.account_id != receipts.account
+        || body.account_generation != generation
+        || rows.control_head().map_err(storage_error)? != body.control_head
+        || body.predecessor_header_hash != old.head.header_hash.map_or([0; 32], |h| h.0)
+    {
+        return Err(Refusal::InvalidInput);
+    }
+    let token_proof = proof(store, session_ref.0, &token)?;
+    let batch = store
+        .batch(token_proof.key)?
+        .ok_or(Refusal::AdditionWithoutClaim)?;
+    if !batch.claims.iter().any(|c| {
+        c.object_id == token.object_id.0
+            && c.wire_b3 == header.0.token_blob_b3
+            && c.object_type == engram_core::envelope::ObjectType::Token as u8
+    }) {
+        return Err(Refusal::InvalidInput);
+    }
+    if let Some(fold) = fold_marker {
+        if fold.0.digest().map_err(storage_error)? != header.0.fold_b3 {
+            return Err(Refusal::InvalidInput);
+        }
+        h.archives = fold
+            .0
+            .cumulative_index
+            .iter()
+            .map(|r| Hex(r.object_id))
+            .collect();
+        h.interval.clear();
+        h.last_fold = true;
+    } else {
+        if header.0.fold_b3 != [0; 32] {
+            return Err(Refusal::InvalidInput);
+        }
+        h.last_fold = false;
+    }
+    h.interval.push(*header);
+    if h.interval.len() > engram_core::cloud::token::HEADER_INTERVAL_LIMIT {
+        return Err(Refusal::InvalidInput);
+    }
+    store.apply(&effects)?;
+    save_headers(rows, session_ref.0, &h)?;
+    Ok(SessionReply::SessionCasCommitted {
+        head,
+        bind_gen: old.bind_gen,
+    })
+}
+
+fn mutate<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    store: &SqlStore<'_, B>,
+    e: wire::Envelope,
+    writer: Writer,
+    receipts: Receipts<'_>,
+    context: ReceiptContext,
+    now: u64,
+) -> Decision<Reply> {
+    let owner = e.session_ref.0;
+    match e.request {
+        wire::Request::ClaimBatch { client_key, claims } => {
+            let key = BatchKey {
+                domain: Domain::Session,
+                owner,
+                seq_key: SeqKey::ClientKey(client_key.0),
+            };
+            let mut batch_id = [0; 16];
+            getrandom::getrandom(&mut batch_id).map_err(storage_error)?;
+            store.apply(&decide::claim_admission(
+                store,
+                decide::ClaimRequest {
+                    key,
+                    batch_id,
+                    device: writer.device,
+                    claims,
+                    writer: Some(writer),
+                },
+                now,
+            )?)?;
+            let b = store.batch(key)?.ok_or(Refusal::SetCorrupt)?;
+            if b.state == BatchState::Open {
+                schedule(
+                    rows,
+                    SESSION_BATCH_EXPIRY,
+                    format!("{}:{}", crate::hex(&owner), crate::hex(&client_key.0)),
+                    b.expires_at,
+                    serde_json::json!({"session_ref":Hex(owner),"client_key":client_key}),
+                )?;
+            }
+            Ok(Reply::Claimed {
+                batch_id: Hex(b.batch_id),
+                expires_at: b.expires_at,
+                receipts: b
+                    .claims
+                    .iter()
+                    .map(|c| {
+                        Hex(claim::mac(
+                            &receipts.keys.claim,
+                            &claim::claim_mac_input(context, b.batch_id, c, b.expires_at),
+                        ))
+                    })
+                    .collect(),
+            })
+        }
+        wire::Request::IndexDeclare {
+            index: upload,
+            kind,
+            count,
+            digest,
+        } => {
+            bound(store, owner, writer)?;
+            let p = proof(store, owner, &upload)?;
+            let index = Index {
+                session_ref: owner,
+                kind: match kind {
+                    wire::IndexKind::Leaf => IndexKind::Leaf,
+                    wire::IndexKind::Super => IndexKind::Super,
+                },
+                finalized: false,
+                members: vec![],
+            };
+            store.apply(&decide::index_declare(
+                store,
+                upload.object_id.0,
+                index,
+                writer,
+                &p,
+                receipts,
+                now,
+            )?)?;
+            let m = IndexMeta {
+                session_ref: e.session_ref,
+                index: upload,
+                count,
+                digest,
+                finalized: false,
+            };
+            exec(rows,"INSERT INTO v3_session_indexes(index_id,session_ref,declared_at,payload) VALUES(?,?,?,?)", &[blob(m.index.object_id.0),blob(owner),number(now)?,json(&m)?])?;
+            schedule(
+                rows,
+                SESSION_INDEX_EXPIRY,
+                crate::hex(&m.index.object_id.0),
+                now.checked_add(DAY).ok_or(Refusal::InvalidInput)?,
+                serde_json::Value::Null,
+            )?;
+            Ok(Reply::IndexDeclared)
+        }
+        wire::Request::IndexChunk {
+            index_id,
+            chunk,
+            members,
+            receipts: uploads,
+        } => {
+            bound(store, owner, writer)?;
+            let m = index_meta(rows, index_id.0, owner)?;
+            if m.finalized || members.len() > idset::IDSET_CHUNK_IDS {
+                return Err(Refusal::InvalidInput);
+            }
+            let c = Chunk {
+                members,
+                receipts: uploads,
+            };
+            if serde_json::to_vec(&c).map_err(storage_error)?.len() > 512 * 1024 {
+                return Err(Refusal::InvalidInput);
+            }
+            let proofs = c
+                .receipts
+                .iter()
+                .filter_map(|u| proof(store, owner, u).ok())
+                .collect::<Vec<_>>();
+            decide::index_finalize(
+                store,
+                index_id.0,
+                c.members.iter().map(|id| id.0).collect(),
+                writer,
+                &proofs,
+                receipts,
+                now,
+            )?;
+            if let Some(old) = load::<_, Chunk>(
+                rows,
+                "SELECT payload FROM v3_session_index_chunks WHERE index_id=? AND chunk=?",
+                &[blob(index_id.0), number(u64::from(chunk))?],
+            )? {
+                if old != c {
+                    return Err(Refusal::InvalidInput);
+                }
+            } else {
+                exec(
+                    rows,
+                    "INSERT INTO v3_session_index_chunks(index_id,chunk,payload) VALUES(?,?,?)",
+                    &[blob(index_id.0), number(u64::from(chunk))?, json(&c)?],
+                )?;
+            }
+            Ok(Reply::IndexChunkStored)
+        }
+        wire::Request::IndexFinalize { index_id } => {
+            bound(store, owner, writer)?;
+            let mut m = index_meta(rows, index_id.0, owner)?;
+            if m.finalized {
+                return Ok(Reply::IndexFinalized);
+            }
+            #[derive(Deserialize)]
+            struct ChunkRow {
+                chunk: u32,
+                #[serde(with = "serde_bytes")]
+                payload: Vec<u8>,
+            }
+            let mut chunks = Vec::new();
+            let mut next = 0;
+            loop {
+                let page = query::<_,ChunkRow>(rows,"SELECT chunk,payload FROM v3_session_index_chunks WHERE index_id=? AND chunk>=? ORDER BY chunk LIMIT 256", &[blob(index_id.0),number(next)?])?;
+                let len = page.len();
+                for row in page {
+                    if u64::from(row.chunk) != next {
+                        return Err(Refusal::InvalidInput);
+                    }
+                    chunks.push(
+                        serde_json::from_slice::<Chunk>(&row.payload).map_err(storage_error)?,
+                    );
+                    next += 1;
+                }
+                if len < PAGE {
+                    break;
+                }
+            }
+            let members = chunks
+                .iter()
+                .flat_map(|c| c.members.iter().map(|id| id.0))
+                .collect::<Vec<_>>();
+            if members.len() != m.count as usize || idset::content_digest(&members) != m.digest.0 {
+                return Err(Refusal::SetDigestMismatch);
+            }
+            let proofs = chunks
+                .iter()
+                .flat_map(|c| &c.receipts)
+                .filter_map(|u| proof(store, owner, u).ok())
+                .collect::<Vec<_>>();
+            store.apply(&decide::index_finalize(
+                store,
+                index_id.0,
+                members.clone(),
+                writer,
+                &proofs,
+                receipts,
+                now,
+            )?)?;
+            m.finalized = true;
+            exec(
+                rows,
+                "UPDATE v3_session_indexes SET payload=? WHERE index_id=?",
+                &[json(&m)?, blob(index_id.0)],
+            )?;
+            exec(
+                rows,
+                "DELETE FROM v3_session_index_chunks WHERE index_id=?",
+                &[blob(index_id.0)],
+            )?;
+            exec(
+                rows,
+                "DELETE FROM v2_tasks WHERE kind=? AND task_key=?",
+                &[
+                    SqlParam::Integer(SESSION_INDEX_EXPIRY),
+                    SqlParam::Text(crate::hex(&index_id.0)),
+                ],
+            )?;
+            Ok(Reply::IndexFinalized)
+        }
+        wire::Request::Handoff {
+            receiver,
+            cut_id,
+            expected_seq,
+            expected_bind_gen,
+        } => {
+            let mut c = bound(store, owner, writer)?;
+            if c.head.seq != expected_seq {
+                return Err(Refusal::HeadConflict);
+            }
+            if c.bind_gen != expected_bind_gen || receiver.0 == writer.device {
+                return Err(Refusal::TakenOver);
+            }
+            c.handoff_to = Some(receiver.0);
+            let mut h = headers(rows, owner)?;
+            h.cut_id = Some(cut_id);
+            h.sender = Some(Hex(writer.device));
+            store.apply(&[Effect::Container(c)])?;
+            save_headers(rows, owner, &h)?;
+            Ok(Reply::HandedOff)
+        }
+        wire::Request::Takeover {
+            cut_id,
+            expected_seq,
+            expected_bind_gen,
+        } => {
+            let mut c = store.container(owner)?.ok_or(Refusal::ContainerNotBound)?;
+            let h = headers(rows, owner)?;
+            if c.handoff_to != Some(writer.device)
+                || h.cut_id != Some(cut_id)
+                || c.bind_gen != expected_bind_gen
+            {
+                return Err(Refusal::TakenOver);
+            }
+            if c.head.seq != expected_seq {
+                return Err(Refusal::HeadConflict);
+            }
+            c.holder_device = writer.device;
+            c.holder_term = writer.term;
+            c.released = false;
+            c.handoff_to = None;
+            c.bind_gen = c.bind_gen.checked_add(1).ok_or(Refusal::InvalidInput)?;
+            let bind_gen = c.bind_gen;
+            store.apply(&[Effect::Container(c)])?;
+            Ok(Reply::TakenOver { bind_gen })
+        }
+    }
+}
 
 pub(crate) async fn handle<B: SqlBackend + 'static>(
     route: Route,
-    _req: &mut Request,
-    _rows: &SqlRows<B>,
-    _account: &EngramAccountDo,
+    req: &mut Request,
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
 ) -> Result<Response> {
-    super::unimplemented(route.key().1)
+    let body = match req.json::<serde_json::Value>().await {
+        Ok(b) => b,
+        Err(_) => return response::<Reply>(Err(Refusal::InvalidInput)),
+    };
+    let Some(device) = req
+        .headers()
+        .get(crate::DEVICE_PSEUDONYM_HEADER)?
+        .and_then(|v| crate::decode_hex::<16>(&v))
+    else {
+        return crate::typed_error(403, "device_token_required");
+    };
+    let store = match SqlStore::new(rows).and_then(|s| {
+        prepare(rows)?;
+        Ok(s)
+    }) {
+        Ok(s) => s,
+        Err(e) => return response::<Reply>(Err(e)),
+    };
+    let now = rows.request_time();
+    if matches!(route, Route::ContainerRead | Route::SessionCas) {
+        let mut body = body;
+        let Some(object) = body.as_object_mut() else {
+            return response::<Reply>(Err(Refusal::InvalidInput));
+        };
+        if object
+            .remove("operation")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .as_deref()
+            != Some(route.key().1)
+            || object.contains_key("op")
+        {
+            return response::<Reply>(Err(Refusal::InvalidInput));
+        }
+        object.insert("op".into(), route.key().1.trim_start_matches("v3.").into());
+        let request = match serde_json::from_value::<SessionRequest>(body) {
+            Ok(r) => r,
+            Err(_) => return response::<Reply>(Err(Refusal::InvalidInput)),
+        };
+        if let SessionRequest::ContainerRead { session_ref } = request {
+            return response(
+                store.transaction(|| read_container(rows, &store, session_ref.0, now)),
+            );
+        }
+        let SessionRequest::SessionCas {
+            term, instance_id, ..
+        } = &request
+        else {
+            return response::<Reply>(Err(Refusal::InvalidInput));
+        };
+        let writer = Writer {
+            device,
+            term: *term,
+            instance: instance_id.0,
+        };
+        let keys = ReceiptKeys::derive(&crate::receipt_key(&account.env)?);
+        let Some((account_id, generation)) = trusted_context(req)? else {
+            return crate::typed_error(403, "device_token_required");
+        };
+        if let Err(e) = leases::fence_and_renew(rows, writer, now, false) {
+            return response::<Reply>(Err(e));
+        }
+        return response(store.transaction(|| {
+            cas(
+                rows,
+                &store,
+                request,
+                writer,
+                Receipts {
+                    account: account_id,
+                    keys: &keys,
+                },
+                generation,
+                now,
+            )
+        }));
+    }
+    let envelope = match serde_json::from_value::<wire::Envelope>(body) {
+        Ok(e) => e,
+        Err(_) => return response::<Reply>(Err(Refusal::InvalidInput)),
+    };
+    if serde_json::to_value(&envelope.request)
+        .map_err(|e| worker::Error::RustError(e.to_string()))?["operation"]
+        != route.key().1
+    {
+        return response::<Reply>(Err(Refusal::InvalidInput));
+    }
+    let Some((account_id, generation)) = trusted_context(req)? else {
+        return crate::typed_error(403, "device_token_required");
+    };
+    let keys = ReceiptKeys::derive(&crate::receipt_key(&account.env)?);
+    let writer = Writer {
+        device,
+        term: envelope.term,
+        instance: envelope.instance_id.0,
+    };
+    if let Err(e) = leases::fence_and_renew(rows, writer, now, false) {
+        return response::<Reply>(Err(e));
+    }
+    response(store.transaction(|| {
+        mutate(
+            rows,
+            &store,
+            envelope,
+            writer,
+            Receipts {
+                account: account_id,
+                keys: &keys,
+            },
+            ReceiptContext::from_verified_account(account_id, generation),
+            now,
+        )
+    }))
+}
+fn trusted_context(req: &Request) -> Result<Option<(Id, u32)>> {
+    let path = req.path();
+    let owner = path.split('/').nth(2).unwrap_or_default();
+    Ok(req
+        .headers()
+        .get(crate::V3_RECEIPT_CONTEXT_HEADER)?
+        .as_deref()
+        .and_then(|v| v.split_once(':'))
+        .filter(|(id, _)| *id == owner)
+        .and_then(|(id, generation)| {
+            Some((crate::decode_hex::<16>(id)?, generation.parse().ok()?))
+        }))
+}
+
+/// Called in the completed-scan transaction, never during an in-flight mark.
+/// Completion is the reader fence: an unreachable, settled index can then be
+/// removed without invalidating a mark's closure expansion. Expiry-only calls
+/// pass false and remove only unfinished declarations older than one day.
+pub(crate) fn index_cleanup<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    now: u64,
+    completed_scan: bool,
+) -> Decision<()> {
+    let store = SqlStore::new(rows)?;
+    prepare(rows)?;
+    store.transaction(|| {
+        let mut live = BTreeSet::new();
+        if completed_scan {
+            for c in store.containers()? { live.extend(closure_ids(&store,&c)?); }
+        }
+        #[derive(Deserialize)] struct Row { #[serde(with="serde_bytes")] index_id: Vec<u8>, declared_at: u64, #[serde(with="serde_bytes")] payload: Vec<u8> }
+        let mut cursor = Vec::new();
+        loop {
+            let page = query::<_,Row>(rows,"SELECT index_id,declared_at,payload FROM v3_session_indexes WHERE index_id>? ORDER BY index_id LIMIT 256", &[blob(&cursor)])?;
+            for row in &page {
+                let id: Id = row.index_id.as_slice().try_into().map_err(storage_error)?;
+                let m: IndexMeta = serde_json::from_slice(&row.payload).map_err(storage_error)?;
+                let remove = if !m.finalized { now.saturating_sub(row.declared_at) >= DAY } else if completed_scan && !live.contains(&id) {
+                    let b = store.owner_batches(Domain::Session,m.session_ref.0)?.into_iter().find(|b| b.batch_id == m.index.batch_id.0);
+                    b.is_none_or(|b| b.claims.iter().position(|c| c.object_id == id).is_some_and(|p| b.settlements.get(p).is_some_and(|s| *s != Settlement::Pending)))
+                } else { false };
+                if remove {
+                    SetStore::prepared(rows).delete_set(OwnerKey::index(id))?;
+                    exec(rows,"DELETE FROM v3_index_sets WHERE index_id=?", &[blob(id)])?;
+                    exec(rows,"DELETE FROM v3_session_index_chunks WHERE index_id=?", &[blob(id)])?;
+                    exec(rows,"DELETE FROM v3_session_indexes WHERE index_id=?", &[blob(id)])?;
+                }
+            }
+            if page.len() < PAGE { return Ok(()); }
+            cursor = page.last().ok_or(Refusal::SetCorrupt)?.index_id.clone();
+        }
+    })
 }
 
 pub(crate) async fn alarm<B: SqlBackend + 'static>(
-    task: super::routes::AlarmTask,
-    _rows: &SqlRows<B>,
-    _account: &EngramAccountDo,
-    _now: u64,
+    task: AlarmTask,
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    now: u64,
 ) -> Result<Response> {
-    super::unimplemented(&format!("{task:?}"))
+    if task != AlarmTask::IndexExpiry {
+        return super::unimplemented(&format!("{task:?}"));
+    }
+    let result = expire_tasks(rows, now).and_then(|_| index_cleanup(rows, now, false));
+    if result.is_ok() {
+        if let Some(deadline) = rows
+            .earliest_alarm_deadline()
+            .map_err(|e| worker::Error::RustError(e.to_string()))?
+        {
+            crate::do_rows::storage(&account.state)
+                .set_alarm(
+                    deadline
+                        .saturating_sub(worker::Date::now().as_millis())
+                        .max(1) as i64,
+                )
+                .await?;
+        }
+    }
+    response(result)
+}
+
+#[derive(Deserialize)]
+struct ExpiryTask {
+    kind: i64,
+    task_key: String,
+    cursor: Option<String>,
+}
+fn expire_tasks<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> Decision<()> {
+    let store = SqlStore::new(rows)?;
+    prepare(rows)?;
+    store.transaction(|| {
+        let tasks = query::<_,ExpiryTask>(rows,"SELECT kind,task_key,cursor FROM v2_tasks WHERE kind BETWEEN 120 AND 129 AND deadline<=? ORDER BY deadline,kind,task_key LIMIT 256", &[number(now)?])?;
+        for task in tasks {
+            match task.kind {
+                SESSION_BATCH_EXPIRY => {
+                    #[derive(Deserialize)] struct Key { session_ref: Hex<16>, client_key: Hex<16> }
+                    let key: Key = serde_json::from_str(task.cursor.as_deref().ok_or(Refusal::SetCorrupt)?).map_err(storage_error)?;
+                    let key = BatchKey { domain: Domain::Session, owner: key.session_ref.0, seq_key: SeqKey::ClientKey(key.client_key.0) };
+                    if let Some(b) = store.batch(key)? {
+                        if b.state == BatchState::Open {
+                            store.apply(&decide::expire_session_batch(&store,key,now)?)?;
+                            // Expiry is per domain, resolution is shared: the
+                            // settlement task resolves Resolving batches of both
+                            // domains, so schedule it in this same transaction.
+                            super::settlement::arm(rows, now).map_err(storage_error)?;
+                        }
+                    }
+                }
+                // The alarm cleans all expired declarations once after this
+                // page, rather than re-reading the directory for every task.
+                SESSION_INDEX_EXPIRY => {},
+                _ => return Err(Refusal::SetCorrupt),
+            }
+            exec(rows,"DELETE FROM v2_tasks WHERE kind=? AND task_key=?", &[SqlParam::Integer(task.kind),SqlParam::Text(task.task_key)])?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) async fn run_due<B: SqlBackend + 'static>(
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    now: u64,
+) -> Option<Result<Response>> {
+    #[derive(Deserialize)]
+    struct Due {
+        deadline: u64,
+    }
+    match query::<_, Due>(
+        rows,
+        "SELECT deadline FROM v2_tasks WHERE kind BETWEEN 120 AND 129 AND deadline<=? LIMIT 1",
+        &[match number(now) {
+            Ok(n) => n,
+            Err(e) => return Some(response::<()>(Err(e))),
+        }],
+    ) {
+        Ok(tasks) if tasks.is_empty() => None,
+        Ok(tasks) => {
+            let _ = tasks[0].deadline;
+            Some(alarm(AlarmTask::IndexExpiry, rows, account, now).await)
+        }
+        Err(e) => Some(response::<()>(Err(e))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rows_sql::{CountingSql, InstanceGauge, RequestCounters};
+    use engram_core::client_ops::PublishClaim;
+    use std::sync::Arc;
+    type Sqlite = crate::session_sql_state::sql_fact_row_tests::Sqlite;
+    const OWNER: Id = [1; 16];
+    const DEVICE: Id = [2; 16];
+    const INDEX: Id = [3; 16];
+    const CHILD: Id = [4; 16];
+    const TOKEN: Id = [9; 16];
+    fn writer() -> Writer {
+        Writer {
+            device: DEVICE,
+            term: 1,
+            instance: [5; 16],
+        }
+    }
+    fn rows() -> SqlRows<Sqlite> {
+        let (backend, _) = crate::session_sql_state::sql_fact_row_tests::sql_rows();
+        let counters = RequestCounters::new(Arc::new(InstanceGauge::new("d2-sessions".into())));
+        let rows = SqlRows::new(CountingSql::new(backend, counters)).with_request_time(1);
+        let s = SqlStore::new(&rows).unwrap();
+        prepare(&rows).unwrap();
+        s.put_lease(
+            DEVICE,
+            &Lease {
+                term: 1,
+                instance: [5; 16],
+                expires_at: DAY * 3,
+            },
+            1,
+        )
+        .unwrap();
+        s.apply(&[Effect::Registers(Registers {
+            quota_bytes: 1_000_000,
+            ..Default::default()
+        })])
+        .unwrap();
+        s.apply(&decide::container_bind(&s, OWNER, writer(), &decide::empty_head(), 0, 1).unwrap())
+            .unwrap();
+        rows
+    }
+    fn batch(id: Id, settlement: Settlement) -> Batch {
+        Batch {
+            key: BatchKey {
+                domain: Domain::Session,
+                owner: OWNER,
+                seq_key: SeqKey::ClientKey(id),
+            },
+            batch_id: id,
+            device: DEVICE,
+            expires_at: DAY,
+            claims: vec![PublishClaim {
+                object_id: id,
+                object_type: 1,
+                wire_len: 100,
+                wire_b3: [0; 32],
+            }],
+            settlements: vec![settlement],
+            state: BatchState::Open,
+            named_seq: 0,
+        }
+    }
+    fn index(
+        rows: &SqlRows<Sqlite>,
+        id: Id,
+        kind: IndexKind,
+        finalized: bool,
+        members: Vec<Id>,
+        settlement: Settlement,
+    ) {
+        let s = SqlStore::new(rows).unwrap();
+        let b = batch(id, settlement);
+        let mut open = s.open_batches().unwrap();
+        open.insert(b.key);
+        s.apply(&[
+            Effect::Batches {
+                put: vec![b],
+                remove: vec![],
+                open,
+            },
+            Effect::Index(
+                id,
+                Index {
+                    session_ref: OWNER,
+                    kind,
+                    finalized,
+                    members: members.clone(),
+                },
+            ),
+        ])
+        .unwrap();
+        let m = IndexMeta {
+            session_ref: Hex(OWNER),
+            index: Uploaded {
+                object_id: Hex(id),
+                batch_id: Hex(id),
+                receipt: Hex([0; 16]),
+            },
+            count: members.len() as u32,
+            digest: Hex(idset::content_digest(&members)),
+            finalized,
+        };
+        exec(rows,"INSERT INTO v3_session_indexes(index_id,session_ref,declared_at,payload) VALUES(?,?,?,?)", &[blob(id),blob(OWNER),number(1).unwrap(),json(&m).unwrap()]).unwrap();
+    }
+    fn head(s: &SqlStore<'_, Sqlite>, set: Vec<Id>) {
+        let mut c = s.container(OWNER).unwrap().unwrap();
+        c.head = Head {
+            seq: 1,
+            token_object_id: Some(Hex(TOKEN)),
+            token_digest: Some(Hex([0; 32])),
+            header_hash: Some(Hex([0; 32])),
+        };
+        c.set = set;
+        c.set_version += 1;
+        c.closure_digest = idset::content_digest(&closure_ids(s, &c).unwrap());
+        s.apply(&[Effect::Container(c)]).unwrap();
+    }
+    #[test]
+    fn d2_index_cleanup_unfinished_exactly_twenty_four_hours() {
+        let rows = rows();
+        index(
+            &rows,
+            INDEX,
+            IndexKind::Leaf,
+            false,
+            vec![],
+            Settlement::Pending,
+        );
+        index_cleanup(&rows, DAY, false).unwrap();
+        assert!(SqlStore::new(&rows)
+            .unwrap()
+            .index(INDEX)
+            .unwrap()
+            .is_some());
+        index_cleanup(&rows, DAY + 1, false).unwrap();
+        assert!(SqlStore::new(&rows)
+            .unwrap()
+            .index(INDEX)
+            .unwrap()
+            .is_none());
+    }
+    #[test]
+    fn d2_index_cleanup_waits_for_own_settlement_completed_scan_and_transitive_reachability() {
+        let rows = rows();
+        let s = SqlStore::new(&rows).unwrap();
+        index(
+            &rows,
+            INDEX,
+            IndexKind::Leaf,
+            true,
+            vec![CHILD],
+            Settlement::Pending,
+        );
+        index_cleanup(&rows, 2, true).unwrap();
+        assert!(s.index(INDEX).unwrap().is_some());
+        let mut b = batch(INDEX, Settlement::Named);
+        b.named_seq = 1;
+        s.apply(&[Effect::Batches {
+            put: vec![b],
+            remove: vec![],
+            open: s.open_batches().unwrap(),
+        }])
+        .unwrap();
+        index_cleanup(&rows, 3, false).unwrap();
+        assert!(s.index(INDEX).unwrap().is_some());
+        let super_id = [6; 16];
+        index(
+            &rows,
+            super_id,
+            IndexKind::Super,
+            true,
+            vec![INDEX],
+            Settlement::Named,
+        );
+        head(&s, vec![super_id]);
+        index_cleanup(&rows, 4, true).unwrap();
+        assert!(s.index(INDEX).unwrap().is_some());
+        assert!(s.index(super_id).unwrap().is_some());
+        head(&s, vec![]);
+        index_cleanup(&rows, 5, true).unwrap();
+        assert!(s.index(INDEX).unwrap().is_none());
+        assert!(s.index(super_id).unwrap().is_none());
+    }
+    fn corrupt_index(rows: &SqlRows<Sqlite>, missing: bool) {
+        let key = OwnerKey::index(INDEX);
+        if missing {
+            SetStore::prepared(rows).delete_set(key).unwrap();
+        } else {
+            exec(
+                rows,
+                "UPDATE v3_set_chunks SET bytes=x'00' WHERE owner_key=?",
+                &[blob(key.encode())],
+            )
+            .unwrap();
+        }
+    }
+    #[test]
+    fn d2_missing_or_corrupt_index_chunk_refuses_cas() {
+        for missing in [true, false] {
+            let rows = rows();
+            let s = SqlStore::new(&rows).unwrap();
+            index(
+                &rows,
+                INDEX,
+                IndexKind::Leaf,
+                true,
+                vec![CHILD],
+                Settlement::Named,
+            );
+            head(&s, vec![INDEX]);
+            corrupt_index(&rows, missing);
+            assert_eq!(s.index(INDEX), Err(Refusal::SetCorrupt));
+            let c = s.container(OWNER).unwrap().unwrap();
+            let keys = ReceiptKeys::derive(&[8; 32]);
+            let mut next = c.head.clone();
+            next.seq += 1;
+            assert_eq!(
+                decide::session_cas(
+                    &s,
+                    decide::Cas {
+                        session_ref: OWNER,
+                        writer: writer(),
+                        expected_seq: 1,
+                        head: next,
+                        set: c.set.clone(),
+                        set_digest: idset::content_digest(&c.set),
+                        closure_digest: c.closure_digest,
+                        uploads: vec![]
+                    },
+                    Receipts {
+                        account: [7; 16],
+                        keys: &keys
+                    },
+                    2
+                ),
+                Err(Refusal::SetCorrupt)
+            );
+        }
+    }
+    #[test]
+    fn d2_missing_or_corrupt_index_chunk_refuses_sweep() {
+        for missing in [true, false] {
+            let rows = rows();
+            let s = SqlStore::new(&rows).unwrap();
+            index(
+                &rows,
+                INDEX,
+                IndexKind::Leaf,
+                true,
+                vec![CHILD],
+                Settlement::Named,
+            );
+            head(&s, vec![INDEX]);
+            corrupt_index(&rows, missing);
+            assert_eq!(s.index(INDEX), Err(Refusal::SetCorrupt));
+            assert_eq!(decide::live_contributors(&s, 2), Err(Refusal::SetCorrupt));
+            s.apply(&decide::mark(&s, 2).unwrap()).unwrap();
+            assert!(s.registers().unwrap().halted);
+            assert!(s.mark().unwrap().is_none());
+        }
+    }
+    fn deletion(s: &SqlStore<'_, Sqlite>, id: Id, state: DeleteState) {
+        s.apply(&[Effect::Deletion(Deletion {
+            batch_id: [8; 16],
+            members: vec![Candidate {
+                object: Object {
+                    id,
+                    wire_len: 100,
+                    uploaded_at: 0,
+                },
+                first_seen: 0,
+                uncharged: false,
+                abandoned: false,
+            }],
+            state,
+            decremented: false,
+            deleted_at: None,
+        })])
+        .unwrap();
+    }
+    #[test]
+    fn d2_deletion_fence_blocks_claim_cas_and_index_finalize() {
+        for state in [DeleteState::Claimed, DeleteState::IntentWritten] {
+            let rows = rows();
+            let s = SqlStore::new(&rows).unwrap();
+            deletion(&s, CHILD, state);
+            assert_eq!(
+                decide::claim_admission(
+                    &s,
+                    decide::ClaimRequest {
+                        key: batch(CHILD, Settlement::Pending).key,
+                        batch_id: CHILD,
+                        device: DEVICE,
+                        claims: batch(CHILD, Settlement::Pending).claims,
+                        writer: Some(writer())
+                    },
+                    2
+                ),
+                Err(Refusal::ObjectBeingDeleted)
+            );
+            let keys = ReceiptKeys::derive(&[8; 32]);
+            let receipts = Receipts {
+                account: [7; 16],
+                keys: &keys,
+            };
+            assert_eq!(
+                decide::session_cas(
+                    &s,
+                    decide::Cas {
+                        session_ref: OWNER,
+                        writer: writer(),
+                        expected_seq: 0,
+                        head: Head {
+                            seq: 1,
+                            token_object_id: Some(Hex(CHILD)),
+                            token_digest: None,
+                            header_hash: None
+                        },
+                        set: vec![],
+                        set_digest: idset::content_digest(&[]),
+                        closure_digest: idset::content_digest(&[CHILD]),
+                        uploads: vec![]
+                    },
+                    receipts,
+                    2
+                ),
+                Err(Refusal::ObjectBeingDeleted)
+            );
+            index(
+                &rows,
+                INDEX,
+                IndexKind::Leaf,
+                false,
+                vec![],
+                Settlement::Pending,
+            );
+            assert_eq!(
+                decide::index_finalize(&s, INDEX, vec![CHILD], writer(), &[], receipts, 2),
+                Err(Refusal::ObjectBeingDeleted)
+            );
+        }
+    }
+    #[test]
+    fn d2_cas_and_index_declare_reject_claims_from_wrong_owner_device_or_state() {
+        for variant in 0..5 {
+            let rows = rows();
+            let s = SqlStore::new(&rows).unwrap();
+            let keys = ReceiptKeys::derive(&[8; 32]);
+            let account = [7; 16];
+            let mut b = batch(CHILD, Settlement::Pending);
+            match variant {
+                0 => b.key.owner = [6; 16],
+                1 => b.device = [6; 16],
+                2 => b.state = BatchState::Committed,
+                3 => b.settlements[0] = Settlement::Named,
+                _ => b.expires_at = 2,
+            }
+            let p = UploadProof {
+                key: b.key,
+                batch_id: b.batch_id,
+                object_id: CHILD,
+                receipt: claim::mac(
+                    &keys.upload,
+                    &claim::upload_mac_input(account, b.batch_id, &b.claims[0]),
+                ),
+            };
+            let open = if b.state == BatchState::Open {
+                [b.key].into_iter().collect()
+            } else {
+                BTreeSet::new()
+            };
+            s.apply(&[Effect::Batches {
+                put: vec![b],
+                remove: vec![],
+                open,
+            }])
+            .unwrap();
+            let expected = if variant == 4 {
+                Refusal::ClaimExpired
+            } else {
+                Refusal::AdditionWithoutClaim
+            };
+            let receipts = Receipts {
+                account,
+                keys: &keys,
+            };
+            assert_eq!(
+                decide::session_cas(
+                    &s,
+                    decide::Cas {
+                        session_ref: OWNER,
+                        writer: writer(),
+                        expected_seq: 0,
+                        head: Head {
+                            seq: 1,
+                            token_object_id: Some(Hex(CHILD)),
+                            token_digest: None,
+                            header_hash: None
+                        },
+                        set: vec![],
+                        set_digest: idset::content_digest(&[]),
+                        closure_digest: idset::content_digest(&[CHILD]),
+                        uploads: vec![p.clone()]
+                    },
+                    receipts,
+                    2
+                ),
+                Err(expected)
+            );
+            assert_eq!(
+                decide::index_declare(
+                    &s,
+                    CHILD,
+                    Index {
+                        session_ref: OWNER,
+                        kind: IndexKind::Leaf,
+                        finalized: false,
+                        members: vec![]
+                    },
+                    writer(),
+                    &p,
+                    receipts,
+                    2
+                ),
+                Err(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn d2_super_index_accepts_only_finalized_leaves_of_its_container() {
+        for variant in 0..3 {
+            let rows = rows();
+            let s = SqlStore::new(&rows).unwrap();
+            index(
+                &rows,
+                INDEX,
+                IndexKind::Super,
+                false,
+                vec![],
+                Settlement::Pending,
+            );
+            let child = Index {
+                session_ref: if variant == 0 { [6; 16] } else { OWNER },
+                kind: if variant == 1 {
+                    IndexKind::Super
+                } else {
+                    IndexKind::Leaf
+                },
+                finalized: variant != 2,
+                members: vec![],
+            };
+            s.apply(&[Effect::Index(CHILD, child)]).unwrap();
+            let keys = ReceiptKeys::derive(&[8; 32]);
+            assert_eq!(
+                decide::index_finalize(
+                    &s,
+                    INDEX,
+                    vec![CHILD],
+                    writer(),
+                    &[],
+                    Receipts {
+                        account: [7; 16],
+                        keys: &keys
+                    },
+                    2
+                ),
+                Err(Refusal::InvalidInput)
+            );
+        }
+    }
+
+    #[test]
+    fn d2_index_current_closure_handover_and_finalization_alone_create_no_reference() {
+        let rows = rows();
+        let s = SqlStore::new(&rows).unwrap();
+        index(
+            &rows,
+            INDEX,
+            IndexKind::Leaf,
+            false,
+            vec![],
+            Settlement::Pending,
+        );
+        head(&s, vec![CHILD]);
+        let keys = ReceiptKeys::derive(&[8; 32]);
+        let receipts = Receipts {
+            account: [7; 16],
+            keys: &keys,
+        };
+        assert!(decide::index_finalize(&s, INDEX, vec![CHILD], writer(), &[], receipts, 2).is_ok());
+        head(&s, vec![]);
+        assert_eq!(
+            decide::index_finalize(&s, INDEX, vec![CHILD], writer(), &[], receipts, 2),
+            Err(Refusal::AdditionWithoutClaim)
+        );
+        head(&s, vec![CHILD]);
+        s.apply(
+            &decide::index_finalize(&s, INDEX, vec![CHILD], writer(), &[], receipts, 2).unwrap(),
+        )
+        .unwrap();
+        head(&s, vec![]);
+        let contributors = decide::live_contributors(&s, 2).unwrap();
+        assert!(!contributors.iter().any(|c| c.ids.contains(&CHILD)));
+        // The Pending upload claim protects the index object itself,
+        // but finalization creates no container or index-member reference.
+        assert!(!contributors
+            .iter()
+            .filter(|c| matches!(
+                c.kind,
+                decide::ContributorKind::C5 | decide::ContributorKind::C6
+            ))
+            .any(|c| c.ids.contains(&INDEX)));
+        assert_eq!(
+            s.batch(batch(INDEX, Settlement::Pending).key)
+                .unwrap()
+                .unwrap()
+                .settlements,
+            vec![Settlement::Pending]
+        );
+    }
+
+    #[test]
+    fn d2_cas_checks_sequence_digests_receipts_and_names_additions_atomically() {
+        let rows = rows();
+        let s = SqlStore::new(&rows).unwrap();
+        let keys = ReceiptKeys::derive(&[8; 32]);
+        let account = [7; 16];
+        let mut b = batch(CHILD, Settlement::Pending);
+        let mut token = b.claims[0].clone();
+        token.object_id = TOKEN;
+        b.claims.push(token);
+        b.settlements.push(Settlement::Pending);
+        s.apply(&[Effect::Batches {
+            put: vec![b.clone()],
+            remove: vec![],
+            open: [b.key].into_iter().collect(),
+        }])
+        .unwrap();
+        let uploads = b
+            .claims
+            .iter()
+            .map(|c| UploadProof {
+                key: b.key,
+                batch_id: b.batch_id,
+                object_id: c.object_id,
+                receipt: claim::mac(
+                    &keys.upload,
+                    &claim::upload_mac_input(account, b.batch_id, c),
+                ),
+            })
+            .collect();
+        let good = decide::Cas {
+            session_ref: OWNER,
+            writer: writer(),
+            expected_seq: 0,
+            head: Head {
+                seq: 1,
+                token_object_id: Some(Hex(TOKEN)),
+                token_digest: None,
+                header_hash: None,
+            },
+            set: vec![CHILD],
+            set_digest: idset::content_digest(&[CHILD]),
+            closure_digest: idset::content_digest(&[CHILD, TOKEN]),
+            uploads,
+        };
+        for variant in 0..5 {
+            let mut bad = good.clone();
+            let expected = match variant {
+                0 => {
+                    bad.head.seq = 2;
+                    Refusal::HeadConflict
+                }
+                1 => {
+                    bad.set_digest = [0; 16];
+                    Refusal::SetDigestMismatch
+                }
+                2 => {
+                    bad.closure_digest = [0; 16];
+                    Refusal::ClosureDigestMismatch
+                }
+                3 => {
+                    bad.uploads.remove(0);
+                    Refusal::AdditionWithoutClaim
+                }
+                _ => {
+                    bad.uploads[0].receipt = [0; 16];
+                    Refusal::ReceiptInvalid
+                }
+            };
+            assert_eq!(
+                decide::session_cas(
+                    &s,
+                    bad,
+                    Receipts {
+                        account,
+                        keys: &keys
+                    },
+                    2
+                ),
+                Err(expected)
+            );
+            assert_eq!(s.registers().unwrap().event_seq, 0);
+            assert_eq!(s.container(OWNER).unwrap().unwrap().head.seq, 0);
+        }
+        s.apply(
+            &decide::session_cas(
+                &s,
+                good,
+                Receipts {
+                    account,
+                    keys: &keys,
+                },
+                2,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let b = s.batch(b.key).unwrap().unwrap();
+        assert_eq!(b.settlements, vec![Settlement::Named, Settlement::Named]);
+        assert_eq!(b.named_seq, 1);
+        assert_eq!(s.registers().unwrap().event_seq, 1);
+        assert_eq!(s.container(OWNER).unwrap().unwrap().bind_gen, 1);
+    }
+
+    #[test]
+    fn d2_claim_checks_id_overlap_retry_quota_and_fifteen_minute_expiry() {
+        let rows = rows();
+        let s = SqlStore::new(&rows).unwrap();
+        s.apply(&[Effect::Registers(Registers {
+            quota_bytes: 100,
+            ..Default::default()
+        })])
+        .unwrap();
+        let request = decide::ClaimRequest {
+            key: batch(CHILD, Settlement::Pending).key,
+            batch_id: CHILD,
+            device: DEVICE,
+            claims: batch(CHILD, Settlement::Pending).claims,
+            writer: Some(writer()),
+        };
+        s.apply(&decide::claim_admission(&s, request.clone(), 2).unwrap())
+            .unwrap();
+        assert_eq!(s.batch(request.key).unwrap().unwrap().expires_at, 900_002);
+        assert_eq!(s.registers().unwrap().used_bytes, 100);
+        assert!(decide::claim_admission(&s, request.clone(), 3)
+            .unwrap()
+            .is_empty());
+        let mut conflict = request.clone();
+        conflict.claims[0].wire_len = 99;
+        assert_eq!(
+            decide::claim_admission(&s, conflict, 3),
+            Err(Refusal::ClaimBatchConflict)
+        );
+        let mut overlap = request.clone();
+        overlap.key.seq_key = SeqKey::ClientKey([6; 16]);
+        assert_eq!(
+            decide::claim_admission(&s, overlap.clone(), 3),
+            Err(Refusal::ObjectExists)
+        );
+        overlap.claims[0].object_id = [7; 16];
+        overlap.claims[0].wire_len = 1;
+        assert_eq!(
+            decide::claim_admission(&s, overlap, 3),
+            Err(Refusal::PublishStorageCeilingExceeded)
+        );
+        assert_eq!(s.registers().unwrap().used_bytes, 100);
+    }
+
+    #[test]
+    fn d2_session_claims_require_the_current_container_binding() {
+        {
+            let rows = rows();
+            let s = SqlStore::new(&rows).unwrap();
+            exec(
+                &rows,
+                "DELETE FROM v3_containers WHERE session_ref=?",
+                &[blob(OWNER)],
+            )
+            .unwrap();
+            assert_eq!(
+                decide::claim_admission(
+                    &s,
+                    decide::ClaimRequest {
+                        key: batch(CHILD, Settlement::Pending).key,
+                        batch_id: CHILD,
+                        device: DEVICE,
+                        claims: batch(CHILD, Settlement::Pending).claims,
+                        writer: Some(writer())
+                    },
+                    2
+                ),
+                Err(Refusal::ContainerNotBound)
+            );
+        }
+        let rows = rows();
+        let s = SqlStore::new(&rows).unwrap();
+        let device = [6; 16];
+        s.put_lease(
+            device,
+            &Lease {
+                term: 1,
+                instance: [5; 16],
+                expires_at: DAY,
+            },
+            1,
+        )
+        .unwrap();
+        let writer = Writer {
+            device,
+            term: 1,
+            instance: [5; 16],
+        };
+        assert_eq!(
+            decide::claim_admission(
+                &s,
+                decide::ClaimRequest {
+                    key: batch(CHILD, Settlement::Pending).key,
+                    batch_id: CHILD,
+                    device,
+                    claims: batch(CHILD, Settlement::Pending).claims,
+                    writer: Some(writer)
+                },
+                2
+            ),
+            Err(Refusal::TakenOver)
+        );
+    }
+
+    #[test]
+    fn d2_expiry_task_moves_session_batch_to_resolving_without_refund() {
+        let rows = rows();
+        let s = SqlStore::new(&rows).unwrap();
+        let b = batch(CHILD, Settlement::Pending);
+        let expiry = b.expires_at;
+        s.apply(&[
+            Effect::Batches {
+                put: vec![b.clone()],
+                remove: vec![],
+                open: [b.key].into_iter().collect(),
+            },
+            Effect::Registers(Registers {
+                used_bytes: 100,
+                quota_bytes: 1000,
+                ..Default::default()
+            }),
+        ])
+        .unwrap();
+        schedule(
+            &rows,
+            SESSION_BATCH_EXPIRY,
+            "claim".into(),
+            expiry,
+            serde_json::json!({"session_ref":Hex(OWNER),"client_key":Hex(CHILD)}),
+        )
+        .unwrap();
+        expire_tasks(&rows, expiry).unwrap();
+        assert_eq!(
+            s.batch(b.key).unwrap().unwrap().state,
+            BatchState::Resolving
+        );
+        assert_eq!(s.registers().unwrap().used_bytes, 100);
+    }
 }
