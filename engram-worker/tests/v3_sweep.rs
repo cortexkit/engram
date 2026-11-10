@@ -127,7 +127,7 @@ impl Test {
     }
     fn prepare_delete(&self) {
         self.object(self.key(ID), vec![1; 7]);
-        self.sql("UPDATE v2_registers SET used_bytes=7,claimed_bytes=7 WHERE id=1");
+        self.sql("UPDATE v2_registers SET used_bytes=7 WHERE id=1");
         self.candidate(ID, false, false);
         self.run("Mark");
         self.run("Scan");
@@ -256,6 +256,8 @@ fn v3_sweep_quota_audit_reports_delta_and_excludes_uncharged() {
     let p = &t.inspect()["progress"];
     assert_eq!(p["audit"], json!({"listed":7,"expected":22,"delta":-15}));
     assert_eq!(p["health_reason"], "quota_audit_mismatch");
+    assert!(_h.logs().contains("engram_quota_audit"));
+    assert!(_h.logs().contains("quota_audit_mismatch"));
     assert_eq!(t.reg("halted"), 0);
     assert_eq!(t.reg("used_bytes"), 30, "audit must not repair quota");
 }
@@ -518,7 +520,10 @@ fn v3_sweep_scan_twenty_batches_of_one_thousand_are_disjoint() {
     t.sql("UPDATE v2_registers SET used_bytes=20001,abandoned_kept_bytes=20001 WHERE id=1");
     t.run("Mark");
     t.run("Scan");
-    for _ in 0..3 {
+    // Bound each request's work independently of the large fixture size; the
+    // epoch's limits must still hold across many separate alarm invocations.
+    t.fixture(json!({"action":"step_limit","steps":1}));
+    for _ in 0..61 {
         t.run("Delete");
     }
     let stats = t.fixture(json!({"action":"stats"}));
@@ -642,7 +647,7 @@ fn v3_sweep_final_uncharged_delete_never_decrements() {
 fn v3_sweep_final_new_candidate_waits_a_full_grace() {
     let (_h, t) = setup();
     t.object(t.key(ID), vec![1; 7]);
-    t.sql("UPDATE v2_registers SET used_bytes=7 WHERE id=1");
+    t.sql("UPDATE v2_registers SET used_bytes=7,claimed_bytes=7,claimed_objects=1 WHERE id=1");
     t.run("Mark");
     t.run("Scan");
     t.run("Delete");
@@ -722,4 +727,254 @@ fn v3_sweep_owner_head_prevents_a_false_missing_refund() {
     assert_eq!(t.reg("used_bytes"), 7);
     assert!(t.exists(t.key(missing)));
     assert_eq!(t.count("v3_deletion_batches"), 0);
+}
+
+#[test]
+fn v3_sweep_ack_timestamp_follows_r2_acknowledgement() {
+    let (_h, t) = setup();
+    t.prepare_delete();
+    let before = t.now();
+    t.fixture(json!({"action":"delete_advance","ms":60000}));
+    t.run("Delete");
+    let after = t.query("SELECT deleted_at FROM v3_deletion_batches")[0]["deleted_at"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        after >= before + 60000,
+        "deleted_at {after} precedes R2 acknowledgement {}",
+        before + 60000
+    );
+}
+
+#[test]
+fn v3_sweep_release_orphaned_sets_only_after_completed_scan() {
+    let (_h, t) = setup();
+    t.fixture(json!({"action":"orphan_set"}));
+    t.contributor("C1");
+    t.contributor("C5");
+    let baseline = t.count("v3_set_chunks");
+    t.run("Mark");
+    assert_eq!(t.count("v3_set_chunks"), baseline + 1);
+    let response = t.phase("Scan");
+    assert_eq!(response.status, 200, "{}\n{}", response.text(), _h.logs());
+    assert_eq!(t.count("v3_set_chunks"), baseline - 1);
+    assert_eq!(t.count("v3_generations"), 1);
+}
+
+#[test]
+fn v3_sweep_release_unknown_owner_kind_is_never_collected() {
+    let (_h, t) = setup();
+    t.fixture(json!({"action":"unknown_set"}));
+    t.fixture(json!({"action":"orphan_set"}));
+    t.run("Mark");
+    let response = t.phase("Scan");
+    assert_eq!(response.status, 200, "{}\n{}", response.text(), _h.logs());
+    assert_eq!(t.count("v3_set_chunks"), 2);
+    for id in [[88; 16], [89; 16]] {
+        assert_eq!(
+            t.query(&format!(
+                "SELECT COUNT(*) AS n FROM v3_set_chunks WHERE owner_key=x'FA000000{}00000000'",
+                hex(&id)
+            ))[0]["n"],
+            1
+        );
+    }
+    assert_eq!(
+        _h.logs()
+            .matches("engram_sweep_unknown_set_owner 250")
+            .count(),
+        1
+    );
+    assert_eq!(t.reg("halted"), 0);
+}
+
+#[test]
+fn v3_sweep_release_verification_yields_between_heads() {
+    let (_h, t) = setup();
+    t.fixture(json!({"action":"verify_batch","count":35}));
+    t.run("Mark");
+    t.run("Scan");
+    assert_eq!(t.inspect()["progress"]["phase"], "Scan");
+    assert_eq!(
+        t.inspect()["progress"]["verified_members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        29
+    );
+    assert_eq!(t.count("v3_deletion_batches"), 1);
+    t.run("Scan");
+    assert_eq!(t.inspect()["progress"]["phase"], "Delete");
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+}
+
+#[test]
+fn v3_sweep_d2_orphan_index_waits_for_completed_scan() {
+    let (_h, t) = setup();
+    t.fixture(json!({"action":"session_index","live":false}));
+    assert_eq!(t.count("v3_index_sets"), 1);
+    t.run("Mark");
+    assert_eq!(t.count("v3_index_sets"), 1);
+    assert_eq!(t.count("v3_session_indexes"), 1);
+    t.run("Scan");
+    assert_eq!(t.count("v3_index_sets"), 0);
+    assert_eq!(t.count("v3_session_indexes"), 0);
+    assert_eq!(t.count("v3_set_chunks"), 0);
+}
+
+#[test]
+fn v3_sweep_d2_live_container_and_finalized_index_sets_survive_scan() {
+    use engram_core::cloud::v3::idset::OwnerKey;
+    let (_h, t) = setup();
+    t.fixture(json!({"action":"session_index","live":true}));
+    let owners = [OwnerKey::container([37; 16], 1), OwnerKey::index([36; 16])];
+    for owner in owners {
+        assert_eq!(
+            t.query(&format!(
+                "SELECT COUNT(*) AS n FROM v3_set_chunks WHERE owner_key=x'{}'",
+                hex(&owner.encode())
+            ))[0]["n"],
+            1
+        );
+    }
+    t.run("Mark");
+    t.run("Scan");
+    for owner in owners {
+        assert_eq!(
+            t.query(&format!(
+                "SELECT COUNT(*) AS n FROM v3_set_chunks WHERE owner_key=x'{}'",
+                hex(&owner.encode())
+            ))[0]["n"],
+            1
+        );
+    }
+    assert_eq!(t.count("v3_index_sets"), 1);
+    assert_eq!(t.count("v3_session_indexes"), 1);
+    assert_eq!(t.reg("halted"), 0);
+}
+
+#[test]
+fn v3_sweep_state_exact_ready_and_not_ready_shapes() {
+    use std::collections::BTreeSet;
+    let (_h, t) = setup();
+    let state = || {
+        expect(
+            &t.client
+                .get_v2(t.account, "state", V2Credential::WorkerToken)
+                .unwrap(),
+            200,
+        )
+    };
+    t.sql("UPDATE v2_registers SET v3_ready=0 WHERE id=1");
+    assert!(state().as_object().unwrap().contains_key("v3"));
+    assert_eq!(state()["v3"], Value::Null);
+    t.sql("UPDATE v2_registers SET v3_ready=1,used_bytes=100,stream_bytes=10,wrapper_bytes=5,unspent_allotment=7,claimed_bytes=78,claimed_objects=20,pending_claim_bytes=11,pending_claim_objects=3,abandoned_kept_bytes=13,abandoned_kept_objects=4,deleting_bytes=17,deleting_objects=5,uploaded_bytes=123 WHERE id=1");
+    let v3 = state()["v3"].clone();
+    let keys = |v: &Value| {
+        v.as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    let expected = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(keys(&v3), expected(&["registers", "sweep"]));
+    assert_eq!(
+        keys(&v3["registers"]),
+        expected(&[
+            "used_bytes",
+            "unspent_allotment",
+            "claimed_bytes",
+            "claimed_objects",
+            "pending_claim_bytes",
+            "pending_claim_objects",
+            "abandoned_kept_bytes",
+            "abandoned_kept_objects",
+            "deleting_bytes",
+            "deleting_objects",
+            "live_bytes",
+            "live_objects",
+            "stream_bytes",
+            "wrapper_bytes",
+            "uploaded_bytes"
+        ])
+    );
+    assert_eq!(
+        keys(&v3["sweep"]),
+        expected(&["phase", "epoch", "last_completed_at_ms"])
+    );
+    assert_eq!(v3["registers"]["live_bytes"], "37");
+    assert_eq!(v3["registers"]["live_objects"], "8");
+    assert_eq!(v3["registers"]["claimed_bytes"], "78");
+    for value in v3["registers"].as_object().unwrap().values() {
+        assert!(value.as_str().unwrap().bytes().all(|b| b.is_ascii_digit()));
+    }
+    assert_eq!(
+        v3["sweep"],
+        json!({"phase":"idle","epoch":"0","last_completed_at_ms":null})
+    );
+    t.run("Mark");
+    assert_eq!(state()["v3"]["sweep"]["phase"], "scan");
+    t.run("Scan");
+    let completed = state()["v3"]["sweep"].clone();
+    assert_eq!(completed["phase"], "delete");
+    assert!(completed["epoch"].as_str().unwrap().parse::<u64>().unwrap() > 0);
+    assert!(
+        completed["last_completed_at_ms"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+}
+
+#[test]
+fn v3_sweep_state_corrupt_live_derivations_are_unavailable() {
+    let (_h, t) = setup();
+    let state = || {
+        expect(
+            &t.client
+                .get_v2(t.account, "state", V2Credential::WorkerToken)
+                .unwrap(),
+            200,
+        )
+    };
+    t.sql("UPDATE v2_registers SET deleting_bytes=1 WHERE id=1");
+    assert_eq!(state()["v3"], Value::Null);
+    t.sql("UPDATE v2_registers SET deleting_bytes=0,deleting_objects=1 WHERE id=1");
+    assert_eq!(state()["v3"], Value::Null);
+    assert!(_h.logs().contains("engram_sweep_corrupt_registers"));
+}
+
+#[test]
+fn v3_sweep_release_generation_owner_pages_preserve_every_live_set() {
+    let (_h, t) = setup();
+    t.fixture(json!({"action":"generations","count":257}));
+    assert_eq!(t.count("v3_set_chunks"), 258);
+    t.run("Mark");
+    t.run("Scan");
+    assert_eq!(t.count("v3_set_chunks"), 258);
+    assert_eq!(t.count("v3_generations"), 257);
+    assert_eq!(t.reg("halted"), 0);
+}
+
+#[test]
+fn v3_sweep_release_halt_stops_an_already_claimed_delete() {
+    let (_h, t) = setup();
+    t.prepare_delete();
+    expect(
+        &t.hook(json!({"operation":"crash_after","point":"IntentPut"})),
+        200,
+    );
+    assert_eq!(t.phase("Delete").status, 500);
+    t.sql("UPDATE v2_registers SET halted=1 WHERE id=1");
+    let response = t.phase("Delete");
+    assert!([200, 409].contains(&response.status), "{}", response.text());
+    assert!(
+        t.exists(t.key(ID)),
+        "a halted account must not issue an R2 delete for its durable claim"
+    );
+    assert_eq!(t.reg("used_bytes"), 7);
+    assert_eq!(t.reg("deleting_bytes"), 7);
 }

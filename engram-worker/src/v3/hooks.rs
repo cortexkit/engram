@@ -36,9 +36,16 @@ pub struct Controls {
     crash: Option<CrashPoint>,
     pub(crate) sweep_c7: Vec<engram_core::cloud::v3::Id>,
     pub(crate) sweep_list_limit: Option<u32>,
+    pub(crate) sweep_delete_advance: i64,
+    pub(crate) sweep_steps: Option<usize>,
 }
 
 impl Controls {
+    pub(crate) fn sweep_delete_ack(&mut self) {
+        self.offset_ms = self
+            .offset_ms
+            .saturating_add(std::mem::take(&mut self.sweep_delete_advance));
+    }
     pub fn clock(&self, env: &Env, now: u64) -> u64 {
         self.offset_clock(crate::test_hooks_enabled(env), now)
     }
