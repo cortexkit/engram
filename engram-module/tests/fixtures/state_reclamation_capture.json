@@ -65,6 +65,7 @@
       "fe7e641c28462b246984aa4cbe3e1fa0"
     ],
     "session_reseed_unacked": false,
+    "sweep_halted": null,
     "usage": {
       "product": {
         "stored_live_byte_hours": {"current_hour": null, "quantity": null, "metered_since": null, "metered_since_iso": null, "ledger_metered_since": {"outcome": null, "stored": null, "at": null, "incident": false}},
@@ -96,7 +97,8 @@
       "open_floor": 1790334000000,
       "pending_facts": 0
     },
-    "used_bytes": 20695
+    "used_bytes": 20695,
+    "v3": null
   },
   "unset_policy": {
     "account_generation": 1,
@@ -126,6 +128,7 @@
       "fe7e641c28462b246984aa4cbe3e1fa0"
     ],
     "session_reseed_unacked": false,
+    "sweep_halted": null,
     "usage": {
       "product": {
         "stored_live_byte_hours": {"current_hour": null, "quantity": null, "metered_since": null, "metered_since_iso": null, "ledger_metered_since": {"outcome": null, "stored": null, "at": null, "incident": false}},
@@ -157,6 +160,7 @@
       "open_floor": 0,
       "pending_facts": 0
     },
-    "used_bytes": 0
+    "used_bytes": 0,
+    "v3": null
   }
 }
