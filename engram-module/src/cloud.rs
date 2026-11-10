@@ -808,6 +808,7 @@ const MEASURED_PUBLISH_CEILING_MS: u64 = 60 * 60 * 1_000;
 /// hold abandoned publication bytes against quota longer than two days.
 const PUBLICATION_RESERVATION_MIN_TTL_MS: u64 = 12 * 60 * 60 * 1_000;
 const PUBLICATION_RESERVATION_MAX_TTL_MS: u64 = 48 * 60 * 60 * 1_000;
+const V3_PUBLISH_CLAIM_CAP: usize = 4_096;
 /// Double the whole-publication work estimate to allow for variable upload
 /// throughput without making the resume admission estimate optimistic.
 const PUBLICATION_RESERVATION_SAFETY_FACTOR: u64 = 2;
@@ -825,8 +826,8 @@ const PUBLICATION_RESERVATION_SAFETY_FACTOR: u64 = 2;
 /// also covered claims or uploads, the real per-request cost is lower and this
 /// overestimates the commit, which errs toward refusing a replay. The lower
 /// bound on the request count (entries ignored, one edge per object) likewise
-/// raises the per-request figure. The publish loop logs the real commit cost
-/// when a commit lands (`CommitPhaseTiming`) so this can be replaced.
+/// raises the per-request figure. The estimate can be reduced after v3 commit
+/// paging is measured; until then it deliberately overbudgets.
 const MEASURED_PAGE_REQUESTS_IN_CEILING: u64 = 168;
 
 /// In production on 2026-09-25, a publication's 256-object claim batches
@@ -2406,7 +2407,18 @@ const UPLOADS_EXCEED_RESERVED_BYTES: &str = "publication uploads exceed reserved
 pub const REUSED_OBJECT_NEEDS_UPLOAD: &str = "reused_object_needs_upload";
 
 pub(crate) fn classify_publish_refusal(status: u16, detail: String) -> PublishRefusal {
-    let (kind, code) = if publish_refusal_token(&detail, "reservation_expired")
+    let v3 = [
+        "object_exists",
+        "object_being_deleted",
+        "reuse_not_in_source",
+        "reuse_being_deleted",
+    ]
+    .into_iter()
+    .find(|code| publish_refusal_token(&detail, code));
+    let (kind, code) = if let Some(code) = v3 {
+        (PublishRefusalKind::StaleObjectId, code)
+    } else if publish_refusal_token(&detail, "reservation_expired")
+        || publish_refusal_token(&detail, "claim_expired")
         || publish_refusal_token(&detail, "claim_receipt_expired")
         || (status == 400 && detail == "invalid input: reservation expiry must be in the future")
     {
@@ -2860,19 +2872,6 @@ fn classify_send_error(error: reqwest::Error) -> AttemptError {
     }
 }
 
-/// A publish request's name for retry log lines.
-fn publish_request_name(request: &client_ops::PublishRequest) -> &'static str {
-    use client_ops::PublishRequest;
-    match request {
-        PublishRequest::Reserve { .. } => "reserve",
-        PublishRequest::ClaimBatch { .. } => "claim batch",
-        PublishRequest::HeadCasBegin { .. } => "head begin",
-        PublishRequest::HeadCasPage { .. } => "head page",
-        PublishRequest::HeadCasCommit { .. } => "head commit",
-        PublishRequest::JournalAppend { .. } => "journal append",
-    }
-}
-
 /// Keep renewal timelines small: token headers and protected roots can grow,
 /// but only these fields explain lease ownership and its remaining lifetime.
 fn session_lease_diagnostic(status: &serde_json::Value) -> serde_json::Value {
@@ -3069,39 +3068,15 @@ fn expired_upload_receipt(expires_at: u64, at_ms: u64) -> CloudError {
     ))
 }
 
-/// Objects of one claim batch that are PUT and read back at once.
-///
-/// Uploads were strictly one at a time, each a PUT plus a full GET readback:
-/// a 21,000-object publication made over 40,000 serial round trips, and
-/// latency rather than bandwidth set its pace. Four lanes overlap that latency.
-/// Each object is its own edge request, so the Worker's per-request limit of
-/// six simultaneous R2 operations is never approached, and four matches the
-/// client's idle connections per host, so the lanes reuse warm connections
-/// rather than opening new ones.
-const PUBLISH_UPLOAD_LANES: usize = 4;
-
-/// What every object upload in one claim batch shares.
-struct ClaimedBatchUpload<'a> {
-    pub_id: [u8; 16],
-    receipt_header: &'a str,
-    batch_header: &'a str,
-    receipt_expires_at: u64,
-    staging_dir: &'a std::path::Path,
-    manifest_id: [u8; 16],
-    manifest_wire: &'a Bytes,
-    /// Test-only crash seam: stop after one object is durably uploaded.
-    stop_after_first: bool,
-}
-
 /// What the upload loop did for one publication, split by who did it.
 ///
-/// A publication can be resumed after a restart. Batches an earlier run
-/// already uploaded and read back are not sent again, so this run's transfer
+/// A publication can be resumed after a restart. Objects with a durable edge
+/// upload receipt are not sent again, so this run's transfer
 /// and the publication's total upload set are different numbers, and both are
 /// reported.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PublishUploadCounts {
-    /// Objects this run PUT and read back.
+    /// Objects this run PUT and confirmed by an edge upload receipt.
     transferred_objects: u64,
     transferred_bytes: u64,
     /// Upload-classified objects in batches an earlier run of this same
@@ -3112,135 +3087,6 @@ struct PublishUploadCounts {
     reused_objects: u64,
     /// Transport retries of this run's PUTs.
     object_upload_retries: u64,
-}
-
-/// Wall time of one successful head commit, from sending HeadCasBegin to the
-/// HeadCasCommit reply. Logged and returned so the replay rule's per-request
-/// commit cost (`COMMIT_REQUEST_REPLAY_COST_MS`, currently a bound) can be
-/// replaced by a measurement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CommitPhaseTiming {
-    head_pages: u64,
-    elapsed_ms: u64,
-    /// Where the Worker says the commit's HeadCas requests (begin, every
-    /// page, commit) spent their time.
-    server: ServerCommitTiming,
-}
-
-/// The Worker's per-phase timings (`PublishTiming`) summed over a head
-/// commit's requests, with the client round trips of the same requests, so
-/// that round trip minus server time isolates the network and everything else
-/// outside the account object. A Worker that sends no timing leaves this
-/// zero, with `timed_requests=0` saying so.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ServerCommitTiming {
-    /// Requests whose reply carried a timing; only these are summed.
-    timed_requests: u64,
-    round_trip_ms: u64,
-    server: engram_core::client_ops::PublishTiming,
-}
-
-impl ServerCommitTiming {
-    fn add(
-        &mut self,
-        timing: &engram_core::client_ops::PublishTiming,
-        round_trip: std::time::Duration,
-    ) {
-        self.timed_requests = self.timed_requests.saturating_add(1);
-        self.round_trip_ms = self
-            .round_trip_ms
-            .saturating_add(round_trip.as_millis() as u64);
-        self.server.accumulate(timing);
-    }
-
-    /// Round trip not accounted for by the account object.
-    fn network_ms(&self) -> u64 {
-        self.round_trip_ms.saturating_sub(self.server.total_ms)
-    }
-
-    fn to_json(self) -> serde_json::Value {
-        let server = &self.server;
-        serde_json::json!({
-            "timedRequests": self.timed_requests,
-            "roundTripMs": self.round_trip_ms,
-            "networkMs": self.network_ms(),
-            "totalMs": server.total_ms,
-            "decodeMs": server.decode_ms,
-            "sqlReadMs": server.sql_read_ms,
-            "r2Ms": server.r2_ms,
-            "r2Calls": server.r2_calls,
-            "transactionMs": server.transaction_ms,
-            "applyMs": server.apply_ms,
-            "afterMs": server.after_ms,
-            "otherMs": server.other_ms,
-            "sqlStatements": server.sql_statements,
-            "rowsRead": server.rows_read,
-            "rowsWritten": server.rows_written,
-        })
-    }
-}
-
-impl std::fmt::Display for ServerCommitTiming {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let server = &self.server;
-        write!(
-            f,
-            "timed_requests={} round_trip_ms={} server_ms={} network_ms={} \
-             server_decode_ms={} server_sql_read_ms={} server_r2_ms={} server_r2_calls={} \
-             server_transaction_ms={} server_apply_ms={} server_after_ms={} server_other_ms={} \
-             server_sql_statements={} server_rows_read={} server_rows_written={}",
-            self.timed_requests,
-            self.round_trip_ms,
-            server.total_ms,
-            self.network_ms(),
-            server.decode_ms,
-            server.sql_read_ms,
-            server.r2_ms,
-            server.r2_calls,
-            server.transaction_ms,
-            server.apply_ms,
-            server.after_ms,
-            server.other_ms,
-            server.sql_statements,
-            server.rows_read,
-            server.rows_written,
-        )
-    }
-}
-
-impl CommitPhaseTiming {
-    /// HeadCasBegin + every HeadCasPage + HeadCasCommit.
-    fn requests(&self) -> u64 {
-        self.head_pages.saturating_add(2)
-    }
-
-    fn ms_per_request(&self) -> u64 {
-        self.elapsed_ms / self.requests()
-    }
-
-    fn to_json(self) -> serde_json::Value {
-        serde_json::json!({
-            "headPages": self.head_pages,
-            "requests": self.requests(),
-            "elapsedMs": self.elapsed_ms,
-            "msPerRequest": self.ms_per_request(),
-            "server": self.server.to_json(),
-        })
-    }
-}
-
-impl std::fmt::Display for CommitPhaseTiming {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "v2 head commit took head_pages={} requests={} elapsed_ms={} ms_per_request={} {}",
-            self.head_pages,
-            self.requests(),
-            self.elapsed_ms,
-            self.ms_per_request(),
-            self.server
-        )
-    }
 }
 
 fn publish_success_response(rank: u64, counts: PublishUploadCounts) -> serde_json::Value {
@@ -3347,16 +3193,6 @@ fn classify_head_readback(
     }
 }
 
-fn validate_page_cursor(next_cursor: u64, expected_next: u64) -> Result<u64, String> {
-    if next_cursor == expected_next {
-        Ok(next_cursor)
-    } else {
-        Err(format!(
-            "head page cursor advanced to {next_cursor}, expected {expected_next}"
-        ))
-    }
-}
-
 fn hex_to_32(s: &str) -> Option<[u8; 32]> {
     hex_array(s)
 }
@@ -3407,6 +3243,16 @@ struct PublicationUploadPlan {
     bytes: u64,
 }
 
+fn v3_reservation_matches_plan(bytes: u64, uploads: u64) -> Result<(), CloudError> {
+    if bytes == uploads {
+        Ok(())
+    } else {
+        Err(CloudError::Http(
+            "reservation differs from upload plan".into(),
+        ))
+    }
+}
+
 /// Split `claims` into the objects this publication uploads and the ones it
 /// reuses.
 ///
@@ -3438,18 +3284,6 @@ fn publication_upload_plan(
             .ok_or_else(|| CloudError::Http("publication byte total overflow".into()))?;
     }
     Ok(plan)
-}
-
-/// The refusal for a closure object the Worker classified as Upload although
-/// this publication planned to reuse it (see `REUSED_OBJECT_NEEDS_UPLOAD`).
-fn reused_object_needs_upload(object_ids: Vec<[u8; 16]>, detail: String) -> CloudError {
-    CloudError::PublishRefusal(PublishRefusal {
-        kind: PublishRefusalKind::StaleObjectId,
-        status: 409,
-        code: REUSED_OBJECT_NEEDS_UPLOAD.into(),
-        detail,
-        candidate_object_ids: object_ids,
-    })
 }
 
 /// Replay a stored reservation only if its remaining time covers the work the
@@ -3504,169 +3338,47 @@ impl CloudTarget {
     fn put_publish_object(
         &self,
         object_id: &[u8; 16],
-        receipt_header: &str,
-        batch_header: &str,
+        claim_header: &str,
         wire: Bytes,
         receipt_expires_at: u64,
-    ) -> Result<u32, CloudError> {
-        let url = format!("{}/o/{}", self.base_url, hex(object_id));
-        // Idempotent: an object already stored with the same binding is
-        // answered "stored" (objects.rs, the re-sent object check before the
-        // conditional put). Each attempt, and each retry before its backoff,
-        // must still start inside the claim receipt's admission window.
+    ) -> Result<(engram_core::cloud::v3::publish_wire::Stored, u32), CloudError> {
         retry_on_upload(
             &format!("object upload {}", hex(object_id)),
-            |retry_at| {
-                if claim_receipt_allows_upload(receipt_expires_at, retry_at) {
+            |at| {
+                if claim_receipt_allows_upload(receipt_expires_at, at) {
                     Ok(())
                 } else {
-                    Err(expired_upload_receipt(receipt_expires_at, retry_at))
+                    Err(expired_upload_receipt(receipt_expires_at, at))
                 }
             },
             || {
-                let attempt_started_at = now_ms();
-                if !claim_receipt_allows_upload(receipt_expires_at, attempt_started_at) {
-                    return Err(
-                        expired_upload_receipt(receipt_expires_at, attempt_started_at).into(),
-                    );
+                if !claim_receipt_allows_upload(receipt_expires_at, now_ms()) {
+                    return Err(expired_upload_receipt(receipt_expires_at, now_ms()).into());
                 }
                 let reply = exchange(
                     self.client()
-                        .put(&url)
+                        .put(format!("{}/o/{}", self.base_url, hex(object_id)))
                         .bearer_auth(self.bearer()?)
-                        .header("x-engram-claim-receipt", receipt_header)
-                        .header("x-engram-claim-domain", "publish")
-                        .header("x-engram-claim-batch", batch_header)
+                        .header(engram_core::cloud::v3::claim::CLAIM_HEADER, claim_header)
                         .body(wire.clone()),
                 )?;
-                if reply.status == 200 {
-                    return Ok(());
+                if reply.status != 200 {
+                    let text = reply.error_text();
+                    self.maybe_discard_stale_token(reply.status, &text);
+                    return Err(AttemptError::UploadReply(
+                        CloudError::PublishRefusal(classify_publish_refusal(reply.status, text))
+                            .with_publish_candidates(vec![*object_id]),
+                    ));
                 }
-                let detail = reply.error_text();
-                self.maybe_discard_stale_token(reply.status, &detail);
-                Err(AttemptError::UploadReply(CloudError::PublishRefusal(
-                    classify_publish_refusal(reply.status, detail),
-                )))
+                let stored: engram_core::cloud::v3::publish_wire::Stored =
+                    serde_json::from_slice(&reply.body)
+                        .map_err(|e| CloudError::Http(format!("invalid upload reply: {e}")))?;
+                if !stored.stored {
+                    return Err(CloudError::Http("edge did not store object".into()).into());
+                }
+                Ok(stored)
             },
         )
-        .map(|((), retries)| retries)
-    }
-
-    /// PUT one claim batch's Upload objects, each followed by a full readback,
-    /// `PUBLISH_UPLOAD_LANES` at a time, and return the transport retries they
-    /// took. The first failure stops every lane from starting another object
-    /// and is returned; the caller then writes no upload marker for the batch,
-    /// so a resumed publish redoes the whole batch.
-    ///
-    /// Each object is still read back in full and compared with its claim.
-    /// The edge answers a re-sent object from R2's size and metadata alone,
-    /// without hashing the stored body, so this readback is the only check
-    /// that the stored bytes are the claimed ones. A HEAD would read that same
-    /// metadata and prove nothing more, so the readback stays a GET and the
-    /// cost is hidden by running lanes side by side instead.
-    fn upload_claimed_objects(
-        &self,
-        uploads: &[&client_ops::PublishClaim],
-        batch: &ClaimedBatchUpload<'_>,
-    ) -> Result<u64, CloudError> {
-        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-        // The crash seam names exactly one durably uploaded object, which only
-        // a single lane can promise.
-        let lanes = if batch.stop_after_first {
-            1
-        } else {
-            PUBLISH_UPLOAD_LANES
-        };
-        let next = AtomicUsize::new(0);
-        let retries = AtomicU64::new(0);
-        let stopped = AtomicBool::new(false);
-        let failure = std::sync::Mutex::new(None::<CloudError>);
-        let fail = |error: CloudError| {
-            failure
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_or_insert(error);
-            stopped.store(true, Ordering::Release);
-        };
-        std::thread::scope(|scope| {
-            for _ in 0..lanes.min(uploads.len()) {
-                scope.spawn(|| {
-                    while !stopped.load(Ordering::Acquire) {
-                        let Some(claim) = uploads.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                            return;
-                        };
-                        match self.upload_claimed_object(claim, batch) {
-                            Ok(object_retries) => {
-                                retries.fetch_add(object_retries, Ordering::Relaxed);
-                                if batch.stop_after_first {
-                                    fail(CloudError::Http(format!(
-                                        "test interruption after first durable object upload pub_id={} object_id={}",
-                                        hex(&batch.pub_id),
-                                        hex(&claim.object_id)
-                                    )));
-                                }
-                            }
-                            Err(error) => fail(error),
-                        }
-                    }
-                });
-            }
-        });
-        match failure
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            Some(error) => Err(error),
-            None => Ok(retries.into_inner()),
-        }
-    }
-
-    /// Read one staged object, check it against its signed claim, PUT it, and
-    /// read it back. Returns the transport retries the PUT took.
-    fn upload_claimed_object(
-        &self,
-        claim: &client_ops::PublishClaim,
-        batch: &ClaimedBatchUpload<'_>,
-    ) -> Result<u64, CloudError> {
-        let wire = if claim.object_id == batch.manifest_id {
-            batch.manifest_wire.clone()
-        } else {
-            let path = batch.staging_dir.join(hex(&claim.object_id));
-            Bytes::from(std::fs::read(&path).map_err(|error| {
-                CloudError::StagingMissing(format!(
-                    "staged object {} is missing ({error}); re-run backup.run",
-                    hex(&claim.object_id)
-                ))
-            })?)
-        };
-        if wire.len() as u64 != claim.wire_len || *blake3::hash(&wire).as_bytes() != claim.wire_b3 {
-            return Err(CloudError::StagingMissing(format!(
-                "staged object {} no longer matches its signed claim",
-                hex(&claim.object_id)
-            )));
-        }
-        let retries = self.put_publish_object(
-            &claim.object_id,
-            batch.receipt_header,
-            batch.batch_header,
-            wire,
-            batch.receipt_expires_at,
-        )?;
-        let readback = self.get_object(&claim.object_id)?.ok_or_else(|| {
-            CloudError::Http(format!(
-                "object PUT readback did not find {}",
-                hex(&claim.object_id)
-            ))
-        })?;
-        if readback.len() as u64 != claim.wire_len
-            || *blake3::hash(&readback).as_bytes() != claim.wire_b3
-        {
-            return Err(CloudError::Equivocation(format!(
-                "object PUT readback disagrees for {}",
-                hex(&claim.object_id)
-            )));
-        }
-        Ok(u64::from(retries))
     }
 
     /// One send of a device-token POST to an account route family. The caller
@@ -4054,99 +3766,87 @@ impl CloudTarget {
         Ok((observed_manifest, observed_hash))
     }
 
-    /// Drive the v2 reserve/claim/upload/staged-head-CAS publication protocol.
-    /// The encrypted staging journal owns the immutable declaration and SQLite
-    /// owns exact claim batches plus receipts, so retries never mint new
-    /// identifiers or transfer objects the worker classified as reusable.
-    /// `_device_key` is not used: every publish request is authorized by the
-    /// worker token. It remains, with the seed `publish_blocking` builds it
-    /// from, only because `PublishArgs::device_seed` is still filled in by the
-    /// two call sites in main.rs.
+    /// Publish only new objects; reuse is proved against the reserved sources.
+    /// Exact claim replies and individual upload receipts survive interruption.
     fn publish(
         &self,
         _device_key: &ed25519_dalek::SigningKey,
         p: &PublishArgs<'_>,
     ) -> Result<(serde_json::Value, (u64, [u8; 16])), CloudError> {
-        use engram_core::client_ops::{
-            PublishEnvelope, PublishRequest, PublishRouteReply, PublishTiming, PUBLICATION_PAGE_CAP,
+        use engram_core::cloud::v3::{
+            claim::ClaimHeader,
+            publication::{self, Counts, Declaration, Entry, Page, Upload},
+            publish_wire::{self, Begin, Envelope, Reply, Request, Source},
+            session::Hex,
         };
-
-        // The Worker checks the declaration page by page, in canonical order,
-        // and commits it only if every page folds into the commitment Begin
-        // carried. A plan journaled by an older binary may hold entries and
-        // edges in split order, so normalise here, at send time, and derive
-        // the commitment, Begin's counts and every page from this one copy.
-        // Validating it whole before Reserve means an honest publication
-        // never reaches a Worker refusal that would abort it.
-        let declaration = {
-            let mut declaration = p.declaration.clone();
-            declaration.normalize();
-            declaration
-        };
+        let invalid = |error: &dyn std::fmt::Display| CloudError::Http(error.to_string());
+        let mut declaration = p.declaration.clone();
+        declaration.normalize();
         declaration
             .validate()
-            .and_then(|()| declaration.check_canonical_order())
-            .map_err(|error| CloudError::Http(error.into()))?;
-
-        let manifest_path = p.staging_dir.join(hex(&p.new_head.object_id));
-        let manifest_wire = std::fs::read(&manifest_path).map_err(|error| {
-            CloudError::StagingMissing(format!(
-                "staged manifest {} is missing ({error}); re-run backup.run",
-                hex(&p.new_head.object_id)
-            ))
-        })?;
-        let manifest_claim = client_ops::PublishClaim {
+            .map_err(|e| CloudError::Http(e.into()))?;
+        let manifest_wire = std::fs::read(p.staging_dir.join(hex(&p.new_head.object_id)))
+            .map_err(|e| CloudError::StagingMissing(e.to_string()))?;
+        let mut all_claims = declaration.closure.clone();
+        all_claims.push(client_ops::PublishClaim {
             object_id: p.new_head.object_id,
             object_type: engram_core::envelope::ObjectType::Manifest as u8,
             wire_len: manifest_wire.len() as u64,
             wire_b3: *blake3::hash(&manifest_wire).as_bytes(),
+        });
+        let plan = publication_upload_plan(&all_claims, &p.reused_object_ids)?;
+        let mut claims: Vec<_> = all_claims
+            .into_iter()
+            .filter(|c| plan.object_ids.contains(&c.object_id))
+            .collect();
+        claims.sort_by_key(|c| c.object_id);
+        let batches = claims.len().div_ceil(V3_PUBLISH_CLAIM_CAP) as u64;
+        // Upload-receipt data has a fixed-width encoding, so commit work can
+        // be calculated before any PUT returns its MAC.
+        let head_pages =
+            (8 + declaration.entries.len() * 21
+                + declaration.support.len() * 16
+                + claims.len() * 89)
+                .div_ceil(publication::PAGE_MAX - publication::PAGE_HEADER) as u64;
+        let mut counts = PublishUploadCounts {
+            reused_objects: p.reused_object_ids.len() as u64,
+            ..Default::default()
         };
-        let manifest_wire = Bytes::from(manifest_wire);
-        let mut claims = p.declaration.closure.clone();
-        if claims
-            .iter()
-            .any(|claim| claim.object_id == manifest_claim.object_id)
-        {
-            return Err(CloudError::Http(
-                "manifest object appears in publication closure".into(),
-            ));
-        }
-        claims.push(manifest_claim);
-
-        let publish_url = format!("{}/a/{}/publish", self.base_url, hex(&p.account_id));
-        let publish_body = |request: PublishRequest| -> Result<Bytes, CloudError> {
-            serde_json::to_vec(&PublishEnvelope {
-                control_head: p.control_head,
-                request,
-            })
-            .map(Bytes::from)
-            .map_err(|error| CloudError::Http(error.to_string()))
-        };
-        let begin_body = publish_body(
-            PublishRequest::head_cas_begin(
-                &declaration,
-                p.pub_id,
-                p.device_pseudonym,
-                p.rank,
+        let head_landing = || {
+            let (manifest, hash) = self.read_publish_head(&p.account_id, &p.device_pseudonym)?;
+            match classify_head_readback(
+                p.expected_head.as_ref().map(|h| h.object_id),
                 p.new_head.object_id,
-                p.expected_head.as_ref().map(|head| head.object_id),
                 p.commit_hash,
-            )
-            .map_err(|error| CloudError::Http(error.into()))?,
-        )?;
-        // The Worker's per-phase timing for every HeadCas reply that carried
-        // one, totalled with the client round trips of those same requests.
-        let server_timing = std::cell::RefCell::new(ServerCommitTiming::default());
-        let publish_once = |body: &Bytes| -> Result<PublishRouteReply, AttemptError> {
-            let sent = std::time::Instant::now();
-            let reply = exchange(
-                self.client()
-                    .post(&publish_url)
-                    .bearer_auth(self.bearer()?)
-                    .header("content-type", "application/json")
-                    .body(body.clone()),
-            )?;
-            let round_trip = sent.elapsed();
+                manifest,
+                hash,
+            ) {
+                HeadReadbackClassification::Landed => Ok(Landing::Landed),
+                HeadReadbackClassification::NotLanded => Ok(Landing::NotLanded),
+                HeadReadbackClassification::Equivocation => Err(CloudError::Equivocation(
+                    "unexpected publication head".into(),
+                )),
+            }
+        };
+        if matches!(head_landing()?, Landing::Landed) {
+            counts.resumed_objects = claims.len() as u64;
+            counts.resumed_bytes = plan.bytes;
+            return Ok((publish_success_response(p.rank, counts), p.journal_cursor));
+        }
+        let url = format!("{}/a/{}/publish", self.base_url, hex(&p.account_id));
+        let once = |body: Bytes, binary: bool| -> Result<Reply, AttemptError> {
+            let mut request = self.client().post(&url).bearer_auth(self.bearer()?);
+            request = if binary {
+                request
+                    .header("content-type", "application/octet-stream")
+                    .header(
+                        publish_wire::PAGE_OPERATION_HEADER,
+                        publish_wire::PAGE_OPERATION,
+                    )
+            } else {
+                request.header("content-type", "application/json")
+            };
+            let reply = exchange(request.body(body))?;
             if reply.status != 200 {
                 let text = reply.error_text();
                 self.maybe_discard_stale_token(reply.status, &text);
@@ -4156,536 +3856,333 @@ impl CloudTarget {
                 ))
                 .into());
             }
-            let decoded = serde_json::from_slice::<PublishRouteReply>(&reply.body).map_err(
-                |error| -> AttemptError {
-                    CloudError::Http(format!("invalid publish response: {error}")).into()
-                },
-            )?;
-            if let Some(timing) = PublishTiming::from_reply_body(&reply.body) {
-                server_timing.borrow_mut().add(&timing, round_trip);
+            serde_json::from_slice(&reply.body)
+                .map_err(|e| CloudError::Http(format!("invalid v3 publish reply: {e}")).into())
+        };
+        let encode = |request: Request| {
+            serde_json::to_vec(&Envelope {
+                control_head: Hex(p.control_head),
+                request,
+            })
+            .map(Bytes::from)
+            .map_err(|e| invalid(&e))
+        };
+        let post = |request: Request| {
+            let candidates = match &request {
+                Request::ClaimBatch { claims, .. } => claims.iter().map(|c| c.object_id).collect(),
+                _ => p.reused_object_ids.clone(),
+            };
+            let body = encode(request)?;
+            retrying("v3 publish", || once(body.clone(), false))
+                .map_err(|e| e.with_publish_candidates(candidates))
+        };
+        let sources: Vec<Source> = match p
+            .store
+            .publication_sources(p.pub_id)
+            .map_err(|e| invalid(&e))?
+        {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| invalid(&e))?,
+            None => {
+                let sources = p
+                    .store
+                    .newest_publication_head()
+                    .map_err(|e| invalid(&e))?
+                    .map(|h| Source {
+                        device: Hex(p.device_pseudonym),
+                        rank: h.device_seq,
+                    })
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                p.store
+                    .put_publication_sources(
+                        p.pub_id,
+                        &serde_json::to_vec(&sources).map_err(|e| invalid(&e))?,
+                    )
+                    .map_err(|e| invalid(&e))?;
+                sources
             }
-            Ok(decoded)
         };
-        // Reserve, ClaimBatch, HeadCasBegin and HeadCasPage: the Worker answers
-        // an exact replay as it answered the first attempt
-        // (rows_sql.rs:process_publish), so a lost reply is resent unchanged.
-        // HeadCasCommit is fenced and is sent through `fenced_write` below.
-        let post_publish = |request: PublishRequest| -> Result<PublishRouteReply, CloudError> {
-            let what = format!("publish {}", publish_request_name(&request));
-            let body = publish_body(request)?;
-            retrying(&what, || publish_once(&body))
-        };
-
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|error| CloudError::Http(error.to_string()))?
-            .as_millis() as u64;
-        let upload_plan = publication_upload_plan(&claims, &p.reused_object_ids)?;
-        let upload_bytes = upload_plan.bytes;
-        let total_batches = claims.len().div_ceil(PUBLICATION_PAGE_CAP) as u64;
-        let head_pages = p.declaration.len().div_ceil(PUBLICATION_PAGE_CAP) as u64;
-        let estimate_ms = publication_replay_required_ms(total_batches, head_pages);
-        let lifetime_ms = publication_reservation_lifetime_ms(total_batches, head_pages)?;
-        let stored_reservation = p
+        let reservation = match p
             .store
             .publication_reservation(p.pub_id)
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let (observed_manifest, observed_hash) =
-            self.read_publish_head(&p.account_id, &p.device_pseudonym)?;
-        match classify_head_readback(
-            p.expected_head.as_ref().map(|head| head.object_id),
-            p.new_head.object_id,
-            p.commit_hash,
-            observed_manifest,
-            observed_hash,
-        ) {
-            HeadReadbackClassification::Landed => {
-                // A committed head can outlive its reservation and the local
-                // completion write. Recover costs from the durable receipts,
-                // without re-claiming pieces that retention may have released.
-                let batches = p
-                    .store
-                    .publication_claim_batches(p.pub_id)
-                    .map_err(|error| CloudError::Http(error.to_string()))?;
-                let mut counts = PublishUploadCounts::default();
-                if batches.len() != total_batches as usize {
-                    return Err(CloudError::Http(
-                        "landed publication has incomplete durable claims".into(),
-                    ));
-                }
-                for (index, (batch, expected)) in batches
-                    .iter()
-                    .zip(claims.chunks(PUBLICATION_PAGE_CAP))
-                    .enumerate()
-                {
-                    let stored: Vec<client_ops::PublishClaim> =
-                        serde_json::from_slice(&batch.claims_json)
-                            .map_err(|error| CloudError::Http(error.to_string()))?;
-                    let reply: PublishRouteReply = serde_json::from_slice(&batch.reply_json)
-                        .map_err(|error| CloudError::Http(error.to_string()))?;
-                    let PublishRouteReply::Claimed {
-                        classifications, ..
-                    } = reply
-                    else {
-                        return Err(CloudError::Http(
-                            "landed publication has invalid durable claims".into(),
-                        ));
-                    };
-                    if batch.batch_seq != index as u64
-                        || stored != expected
-                        || classifications.len() != expected.len()
-                    {
-                        return Err(CloudError::Http(
-                            "landed publication durable claims disagree".into(),
-                        ));
-                    }
-                    for (claim, disposition) in expected.iter().zip(classifications) {
-                        if disposition.object_id != claim.object_id {
-                            return Err(CloudError::Http(
-                                "landed publication claim order disagrees".into(),
-                            ));
-                        }
-                        if disposition.upload {
-                            counts.resumed_objects += 1;
-                            counts.resumed_bytes += claim.wire_len;
-                        } else {
-                            counts.reused_objects += 1;
-                        }
-                    }
-                }
-                let mut response = publish_success_response(p.rank, counts);
-                response["reservedBytes"] = serde_json::json!(
-                    stored_reservation
-                        .ok_or_else(|| CloudError::Http(
-                            "landed publication has no durable reservation".into()
-                        ))?
-                        .bytes
-                );
-                response["reconciledBeforeClaims"] = serde_json::json!(true);
-                return Ok((response, p.journal_cursor));
-            }
-            HeadReadbackClassification::NotLanded => {}
-            HeadReadbackClassification::Equivocation => {
-                return Err(CloudError::Equivocation(
-                    "publication base is not the calling device's current head".into(),
-                ))
-            }
-        }
-        if p.test_lapse_stored_reservation && stored_reservation.is_none() {
-            p.store
-                .put_publication_reservation(&engram_store::PublicationReservationRow {
-                    pub_id: p.pub_id,
-                    bytes: upload_bytes,
-                    expires_at: now_ms.saturating_sub(1),
-                })
-                .map_err(|error| CloudError::Http(error.to_string()))?;
-        }
-        let stored_reservation = if stored_reservation.is_some() {
-            stored_reservation
-        } else {
-            p.store
-                .publication_reservation(p.pub_id)
-                .map_err(|error| CloudError::Http(error.to_string()))?
-        };
-        let reservation = match stored_reservation {
-            Some(reservation) => {
-                let replay_now_ms = if p.test_lapse_stored_reservation {
-                    reservation.expires_at
-                } else {
-                    now_ms
-                };
-                // Batches without an upload marker, including ones never
-                // claimed: the batch count comes from the declaration, which
-                // is immutable for this pub_id, so it is known before any
-                // claim is made.
+            .map_err(|e| invalid(&e))?
+        {
+            Some(r) => {
                 let uploaded = p
                     .store
                     .publication_uploaded_claim_batches(p.pub_id)
-                    .map_err(|error| CloudError::Http(error.to_string()))?;
+                    .map_err(|e| invalid(&e))?;
+                let at = if p.test_lapse_stored_reservation {
+                    r.expires_at
+                } else {
+                    now_ms()
+                };
                 replayable_publication_reservation(
-                    reservation,
-                    replay_now_ms,
-                    unuploaded_claim_batches(total_batches, &uploaded),
+                    r,
+                    at,
+                    unuploaded_claim_batches(batches, &uploaded),
                     head_pages,
                 )?
             }
             None => {
-                let reservation = engram_store::PublicationReservationRow {
+                let r = engram_store::PublicationReservationRow {
                     pub_id: p.pub_id,
-                    bytes: upload_bytes,
-                    expires_at: now_ms.saturating_add(if p.test_expire_after_reserve {
+                    bytes: plan.bytes,
+                    expires_at: now_ms().saturating_add(if p.test_expire_after_reserve {
                         100
                     } else {
-                        lifetime_ms
+                        publication_reservation_lifetime_ms(batches, head_pages)?
                     }),
                 };
                 p.store
-                    .put_publication_reservation(&reservation)
-                    .map_err(|error| CloudError::Http(error.to_string()))?;
-                reservation
+                    .put_publication_reservation(&r)
+                    .map_err(|e| invalid(&e))?;
+                r
             }
         };
-        // A reservation stored by an older binary holds the whole closure's
-        // bytes, which is at least the upload total. It still covers every
-        // upload, and the Worker answers a Reserve replay only when bytes and
-        // expiry match what it recorded, so it is resent unchanged. Only a
-        // reservation too small for the uploads is refused.
-        if reservation.bytes < upload_bytes {
-            return Err(CloudError::Http(format!(
-                "durable reservation of {} bytes is smaller than the publication's {upload_bytes} upload bytes",
-                reservation.bytes
-            )));
-        }
-        let reservation_token = match post_publish(PublishRequest::Reserve {
-            pub_id: p.pub_id,
-            bytes: reservation.bytes,
-            expires_at: reservation.expires_at,
-        })? {
-            PublishRouteReply::Reserved { reservation_token } => reservation_token,
-            reply => {
-                return Err(CloudError::Http(format!(
-                    "unexpected reserve response: {reply:?}"
-                )))
-            }
-        };
-        if reservation_token.account_id != p.account_id
-            || reservation_token.pub_id != p.pub_id
-            || reservation_token.expires_at != reservation.expires_at
+        v3_reservation_matches_plan(reservation.bytes, plan.bytes)?;
+        if !p
+            .store
+            .publication_reserved(p.pub_id)
+            .map_err(|e| invalid(&e))?
         {
-            return Err(CloudError::Http(
-                "reservation token does not match the durable reservation".into(),
-            ));
+            if post(Request::Reserve {
+                pub_id: Hex(p.pub_id),
+                bytes: reservation.bytes,
+                expires_at: reservation.expires_at,
+                sources,
+            })? != (Reply::Reserved {
+                pub_id: Hex(p.pub_id),
+            }) {
+                return Err(CloudError::Http("invalid reserve reply".into()));
+            }
+            p.store
+                .mark_publication_reserved(p.pub_id)
+                .map_err(|e| invalid(&e))?;
         }
-        eprintln!(
-            "engram: publication reservation {} bytes={} upload_bytes={upload_bytes} batches={total_batches} pages={head_pages} estimate_ms={estimate_ms} lifetime_ms={lifetime_ms} remaining_ms={}",
-            hex(&p.pub_id),
-            reservation.bytes,
-            reservation.expires_at.saturating_sub(now_ms)
-        );
-        // The reservation is live on both sides (durable row + answered
-        // Reserve), so from here a supervisor cut interrupts real upload work
-        // and the health lane must say so. This one point also covers replay
-        // and rotation: both reach it with the reservation they run under.
         if let Some(progress) = p.progress {
             progress(PublishProgress::Reserved {
                 generation: p.rank,
                 expires_at_ms: reservation.expires_at,
-                total_batches: claims.len().div_ceil(PUBLICATION_PAGE_CAP) as u64,
+                total_batches: batches,
             });
         }
-
         if p.test_expire_after_reserve {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
-
-        let durable_batches = p
+        let durable = p
             .store
             .publication_claim_batches(p.pub_id)
-            .map_err(|error| CloudError::Http(error.to_string()))?
+            .map_err(|e| invalid(&e))?
             .into_iter()
-            .map(|batch| (batch.batch_seq, batch))
+            .map(|b| (b.batch_seq, b))
             .collect::<std::collections::BTreeMap<_, _>>();
-        // Batches an earlier run of this publication finished: every Upload
-        // object PUT and read back. They are skipped below, which bounds the
-        // work a restart repeats to the one batch it interrupted.
-        let uploaded_batches = p
+        let mut receipts = p
             .store
-            .publication_uploaded_claim_batches(p.pub_id)
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let mut counts = PublishUploadCounts::default();
-        // Running count of batches confirmed uploaded (marker present),
-        // rebuilt from zero each walk so a resumed publish re-fires the
-        // prefix an earlier run already confirmed.
-        let mut uploaded_batches_confirmed = 0u64;
-        for (batch_index, batch_claims) in claims.chunks(PUBLICATION_PAGE_CAP).enumerate() {
-            let batch_seq = batch_index as u64;
-            let batch_claims = batch_claims.to_vec();
-            let claimed = if let Some(stored) = durable_batches.get(&batch_seq) {
-                let stored_claims: Vec<client_ops::PublishClaim> =
-                    serde_json::from_slice(&stored.claims_json).map_err(|error| {
-                        CloudError::Http(format!("invalid durable claim batch: {error}"))
-                    })?;
-                if stored_claims != batch_claims {
-                    return Err(CloudError::Http(
-                        "durable claim batch does not match publication declaration".into(),
-                    ));
+            .publication_upload_receipts(p.pub_id)
+            .map_err(|e| invalid(&e))?;
+        let mut uploads = Vec::new();
+        for (seq, batch) in claims.chunks(V3_PUBLISH_CLAIM_CAP).enumerate() {
+            let seq = seq as u64;
+            let reply: Reply = if let Some(row) = durable.get(&seq) {
+                let saved: Vec<client_ops::PublishClaim> =
+                    serde_json::from_slice(&row.claims_json).map_err(|e| invalid(&e))?;
+                if saved != batch {
+                    return Err(CloudError::Http("durable claims differ from plan".into()));
                 }
-                serde_json::from_slice::<PublishRouteReply>(&stored.reply_json).map_err(
-                    |error| CloudError::Http(format!("invalid durable claim receipt: {error}")),
-                )?
+                serde_json::from_slice(&row.reply_json).map_err(|e| invalid(&e))?
             } else {
-                let reply = post_publish(PublishRequest::ClaimBatch {
-                    pub_id: p.pub_id,
-                    batch_seq,
-                    claims: batch_claims.clone(),
-                })
-                .map_err(|error| {
-                    let CloudError::PublishRefusal(mut refusal) = error else {
-                        return error;
-                    };
-                    let candidates = if refusal.code == REUSED_OBJECT_NEEDS_UPLOAD {
-                        // The refusal does not name the object, so re-plan
-                        // every planned reuse in the batch. A batch with no
-                        // planned reuse cannot be explained this way.
-                        let reused = batch_claims
-                            .iter()
-                            .map(|claim| claim.object_id)
-                            .filter(|object_id| !upload_plan.object_ids.contains(object_id))
-                            .collect::<Vec<_>>();
-                        if reused.is_empty() {
-                            refusal.kind = PublishRefusalKind::Terminal;
-                        }
-                        reused
-                    } else {
-                        batch_claims.iter().map(|claim| claim.object_id).collect()
-                    };
-                    CloudError::PublishRefusal(refusal).with_publish_candidates(candidates)
+                let reply = post(Request::ClaimBatch {
+                    pub_id: Hex(p.pub_id),
+                    batch_seq: seq,
+                    claims: batch.to_vec(),
                 })?;
-                let row = engram_store::PublicationClaimBatchRow {
-                    pub_id: p.pub_id,
-                    batch_seq,
-                    claims_json: serde_json::to_vec(&batch_claims)
-                        .map_err(|error| CloudError::Http(error.to_string()))?,
-                    reply_json: serde_json::to_vec(&reply)
-                        .map_err(|error| CloudError::Http(error.to_string()))?,
-                };
                 p.store
-                    .put_publication_claim_batch(&row)
-                    .map_err(|error| CloudError::Http(error.to_string()))?;
+                    .put_publication_claim_batch(&engram_store::PublicationClaimBatchRow {
+                        pub_id: p.pub_id,
+                        batch_seq: seq,
+                        claims_json: serde_json::to_vec(batch).map_err(|e| invalid(&e))?,
+                        reply_json: serde_json::to_vec(&reply).map_err(|e| invalid(&e))?,
+                    })
+                    .map_err(|e| invalid(&e))?;
                 reply
             };
-            let (classifications, claim_receipt) = match claimed {
-                PublishRouteReply::Claimed {
-                    classifications,
-                    claim_receipt,
-                } => (classifications, claim_receipt),
-                reply => {
-                    return Err(CloudError::Http(format!(
-                        "unexpected claim response: {reply:?}"
-                    )))
-                }
+            let Reply::Claimed {
+                batch_id,
+                expires_at,
+                receipts: claim_receipts,
+            } = reply
+            else {
+                return Err(CloudError::Http("invalid claim reply".into()));
             };
-            if claim_receipt.account_id != p.account_id
-                || claim_receipt.reservation_token_digest != reservation_token.digest()
-                || claim_receipt.batch_seq != batch_seq
-                || claim_receipt.claims_b3 != client_ops::publish_claims_digest(&batch_claims)
-                || claim_receipt.expires_at != reservation.expires_at
-                || classifications.len() != batch_claims.len()
-            {
-                return Err(CloudError::Http(
-                    "claim receipt does not match the durable claim batch".into(),
-                ));
+            if claim_receipts.len() != batch.len() {
+                return Err(CloudError::Http("claim receipt count differs".into()));
             }
-            // The batch's durable row exists (found or just written) and its
-            // receipt verified. Batches are walked in order, so the count of
-            // claimed batches is exactly the prefix length.
             if let Some(progress) = p.progress {
                 progress(PublishProgress::Claimed {
                     generation: p.rank,
-                    claimed: batch_seq + 1,
+                    claimed: seq + 1,
                 });
             }
-
-            let receipt_header = engram_core::jwt::b64url_encode(
-                &serde_json::to_vec(&claim_receipt)
-                    .map_err(|error| CloudError::Http(error.to_string()))?,
-            );
-            let batch_header = engram_core::jwt::b64url_encode(
-                &serde_json::to_vec(&batch_claims)
-                    .map_err(|error| CloudError::Http(error.to_string()))?,
-            );
-            let batch_already_uploaded = uploaded_batches.contains(&batch_seq);
-            let mut uploads = Vec::new();
-            for (claim, classification) in batch_claims.iter().zip(classifications) {
-                if classification.object_id != claim.object_id {
-                    return Err(CloudError::Http(
-                        "claim classification order does not match request".into(),
-                    ));
-                }
-                if !classification.upload {
-                    counts.reused_objects = counts.reused_objects.saturating_add(1);
-                    continue;
-                }
-                if !upload_plan.object_ids.contains(&claim.object_id) {
-                    // The reservation still had room, so the claim was
-                    // accepted, but there are no staged bytes to PUT.
-                    return Err(reused_object_needs_upload(
-                        vec![claim.object_id],
-                        format!(
-                            "the Worker classified {} as Upload, but this publication planned to reuse it",
-                            hex(&claim.object_id)
-                        ),
-                    ));
-                }
-                if batch_already_uploaded {
-                    counts.resumed_objects = counts.resumed_objects.saturating_add(1);
-                    counts.resumed_bytes = counts.resumed_bytes.saturating_add(claim.wire_len);
-                    continue;
-                }
-                counts.transferred_objects = counts.transferred_objects.saturating_add(1);
-                counts.transferred_bytes = counts.transferred_bytes.saturating_add(claim.wire_len);
-                uploads.push(claim);
+            for (claim, mac) in batch.iter().zip(claim_receipts) {
+                let receipt = if let Some(receipt) = receipts.get(&claim.object_id) {
+                    counts.resumed_objects += 1;
+                    counts.resumed_bytes += claim.wire_len;
+                    *receipt
+                } else {
+                    let wire = if claim.object_id == p.new_head.object_id {
+                        manifest_wire.clone()
+                    } else {
+                        std::fs::read(p.staging_dir.join(hex(&claim.object_id)))
+                            .map_err(|e| CloudError::StagingMissing(e.to_string()))?
+                    };
+                    if wire.len() as u64 != claim.wire_len
+                        || blake3::hash(&wire).as_bytes() != &claim.wire_b3
+                    {
+                        return Err(CloudError::Http("staged object differs from claim".into()));
+                    }
+                    let wire = Bytes::from(wire);
+                    let header = ClaimHeader {
+                        batch_id: batch_id.0,
+                        object_type: claim.object_type,
+                        wire_len: claim.wire_len,
+                        wire_b3: claim.wire_b3,
+                        expires_at,
+                        mac: mac.0,
+                    }
+                    .encode();
+                    let (stored, retries) =
+                        self.put_publish_object(&claim.object_id, &header, wire, expires_at)?;
+                    p.store
+                        .put_publication_upload_receipt(p.pub_id, claim.object_id, stored.receipt.0)
+                        .map_err(|e| invalid(&e))?;
+                    receipts.insert(claim.object_id, stored.receipt.0);
+                    counts.transferred_objects += 1;
+                    counts.transferred_bytes += claim.wire_len;
+                    counts.object_upload_retries += u64::from(retries);
+                    if p.test_stop_after_first_upload {
+                        return Err(CloudError::Http(
+                            "test stop after first confirmed upload".into(),
+                        ));
+                    }
+                    stored.receipt.0
+                };
+                uploads.push(Upload {
+                    claim: claim.clone(),
+                    batch_id: batch_id.0,
+                    receipt,
+                });
             }
-            let batch_upload = ClaimedBatchUpload {
-                pub_id: p.pub_id,
-                receipt_header: &receipt_header,
-                batch_header: &batch_header,
-                receipt_expires_at: claim_receipt.expires_at,
-                staging_dir: &p.staging_dir,
-                manifest_id: p.new_head.object_id,
-                manifest_wire: &manifest_wire,
-                stop_after_first: p.test_stop_after_first_upload,
-            };
-            counts.object_upload_retries = counts
-                .object_upload_retries
-                .saturating_add(self.upload_claimed_objects(&uploads, &batch_upload)?);
-            // Only now, with every Upload object in the batch PUT and its
-            // readback matching the claim, is the batch recorded as done. A
-            // marker written any earlier would survive a crash mid-batch and
-            // make the resumed run skip objects that never landed, and the
-            // head commit would then publish a generation with holes.
-            if !batch_already_uploaded {
-                p.store
-                    .mark_publication_claim_batch_uploaded(p.pub_id, batch_seq, self::now_ms())
-                    .map_err(|error| CloudError::Http(error.to_string()))?;
-            }
-            uploaded_batches_confirmed = uploaded_batches_confirmed.saturating_add(1);
-            // Fired only after the durable marker exists: a resumed publish
-            // skips a marked batch, so this count and the store agree by
-            // construction and a crash between the two cannot overstate it.
+            p.store
+                .mark_publication_claim_batch_uploaded(p.pub_id, seq, now_ms())
+                .map_err(|e| invalid(&e))?;
             if let Some(progress) = p.progress {
                 progress(PublishProgress::Uploaded {
                     generation: p.rank,
-                    uploaded: uploaded_batches_confirmed,
+                    uploaded: seq + 1,
                 });
             }
         }
-
-        let commit_started = std::time::Instant::now();
-        // Only the head commit's own requests are totalled.
-        server_timing.replace(ServerCommitTiming::default());
-        let mut head_page_requests = 0u64;
-        match retrying("publish head begin", || publish_once(&begin_body))? {
-            PublishRouteReply::HeadCasBegun => {}
-            reply => {
-                return Err(CloudError::Http(format!(
-                    "unexpected head begin response: {reply:?}"
-                )))
-            }
-        }
-
-        let mut cursor = 0u64;
-        while cursor < declaration.len() as u64 {
-            let records = declaration
-                .page(cursor)
-                .map_err(|error| CloudError::Http(error.into()))?;
-            let expected_next = cursor.saturating_add(records.len() as u64);
-            match post_publish(PublishRequest::HeadCasPage {
-                pub_id: p.pub_id,
-                cursor,
-                records,
-            })? {
-                PublishRouteReply::HeadCasPageReady { next_cursor } => {
-                    head_page_requests = head_page_requests.saturating_add(1);
-                    cursor = validate_page_cursor(next_cursor, expected_next)
-                        .map_err(CloudError::Http)?;
-                }
-                reply => {
-                    return Err(CloudError::Http(format!(
-                        "unexpected head page response at cursor {cursor}: {reply:?}"
-                    )))
-                }
-            }
-        }
-
-        // Fenced: a landed commit clears its staged row, so a resend is refused
-        // as `head_cas_not_begun` (rows_sql.rs:process_publish, HeadCasCommit).
-        // After a lost reply the calling device's head in /state says whether
-        // the commit landed; only a head still at the expected value allows a
-        // resend.
-        let commit_body = publish_body(PublishRequest::HeadCasCommit {
-            pub_id: p.pub_id,
-            device: p.device_pseudonym,
-            rank: p.rank,
-            manifest_id: p.new_head.object_id,
-            head_hash: p.commit_hash,
-        })?;
-        let commit = fenced_write(
-            "publish head commit",
-            || publish_once(&commit_body),
-            || {
-                let (observed_manifest, observed_hash) =
-                    self.read_publish_head(&p.account_id, &p.device_pseudonym)?;
-                match classify_head_readback(
-                    p.expected_head.as_ref().map(|head| head.object_id),
-                    p.new_head.object_id,
-                    p.commit_hash,
-                    observed_manifest,
-                    observed_hash,
-                ) {
-                    HeadReadbackClassification::Landed => Ok(Landing::Landed),
-                    HeadReadbackClassification::NotLanded => Ok(Landing::NotLanded),
-                    HeadReadbackClassification::Equivocation => Err(CloudError::Equivocation(
-                        "v2 head readback after a lost commit reply observed an unexpected head"
-                            .into(),
-                    )),
-                }
-            },
-        );
-        let mut commit_timing = None;
-        let mut commit_error = match commit {
-            Ok(Fenced::Answered(PublishRouteReply::HeadCasCommitted))
-            | Ok(Fenced::LandedUnanswered) => {
-                let timing = CommitPhaseTiming {
-                    head_pages: head_page_requests,
-                    elapsed_ms: commit_started.elapsed().as_millis() as u64,
-                    server: *server_timing.borrow(),
+        uploads.sort_by_key(|u| u.claim.object_id);
+        let entries = declaration
+            .entries
+            .iter()
+            .map(|e| {
+                let disposition = match &e.disposition {
+                    client_ops::PublicationDisposition::Captured => 0,
+                    client_ops::PublicationDisposition::Skipped(_) => 1,
+                    client_ops::PublicationDisposition::Excluded(_) => 2,
                 };
-                eprintln!("engram: {timing}");
-                commit_timing = Some(timing);
-                None
-            }
-            Ok(Fenced::Answered(reply)) => Some(CloudError::Http(format!(
-                "unexpected head commit response: {reply:?}"
-            ))),
-            Err(error) => Some(error),
+                let mut members: Vec<_> = declaration
+                    .support
+                    .iter()
+                    .filter(|s| s.entry_pseudonym == e.entry_pseudonym)
+                    .map(|s| s.object_id)
+                    .collect();
+                members.sort();
+                members.dedup();
+                Entry {
+                    pseudonym: e.entry_pseudonym,
+                    disposition,
+                    members,
+                }
+            })
+            .collect::<Vec<_>>();
+        let counts_wire = Counts {
+            entries: entries.len() as u64,
+            members: entries.iter().map(|e| e.members.len() as u64).sum(),
+            uploads: uploads.len() as u64,
         };
-        let (observed_manifest, observed_hash) =
-            match self.read_publish_head(&p.account_id, &p.device_pseudonym) {
-                Ok(observed) => observed,
-                Err(error) => return Err(commit_error.take().unwrap_or(error)),
-            };
-        match classify_head_readback(
-            p.expected_head.as_ref().map(|head| head.object_id),
-            p.new_head.object_id,
-            p.commit_hash,
-            observed_manifest,
-            observed_hash,
-        ) {
-            HeadReadbackClassification::Landed => {
-                if let Some(error) = &commit_error {
-                    eprintln!(
-                        "engram: v2 head commit reported {error:?}, but /state readback proves it landed"
-                    );
+        let stream = Declaration { entries, uploads }
+            .encode()
+            .map_err(|_| CloudError::Http("invalid declaration".into()))?;
+        let pages = stream
+            .chunks(publication::PAGE_MAX - publication::PAGE_HEADER)
+            .enumerate()
+            .map(|(i, chunk)| {
+                Page {
+                    pub_id: p.pub_id,
+                    page_index: i as u64,
+                    control_head: p.control_head,
+                    payload: chunk.to_vec(),
                 }
-                let mut response = publish_success_response(p.rank, counts);
-                // What this publication held against the account's quota:
-                // the upload total, or a larger figure an older binary stored.
-                response["reservedBytes"] = serde_json::json!(reservation.bytes);
-                if let Some(timing) = commit_timing {
-                    response["commitPhase"] = timing.to_json();
-                }
-                Ok((response, p.journal_cursor))
-            }
-            HeadReadbackClassification::NotLanded => {
-                Err(commit_error.take().unwrap_or(CloudError::CasNotLanded))
-            }
-            HeadReadbackClassification::Equivocation => Err(CloudError::Equivocation(format!(
-                "v2 head readback observed manifest {:?} and hash {:?}",
-                observed_manifest.map(|value| hex(value.as_slice())),
-                observed_hash.map(|value| hex(value.as_slice()))
-            ))),
+                .encode()
+                .map_err(|_| CloudError::Http("invalid page".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let commitment = publication::commitment(
+            p.pub_id,
+            p.device_pseudonym,
+            p.rank,
+            counts_wire,
+            p.control_head,
+            &pages,
+        )
+        .map_err(|_| CloudError::Http("invalid commitment".into()))?;
+        if post(Request::CommitBegin(Begin {
+            pub_id: Hex(p.pub_id),
+            device: Hex(p.device_pseudonym),
+            rank: p.rank,
+            manifest_id: Hex(p.new_head.object_id),
+            expected_manifest_id: p.expected_head.as_ref().map(|h| Hex(h.object_id)),
+            head_hash: Hex(p.commit_hash),
+            entry_count: counts_wire.entries,
+            member_count: counts_wire.members,
+            upload_count: counts_wire.uploads,
+            page_count: pages.len() as u64,
+            commitment: Hex(commitment),
+        }))? != Reply::Staged
+        {
+            return Err(CloudError::Http("invalid begin reply".into()));
         }
+        for page in pages {
+            if retrying("v3 commit page", || once(Bytes::from(page.clone()), true))?
+                != Reply::Staged
+            {
+                return Err(CloudError::Http("invalid page reply".into()));
+            }
+        }
+        let commit = encode(Request::Commit {
+            pub_id: Hex(p.pub_id),
+            device: Hex(p.device_pseudonym),
+            rank: p.rank,
+            manifest_id: Hex(p.new_head.object_id),
+            head_hash: Hex(p.commit_hash),
+        })?;
+        match fenced_write("v3 commit", || once(commit.clone(), false), head_landing)
+            .map_err(|e| e.with_publish_candidates(p.reused_object_ids.clone()))?
+        {
+            Fenced::Answered(Reply::HeadCasCommitted { manifest_id, rank })
+                if manifest_id.0 == p.new_head.object_id && rank == p.rank => {}
+            Fenced::LandedUnanswered => {}
+            _ => return Err(CloudError::Http("invalid commit reply".into())),
+        }
+        if !matches!(head_landing()?, Landing::Landed) {
+            return Err(CloudError::CasNotLanded);
+        }
+        let mut response = publish_success_response(p.rank, counts);
+        response["reservedBytes"] = serde_json::json!(reservation.bytes);
+        Ok((response, p.journal_cursor))
     }
 
     /// Publish the account's genesis record through the human-authorized v2
@@ -4773,6 +4270,20 @@ impl CloudTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v3_reservation_bytes_must_match_the_upload_plan() {
+        assert!(v3_reservation_matches_plan(100, 100).is_ok());
+        assert!(v3_reservation_matches_plan(99, 100).is_err());
+        assert!(v3_reservation_matches_plan(101, 100).is_err());
+    }
+
+    #[test]
+    fn v3_claim_batches_are_bounded_at_4096() {
+        let ids = vec![[1u8; 16]; 4097];
+        let sizes: Vec<_> = ids.chunks(V3_PUBLISH_CLAIM_CAP).map(<[_]>::len).collect();
+        assert_eq!(sizes, vec![4096, 1]);
+    }
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -4872,13 +4383,14 @@ mod tests {
     }
 
     fn put_test_object(target: &CloudTarget) -> Result<u32, CloudError> {
-        target.put_publish_object(
-            &[0xA1; 16],
-            "receipt",
-            "batch",
-            Bytes::from_static(b"wire"),
-            now_ms().saturating_add(EDGE_UPLOAD_ADMISSION_MARGIN_MS + 60_000),
-        )
+        target
+            .put_publish_object(
+                &[0xA1; 16],
+                "receipt",
+                Bytes::from_static(b"wire"),
+                now_ms().saturating_add(EDGE_UPLOAD_ADMISSION_MARGIN_MS + 60_000),
+            )
+            .map(|(_, retries)| retries)
     }
 
     /// The reply body as the bounded error text production records, or an
@@ -5127,7 +4639,7 @@ mod tests {
                 500,
                 "edge PUT /o/01b4715ee2d6063f076a60c26d06fde7 failed: Error: Network connection lost.",
             ),
-            UploadReply::Http(200, "stored"),
+            UploadReply::Http(200, r#"{"stored":true,"receipt":"00000000000000000000000000000000"}"#),
         ]);
 
         assert_eq!(put_test_object(&target).unwrap(), 1);
@@ -5167,7 +4679,10 @@ mod tests {
     fn object_upload_retry_reqwest_transport_loss_then_success_continues_publish() {
         let (target, server) = upload_server(vec![
             UploadReply::Disconnect,
-            UploadReply::Http(200, "stored"),
+            UploadReply::Http(
+                200,
+                r#"{"stored":true,"receipt":"00000000000000000000000000000000"}"#,
+            ),
         ]);
 
         assert_eq!(put_test_object(&target).unwrap(), 1);
@@ -5220,7 +4735,10 @@ mod tests {
             UploadReply::Http(503, r#"{"code":"unavailable"}"#),
             UploadReply::Http(504, "gateway timeout"),
             UploadReply::Http(599, "storage failed"),
-            UploadReply::Http(200, "stored"),
+            UploadReply::Http(
+                200,
+                r#"{"stored":true,"receipt":"00000000000000000000000000000000"}"#,
+            ),
         ]);
         assert_eq!(put_test_object(&target).unwrap(), 5);
         assert_eq!(engram_worker_harness::join_test_thread(server).unwrap(), 6);
@@ -5325,7 +4843,6 @@ mod tests {
             .put_publish_object(
                 &[0xA1; 16],
                 "receipt",
-                "batch",
                 Bytes::from_static(b"wire"),
                 now_ms().saturating_add(EDGE_UPLOAD_ADMISSION_MARGIN_MS - 1),
             )
@@ -5623,1032 +5140,6 @@ mod tests {
             let body = request[header_end + 4..header_end + 4 + length].to_vec();
             return (method, path, body);
         }
-    }
-
-    const REPLAY_ACCOUNT: [u8; 16] = [0xA0; 16];
-
-    /// The reservation token the scripted server answers Reserve with. Stored
-    /// claim receipts are built from the same token, so a replay that reaches
-    /// the claim walk finds receipts that verify.
-    fn replay_token(pub_id: [u8; 16], expires_at: u64) -> client_ops::ReservationToken {
-        client_ops::ReservationToken {
-            account_id: REPLAY_ACCOUNT,
-            account_generation: 1,
-            pub_id,
-            expires_at,
-            mac: [7; 32],
-        }
-    }
-
-    /// A scripted failure for the first request of one name in
-    /// `replay_publish_server`.
-    #[derive(Clone, Copy)]
-    enum PublishFault {
-        /// Apply the request, then close without replying: the reply is lost
-        /// after the request landed.
-        DropAfterApply,
-        /// Close without applying or replying: the request never landed.
-        DropBeforeApply,
-        /// Answer with this status and typed refusal code instead of applying.
-        Refuse(u16, &'static str),
-    }
-
-    type SeenRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
-
-    fn publish_request_label(request: &client_ops::PublishRequest) -> &'static str {
-        use client_ops::PublishRequest;
-        match request {
-            PublishRequest::Reserve { .. } => "Reserve",
-            PublishRequest::HeadCasBegin { .. } => "HeadCasBegin",
-            PublishRequest::HeadCasPage { .. } => "HeadCasPage",
-            PublishRequest::HeadCasCommit { .. } => "HeadCasCommit",
-            _ => "Other",
-        }
-    }
-
-    /// Just enough of the v2 publish protocol for a replayed publication whose
-    /// batches are already claimed and uploaded: Reserve, the head-CAS trio and
-    /// the /state readback. Every request is recorded by name, with its body,
-    /// so a test can tell whether the publish ever reached the commit and what
-    /// it resent. `faults` replaces the handling of the first request of each
-    /// named kind.
-    fn replay_publish_server(
-        faults: Vec<(&'static str, PublishFault)>,
-    ) -> (
-        CloudTarget,
-        SeenRequests,
-        std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        use client_ops::{PublishEnvelope, PublishRequest, PublishRouteReply};
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = listener.local_addr().unwrap();
-        let seen: SeenRequests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (thread_seen, thread_stop) = (seen.clone(), stop.clone());
-        std::thread::spawn(move || {
-            listener.set_nonblocking(true).unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            let mut committed: Option<([u8; 16], [u8; 32])> = None;
-            let mut faults = faults;
-            while std::time::Instant::now() < deadline
-                && !thread_stop.load(std::sync::atomic::Ordering::SeqCst)
-            {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                    continue;
-                };
-                stream.set_nonblocking(false).unwrap();
-                let (method, path, body) = read_http_request_parts(&mut stream);
-                let reply = if method == "GET" && path.ends_with("/state") {
-                    thread_seen
-                        .lock()
-                        .unwrap()
-                        .push(("State".into(), Vec::new()));
-                    let head = committed.map(|(manifest_id, head_hash)| {
-                        serde_json::json!({
-                            "manifest_id": hex(&manifest_id),
-                            "head_hash": hex(&head_hash),
-                        })
-                    });
-                    serde_json::to_vec(&serde_json::json!({ "calling_device_head": head })).unwrap()
-                } else {
-                    assert!(
-                        method == "POST" && path.ends_with("/publish"),
-                        "a replay of a fully uploaded publication sent {method} {path}"
-                    );
-                    let envelope: PublishEnvelope = serde_json::from_slice(&body).unwrap();
-                    let name = publish_request_label(&envelope.request);
-                    thread_seen
-                        .lock()
-                        .unwrap()
-                        .push((name.into(), body.clone()));
-                    let fault = faults
-                        .iter()
-                        .position(|(faulted, _)| *faulted == name)
-                        .map(|index| faults.remove(index).1);
-                    match fault {
-                        Some(PublishFault::DropBeforeApply) => {
-                            stream.shutdown(std::net::Shutdown::Both).unwrap();
-                            continue;
-                        }
-                        Some(PublishFault::Refuse(status, code)) => {
-                            let refusal = serde_json::json!({ "code": code }).to_string();
-                            write!(
-                                stream,
-                                "HTTP/1.1 {status} Refused\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refusal}",
-                                refusal.len()
-                            )
-                            .unwrap();
-                            continue;
-                        }
-                        Some(PublishFault::DropAfterApply) | None => {}
-                    }
-                    let reply = match envelope.request {
-                        PublishRequest::Reserve {
-                            pub_id, expires_at, ..
-                        } => PublishRouteReply::Reserved {
-                            reservation_token: replay_token(pub_id, expires_at),
-                        },
-                        PublishRequest::HeadCasBegin { .. } => PublishRouteReply::HeadCasBegun,
-                        PublishRequest::HeadCasPage {
-                            cursor, records, ..
-                        } => PublishRouteReply::HeadCasPageReady {
-                            next_cursor: cursor + records.len() as u64,
-                        },
-                        PublishRequest::HeadCasCommit {
-                            manifest_id,
-                            head_hash,
-                            ..
-                        } => {
-                            committed = Some((manifest_id, head_hash));
-                            PublishRouteReply::HeadCasCommitted
-                        }
-                        other => panic!("unexpected publish request on replay: {other:?}"),
-                    };
-                    if matches!(fault, Some(PublishFault::DropAfterApply)) {
-                        stream.shutdown(std::net::Shutdown::Both).unwrap();
-                        continue;
-                    }
-                    // HeadCas replies carry a timing as the real Worker's do:
-                    // one R2 call and two statements each, and every duration
-                    // zero, so the server total never exceeds the round trip.
-                    let timing = client_ops::PublishTiming {
-                        r2_calls: 1,
-                        sql_statements: 2,
-                        ..client_ops::PublishTiming::default()
-                    };
-                    match reply {
-                        PublishRouteReply::HeadCasBegun
-                        | PublishRouteReply::HeadCasPageReady { .. }
-                        | PublishRouteReply::HeadCasCommitted => {
-                            serde_json::to_vec(&timing.reply_body(&reply).unwrap()).unwrap()
-                        }
-                        _ => serde_json::to_vec(&reply).unwrap(),
-                    }
-                };
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    reply.len()
-                )
-                .unwrap();
-                stream.write_all(&reply).unwrap();
-            }
-        });
-        (
-            CloudTarget::new(format!("http://{address}"), "test-jwt".into(), None),
-            seen,
-            stop,
-        )
-    }
-
-    type PublishResult = Result<(serde_json::Value, (u64, [u8; 16])), CloudError>;
-
-    /// Drive `publish_blocking` over a stored reservation for a two-batch
-    /// publication (256 closure objects plus the manifest at the 256-claim
-    /// page cap; the declaration is 1 entry + 256 objects + 256 support edges =
-    /// 513 records, which is three head pages). Both claim
-    /// batches are stored with receipts; `mark_uploaded` decides whether their
-    /// upload markers exist. Returns the publish result and the requests the
-    /// server saw.
-    fn publish_over_stored_reservation(
-        remaining_ms: u64,
-        mark_uploaded: bool,
-    ) -> (PublishResult, Vec<String>) {
-        let (result, seen) =
-            publish_over_stored_reservation_with_faults(remaining_ms, mark_uploaded, Vec::new());
-        (result, seen.into_iter().map(|(name, _)| name).collect())
-    }
-
-    /// `publish_over_stored_reservation` against a server that applies
-    /// `faults`, returning every request's name and body.
-    fn publish_over_stored_reservation_with_faults(
-        remaining_ms: u64,
-        mark_uploaded: bool,
-        faults: Vec<(&'static str, PublishFault)>,
-    ) -> (PublishResult, Vec<(String, Vec<u8>)>) {
-        publish_over_stored_reservation_with(remaining_ms, mark_uploaded, faults, |_| {})
-    }
-
-    /// `publish_over_stored_reservation_with_faults` with the journaled
-    /// declaration changed by `edit` before the publish reads it.
-    fn publish_over_stored_reservation_with(
-        remaining_ms: u64,
-        mark_uploaded: bool,
-        faults: Vec<(&'static str, PublishFault)>,
-        edit: fn(&mut client_ops::PublicationDeclaration),
-    ) -> (PublishResult, Vec<(String, Vec<u8>)>) {
-        replay_publication_fixture(remaining_ms, mark_uploaded, faults, edit, false)
-    }
-
-    fn replay_publication_fixture(
-        remaining_ms: u64,
-        mark_uploaded: bool,
-        faults: Vec<(&'static str, PublishFault)>,
-        edit: fn(&mut client_ops::PublicationDeclaration),
-        already_landed: bool,
-    ) -> (PublishResult, Vec<(String, Vec<u8>)>) {
-        static FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "engram-replay-wiring-{}-{}",
-            std::process::id(),
-            FIXTURE.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let staging_dir = dir.join("staging");
-        std::fs::create_dir_all(&staging_dir).unwrap();
-        let store = engram_store::EngramStore::open(&cortexkit_store_types::StorageDescriptor {
-            module_id: "engram-replay-wiring-test".into(),
-            storage_namespace: "engram".into(),
-            isolation: cortexkit_store_types::Isolation::Module,
-            backend: cortexkit_store_types::StorageBackend::Sqlite {
-                path: dir.join("store.db").to_string_lossy().into_owned(),
-            },
-        })
-        .unwrap();
-
-        let pub_id = [0x5E; 16];
-        let manifest_id = [0xAA; 16];
-        let manifest_wire = b"replay manifest".to_vec();
-        std::fs::write(staging_dir.join(hex(&manifest_id)), &manifest_wire).unwrap();
-        let closure: Vec<client_ops::PublishClaim> = (0..256u128)
-            .map(|index| {
-                let wire = format!("object-{index}").into_bytes();
-                client_ops::PublishClaim {
-                    object_id: (index + 1).to_be_bytes(),
-                    object_type: engram_core::envelope::ObjectType::Slab as u8,
-                    wire_len: wire.len() as u64,
-                    wire_b3: *blake3::hash(&wire).as_bytes(),
-                }
-            })
-            .collect();
-        let declaration = client_ops::PublicationDeclaration {
-            entries: vec![client_ops::PublicationEntry {
-                entry_pseudonym: [0xEE; 16],
-                disposition: client_ops::PublicationDisposition::Captured,
-                object_count: 256,
-            }],
-            support: closure
-                .iter()
-                .map(|claim| client_ops::PublicationSupport {
-                    entry_pseudonym: [0xEE; 16],
-                    object_id: claim.object_id,
-                })
-                .collect(),
-            closure: closure.clone(),
-        };
-        let mut declaration = declaration;
-        edit(&mut declaration);
-        let mut claims = closure;
-        claims.push(client_ops::PublishClaim {
-            object_id: manifest_id,
-            object_type: engram_core::envelope::ObjectType::Manifest as u8,
-            wire_len: manifest_wire.len() as u64,
-            wire_b3: *blake3::hash(&manifest_wire).as_bytes(),
-        });
-        let batches: Vec<_> = claims.chunks(client_ops::PUBLICATION_PAGE_CAP).collect();
-        assert_eq!(batches.len(), 2, "the fixture is a two-batch publication");
-
-        let expires_at = now_ms() + remaining_ms;
-        store
-            .put_publication_reservation(&engram_store::PublicationReservationRow {
-                pub_id,
-                bytes: claims.iter().map(|claim| claim.wire_len).sum(),
-                expires_at,
-            })
-            .unwrap();
-        let token = replay_token(pub_id, expires_at);
-        for (batch_seq, batch) in batches.iter().enumerate() {
-            let batch_seq = batch_seq as u64;
-            let reply = client_ops::PublishRouteReply::Claimed {
-                classifications: batch
-                    .iter()
-                    .map(|claim| client_ops::ClaimClassification {
-                        object_id: claim.object_id,
-                        upload: true,
-                    })
-                    .collect(),
-                claim_receipt: client_ops::ClaimReceipt {
-                    domain: client_ops::ReceiptDomain::Publish,
-                    account_id: REPLAY_ACCOUNT,
-                    account_generation: 1,
-                    reservation_token_digest: token.digest(),
-                    batch_seq,
-                    claims_b3: client_ops::publish_claims_digest(batch),
-                    expires_at,
-                    mac: [7; 32],
-                },
-            };
-            store
-                .put_publication_claim_batch(&engram_store::PublicationClaimBatchRow {
-                    pub_id,
-                    batch_seq,
-                    claims_json: serde_json::to_vec(batch).unwrap(),
-                    reply_json: serde_json::to_vec(&reply).unwrap(),
-                })
-                .unwrap();
-            if mark_uploaded {
-                store
-                    .mark_publication_claim_batch_uploaded(pub_id, batch_seq, 1)
-                    .unwrap();
-            }
-        }
-
-        let (target, seen, stop) = replay_publish_server(faults);
-        let args = || PublishArgs {
-            account_id: REPLAY_ACCOUNT,
-            journal_cursor: (0, [0; 16]),
-            commit_hash: [0xC0; 32],
-            control_head: [0xC1; 32],
-            device_seed: [0xD0; 32],
-            device_pseudonym: [0xE0; 16],
-            pub_id,
-            rank: 1,
-            declaration: declaration.clone(),
-            reused_object_ids: Vec::new(),
-            store: &store,
-            staging_dir: staging_dir.clone(),
-            expected_head: None,
-            new_head: WireRefOwned {
-                object_id: manifest_id,
-            },
-            test_expire_after_reserve: false,
-            test_lapse_stored_reservation: false,
-            test_stop_after_first_upload: false,
-            progress: None,
-        };
-        if already_landed {
-            publish_blocking(&target, args()).expect("first publication lands");
-            seen.lock().unwrap().clear();
-            rusqlite::Connection::open(dir.join("store.db"))
-                .unwrap()
-                .execute("UPDATE publication_reservations SET expires_at=0", [])
-                .unwrap();
-        }
-        let result = publish_blocking(&target, args());
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let seen = seen.lock().unwrap().clone();
-        drop(store);
-        let _ = std::fs::remove_dir_all(&dir);
-        (result, seen)
-    }
-
-    /// A scripted stand-in for the Worker's publish protocol that follows its
-    /// quota and classification rules (engram-worker rows_sql.rs,
-    /// `process_publish`): Reserve debits its bytes from the quota and replays
-    /// only with identical bytes and expiry; ClaimBatch classifies a claim that
-    /// matches a Live object as Reuse and anything else as Upload, spends the
-    /// reservation only on Upload claims it has not seen before, and refuses a
-    /// batch that needs more than is left. Every object PUT is recorded, so a
-    /// test can compare what was reserved with what was actually sent.
-    #[derive(Default)]
-    struct FakeWorker {
-        quota_bytes: u64,
-        used_bytes: u64,
-        live: std::collections::BTreeMap<[u8; 16], Vec<u8>>,
-        /// The open reservation: bytes, expiry, unspent allotment.
-        reservation: Option<(u64, u64, u64)>,
-        claimed: std::collections::BTreeSet<[u8; 16]>,
-        reserve_requests: Vec<u64>,
-        put_bytes: u64,
-        put_objects: std::collections::BTreeSet<[u8; 16]>,
-        stored: std::collections::BTreeMap<[u8; 16], Vec<u8>>,
-        committed: Option<([u8; 16], [u8; 32])>,
-    }
-
-    type SharedFakeWorker = std::sync::Arc<std::sync::Mutex<FakeWorker>>;
-
-    fn fake_worker_reply(
-        worker: &mut FakeWorker,
-        method: &str,
-        path: &str,
-        body: Vec<u8>,
-    ) -> (u16, Vec<u8>) {
-        use client_ops::{ClaimClassification, PublishEnvelope, PublishRequest, PublishRouteReply};
-        let json = |reply: &PublishRouteReply| (200, serde_json::to_vec(reply).unwrap());
-        if method == "GET" && path.ends_with("/state") {
-            let head = worker.committed.map(|(manifest_id, head_hash)| {
-                serde_json::json!({
-                    "manifest_id": hex(&manifest_id),
-                    "head_hash": hex(&head_hash),
-                })
-            });
-            let state = serde_json::json!({ "calling_device_head": head });
-            return (200, serde_json::to_vec(&state).unwrap());
-        }
-        if let Some(object) = path.strip_prefix("/o/") {
-            let object_id = hex_to_array(object).unwrap();
-            if method == "PUT" {
-                worker.put_bytes += body.len() as u64;
-                worker.put_objects.insert(object_id);
-                worker.stored.insert(object_id, body);
-                return (200, b"stored".to_vec());
-            }
-            return match worker.stored.get(&object_id) {
-                Some(wire) => (200, wire.clone()),
-                None => (404, b"not found".to_vec()),
-            };
-        }
-        assert!(
-            method == "POST" && path.ends_with("/publish"),
-            "unexpected {method} {path}"
-        );
-        let envelope: PublishEnvelope = serde_json::from_slice(&body).unwrap();
-        match envelope.request {
-            PublishRequest::Reserve {
-                pub_id,
-                bytes,
-                expires_at,
-            } => {
-                worker.reserve_requests.push(bytes);
-                match worker.reservation {
-                    Some((held, held_expiry, _)) if held == bytes && held_expiry == expires_at => {}
-                    Some(_) => return (409, b"pub_id_bound_differently".to_vec()),
-                    None if worker.used_bytes + bytes > worker.quota_bytes => {
-                        return (409, br#"{"code":"storage_ceiling_exceeded"}"#.to_vec())
-                    }
-                    None => {
-                        worker.used_bytes += bytes;
-                        worker.reservation = Some((bytes, expires_at, bytes));
-                    }
-                }
-                json(&PublishRouteReply::Reserved {
-                    reservation_token: replay_token(pub_id, expires_at),
-                })
-            }
-            PublishRequest::ClaimBatch {
-                pub_id,
-                batch_seq,
-                claims,
-            } => {
-                let (bytes, expires_at, unspent) =
-                    worker.reservation.expect("claim before reserve");
-                let mut cost = 0u64;
-                let mut classifications = Vec::new();
-                for claim in &claims {
-                    let live = worker.live.get(&claim.object_id).is_some_and(|wire| {
-                        wire.len() as u64 == claim.wire_len
-                            && *blake3::hash(wire).as_bytes() == claim.wire_b3
-                    });
-                    if !live && !worker.claimed.contains(&claim.object_id) {
-                        cost += claim.wire_len;
-                    }
-                    classifications.push(ClaimClassification {
-                        object_id: claim.object_id,
-                        upload: !live,
-                    });
-                }
-                if cost > unspent {
-                    return (409, UPLOADS_EXCEED_RESERVED_BYTES.as_bytes().to_vec());
-                }
-                worker.reservation = Some((bytes, expires_at, unspent - cost));
-                worker.claimed.extend(
-                    classifications
-                        .iter()
-                        .filter(|classification| classification.upload)
-                        .map(|classification| classification.object_id),
-                );
-                json(&PublishRouteReply::Claimed {
-                    classifications,
-                    claim_receipt: client_ops::ClaimReceipt {
-                        domain: client_ops::ReceiptDomain::Publish,
-                        account_id: REPLAY_ACCOUNT,
-                        account_generation: 1,
-                        reservation_token_digest: replay_token(pub_id, expires_at).digest(),
-                        batch_seq,
-                        claims_b3: client_ops::publish_claims_digest(&claims),
-                        expires_at,
-                        mac: [7; 32],
-                    },
-                })
-            }
-            PublishRequest::HeadCasBegin { .. } => json(&PublishRouteReply::HeadCasBegun),
-            PublishRequest::HeadCasPage {
-                cursor, records, ..
-            } => json(&PublishRouteReply::HeadCasPageReady {
-                next_cursor: cursor + records.len() as u64,
-            }),
-            PublishRequest::HeadCasCommit {
-                manifest_id,
-                head_hash,
-                ..
-            } => {
-                worker.committed = Some((manifest_id, head_hash));
-                json(&PublishRouteReply::HeadCasCommitted)
-            }
-            other => panic!("unexpected publish request: {other:?}"),
-        }
-    }
-
-    fn fake_worker_server(
-        worker: SharedFakeWorker,
-    ) -> (CloudTarget, std::sync::Arc<std::sync::atomic::AtomicBool>) {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = listener.local_addr().unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let thread_stop = stop.clone();
-        std::thread::spawn(move || {
-            listener.set_nonblocking(true).unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            while std::time::Instant::now() < deadline
-                && !thread_stop.load(std::sync::atomic::Ordering::SeqCst)
-            {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                    continue;
-                };
-                stream.set_nonblocking(false).unwrap();
-                let (method, path, body) = read_http_request_parts(&mut stream);
-                let (status, reply) =
-                    fake_worker_reply(&mut worker.lock().unwrap(), &method, &path, body);
-                write!(
-                    stream,
-                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    reply.len()
-                )
-                .unwrap();
-                stream.write_all(&reply).unwrap();
-            }
-        });
-        (
-            CloudTarget::new(format!("http://{address}"), "test-jwt".into(), None),
-            stop,
-        )
-    }
-
-    /// A reservation already stored locally, and held by the Worker, before
-    /// the publish under test starts.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum StoredReservation {
-        None,
-        /// What a binary that reserved the whole closure stored.
-        WholeClosure,
-        /// One byte short of what the publication uploads.
-        BelowUploads,
-    }
-
-    struct FakePublication {
-        /// Objects this generation sealed and staged locally.
-        new_objects: usize,
-        /// Objects capture resolved to earlier publications through the dedup
-        /// map. Each is Live in the fake Worker except the first `gone`.
-        reused_objects: usize,
-        gone: usize,
-        stored: StoredReservation,
-    }
-
-    struct FakeOutcome {
-        result: PublishResult,
-        worker: FakeWorker,
-        /// Bytes of the staged objects plus the manifest.
-        upload_bytes: u64,
-        /// Bytes of every closure object plus the manifest.
-        closure_bytes: u64,
-        new_ids: std::collections::BTreeSet<[u8; 16]>,
-        reused_ids: Vec<[u8; 16]>,
-        manifest_id: [u8; 16],
-    }
-
-    /// Publish a one-batch generation with new and reused objects against
-    /// `FakeWorker` with an ample quota.
-    fn publish_against_fake_worker(fixture: FakePublication) -> FakeOutcome {
-        static FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "engram-fake-worker-publish-{}-{}",
-            std::process::id(),
-            FIXTURE.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let staging_dir = dir.join("staging");
-        std::fs::create_dir_all(&staging_dir).unwrap();
-        let store = engram_store::EngramStore::open(&cortexkit_store_types::StorageDescriptor {
-            module_id: "engram-fake-worker-publish-test".into(),
-            storage_namespace: "engram".into(),
-            isolation: cortexkit_store_types::Isolation::Module,
-            backend: cortexkit_store_types::StorageBackend::Sqlite {
-                path: dir.join("store.db").to_string_lossy().into_owned(),
-            },
-        })
-        .unwrap();
-
-        let claim_for = |object_id: [u8; 16], wire: &[u8]| client_ops::PublishClaim {
-            object_id,
-            object_type: engram_core::envelope::ObjectType::Chunk as u8,
-            wire_len: wire.len() as u64,
-            wire_b3: *blake3::hash(wire).as_bytes(),
-        };
-        let mut worker = FakeWorker {
-            quota_bytes: 1 << 30,
-            ..Default::default()
-        };
-        let mut closure = Vec::new();
-        let mut new_ids = std::collections::BTreeSet::new();
-        let mut upload_bytes = 0u64;
-        for index in 0..fixture.new_objects {
-            let object_id = (0x100 + index as u128).to_be_bytes();
-            let wire = vec![0x4E; 100 + index];
-            std::fs::write(staging_dir.join(hex(&object_id)), &wire).unwrap();
-            closure.push(claim_for(object_id, &wire));
-            new_ids.insert(object_id);
-            upload_bytes += wire.len() as u64;
-        }
-        let mut reused_ids = Vec::new();
-        for index in 0..fixture.reused_objects {
-            let object_id = (0x200 + index as u128).to_be_bytes();
-            // Reused objects are larger than the new ones, as in a mostly
-            // unchanged generation, and are never staged locally.
-            let wire = vec![0x52; 1000 + index];
-            closure.push(claim_for(object_id, &wire));
-            reused_ids.push(object_id);
-            if index >= fixture.gone {
-                worker.used_bytes += wire.len() as u64;
-                worker.live.insert(object_id, wire);
-            }
-        }
-        let manifest_id = [0xAA; 16];
-        let manifest_wire = b"fake worker manifest".to_vec();
-        std::fs::write(staging_dir.join(hex(&manifest_id)), &manifest_wire).unwrap();
-        upload_bytes += manifest_wire.len() as u64;
-        let closure_bytes =
-            closure.iter().map(|claim| claim.wire_len).sum::<u64>() + manifest_wire.len() as u64;
-        let declaration = client_ops::PublicationDeclaration {
-            entries: vec![client_ops::PublicationEntry {
-                entry_pseudonym: [0xEE; 16],
-                disposition: client_ops::PublicationDisposition::Captured,
-                object_count: closure.len() as u64,
-            }],
-            support: closure
-                .iter()
-                .map(|claim| client_ops::PublicationSupport {
-                    entry_pseudonym: [0xEE; 16],
-                    object_id: claim.object_id,
-                })
-                .collect(),
-            closure,
-        };
-        declaration.validate().unwrap();
-
-        let pub_id = [0x5F; 16];
-        let stored_bytes = match fixture.stored {
-            StoredReservation::None => None,
-            StoredReservation::WholeClosure => Some(closure_bytes),
-            StoredReservation::BelowUploads => Some(upload_bytes - 1),
-        };
-        if let Some(bytes) = stored_bytes {
-            let expires_at = now_ms() + 4 * 60 * 60 * 1000;
-            store
-                .put_publication_reservation(&engram_store::PublicationReservationRow {
-                    pub_id,
-                    bytes,
-                    expires_at,
-                })
-                .unwrap();
-            worker.used_bytes += bytes;
-            worker.reservation = Some((bytes, expires_at, bytes));
-        }
-
-        let worker = std::sync::Arc::new(std::sync::Mutex::new(worker));
-        let (target, stop) = fake_worker_server(worker.clone());
-        let result = publish_blocking(
-            &target,
-            PublishArgs {
-                account_id: REPLAY_ACCOUNT,
-                journal_cursor: (0, [0; 16]),
-                commit_hash: [0xC0; 32],
-                control_head: [0xC1; 32],
-                device_seed: [0xD0; 32],
-                device_pseudonym: [0xE0; 16],
-                pub_id,
-                rank: 1,
-                declaration,
-                reused_object_ids: reused_ids.clone(),
-                store: &store,
-                staging_dir,
-                expected_head: None,
-                new_head: WireRefOwned {
-                    object_id: manifest_id,
-                },
-                test_expire_after_reserve: false,
-                test_lapse_stored_reservation: false,
-                test_stop_after_first_upload: false,
-                progress: None,
-            },
-        );
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        drop(store);
-        let _ = std::fs::remove_dir_all(&dir);
-        let worker = std::mem::take(&mut *worker.lock().unwrap());
-        FakeOutcome {
-            result,
-            worker,
-            upload_bytes,
-            closure_bytes,
-            new_ids,
-            reused_ids,
-            manifest_id,
-        }
-    }
-
-    /// A plan journaled by an older binary holds entries and support edges in
-    /// split order, which the Worker would refuse record by record. The
-    /// publish normalises the declaration at send time and derives Begin's
-    /// counts and commitment and every page from that one copy: the pages the
-    /// server receives are the fixed slices of the canonical stream, in
-    /// order, and Begin commits to exactly them.
-    #[test]
-    fn a_journaled_plan_in_split_order_is_sent_normalised() {
-        fn split_order(declaration: &mut client_ops::PublicationDeclaration) {
-            // An entry that sorts first, appended last, and edges reversed.
-            declaration.entries.push(client_ops::PublicationEntry {
-                entry_pseudonym: [0x01; 16],
-                disposition: client_ops::PublicationDisposition::Skipped("offline".into()),
-                object_count: 0,
-            });
-            declaration.support.reverse();
-        }
-        let (result, seen) =
-            publish_over_stored_reservation_with(24 * 3_600_000, true, Vec::new(), split_order);
-        result.expect("a split-order plan publishes");
-
-        let mut begin = None;
-        let mut sent = client_ops::PublicationDeclaration {
-            entries: Vec::new(),
-            closure: Vec::new(),
-            support: Vec::new(),
-        };
-        for (_, body) in &seen {
-            let Ok(envelope) = serde_json::from_slice::<client_ops::PublishEnvelope>(body) else {
-                continue;
-            };
-            match envelope.request {
-                client_ops::PublishRequest::HeadCasBegin {
-                    entry_count,
-                    object_count,
-                    support_count,
-                    commitment,
-                    pub_id,
-                    device,
-                    rank,
-                    ..
-                } => {
-                    assert_eq!((entry_count, object_count, support_count), (2, 256, 256));
-                    begin = Some((commitment, pub_id, device, rank));
-                }
-                client_ops::PublishRequest::HeadCasPage {
-                    cursor, records, ..
-                } => {
-                    assert_eq!(cursor, sent.len() as u64, "pages arrive in order");
-                    assert_eq!(cursor % client_ops::PUBLICATION_PAGE_CAP as u64, 0);
-                    for record in records {
-                        match record {
-                            client_ops::PublicationRecord::Entry(entry) => sent.entries.push(entry),
-                            client_ops::PublicationRecord::Object(claim) => {
-                                sent.closure.push(claim)
-                            }
-                            client_ops::PublicationRecord::Support(edge) => sent.support.push(edge),
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let (commitment, pub_id, device, rank) = begin.expect("one HeadCasBegin was sent");
-        assert_eq!(sent.len(), 514);
-        assert_eq!(sent.check_canonical_order(), Ok(()));
-        assert_eq!(sent.entries[0].entry_pseudonym, [0x01; 16]);
-        assert_eq!(
-            sent.commitment(&pub_id, &device, rank).unwrap(),
-            commitment,
-            "Begin commits to exactly the pages sent"
-        );
-    }
-
-    #[test]
-    fn publish_reserves_exactly_the_bytes_it_puts() {
-        let outcome = publish_against_fake_worker(FakePublication {
-            new_objects: 3,
-            reused_objects: 5,
-            gone: 0,
-            stored: StoredReservation::None,
-        });
-        let (response, _) = outcome
-            .result
-            .expect("a generation with live reuses publishes");
-        assert!(outcome.upload_bytes < outcome.closure_bytes);
-        let mut uploaded = outcome.new_ids.clone();
-        uploaded.insert(outcome.manifest_id);
-        assert_eq!(
-            outcome.worker.put_objects, uploaded,
-            "only staged objects are PUT"
-        );
-        // The reservation is the sum of the bytes that crossed the wire.
-        assert_eq!(
-            outcome.worker.reserve_requests,
-            vec![outcome.worker.put_bytes]
-        );
-        assert_eq!(outcome.worker.put_bytes, outcome.upload_bytes);
-        assert_eq!(response["reservedBytes"], outcome.upload_bytes);
-        assert_eq!(response["transferredBytes"], outcome.upload_bytes);
-        assert_eq!(response["reusedObjects"], 5);
-    }
-
-    #[test]
-    fn a_planned_reuse_the_worker_charges_for_is_replanned() {
-        let outcome = publish_against_fake_worker(FakePublication {
-            new_objects: 1,
-            reused_objects: 3,
-            gone: 1,
-            stored: StoredReservation::None,
-        });
-        let Err(CloudError::PublishRefusal(refusal)) = outcome.result else {
-            panic!(
-                "the claim needs bytes the reservation lacks: {:?}",
-                outcome.result
-            );
-        };
-        assert_eq!(refusal.kind, PublishRefusalKind::StaleObjectId);
-        assert_eq!(refusal.code, REUSED_OBJECT_NEEDS_UPLOAD);
-        assert!(
-            refusal.detail.contains(UPLOADS_EXCEED_RESERVED_BYTES),
-            "{}",
-            refusal.detail
-        );
-        // The Worker does not say which object it charged for, so every
-        // planned reuse in the batch is re-planned; staged objects are not.
-        assert_eq!(refusal.candidate_object_ids, outcome.reused_ids);
-        assert_eq!(outcome.worker.put_bytes, 0);
-    }
-
-    #[test]
-    fn a_planned_reuse_classified_upload_within_the_allotment_is_replanned() {
-        // A whole-closure reservation leaves room for the missing object, so
-        // the Worker accepts the claim and classifies it Upload.
-        let outcome = publish_against_fake_worker(FakePublication {
-            new_objects: 1,
-            reused_objects: 3,
-            gone: 1,
-            stored: StoredReservation::WholeClosure,
-        });
-        let Err(CloudError::PublishRefusal(refusal)) = outcome.result else {
-            panic!(
-                "a reuse classified Upload has no staged bytes: {:?}",
-                outcome.result
-            );
-        };
-        assert_eq!(refusal.kind, PublishRefusalKind::StaleObjectId);
-        assert_eq!(refusal.code, REUSED_OBJECT_NEEDS_UPLOAD);
-        assert_eq!(refusal.candidate_object_ids, vec![outcome.reused_ids[0]]);
-        assert!(!outcome.worker.put_objects.contains(&outcome.reused_ids[0]));
-    }
-
-    #[test]
-    fn an_older_whole_closure_reservation_replays_unchanged() {
-        let outcome = publish_against_fake_worker(FakePublication {
-            new_objects: 2,
-            reused_objects: 4,
-            gone: 0,
-            stored: StoredReservation::WholeClosure,
-        });
-        let (response, _) = outcome
-            .result
-            .expect("a stored reservation larger than the uploads replays");
-        // The Worker replays a Reserve only with the bytes it recorded.
-        assert_eq!(outcome.worker.reserve_requests, vec![outcome.closure_bytes]);
-        assert_eq!(outcome.worker.put_bytes, outcome.upload_bytes);
-        assert_eq!(response["reservedBytes"], outcome.closure_bytes);
-    }
-
-    #[test]
-    fn a_stored_reservation_smaller_than_the_uploads_is_refused() {
-        let outcome = publish_against_fake_worker(FakePublication {
-            new_objects: 2,
-            reused_objects: 4,
-            gone: 0,
-            stored: StoredReservation::BelowUploads,
-        });
-        let Err(CloudError::Http(detail)) = outcome.result else {
-            panic!(
-                "a reservation that cannot cover the uploads must be refused: {:?}",
-                outcome.result
-            );
-        };
-        assert!(
-            detail.contains("smaller than the publication's"),
-            "{detail}"
-        );
-        assert!(outcome.worker.reserve_requests.is_empty());
-    }
-
-    /// The fixture's commit allowance: nothing to upload, three head pages.
-    /// (3 pages + begin + commit) x 21,429 ms + 30 min floor = 1,907,145 ms.
-    const REPLAY_FIXTURE_COMMIT_ONLY_MS: u64 = 1_907_145;
-    /// One minute over the commit allowance, but 318,948 ms short of what the
-    /// same publication needs with both of its batches still to upload.
-    const REPLAY_FIXTURE_REMAINING_MS: u64 = REPLAY_FIXTURE_COMMIT_ONLY_MS + 60_000;
-
-    #[test]
-    fn publish_replays_a_fully_uploaded_stored_reservation_through_the_commit() {
-        assert_eq!(
-            publication_replay_required_ms(0, 3),
-            REPLAY_FIXTURE_COMMIT_ONLY_MS
-        );
-        let (result, seen) = publish_over_stored_reservation(REPLAY_FIXTURE_REMAINING_MS, true);
-        let (response, _) = result.unwrap_or_else(|error| {
-            panic!("a fully uploaded publication must replay, got {error:?}; server saw {seen:?}")
-        });
-        assert_eq!(response["ok"], serde_json::json!("head_cas_committed"));
-        assert_eq!(
-            seen,
-            [
-                "State",
-                "Reserve",
-                "HeadCasBegin",
-                "HeadCasPage",
-                "HeadCasPage",
-                "HeadCasPage",
-                "HeadCasCommit",
-                "State"
-            ],
-            "the replay reads its head before Reserve, then commits without claims or uploads"
-        );
-        // The landed commit reports its own cost, and the logged line carries
-        // the same fields.
-        let phase = &response["commitPhase"];
-        assert_eq!(phase["headPages"], serde_json::json!(3), "{response}");
-        assert_eq!(phase["requests"], serde_json::json!(5), "{response}");
-        // The fake Worker times each of the five HeadCas replies at one R2
-        // call and two statements, and the commit sums all five.
-        let server = &phase["server"];
-        assert_eq!(server["timedRequests"], serde_json::json!(5), "{response}");
-        assert_eq!(server["r2Calls"], serde_json::json!(5), "{response}");
-        assert_eq!(server["sqlStatements"], serde_json::json!(10), "{response}");
-        let round_trip_ms = server["roundTripMs"].as_u64().expect("roundTripMs");
-        assert_eq!(server["networkMs"], serde_json::json!(round_trip_ms));
-        let timing = CommitPhaseTiming {
-            head_pages: phase["headPages"].as_u64().unwrap(),
-            elapsed_ms: phase["elapsedMs"].as_u64().expect("elapsedMs is reported"),
-            server: ServerCommitTiming {
-                timed_requests: 5,
-                round_trip_ms,
-                server: client_ops::PublishTiming {
-                    r2_calls: 5,
-                    sql_statements: 10,
-                    ..client_ops::PublishTiming::default()
-                },
-            },
-        };
-        assert_eq!(timing.to_json(), *phase, "{response}");
-        assert_eq!(
-            phase["msPerRequest"],
-            serde_json::json!(timing.elapsed_ms / 5)
-        );
-        let line = timing.to_string();
-        for field in [
-            "head_pages=3",
-            "requests=5",
-            &format!("elapsed_ms={}", timing.elapsed_ms),
-            &format!("ms_per_request={}", timing.elapsed_ms / 5),
-            "timed_requests=5",
-            &format!("round_trip_ms={round_trip_ms}"),
-            "server_ms=0",
-            &format!("network_ms={round_trip_ms}"),
-            "server_r2_calls=5",
-            "server_sql_statements=10",
-        ] {
-            assert!(line.contains(field), "{line} lacks {field}");
-        }
-    }
-
-    #[test]
-    fn publish_refuses_the_same_stored_reservation_when_no_batch_is_uploaded() {
-        assert_eq!(
-            publication_replay_required_ms(2, 3),
-            REPLAY_FIXTURE_COMMIT_ONLY_MS + 2 * UPLOAD_BATCH_REPLAY_COST_MS
-        );
-        let (result, seen) = publish_over_stored_reservation(REPLAY_FIXTURE_REMAINING_MS, false);
-        assert_refused_as_expired(result.map(|_| stored_reservation(0)));
-        assert_eq!(
-            seen,
-            ["State"],
-            "a refused replay may only read the head, never mutate it"
-        );
-    }
-
-    #[test]
-    fn publish_counts_the_head_pages_when_deciding_a_replay() {
-        // Fully uploaded, but one millisecond short of the commit allowance:
-        // dropping the head page from the estimate would let this replay.
-        let (result, seen) =
-            publish_over_stored_reservation(REPLAY_FIXTURE_COMMIT_ONLY_MS - 1, true);
-        assert_refused_as_expired(result.map(|_| stored_reservation(0)));
-        assert_eq!(seen, ["State"], "{seen:?}");
-    }
-
-    #[test]
-    fn publish_page_cursor_refuses_non_exact_progress() {
-        assert_eq!(super::validate_page_cursor(7, 7), Ok(7));
-        assert!(super::validate_page_cursor(6, 7).is_err());
-        assert!(super::validate_page_cursor(8, 7).is_err());
     }
 
     #[test]
@@ -7447,133 +5938,6 @@ mod tests {
                 .unwrap()
                 .len(),
             2
-        );
-    }
-
-    fn request_names(seen: &[(String, Vec<u8>)]) -> Vec<&str> {
-        seen.iter().map(|(name, _)| name.as_str()).collect()
-    }
-
-    #[test]
-    fn already_landed_publication_reconciles_before_expired_claims() {
-        let (result, seen) =
-            replay_publication_fixture(REPLAY_FIXTURE_REMAINING_MS, true, Vec::new(), |_| {}, true);
-        let (response, _) = result.expect("landed head survives expired local authority");
-        assert_eq!(
-            request_names(&seen),
-            ["State"],
-            "landed publication must not replay claims or PUTs"
-        );
-        assert_eq!(response["reconciledBeforeClaims"], true);
-        assert_eq!(response["resumedObjects"], 257);
-        assert_eq!(response["transferredObjects"], 0);
-        assert_eq!(response["uploadedBytes"], 2465);
-    }
-
-    #[test]
-    fn publish_commit_lost_after_landing_is_read_back_not_resent() {
-        let (result, seen) = publish_over_stored_reservation_with_faults(
-            REPLAY_FIXTURE_REMAINING_MS,
-            true,
-            vec![("HeadCasCommit", PublishFault::DropAfterApply)],
-        );
-        let (response, _) = result.unwrap_or_else(|error| {
-            panic!("a landed commit must succeed, got {error:?}; server saw {seen:?}")
-        });
-        assert_eq!(response["ok"], serde_json::json!("head_cas_committed"));
-        assert_eq!(
-            request_names(&seen),
-            [
-                "State",
-                "Reserve",
-                "HeadCasBegin",
-                "HeadCasPage",
-                "HeadCasPage",
-                "HeadCasPage",
-                "HeadCasCommit",
-                "State",
-                "State"
-            ],
-            "the lost commit is read back, never sent a second time"
-        );
-    }
-
-    #[test]
-    fn publish_commit_proven_not_landed_is_resent_after_the_readback() {
-        let (result, seen) = publish_over_stored_reservation_with_faults(
-            REPLAY_FIXTURE_REMAINING_MS,
-            true,
-            vec![("HeadCasCommit", PublishFault::DropBeforeApply)],
-        );
-        result.unwrap_or_else(|error| {
-            panic!("a resent commit must succeed, got {error:?}; server saw {seen:?}")
-        });
-        let names = request_names(&seen);
-        assert_eq!(
-            names[6..],
-            ["HeadCasCommit", "State", "HeadCasCommit", "State"],
-            "{names:?}"
-        );
-        assert_eq!(
-            seen[6].1, seen[8].1,
-            "the resend must be the identical commit"
-        );
-    }
-
-    #[test]
-    fn publish_head_page_with_a_lost_reply_is_replayed_identically() {
-        let (result, seen) = publish_over_stored_reservation_with_faults(
-            REPLAY_FIXTURE_REMAINING_MS,
-            true,
-            vec![("HeadCasPage", PublishFault::DropAfterApply)],
-        );
-        result.unwrap_or_else(|error| {
-            panic!("a replayed page must succeed, got {error:?}; server saw {seen:?}")
-        });
-        assert_eq!(
-            request_names(&seen),
-            [
-                "State",
-                "Reserve",
-                "HeadCasBegin",
-                "HeadCasPage",
-                "HeadCasPage",
-                "HeadCasPage",
-                "HeadCasPage",
-                "HeadCasCommit",
-                "State"
-            ]
-        );
-        assert_eq!(
-            seen[3].1, seen[4].1,
-            "the replay must be the identical page"
-        );
-    }
-
-    #[test]
-    fn publish_refused_page_is_not_resent() {
-        let (result, seen) = publish_over_stored_reservation_with_faults(
-            REPLAY_FIXTURE_REMAINING_MS,
-            true,
-            vec![(
-                "HeadCasPage",
-                PublishFault::Refuse(409, "publication_cursor_mismatch"),
-            )],
-        );
-        assert!(
-            matches!(
-                &result,
-                Err(CloudError::PublishRefusal(PublishRefusal {
-                    status: 409,
-                    ..
-                }))
-            ),
-            "{result:?}"
-        );
-        assert_eq!(
-            request_names(&seen),
-            ["State", "Reserve", "HeadCasBegin", "HeadCasPage"],
-            "a refusal is a verdict and is never resent"
         );
     }
 

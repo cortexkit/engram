@@ -1323,7 +1323,10 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
     // Genesis also initializes the enrollment-incarnation row used to fence
     // delayed settlement across purge. Its schema and row writes add fixed work,
     // as does each schema index created on first use (one row apiece).
-    assert_bounded(created.row_counters(), 32, 133, "lifecycle genesis")?;
+    // Creating the v3 tables before the one-way ready flag adds 33 writes,
+    // paid once per account. Pin the measured count without headroom so future
+    // initialization growth remains visible.
+    assert_bounded(created.row_counters(), 32, 166, "lifecycle genesis")?;
 
     let state = client.state(account)?;
     assert_response(&state, 200, "state after genesis")?;

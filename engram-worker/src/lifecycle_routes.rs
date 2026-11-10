@@ -158,7 +158,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Err(error) => return Some(refusal(error)),
     };
     let applied = match bindings {
-        Some(bindings) => apply_control_append(rows, account_do, effects, bindings).await,
+        Some(bindings) => apply_genesis(rows, account_do, effects, bindings).await,
         None => apply_effects(rows, account_do, effects).await,
     };
     Some(match applied {
@@ -166,6 +166,29 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Err(RowsError::Conflict(code)) => typed_error(409, &code),
         Err(error) => crate::internal_error("lifecycle", &error),
     })
+}
+
+/// Set readiness when a new account is initialized, separately from ordinary
+/// register updates so a stale legacy register value can never clear it.
+async fn apply_genesis<B: rows_sql::SqlBackend + 'static>(
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+    effects: Vec<rows_sql::Effect>,
+    bindings: Vec<rows_sql::RosterKeyBinding>,
+) -> std::result::Result<(), RowsError> {
+    account_do
+        .in_ownership_transaction(rows, move |write_rows| {
+            write_rows.apply(&effects)?;
+            write_rows.replace_roster_bindings(&bindings)?;
+            crate::v3::store::SqlStore::new(write_rows)
+                .map_err(|e| RowsError::Storage(e.code().into()))?;
+            write_rows
+                .counting()
+                .exec_direct("UPDATE v2_registers SET v3_ready=1 WHERE id=1", &[])
+                .map_err(RowsError::Storage)?;
+            Ok(())
+        })
+        .await
 }
 
 /// Render a refusal as `{"code": ...}`: 403 when the credential or signer is

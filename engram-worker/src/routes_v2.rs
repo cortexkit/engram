@@ -793,7 +793,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         .flatten()
         .and_then(|value| hex_to_array::<16>(&value));
     let calling_head = match calling_device {
-        Some(device) => match rows.head(&device) {
+        Some(device) => match publication_head_for_state(rows, device) {
             Ok(head) => head.map(|head| {
                 serde_json::json!({
                     "device": hex(&head.device),
@@ -802,7 +802,14 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     "head_hash": hex(&head.head_hash),
                 })
             }),
-            Err(error) => return Some(crate::internal_error(&path, &error)),
+            Err(error) => {
+                return Some(
+                    crate::internal_error_details(&path, &error).and_then(|mut body| {
+                        body["code"] = serde_json::json!("unavailable");
+                        Response::from_json(&body).map(|reply| reply.with_status(500))
+                    }),
+                );
+            }
         },
         None => None,
     };
@@ -855,6 +862,125 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         "migration_pending_count": state_counts["migration_pending_count"],
     });
     Some(Response::from_json(&payload))
+}
+
+/// A v3 publication updates the account's v3 head, not the legacy head row.
+/// Read back that same head so a lost commit reply can be classified safely.
+fn publication_head_for_state<B: rows_sql::SqlBackend>(
+    rows: &rows_sql::SqlRows<B>,
+    device: [u8; 16],
+) -> engram_core::cloud::rows::R<Option<engram_core::cloud::rows::HeadRow>> {
+    use engram_core::cloud::rows::{HeadRow, RowsError};
+    use engram_core::cloud::v3::store::Store;
+    if !crate::v3::retention::ready(rows)? {
+        return rows.head(&device);
+    }
+    let store = crate::v3::store::SqlStore::existing(rows);
+    let Some(manifest_id) = store
+        .head(device)
+        .map_err(|e| RowsError::Storage(e.code().into()))?
+    else {
+        return Ok(None);
+    };
+    #[derive(serde::Deserialize)]
+    struct Head {
+        rank: u64,
+        #[serde(with = "serde_bytes")]
+        head_hash: Vec<u8>,
+    }
+    let heads = rows.counting().query_typed::<Head>(
+        "SELECT rank,head_hash FROM v3_generations WHERE device=? AND manifest_id=? ORDER BY rank DESC LIMIT 1",
+        &[rows_sql::SqlParam::Blob(device.to_vec()), rows_sql::SqlParam::Blob(manifest_id.to_vec())],
+    ).map_err(RowsError::Storage)?;
+    let head = heads
+        .first()
+        .ok_or_else(|| RowsError::Storage("v3 head generation missing".into()))?;
+    Ok(Some(HeadRow {
+        device,
+        rank: head.rank,
+        manifest_id,
+        head_hash: head
+            .head_hash
+            .clone()
+            .try_into()
+            .map_err(|_| RowsError::Storage("v3 head hash malformed".into()))?,
+    }))
+}
+
+#[cfg(test)]
+mod state_head_tests {
+    use super::publication_head_for_state;
+    use crate::rows_sql::{
+        CountingSql, InstanceGauge, RequestCounters, SqlBackend, SqlParam, SqlRows,
+    };
+    use std::sync::Arc;
+
+    struct ReadOnlyBackend {
+        missing_head_table: bool,
+    }
+
+    impl SqlBackend for ReadOnlyBackend {
+        fn execute(&self, _: &str, _: &[SqlParam]) -> std::result::Result<u64, String> {
+            Err("the state head projection must not execute writes or DDL".into())
+        }
+
+        fn query_rows(
+            &self,
+            sql: &str,
+            _: &[SqlParam],
+        ) -> std::result::Result<Vec<Vec<u8>>, String> {
+            let value = if sql == "SELECT v3_ready FROM v2_registers WHERE id=1" {
+                serde_json::json!({"v3_ready":1})
+            } else if sql.starts_with("SELECT head FROM v3_floors") {
+                if self.missing_head_table {
+                    return Err("no such table: v3_floors".into());
+                }
+                serde_json::json!({"head":vec![5u8;16]})
+            } else if sql.starts_with("SELECT rank,head_hash FROM v3_generations") {
+                serde_json::json!({"rank":7,"head_hash":vec![6u8;32]})
+            } else {
+                return Err(format!("unexpected state query: {sql}"));
+            };
+            Ok(vec![serde_json::to_vec(&value).unwrap()])
+        }
+
+        fn query_typed<T: for<'de> serde::Deserialize<'de>>(
+            &self,
+            sql: &str,
+            params: &[SqlParam],
+        ) -> std::result::Result<(Vec<T>, usize), String> {
+            let raw = self.query_rows(sql, params)?;
+            let count = raw.len();
+            let rows = raw
+                .iter()
+                .map(|r| serde_json::from_slice(r).map_err(|e| e.to_string()))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok((rows, count))
+        }
+    }
+
+    #[test]
+    fn v3_state_head_projection_has_zero_writes_and_never_prepares_schema() {
+        for missing_head_table in [false, true] {
+            let rows = SqlRows::new(CountingSql::new(
+                Arc::new(ReadOnlyBackend { missing_head_table }),
+                RequestCounters::new(Arc::new(InstanceGauge::new("state-head".into()))),
+            ));
+            let result = publication_head_for_state(&rows, [4; 16]);
+            if missing_head_table {
+                assert!(
+                    result.is_err(),
+                    "missing v3 tables must not fall back or be repaired by a read"
+                );
+            } else {
+                let head = result.unwrap().unwrap();
+                assert_eq!(head.manifest_id, [5; 16]);
+                assert_eq!(head.head_hash, [6; 32]);
+                assert_eq!(head.rank, 7);
+            }
+            assert_eq!(rows.counting().counters().snapshot().rows_written, 0);
+        }
+    }
 }
 
 async fn dispatch_v3<B: rows_sql::SqlBackend + 'static>(

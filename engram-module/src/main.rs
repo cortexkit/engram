@@ -3265,24 +3265,9 @@ fn render_gc_state(state: &serde_json::Value) -> Result<serde_json::Value, Strin
             .as_bool()
             .ok_or_else(|| format!("/state returned malformed {path}{name}"))
     }
-    fn object<'a>(
-        parent: &'a Value,
-        path: &str,
-        name: &str,
-    ) -> Result<&'a serde_json::Map<String, Value>, String> {
-        field(parent, path, name)?
-            .as_object()
-            .ok_or_else(|| format!("/state returned malformed {path}{name}"))
-    }
     // An instant as both the Worker's milliseconds and an ISO time.
     fn instant(ms: Option<u64>) -> (Value, Value) {
         (json!(ms), json!(ms.map(iso_utc_from_ms)))
-    }
-    fn totals(value: &Value, path: &str) -> Result<Value, String> {
-        Ok(json!({
-            "objects": count(value, path, "objects")?,
-            "bytes": count(value, path, "bytes")?,
-        }))
     }
     fn ledger_ack(usage: &Value, name: &str) -> Result<Value, String> {
         let path = format!("usage.{name}.");
@@ -3305,31 +3290,19 @@ fn render_gc_state(state: &serde_json::Value) -> Result<serde_json::Value, Strin
         optional_count(state, "", "retention_keep_generations")?.filter(|keep| *keep > 0);
     let keep_days = optional_count(state, "", "retention_keep_days")?;
 
-    let mut object_states = serde_json::Map::new();
-    for (name, value) in object(state, "", "object_states")? {
-        object_states.insert(
-            name.clone(),
-            totals(value, &format!("object_states.{name}."))?,
-        );
-    }
-    let refunded = totals(field(state, "", "refunded_uploads")?, "refunded_uploads.")?;
-
-    let mut tasks = serde_json::Map::new();
-    for (kind, task) in object(state, "", "reclamation_tasks")? {
-        let path = format!("reclamation_tasks.{kind}.");
-        let (deadline_ms, deadline) = instant(optional_count(task, &path, "deadline")?);
-        let mut rendered = json!({
-            "deadlineMs": deadline_ms,
-            "deadline": deadline,
-            "cursor": optional_text(task, &path, "cursor")?,
-        });
-        // Only the pin sweep reports a backlog: lapsed restore pins it has
-        // not removed yet, each still blocking the delete claim.
-        if task.get("expired_unswept").is_some() {
-            rendered["expiredUnswept"] = json!(count(task, &path, "expired_unswept")?);
-        }
-        tasks.insert(kind.clone(), rendered);
-    }
+    let v3: engram_core::publish::V3ReclamationStatus =
+        serde_json::from_value(field(state, "", "v3")?.clone())
+            .map_err(|e| format!("/state returned missing or malformed v3: {e}"))?;
+    let r = v3.registers;
+    let object_states = json!({
+        "Claimed": {"objects": r.pending_claim_objects, "bytes": r.pending_claim_bytes},
+        "Live": {"objects": r.live_objects, "bytes": r.live_bytes},
+        "DeletePending": {"objects": r.deleting_objects, "bytes": r.deleting_bytes},
+        // v3 does not retain a cumulative ledger of deleted or refunded ids.
+        "Deleted": {"objects": null, "bytes": null},
+    });
+    let tasks = json!({"epoch": v3.sweep.epoch, "phase": v3.sweep.phase,
+        "lastCompletedAtMs": v3.sweep.last_completed_at_ms});
 
     let usage = field(state, "", "usage")?;
     let (metered_since_ms, metered_since) =
@@ -3359,9 +3332,9 @@ fn render_gc_state(state: &serde_json::Value) -> Result<serde_json::Value, Strin
     Ok(json!({
         "retentionKeepGenerations": keep_generations,
         "retentionKeepDays": keep_days,
-        "pendingDeletion": count(state, "", "pending_deletion")?,
+        "pendingDeletion": r.deleting_objects,
         "objectStates": object_states,
-        "refundedPendingDeletion": refunded,
+        "refundedPendingDeletion": {"objects": r.abandoned_kept_objects, "bytes": r.abandoned_kept_bytes},
         "reclamationTasks": tasks,
         "metering": metering,
     }))
@@ -4404,37 +4377,22 @@ fn publication_upload_object_ids(
 ) -> Result<Vec<[u8; 16]>, String> {
     let batches = store
         .publication_claim_batches(pub_id)
-        .map_err(|error| format!("reading durable claim batches failed: {error:?}"))?;
-    let mut upload_ids = std::collections::BTreeSet::new();
+        .map_err(|e| e.to_string())?;
+    let mut ids = std::collections::BTreeSet::new();
     for batch in batches {
         let claims: Vec<engram_core::client_ops::PublishClaim> =
-            serde_json::from_slice(&batch.claims_json)
-                .map_err(|error| format!("decoding durable claim batch failed: {error}"))?;
-        let reply: engram_core::client_ops::PublishRouteReply =
-            serde_json::from_slice(&batch.reply_json)
-                .map_err(|error| format!("decoding durable claim reply failed: {error}"))?;
-        let engram_core::client_ops::PublishRouteReply::Claimed {
-            classifications, ..
-        } = reply
-        else {
+            serde_json::from_slice(&batch.claims_json).map_err(|e| e.to_string())?;
+        let reply: engram_core::cloud::v3::publish_wire::Reply =
+            serde_json::from_slice(&batch.reply_json).map_err(|e| e.to_string())?;
+        let engram_core::cloud::v3::publish_wire::Reply::Claimed { receipts, .. } = reply else {
             return Err("durable claim batch does not contain a Claimed reply".into());
         };
-        if classifications.len() != claims.len()
-            || classifications
-                .iter()
-                .zip(&claims)
-                .any(|(classification, claim)| classification.object_id != claim.object_id)
-        {
-            return Err("durable claim classifications do not match their claims".into());
+        if receipts.len() != claims.len() {
+            return Err("durable claim receipts do not match their claims".into());
         }
-        upload_ids.extend(
-            classifications
-                .into_iter()
-                .filter(|classification| classification.upload)
-                .map(|classification| classification.object_id),
-        );
+        ids.extend(claims.into_iter().map(|c| c.object_id));
     }
-    Ok(upload_ids.into_iter().collect())
+    Ok(ids.into_iter().collect())
 }
 
 /// How a publication whose reservation has lapsed can go forward.
@@ -4549,7 +4507,8 @@ fn recover_stale_publish_plan(
     );
 
     Ok(format!(
-        "the worker refused {code}; {recovery_detail}, and the broken staged generation was deleted. Re-run backup.run to seal the same bytes under fresh object ids"
+        "the worker refused {code} for ids {}; {recovery_detail}, and the broken staged generation was deleted. Re-run backup.run to seal the same bytes under fresh object ids",
+        object_ids.iter().map(hex16).collect::<Vec<_>>().join(",")
     ))
 }
 
@@ -12405,6 +12364,14 @@ fn read_staged_file_optional(path: &std::path::Path) -> Result<Option<Vec<u8>>, 
         )),
     }
 }
+/// Refused ids cannot be reused even when the plaintext piece still matches.
+fn exclude_refused_piece_rows(
+    rows: &mut std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef>,
+    excluded: &[[u8; 16]],
+) {
+    rows.retain(|_, row| !excluded.contains(&row.object_id));
+}
+
 /// Piece rows of the newest published generation keyed by piece digest.
 /// An unpieced base, a missing key, an unreadable wire or a base that does
 /// not authenticate yields no rows, so the capture seals every piece fresh.
@@ -17766,11 +17733,14 @@ impl EngramState {
         )?;
         let reuse_cloud =
             cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params));
-        let base_rows: std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef> =
+        let mut base_rows: std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef> =
             match published_head.as_ref() {
                 Some(base) => base_piece_reuse_map(kf, &ks, base, reuse_cloud.as_ref()),
                 None => Default::default(),
             };
+        // A refused piece must be sealed again, even when its plaintext digest
+        // still matches a piece in the previous manifest.
+        exclude_refused_piece_rows(&mut base_rows, &replan_exclusions);
         let mut piece_rows: Vec<engram_core::commit::ObjRef> =
             Vec::with_capacity(packed.pieces.len());
         let mut new_piece_ids: Vec<[u8; 16]> = Vec::new();
@@ -18666,6 +18636,17 @@ impl EngramState {
                     .publication_reservation(attempt.pub_id)
                     .map_err(store_error)?
                     .is_some();
+            // Test reuse without a reserved source through the real Worker,
+            // without corrupting its generation sets or encrypted manifest.
+            if cfg!(debug_assertions)
+                && params["testPublishWithoutSources"].as_bool() == Some(true)
+                && (stale_dedup_retry_available(params)
+                    || params["testRepeatPublishWithoutSources"].as_bool() == Some(true))
+            {
+                store
+                    .put_publication_sources(attempt.pub_id, b"[]")
+                    .map_err(store_error)?;
+            }
             let result = cloud::publish_blocking(
                 &target,
                 cloud::PublishArgs {
@@ -25791,24 +25772,18 @@ mod tests {
         stream.flush().unwrap();
     }
 
-    /// Just enough of the v2 worker protocol to run `cloud::publish`
-    /// in-process: Reserve, ClaimBatch (the second batch parks until the
-    /// test releases it, which is what holds the publish mid-flight while
-    /// the health lane is read), object PUT/GET, the head-CAS trio, and the
-    /// /state readback. Receipts are built from the actual request bytes
-    /// with the same digest functions the module verifies against.
+    /// Parks the second v3 claim batch so health can be compared with the
+    /// durable first-batch marker while publication is still in flight.
     fn mock_publish_server(release_second_batch: std::sync::mpsc::Receiver<()>) -> String {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
-            use engram_core::client_ops::{
-                ClaimClassification, ClaimReceipt, PublishEnvelope, PublishRequest,
-                PublishRouteReply, ReceiptDomain, ReservationToken,
+            use engram_core::cloud::v3::{
+                publish_wire::{Envelope, Reply, Request, Stored},
+                session::Hex,
             };
-            let mut objects: std::collections::BTreeMap<[u8; 16], Vec<u8>> = Default::default();
-            let mut reservation: Option<ReservationToken> = None;
             let mut committed: Option<([u8; 16], [u8; 32])> = None;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(360);
             listener.set_nonblocking(true).unwrap();
             while std::time::Instant::now() < deadline {
                 let Ok((mut stream, _)) = listener.accept() else {
@@ -25817,109 +25792,58 @@ mod tests {
                 };
                 stream.set_nonblocking(false).unwrap();
                 let (method, path, body) = mock_read_request(&mut stream);
-                if method == "PUT" && path.starts_with("/o/") {
-                    let decoded = cloud::hex_decode_public(&path[3..]).unwrap();
-                    let object_id: [u8; 16] = decoded.as_slice().try_into().unwrap();
-                    objects.insert(object_id, body);
-                    mock_respond(&mut stream, "application/json", b"{}");
-                    continue;
-                }
-                if method == "GET" && path.starts_with("/o/") {
-                    let decoded = cloud::hex_decode_public(&path[3..]).unwrap();
-                    let object_id: [u8; 16] = decoded.as_slice().try_into().unwrap();
-                    let wire = objects
-                        .get(&object_id)
-                        .cloned()
-                        .expect("object was PUT before its readback");
-                    mock_respond(&mut stream, "application/octet-stream", &wire);
+                if method == "PUT" {
+                    mock_respond(
+                        &mut stream,
+                        "application/json",
+                        &serde_json::to_vec(&Stored {
+                            stored: true,
+                            receipt: Hex([0x31; 16]),
+                        })
+                        .unwrap(),
+                    );
                     continue;
                 }
                 if method == "GET" && path.ends_with("/state") {
-                    let state_body = serde_json::to_vec(&json!({
-                        "calling_device_head": committed.map(|(manifest_id, head_hash)| json!({
-                            "manifest_id": hex16(&manifest_id),
-                            "head_hash": hex32(&head_hash),
-                        }))
-                    }))
-                    .unwrap();
-                    mock_respond(&mut stream, "application/json", &state_body);
+                    mock_respond(&mut stream,"application/json",&serde_json::to_vec(&json!({"calling_device_head":committed.map(|(id,hash)|json!({"manifest_id":hex16(&id),"head_hash":hex32(&hash)}))})).unwrap());
                     if committed.is_some() {
                         return;
                     }
                     continue;
                 }
-                assert!(
-                    method == "POST" && path.ends_with("/publish"),
-                    "unexpected request {method} {path}"
-                );
-                let envelope: PublishEnvelope = serde_json::from_slice(&body).unwrap();
-                let account_id: [u8; 16] = cloud::hex_decode_public(&path[3..35])
-                    .unwrap()
-                    .as_slice()
-                    .try_into()
-                    .unwrap();
-                let reply = match envelope.request {
-                    PublishRequest::Reserve {
-                        pub_id, expires_at, ..
-                    } => {
-                        let token = ReservationToken {
-                            account_id,
-                            account_generation: 1,
-                            pub_id,
-                            expires_at,
-                            mac: [7; 32],
-                        };
-                        reservation = Some(token.clone());
-                        PublishRouteReply::Reserved {
-                            reservation_token: token,
+                let reply = if body.starts_with(b"ECP3") {
+                    Reply::Staged
+                } else {
+                    let envelope: Envelope = serde_json::from_slice(&body).unwrap();
+                    match envelope.request {
+                        Request::Reserve { pub_id, .. } => Reply::Reserved { pub_id },
+                        Request::ClaimBatch {
+                            batch_seq, claims, ..
+                        } => {
+                            assert_eq!(claims.len(), if batch_seq == 0 { 4096 } else { 1 });
+                            assert!(claims.windows(2).all(|w| w[0].object_id < w[1].object_id));
+                            if batch_seq == 1 {
+                                release_second_batch
+                                    .recv_timeout(std::time::Duration::from_secs(180))
+                                    .unwrap();
+                            }
+                            Reply::Claimed {
+                                batch_id: Hex([batch_seq as u8; 16]),
+                                expires_at: session_wall_now_ms() + 43_200_000,
+                                receipts: claims.iter().map(|_| Hex([0x32; 16])).collect(),
+                            }
+                        }
+                        Request::CommitBegin(_) => Reply::Staged,
+                        Request::Commit {
+                            manifest_id,
+                            head_hash,
+                            rank,
+                            ..
+                        } => {
+                            committed = Some((manifest_id.0, head_hash.0));
+                            Reply::HeadCasCommitted { manifest_id, rank }
                         }
                     }
-                    PublishRequest::ClaimBatch {
-                        batch_seq, claims, ..
-                    } => {
-                        let token = reservation.clone().expect("reserve precedes claim");
-                        if batch_seq == 1 {
-                            // Park the publish here until the test has read
-                            // the health lane; the timeout keeps a failed
-                            // test from hanging the suite forever.
-                            let _ = release_second_batch
-                                .recv_timeout(std::time::Duration::from_secs(120));
-                        }
-                        PublishRouteReply::Claimed {
-                            classifications: claims
-                                .iter()
-                                .map(|claim| ClaimClassification {
-                                    object_id: claim.object_id,
-                                    upload: true,
-                                })
-                                .collect(),
-                            claim_receipt: ClaimReceipt {
-                                domain: ReceiptDomain::Publish,
-                                account_id: token.account_id,
-                                account_generation: token.account_generation,
-                                reservation_token_digest: token.digest(),
-                                batch_seq,
-                                claims_b3: engram_core::client_ops::publish_claims_digest(&claims),
-                                expires_at: token.expires_at,
-                                mac: [7; 32],
-                            },
-                        }
-                    }
-                    PublishRequest::HeadCasBegin { .. } => PublishRouteReply::HeadCasBegun,
-                    PublishRequest::HeadCasPage {
-                        cursor, records, ..
-                    } => PublishRouteReply::HeadCasPageReady {
-                        next_cursor: cursor + records.len() as u64,
-                    },
-                    PublishRequest::HeadCasCommit {
-                        manifest_id,
-                        head_hash,
-                        ..
-                    } => {
-                        committed = Some((manifest_id, head_hash));
-                        PublishRouteReply::HeadCasCommitted
-                    }
-                    other => panic!("unexpected publish request: {other:?}"),
                 };
                 mock_respond(
                     &mut stream,
@@ -25927,6 +25851,7 @@ mod tests {
                     &serde_json::to_vec(&reply).unwrap(),
                 );
             }
+            panic!("publish did not complete before mock deadline");
         });
         url
     }
@@ -25934,7 +25859,7 @@ mod tests {
     /// The live path: a running publish folds each durable transition into
     /// the health snapshot as it happens, so the probe lane reports real
     /// progress mid-upload while performing no store reads of its own. A
-    /// scripted v2 server parks the second claim batch; while the publish
+    /// scripted v3 server parks the second claim batch; while the publish
     /// is parked, the health line and backup.status must agree with the
     /// durable rows. Non-vacuous: dropping the Uploaded event at the batch
     /// marker leaves the snapshot at 0 and the uploaded assertions fail.
@@ -25961,13 +25886,13 @@ mod tests {
             )
             .unwrap();
 
-        // 256 closure claims + the manifest = two claim batches at the
-        // 256-claim page cap, so the upload marker for batch 0 exists while
+        // 4,096 closure claims + the manifest = two claim batches at the
+        // 4,096-claim cap, so the upload marker for batch 0 exists while
         // batch 1 is still unclaimed.
         let staging_dir = path.join("mock-staging");
         std::fs::create_dir_all(&staging_dir).unwrap();
         let mut closure = Vec::new();
-        for index in 0..256u128 {
+        for index in 0..4096u128 {
             let object_id = (index + 1).to_be_bytes();
             let wire = format!("object-{index}").into_bytes();
             closure.push(engram_core::client_ops::PublishClaim {
@@ -25983,7 +25908,7 @@ mod tests {
             entries: vec![engram_core::client_ops::PublicationEntry {
                 entry_pseudonym: [0xEE; 16],
                 disposition: engram_core::client_ops::PublicationDisposition::Captured,
-                object_count: 256,
+                object_count: 4096,
             }],
             support: closure
                 .iter()
@@ -25997,6 +25922,9 @@ mod tests {
         declaration.validate().unwrap();
 
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let mut declaration = declaration;
+        declaration.closure.reverse();
+        declaration.support.reverse();
         let url = mock_publish_server(release_rx);
         let target = cloud::CloudTarget::new(url, "mock-jwt".to_string(), None);
         let sink = |event| state.record_publish_progress(event);
@@ -26034,7 +25962,9 @@ mod tests {
             // publish parks on the batch-1 claim. Poll the probe view until
             // the marker event lands, with a deadline so a broken loop
             // fails instead of hanging.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            // The v3 batch has sixteen times as many objects as the old
+            // 256-object fixture, each with a durable per-object receipt.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
             loop {
                 let (_, _, metrics) = state.health_report();
                 if metrics["publishing"]["uploadedBatches"] == json!(1) {
@@ -26110,6 +26040,95 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn v3_already_landed_head_ignores_expired_local_authority() {
+        let (path, state) = ceremony_test_state();
+        let store = state.store.as_ref().unwrap();
+        let pub_id = [0x51; 16];
+        let manifest = [0x52; 16];
+        let hash = [0x53; 32];
+        let dir = path.join("landed-staging");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(hex16(&manifest)), b"manifest").unwrap();
+        store
+            .put_publication_reservation(&engram_store::PublicationReservationRow {
+                pub_id,
+                bytes: 8,
+                expires_at: 1,
+            })
+            .unwrap();
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (method, path, _) = mock_read_request(&mut stream);
+            assert_eq!(method, "GET");
+            assert!(path.ends_with("/state"));
+            mock_respond(&mut stream,"application/json",&serde_json::to_vec(&json!({"calling_device_head":{"manifest_id":hex16(&manifest),"head_hash":hex32(&hash)}})).unwrap());
+        });
+        let result = cloud::publish_blocking(
+            &cloud::CloudTarget::new(url, "jwt".into(), None),
+            cloud::PublishArgs {
+                account_id: [1; 16],
+                journal_cursor: (0, [0; 16]),
+                commit_hash: hash,
+                control_head: [0; 32],
+                device_seed: [2; 32],
+                device_pseudonym: [3; 16],
+                pub_id,
+                rank: 1,
+                declaration: engram_core::client_ops::PublicationDeclaration {
+                    entries: vec![],
+                    closure: vec![],
+                    support: vec![],
+                },
+                reused_object_ids: vec![],
+                store,
+                staging_dir: dir,
+                expected_head: None,
+                new_head: cloud::WireRefOwned {
+                    object_id: manifest,
+                },
+                test_expire_after_reserve: false,
+                test_lapse_stored_reservation: false,
+                test_stop_after_first_upload: false,
+                progress: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.0["resumedObjects"], 1);
+        server.join().unwrap();
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn v3_recapture_drops_refused_piece_rows_only() {
+        let first = engram_core::commit::ObjRef {
+            object_id: [1; 16],
+            digest: [2; 32],
+            encoding_id: 1,
+            key_epoch: 0,
+            raw_len: 5,
+            wire_len: 10,
+            wire_b3: [3; 32],
+        };
+        let second = engram_core::commit::ObjRef {
+            object_id: [4; 16],
+            digest: [5; 32],
+            ..first.clone()
+        };
+        let mut rows = std::collections::BTreeMap::from([
+            (first.digest, first.clone()),
+            (second.digest, second.clone()),
+        ]);
+        exclude_refused_piece_rows(&mut rows, &[first.object_id]);
+        assert_eq!(
+            rows,
+            std::collections::BTreeMap::from([(second.digest, second)])
+        );
     }
 
     /// backup.status answers honestly; backup.run refuses with the
@@ -27695,17 +27714,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
-    /// Two `/state` replies from a real Worker, captured by the engram-worker
-    /// trial `state_capture_for_the_module_gc_status_matches_its_fixture`
-    /// (which also fails when the Worker's shape drifts from this copy):
-    /// `unset_policy` before any retention policy, `populated` after driving
-    /// the account through every reclamation state.
+    /// Legacy metering samples paired with the v3 register/sweep projection.
+    /// Deliberately different v2 totals ensure status never reads the old ledger.
     fn captured_state(name: &str) -> serde_json::Value {
         let capture: serde_json::Value = serde_json::from_str(include_str!(
             "../tests/fixtures/state_reclamation_capture.json"
         ))
-        .expect("captured /state fixture parses");
-        capture[name].clone()
+        .unwrap();
+        let mut state = capture[name].clone();
+        let populated = name == "populated";
+        state["v3"] = json!({
+            "registers": {
+                "used_bytes":"99000", "unspent_allotment":"100", "claimed_bytes":"88900", "claimed_objects":"19",
+                "pending_claim_bytes":"123", "pending_claim_objects":"2", "abandoned_kept_bytes":"456", "abandoned_kept_objects":"3",
+                "deleting_bytes":"789", "deleting_objects":"4", "live_bytes":"87532", "live_objects":"10",
+                "stream_bytes":"5000", "wrapper_bytes":"5000", "uploaded_bytes":"100000"
+            },
+            "sweep": {"epoch":if populated {"17"} else {"0"}, "phase":if populated {"scan"} else {"idle"}, "last_completed_at_ms":null}
+        });
+        state
     }
 
     const GC_KEYS: [&str; 10] = [
@@ -27752,111 +27779,71 @@ mod tests {
 
     #[test]
     fn gc_status_renders_every_reclamation_field_of_a_captured_state() {
-        let _kdf_slot = crate::test_support::kdf();
         let state = captured_state("populated");
         let gc = gc_status_from_state("acct".into(), &state);
         assert_eq!(keys(&gc), GC_KEYS.into_iter().collect());
-        assert_eq!(gc["configured"], json!(true));
         assert_eq!(gc["error"], serde_json::Value::Null, "{gc}");
-        assert_eq!(gc["account"], json!("acct"));
-
-        // Retention policy: both limits set in the capture.
-        assert_eq!(gc["retentionKeepGenerations"].as_u64(), Some(1));
-        assert_eq!(gc["retentionKeepDays"].as_u64(), Some(30));
+        assert_eq!(gc["configured"], true);
+        assert_eq!(gc["account"], "acct");
+        assert_eq!(gc["retentionKeepGenerations"], 1);
+        assert_eq!(gc["retentionKeepDays"], 30);
+        assert_eq!(gc["pendingDeletion"], 4);
         assert_eq!(
-            gc["pendingDeletion"].as_u64(),
-            state["pending_deletion"].as_u64()
+            gc["objectStates"]["Claimed"],
+            json!({"objects":2,"bytes":123})
         );
-
-        // Objects and bytes per state, every state the Worker reported.
-        let states = state["object_states"].as_object().unwrap();
-        assert!(states.len() >= 3, "the capture holds several states");
-        assert_eq!(keys(&gc["objectStates"]), keys(&state["object_states"]));
-        for (name, totals) in states {
-            for unit in ["objects", "bytes"] {
-                assert_eq!(
-                    gc["objectStates"][name][unit].as_u64(),
-                    Some(totals[unit].as_u64().unwrap()),
-                    "{name} {unit}"
-                );
-            }
-        }
-        assert!(gc["objectStates"]["Deleted"]["bytes"].as_u64().unwrap() > 0);
-
-        // Uploads refunded when their publication lapsed, awaiting deletion.
-        assert_eq!(gc["refundedPendingDeletion"]["objects"].as_u64(), Some(1));
         assert_eq!(
-            gc["refundedPendingDeletion"]["bytes"].as_u64(),
-            state["refunded_uploads"]["bytes"].as_u64()
+            gc["objectStates"]["Live"],
+            json!({"objects":10,"bytes":87532})
         );
-        assert!(gc["refundedPendingDeletion"]["bytes"].as_u64().unwrap() > 0);
-
-        // Each task: deadline in milliseconds and as an ISO time, and cursor.
-        let tasks = state["reclamation_tasks"].as_object().unwrap();
         assert_eq!(
-            keys(&gc["reclamationTasks"]),
-            keys(&state["reclamation_tasks"])
+            gc["objectStates"]["DeletePending"],
+            json!({"objects":4,"bytes":789})
         );
-        for kind in [
-            "Demotion",
-            "Retirement",
-            "DeleteClaim",
-            "GenerationGc",
-            "PinSweep",
-        ] {
-            let task = &tasks[kind];
-            let rendered = &gc["reclamationTasks"][kind];
-            let deadline_ms = task["deadline"].as_u64().expect("armed in the capture");
-            // Milliseconds, not seconds: a 2026 instant is ~1.79e12 ms.
-            assert!(deadline_ms > 1_000_000_000_000, "{kind} deadline unit");
-            assert_eq!(rendered["deadlineMs"].as_u64(), Some(deadline_ms), "{kind}");
-            let iso = rendered["deadline"].as_str().expect("ISO deadline");
-            assert_eq!(iso, iso_utc_from_ms(deadline_ms), "{kind}");
-            assert!(iso.starts_with("20") && iso.ends_with('Z') && iso.len() == 20);
-            assert_eq!(rendered["cursor"], task["cursor"], "{kind} cursor");
-            assert_eq!(
-                rendered.get("expiredUnswept").is_some(),
-                kind == "PinSweep",
-                "{kind}: only the pin sweep has a lapsed-pin backlog"
-            );
-        }
         assert_eq!(
-            gc["reclamationTasks"]["PinSweep"]["expiredUnswept"].as_u64(),
-            Some(0)
+            gc["objectStates"]["Deleted"],
+            json!({"objects":null,"bytes":null})
         );
-
-        // Metering summary.
+        assert_eq!(
+            gc["refundedPendingDeletion"],
+            json!({"objects":3,"bytes":456})
+        );
+        assert_eq!(
+            gc["reclamationTasks"],
+            json!({"epoch":17,"phase":"scan","lastCompletedAtMs":null})
+        );
         let usage = &state["usage"];
         let metering = &gc["metering"];
         assert_eq!(metering["meteredSinceMs"], usage["metered_since"]);
         assert_eq!(metering["meteredSince"], usage["metered_since_iso"]);
-        assert_eq!(metering["meteredSinceSource"], json!("first_request"));
+        assert_eq!(metering["meteredSinceSource"], "first_request");
         assert_eq!(metering["watermarkMs"], usage["emitted_watermark"]);
         assert_eq!(metering["watermarkHour"], usage["emitted_watermark_hour"]);
         assert!(metering["watermarkHour"]
             .as_str()
             .unwrap()
             .ends_with(":00:00Z"));
-        assert_eq!(metering["pendingFacts"].as_u64(), Some(0));
-        assert_eq!(metering["flaggedFacts"].as_u64(), Some(1));
-        let drain_ms = usage["drain_deadline"].as_u64().unwrap();
-        assert_eq!(metering["drainDeadlineMs"].as_u64(), Some(drain_ms));
-        assert_eq!(metering["drainDeadline"], json!(iso_utc_from_ms(drain_ms)));
+        assert_eq!(metering["pendingFacts"], 0);
+        assert_eq!(metering["flaggedFacts"], 1);
+        assert_eq!(metering["drainDeadlineMs"], usage["drain_deadline"]);
+        assert_eq!(
+            metering["drainDeadline"],
+            iso_utc_from_ms(usage["drain_deadline"].as_u64().unwrap())
+        );
         for (rendered, raw) in [
             ("ledgerMeteredSince", "ledger_metered_since"),
             ("ledgerWatermark", "ledger_watermark"),
         ] {
             let ack = &metering[rendered];
-            let captured = &usage[raw];
-            assert!(captured["outcome"].is_string(), "{raw} outcome captured");
-            assert_eq!(ack["outcome"], captured["outcome"], "{rendered}");
-            assert_eq!(ack["stored"], captured["stored"], "{rendered}");
-            let at_ms = captured["at"].as_u64().unwrap();
-            assert_eq!(ack["atMs"].as_u64(), Some(at_ms), "{rendered}");
-            assert_eq!(ack["at"], json!(iso_utc_from_ms(at_ms)), "{rendered}");
-            assert_eq!(ack["incident"], json!(true), "{rendered}");
+            let expected = &usage[raw];
+            assert!(expected["outcome"].is_string(), "{raw} outcome captured");
+            assert_eq!(ack["outcome"], expected["outcome"]);
+            assert_eq!(ack["stored"], expected["stored"]);
+            assert_eq!(ack["atMs"], expected["at"]);
+            assert_eq!(ack["at"], iso_utc_from_ms(expected["at"].as_u64().unwrap()));
+            assert_eq!(ack["incident"], true);
         }
-        assert_eq!(metering["ledgerMeteredSince"]["outcome"], json!("refused"));
+        assert_eq!(metering["ledgerMeteredSince"]["outcome"], "refused");
     }
 
     #[test]
@@ -27918,9 +27905,8 @@ mod tests {
         );
         assert_eq!(metering["ledgerWatermark"]["atMs"], serde_json::Value::Null);
         assert_eq!(metering["ledgerWatermark"]["at"], serde_json::Value::Null);
-        let pin_sweep = &gc["reclamationTasks"]["PinSweep"];
-        assert_eq!(pin_sweep["deadlineMs"], serde_json::Value::Null);
-        assert_eq!(pin_sweep["deadline"], serde_json::Value::Null);
+        assert_eq!(gc["reclamationTasks"]["phase"], "idle");
+        assert_eq!(gc["reclamationTasks"]["epoch"], 0);
     }
 
     #[test]
@@ -27955,17 +27941,13 @@ mod tests {
         // the wrong type, at the top level or nested.
         for (pointer, replacement, expected) in [
             ("/usage", None, "/state omitted usage"),
-            ("/object_states", Some(json!([])), "malformed object_states"),
+            ("/v3", Some(serde_json::Value::Null), "malformed v3"),
             (
-                "/refunded_uploads/bytes",
-                Some(json!("4139")),
-                "refunded_uploads.bytes",
+                "/v3/registers/abandoned_kept_bytes",
+                Some(json!(4139)),
+                "malformed v3",
             ),
-            (
-                "/reclamation_tasks/PinSweep/expired_unswept",
-                Some(json!(-1)),
-                "expired_unswept",
-            ),
+            ("/v3/sweep/epoch", Some(json!("01")), "malformed v3"),
             (
                 "/usage/ledger_watermark/incident",
                 None,
@@ -47108,39 +47090,28 @@ mod tests {
         }
     }
 
-    /// One durable claim batch recording that the worker classified `object_id`
-    /// as an Upload bound to `pub_id`.
+    /// Every v3 publish claim names a new object, never a reused member.
     fn durable_upload_claim_batch(
         pub_id: [u8; 16],
         object_id: [u8; 16],
     ) -> engram_store::PublicationClaimBatchRow {
+        use engram_core::cloud::v3::{publish_wire::Reply, session::Hex};
         let claims = vec![engram_core::client_ops::PublishClaim {
             object_id,
             object_type: engram_core::envelope::ObjectType::Slab as u8,
             wire_len: 4096,
             wire_b3: [0x11; 32],
         }];
-        let reply = engram_core::client_ops::PublishRouteReply::Claimed {
-            classifications: vec![engram_core::client_ops::ClaimClassification {
-                object_id,
-                upload: true,
-            }],
-            claim_receipt: engram_core::client_ops::ClaimReceipt {
-                domain: engram_core::client_ops::ReceiptDomain::Publish,
-                account_id: [0x21; 16],
-                account_generation: 1,
-                reservation_token_digest: [0x22; 32],
-                batch_seq: 0,
-                claims_b3: [0x23; 32],
-                expires_at: 1,
-                mac: [0x24; 32],
-            },
-        };
         engram_store::PublicationClaimBatchRow {
             pub_id,
             batch_seq: 0,
             claims_json: serde_json::to_vec(&claims).unwrap(),
-            reply_json: serde_json::to_vec(&reply).unwrap(),
+            reply_json: serde_json::to_vec(&Reply::Claimed {
+                batch_id: Hex([0x22; 16]),
+                expires_at: 1,
+                receipts: vec![Hex([0x23; 16])],
+            })
+            .unwrap(),
         }
     }
 
