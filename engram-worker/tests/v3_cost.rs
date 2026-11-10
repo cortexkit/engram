@@ -140,7 +140,7 @@ impl Acct {
             .post(self.url(route))
             .bearer_auth(self.token())
             .header("content-type", "application/json")
-            .json(body)
+            .body(serde_json::to_vec(body).unwrap())
             .send()
             .unwrap_or_else(|error| panic!("{route}: {error}"))
     }
