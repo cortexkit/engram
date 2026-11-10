@@ -315,6 +315,12 @@ impl EngramAccountDo {
                         .wipe
                         .as_mut()
                         .ok_or_else(|| Error::RustError("purge wipe progress missing".into()))?;
+                    // Derive explicit names from production DDL so later v3
+                    // families cannot silently survive a full-account purge.
+                    progress.v3_tables = crate::v3::wipe::v3_tables()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
                     rows_sql::purge_rows::wipe_sql_page(&counting, progress)
                         .map_err(|e| Error::RustError(e.to_string()))?;
                     if progress.sql_done {

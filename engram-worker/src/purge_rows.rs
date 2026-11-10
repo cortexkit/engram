@@ -3,30 +3,6 @@ use super::*;
 
 pub const WIPE_ROWS_PER_SLICE: usize = 256;
 
-// Account purge erases every v3 family, unlike BackupWipe's kept v2 families.
-// These tables are WITHOUT ROWID and must use primary-key deletion pages.
-pub(crate) const V3_TABLES: &[&str] = &[
-    "v3_abandoned",
-    "v3_candidates",
-    "v3_claim_batches",
-    "v3_containers",
-    "v3_deletion_batches",
-    "v3_device_leases",
-    "v3_floors",
-    "v3_generations",
-    "v3_index_sets",
-    "v3_open_batches",
-    "v3_pin_events",
-    "v3_reservations",
-    "v3_session_headers",
-    "v3_session_index_chunks",
-    "v3_session_indexes",
-    "v3_set_chunks",
-    "v3_staging",
-    "v3_sweep",
-    "v3_uncharged",
-];
-
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct WipeProgress {
     pub after_table: Option<String>,
@@ -98,7 +74,6 @@ fn wipe_v3_page<B: SqlBackend>(
     progress: &mut WipeProgress,
     mut remaining: usize,
 ) -> R<()> {
-    progress.v3_tables = V3_TABLES.iter().map(|name| (*name).to_owned()).collect();
     // Skip empty or absent tables within the same purge-wipe alarm invocation
     // instead of scheduling another invocation for each table. Cap metadata
     // work as well as the total rows erased.
