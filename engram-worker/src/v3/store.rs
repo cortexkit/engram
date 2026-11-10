@@ -55,6 +55,15 @@ struct DecisionSnapshot {
 }
 
 impl<'a, B: SqlBackend> SqlStore<'a, B> {
+    /// Bind to existing tables without schema changes or data writes. Missing
+    /// tables remain errors rather than being recreated for read-only access.
+    pub fn existing(rows: &'a SqlRows<B>) -> Self {
+        Self {
+            rows,
+            decision: RefCell::new(None),
+        }
+    }
+
     pub fn new(rows: &'a SqlRows<B>) -> Result<Self> {
         rows.prepare_publish_schema().map_err(storage_error)?;
         let store = Self {

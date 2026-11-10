@@ -36,6 +36,8 @@ pub struct ProxiedRequest {
     /// The request body parsed as JSON, when it is JSON. Object PUT bodies are
     /// ciphertext and are not kept.
     pub json_body: Option<Value>,
+    /// Bounded ECP3 declaration pages only. Object PUT ciphertext is never kept.
+    pub binary_publish_page: Option<Vec<u8>>,
     /// Request body bytes, including ciphertext PUTs, excluding HTTP headers.
     pub request_body_bytes: u64,
     /// Buffered response body bytes, excluding HTTP headers. Includes local
@@ -253,6 +255,14 @@ fn serve_one(
     body.truncate(content_length);
 
     let mut record = ProxiedRequest {
+        binary_publish_page: (method == "POST"
+            && path.ends_with("/publish")
+            && headers
+                .iter()
+                .any(|(name, value)| name == "x-engram-operation" && value == "v3.commit_page")
+            && body.len() <= engram_core::cloud::v3::publication::PAGE_MAX
+            && body.starts_with(b"ECP3"))
+        .then(|| body.clone()),
         json_body: if method == "PUT" {
             None
         } else {
@@ -436,8 +446,42 @@ mod tests {
         assert_eq!(records[0].request_body_bytes, 5);
         assert_eq!(records[0].response_body_bytes, Some(3));
         assert!(records[0].json_body.is_none());
+        assert!(records[0].binary_publish_page.is_none());
         assert!(!records[0].refused);
         assert_eq!(records[0].fault, None);
+    }
+
+    #[test]
+    fn records_only_bounded_publish_pages_never_object_ciphertext() {
+        use engram_core::cloud::v3::publication::PAGE_MAX;
+        for (method, path, operation, len, kept) in [
+            ("POST", "/a/account/publish", true, 80, true),
+            ("POST", "/a/account/publish", true, PAGE_MAX, true),
+            ("POST", "/a/account/publish", true, PAGE_MAX + 1, false),
+            ("POST", "/a/account/publish", false, 80, false),
+            ("PUT", "/o/id", true, 80, false),
+            ("POST", "/other", true, 80, false),
+        ] {
+            let mut body = vec![0; len];
+            body[..4].copy_from_slice(b"ECP3");
+            let (url, worker) = upstream(body.clone(), Vec::new());
+            let proxy = RecordingProxy::start(url).unwrap();
+            let mut request = client()
+                .request(method.parse().unwrap(), format!("{}{path}", proxy.url()))
+                .body(body.clone());
+            if operation {
+                request = request.header("x-engram-operation", "v3.commit_page");
+            }
+            request.send().unwrap().bytes().unwrap();
+            crate::join_test_thread(worker).unwrap();
+            let records = proxy.take_requests();
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].binary_publish_page,
+                kept.then_some(body),
+                "{method} {path} with {len} bytes"
+            );
+        }
     }
 
     #[test]
