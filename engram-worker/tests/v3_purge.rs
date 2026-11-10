@@ -1,0 +1,735 @@
+//! Account purge erases all data and metadata, including v3 state.
+use ed25519_dalek::SigningKey;
+use engram_core::{
+    client_ops::PublishClaim,
+    cloud::{
+        sync::device_pseudonym,
+        token::{AncestryHeader, TokenHeaderBody},
+        v3::{
+            claim::{ClaimHeader, CLAIM_HEADER},
+            idset,
+            publication::{self, Counts, Declaration, Entry, Page, Upload},
+            publish_wire::{self, Begin, Stored},
+            session::{Header, Hex, SessionRequest, SetUpdate, Uploaded},
+        },
+    },
+    control::{self, LifecycleAct, RecordBody},
+    envelope::{self, Encoding, ObjectContext, ObjectType},
+};
+use engram_worker_harness::{
+    self as runtime, HttpResponse, V2Credential, WorkerClient, WorkerHarness,
+};
+use serde_json::{json, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SESSION: [u8; 16] = [0x33; 16];
+const INSTANCE: [u8; 16] = [0x44; 16];
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+fn expect(r: &HttpResponse, status: u16) -> Value {
+    assert_eq!(r.status, status, "{}", r.text());
+    r.json().unwrap_or(Value::Null)
+}
+fn success(r: reqwest::blocking::Response) -> Value {
+    let status = r.status();
+    let text = r.text().unwrap();
+    assert_eq!(status, 200, "{text}");
+    serde_json::from_str(&text).unwrap()
+}
+struct Account {
+    client: WorkerClient,
+    id: [u8; 16],
+    key: SigningKey,
+    device: [u8; 16],
+    head: [u8; 32],
+    base: String,
+}
+struct PendingUpload {
+    object: (PublishClaim, Vec<u8>),
+    batch: [u8; 16],
+    expiry: u64,
+    mac: [u8; 16],
+}
+impl Account {
+    fn new(h: &WorkerHarness, marker: u8) -> Self {
+        let id = [marker; 16];
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let device = device_pseudonym(&key.verifying_key().to_bytes());
+        let mut a = Self {
+            client: h.client_for_account(id).unwrap(),
+            id,
+            key,
+            device,
+            head: [0; 32],
+            base: h.base_url(),
+        };
+        expect(&a.genesis(), 200);
+        a.client.mint_worker_token(id, &a.key, a.head, 1).unwrap();
+        a.hook(json!({"operation":"manual_alarms","paused":true}));
+        a.fixture(json!({"action":"init"}));
+        a
+    }
+    fn genesis(&mut self) -> HttpResponse {
+        let record = control::sign_record(
+            [0; 32],
+            0,
+            &self.key,
+            RecordBody::Genesis {
+                account_id: self.id,
+                keyset_id: [2; 16],
+                device_pseudonym: self.device,
+                recovery_authority_pubkey: SigningKey::from_bytes(&[43; 32])
+                    .verifying_key()
+                    .to_bytes(),
+                bmk_commitment: [3; 32],
+                wrapper_locator: [4; 32],
+                ts: 1,
+            },
+        );
+        self.head = control::record_hash(&record);
+        self.client.post_v2(self.id,"lifecycle",&json!({"operation":"genesis_create","account_generation":1,"quota_bytes":1_000_000,"control_head":self.head,"control_record":control::record_to_bytes(&record),"device":self.device}),V2Credential::AccountJwt).unwrap()
+    }
+    fn hook(&self, body: Value) -> Value {
+        expect(
+            &self
+                .client
+                .post_v2(
+                    self.id,
+                    "test-v3?quiet_wipe=1",
+                    &body,
+                    V2Credential::AccountJwt,
+                )
+                .unwrap(),
+            200,
+        )
+    }
+    fn fixture(&self, data: Value) -> Value {
+        self.hook(json!({"operation":"wipe_fixture","data":data}))
+    }
+    fn sql(&self, sql: impl Into<String>) {
+        self.fixture(json!({"action":"sql","sql":sql.into()}));
+    }
+    fn query(&self, sql: impl Into<String>) -> Value {
+        self.fixture(json!({"action":"query","sql":sql.into()}))
+    }
+    fn count(&self, table: &str) -> u64 {
+        self.query(format!("SELECT COUNT(*) AS n FROM {table}"))[0]["n"]
+            .as_u64()
+            .unwrap()
+    }
+    fn http(&self) -> reqwest::blocking::Client {
+        runtime::local_http_client().build().unwrap()
+    }
+    fn url(&self, endpoint: &str) -> String {
+        format!("{}/a/{}/{endpoint}", self.base, runtime::hex(&self.id))
+    }
+    fn post(&self, endpoint: &str, body: Value) -> Value {
+        success(
+            self.http()
+                .post(self.url(endpoint))
+                .bearer_auth(self.client.worker_token().unwrap())
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(&body).unwrap())
+                .send()
+                .unwrap(),
+        )
+    }
+    fn object(&self, n: u8, kind: ObjectType) -> (PublishClaim, Vec<u8>) {
+        let wire = envelope::seal(
+            &[9; 32],
+            &ObjectContext {
+                account_id: self.id,
+                keyset_id: [2; 16],
+                key_epoch: 0,
+                object_type: kind,
+                object_id: [n; 16],
+                encoding: Encoding::Raw,
+            },
+            &[n; 24],
+            &[n; 32],
+        )
+        .unwrap();
+        (
+            PublishClaim {
+                object_id: [n; 16],
+                object_type: kind as u8,
+                wire_len: wire.len() as u64,
+                wire_b3: *blake3::hash(&wire).as_bytes(),
+            },
+            wire,
+        )
+    }
+    fn put(
+        &self,
+        object: &(PublishClaim, Vec<u8>),
+        batch: [u8; 16],
+        expiry: u64,
+        mac: [u8; 16],
+    ) -> reqwest::blocking::Response {
+        let header = ClaimHeader {
+            batch_id: batch,
+            object_type: object.0.object_type,
+            wire_len: object.0.wire_len,
+            wire_b3: object.0.wire_b3,
+            expires_at: expiry,
+            mac,
+        };
+        self.http()
+            .put(format!(
+                "{}/o/{}",
+                self.base,
+                runtime::hex(&object.0.object_id)
+            ))
+            .bearer_auth(self.client.worker_token().unwrap())
+            .header(CLAIM_HEADER, header.encode())
+            .body(object.1.clone())
+            .send()
+            .unwrap()
+    }
+    fn publish_request(&self, request: publish_wire::Request) -> publish_wire::Reply {
+        serde_json::from_value(
+            self.post(
+                "publish",
+                serde_json::to_value(publish_wire::Envelope {
+                    control_head: Hex(self.head),
+                    request,
+                })
+                .unwrap(),
+            ),
+        )
+        .unwrap()
+    }
+    fn publish(&self, n: u8) -> PendingUpload {
+        use publish_wire::{Reply, Request};
+        let objects = [
+            self.object(n, ObjectType::Manifest),
+            self.object(n + 1, ObjectType::Chunk),
+        ];
+        self.publish_request(Request::Reserve {
+            pub_id: Hex([n; 16]),
+            bytes: objects.iter().map(|o| o.0.wire_len).sum(),
+            expires_at: now() + 600_000,
+            sources: vec![],
+        });
+        let Reply::Claimed {
+            batch_id,
+            expires_at,
+            receipts,
+        } = self.publish_request(Request::ClaimBatch {
+            pub_id: Hex([n; 16]),
+            batch_seq: 0,
+            claims: objects.iter().map(|o| o.0.clone()).collect(),
+        })
+        else {
+            panic!("not claimed")
+        };
+        let late = PendingUpload {
+            object: objects[0].clone(),
+            batch: batch_id.0,
+            expiry: expires_at,
+            mac: receipts[0].0,
+        };
+        let uploads = objects
+            .iter()
+            .zip(receipts)
+            .map(|(object, mac)| {
+                let stored: Stored = serde_json::from_value(success(
+                    self.put(object, batch_id.0, expires_at, mac.0),
+                ))
+                .unwrap();
+                Upload {
+                    claim: object.0.clone(),
+                    batch_id: batch_id.0,
+                    receipt: stored.receipt.0,
+                }
+            })
+            .collect();
+        let page = Page {
+            pub_id: [n; 16],
+            page_index: 0,
+            control_head: self.head,
+            payload: Declaration {
+                entries: vec![Entry {
+                    pseudonym: [0x90; 16],
+                    disposition: 0,
+                    members: vec![[n + 1; 16]],
+                }],
+                uploads,
+            }
+            .encode()
+            .unwrap(),
+        }
+        .encode()
+        .unwrap();
+        let counts = Counts {
+            entries: 1,
+            members: 1,
+            uploads: 2,
+        };
+        self.publish_request(Request::CommitBegin(Begin {
+            pub_id: Hex([n; 16]),
+            device: Hex(self.device),
+            rank: 1,
+            manifest_id: Hex([n; 16]),
+            expected_manifest_id: None,
+            head_hash: Hex([n; 32]),
+            entry_count: 1,
+            member_count: 1,
+            upload_count: 2,
+            page_count: 1,
+            commitment: Hex(publication::commitment(
+                [n; 16],
+                self.device,
+                1,
+                counts,
+                self.head,
+                std::slice::from_ref(&page),
+            )
+            .unwrap()),
+        }));
+        success(
+            self.http()
+                .post(self.url("publish"))
+                .bearer_auth(self.client.worker_token().unwrap())
+                .header("content-type", "application/octet-stream")
+                .header("x-engram-operation", "v3.commit_page")
+                .body(page)
+                .send()
+                .unwrap(),
+        );
+        assert_eq!(
+            self.publish_request(Request::Commit {
+                pub_id: Hex([n; 16]),
+                device: Hex(self.device),
+                rank: 1,
+                manifest_id: Hex([n; 16]),
+                head_hash: Hex([n; 32])
+            }),
+            Reply::HeadCasCommitted {
+                manifest_id: Hex([n; 16]),
+                rank: 1
+            }
+        );
+        late
+    }
+
+    fn session_cas(&self) {
+        self.post(
+            "session",
+            json!({"operation":"v3.device_lease","instance_id":runtime::hex(&INSTANCE)}),
+        );
+        self.post("session",json!({"operation":"v3.container_bind","session_ref":runtime::hex(&SESSION),"term":1,"instance_id":runtime::hex(&INSTANCE),"expected_bind_gen":0,"expected_head":{"seq":0,"token_object_id":null,"token_digest":null,"header_hash":null}}));
+        let objects = [
+            self.object(1, ObjectType::Slab),
+            self.object(2, ObjectType::Token),
+        ];
+        use engram_core::cloud::v3::session_wire::{Envelope, Reply, Request};
+        let reply = self.post(
+            "session",
+            serde_json::to_value(Envelope {
+                session_ref: Hex(SESSION),
+                term: 1,
+                instance_id: Hex(INSTANCE),
+                request: Request::ClaimBatch {
+                    client_key: Hex([1; 16]),
+                    claims: objects.iter().map(|o| o.0.clone()).collect(),
+                },
+            })
+            .unwrap(),
+        );
+        let Reply::Claimed {
+            batch_id,
+            expires_at: expiry,
+            receipts,
+        } = serde_json::from_value(reply).unwrap()
+        else {
+            panic!("not claimed")
+        };
+        let uploads = objects
+            .iter()
+            .zip(receipts)
+            .map(|(object, mac)| {
+                let stored: Stored =
+                    serde_json::from_value(success(self.put(object, batch_id.0, expiry, mac.0)))
+                        .unwrap();
+                Uploaded {
+                    object_id: Hex(object.0.object_id),
+                    batch_id,
+                    receipt: stored.receipt,
+                }
+            })
+            .collect::<Vec<_>>();
+        let header = AncestryHeader::sign(
+            TokenHeaderBody {
+                fmt: 1,
+                account_id: self.id,
+                session_ref: SESSION,
+                term: 1,
+                account_generation: 1,
+                holder: self.device,
+                token_seq: 1,
+                predecessor_token_hash: [0; 32],
+                predecessor_header_hash: [0; 32],
+                control_head: self.head,
+                lineage_id: [0; 16],
+                last_seq: 0,
+                fence_epoch: 0,
+                folded_commit: None,
+            },
+            objects[1].0.wire_b3,
+            None,
+            &self.key,
+        )
+        .unwrap();
+        let request = SessionRequest::SessionCas {
+            session_ref: Hex(SESSION),
+            term: 1,
+            instance_id: Hex(INSTANCE),
+            expected_seq: 0,
+            seq: 1,
+            token: uploads[1].clone(),
+            header: Box::new(Header(header)),
+            fold_marker: None,
+            set: SetUpdate::Full(vec![Hex([1; 16])]),
+            receipts: vec![uploads[0].clone()],
+            new_set_digest: Hex(idset::content_digest(&[[1; 16]])),
+            closure_digest: Hex(idset::content_digest(&[[1; 16], [2; 16]])),
+        };
+        let mut body = serde_json::to_value(request).unwrap();
+        body.as_object_mut().unwrap().remove("op");
+        body["operation"] = "v3.session_cas".into();
+        self.post("session", body);
+        assert_eq!(
+            self.query("SELECT token_seq FROM v3_containers")[0]["token_seq"],
+            1
+        );
+    }
+
+    fn sign_purge(&mut self) {
+        let record = control::sign_record(
+            self.head,
+            1,
+            &self.key,
+            RecordBody::Lifecycle(LifecycleAct::PurgeRequest),
+        );
+        expect(
+            &self
+                .client
+                .post_v2(
+                    self.id,
+                    "lifecycle",
+                    &json!({"operation":"signed_act","record":control::record_to_bytes(&record)}),
+                    V2Credential::AccountJwt,
+                )
+                .unwrap(),
+            200,
+        );
+        self.head = control::record_hash(&record);
+    }
+    fn delete(&self) -> HttpResponse {
+        self.client
+            .delete_v2(self.id, "purge", V2Credential::WorkerToken)
+            .unwrap()
+    }
+    fn wipe(&self) {
+        for _ in 0..32 {
+            if expect(&self.delete(), 200)["complete"] == true {
+                return;
+            }
+        }
+        panic!("purge wipe did not converge");
+    }
+    fn followup_at(&self, at: u64) -> Value {
+        expect(
+            &self
+                .client
+                .post_v2_with_header(
+                    self.id,
+                    "test-usage?quiet=1",
+                    &json!({"op":"followup"}),
+                    V2Credential::AccountJwt,
+                    "x-engram-test-now-ms",
+                    &at.to_string(),
+                )
+                .unwrap(),
+            200,
+        )
+    }
+    fn finish(&self) {
+        self.finish_at(now() + 900_000);
+    }
+    fn finish_at(&self, at: u64) {
+        for _ in 0..32 {
+            if self.followup_at(at)["pending"] == false {
+                return;
+            }
+        }
+        panic!("purge follow-up did not converge");
+    }
+    fn ownership_fenced(&mut self) {
+        let head = self.head;
+        assert_eq!(
+            expect(&self.genesis(), 409)["code"],
+            "purge_followup_pending"
+        );
+        self.head = head;
+        for endpoint in ["publish", "session"] {
+            let response = self
+                .client
+                .post_v2(self.id, endpoint, &json!({}), V2Credential::WorkerToken)
+                .unwrap();
+            assert_eq!(
+                expect(&response, 409)["code"],
+                "purge_followup_pending",
+                "{endpoint}"
+            );
+        }
+    }
+    fn key(&self, suffix: &str) -> String {
+        format!("{}/{suffix}", runtime::hex(&self.id))
+    }
+    fn exists(&self, key: &str) -> bool {
+        self.hook(json!({"operation":"retention_fixture","data":{"action":"mirror","key":key}}))
+            ["exists"]
+            .as_bool()
+            .unwrap()
+    }
+    fn seed_empty(&self, table: &str) {
+        if self.count(table) != 0 {
+            return;
+        }
+        let columns = self.query(format!("PRAGMA table_info({table})"));
+        let columns = columns.as_array().unwrap();
+        let names = columns
+            .iter()
+            .map(|c| format!("\"{}\"", c["name"].as_str().unwrap()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let values = columns
+            .iter()
+            .map(|c| match c["type"].as_str().unwrap() {
+                "BLOB" => "x'010203'",
+                "TEXT" => "'1'",
+                _ => "1",
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        self.sql(format!("INSERT INTO {table} ({names}) VALUES({values})"));
+    }
+    fn inserts(&self, table: &str) -> Vec<String> {
+        let columns = self.query(format!("PRAGMA table_info({table})"));
+        let values = columns
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| format!("quote(\"{}\")", c["name"].as_str().unwrap()))
+            .collect::<Vec<_>>()
+            .join(" || ',' || ");
+        self.query(format!(
+            "SELECT 'INSERT INTO {table} VALUES(' || {values} || ')' AS stmt FROM {table}"
+        ))
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["stmt"].as_str().unwrap().to_owned())
+        .collect()
+    }
+}
+
+fn harness() -> WorkerHarness {
+    WorkerHarness::start(
+        runtime::runtime_or_skip().expect("purge tests require workerd"),
+        &[],
+    )
+    .unwrap()
+}
+
+#[test]
+fn g1b_purge_has_no_session_do_dependency() {
+    // A namespace lookup would fail once the deployment deletes the old class,
+    // even if a legacy account still has session-directory rows.
+    let source = include_str!("../src/purge_lifecycle.rs");
+    assert!(
+        !source.contains("ENGRAM_SESSION"),
+        "purge must not contact a session DO"
+    );
+}
+
+#[test]
+fn g1b_signed_purge_crashes_resumes_and_restarts_same_id() {
+    let mut h = harness();
+    let mut a = Account::new(&h, 0xa1);
+    let inventory = a.fixture(json!({"action":"init"}))["v3"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let late = a.publish(20);
+    a.session_cas();
+    let pin = [7; 16];
+    expect(&a.client.post_v2_with_header(a.id,"restore",&json!({"operation":"pin_set","pin_id":pin,"device":a.device,"rank":1,"expires_at":now()+60_000}),V2Credential::WorkerToken,"x-engram-protocol","3").unwrap(),200);
+    assert!(a.count("v2_pins") > 0);
+    let deadline = a.query("SELECT MAX(expires_at) AS expiry FROM v3_claim_batches")[0]["expiry"]
+        .as_u64()
+        .unwrap()
+        + 180_000;
+    // Persist a valid Claimed deletion record with one unreferenced member;
+    // its intent write and R2 deletion are still outstanding when purge starts.
+    let mut deletion = vec![0, 1]; // Inline storage tag and record version.
+    deletion.extend([0x91; 16]);
+    deletion.extend(1u64.to_le_bytes());
+    deletion.extend([99; 16]);
+    deletion.extend(7u64.to_le_bytes());
+    deletion.extend([0; 16]); // uploaded_at and first_seen.
+    deletion.extend([0, 0, 0, 0, 0]); // flags, Claimed, decremented, deleted_at.
+    a.sql(format!(
+        "INSERT INTO v3_deletion_batches VALUES(x'01',0,x'{}',0,x'{}',7,0,1,NULL)",
+        runtime::hex(&[0x91; 16]),
+        runtime::hex(&deletion)
+    ));
+    a.sql("INSERT INTO v2_session_objects(session_ref) VALUES(zeroblob(16))");
+    // More than one SQL page proves that retry resumes rather than starting over.
+    a.sql("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<600) INSERT INTO v3_staging SELECT zeroblob(16),x,x'00',zeroblob(32) FROM n");
+    for table in &inventory {
+        a.seed_empty(table.as_str().unwrap());
+    }
+    let keys = [
+        a.key(&runtime::hex(&[20; 16])),
+        a.key("retired/intent"),
+        a.key("wrapper/old"),
+    ];
+    for key in &keys {
+        h.put_r2_fixture(key, b"old account bytes").unwrap();
+    }
+    h.put_r2_fixture(&a.key(&runtime::hex(&[99; 16])), &[1; 7])
+        .unwrap();
+    let foreign = format!("{}/{}", runtime::hex(&[0xa2; 16]), runtime::hex(&[20; 16]));
+    h.put_r2_fixture(&foreign, b"another account").unwrap();
+    let original_keys = a.fixture(json!({"action":"keys"}));
+    a.hook(json!({"operation":"crash_after","point":"WipePage"}));
+    a.sign_purge();
+    let failed = a.delete();
+    assert_eq!(
+        failed.status,
+        500,
+        "a committed purge page must hit the crash hook: {}",
+        failed.text()
+    );
+    a.ownership_fenced();
+    h.restart().unwrap();
+    a.wipe();
+    for table in inventory {
+        let table = table.as_str().unwrap();
+        assert_eq!(a.count(table), 0, "purge left {table}");
+    }
+    assert_eq!(a.count("v2_pins"), 0);
+    a.ownership_fenced();
+    let late_key = a.key(&runtime::hex(&late.object.0.object_id));
+    assert!(
+        !a.exists(&late_key),
+        "initial purge must remove the original upload"
+    );
+    // The edge accepts unexpired receipts without a Durable Object lookup.
+    // Their bytes must remain fenced until the delayed sweep reclaims them.
+    success(a.put(&late.object, late.batch, late.expiry, late.mac));
+    assert!(
+        a.exists(&late_key),
+        "genuine late receipt did not land in R2"
+    );
+    let before = a.followup_at(deadline - 1);
+    assert_eq!(
+        before["ran"], false,
+        "follow-up ran before the v3 upload window closed"
+    );
+    assert_eq!(before["pending"], true);
+    a.ownership_fenced();
+    a.finish_at(deadline + 1);
+    for key in original_keys.as_array().unwrap() {
+        let key = key.as_str().unwrap();
+        assert!(!a.exists(key), "purge left {key}");
+    }
+    assert!(
+        !a.exists(&late_key),
+        "final sweep left the receipted late upload"
+    );
+    assert!(a.exists(&foreign), "purge crossed the account prefix");
+    expect(&a.genesis(), 200);
+    a.client.mint_worker_token(a.id, &a.key, a.head, 1).unwrap();
+    assert_eq!(a.count("v3_generations"), 0);
+    assert_eq!(a.count("v3_floors"), 0);
+    assert_eq!(a.count("v3_containers"), 0);
+    a.publish(30);
+    assert_eq!(a.query("SELECT rank FROM v3_generations")[0]["rank"], 1);
+}
+
+fn followup_ownership(generations: bool) {
+    let mut h = harness();
+    let mut a = Account::new(&h, if generations { 0xb1 } else { 0xb2 });
+    a.publish(20);
+    let tables = if generations {
+        vec!["v3_generations", "v3_floors", "v3_set_chunks"]
+    } else {
+        vec!["v3_claim_batches", "v3_set_chunks"]
+    };
+    let inserts = tables
+        .iter()
+        .flat_map(|table| a.inserts(table))
+        .collect::<Vec<_>>();
+    a.sign_purge();
+    a.wipe();
+    // Production genesis remains fenced until the final sweep. Raw fixtures
+    // isolate the ownership lookup from that fence, as if ownership from the
+    // next incarnation had already committed before the listing checkpoint.
+    for sql in inserts {
+        a.sql(sql);
+    }
+    let owned = a.key(&runtime::hex(&[21; 16]));
+    let manifest = a.key(&runtime::hex(&[20; 16]));
+    let orphan = a.key(&runtime::hex(&[99; 16]));
+    let foreign = format!("{}/{}", runtime::hex(&[0xb3; 16]), runtime::hex(&[21; 16]));
+    for key in [&owned, &manifest, &orphan, &foreign] {
+        h.put_r2_fixture(key, b"late bytes").unwrap();
+    }
+    // A legacy object row is not ownership in a v3 incarnation.
+    a.sql(format!("INSERT INTO v2_objects(object_id,object_type,state,wire_len,wire_b3,upload_seq,refcount) VALUES(x'{}',1,1,10,zeroblob(32),0,1)",runtime::hex(&[99;16])));
+    a.finish();
+    assert!(
+        a.exists(&owned),
+        "v3 ownership did not preserve generation member/claim"
+    );
+    assert!(
+        a.exists(&manifest),
+        "v3 ownership did not preserve manifest/claim"
+    );
+    assert!(
+        !a.exists(&orphan),
+        "legacy v2_objects must not protect a late key"
+    );
+    assert!(a.exists(&foreign), "follow-up crossed the account prefix");
+}
+
+#[test]
+fn g1b_followup_preserves_v3_claim_ownership_not_v2_objects() {
+    followup_ownership(false);
+}
+
+#[test]
+fn g1b_followup_preserves_v3_generation_ownership_without_claims() {
+    followup_ownership(true);
+}
+
+#[test]
+fn g1b_purge_fences_new_ownership_until_final_sweep() {
+    let h = harness();
+    let mut a = Account::new(&h, 0xc1);
+    a.publish(20);
+    a.sign_purge();
+    a.wipe();
+    a.ownership_fenced();
+    a.finish();
+    expect(&a.genesis(), 200);
+}

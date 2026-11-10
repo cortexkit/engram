@@ -22,16 +22,6 @@ struct Deadline {
     expires_at: u64,
 }
 #[derive(Deserialize)]
-struct Session {
-    #[serde(with = "serde_bytes")]
-    session_ref: Vec<u8>,
-}
-#[derive(Deserialize)]
-struct OwnedObject {
-    #[serde(with = "serde_bytes")]
-    object_id: Vec<u8>,
-}
-#[derive(Deserialize)]
 struct OwnedWrapper {
     #[serde(with = "serde_bytes")]
     locator: Vec<u8>,
@@ -47,8 +37,58 @@ pub(super) fn refuse_ownership(pending: bool) -> rows_sql::R<()> {
     }
 }
 
+fn v3_owned_objects<B: rows_sql::SqlBackend>(
+    rows: &rows_sql::SqlRows<B>,
+    ids: &[[u8; 16]],
+) -> Result<BTreeSet<[u8; 16]>> {
+    use engram_core::cloud::v3::store::Store;
+    let mut wanted = ids.iter().copied().collect::<BTreeSet<_>>();
+    let mut owned = BTreeSet::new();
+    if wanted.is_empty() {
+        return Ok(owned);
+    }
+    // Old accounts may never have created v3 tables. Read only existing rows:
+    // schema preparation here could recreate account state after its wipe.
+    #[derive(Deserialize)]
+    struct Table {
+        name: String,
+    }
+    let tables = rows.counting().query_typed::<Table>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('v3_claim_batches','v3_generations')",
+        &[],
+    ).map_err(Error::RustError)?;
+    let store = crate::v3::store::SqlStore::existing(rows);
+    let failed = |error: engram_core::cloud::v3::refusal::Refusal| {
+        Error::RustError(format!("purge v3 ownership: {error:?}"))
+    };
+    for table in tables {
+        // A claim establishes ownership before publication. Generation sets
+        // retain it after committed claim batches have been pruned. Inspect all
+        // states, not only live references: reclamation, not purge follow-up,
+        // decides when the new incarnation's unreferenced data can be deleted.
+        if table.name == "v3_claim_batches" {
+            for batch in store.event_batches().map_err(failed)? {
+                for claim in batch.claims {
+                    if wanted.remove(&claim.object_id) {
+                        owned.insert(claim.object_id);
+                    }
+                }
+            }
+        } else {
+            for generation in store.generations().map_err(failed)? {
+                for id in generation.full.into_iter().chain([generation.manifest]) {
+                    if wanted.remove(&id) {
+                        owned.insert(id);
+                    }
+                }
+            }
+        }
+    }
+    Ok(owned)
+}
+
 impl EngramAccountDo {
-    async fn arm_session_purge_fence(&self, account: &str) -> Result<()> {
+    async fn arm_purge_fence(&self, account: &str) -> Result<()> {
         let account = account.to_owned();
         crate::do_rows::storage(&self.state)
             .transaction(move |txn| async move {
@@ -136,95 +176,13 @@ impl EngramAccountDo {
         }
         let failed = |error: rows_sql::RowsError| Error::RustError(error.to_string());
         rows.prepare_purge_schema().map_err(failed)?;
-        // Fence account ownership before awaiting independent session stores.
-        // An alarm resumes this pre-wipe phase after a disconnect or reset.
-        self.arm_session_purge_fence(account).await?;
-        let session_writer = self.session_purge_gate.purge().await;
-        // Each session name is recorded before its first forwarded request.
-        // Clear these independent stores before sealing usage, so their final
-        // invocations and earlier meter reports belong to the terminal snapshot.
-        let mut remaining = 90;
-        loop {
-            let sessions = rows
-                .counting()
-                .query_typed::<Session>(
-                    "SELECT session_ref FROM v2_session_objects ORDER BY session_ref LIMIT ?",
-                    &[rows_sql::SqlParam::Integer(remaining as i64)],
-                )
-                .map_err(Error::RustError)?;
-            if sessions.is_empty() {
-                break;
-            }
-            if crate::test_hooks_enabled(&self.env) {
-                self.test_purge_sessions_pause.wait().await?;
-            }
-            for batch in sessions.chunks(8) {
-                // Independent session stores can acknowledge concurrently without
-                // allowing an unbounded number of in-flight purges.
-                let completed = futures_util::future::join_all(batch.iter().map(|session| async {
-                    let name = format!("{account}:{}", hex(&session.session_ref));
-                    let stub = self
-                        .env
-                        .durable_object("ENGRAM_SESSION")?
-                        .id_from_name(&name)?
-                        .get_stub()?;
-                    let request = Request::new(
-                        &format!(
-                            "https://do/session/{account}/{}/purge",
-                            hex(&session.session_ref)
-                        ),
-                        Method::Delete,
-                    )?;
-                    let mut response = stub.fetch_with_request(request).await?;
-                    if response.status_code() != 200 {
-                        return Err(Error::RustError(format!(
-                            "session purge was not acknowledged: {} {}",
-                            response.status_code(),
-                            response.text().await?
-                        )));
-                    }
-                    Ok::<(), Error>(())
-                }))
-                .await;
-                for result in completed {
-                    result?;
-                }
-                let params = batch
-                    .iter()
-                    .map(|session| rows_sql::SqlParam::Blob(session.session_ref.clone()))
-                    .collect::<Vec<_>>();
-                let sql = format!(
-                    "DELETE FROM v2_session_objects WHERE session_ref IN ({})",
-                    vec!["?"; params.len()].join(",")
-                );
-                rows.counting()
-                    .exec_direct(&sql, &params)
-                    .map_err(Error::RustError)?;
-            }
-            remaining -= sessions.len();
-            if remaining == 0 {
-                rows.counting()
-                    .counters()
-                    .add_usage(rows_sql::metering::MeterDelta {
-                        r2_class_a_ops: r2_lists,
-                        ..Default::default()
-                    });
-                usage::flush_request(
-                    rows,
-                    rows_sql::metering::MeterDelta {
-                        do_requests: 1,
-                        worker_requests: 1,
-                        ..Default::default()
-                    },
-                    rows.request_time(),
-                )
-                .map_err(failed)?;
-                return Ok(false);
-            }
-            // A fresh query also catches references recorded by requests admitted
-            // before the fence. A short snapshot is not evidence of an empty set.
-        }
-        drop(session_writer);
+        // Session data now lives in the account's v3 tables. The deployment
+        // migration deletes the old session stores; purge never contacts them.
+        // Keep the durable ownership fence through usage sealing and every page.
+        self.arm_purge_fence(account).await?;
+        // Drain already-admitted legacy forwarders before freezing their final
+        // usage reports. This local gate makes no session Durable Object call.
+        drop(self.session_purge_gate.purge().await);
         let frozen_at = match crate::do_rows::storage(&self.state)
             .get::<u64>("purge_usage_frozen_at")
             .await?
@@ -286,9 +244,34 @@ impl EngramAccountDo {
         let prior = crate::do_rows::storage(&self.state)
             .get::<Followup>("purge_followup")
             .await?;
-        let expiry = deadline.first().map_or(0, |row| {
+        let mut expiry = deadline.first().map_or(0, |row| {
             row.expires_at.saturating_add(crate::MAX_EDGE_UPLOAD_MS)
         });
+        // V3 receipts are stateless at the edge too. Preserve their latest
+        // upload deadline before erasing the batches that authorized them.
+        #[derive(Deserialize)]
+        struct Expiry {
+            expires_at: Option<u64>,
+        }
+        let has_batches = rows
+            .counting()
+            .query_typed::<serde_json::Value>(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='v3_claim_batches'",
+                &[],
+            )
+            .map_err(Error::RustError)?;
+        if !has_batches.is_empty() {
+            let batches = rows
+                .counting()
+                .query_typed::<Expiry>(
+                    "SELECT MAX(expires_at) AS expires_at FROM v3_claim_batches",
+                    &[],
+                )
+                .map_err(Error::RustError)?;
+            if let Some(deadline) = batches.first().and_then(|row| row.expires_at) {
+                expiry = expiry.max(deadline.saturating_add(crate::MAX_EDGE_UPLOAD_MS));
+            }
+        }
         let deadline = expiry
             .max(prior.as_ref().map_or(0, |f| f.deadline))
             .max(Date::now().as_millis() + 1);
@@ -332,10 +315,6 @@ impl EngramAccountDo {
                         .wipe
                         .as_mut()
                         .ok_or_else(|| Error::RustError("purge wipe progress missing".into()))?;
-                    progress.v3_tables = crate::v3::wipe::v3_tables()
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect();
                     rows_sql::purge_rows::wipe_sql_page(&counting, progress)
                         .map_err(|e| Error::RustError(e.to_string()))?;
                     if progress.sql_done {
@@ -399,6 +378,8 @@ impl EngramAccountDo {
             // The checkpoint owns progress even after the initiating client disconnects.
             crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
         }
+        #[cfg(feature = "test-hooks")]
+        crate::v3::hooks::after_await(self, crate::v3::hooks::CrashPoint::WipePage)?;
         Ok(complete)
     }
 
@@ -448,7 +429,7 @@ impl EngramAccountDo {
                     .with_schema_state(Arc::clone(&self.publish_schema_ready));
                 self.finish_purge_locked(&rows, &followup.account, 0)
                     .await?;
-                return Response::ok("purge session and usage phase complete");
+                return Response::ok("purge usage phase complete");
             }
             self.delete_all_state(&rows).await?;
             return Response::ok("purge wipe page complete");
@@ -516,22 +497,8 @@ impl EngramAccountDo {
         // re-enrollment records its recovery wrapper's ownership row before
         // genesis creates the account. The wipe deleted rows, not tables, so
         // these queries still work after a purge.
-        for ids in object_ids.chunks(90) {
-            let marks = vec!["?"; ids.len()].join(",");
-            let params = ids
-                .iter()
-                .map(|id| rows_sql::SqlParam::Blob(id.to_vec()))
-                .collect::<Vec<_>>();
-            for row in rows
-                .counting()
-                .query_typed::<OwnedObject>(
-                    &format!("SELECT object_id FROM v2_objects WHERE object_id IN ({marks})"),
-                    &params,
-                )
-                .map_err(Error::RustError)?
-            {
-                owned.insert(format!("{prefix}{}", hex(&row.object_id)));
-            }
+        for id in v3_owned_objects(&rows, &object_ids)? {
+            owned.insert(format!("{prefix}{}", hex(&id)));
         }
         for ids in wrapper_ids.chunks(90) {
             let marks = vec!["?"; ids.len()].join(",");
