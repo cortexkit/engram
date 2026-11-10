@@ -37,8 +37,10 @@ fn number(value: u64) -> Decision<SqlParam> {
     i64::try_from(value).map(SqlParam::Integer).map_err(invalid)
 }
 fn exec<B: SqlBackend>(rows: &SqlRows<B>, sql: &str, params: &[SqlParam]) -> Decision<()> {
+    let before = super::store::read_count(rows);
     let written = rows.counting().exec_direct(sql, params).map_err(corrupt)?;
-    super::store::note_write(sql, written);
+    super::store::note_write(rows, sql, written);
+    super::store::note_reads(rows, sql, before);
     Ok(())
 }
 fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(
@@ -46,10 +48,14 @@ fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(
     sql: &str,
     params: &[SqlParam],
 ) -> Decision<Vec<T>> {
-    rows.counting()
+    let before = super::store::read_count(rows);
+    let result = rows
+        .counting()
         .query_typed::<T>(sql, params)
         .map(|rows| rows.into_iter().map(|r| r.into_inner()).collect())
-        .map_err(corrupt)
+        .map_err(corrupt);
+    super::store::note_reads(rows, sql, before);
+    result
 }
 fn respond(result: Decision<Reply>) -> Result<Response> {
     match result {
@@ -245,8 +251,9 @@ pub(crate) async fn put_object(
 }
 
 /// Upload receipts the edge would mint after R2 accepted these claims.
-/// A cost measurement uses them so commit can check the same MACs without one
-/// PUT per object; the Durable Object writes do not depend on those PUTs.
+/// A cost measurement uses them so commit can check the same message
+/// authentication codes without one PUT per object; the Durable Object
+/// writes do not depend on those PUTs.
 #[cfg(feature = "test-hooks")]
 pub(crate) fn upload_receipts<B: SqlBackend>(
     rows: &SqlRows<B>,

@@ -13,10 +13,11 @@ use engram_core::cloud::v3::{
     Id,
 };
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 const PAGE: usize = 256;
-const BLOB_CHUNK: usize = 512 * 1024;
+pub(crate) const BLOB_CHUNK: usize = 512 * 1024;
 const MEMBERS_PER_CHUNK: usize = 8192;
 
 pub const SCHEMA: &[&str] = &[
@@ -42,12 +43,24 @@ pub const SCHEMA: &[&str] = &[
 /// Call `transaction` around a load/decide/apply sequence; it cannot suspend.
 pub struct SqlStore<'a, B: SqlBackend> {
     rows: &'a SqlRows<B>,
+    decision: RefCell<Option<DecisionSnapshot>>,
+}
+
+#[derive(Default)]
+struct DecisionSnapshot {
+    active: Option<BTreeSet<Id>>,
+    batches: BTreeMap<BatchKey, Option<std::sync::Arc<Batch>>>,
+    uncharged_last: Option<Option<u64>>,
+    uncharged_page: Option<(u64, Vec<(Id, u64)>)>,
 }
 
 impl<'a, B: SqlBackend> SqlStore<'a, B> {
     pub fn new(rows: &'a SqlRows<B>) -> Result<Self> {
         rows.prepare_publish_schema().map_err(storage_error)?;
-        let store = Self { rows };
+        let store = Self {
+            rows,
+            decision: RefCell::new(None),
+        };
         store.transaction(|| {
             for statement in SCHEMA {
                 store.exec(statement, &[])?;
@@ -58,6 +71,19 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
     }
 
     pub fn transaction<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        // A decision reads one consistent transaction snapshot. Nested writes
+        // invalidate it rather than restoring facts from before those writes.
+        struct Reset<'a>(&'a RefCell<Option<DecisionSnapshot>>, bool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.replace(self.1.then(DecisionSnapshot::default));
+            }
+        }
+        let was_active = self
+            .decision
+            .replace(Some(DecisionSnapshot::default()))
+            .is_some();
+        let _reset = Reset(&self.decision, was_active);
         self.rows.counting().atomic(work).map_err(storage_error)?
     }
 
@@ -65,12 +91,14 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
         if params.len() > SQL_BIND_PARAM_CAP {
             return Err(Refusal::SetCorrupt);
         }
+        let before = read_count(self.rows);
         let written = self
             .rows
             .counting()
             .exec_direct(sql, params)
             .map_err(storage_error)?;
-        note_write(sql, written);
+        note_write(self.rows, sql, written);
+        note_reads(self.rows, sql, before);
         Ok(())
     }
 
@@ -82,11 +110,15 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
         if params.len() > SQL_BIND_PARAM_CAP {
             return Err(Refusal::SetCorrupt);
         }
-        self.rows
+        let before = read_count(self.rows);
+        let result = self
+            .rows
             .counting()
             .query_typed::<T>(sql, params)
             .map(|rows| rows.into_iter().map(|row| row.into_inner()).collect())
-            .map_err(storage_error)
+            .map_err(storage_error);
+        note_reads(self.rows, sql, before);
+        result
     }
 
     fn one<T: Binary>(&self, sql: &str, params: &[SqlParam]) -> Result<Option<T>> {
@@ -641,10 +673,34 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
             .unwrap_or_default())
     }
     fn batch(&self, key: BatchKey) -> Result<Option<Batch>> {
-        self.one("SELECT claims AS payload FROM v3_claim_batches WHERE domain=? AND owner=? AND seq_key=?",&batch_params(key))
+        self.batch_snapshot(key)
+            .map(|batch| batch.map(|batch| (*batch).clone()))
+    }
+    fn batch_snapshot(&self, key: BatchKey) -> Result<Option<std::sync::Arc<Batch>>> {
+        if let Some(batch) = self
+            .decision
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.batches.get(&key))
+        {
+            return Ok(batch.clone());
+        }
+        let batch = self.one("SELECT claims AS payload FROM v3_claim_batches WHERE domain=? AND owner=? AND seq_key=?",&batch_params(key))?.map(std::sync::Arc::new);
+        if let Some(s) = self.decision.borrow_mut().as_mut() {
+            s.batches.insert(key, batch.clone());
+        }
+        Ok(batch)
     }
     fn owner_batches(&self, d: Domain, id: Id) -> Result<Vec<Batch>> {
-        self.batches_page("domain=? AND owner=?", &[domain(d), blob(id)])
+        let batches = self.batches_page("domain=? AND owner=?", &[domain(d), blob(id)])?;
+        if let Some(snapshot) = self.decision.borrow_mut().as_mut() {
+            for batch in &batches {
+                snapshot
+                    .batches
+                    .insert(batch.key, Some(std::sync::Arc::new(batch.clone())));
+            }
+        }
+        Ok(batches)
     }
     fn event_batches(&self) -> Result<Vec<Batch>> {
         self.batches_page("1", &[])
@@ -750,10 +806,124 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
         )
     }
     fn uncharged(&self, id: Id) -> Result<bool> {
-        Ok(self
-            .read_chunks::<(Id, u64)>("v3_uncharged", None)?
-            .binary_search_by_key(&id, |(id, _)| *id)
-            .is_ok())
+        #[derive(Deserialize)]
+        struct Last {
+            last: Option<u64>,
+        }
+        let cached = self
+            .decision
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.uncharged_last);
+        let last = match cached {
+            Some(last) => last,
+            None => {
+                let last = self
+                    .query::<Last>("SELECT MAX(chunk) AS last FROM v3_uncharged", &[])?
+                    .pop()
+                    .ok_or(Refusal::SetCorrupt)?
+                    .last;
+                if let Some(s) = self.decision.borrow_mut().as_mut() {
+                    s.uncharged_last = Some(last);
+                }
+                last
+            }
+        };
+        let Some(last) = last else {
+            return Ok(false);
+        };
+        // write_chunks stores dense chunk keys in id order. Binary-search the
+        // page keys, retaining at most one MEMBERS_PER_CHUNK page, not the
+        // unbounded uncharged history. No schema or per-object row is needed.
+        let (mut low, mut high) = (0, last);
+        while low <= high {
+            let chunk = low + (high - low) / 2;
+            #[derive(Deserialize)]
+            struct Row {
+                #[serde(with = "serde_bytes")]
+                bytes: Vec<u8>,
+            }
+            let mut cached = self
+                .decision
+                .borrow_mut()
+                .as_mut()
+                .and_then(|s| s.uncharged_page.take())
+                .filter(|(key, _)| *key == chunk);
+            if cached.is_none() {
+                let row = self
+                    .query::<Row>(
+                        "SELECT bytes FROM v3_uncharged WHERE chunk=?",
+                        &[number(chunk)?],
+                    )?
+                    .pop()
+                    .ok_or(Refusal::SetCorrupt)?;
+                let page = decode::<Vec<(Id, u64)>>(&row.bytes)?;
+                if page.is_empty() || page.len() > MEMBERS_PER_CHUNK {
+                    return Err(Refusal::SetCorrupt);
+                }
+                cached = Some((chunk, page));
+            }
+            let (_, page) = cached.as_ref().ok_or(Refusal::SetCorrupt)?;
+            let first = page.first().ok_or(Refusal::SetCorrupt)?.0;
+            let end = page.last().ok_or(Refusal::SetCorrupt)?.0;
+            let found = page.binary_search_by_key(&id, |(id, _)| *id).is_ok();
+            if let Some(s) = self.decision.borrow_mut().as_mut() {
+                s.uncharged_page = cached;
+            }
+            if id >= first && id <= end {
+                return Ok(found);
+            }
+            if id < first {
+                if chunk == 0 {
+                    return Ok(false);
+                }
+                high = chunk - 1;
+            } else {
+                low = chunk + 1;
+            }
+        }
+        Ok(false)
+    }
+    fn active_deletion(&self, id: Id) -> Result<bool> {
+        if let Some(active) = self
+            .decision
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.active.as_ref())
+        {
+            return Ok(active.contains(&id));
+        }
+        // The sweep drains pending batches before creating more and opens at
+        // most MAX_BATCHES per epoch. claim_deletion caps members at
+        // MEMBERS_PER_DELETION_BATCH (1,000), so the snapshot holds at most
+        // 20,000 ids, never Deleted history. Check both bounds before retaining
+        // the transaction-local membership set.
+        const MEMBERS_PER_DELETION_BATCH: usize = 1000;
+        let rows = self.query::<PayloadRow>(
+            &format!(
+                "SELECT members AS payload FROM v3_deletion_batches WHERE state!=2 LIMIT {}",
+                super::sweep::MAX_BATCHES + 1
+            ),
+            &[],
+        )?;
+        if rows.len() > super::sweep::MAX_BATCHES as usize {
+            return Err(Refusal::SetCorrupt);
+        }
+        let mut active = BTreeSet::new();
+        for row in rows {
+            let deletion = self.decode_record::<Deletion>(&row.payload)?;
+            if deletion.members.len() > MEMBERS_PER_DELETION_BATCH {
+                return Err(Refusal::SetCorrupt);
+            }
+            if deletion.state != DeleteState::Deleted {
+                active.extend(deletion.members.into_iter().map(|m| m.object.id));
+            }
+        }
+        let found = active.contains(&id);
+        if let Some(s) = self.decision.borrow_mut().as_mut() {
+            s.active = Some(active);
+        }
+        Ok(found)
     }
     fn deletions(&self) -> Result<Vec<Deletion>> {
         self.pages(
@@ -1133,18 +1303,75 @@ impl<B: SqlBackend> SqlStore<'_, B> {
 /// touched. Production builds drop the record; the counter itself is unchanged.
 #[cfg(feature = "test-hooks")]
 mod write_trace {
-    use std::sync::Mutex;
+    use crate::rows_sql::RequestCounters;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
 
     #[derive(Clone, serde::Serialize)]
     pub struct Hit {
+        pub request: u64,
         pub table: String,
         pub kind: &'static str,
+        pub statement: String,
         pub written: u64,
     }
 
     static HITS: Mutex<Vec<Hit>> = Mutex::new(Vec::new());
+    type Reads = BTreeMap<u64, BTreeMap<String, (u64, u64)>>;
+    static READS: Mutex<Reads> = Mutex::new(BTreeMap::new());
+    static SCOPES: Mutex<(u64, BTreeMap<usize, u64>)> = Mutex::new((0, BTreeMap::new()));
 
-    pub fn note(sql: &str, written: u64) {
+    fn key(counters: &RequestCounters) -> usize {
+        Arc::as_ptr(&counters.rows_read) as usize
+    }
+    pub struct Scope(usize);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            SCOPES
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .1
+                .remove(&self.0);
+        }
+    }
+    pub fn scope(counters: &RequestCounters) -> Scope {
+        let mut state = SCOPES.lock().unwrap_or_else(|p| p.into_inner());
+        state.0 += 1;
+        let id = state.0;
+        state.1.insert(key(counters), id);
+        Scope(key(counters))
+    }
+    pub fn id(counters: &RequestCounters) -> Option<u64> {
+        SCOPES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .1
+            .get(&key(counters))
+            .copied()
+    }
+
+    pub fn reads(counters: &RequestCounters, sql: &str, rows: u64) {
+        let Some(request) = id(counters) else {
+            return;
+        };
+        let mut reads = READS.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = reads
+            .entry(request)
+            .or_default()
+            .entry(sql.to_string())
+            .or_default();
+        entry.0 += 1;
+        entry.1 += rows;
+    }
+
+    pub fn take_reads() -> Reads {
+        std::mem::take(&mut *READS.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    pub fn note(counters: &RequestCounters, sql: &str, written: u64) {
+        let Some(request) = id(counters) else {
+            return;
+        };
         if written == 0 {
             return;
         }
@@ -1182,8 +1409,10 @@ mod write_trace {
         })
         .unwrap_or_else(|| "unknown".to_string());
         HITS.lock().unwrap_or_else(|p| p.into_inner()).push(Hit {
+            request,
             table,
             kind,
+            statement: sql.to_owned(),
             written,
         });
     }
@@ -1194,25 +1423,285 @@ mod write_trace {
 
     pub fn clear() {
         HITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        READS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
 }
 
 #[cfg(feature = "test-hooks")]
-pub(crate) fn note_write(sql: &str, written: u64) {
-    write_trace::note(sql, written);
+pub(crate) use write_trace::{id as trace_id, scope as trace_scope};
+
+#[cfg(feature = "test-hooks")]
+pub(crate) fn note_write<B: SqlBackend>(rows: &SqlRows<B>, sql: &str, written: u64) {
+    write_trace::note(rows.counting().counters(), sql, written);
 }
 
 #[cfg(not(feature = "test-hooks"))]
-pub(crate) fn note_write(_sql: &str, _written: u64) {}
+pub(crate) fn note_write<B: SqlBackend>(_rows: &SqlRows<B>, _sql: &str, _written: u64) {}
 
 #[cfg(feature = "test-hooks")]
 pub(crate) fn take_writes() -> serde_json::Value {
-    serde_json::json!(write_trace::take())
+    serde_json::json!({"writes": write_trace::take(), "reads_by_statement_calls_rows": write_trace::take_reads()})
+}
+
+pub(crate) fn read_count<B: SqlBackend>(_rows: &SqlRows<B>) -> u64 {
+    #[cfg(feature = "test-hooks")]
+    return if trace_id(_rows.counting().counters()).is_some() {
+        _rows.counting().counters().metered_usage().do_sql_rows_read
+    } else {
+        0
+    };
+    #[cfg(not(feature = "test-hooks"))]
+    0
+}
+
+pub(crate) fn note_reads<B: SqlBackend>(_rows: &SqlRows<B>, _sql: &str, _before: u64) {
+    #[cfg(feature = "test-hooks")]
+    write_trace::reads(
+        _rows.counting().counters(),
+        _sql,
+        read_count(_rows).saturating_sub(_before),
+    );
 }
 
 #[cfg(feature = "test-hooks")]
 pub(crate) fn clear_writes() {
     write_trace::clear();
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::rows_sql::{CountingSql, InstanceGauge, RequestCounters};
+    use engram_core::cloud::v3::decide::{self, ClaimRequest};
+    use engram_core::envelope::ObjectType;
+    use std::sync::Arc;
+
+    #[test]
+    fn deletion_and_uncharged_snapshot_matches_memstore() {
+        let (backend, _) = crate::session_sql_state::sql_fact_row_tests::sql_rows();
+        let rows = SqlRows::new(CountingSql::new(
+            backend,
+            RequestCounters::new(Arc::new(InstanceGauge::new("snapshot-parity".into()))),
+        ));
+        let sql = SqlStore::new(&rows).unwrap();
+        let mut mem = MemStore::default();
+        let id = [42; 16];
+        let base = [
+            Effect::Registers(Registers {
+                unspent_allotment: 64,
+                quota_bytes: 1000,
+                used_bytes: 64,
+                ..Default::default()
+            }),
+            Effect::Reservation(Reservation {
+                pub_id: [1; 16],
+                device: [2; 16],
+                state: ReservationState::Open,
+                unspent: 64,
+                expires_at: 100,
+                sources: vec![],
+            }),
+        ];
+        sql.apply(&base).unwrap();
+        mem.apply(&base).unwrap();
+        for state in [
+            Some(DeleteState::Claimed),
+            Some(DeleteState::IntentWritten),
+            Some(DeleteState::Deleted),
+            None,
+        ] {
+            for uncharged in [false, true] {
+                let deletion = match state {
+                    Some(state) => Effect::Deletion(Deletion {
+                        batch_id: [3; 16],
+                        members: vec![Candidate {
+                            object: Object {
+                                id,
+                                wire_len: 64,
+                                uploaded_at: 1,
+                            },
+                            first_seen: 1,
+                            uncharged: false,
+                            abandoned: false,
+                        }],
+                        state,
+                        decremented: state == DeleteState::Deleted,
+                        deleted_at: (state == DeleteState::Deleted).then_some(2),
+                    }),
+                    None => Effect::RemoveDeletion([3; 16]),
+                };
+                let change = [
+                    deletion,
+                    if uncharged {
+                        Effect::Uncharged(id, 100)
+                    } else {
+                        Effect::RemoveUncharged(id)
+                    },
+                ];
+                sql.apply(&change).unwrap();
+                mem.apply(&change).unwrap();
+                let request = ClaimRequest {
+                    key: BatchKey {
+                        domain: Domain::Publish,
+                        owner: [1; 16],
+                        seq_key: SeqKey::BatchSeq(1),
+                    },
+                    batch_id: [4; 16],
+                    device: [2; 16],
+                    writer: None,
+                    claims: vec![PublishClaim {
+                        object_id: id,
+                        object_type: ObjectType::Slab as u8,
+                        wire_b3: [5; 32],
+                        wire_len: 64,
+                    }],
+                };
+                let expected = decide::claim_admission(&mem, request.clone(), 3);
+                let actual = sql.transaction(|| decide::claim_admission(&sql, request, 3));
+                assert_eq!(actual, expected, "state={state:?}, uncharged={uncharged}");
+                if matches!(
+                    state,
+                    Some(DeleteState::Claimed | DeleteState::IntentWritten)
+                ) {
+                    assert_eq!(actual, Err(Refusal::ObjectBeingDeleted));
+                } else if uncharged {
+                    assert_eq!(actual, Err(Refusal::ObjectExists));
+                } else {
+                    assert!(actual.is_ok());
+                }
+            }
+        }
+        sql.transaction(|| {
+            assert!(!sql.active_deletion(id)?);
+            sql.apply(&[Effect::Deletion(Deletion {
+                batch_id: [3; 16],
+                members: vec![Candidate {
+                    object: Object {
+                        id,
+                        wire_len: 64,
+                        uploaded_at: 1,
+                    },
+                    first_seen: 1,
+                    uncharged: false,
+                    abandoned: false,
+                }],
+                state: DeleteState::Claimed,
+                decremented: false,
+                deleted_at: None,
+            })])?;
+            assert!(sql.active_deletion(id)?);
+            sql.apply(&[Effect::RemoveDeletion([3; 16])])?;
+            assert!(!sql.active_deletion(id)?);
+            sql.apply(&[Effect::Uncharged(id, 100)])?;
+            assert!(sql.uncharged(id)?);
+            sql.apply(&[Effect::RemoveUncharged(id)])?;
+            assert!(!sql.uncharged(id)?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn claim_batch_snapshot_matches_memstore_and_refreshes() {
+        let (backend, _) = crate::session_sql_state::sql_fact_row_tests::sql_rows();
+        let rows = SqlRows::new(CountingSql::new(
+            backend,
+            RequestCounters::new(Arc::new(InstanceGauge::new("batch-snapshot-parity".into()))),
+        ));
+        let sql = SqlStore::new(&rows).unwrap();
+        let mut mem = MemStore::default();
+        let key = BatchKey {
+            domain: Domain::Publish,
+            owner: [1; 16],
+            seq_key: SeqKey::BatchSeq(1),
+        };
+        for state in [
+            BatchState::Open,
+            BatchState::Committed,
+            BatchState::Resolving,
+            BatchState::Resolved,
+        ] {
+            let batch = Batch {
+                key,
+                batch_id: [3; 16],
+                device: [2; 16],
+                expires_at: 100,
+                claims: vec![PublishClaim {
+                    object_id: [4; 16],
+                    object_type: ObjectType::Slab as u8,
+                    wire_len: 64,
+                    wire_b3: [5; 32],
+                }],
+                settlements: vec![Settlement::Pending],
+                state,
+                named_seq: 0,
+            };
+            let effect = [Effect::Batches {
+                put: vec![batch],
+                remove: vec![],
+                open: if matches!(state, BatchState::Open | BatchState::Resolving) {
+                    BTreeSet::from([key])
+                } else {
+                    BTreeSet::new()
+                },
+            }];
+            sql.apply(&effect).unwrap();
+            mem.apply(&effect).unwrap();
+            sql.transaction(|| {
+                let first = sql.batch_snapshot(key)?.unwrap();
+                assert_eq!(Some(first.clone()), mem.batch_snapshot(key)?);
+                assert!(
+                    Arc::ptr_eq(&first, &sql.batch_snapshot(key)?.unwrap()),
+                    "one immutable batch per decision"
+                );
+                Ok(())
+            })
+            .unwrap();
+        }
+        sql.transaction(|| {
+            assert!(sql.batch_snapshot(key)?.is_some());
+            sql.apply(&[Effect::Batches {
+                put: vec![],
+                remove: vec![key],
+                open: BTreeSet::new(),
+            }])?;
+            assert!(
+                sql.batch_snapshot(key)?.is_none(),
+                "writes invalidate the decision snapshot"
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn uncharged_membership_uses_bounded_keyed_pages() {
+        let (backend, _) = crate::session_sql_state::sql_fact_row_tests::sql_rows();
+        let rows = SqlRows::new(CountingSql::new(
+            backend,
+            RequestCounters::new(Arc::new(InstanceGauge::new("uncharged-pages".into()))),
+        ));
+        let sql = SqlStore::new(&rows).unwrap();
+        let id = |n: u32| {
+            let mut id = [0; 16];
+            id[12..].copy_from_slice(&n.to_be_bytes());
+            id
+        };
+        sql.apply(
+            &(0..25_000)
+                .map(|n| Effect::Uncharged(id(n * 2), 100))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        sql.transaction(|| {
+            for n in [0, 16_382, 16_384, 32_768, 49_998] {
+                assert!(sql.uncharged(id(n))?);
+                assert!(!sql.uncharged(id(n + 1))?);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 }
 
 #[cfg(feature = "test-hooks")]

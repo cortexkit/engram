@@ -31,8 +31,10 @@ fn number(n: u64) -> rows_sql::R<SqlParam> {
     Ok(SqlParam::Integer(i64::try_from(n).map_err(storage)?))
 }
 fn exec<B: SqlBackend>(rows: &SqlRows<B>, sql: &str, params: &[SqlParam]) -> rows_sql::R<()> {
+    let before = super::store::read_count(rows);
     let written = rows.counting().exec_direct(sql, params).map_err(storage)?;
-    super::store::note_write(sql, written);
+    super::store::note_write(rows, sql, written);
+    super::store::note_reads(rows, sql, before);
     Ok(())
 }
 

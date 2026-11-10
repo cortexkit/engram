@@ -91,6 +91,7 @@ enum Command {
     CrashAfter { point: CrashPoint },
     RunAlarm { task: AlarmTask },
     RunSweepPhase { phase: SweepPhase },
+    ManualAlarms { paused: bool },
     StoreConformance,
     RetentionFixture { data: serde_json::Value },
     SweepFixture { data: serde_json::Value },
@@ -123,6 +124,7 @@ pub(crate) async fn dispatch<B: SqlBackend + 'static>(
                 Command::RunSweepPhase { phase } => {
                     return super::sweep::run_phase(phase, rows, account, rows.request_time()).await
                 }
+                Command::ManualAlarms { paused } => account.pause_test_alarms(paused).await?,
                 Command::StoreConformance => return super::store::conformance_response(rows),
                 Command::RetentionFixture { data } => {
                     return super::retention::fixture(rows, account, &req.path(), data).await

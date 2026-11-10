@@ -228,6 +228,11 @@ pub trait Store {
     fn reservation(&self, id: Id) -> Result<Option<Reservation>>;
     fn open_batches(&self) -> Result<BTreeSet<BatchKey>>;
     fn batch(&self, key: BatchKey) -> Result<Option<Batch>>;
+    /// Shared immutable batch facts let one decision validate many receipts
+    /// without repeatedly loading or copying the same claim list.
+    fn batch_snapshot(&self, key: BatchKey) -> Result<Option<std::sync::Arc<Batch>>> {
+        self.batch(key).map(|batch| batch.map(std::sync::Arc::new))
+    }
     fn owner_batches(&self, domain: Domain, owner: Id) -> Result<Vec<Batch>>;
     fn event_batches(&self) -> Result<Vec<Batch>>;
     fn generation(&self, key: GenerationKey) -> Result<Option<Generation>>;
@@ -241,6 +246,11 @@ pub trait Store {
     fn pin_events(&self) -> Result<Vec<PinEvent>>;
     fn uncharged(&self, id: Id) -> Result<bool>;
     fn deletions(&self) -> Result<Vec<Deletion>>;
+    fn active_deletion(&self, id: Id) -> Result<bool> {
+        Ok(self.deletions()?.iter().any(|d| {
+            d.state != DeleteState::Deleted && d.members.iter().any(|m| m.object.id == id)
+        }))
+    }
     fn candidates(&self) -> Result<Vec<Candidate>>;
     fn scan_candidates(&self) -> Result<Vec<Candidate>>;
     fn mark(&self) -> Result<Option<Mark>>;

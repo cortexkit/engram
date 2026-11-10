@@ -379,6 +379,13 @@ impl EngramAccountDo {
                 (Date::now().as_millis() / hour + 1) * hour + rows_sql::usage_rows::DRAIN_SLACK_MS
             }))
             .min();
+        // Keep the scheduler's SQL work in cost measurements; only its runtime
+        // wake is suppressed so a test can fire the same task explicitly.
+        #[cfg(feature = "test-hooks")]
+        if self.test_alarms_paused().await? {
+            crate::do_rows::storage(&self.state).delete_alarm().await?;
+            return Ok(());
+        }
         if let Some(deadline) = deadline {
             crate::do_rows::storage(&self.state)
                 .set_alarm(deadline.saturating_sub(Date::now().as_millis()).max(1) as i64)
@@ -498,6 +505,10 @@ impl DurableObject for EngramAccountDo {
     }
 
     async fn alarm(&self) -> Result<Response> {
+        #[cfg(feature = "test-hooks")]
+        if self.test_alarms_paused().await? {
+            return Response::ok("alarm paused by test control");
+        }
         match crate::do_rows::invocation("account", "alarm", "idle", self.alarm_inner()).await {
             Ok(response) => Ok(response),
             Err(error) => {
@@ -608,6 +619,9 @@ impl EngramAccountDo {
             // Public challenges and rejected signatures are server overhead,
             // not billable account activity and must not create SQL work.
             let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
+            #[cfg(feature = "test-hooks")]
+            let _trace = crate::test_hooks_enabled(&self.env)
+                .then(|| crate::v3::store::trace_scope(&counters));
             #[cfg(target_arch = "wasm32")]
             let backend = Arc::new(self.worker_sql.clone());
             #[cfg(not(target_arch = "wasm32"))]
@@ -702,6 +716,9 @@ impl EngramAccountDo {
             };
         }
         let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
+        #[cfg(feature = "test-hooks")]
+        let _trace =
+            crate::test_hooks_enabled(&self.env).then(|| crate::v3::store::trace_scope(&counters));
         #[cfg(target_arch = "wasm32")]
         let backend = Arc::new(self.worker_sql.clone());
         #[cfg(not(target_arch = "wasm32"))]
@@ -1449,6 +1466,9 @@ impl EngramAccountDo {
         #[cfg(not(target_arch = "wasm32"))]
         let backend = Arc::new(rows_sql::MockSqlBackend::new());
         let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
+        #[cfg(feature = "test-hooks")]
+        let _trace =
+            crate::test_hooks_enabled(&self.env).then(|| crate::v3::store::trace_scope(&counters));
         let mut rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters))
             .with_product_meters(self.product_meters, false)
             .with_request_time(now)
@@ -2264,6 +2284,32 @@ fn attach_publish_timing(
 }
 
 impl EngramAccountDo {
+    #[cfg(feature = "test-hooks")]
+    async fn test_alarms_paused(&self) -> Result<bool> {
+        if !crate::test_hooks_enabled(&self.env) {
+            return Ok(false);
+        }
+        Ok(crate::do_rows::storage(&self.state)
+            .get::<bool>("test_v3_manual_alarms")
+            .await?
+            .unwrap_or(false))
+    }
+
+    /// Persist only the test control so an eviction during a large fixture
+    /// cannot silently resume alarms and consume the work being measured.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn pause_test_alarms(&self, paused: bool) -> Result<()> {
+        if crate::test_hooks_enabled(&self.env) {
+            crate::do_rows::storage(&self.state)
+                .put("test_v3_manual_alarms", paused)
+                .await?;
+            if paused {
+                crate::do_rows::storage(&self.state).delete_alarm().await?;
+            }
+        }
+        Ok(())
+    }
+
     fn attach_test_counters(
         &self,
         mut response: Response,
@@ -2286,6 +2332,19 @@ impl EngramAccountDo {
                 &snapshot.residual_live_rows.to_string(),
             )?;
             headers.set(rows_sql::HEADER_INSTANCE_NONCE, &snapshot.instance_nonce)?;
+            #[cfg(feature = "test-hooks")]
+            if let Some(id) = crate::v3::store::trace_id(counters) {
+                headers.set("x-engram-v3-trace-id", &id.to_string())?;
+            }
+            #[cfg(all(feature = "test-hooks", target_arch = "wasm32"))]
+            {
+                let memory = worker::wasm_bindgen::memory();
+                let buffer = worker::js_sys::Reflect::get(&memory, &"buffer".into())?;
+                let bytes = worker::js_sys::Reflect::get(&buffer, &"byteLength".into())?
+                    .as_f64()
+                    .ok_or_else(|| Error::RustError("WASM memory size unavailable".into()))?;
+                headers.set("x-engram-wasm-memory-bytes", &format!("{bytes:.0}"))?;
+            }
         }
         Ok(response)
     }

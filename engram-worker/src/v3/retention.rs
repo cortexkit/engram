@@ -31,11 +31,13 @@ fn blob(value: impl AsRef<[u8]>) -> SqlParam {
     SqlParam::Blob(value.as_ref().to_vec())
 }
 fn exec<B: SqlBackend>(rows: &SqlRows<B>, sql: &str, args: &[SqlParam]) -> R<()> {
+    let before = super::store::read_count(rows);
     let written = rows
         .counting()
         .exec_direct(sql, args)
         .map_err(RowsError::Storage)?;
-    super::store::note_write(sql, written);
+    super::store::note_write(rows, sql, written);
+    super::store::note_reads(rows, sql, before);
     Ok(())
 }
 fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(
@@ -43,10 +45,14 @@ fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(
     sql: &str,
     args: &[SqlParam],
 ) -> R<Vec<T>> {
-    rows.counting()
+    let before = super::store::read_count(rows);
+    let result = rows
+        .counting()
         .query_typed::<T>(sql, args)
         .map(|v| v.into_iter().map(|v| v.into_inner()).collect())
-        .map_err(RowsError::Storage)
+        .map_err(RowsError::Storage);
+    super::store::note_reads(rows, sql, before);
+    result
 }
 fn corrupt() -> RowsError {
     RowsError::Storage("set_corrupt".into())

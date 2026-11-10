@@ -50,7 +50,7 @@ fn exec<B: SqlBackend>(rows: &SqlRows<B>, sql: &str, params: &[SqlParam]) -> Dec
         .counting()
         .exec_direct(sql, params)
         .map_err(storage_error)?;
-    super::store::note_write(sql, written);
+    super::store::note_write(rows, sql, written);
     Ok(())
 }
 fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(
