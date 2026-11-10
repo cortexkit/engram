@@ -6915,9 +6915,13 @@ fn chunked_session_requests_are_bounded_at_the_edge(
             "expected HTTP 413 before finishing the chunked body, got {status_line:?} after {bytes_written}/{total_body_bytes} payload bytes; upload: {upload:?}"
         ));
     }
-    if bytes_written >= total_body_bytes {
-        return Err("edge refusal arrived only after writing the whole body".into());
+    if bytes_written != PREFIX_BYTES && upload.is_ok() {
+        return Err(format!(
+            "chunked upload stopped at {bytes_written}/{PREFIX_BYTES} payload bytes without an error"
+        ));
     }
+    // Receiving a refusal with the 64 KiB tail and terminating chunk still
+    // withheld proves the edge did not wait for the complete request body.
     eprintln!(
         "chunked refusal: {status_line:?}, payload bytes written {bytes_written}/{total_body_bytes}; upload: {upload:?}"
     );
