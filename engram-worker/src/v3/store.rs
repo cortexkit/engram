@@ -121,6 +121,7 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
     }
 
     fn decode_record<T: Binary>(&self, bytes: &[u8]) -> Result<T> {
+        let bytes = super::retention::record_payload(bytes)?;
         let mut input = bytes;
         match u8::read(&mut input)? {
             0 => decode(input),
@@ -634,7 +635,9 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
         self.one(
             "SELECT payload FROM v3_generations WHERE device=? AND rank=?",
             &[blob(key.device), number(key.rank)?],
-        )
+        )?
+        .map(|g| super::retention::overlay_generation(self.rows, g))
+        .transpose()
     }
     fn generations(&self) -> Result<Vec<Generation>> {
         self.pages(
@@ -642,7 +645,10 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
             &[("device", KeyColumn::BlobA), ("rank", KeyColumn::Number)],
             "1",
             &[],
-        )
+        )?
+        .into_iter()
+        .map(|g| super::retention::overlay_generation(self.rows, g))
+        .collect()
     }
     fn head(&self, device: Id) -> Result<Option<Id>> {
         #[derive(Deserialize)]
@@ -795,6 +801,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
 
     pub fn apply(&self, effects: &[Effect]) -> Result<()> {
         self.transaction(|| {
+            super::retention::generation_effect_floors(self.rows,effects)?;
             let mut candidates:Option<BTreeMap<Id,Candidate>>=None;
             let mut scan:Option<BTreeMap<Id,Candidate>>=None;
             let mut uncharged:Option<BTreeSet<Id>>=None;
@@ -846,6 +853,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
     }
 
     fn drop_record(&self, payload: &[u8]) -> Result<()> {
+        let payload = super::retention::record_payload(payload)?;
         let mut input = payload;
         if u8::read(&mut input)? == 1 {
             let key = OwnerKey {
@@ -916,7 +924,19 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             }
             Effect::Generation(g)=>{
                 let mut key=OwnerKey::generation(g.key.device,g.key.rank,0);key.kind|=128;
-                let payload=self.encode_record(key,g,true)?;
+                let previous=self.generation(g.key)?;
+                if previous.as_ref()==Some(g) {return Ok(());}
+                // The payload encodes the immutable snapshot; mutable state
+                // and floors are read from keyed SQL rows.
+                let mut immutable=g.clone();immutable.floors.clear();immutable.state=GenerationState::Retained;
+                let same_snapshot=previous.is_some_and(|mut old| {old.floors.clear();old.state=GenerationState::Retained;old==immutable});
+                let payload=if same_snapshot {
+                    #[derive(Deserialize)] struct Payload {#[serde(with="serde_bytes")] payload:Vec<u8>}
+                    self.query::<Payload>("SELECT payload FROM v3_generations WHERE device=? AND rank=?",&[blob(g.key.device),number(g.key.rank)?])?.pop().ok_or(Refusal::SetCorrupt)?.payload
+                } else {
+                    let payload=self.encode_record(key,&immutable,true)?;
+                    super::retention::preserve_generation_metadata(self.rows,g.key,payload)?
+                };
                 let (state,at)=match g.state{GenerationState::Retained=>(0,SqlParam::Null),GenerationState::Quarantined(at)=>(1,number(at)?),GenerationState::Retired=>(2,SqlParam::Null),GenerationState::Removing=>(3,SqlParam::Null)};
                 self.exec("INSERT INTO v3_generations(device,rank,manifest_id,state,quarantined_at,object_count,payload) VALUES(?,?,?,?,?,?,?) ON CONFLICT(device,rank) DO UPDATE SET manifest_id=excluded.manifest_id,state=excluded.state,quarantined_at=excluded.quarantined_at,object_count=excluded.object_count,payload=excluded.payload",&[blob(g.key.device),number(g.key.rank)?,blob(g.manifest),SqlParam::Integer(state),at,number(g.full.len() as u64)?,blob(payload)])
             }
