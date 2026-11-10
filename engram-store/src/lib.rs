@@ -1279,6 +1279,22 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 56,
+        statements: r#"
+        CREATE TABLE publication_sources (
+            pub_id BLOB PRIMARY KEY CHECK(length(pub_id)=16),
+            sources_json BLOB NOT NULL,
+            reserved INTEGER NOT NULL DEFAULT 0 CHECK(reserved IN (0,1))
+        ) STRICT;
+        CREATE TABLE publication_upload_receipts (
+            pub_id BLOB NOT NULL CHECK(length(pub_id)=16),
+            object_id BLOB NOT NULL CHECK(length(object_id)=16),
+            receipt BLOB NOT NULL CHECK(length(receipt)=16),
+            PRIMARY KEY(pub_id, object_id)
+        ) STRICT;
+        "#,
+    },
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.
@@ -2593,7 +2609,12 @@ fn clear_publication_rows(
     conn: &rusqlite::Connection,
     device_seq: u64,
 ) -> Result<(), rusqlite::Error> {
-    for table in ["publication_claim_batches", "publication_reservations"] {
+    for table in [
+        "publication_claim_batches",
+        "publication_reservations",
+        "publication_sources",
+        "publication_upload_receipts",
+    ] {
         conn.execute(&format!("DELETE FROM {table} WHERE pub_id IN (SELECT pub_id FROM generations WHERE device_seq = ?1 UNION SELECT pub_id FROM publication_attempts WHERE generation_seq = ?1)"), params![sql_u64(device_seq)?])?;
     }
     // Test hook: exit without unwinding between deleting a retired
@@ -5408,14 +5429,17 @@ impl EngramStore {
             if changed == 0 && stored.0 != next_pub_id.to_vec() {
                 return Err(store_conflict("publication attempt identity changed"));
             }
-            conn.execute(
-                "DELETE FROM publication_claim_batches WHERE pub_id=?1",
-                params![expected_pub_id],
-            )?;
-            conn.execute(
-                "DELETE FROM publication_reservations WHERE pub_id=?1",
-                params![expected_pub_id],
-            )?;
+            for table in [
+                "publication_claim_batches",
+                "publication_reservations",
+                "publication_sources",
+                "publication_upload_receipts",
+            ] {
+                conn.execute(
+                    &format!("DELETE FROM {table} WHERE pub_id=?1"),
+                    params![expected_pub_id],
+                )?;
+            }
             Ok(PublicationAttemptRow {
                 generation_seq,
                 pub_id: fixed_bytes(stored.0, "publication attempt id")?,
@@ -5453,6 +5477,116 @@ impl EngramStore {
                 rows
             })
             .map_err(Into::into)
+    }
+
+    /// Reserve sources are immutable so a resumed publish proves reuse against
+    /// exactly the generations the server admitted on the first attempt.
+    pub fn put_publication_sources(
+        &self,
+        pub_id: [u8; 16],
+        sources: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO publication_sources(pub_id,sources_json) VALUES(?1,?2)",
+                params![pub_id, sources],
+            )?;
+            let stored: Vec<u8> = conn.query_row(
+                "SELECT sources_json FROM publication_sources WHERE pub_id=?1",
+                params![pub_id],
+                |r| r.get(0),
+            )?;
+            if stored != sources {
+                return Err(store_conflict("publication sources are immutable"));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn publication_sources(
+        &self,
+        pub_id: [u8; 16],
+    ) -> Result<Option<Vec<u8>>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT sources_json FROM publication_sources WHERE pub_id=?1",
+                params![pub_id],
+                |r| r.get(0),
+            )
+            .optional()
+        })?)
+    }
+
+    /// A confirmed reservation must not be replayed after claims spend its
+    /// allotment. This marker is written before sending the first claim.
+    pub fn mark_publication_reserved(&self, pub_id: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            if conn.execute(
+                "UPDATE publication_sources SET reserved=1 WHERE pub_id=?1",
+                params![pub_id],
+            )? != 1
+            {
+                return Err(store_conflict("publication sources missing"));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn publication_reserved(&self, pub_id: [u8; 16]) -> Result<bool, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT reserved FROM publication_sources WHERE pub_id=?1",
+                params![pub_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map(|v| v.unwrap_or(false))
+        })?)
+    }
+
+    /// Only a confirmed edge reply supplies an upload receipt. Keeping it per
+    /// object avoids repeating the successful prefix of an interrupted batch.
+    pub fn put_publication_upload_receipt(
+        &self,
+        pub_id: [u8; 16],
+        object_id: [u8; 16],
+        receipt: [u8; 16],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO publication_upload_receipts VALUES(?1,?2,?3)",
+                params![pub_id, object_id, receipt],
+            )?;
+            let stored: Vec<u8> = conn.query_row(
+                "SELECT receipt FROM publication_upload_receipts WHERE pub_id=?1 AND object_id=?2",
+                params![pub_id, object_id],
+                |r| r.get(0),
+            )?;
+            if stored != receipt {
+                return Err(store_conflict("publication upload receipt is immutable"));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn publication_upload_receipts(
+        &self,
+        pub_id: [u8; 16],
+    ) -> Result<BTreeMap<[u8; 16], [u8; 16]>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT object_id,receipt FROM publication_upload_receipts WHERE pub_id=?1",
+            )?;
+            let rows = stmt
+                .query_map(params![pub_id], |r| {
+                    Ok((
+                        fixed_bytes(r.get(0)?, "upload object id")?,
+                        fixed_bytes(r.get(1)?, "upload receipt")?,
+                    ))
+                })?
+                .collect();
+            rows
+        })?)
     }
 
     pub fn put_publication_reservation(
@@ -6599,6 +6733,8 @@ impl EngramStore {
     pub fn mark_cloud_purged(&self) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.execute("INSERT INTO cloud_state(id,purged) VALUES(1,1) ON CONFLICT(id) DO UPDATE SET purged=1", [])?;
+            conn.execute("DELETE FROM publication_upload_receipts", [])?;
+            conn.execute("DELETE FROM publication_sources", [])?;
             Ok(())
         })?;
         Ok(())
@@ -11544,6 +11680,75 @@ mod tests {
         let mut conflicting = batch;
         conflicting.reply_json = br#"{"ok":"different"}"#.to_vec();
         assert!(store.put_publication_claim_batch(&conflicting).is_err());
+    }
+
+    #[test]
+    fn v3_publication_receipts_and_sources_are_durable_immutable_and_scoped() {
+        let (dir, s) = store();
+        for id in [1, 2] {
+            s.put_publication_sources([id; 16], b"[]").unwrap();
+            s.mark_publication_reserved([id; 16]).unwrap();
+            s.mark_publication_reserved([id; 16]).unwrap();
+            s.put_publication_upload_receipt([id; 16], [3; 16], [4; 16])
+                .unwrap();
+            s.put_publication_upload_receipt([id; 16], [3; 16], [4; 16])
+                .unwrap();
+        }
+        assert!(s
+            .put_publication_upload_receipt([1; 16], [3; 16], [5; 16])
+            .is_err());
+        assert!(s.put_publication_sources([1; 16], b"[1]").is_err());
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert!(s.publication_reserved([1; 16]).unwrap());
+        assert_eq!(
+            s.publication_upload_receipts([1; 16]).unwrap(),
+            BTreeMap::from([([3; 16], [4; 16])])
+        );
+        assert_eq!(
+            s.publication_sources([2; 16]).unwrap(),
+            Some(b"[]".to_vec())
+        );
+    }
+
+    #[test]
+    fn v3_publication_receipts_follow_rotation_retirement_unenroll_and_purge() {
+        for cleanup in ["rotate", "retire", "unenroll", "purge"] {
+            let (_dir, s) = store();
+            let seq = seed_generation(&s, 1);
+            seed_publication(&s, seq, 2);
+            for id in [1, 2] {
+                s.put_publication_sources([id; 16], b"[]").unwrap();
+                s.put_publication_upload_receipt([id; 16], [3; 16], [4; 16])
+                    .unwrap();
+            }
+            match cleanup {
+                "rotate" => {
+                    s.rotate_publication_attempt(seq, [2; 16], [5; 16]).unwrap();
+                }
+                "retire" => s.delete_generation(seq, "test").unwrap(),
+                "unenroll" => s.clear_for_unenroll().unwrap(),
+                _ => s.mark_cloud_purged().unwrap(),
+            }
+            assert!(
+                s.publication_sources([2; 16]).unwrap().is_none(),
+                "{cleanup}"
+            );
+            assert!(
+                s.publication_upload_receipts([2; 16]).unwrap().is_empty(),
+                "{cleanup}"
+            );
+            if cleanup != "rotate" {
+                assert!(
+                    s.publication_sources([1; 16]).unwrap().is_none(),
+                    "{cleanup}"
+                );
+                assert!(
+                    s.publication_upload_receipts([1; 16]).unwrap().is_empty(),
+                    "{cleanup}"
+                );
+            }
+        }
     }
 
     #[test]

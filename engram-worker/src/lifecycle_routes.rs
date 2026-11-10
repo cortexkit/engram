@@ -40,6 +40,36 @@ enum LifecycleRequest {
     SignedAct { record: Vec<u8> },
 }
 
+/// Keep legacy retention/claim fixtures on the old object ledger rather than
+/// marking them ready for generation sets. The deploy build never reads this
+/// flag; test builds also require the `TEST_ROW_COUNTERS` runtime binding.
+#[cfg(feature = "test-hooks")]
+fn old_plan_genesis_requested(body: &serde_json::Value, hooks_enabled: bool) -> bool {
+    hooks_enabled
+        && body["operation"] == "genesis_create"
+        && body["test_old_plan"].as_bool() == Some(true)
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+#[test]
+fn old_plan_genesis_requires_an_explicit_flag_and_runtime_test_gate() {
+    let body = serde_json::json!({"operation":"genesis_create", "test_old_plan":true});
+    assert!(old_plan_genesis_requested(&body, true));
+    assert!(!old_plan_genesis_requested(&body, false));
+    assert!(!old_plan_genesis_requested(
+        &serde_json::json!({"operation":"genesis_create"}),
+        true
+    ));
+    assert!(!old_plan_genesis_requested(
+        &serde_json::json!({"operation":"genesis_create", "test_old_plan":"true"}),
+        true
+    ));
+    assert!(!old_plan_genesis_requested(
+        &serde_json::json!({"operation":"quota_set", "test_old_plan":true}),
+        true
+    ));
+}
+
 /// Operations that used to run on the account JWT alone and now need a signed
 /// record. Named so a caller still sending them gets a refusal that says what
 /// is missing rather than a parse error.
@@ -102,6 +132,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     {
         return Some(typed_error(403, RECORD_REQUIRED));
     }
+    #[cfg(feature = "test-hooks")]
+    let initialize_v3 =
+        !old_plan_genesis_requested(&body, crate::test_hooks_enabled(&account_do.env));
+    #[cfg(not(feature = "test-hooks"))]
+    let initialize_v3 = true;
     let request = match serde_json::from_value::<LifecycleRequest>(body) {
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_lifecycle_request")),
@@ -169,7 +204,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Err(error) => return Some(refusal(error)),
     };
     let applied = match bindings {
-        Some(bindings) => apply_control_append(rows, account_do, effects, bindings).await,
+        Some(bindings) => apply_genesis(rows, account_do, effects, bindings, initialize_v3).await,
         None => apply_effects(rows, account_do, effects).await,
     };
     Some(match applied {
@@ -177,6 +212,32 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Err(RowsError::Conflict(code)) => typed_error(409, &code),
         Err(error) => crate::internal_error("lifecycle", &error),
     })
+}
+
+/// Set readiness when a new account is initialized, separately from ordinary
+/// register updates so a stale legacy register value can never clear it.
+async fn apply_genesis<B: rows_sql::SqlBackend + 'static>(
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+    effects: Vec<rows_sql::Effect>,
+    bindings: Vec<rows_sql::RosterKeyBinding>,
+    initialize_v3: bool,
+) -> std::result::Result<(), RowsError> {
+    account_do
+        .in_ownership_transaction(rows, move |write_rows| {
+            write_rows.apply(&effects)?;
+            write_rows.replace_roster_bindings(&bindings)?;
+            if initialize_v3 {
+                crate::v3::store::SqlStore::new(write_rows)
+                    .map_err(|e| RowsError::Storage(e.code().into()))?;
+                write_rows
+                    .counting()
+                    .exec_direct("UPDATE v2_registers SET v3_ready=1 WHERE id=1", &[])
+                    .map_err(RowsError::Storage)?;
+            }
+            Ok(())
+        })
+        .await
 }
 
 /// Render a refusal as `{"code": ...}`: 403 when the credential or signer is

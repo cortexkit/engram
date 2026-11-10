@@ -25,6 +25,77 @@ use crate::staging::Journal;
 
 pub const CTX_INTENT: &str = "engram/v1/intent";
 
+/// Register projection shared with the account-state reply. Counters remain
+/// decimal strings on the wire so clients never round a quota value.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct V3ReclamationRegisters {
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub used_bytes: u64,
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub unspent_allotment: u64,
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub claimed_bytes: u64,
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub claimed_objects: u64,
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub pending_claim_bytes: u64,
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub pending_claim_objects: u64,
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub abandoned_kept_bytes: u64,
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub abandoned_kept_objects: u64,
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub deleting_bytes: u64,
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub deleting_objects: u64,
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub live_bytes: u64,
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub live_objects: u64,
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub stream_bytes: u64,
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub wrapper_bytes: u64,
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub uploaded_bytes: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum V3SweepPhase {
+    Idle,
+    Mark,
+    Scan,
+    Delete,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct V3SweepStatus {
+    pub phase: V3SweepPhase,
+    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
+    pub epoch: u64,
+    #[serde(deserialize_with = "optional_decimal")]
+    pub last_completed_at_ms: Option<String>,
+}
+
+fn optional_decimal<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    use serde::Deserialize;
+    let text = Option::<String>::deserialize(d)?;
+    if let Some(text) = &text {
+        if text.parse::<u64>().ok().map(|n| n.to_string()).as_ref() != Some(text) {
+            return Err(serde::de::Error::custom("noncanonical decimal"));
+        }
+    }
+    Ok(text)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct V3ReclamationStatus {
+    pub registers: V3ReclamationRegisters,
+    pub sweep: V3SweepStatus,
+}
+
 /// The dedup split of a journal (§5.3): which staged payload objects upload
 /// and which become pins on already-remote objects.
 pub struct DedupSplit {

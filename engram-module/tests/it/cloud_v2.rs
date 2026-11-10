@@ -133,7 +133,7 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     let Some(wrangler) = required_runtime() else {
         return;
     };
-    let mut worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
     let account_id = [0xC2; 16];
     let mut worker_client = worker
         .client_for_account(account_id)
@@ -320,41 +320,15 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     .await;
     assert_eq!(interrupted["code"], "publish_cloud_publish_failed", "{interrupted}");
 
-    let interrupted_message = interrupted["message"].as_str().unwrap();
-    let pub_id: [u8; 16] = fixed_hex(
-        interrupted_message
-            .split("pub_id=")
-            .nth(1)
-            .and_then(|suffix| suffix.split_ascii_whitespace().next())
-            .expect("test interruption names its publication id"),
-    );
-    let uploaded_id: [u8; 16] = fixed_hex(
-        interrupted_message
-            .split("object_id=")
-            .nth(1)
-            .and_then(|suffix| suffix.split(|character: char| !character.is_ascii_hexdigit()).next())
-            .expect("test interruption names its uploaded object id"),
-    );
-    let uploaded_wire = std::fs::read(
-        daemon
-            .temp_dir
-            .join("data/cortexkit/engram/staging")
-            .join(hex(&pub_id))
-            .join(hex(&uploaded_id)),
-    )
-    .unwrap();
-    let r2_key = format!("{}/{}", hex(&account_id), hex(&uploaded_id));
-    tokio::task::block_in_place(|| {
-        worker
-            .land_claimed_bytes_and_expire_reservation(
-                account_id,
-                &r2_key,
-                &uploaded_wire,
-                pub_id,
-                0,
-            )
-            .unwrap()
-    });
+    // A v3 PUT stores a durable receipt, so use that receipt as evidence rather
+    // than parsing debug error text or fabricating older storage records. The
+    // next call expires the stored client deadline.
+    let local = rusqlite::Connection::open(daemon.temp_dir.join("data/cortexkit/engram/store.db")).unwrap();
+    let (pub_id,uploaded_id): (Vec<u8>,Vec<u8>) = local.query_row(
+        "SELECT r.pub_id,r.object_id FROM publication_upload_receipts r JOIN generations g ON g.pub_id=r.pub_id WHERE g.device_seq=3",[],|r| Ok((r.get(0)?,r.get(1)?))
+    ).expect("interruption follows a persisted v3 upload receipt");
+    assert!(daemon.temp_dir.join("data/cortexkit/engram/staging").join(hex(&pub_id)).join(hex(&uploaded_id)).is_file());
+    drop(local);
 
     let mut recovery_params = serde_json::json!({
         "workerUrl": worker_url,
@@ -957,36 +931,17 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
             "gen 3 reused map tip must have staged_locally == false"
         );
 
-        // Collect what gen 3 declared on the wire in head_cas_page and claim_batch
+        // Reused map-chain members still travel in the committed binary set,
+        // but neither receive a new claim nor a PUT under the v3 source rule.
         let mut gen3_declared_object_counts: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
-        for request in &gen3_requests {
-            if let Some(body) = request.json_body.as_ref() {
-                if body["op"] == "head_cas_page" {
-                    if let Some(records) = body["records"].as_array() {
-                        for record in records {
-                            if record["kind"] == "object" {
-                                let id = object_id_hex(&record["row"]["object_id"]);
-                                *gen3_declared_object_counts.entry(id).or_insert(0) += 1;
-                            }
-                        }
-                    }
-                }
-            }
+        for id in forwarded_declaration(&gen3_requests).entries.iter().flat_map(|entry|&entry.members) {
+            *gen3_declared_object_counts.entry(hex(id)).or_insert(0)+=1;
         }
         let mut gen3_claim_counts: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
-        for request in &gen3_requests {
-            if let Some(body) = request.json_body.as_ref() {
-                if body["op"] == "claim_batch" {
-                    if let Some(claims) = body["claims"].as_array() {
-                        for claim in claims {
-                            let id = object_id_hex(&claim["object_id"]);
-                            *gen3_claim_counts.entry(id).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
+        for (_,ids) in forwarded_claim_batches(&gen3_requests) {
+            for id in ids {*gen3_claim_counts.entry(id).or_insert(0)+=1;}
         }
 
         // Assert gen 3's closure contains every PageDb map object of gen 2's published chain,
@@ -998,10 +953,11 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
                 "gen 3 declaration must contain gen 2 chain map object {map_obj} exactly once, declared: {gen3_declared_object_counts:?}"
             );
             assert_eq!(
-                gen3_claim_counts.get(map_obj).copied(),
-                Some(1),
-                "gen 3 claims must contain gen 2 chain map object {map_obj} exactly once, claims: {gen3_claim_counts:?}"
+                gen3_claim_counts.get(map_obj).copied().unwrap_or(0),
+                0,
+                "gen 3 must not claim a reused chain map object {map_obj}: {gen3_claim_counts:?}"
             );
+            assert!(!forwarded_put_ids(&gen3_requests).contains(map_obj),"unchanged map {map_obj} must receive no PUT");
         }
 
         // Query backup.status and verify entry newObjects == 0 for the unchanged PageDb entry
@@ -1109,34 +1065,87 @@ fn only_staged_journal(
     .unwrap()
 }
 
-/// Object id (hex) -> stored state code (1 Live, 4 Deleted), plus the number
-/// of generation rows, read from the account's Durable Object.
-fn reclamation_rows(
-    worker: &mut WorkerHarness,
-    account_id: [u8; 16],
-) -> (std::collections::BTreeMap<String, String>, u64) {
-    let objects = worker
-        .account_rows(
-            account_id,
-            "SELECT lower(hex(object_id)), state FROM v2_objects",
-        )
-        .unwrap()
-        .into_iter()
-        .map(|row| {
-            (
-                row[0].clone().unwrap_or_default(),
-                row[1].clone().unwrap_or_default(),
-            )
-        })
-        .collect();
-    let generations = worker
-        .account_rows(account_id, "SELECT COUNT(*) FROM v2_generations")
-        .unwrap()[0][0]
-        .clone()
-        .unwrap()
-        .parse()
+fn v3_test_hook(
+    client: &engram_worker_harness::WorkerClient,
+    account: [u8; 16],
+    body: Value,
+) -> Value {
+    let reply = client
+        .post_v2(account, "test-v3", &body, V2Credential::AccountJwt)
         .unwrap();
-    (objects, generations)
+    assert_eq!(reply.status, 200, "{body}: {}", reply.text());
+    reply.json().unwrap_or(Value::Null)
+}
+
+fn v3_object_exists(
+    client: &engram_worker_harness::WorkerClient,
+    account: [u8; 16],
+    id: &str,
+) -> bool {
+    v3_test_hook(client,account,json!({"operation":"sweep_fixture","data":{"action":"head","key":format!("{}/{id}",hex(&account))}}))["exists"].as_bool().unwrap()
+}
+
+/// Drive real retention and whole sweep epochs across both quarantine and
+/// candidate grace periods. No row seeding or manual object deletion is used:
+/// disappearance in R2 is the control that proves reclamation actually ran.
+fn reclaim_v3_objects(
+    client: &engram_worker_harness::WorkerClient,
+    account: [u8; 16],
+    obsolete: &BTreeSet<String>,
+    current: &BTreeSet<String>,
+) {
+    assert!(
+        !obsolete.is_empty(),
+        "reclamation needs an unreferenced control object"
+    );
+    let day = 24 * 60 * 60 * 1000u64;
+    let mut done = false;
+    for round in 0..8 {
+        v3_test_hook(
+            client,
+            account,
+            json!({"operation":"clock_offset","offset_ms":round*(8*day)}),
+        );
+        v3_test_hook(
+            client,
+            account,
+            json!({"operation":"run_alarm","task":"Retention"}),
+        );
+        for phase in ["Mark", "Scan", "Delete", "Verify"] {
+            v3_test_hook(
+                client,
+                account,
+                json!({"operation":"run_sweep_phase","phase":phase}),
+            );
+        }
+        v3_test_hook(
+            client,
+            account,
+            json!({"operation":"run_alarm","task":"GenerationRemoval"}),
+        );
+        for id in current {
+            assert!(
+                v3_object_exists(client, account, id),
+                "current member {id} must survive every real sweep epoch"
+            );
+        }
+        if obsolete
+            .iter()
+            .all(|id| !v3_object_exists(client, account, id))
+        {
+            done = true;
+            break;
+        }
+    }
+    v3_test_hook(
+        client,
+        account,
+        json!({"operation":"clock_offset","offset_ms":0}),
+    );
+    assert!(
+        done,
+        "all obsolete control objects must be deleted by real v3 reclamation"
+    );
 }
 
 /// A module whose descriptor breaks keeps its cloud data through a real
@@ -1298,53 +1307,11 @@ fn carried_entries_of_a_rejected_module_survive_a_real_reclamation_pass() {
         )
         .await;
 
-        // Age the account past the reclamation grace and run the alarm, round
-        // after round, until a whole round changes nothing: demotion, then
-        // retirement, delete claims and executes, generation deletion, and the
-        // manifests' own grace all happen across these rounds.
-        let (objects, generations) = tokio::task::block_in_place(|| {
-            let mut previous = reclamation_rows(&mut worker, account_id);
-            for _ in 0..8 {
-                worker
-                    .age_account_clock(
-                        account_id,
-                        engram_core::cloud::reclamation::RECLAMATION_GRACE_MS + 24 * 60 * 60 * 1000,
-                    )
-                    .unwrap();
-                for _ in 0..4 {
-                    let alarm = client
-                        .post_v2(
-                            account_id,
-                            "test-usage",
-                            &json!({"op": "account_alarm"}),
-                            V2Credential::AccountJwt,
-                        )
-                        .unwrap();
-                    assert_eq!(alarm.status, 200, "{}", alarm.text());
-                }
-                let next = reclamation_rows(&mut worker, account_id);
-                if next == previous && next.1 == 1 {
-                    return next;
-                }
-                previous = next;
-            }
-            panic!("reclamation did not settle: {previous:?}");
+        tokio::task::block_in_place(|| {
+            reclaim_v3_objects(&client,account_id,&ymod_first_objects.keys().cloned().collect(),&carried_objects.keys().cloned().collect());
+            let generations = worker.account_rows(account_id,"SELECT COUNT(*) FROM v3_generations WHERE state=0").unwrap();
+            assert_eq!(generations,vec![vec![Some("1".into())]],"only generation 2 remains retained");
         });
-        assert_eq!(generations, 1, "only generation 2 remains");
-        for id in ymod_first_objects.keys() {
-            assert_eq!(
-                objects.get(id).map(String::as_str),
-                Some("4"),
-                "control: ymod's unreferenced generation-1 object {id} was deleted by the pass"
-            );
-        }
-        for (id, kind) in &carried_objects {
-            assert_eq!(
-                objects.get(id).map(String::as_str),
-                Some("1"),
-                "carried {kind:?} object {id} of xmod must stay Live after reclamation: {objects:?}"
-            );
-        }
 
         // Restore generation 2 from the cloud alone.
         std::fs::rename(&staging_root, daemon.temp_dir.join("staging-moved-aside")).unwrap();
@@ -1402,11 +1369,17 @@ fn object_id_hex(value: &Value) -> String {
     }
 }
 
-/// The batch sequence number of a v2 publish claim-batch request, if it is one.
+/// The decimal batch sequence of a v3 publish claim request, if it is one.
 fn claim_batch_seq(request: &ProxiedRequest) -> Option<u64> {
     let body = request.json_body.as_ref()?;
-    (request.method == "POST" && request.path.ends_with("/publish") && body["op"] == "claim_batch")
-        .then(|| body["batch_seq"].as_u64())
+    (request.method == "POST"
+        && request.path.ends_with("/publish")
+        && body["request"]["op"] == "v3.claim_batch")
+        .then(|| {
+            body["request"]["batch_seq"]
+                .as_str()
+                .and_then(|seq| seq.parse().ok())
+        })
         .flatten()
 }
 
@@ -1417,7 +1390,7 @@ fn forwarded_claim_batches(requests: &[ProxiedRequest]) -> Vec<(u64, BTreeSet<St
         .filter(|request| !request.refused)
         .filter_map(|request| {
             let seq = claim_batch_seq(request)?;
-            let ids = request.json_body.as_ref()?["claims"]
+            let ids = request.json_body.as_ref()?["request"]["claims"]
                 .as_array()
                 .expect("claim batch carries claims")
                 .iter()
@@ -1426,6 +1399,63 @@ fn forwarded_claim_batches(requests: &[ProxiedRequest]) -> Vec<(u64, BTreeSet<St
             Some((seq, ids))
         })
         .collect()
+}
+
+/// Rebuild the actual binary stream and check the page chain against Begin's
+/// commitment before using its membership as evidence in a wire assertion.
+fn forwarded_declaration(
+    requests: &[ProxiedRequest],
+) -> engram_core::cloud::v3::publication::Declaration {
+    use engram_core::cloud::v3::{
+        publication::{self, Counts, Page},
+        session::Hex,
+    };
+    let envelope = requests
+        .iter()
+        .filter(|r| !r.refused)
+        .filter_map(|r| r.json_body.as_ref())
+        .find(|b| b["request"]["op"] == "v3.commit_begin")
+        .expect("one v3 begin");
+    let begin = &envelope["request"];
+    let number = |name: &str| begin[name].as_str().unwrap().parse::<u64>().unwrap();
+    let pub_id = serde_json::from_value::<Hex<16>>(begin["pub_id"].clone())
+        .unwrap()
+        .0;
+    let device = serde_json::from_value::<Hex<16>>(begin["device"].clone())
+        .unwrap()
+        .0;
+    let counts = Counts {
+        entries: number("entry_count"),
+        members: number("member_count"),
+        uploads: number("upload_count"),
+    };
+    let control_head = serde_json::from_value::<Hex<32>>(envelope["control_head"].clone())
+        .unwrap()
+        .0;
+    let mut running = publication::chain_start(pub_id, device, number("rank"), counts);
+    let mut payload = Vec::new();
+    let mut index = 0;
+    for bytes in requests
+        .iter()
+        .filter(|r| !r.refused)
+        .filter_map(|r| r.binary_publish_page.as_ref())
+    {
+        let page = Page::decode(bytes).unwrap();
+        assert_eq!(
+            (page.pub_id, page.page_index, page.control_head),
+            (pub_id, index, control_head),
+            "canonical page order and control fence"
+        );
+        running = publication::fold_page(&running, index, bytes);
+        payload.extend_from_slice(&page.payload);
+        index += 1;
+    }
+    assert_eq!(index, number("page_count"));
+    let expected = serde_json::from_value::<Hex<32>>(begin["commitment"].clone())
+        .unwrap()
+        .0;
+    assert_eq!(running, expected, "Begin commits to every binary page byte");
+    publication::Declaration::decode(&payload).unwrap()
 }
 
 /// Object ids the Worker received a PUT for, counted at the wire.
@@ -1461,8 +1491,8 @@ fn stored_batch_markers(daemon_dir: &std::path::Path) -> Vec<(u64, bool)> {
 /// Files in the many-object fixture. Every file is its own filetree entry and
 /// has distinct content: small files of one entry share a pack, so one file per
 /// entry is what makes each its own Upload object, and the publication spans
-/// at least three 256-claim batches.
-const MANY_OBJECT_FILES: usize = 700;
+/// a full 4,096-claim batch plus the manifest and index pieces in a second.
+const MANY_OBJECT_FILES: usize = 4096;
 
 fn many_object_file(index: usize) -> Vec<u8> {
     format!("resume fixture object {index:05}\n")
@@ -1575,7 +1605,7 @@ async fn assert_cloud_restore_of_many_object_fixture(
     }
 }
 
-/// A publish interrupted after whole claim batches were uploaded and read back
+/// A publish interrupted after a whole claim batch's receipts were persisted
 /// must not send those batches' objects again when it resumes. The count is
 /// taken at the wire, between the module and the real Worker, so it cannot be
 /// satisfied by a module that merely reports fewer uploads.
@@ -1613,10 +1643,9 @@ fn resumed_publish_sends_no_object_from_batches_an_earlier_run_confirmed() {
         )
         .await;
 
-        // Stand for a restart after two whole batches: the third claim never
-        // reaches the Worker, so batches 0 and 1 are fully uploaded and read
-        // back, and nothing of batch 2 has been sent.
-        const COMPLETE_BATCHES: u64 = 2;
+        // Stop before the second claim reaches the Worker. The first batch's
+        // 4,096 upload receipts must already be durable.
+        const COMPLETE_BATCHES: u64 = 1;
         proxy.set_refusal(Some(Box::new(|request| {
             claim_batch_seq(request) == Some(COMPLETE_BATCHES)
         })));
@@ -1643,15 +1672,15 @@ fn resumed_publish_sends_no_object_from_batches_an_earlier_run_confirmed() {
             .collect();
         let first_puts: BTreeSet<String> = forwarded_put_ids(&first).into_iter().collect();
         assert!(
-            first_puts.len() >= 2 * 200,
-            "the fixture must upload most of two batches, got {}",
+            first_puts.len() == 4096,
+            "the fixture must upload one full v3 batch, got {}",
             first_puts.len()
         );
         assert!(first_puts.is_subset(&completed_ids));
         assert_eq!(
             stored_batch_markers(&daemon.temp_dir),
-            vec![(0, true), (1, true)],
-            "both finished batches must be recorded as uploaded"
+            vec![(0, true)],
+            "the finished batch must be recorded as uploaded"
         );
 
         proxy.set_refusal(None);
@@ -1718,12 +1747,10 @@ fn resumed_publish_sends_no_object_from_batches_an_earlier_run_confirmed() {
     });
 }
 
-/// A publish interrupted INSIDE a batch must not have recorded that batch as
-/// uploaded, and the resumed run must send every object of it again. This is
-/// the ordering property: the marker follows the last readback, never precedes
-/// the object loop.
+/// A batch marker follows the last durable upload receipt. An interrupted
+/// batch keeps its earlier per-id receipts, so resume sends only missing ids.
 #[test]
-fn publish_interrupted_inside_a_batch_reuploads_that_whole_batch() {
+fn publish_interrupted_inside_a_batch_resumes_only_ids_without_upload_receipts() {
     if crate::support::run_as_ckdev_test() {
         return;
     }
@@ -1756,10 +1783,19 @@ fn publish_interrupted_inside_a_batch_reuploads_that_whole_batch() {
         )
         .await;
 
+        // The shared fixture ends in two claims after the full 4,096 batch.
+        // Add a non-packable file so batch 1 has a third PUT to refuse.
+        let extra = vec![0xE2; engram_core::filetree_pack::PACK_MEMBER_MAX as usize + 1];
+        std::fs::write(
+            daemon.temp_dir.join("resume-source/tree/t00000/extra.bin"),
+            &extra,
+        )
+        .unwrap();
+
         // Fail uploads from the third PUT of batch 1 onward. A single HTTP 503
         // now recovers inside the publish, so the storage outage must persist
         // through its retry budget to exercise interrupted-batch recovery. The
-        // first two PUTs still land and are read back before the batch stops.
+        // first two PUTs still land and persist receipts before the batch stops.
         const INTERRUPTED_BATCH: u64 = 1;
         let mut current_batch = None;
         let mut puts_in_batch = 0usize;
@@ -1785,7 +1821,10 @@ fn publish_interrupted_inside_a_batch_reuploads_that_whole_batch() {
         );
         let first_batches = forwarded_claim_batches(&first);
         assert_eq!(
-            first_batches.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            first_batches
+                .iter()
+                .map(|(seq, _)| *seq)
+                .collect::<Vec<_>>(),
             vec![0, INTERRUPTED_BATCH]
         );
         let first_puts = forwarded_put_ids(&first);
@@ -1797,7 +1836,7 @@ fn publish_interrupted_inside_a_batch_reuploads_that_whole_batch() {
         // At least the two PUTs sent before the refused one landed. More may
         // have: the upload lanes run side by side, so PUTs already in flight
         // beside the refused one finish. What matters is checked below: the
-        // batch is not marked, and the resume sends all of it.
+        // batch is not marked, and the resume preserves the earlier receipts.
         assert!(
             landed_in_interrupted.len() >= 2,
             "the objects of the interrupted batch sent before the refusal landed: {}",
@@ -1819,25 +1858,30 @@ fn publish_interrupted_inside_a_batch_reuploads_that_whole_batch() {
         )
         .await;
         assert_eq!(resumed["result"]["published"], true, "{resumed}");
-        let second_puts: BTreeSet<String> =
-            forwarded_put_ids(&proxy.take_requests()).into_iter().collect();
+        let second = proxy.take_requests();
+        let second_puts: BTreeSet<String> = forwarded_put_ids(&second).into_iter().collect();
         assert!(
-            landed_in_interrupted.is_subset(&second_puts),
-            "the interrupted batch must be uploaded again in full, including the objects that landed before the cut"
+            landed_in_interrupted.is_disjoint(&second_puts),
+            "durable per-id receipts prevent repeating confirmed PUTs inside an interrupted batch"
         );
         assert!(
-            second_puts.iter().all(|id| !first_batches[0].1.contains(id)),
+            forwarded_claim_batches(&second).is_empty(),
+            "both claims were durably accepted before the cut"
+        );
+        assert!(
+            second_puts
+                .iter()
+                .all(|id| !first_batches[0].1.contains(id)),
             "the batch confirmed before the cut must still be skipped"
         );
-        // Every Upload object of the interrupted batch was sent by the
-        // resumed run, not only the two that had landed.
-        let resumed_in_interrupted = second_puts
-            .iter()
-            .filter(|id| first_batches[1].1.contains(*id))
-            .count();
-        assert!(
-            resumed_in_interrupted > landed_in_interrupted.len(),
-            "objects of the interrupted batch that never left must be sent on resume"
+        assert_eq!(
+            second_puts,
+            first_batches[1]
+                .1
+                .difference(&landed_in_interrupted)
+                .cloned()
+                .collect(),
+            "resume sends exactly the interrupted batch's still-unconfirmed ids"
         );
 
         assert_cloud_restore_of_many_object_fixture(
@@ -1848,6 +1892,15 @@ fn publish_interrupted_inside_a_batch_reuploads_that_whole_batch() {
             &account_jwt,
         )
         .await;
+        assert_eq!(
+            std::fs::read(
+                daemon
+                    .temp_dir
+                    .join("resume-restored/resume_t00000/extra.bin")
+            )
+            .unwrap(),
+            extra
+        );
         drop(daemon);
     });
 }
@@ -2517,13 +2570,10 @@ fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
     });
 }
 
-/// A publication declaration larger than one request body (the Worker's
-/// 16 MiB + 64 byte cap) publishes and restores: `HeadCasBegin` carries only
-/// counts and a commitment, and the records travel in pages that each fit.
-/// The padding entries are appended after the capture's own, so the
-/// journaled declaration is also out of canonical order and publishes only
-/// because the module normalises it at send time. The requests are read at
-/// the wire between the module and the real Worker.
+/// A binary declaration larger than one 1 MiB publication page publishes and
+/// restores. CommitBegin carries counts and the commitment, not membership;
+/// the page chain contains the canonical entries and upload receipts. Padding
+/// shares real members, so transport paging needs no synthetic object PUTs.
 #[test]
 fn a_declaration_larger_than_one_request_publishes_and_restores() {
     if crate::support::run_as_ckdev_test() {
@@ -2573,6 +2623,9 @@ fn a_declaration_larger_than_one_request_publishes_and_restores() {
         let source = daemon.temp_dir.join("oversized-declaration-src");
         std::fs::create_dir_all(source.join("tree")).unwrap();
         std::fs::write(source.join("tree/notes.txt"), b"oversized declaration fixture\n").unwrap();
+        for index in 0..17u8 {
+            std::fs::write(source.join(format!("tree/payload-{index}")), vec![index; engram_core::filetree_pack::PACK_MEMBER_MAX as usize+1]).unwrap();
+        }
         let descriptor = daemon.temp_dir.join("oversized-declaration-catalog.json");
         std::fs::write(
             &descriptor,
@@ -2582,9 +2635,7 @@ fn a_declaration_larger_than_one_request_publishes_and_restores() {
         // Enrollment talked to the Worker; only the backup.run below counts.
         proxy.take_requests();
 
-        // Grow the staged declaration past one request body. The padding is
-        // skipped entries, so the generation still has only the fixture's
-        // handful of objects to claim and upload.
+        // Repeat real membership edges past the page cap without adding claims.
         let published = rpc(
             &mut consumer,
             route,
@@ -2595,7 +2646,7 @@ fn a_declaration_larger_than_one_request_publishes_and_restores() {
                 "sourceRoot": source,
                 "workerUrl": proxy_url,
                 "accountJwt": account_jwt,
-                "testInflateDeclarationBytes": 17_u64 * 1024 * 1024,
+                "testInflateDeclarationBytes": engram_core::cloud::v3::publication::PAGE_MAX,
             }),
         )
         .await;
@@ -2606,27 +2657,32 @@ fn a_declaration_larger_than_one_request_publishes_and_restores() {
                 .iter()
                 .filter(|request| request.method == "POST" && request.path.ends_with("/publish"))
                 .filter_map(|request| request.json_body.as_ref())
-                .filter(|body| body["op"] == op)
+                .filter(|body| body["request"]["op"] == op)
                 .map(|body| {
                     assert!(body.get("declaration").is_none(), "{op} carries no declaration");
                     serde_json::to_vec(body).unwrap().len()
                 })
                 .collect()
         };
-        let begins = bodies("head_cas_begin");
-        assert_eq!(begins.len(), 1, "one HeadCasBegin");
-        assert!(begins[0] < 4 * 1024, "HeadCasBegin is {} bytes", begins[0]);
-        let pages = bodies("head_cas_page");
+        let begins = bodies("v3.commit_begin");
+        assert_eq!(begins.len(), 1, "one CommitBegin");
+        assert!(begins[0] < 4 * 1024, "CommitBegin is {} bytes", begins[0]);
+        let pages: Vec<_> = requests.iter().filter_map(|r|r.binary_publish_page.as_ref()).map(Vec::len).collect();
         let paged: usize = pages.iter().sum();
         assert!(
-            paged > 16 * 1024 * 1024 + 64,
-            "the declaration must exceed one request body; its pages total {paged} bytes"
+            paged > engram_core::cloud::v3::publication::PAGE_MAX && pages.len()>1,
+            "the declaration must span pages; its pages total {paged} bytes"
         );
         assert!(
-            pages.iter().all(|&page| page < 16 * 1024 * 1024),
+            pages.iter().all(|&page| page <= engram_core::cloud::v3::publication::PAGE_MAX),
             "every page fits one request: {pages:?}"
         );
-        assert_eq!(bodies("head_cas_commit").len(), 1, "one HeadCasCommit");
+        assert_eq!(bodies("v3.commit").len(), 1, "one Commit");
+        let wire = forwarded_declaration(&requests);
+        let begin = requests.iter().filter_map(|r|r.json_body.as_ref()).find(|b|b["request"]["op"]=="v3.commit_begin").unwrap();
+        assert_eq!(begin["request"]["entry_count"].as_str().unwrap().parse::<usize>().unwrap(),wire.entries.len());
+        assert_eq!(begin["request"]["upload_count"].as_str().unwrap().parse::<usize>().unwrap(),wire.uploads.len());
+        assert_eq!(wire.uploads.len(),forwarded_put_ids(&requests).len(),"padding must not invent extra upload claims");
 
         let restored = daemon.temp_dir.join("oversized-declaration-restored");
         rpc(
@@ -2660,14 +2716,11 @@ fn log_field(line: &str, name: &str) -> u64 {
         .unwrap_or_else(|error| panic!("{name} in {line}: {error}"))
 }
 
-/// The real Worker times each HeadCas request it answers, and the module's
-/// one commit log line carries those timings summed over the commit:
-/// `timed_requests` equals `requests` (every reply carried a timing), the
-/// account object's total (`server_ms`) fits inside the client's summed round
-/// trips (`round_trip_ms`), the server phases add up to that total, and the
-/// R2 checks were counted (`server_r2_calls`).
+/// Pin the daemon's one-line v3 publish summary against requests observed at
+/// the wire. Receipts replace v2's validation HEADs; server SQL and phase costs
+/// belong to the Worker's per-request row logs, not this client summary.
 #[test]
-fn the_head_commit_log_line_carries_the_workers_phase_totals() {
+fn the_v3_commit_log_line_carries_measured_requests_pages_and_uploaded_bytes() {
     if crate::support::run_as_ckdev_test() {
         return;
     }
@@ -2682,7 +2735,8 @@ fn the_head_commit_log_line_carries_the_workers_phase_totals() {
         .client_for_account(account_id)
         .expect("account client");
     let account_jwt = worker_client.account_jwt().to_string();
-    let worker_url = worker.base_url().to_string();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let worker_url = proxy.url();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
@@ -2721,6 +2775,7 @@ fn the_head_commit_log_line_carries_the_workers_phase_totals() {
             r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#,
         )
         .unwrap();
+        proxy.take_requests();
         let published = rpc(
             &mut consumer,
             route,
@@ -2739,51 +2794,26 @@ fn the_head_commit_log_line_carries_the_workers_phase_totals() {
         let lines = log.lines();
         let commits: Vec<&String> = lines
             .iter()
-            .filter(|line| line.contains("v2 head commit took"))
+            .filter(|line| line.contains("v3 publish committed"))
             .collect();
         assert_eq!(commits.len(), 1, "one commit line per publish: {lines:#?}");
         let line = commits[0];
         let requests = log_field(line, "requests");
-        assert!(requests >= 3, "begin, a page and the commit: {line}");
-        assert_eq!(
-            log_field(line, "timed_requests"),
-            requests,
-            "every HeadCas reply from this Worker carries its timing: {line}"
-        );
+        let observed = proxy.take_requests();
+        let binary_pages = observed.iter().filter(|r| r.binary_publish_page.is_some()).count() as u64;
+        let begin_and_commit = observed.iter().filter(|r| r.json_body.as_ref().is_some_and(|b| matches!(b["request"]["op"].as_str(),Some("v3.commit_begin" | "v3.commit")))).count() as u64;
+        assert_eq!(requests,begin_and_commit+binary_pages,"every commit transport request is counted: {line}");
+        assert_eq!(begin_and_commit,2,"one begin and one final commit");
+        assert_eq!(log_field(line,"pages"),binary_pages,"{line}");
+        assert!(binary_pages>0,"the declaration travels in binary pages");
+        let uploaded_bytes: u64 = observed.iter().filter(|r|r.method=="PUT" && r.path.starts_with("/o/")).map(|r|r.request_body_bytes).sum();
+        assert!(uploaded_bytes>0,"fixture must upload fresh objects");
+        assert_eq!(log_field(line,"uploaded_bytes"),uploaded_bytes,"{line}");
         let round_trip_ms = log_field(line, "round_trip_ms");
-        let server_ms = log_field(line, "server_ms");
-        assert!(
-            server_ms <= round_trip_ms,
-            "the account object's time fits inside the round trip: {line}"
-        );
-        assert_eq!(log_field(line, "network_ms"), round_trip_ms - server_ms, "{line}");
+        assert!(round_trip_ms>0,"real commit round trips are measured: {line}");
         assert!(
             round_trip_ms <= log_field(line, "elapsed_ms"),
             "the round trips are part of the commit's wall time: {line}"
-        );
-        let phases: u64 = [
-            "server_decode_ms",
-            "server_sql_read_ms",
-            "server_r2_ms",
-            "server_transaction_ms",
-            "server_after_ms",
-            "server_other_ms",
-        ]
-        .iter()
-        .map(|name| log_field(line, name))
-        .sum();
-        assert_eq!(phases, server_ms, "the phases add up to the server total: {line}");
-        assert!(
-            log_field(line, "server_apply_ms") <= log_field(line, "server_transaction_ms"),
-            "{line}"
-        );
-        // A first generation's manifest is an upload this publication claimed
-        // and has not yet been accepted, so HeadCasBegin checks its bytes
-        // with an R2 HEAD: at least one call must have been counted.
-        assert!(log_field(line, "server_r2_calls") >= 1, "{line}");
-        assert!(
-            log_field(line, "server_sql_statements") >= requests,
-            "every request reads rows: {line}"
         );
         drop(daemon);
     });
@@ -8669,24 +8699,9 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         assert!(old_only.iter().any(|id| old_packs.contains_key(id)));
         rpc(&mut consumer, route, 15, "engram.retention_set", json!({"keepGenerations":1,"workerUrl":proxy.url(),"accountJwt":jwt})).await;
         tokio::task::block_in_place(|| {
-            let mut previous = reclamation_rows(&mut worker, account);
-            let mut settled = false;
-            for _ in 0..8 {
-                worker.age_account_clock(account, engram_core::cloud::reclamation::RECLAMATION_GRACE_MS + 24*60*60*1000).unwrap();
-                for _ in 0..4 {
-                    let reply = client.post_v2(account, "test-usage", &json!({"op":"account_alarm"}), V2Credential::AccountJwt).unwrap();
-                    assert_eq!(reply.status,200,"{}",reply.text());
-                }
-                let next = reclamation_rows(&mut worker, account);
-                if next == previous && next.1 == 1 { settled = true; break; }
-                previous = next;
-            }
-            assert!(settled,"real reclamation must settle with only B retained");
-            for id in &old_only { assert_eq!(previous.0.get(id).map(String::as_str),Some("4"),"A-only {id} must really be deleted"); }
-            let live = worker.account_rows(account,"SELECT lower(hex(object_id)),refcount FROM v2_objects WHERE object_type<>2 AND state=1").unwrap();
-            for id in current.keys() {
-                assert!(live.iter().any(|row| row[0].as_deref()==Some(id.as_str()) && row[1].as_deref().unwrap().parse::<u64>().unwrap()>0),"B supports {id}");
-            }
+            reclaim_v3_objects(&client,account,&old_only,&current.keys().cloned().collect());
+            let retained=worker.account_rows(account,"SELECT COUNT(*) FROM v3_generations WHERE state=0").unwrap();
+            assert_eq!(retained,vec![vec![Some("1".into())]],"only B remains retained");
         });
         // Restore only the client-side delayed plan, modeling interrupted cleanup.
         let local = rusqlite::Connection::open(&store_path).unwrap();
@@ -8710,7 +8725,7 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         assert_eq!(frame.header.ty, FrameType::Response, "obsolete base must recapture once: {}", String::from_utf8_lossy(&frame.body));
         let repaired: Value = serde_json::from_slice(&frame.body).unwrap();
         assert_eq!(repaired["result"]["published"],true,"{repaired}");
-        let commits = requests.iter().filter(|request| !request.refused && request.json_body.as_ref().is_some_and(|body|body["op"]=="head_cas_commit")).count();
+        let commits = requests.iter().filter(|request| !request.refused && request.json_body.as_ref().is_some_and(|body|body["request"]["op"]=="v3.commit")).count();
         assert_eq!(commits,1,"one replacement generation must publish");
         let local = rusqlite::Connection::open(&store_path).unwrap();
         let c: u64 = local.query_row("SELECT MAX(device_seq) FROM generations",[],|row|row.get(0)).unwrap();

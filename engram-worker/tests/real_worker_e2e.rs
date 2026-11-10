@@ -923,6 +923,9 @@ impl V2Account {
                 "control_head": control_head,
                 "control_record": record,
                 "device": pseudonym,
+                // These scenarios use the legacy object ledger and retention
+                // walker, not generation sets. Both test-hook gates are required.
+                "test_old_plan": true,
             }),
             V2Credential::AccountJwt,
             std::time::Duration::from_secs(60),
@@ -1323,7 +1326,10 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
     // Genesis also initializes the enrollment-incarnation row used to fence
     // delayed settlement across purge. Its schema and row writes add fixed work,
     // as does each schema index created on first use (one row apiece).
-    assert_bounded(created.row_counters(), 32, 133, "lifecycle genesis")?;
+    // Creating the v3 tables before the one-way ready flag adds 33 writes,
+    // paid once per account. Pin the measured count without headroom so future
+    // initialization growth remains visible.
+    assert_bounded(created.row_counters(), 32, 166, "lifecycle genesis")?;
 
     let state = client.state(account)?;
     assert_response(&state, 200, "state after genesis")?;
