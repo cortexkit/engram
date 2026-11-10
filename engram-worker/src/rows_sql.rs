@@ -3131,12 +3131,12 @@ impl<B: SqlBackend> SqlRows<B> {
             // retried page is told apart from a different one at its position.
             "CREATE TABLE IF NOT EXISTS v2_publication_pages (pub_id BLOB NOT NULL, page_index INTEGER NOT NULL, digest BLOB NOT NULL, PRIMARY KEY(pub_id, page_index))",
             "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER NOT NULL, task_key TEXT NOT NULL, cursor TEXT, deadline INTEGER NOT NULL, PRIMARY KEY(kind, task_key))",
-            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER)",
+            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER, stream_bytes INTEGER NOT NULL DEFAULT 0, wrapper_bytes INTEGER NOT NULL DEFAULT 0, v3_ready INTEGER NOT NULL DEFAULT 0, unspent_allotment INTEGER NOT NULL DEFAULT 0, claimed_bytes INTEGER NOT NULL DEFAULT 0, claimed_objects INTEGER NOT NULL DEFAULT 0, pending_claim_bytes INTEGER NOT NULL DEFAULT 0, pending_claim_objects INTEGER NOT NULL DEFAULT 0, abandoned_kept_bytes INTEGER NOT NULL DEFAULT 0, abandoned_kept_objects INTEGER NOT NULL DEFAULT 0, deleting_bytes INTEGER NOT NULL DEFAULT 0, deleting_objects INTEGER NOT NULL DEFAULT 0, unknown_bytes INTEGER NOT NULL DEFAULT 0 CHECK(unknown_bytes=0), unknown_objects INTEGER NOT NULL DEFAULT 0 CHECK(unknown_objects=0), open_claim_count INTEGER NOT NULL DEFAULT 0, in_flight_deletion_count INTEGER NOT NULL DEFAULT 0, event_seq INTEGER NOT NULL DEFAULT 0, watermark INTEGER NOT NULL DEFAULT 0, halted INTEGER NOT NULL DEFAULT 0)",
             "CREATE TABLE IF NOT EXISTS v2_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB NOT NULL, parent_manifest_id BLOB, published_at INTEGER NOT NULL, key_epoch INTEGER NOT NULL, state INTEGER NOT NULL, cursor TEXT, retire_after INTEGER, PRIMARY KEY(device, rank))",
             "CREATE INDEX IF NOT EXISTS v2_generations_manifest ON v2_generations(manifest_id, device, rank)",
             "CREATE TABLE IF NOT EXISTS v2_generation_entries (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, disposition INTEGER NOT NULL, object_count INTEGER NOT NULL, entry_state INTEGER NOT NULL, state_at INTEGER, cursor TEXT, edges_seen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(device, rank, entry_pseudonym))",
             "CREATE TABLE IF NOT EXISTS v2_floor_releases (device BLOB NOT NULL, entry_pseudonym BLOB NOT NULL, rank INTEGER NOT NULL, released_at INTEGER NOT NULL, PRIMARY KEY(device, entry_pseudonym))",
-            "CREATE TABLE IF NOT EXISTS v2_pins (pin_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_pins (pin_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, scope BLOB NOT NULL DEFAULT x'')",
             "CREATE INDEX IF NOT EXISTS v2_pins_generation ON v2_pins(device, rank, pin_id)",
             // Pins by expiry: the expired-pin sweep's page, its re-arm (the
             // earliest expiry) and the `/state` count of lapsed pins.
@@ -3210,7 +3210,7 @@ impl<B: SqlBackend> SqlRows<B> {
         Ok(())
     }
 
-    // Additive columns preserve the creation code and contents of the kept tables.
+    // Upgrade kept registers and pins without replacing their existing rows.
     // Existing accounts stay unready until BackupWipe clears the old backup data.
     fn ensure_v3_columns(&self) -> R<()> {
         #[derive(Deserialize)]
@@ -3244,6 +3244,21 @@ impl<B: SqlBackend> SqlRows<B> {
             ),
             ("v2_pins", &["scope BLOB NOT NULL DEFAULT x''"][..]),
         ] {
+            let names = definitions
+                .iter()
+                .map(|definition| definition.split_whitespace().next().unwrap())
+                .collect::<Vec<_>>()
+                .join(",");
+            // Resolving the columns without materializing rows avoids charging
+            // schema reads on the first request after each object restart.
+            match self.counting.query_typed::<serde_json::Value>(
+                &format!("SELECT {names} FROM {table} LIMIT 0"),
+                &[],
+            ) {
+                Ok(_) => continue,
+                Err(error) if error.contains("no such column") => {}
+                Err(error) => return Err(RowsError::Storage(error)),
+            }
             let columns = self
                 .counting
                 .query_typed::<Column>(
@@ -6272,6 +6287,79 @@ mod index_membership_tests {
                 "only registration writes create membership schema"
             );
         }
+    }
+
+    #[test]
+    fn v3_columns_upgrade_preserves_rows_and_current_schema_reads_nothing() {
+        let backend = Arc::new(IndexSqlEnvironment::new());
+        backend.execute("CREATE TABLE v2_registers (id INTEGER PRIMARY KEY, used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER)", &[]).unwrap();
+        backend
+            .execute(
+                "INSERT INTO v2_registers VALUES(1,120,999,7,3,2,0,4,30)",
+                &[],
+            )
+            .unwrap();
+        backend.execute("CREATE TABLE v2_pins (pin_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)", &[]).unwrap();
+        backend
+            .execute("INSERT INTO v2_pins VALUES(x'01',x'02',7,10,20)", &[])
+            .unwrap();
+        let rows = SqlRows::new(CountingSql::new(
+            Arc::clone(&backend),
+            RequestCounters::new(Arc::new(InstanceGauge::new("v3-column-upgrade".into()))),
+        ));
+        rows.atomic(|| rows.ensure_v3_columns()).unwrap();
+        {
+            let db = backend.connection.lock().unwrap();
+            let registers = db.query_row(
+                "SELECT used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days,stream_bytes,wrapper_bytes,v3_ready,unknown_bytes FROM v2_registers WHERE id=1",
+                [],
+                |row| (0..12).map(|column| row.get::<_,i64>(column)).collect::<rusqlite::Result<Vec<_>>>(),
+            ).unwrap();
+            assert_eq!(registers, vec![120, 999, 7, 3, 2, 0, 4, 30, 0, 0, 0, 0]);
+            let pin = db.query_row(
+                "SELECT hex(pin_id),hex(device),rank,created_at,expires_at,length(scope) FROM v2_pins WHERE pin_id=x'01'",
+                [],
+                |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?,row.get::<_,i64>(5)?)),
+            ).unwrap();
+            assert_eq!(pin, ("01".into(), "02".into(), 7, 10, 20, 0));
+            db.execute("UPDATE v2_registers SET wrapper_bytes=19,v3_ready=1", [])
+                .unwrap();
+            db.execute("UPDATE v2_pins SET scope=x'1234'", []).unwrap();
+        }
+        let before = rows.counting().counters().snapshot();
+        rows.atomic(|| rows.ensure_v3_columns()).unwrap();
+        let after = rows.counting().counters().snapshot();
+        assert_eq!(after.rows_read, before.rows_read);
+        assert_eq!(after.rows_written, before.rows_written);
+        let db = backend.connection.lock().unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT wrapper_bytes FROM v2_registers WHERE id=1 AND v3_ready=1",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            19
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT hex(scope) FROM v2_pins WHERE pin_id=x'01'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "1234"
+        );
+    }
+
+    #[test]
+    fn v3_fresh_schema_needs_no_column_migration_reads_or_writes() {
+        let rows = regression_rows();
+        let before = rows.counting().counters().snapshot();
+        rows.atomic(|| rows.ensure_v3_columns()).unwrap();
+        let after = rows.counting().counters().snapshot();
+        assert_eq!(after.rows_read, before.rows_read);
+        assert_eq!(after.rows_written, before.rows_written);
     }
 
     fn regression_rows() -> SqlRows<IndexSqlEnvironment> {
