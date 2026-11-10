@@ -1459,6 +1459,18 @@ mod tests {
             open: [b.key].into_iter().collect(),
         }])
         .unwrap();
+        // The batch is seeded directly rather than through claim admission, so
+        // seed the counters admission would have charged too: naming a claim
+        // moves it out of the pending counters, which must already hold it.
+        let bytes: u64 = b.claims.iter().map(|c| c.wire_len).sum();
+        let count = b.claims.len() as u64;
+        let mut r = s.registers().unwrap();
+        r.used_bytes += bytes;
+        r.claimed_bytes += bytes;
+        r.claimed_objects += count;
+        r.pending_claim_bytes += bytes;
+        r.pending_claim_objects += count;
+        s.apply(&[Effect::Registers(r)]).unwrap();
         let uploads = b
             .claims
             .iter()
