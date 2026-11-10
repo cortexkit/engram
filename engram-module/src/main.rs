@@ -43331,6 +43331,13 @@ mod tests {
 
     #[test]
     fn session_failed_claim_refresh_latch_write_retries_before_activation_real_worker() {
+        struct ResetClock;
+        impl Drop for ResetClock {
+            fn drop(&mut self) {
+                cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(None));
+            }
+        }
+        let _reset = ResetClock;
         let _kdf_slot = crate::test_support::kdf();
         let _serial = SESSION_FIX_TESTS
             .lock()
@@ -43345,7 +43352,7 @@ mod tests {
             .as_u64()
             .unwrap();
         let acquired = target.session_request(ks.account_id, &json!({"operation": "lease_acquire", "session_ref": marker,
-            "acquire_id": vec![9; 16], "holder": ks.device_pseudonym, "expires_at": now + 100, "force": false})).unwrap();
+            "acquire_id": vec![9; 16], "holder": ks.device_pseudonym, "expires_at": now + 60_000, "force": false})).unwrap();
         let store = state.store.as_ref().unwrap();
         let mut row = store.get_lease_state(marker).unwrap().unwrap();
         row.state = engram_store::LeaseState::Active;
@@ -43380,7 +43387,17 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'forced latch clear failure'); END;",
         )
         .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        // Acquire with ample transport margin, then expire the lease using the
+        // account clock. A 100 ms wall-clock lease can be refused before this
+        // test ever reaches the failed latch write it is meant to exercise.
+        cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(Some(now + 60_001)));
+        let expired_now = target.session_status(ks.account_id, marker).unwrap()["nowDoMs"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            expired_now > now + 60_000,
+            "the failed-refresh retry must start after the lease expires"
+        );
         let mut scheduler = SessionWriterScheduler::default();
         state.session_renewal_tick_with_target(&mut None, || Some(target.clone()));
         state.session_writer_scheduler_tick(&target, &mut scheduler);
