@@ -56,6 +56,7 @@ fn wrapper_effects(
             ));
         };
         registers.used_bytes = projected;
+        registers.wrapper_bytes += row.wire_len;
         effects.push(Effect::UpdateRegisters(registers));
     }
     Ok(effects)

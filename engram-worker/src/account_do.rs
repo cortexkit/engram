@@ -1434,6 +1434,10 @@ impl EngramAccountDo {
         rows.prepare_publish_schema()
             .map_err(|error| Error::RustError(error.to_string()))?;
         self.stage_metering_override(&rows);
+        if let Some(response) = crate::v3::settlement::run_due(&rows, self, now).await? {
+            self.rearm_publish_alarm(&rows).await?;
+            return Ok(response);
+        }
         if let Some(task) = crate::v3::sweep::due_task(&rows, now) {
             return self.run_v3_alarm(task, &rows, now).await;
         }

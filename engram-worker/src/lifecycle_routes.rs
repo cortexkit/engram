@@ -257,6 +257,7 @@ fn lifecycle_effects(
                 ));
             };
             registers.used_bytes = charged;
+            registers.wrapper_bytes += bootstrap_bytes;
             Ok(vec![
                 Effect::UpdateRegisters(registers),
                 Effect::SetControlHead(control_head),
@@ -1291,5 +1292,6 @@ mod bootstrap_usage_tests {
         .unwrap();
         rows.apply(&effects).unwrap();
         assert_eq!(rows.registers().unwrap().used_bytes, 103);
+        assert_eq!(rows.registers().unwrap().wrapper_bytes, 96);
     }
 }

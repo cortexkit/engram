@@ -40,6 +40,8 @@ impl Model {
             })
             .collect();
         rows.registers.used_bytes = ids as u64;
+        rows.registers.claimed_bytes = ids as u64;
+        rows.registers.claimed_objects = ids as u64;
         let mut model = Self {
             rows,
             objects,

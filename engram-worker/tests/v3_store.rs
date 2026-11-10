@@ -65,6 +65,7 @@ pub fn run<S: ApplyStore>(store: &mut S) -> std::result::Result<(), String> {
         event_seq: 6,
         watermark: 5,
         halted: true,
+        ..Default::default()
     };
     run(store.apply_case(&[Effect::Registers(regs.clone())]))?;
     check!(store.registers() == Ok(regs.clone()));
@@ -270,10 +271,10 @@ pub fn run<S: ApplyStore>(store: &mut S) -> std::result::Result<(), String> {
     run(store.apply_case(&[Effect::CompleteCandidates]))?;
     check!(store.candidates() == Ok(vec![abandoned.clone(), new.clone()]));
     check!(store.scan_candidates() == Ok(vec![]));
-    let mut effects: Vec<_> = (1..16_401).map(|n| Effect::Uncharged(id(n))).collect();
+    let mut effects: Vec<_> = (1..16_401).map(|n| Effect::Uncharged(id(n), 1)).collect();
     effects.extend([
         Effect::RemoveUncharged(id(1)),
-        Effect::Uncharged(abandoned.object.id),
+        Effect::Uncharged(abandoned.object.id, 1),
     ]);
     run(store.apply_case(&effects))?;
     check!(store.uncharged(id(1)) == Ok(false));
