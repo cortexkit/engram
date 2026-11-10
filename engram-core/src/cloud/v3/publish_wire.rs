@@ -13,7 +13,9 @@ pub const MAX_ENTRIES: u64 = 4_096;
 pub const MAX_CLOSURE: u64 = 65_536;
 pub const MAX_MEMBERSHIPS: u64 = 1 << 20;
 /// Declaration framing: two u32 counts (8), entry descriptors (21 each), member ids
-/// (16 each), and upload tuples (89 each). Every upload belongs to the closure.
+/// (16 each), and upload tuples (89 each). Every upload is a member of the
+/// publication's closure (the set of every object the new generation
+/// references), so uploads are bounded by `MAX_CLOSURE`.
 pub const MAX_DECLARATION_BYTES: usize =
     8 + MAX_ENTRIES as usize * 21 + MAX_MEMBERSHIPS as usize * 16 + MAX_CLOSURE as usize * 89;
 /// Round the full-page requirement up to a power of two to allow partially

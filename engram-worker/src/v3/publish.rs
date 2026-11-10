@@ -586,8 +586,9 @@ fn committed<B: SqlBackend>(
         rank: *rank,
     }))
 }
-// TODO(B2): install captured-entry rank floors and schedule retention evaluation
-// here once the retention module exposes its transactional integration helpers.
+// Not yet wired: the commit transaction must also record the captured entries'
+// rank floors and arm retention, through the helpers in `v3/retention.rs`
+// (`record_commit_floors` and `arm`), once those helpers are merged.
 fn finish_publication_integration() {}
 
 #[allow(clippy::too_many_arguments)]
