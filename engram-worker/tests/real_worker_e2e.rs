@@ -6841,28 +6841,87 @@ fn noncanonical_accounts_are_refused_before_sync_or_auth(
 fn chunked_session_requests_are_bounded_at_the_edge(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
     let harness = harness.lock()?;
     let account = V2Account::create(&harness, 0xB8, 1_000_000)?;
-    let http = engram_worker_harness::local_http_client()
-        .no_proxy()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let response = send_http(
-        http.post(format!(
-            "{}/a/{}/session",
-            harness.base_url(),
-            account
-                .id
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        ))
-        .bearer_auth(account.client.worker_token().ok_or("missing token")?)
-        .body(reqwest::blocking::Body::new(std::io::Cursor::new(
-            vec![b' '; 16 * 1024 * 1024 + 65],
-        ))),
-    )?;
-    assert_response(&response, 413, "chunked request exceeds edge ceiling")
+    let address = harness
+        .base_url()
+        .strip_prefix("http://")
+        .ok_or("expected a local HTTP Worker")?
+        .parse()
+        .map_err(|error| format!("parse Worker socket address: {error}"))?;
+    let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(30))
+        .map_err(|error| format!("connect chunked request: {error}"))?;
+    socket
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .and_then(|()| socket.set_write_timeout(Some(Duration::from_secs(30))))
+        .and_then(|()| socket.set_nodelay(true))
+        .map_err(|error| format!("configure chunked request socket: {error}"))?;
+    let head = format!(
+        "POST /a/{}/session HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        hex(&account.id),
+        account.client.worker_token().ok_or("missing token")?,
+    );
+    socket
+        .write_all(head.as_bytes())
+        .map_err(|error| format!("write chunked request headers: {error}"))?;
+
+    const PREFIX_BYTES: usize = 16 * 1024 * 1024 + 65;
+    let chunk = [b' '; 64 * 1024];
+    let total_body_bytes = PREFIX_BYTES + chunk.len();
+    let mut bytes_written = 0;
+    // Read the status independently of uploading: an early refusal can interrupt
+    // writes, which an HTTP client may surface instead of the response.
+    let upload = (|| -> std::io::Result<()> {
+        while bytes_written < PREFIX_BYTES {
+            let length = chunk.len().min(PREFIX_BYTES - bytes_written);
+            write!(socket, "{length:x}\r\n")?;
+            let mut offset = 0;
+            while offset < length {
+                match socket.write(&chunk[offset..length]) {
+                    Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                    Ok(written) => {
+                        offset += written;
+                        bytes_written += written;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            socket.write_all(b"\r\n")?;
+        }
+        Ok(())
+    })();
+    // Withhold another payload chunk and the terminating chunk. A server that
+    // buffers the complete body cannot answer while the request is unfinished.
+    let mut status_line = String::new();
+    BufReader::new(&socket)
+        .take(4096)
+        .read_line(&mut status_line)
+        .map_err(|error| {
+            format!(
+                "read chunked refusal after {bytes_written}/{total_body_bytes} payload bytes: {error}; upload: {upload:?}"
+            )
+        })?;
+    let mut status = status_line.split_whitespace();
+    if !status_line.ends_with("\r\n")
+        || status.next() != Some("HTTP/1.1")
+        || status.next() != Some("413")
+    {
+        return Err(format!(
+            "expected HTTP 413 before finishing the chunked body, got {status_line:?} after {bytes_written}/{total_body_bytes} payload bytes; upload: {upload:?}"
+        ));
+    }
+    if bytes_written >= total_body_bytes {
+        return Err("edge refusal arrived only after writing the whole body".into());
+    }
+    eprintln!(
+        "chunked refusal: {status_line:?}, payload bytes written {bytes_written}/{total_body_bytes}; upload: {upload:?}"
+    );
+    Ok(())
 }
 
 fn session_claim_refresh_batch_cap_is_bounded(
