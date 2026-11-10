@@ -1209,8 +1209,9 @@ pub fn claim_deletion(s: &impl Store, batch_id: Id, now: u64) -> Result<DeleteCl
         }
     }
     if !members.is_empty() {
-        // No counters move until every deletion claim check has passed. A later
-        // contributor hit halts the page without installing a partial batch.
+        // No counters move until every deletion claim check has passed. If a
+        // later check finds the candidate still referenced and returns `Halt`,
+        // the page stops without installing a partial batch.
         for c in members.iter().filter(|c| !c.uncharged) {
             r.deleting_bytes = add(r.deleting_bytes, c.object.wire_len)?;
             r.deleting_objects = add(r.deleting_objects, 1)?;
