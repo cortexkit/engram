@@ -49,6 +49,60 @@ pub enum Route {
     BackupWipe,
 }
 
+/// BackupWipe is the escape hatch for old accounts; every reference-bearing
+/// v3 route must wait until the old backup inventory has been erased.
+pub(crate) const fn readiness_refusal(route: Route, ready: bool) -> Option<&'static str> {
+    let gated = match route {
+        Route::BackupWipe | Route::RetentionPolicySet => false,
+        Route::ObjectPut
+        | Route::Reserve
+        | Route::ClaimBatch
+        | Route::CommitBegin
+        | Route::CommitPage
+        | Route::Commit
+        | Route::JournalAppend
+        | Route::PinSet
+        | Route::PinRenew
+        | Route::PinRelease
+        | Route::Generations
+        | Route::DeviceLease
+        | Route::DeviceLeaseRenew
+        | Route::ContainerBind
+        | Route::ContainerRelease
+        | Route::ContainerTake
+        | Route::ContainerRead
+        | Route::SessionClaimBatch
+        | Route::SessionCas
+        | Route::IndexDeclare
+        | Route::IndexChunk
+        | Route::IndexFinalize
+        | Route::CutHandoff
+        | Route::CutTakeover
+        | Route::ReleaseEntryFloors => true,
+    };
+    if gated && !ready {
+        Some("backup_wipe_required")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn g1a_readiness_guard_covers_reference_bearing_routes() {
+    for route in Route::ALL {
+        assert_eq!(readiness_refusal(*route, true), None);
+        assert_eq!(
+            readiness_refusal(*route, false),
+            if matches!(route, Route::BackupWipe | Route::RetentionPolicySet) {
+                None
+            } else {
+                Some("backup_wipe_required")
+            }
+        );
+    }
+}
+
 impl Route {
     pub const ALL: &'static [Self] = &[
         Self::ObjectPut,

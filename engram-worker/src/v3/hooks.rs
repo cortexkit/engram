@@ -38,6 +38,7 @@ pub struct Controls {
     pub(crate) sweep_list_limit: Option<u32>,
     pub(crate) sweep_delete_advance: i64,
     pub(crate) sweep_steps: Option<usize>,
+    pub(crate) wipe_manual: bool,
 }
 
 impl Controls {
@@ -93,6 +94,7 @@ enum Command {
     StoreConformance,
     RetentionFixture { data: serde_json::Value },
     SweepFixture { data: serde_json::Value },
+    WipeFixture { data: serde_json::Value },
     Reset,
 }
 
@@ -127,6 +129,15 @@ pub(crate) async fn dispatch<B: SqlBackend + 'static>(
                 }
                 Command::SweepFixture { data } => {
                     return super::sweep::fixture(rows, account, data).await
+                }
+                Command::WipeFixture { data } => {
+                    return match super::wipe::fixture(rows, account, data).await {
+                        Ok(response) => Ok(response),
+                        Err(error) => Response::from_json(
+                            &serde_json::json!({"fixture_error":error.to_string()}),
+                        )
+                        .map(|r| r.with_status(500)),
+                    }
                 }
                 Command::Reset => *account.v3_hooks.borrow_mut() = Controls::default(),
             }
