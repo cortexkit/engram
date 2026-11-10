@@ -2001,7 +2001,12 @@ impl WorkerHarness {
     /// grace window (`RECLAMATION_GRACE_MS`, seven days) is far longer than
     /// any test can wait.
     pub fn age_account_clock(&mut self, account_id: [u8; 16], by_ms: u64) -> Result<(), String> {
-        self.with_restore_pin_sql(account_id, |connection| age_clock(connection, by_ms))
+        self.with_restore_pin_sql(account_id, |connection| age_clock(connection, by_ms))?;
+        // The local runtime must instantiate the account after a restart to
+        // re-arm its aged alarms. Production Cloudflare alarms fire without
+        // this wake; edge-only object GETs must not be responsible for it.
+        let account = self.client_for_account(account_id)?;
+        assert_response(&account.state(account_id)?, 200, "wake aged account alarms")
     }
 
     /// [`Self::account_rows`] then [`Self::age_account_clock`] in one runtime
