@@ -760,8 +760,9 @@ async fn scan_step<B: SqlBackend + 'static>(
             return Err(error("R2 listing cursor did not advance"));
         }
         // Listing awaits are over. No write or await splits this classification
-        // and merge, so all keys share one uncharged-directory endpoint and
-        // one bounded page cache from the transaction's consistent snapshot.
+        // and merge, so every key in the page reuses one read of the uncharged
+        // list's last chunk number and one cached chunk of that list, both
+        // taken from this transaction's consistent snapshot.
         let (listed, merged) = store
             .transaction(|| {
                 let mut listed = p.listed;
