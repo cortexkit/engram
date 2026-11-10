@@ -16,6 +16,7 @@ pub mod publication;
 pub mod publish_wire;
 pub mod refusal;
 pub mod session;
+pub mod session_wire;
 pub mod store;
 
 pub type Id = [u8; 16];
