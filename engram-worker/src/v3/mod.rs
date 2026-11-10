@@ -12,6 +12,7 @@ pub(crate) mod settlement;
 pub mod store;
 pub(crate) mod sweep;
 pub(crate) mod wipe;
+mod wipe_limits;
 
 use worker::{Response, Result};
 

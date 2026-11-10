@@ -793,7 +793,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         .flatten()
         .and_then(|value| hex_to_array::<16>(&value));
     let calling_head = match calling_device {
-        Some(device) => match publication_head_for_state(rows, device) {
+        Some(device) => match publication_head_for_state(rows, device, registers.v3_ready) {
             Ok(head) => head.map(|head| {
                 serde_json::json!({
                     "device": hex(&head.device),
@@ -875,10 +875,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
 fn publication_head_for_state<B: rows_sql::SqlBackend>(
     rows: &rows_sql::SqlRows<B>,
     device: [u8; 16],
+    v3_ready: bool,
 ) -> engram_core::cloud::rows::R<Option<engram_core::cloud::rows::HeadRow>> {
     use engram_core::cloud::rows::{HeadRow, RowsError};
     use engram_core::cloud::v3::store::Store;
-    if !crate::v3::retention::ready(rows)? {
+    if !v3_ready {
         return rows.head(&device);
     }
     let store = crate::v3::store::SqlStore::existing(rows);
@@ -935,9 +936,7 @@ mod state_head_tests {
             sql: &str,
             _: &[SqlParam],
         ) -> std::result::Result<Vec<Vec<u8>>, String> {
-            let value = if sql == "SELECT v3_ready FROM v2_registers WHERE id=1" {
-                serde_json::json!({"v3_ready":1})
-            } else if sql.starts_with("SELECT head FROM v3_floors") {
+            let value = if sql.starts_with("SELECT head FROM v3_floors") {
                 if self.missing_head_table {
                     return Err("no such table: v3_floors".into());
                 }
@@ -972,7 +971,7 @@ mod state_head_tests {
                 Arc::new(ReadOnlyBackend { missing_head_table }),
                 RequestCounters::new(Arc::new(InstanceGauge::new("state-head".into()))),
             ));
-            let result = publication_head_for_state(&rows, [4; 16]);
+            let result = publication_head_for_state(&rows, [4; 16], true);
             if missing_head_table {
                 assert!(
                     result.is_err(),
@@ -983,6 +982,7 @@ mod state_head_tests {
                 assert_eq!(head.manifest_id, [5; 16]);
                 assert_eq!(head.head_hash, [6; 32]);
                 assert_eq!(head.rank, 7);
+                assert_eq!(rows.counting().counters().snapshot().rows_read, 2);
             }
             assert_eq!(rows.counting().counters().snapshot().rows_written, 0);
         }

@@ -1,6 +1,8 @@
 //! The wipe fixture writes raw SQL/R2; it does not depend on v2 publishers.
 use ed25519_dalek::SigningKey;
 use engram_core::control::{self, LifecycleAct, RecordBody};
+#[path = "../src/v3/wipe_limits.rs"]
+mod wipe_limits;
 use engram_worker_harness::{
     self as runtime, HttpResponse, V2Credential, WorkerClient, WorkerHarness,
 };
@@ -9,6 +11,7 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
     Mutex, MutexGuard, OnceLock,
 };
+use wipe_limits::DELETE_PAGE;
 
 fn harness() -> MutexGuard<'static, WorkerHarness> {
     static H: OnceLock<Mutex<WorkerHarness>> = OnceLock::new();
@@ -41,6 +44,9 @@ fn expect(r: &HttpResponse, status: u16) -> Value {
 }
 impl Account {
     fn new(h: &WorkerHarness) -> Self {
+        Self::with_old_plan(h, false)
+    }
+    fn with_old_plan(h: &WorkerHarness, old_plan: bool) -> Self {
         static NEXT: AtomicU8 = AtomicU8::new(140);
         let id = [NEXT.fetch_add(1, Ordering::Relaxed); 16];
         let key = SigningKey::from_bytes(&[42; 32]);
@@ -63,7 +69,7 @@ impl Account {
         );
         let head = control::record_hash(&genesis);
         let mut client = h.client_for_account(id).unwrap();
-        expect(&client.post_v2(id,"lifecycle",&json!({"operation":"genesis_create","account_generation":1,"quota_bytes":1000000,"control_head":head,"control_record":control::record_to_bytes(&genesis),"device":device}),V2Credential::AccountJwt).unwrap(),200);
+        expect(&client.post_v2(id,"lifecycle",&json!({"operation":"genesis_create","account_generation":1,"quota_bytes":1000000,"control_head":head,"control_record":control::record_to_bytes(&genesis),"device":device,"test_old_plan":old_plan}),V2Credential::AccountJwt).unwrap(),200);
         client.mint_worker_token(id, &key, head, 1).unwrap();
         let a = Self {
             client,
@@ -137,7 +143,7 @@ impl Account {
             if result["complete"] == true {
                 return;
             }
-            assert!(result["rows_deleted"].as_u64().unwrap() <= 256);
+            assert!(result["rows_deleted"].as_u64().unwrap() <= DELETE_PAGE as u64);
         }
         panic!("wipe did not finish");
     }
@@ -203,31 +209,54 @@ fn success(r: reqwest::blocking::Response) -> Value {
 #[test]
 fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
     let h = harness();
-    let a = Account::new(&h);
-    // Warm the ordinary state route before comparing identical requests.
-    expect(&a.client.state(a.id).unwrap(), 200);
-    let before = a.client.state(a.id).unwrap();
-    expect(&before, 200);
-    let before = before.row_counters().expect("state row counters").rows_read;
-    for n in 0..100 {
-        a.sql(format!(
-            "CREATE TABLE v2_cost_probe_{n:03}(id INTEGER PRIMARY KEY)"
-        ));
+    for (old_plan, sweep_armed, expected) in
+        [(true, false, 28), (false, false, 28), (false, true, 29)]
+    {
+        let a = Account::with_old_plan(&h, old_plan);
+        assert_eq!(
+            a.reg()["v3_ready"],
+            u64::from(!old_plan),
+            "the budget fixture must exercise the requested readiness"
+        );
+        if sweep_armed {
+            expect(
+                &a.hook(json!({"operation":"sweep_fixture","data":{"action":"init"}})),
+                200,
+            );
+            assert_eq!(
+                a.query("SELECT COUNT(*) AS n FROM v2_tasks WHERE kind=110 AND task_key=''")[0]
+                    ["n"],
+                1
+            );
+        }
+        // Warm the ordinary state route before comparing identical requests.
+        expect(&a.client.state(a.id).unwrap(), 200);
+        let before = a.client.state(a.id).unwrap();
+        expect(&before, 200);
+        let before = before.row_counters().expect("state row counters").rows_read;
+        for n in 0..100 {
+            a.sql(format!(
+                "CREATE TABLE v2_cost_probe_{n:03}(id INTEGER PRIMARY KEY)"
+            ));
+        }
+        let after = a.client.state(a.id).unwrap();
+        expect(&after, 200);
+        let after = after.row_counters().expect("state row counters").rows_read;
+        println!(
+        "ordinary state rows read: old_plan={old_plan}, sweep_armed={sweep_armed}, before={before}, after 100 unrelated schema tables={after}"
+    );
+        // An armed sweep adds the progress row from SELECT cursor,deadline FROM
+        // v2_tasks WHERE kind=110 AND task_key=''. Old-plan state skips that
+        // query; a ready account without a sweep row pays no returned-row cost.
+        assert_eq!(
+            before, expected,
+            "ordinary state keeps its exact old-plan or ready-account row-read budget"
+        );
+        assert_eq!(
+            after, before,
+            "the backup-wipe fence must not scan the account schema on ordinary requests"
+        );
     }
-    let after = a.client.state(a.id).unwrap();
-    expect(&after, 200);
-    let after = after.row_counters().expect("state row counters").rows_read;
-    println!(
-        "ordinary state rows read: before={before}, after 100 unrelated schema tables={after}"
-    );
-    assert_eq!(
-        before, 28,
-        "ordinary state keeps its pre-wipe-fence row-read budget"
-    );
-    assert_eq!(
-        after, before,
-        "the backup-wipe fence must not scan the account schema on ordinary requests"
-    );
 }
 
 #[test]
@@ -693,7 +722,9 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
     for name in &erased {
         assert!(a.count(name) > 0, "unseeded {name}");
     }
-    a.sql("WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<600) INSERT INTO v2_retired SELECT printf('%08d',x),x FROM n");
+    let retired_rows = DELETE_PAGE + 1;
+    a.sql(format!("WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<{retired_rows}) INSERT INTO v2_retired SELECT printf('%08d',x),x FROM n"));
+    assert_eq!(a.count("v2_retired"), retired_rows as u64);
     a.sql("WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<600) INSERT INTO v2_stream_entries SELECT x'01',x'02',x,x'03',zeroblob(5) FROM n");
     a.sql("WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<600) INSERT INTO v2_wrappers SELECT CAST(printf('%08d',x) AS BLOB),x'03',7 FROM n");
     for kind in (0..=14).chain([100, 101, 102, 110, 120, 121]) {
@@ -740,6 +771,7 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
     );
     let mut pages = 0;
     let mut r2_retries = 0;
+    let mut retired_delete_pages = 0;
     loop {
         let p = a.fixture(json!({"action":"progress"}));
         if p["wiping"] == false {
@@ -747,6 +779,7 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
         }
         assert!(pages < 150, "wipe stuck");
         let before = a.query(&total_sql)[0]["n"].as_u64().unwrap();
+        let retired_before = a.count("v2_retired");
         let cursor = p["progress"]["r2_cursor"].clone();
         expect(
             &a.hook(json!({"operation":"crash_after","point":"WipePage"})),
@@ -765,7 +798,13 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
             "page {pages} increased rows {before}->{after}; progress {p}; result {}",
             crashed.text()
         );
-        assert!(before - after <= 256, "unbounded delete page");
+        assert!(
+            before - after <= DELETE_PAGE as u64,
+            "unbounded delete page"
+        );
+        if a.count("v2_retired") < retired_before {
+            retired_delete_pages += 1;
+        }
         println!("wipe page {pages}: {} SQL rows deleted", before - after);
         let next = a.fixture(json!({"action":"progress"}));
         if p["progress"]["wrappers_done"] == true && p["progress"]["r2_done"] == false {
@@ -780,6 +819,10 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
         pages += 1;
     }
     assert!(pages > 50 && r2_retries >= 1);
+    assert!(
+        retired_delete_pages > 1,
+        "a table larger than DELETE_PAGE must take multiple crashed alarms"
+    );
     for (table, bytes) in kept_before {
         assert_eq!(a.snapshot(&table), bytes, "kept table {table}");
     }

@@ -573,7 +573,11 @@ fn c1_generations_fields_from_v3() {
     assert_eq!(row["device"], "01".repeat(16));
     assert_eq!(row["rank"], 7);
     assert_eq!(row["manifest_id"], "07".repeat(16));
-    assert_eq!(row["commit_hash"], "07".repeat(32));
+    assert_eq!(
+        row["commit_hash"],
+        "08".repeat(32),
+        "generations must expose the signed-head digest, not the 07 replay digest"
+    );
     assert_eq!(row["captured_at"], now);
     assert_eq!(row["state"], "quarantined");
     assert!(rows["next"].is_null());
