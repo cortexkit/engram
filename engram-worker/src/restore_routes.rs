@@ -6,7 +6,7 @@ use worker::{Method, Request, Response, Result};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
-enum RestoreRequest {
+pub(crate) enum RestoreRequest {
     #[serde(rename = "pin_set")]
     Set {
         pin_id: [u8; 16],
@@ -20,10 +20,10 @@ enum RestoreRequest {
     Release { pin_id: [u8; 16] },
 }
 
-pub(super) const MAX_PIN_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
-pub(super) const MAX_ACCOUNT_PINS: u64 = 64;
+pub(crate) const MAX_PIN_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
+pub(crate) const MAX_ACCOUNT_PINS: u64 = 64;
 
-pub(super) fn pin_deadline(now: u64, expires_at: u64) -> std::result::Result<(), RowsError> {
+pub(crate) fn pin_deadline(now: u64, expires_at: u64) -> std::result::Result<(), RowsError> {
     crate::bounded_sql_integer(expires_at).map_err(|code| RowsError::InvalidInput(code.into()))?;
     if expires_at <= now {
         return Err(RowsError::InvalidInput("pin_expired".into()));
@@ -41,6 +41,16 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
 ) -> Option<Result<Response>> {
     if req.method() != Method::Post || !req.path().ends_with("/restore") {
         return None;
+    }
+    let v3_ready = match crate::v3::retention::ready(rows) {
+        Ok(ready) => ready,
+        Err(error) => return Some(crate::internal_error("restore", &error)),
+    };
+    if v3_ready {
+        return Some(
+            crate::v3::retention::handle(crate::v3::routes::Route::PinSet, req, rows, account_do)
+                .await,
+        );
     }
     let caller = req
         .headers()

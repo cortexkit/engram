@@ -3513,7 +3513,52 @@ impl<B: SqlBackend> SqlRows<B> {
         Ok(())
     }
 
+    fn legacy_retention_enabled(&self) -> R<bool> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(!crate::v3::retention::ready(self)?)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ready = self
+                .counting
+                .query_typed::<V2CountSqlRow>(
+                    "SELECT v3_ready AS count FROM v2_registers WHERE id=1",
+                    &[],
+                )
+                .map_err(RowsError::Storage)?
+                .first()
+                .and_then(|r| r.count)
+                .unwrap_or(0)
+                != 0;
+            if ready {
+                Err(RowsError::Storage(
+                    "v3 retention requires real workerd; host rows adapter is legacy-only".into(),
+                ))
+            } else {
+                Ok(true)
+            }
+        }
+    }
     fn apply_publish_effect(&self, effect: &Effect, publication_task_key: Option<&str>) -> R<()> {
+        // The host row adapter serves the legacy-row crate in tests/it. The v3
+        // bridge is exercised in real workerd by c1_floor_rank_stale_and_recapture;
+        // a host v3 account is an error, not permission to apply legacy effects.
+        #[cfg(target_arch = "wasm32")]
+        if crate::v3::retention::lifecycle_effect(self, effect)? {
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(
+            effect,
+            Effect::SetFloorRelease { .. }
+                | Effect::SetTask(TaskRow {
+                    kind: TaskKind::Demotion,
+                    ..
+                })
+        ) {
+            self.legacy_retention_enabled()?;
+        }
         if let Effect::AccountStateAttempt(_) = effect {
             self.counting.exec_direct("CREATE TABLE IF NOT EXISTS v2_account_state (id INTEGER PRIMARY KEY CHECK(id=1), attempt_hour INTEGER NOT NULL)", &[]).map_err(RowsError::Storage)?;
         }
@@ -3959,7 +4004,7 @@ impl<B: SqlBackend> SqlRows<B> {
                     Effect::InsertDelete(_) => Some(TaskKind::DeleteExecute),
                     Effect::QueueIntentRevoke(_) => Some(TaskKind::IntentRevoke),
                     Effect::SetSessionSettleHold(_) => Some(TaskKind::ReservationSweep),
-                    Effect::UpdateRegisters(row) if row.retention_keep_generations>0 => Some(TaskKind::Demotion),
+                    Effect::UpdateRegisters(row) if row.retention_keep_generations>0 && self.legacy_retention_enabled()? => Some(TaskKind::Demotion),
                     _ => None,
                 };
                 if let Some(kind)=kind { kinds.insert(task_kind_code(kind)); }
@@ -6302,6 +6347,39 @@ mod index_membership_tests {
                 "only registration writes create membership schema"
             );
         }
+    }
+
+    #[test]
+    fn c1_host_adapter_refuses_v3_retention() {
+        let backend = Arc::new(IndexSqlEnvironment::new());
+        backend
+            .execute(
+                "CREATE TABLE v2_registers(id INTEGER PRIMARY KEY,v3_ready INTEGER)",
+                &[],
+            )
+            .unwrap();
+        backend
+            .execute("INSERT INTO v2_registers VALUES(1,1)", &[])
+            .unwrap();
+        let rows = SqlRows::new(CountingSql::new(
+            backend,
+            RequestCounters::new(Arc::new(InstanceGauge::new("c1-host-refusal".into()))),
+        ));
+        assert!(rows
+            .legacy_retention_enabled()
+            .unwrap_err()
+            .to_string()
+            .contains("v3 retention requires real workerd"));
+        let effect = Effect::SetTask(TaskRow {
+            kind: TaskKind::Demotion,
+            cursor: None,
+            deadline: 0,
+        });
+        assert!(rows
+            .apply_publish_effect(&effect, None)
+            .unwrap_err()
+            .to_string()
+            .contains("v3 retention requires real workerd"));
     }
 
     #[test]

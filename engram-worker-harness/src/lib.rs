@@ -2001,10 +2001,22 @@ impl WorkerHarness {
     /// grace window (`RECLAMATION_GRACE_MS`, seven days) is far longer than
     /// any test can wait.
     pub fn age_account_clock(&mut self, account_id: [u8; 16], by_ms: u64) -> Result<(), String> {
-        self.with_restore_pin_sql(account_id, |connection| age_clock(connection, by_ms))?;
-        // The local runtime must instantiate the account after a restart to
-        // re-arm its aged alarms. Production Cloudflare alarms fire without
-        // this wake; edge-only object GETs must not be responsible for it.
+        self.with_restore_pin_sql(account_id, |connection| age_clock(connection, by_ms))
+    }
+
+    /// [`Self::age_account_clock`], then wake the account so its alarm runs
+    /// without waiting for the test's next request. The local runtime re-arms
+    /// a Durable Object's alarm only once something instantiates the object
+    /// after the restart; production Cloudflare fires alarms without that.
+    /// Use this only in tests that wait for the alarm alone. A test whose next
+    /// step is its own account request must not wake first, or the alarm can
+    /// run before that request and take the work the request meant to do.
+    pub fn age_account_clock_and_wake(
+        &mut self,
+        account_id: [u8; 16],
+        by_ms: u64,
+    ) -> Result<(), String> {
+        self.age_account_clock(account_id, by_ms)?;
         let account = self.client_for_account(account_id)?;
         assert_response(&account.state(account_id)?, 200, "wake aged account alarms")
     }

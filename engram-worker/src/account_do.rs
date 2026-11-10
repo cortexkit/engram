@@ -8,7 +8,7 @@ use worker::*;
 #[path = "purge_lifecycle.rs"]
 mod purge_lifecycle;
 #[path = "routes_v2.rs"]
-mod routes_v2;
+pub(crate) mod routes_v2;
 #[path = "rows_sql.rs"]
 pub mod rows_sql;
 #[path = "session_forward_locks.rs"]
@@ -1441,6 +1441,11 @@ impl EngramAccountDo {
         if let Some(task) = crate::v3::sweep::due_task(&rows, now) {
             return self.run_v3_alarm(task, &rows, now).await;
         }
+        if let Some(task) = crate::v3::retention::due_task(&rows, now)
+            .map_err(|e| Error::RustError(e.to_string()))?
+        {
+            return self.run_v3_alarm(task, &rows, now).await;
+        }
         if crate::do_rows::storage(&self.state)
             .get::<u64>("purge_usage_frozen_at")
             .await?
@@ -1539,7 +1544,9 @@ impl EngramAccountDo {
             AlarmTask::PublishExpiry => v3::publish::alarm(task, rows, self, now).await,
             AlarmTask::ResolveAbandoned => v3::settlement::alarm(task, rows, self, now).await,
             AlarmTask::Retention | AlarmTask::PinSweep | AlarmTask::GenerationRemoval => {
-                v3::retention::alarm(task, rows, self, now).await
+                let response = v3::retention::alarm(task, rows, self, now).await;
+                self.rearm_publish_alarm(rows).await?;
+                response
             }
             AlarmTask::Sweep => v3::sweep::alarm(task, rows, self, now).await,
             AlarmTask::IndexExpiry => v3::sessions::alarm(task, rows, self, now).await,
@@ -2020,7 +2027,7 @@ impl EngramAccountDo {
 
     /// Re-read the durable purge fence in the same transaction as ownership.
     /// A request admitted before purge may resume from R2 after the wipe.
-    async fn in_ownership_transaction<B, T, F>(
+    pub(crate) async fn in_ownership_transaction<B, T, F>(
         &self,
         rows: &rows_sql::SqlRows<B>,
         work: F,

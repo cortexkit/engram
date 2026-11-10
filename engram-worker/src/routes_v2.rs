@@ -96,13 +96,13 @@ mod lifecycle_routes;
 #[path = "purge_routes.rs"]
 mod purge_routes;
 #[path = "read_routes.rs"]
-mod read_routes;
+pub(crate) mod read_routes;
 #[path = "reclamation_routes.rs"]
 mod reclamation_routes;
 #[path = "recovery_routes.rs"]
 mod recovery_routes;
 #[path = "restore_routes.rs"]
-mod restore_routes;
+pub(crate) mod restore_routes;
 #[path = "roster_routes.rs"]
 mod roster_routes;
 #[path = "session_routes.rs"]

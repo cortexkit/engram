@@ -82,6 +82,7 @@ enum Command {
     RunAlarm { task: AlarmTask },
     RunSweepPhase { phase: SweepPhase },
     StoreConformance,
+    RetentionFixture { data: serde_json::Value },
     Reset,
 }
 
@@ -111,6 +112,9 @@ pub(crate) async fn dispatch<B: SqlBackend + 'static>(
                     return super::sweep::run_phase(phase, rows, account, rows.request_time()).await
                 }
                 Command::StoreConformance => return super::store::conformance_response(rows),
+                Command::RetentionFixture { data } => {
+                    return super::retention::fixture(rows, account, &req.path(), data).await
+                }
                 Command::Reset => *account.v3_hooks.borrow_mut() = Controls::default(),
             }
             Response::ok("configured")
