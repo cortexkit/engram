@@ -1441,7 +1441,9 @@ impl EngramAccountDo {
         if let Some(response) = crate::v3::sessions::run_due(&rows, self, now).await {
             return response;
         }
-        if let Some(task) = crate::v3::sweep::due_task(&rows, now) {
+        if let Some(task) =
+            crate::v3::sweep::due_task(&rows, now).map_err(|e| Error::RustError(e.to_string()))?
+        {
             return self.run_v3_alarm(task, &rows, now).await;
         }
         if let Some(task) = crate::v3::retention::due_task(&rows, now)
@@ -1551,12 +1553,21 @@ impl EngramAccountDo {
                 self.rearm_publish_alarm(rows).await?;
                 response
             }
-            AlarmTask::Sweep => v3::sweep::alarm(task, rows, self, now).await,
+            AlarmTask::Sweep => {
+                let response = v3::sweep::alarm(task, rows, self, now).await?;
+                self.rearm_publish_alarm(rows).await?;
+                Ok(response)
+            }
             AlarmTask::IndexExpiry => v3::sessions::alarm(task, rows, self, now).await,
             AlarmTask::BackupWipe | AlarmTask::Purge => {
                 v3::wipe::alarm(task, rows, self, now).await
             }
         }
+    }
+
+    pub(crate) async fn sweep_frozen(&self) -> Result<bool> {
+        let (followup, frozen) = self.purge_runtime_state().await?;
+        Ok(frozen || followup.is_some_and(|f| !f.ready))
     }
 
     /// One run of the usage drain: seal completed hours into pending facts,
