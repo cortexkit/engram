@@ -18458,9 +18458,12 @@ impl EngramState {
             }
         };
         // Debug builds only: grow the binary declaration with entries sharing
-        // the real closure. Shared membership costs transport bytes but no
-        // additional claims or PUTs. Reason strings are not part of the v3
-        // stream, so inflating skipped reasons would not exercise page bounds.
+        // the real closure, so a test can push the declaration across the
+        // cloud's per-page byte limit and force a multi-page commit. Shared
+        // members add declaration bytes but no new uploads, so the cloud
+        // reserves and receives nothing extra. Skipped-entry reasons are not
+        // sent in the binary declaration pages, so inflating them would leave
+        // the page count unchanged.
         let declaration = match params["testInflateDeclarationBytes"].as_u64() {
             Some(padding) if cfg!(debug_assertions) => {
                 let mut declaration = declaration;
