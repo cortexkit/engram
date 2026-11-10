@@ -2053,6 +2053,7 @@ struct V2RegistersSqlRow {
     stream_bytes: i64,
     wrapper_bytes: i64,
     v3_ready: i64,
+    backup_wiping: i64,
     claimed_objects: u64,
     pending_claim_objects: u64,
     abandoned_kept_objects: u64,
@@ -2062,6 +2063,13 @@ struct V2RegistersSqlRow {
     purging: i64,
     retention_keep_generations: i64,
     retention_keep_days: Option<i64>,
+}
+
+struct FenceRegisterSnapshot(Arc<Mutex<Option<(u64, V2RegistersSqlRow)>>>);
+impl Drop for FenceRegisterSnapshot {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2487,6 +2495,7 @@ pub struct SqlRows<B: SqlBackend> {
     schema_ready: Arc<std::sync::atomic::AtomicBool>,
     index_schema_ready: Arc<std::sync::atomic::AtomicBool>,
     agent_sync_schema_ready: Arc<std::sync::atomic::AtomicBool>,
+    fence_registers: Arc<Mutex<Option<(u64, V2RegistersSqlRow)>>>,
 }
 
 impl<B: SqlBackend> SqlRows<B> {
@@ -2560,6 +2569,7 @@ impl<B: SqlBackend> SqlRows<B> {
             schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             agent_sync_schema_ready,
             index_schema_ready,
+            fence_registers: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -2796,11 +2806,66 @@ impl<B: SqlBackend> SqlRows<B> {
         &self.counting
     }
 
+    /// Read the wipe flag with the account-existence check already needed at
+    /// request entry. Missing columns occur only before the one-time upgrade.
+    pub fn account_wipe_state(&self) -> R<Option<bool>> {
+        #[derive(Deserialize)]
+        struct State {
+            backup_wiping: i64,
+        }
+        match self
+            .counting
+            .query_typed::<State>("SELECT backup_wiping FROM v2_registers WHERE id=1", &[])
+        {
+            Ok(rows) => Ok(rows.first().map(|r| r.backup_wiping != 0)),
+            Err(error) if error.contains("no such table: v2_registers") => Ok(None),
+            Err(error) if error.contains("no such column: backup_wiping") => {
+                self.account_exists().map(|exists| exists.then_some(false))
+            }
+            Err(error) => Err(RowsError::Storage(error)),
+        }
+    }
+
+    fn register_row(&self) -> R<Option<V2RegistersSqlRow>> {
+        self.counting.query_typed::<V2RegistersSqlRow>(
+            "SELECT used_bytes,stream_bytes,wrapper_bytes,v3_ready,backup_wiping,claimed_objects,pending_claim_objects,abandoned_kept_objects,deleting_objects,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days FROM v2_registers WHERE id=1",&[])
+            .map(|rows|rows.into_iter().next().map(Tracked::into_inner)).map_err(RowsError::Storage)
+    }
+
+    /// The fresh transaction fence also supplies the next register read. The
+    /// snapshot exists only during synchronous work, never across an await,
+    /// and any intervening counted write invalidates it.
+    pub fn with_backup_wipe_fence<T>(&mut self, work: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let row = match self.register_row() {
+            Ok(row) => row,
+            Err(RowsError::Storage(error)) if error.contains("no such table: v2_registers") => None,
+            Err(RowsError::Storage(error)) if error.contains("no such column") => {
+                if self.account_wipe_state()? == Some(true) {
+                    return Err(RowsError::Conflict("backup_wipe_in_progress".into()));
+                }
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        if row.as_ref().is_some_and(|r| r.backup_wiping != 0) {
+            return Err(RowsError::Conflict("backup_wipe_in_progress".into()));
+        }
+        *self.fence_registers.lock().unwrap() = row.map(|r| {
+            (
+                self.counting.counters.rows_written.load(Ordering::SeqCst),
+                r,
+            )
+        });
+        let _snapshot = FenceRegisterSnapshot(Arc::clone(&self.fence_registers));
+        work(self)
+    }
+
     pub fn fork(&self) -> Self {
         Self {
             request_now: self.request_now,
             product_meters: self.product_meters,
             product_test_clock: self.product_test_clock,
+            fence_registers: Arc::new(Mutex::new(None)),
             // Forks can be rolled back by an outer storage transaction; do not
             // publish their schema-readiness guesses to the parent instance.
             schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(
@@ -3138,7 +3203,7 @@ impl<B: SqlBackend> SqlRows<B> {
             // retried page is told apart from a different one at its position.
             "CREATE TABLE IF NOT EXISTS v2_publication_pages (pub_id BLOB NOT NULL, page_index INTEGER NOT NULL, digest BLOB NOT NULL, PRIMARY KEY(pub_id, page_index))",
             "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER NOT NULL, task_key TEXT NOT NULL, cursor TEXT, deadline INTEGER NOT NULL, PRIMARY KEY(kind, task_key))",
-            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER, stream_bytes INTEGER NOT NULL DEFAULT 0, wrapper_bytes INTEGER NOT NULL DEFAULT 0, v3_ready INTEGER NOT NULL DEFAULT 0, unspent_allotment INTEGER NOT NULL DEFAULT 0, claimed_bytes INTEGER NOT NULL DEFAULT 0, claimed_objects INTEGER NOT NULL DEFAULT 0, pending_claim_bytes INTEGER NOT NULL DEFAULT 0, pending_claim_objects INTEGER NOT NULL DEFAULT 0, abandoned_kept_bytes INTEGER NOT NULL DEFAULT 0, abandoned_kept_objects INTEGER NOT NULL DEFAULT 0, deleting_bytes INTEGER NOT NULL DEFAULT 0, deleting_objects INTEGER NOT NULL DEFAULT 0, uploaded_bytes INTEGER NOT NULL DEFAULT 0, unknown_bytes INTEGER NOT NULL DEFAULT 0 CHECK(unknown_bytes=0), unknown_objects INTEGER NOT NULL DEFAULT 0 CHECK(unknown_objects=0), open_claim_count INTEGER NOT NULL DEFAULT 0, in_flight_deletion_count INTEGER NOT NULL DEFAULT 0, event_seq INTEGER NOT NULL DEFAULT 0, watermark INTEGER NOT NULL DEFAULT 0, halted INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER, stream_bytes INTEGER NOT NULL DEFAULT 0, wrapper_bytes INTEGER NOT NULL DEFAULT 0, v3_ready INTEGER NOT NULL DEFAULT 0, backup_wiping INTEGER NOT NULL DEFAULT 0, backup_wipe_progress TEXT, unspent_allotment INTEGER NOT NULL DEFAULT 0, claimed_bytes INTEGER NOT NULL DEFAULT 0, claimed_objects INTEGER NOT NULL DEFAULT 0, pending_claim_bytes INTEGER NOT NULL DEFAULT 0, pending_claim_objects INTEGER NOT NULL DEFAULT 0, abandoned_kept_bytes INTEGER NOT NULL DEFAULT 0, abandoned_kept_objects INTEGER NOT NULL DEFAULT 0, deleting_bytes INTEGER NOT NULL DEFAULT 0, deleting_objects INTEGER NOT NULL DEFAULT 0, uploaded_bytes INTEGER NOT NULL DEFAULT 0, unknown_bytes INTEGER NOT NULL DEFAULT 0 CHECK(unknown_bytes=0), unknown_objects INTEGER NOT NULL DEFAULT 0 CHECK(unknown_objects=0), open_claim_count INTEGER NOT NULL DEFAULT 0, in_flight_deletion_count INTEGER NOT NULL DEFAULT 0, event_seq INTEGER NOT NULL DEFAULT 0, watermark INTEGER NOT NULL DEFAULT 0, halted INTEGER NOT NULL DEFAULT 0)",
             "CREATE TABLE IF NOT EXISTS v2_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB NOT NULL, parent_manifest_id BLOB, published_at INTEGER NOT NULL, key_epoch INTEGER NOT NULL, state INTEGER NOT NULL, cursor TEXT, retire_after INTEGER, PRIMARY KEY(device, rank))",
             "CREATE INDEX IF NOT EXISTS v2_generations_manifest ON v2_generations(manifest_id, device, rank)",
             "CREATE TABLE IF NOT EXISTS v2_generation_entries (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, disposition INTEGER NOT NULL, object_count INTEGER NOT NULL, entry_state INTEGER NOT NULL, state_at INTEGER, cursor TEXT, edges_seen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(device, rank, entry_pseudonym))",
@@ -3231,6 +3296,8 @@ impl<B: SqlBackend> SqlRows<B> {
                     "stream_bytes INTEGER NOT NULL DEFAULT 0",
                     "wrapper_bytes INTEGER NOT NULL DEFAULT 0",
                     "v3_ready INTEGER NOT NULL DEFAULT 0",
+                    "backup_wiping INTEGER NOT NULL DEFAULT 0",
+                    "backup_wipe_progress TEXT",
                     "unspent_allotment INTEGER NOT NULL DEFAULT 0",
                     "claimed_bytes INTEGER NOT NULL DEFAULT 0",
                     "claimed_objects INTEGER NOT NULL DEFAULT 0",
@@ -5013,15 +5080,14 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 
     fn registers(&self) -> R<Registers> {
-        let rows = self
-            .counting
-            .query_typed::<V2RegistersSqlRow>(
-                "SELECT used_bytes,stream_bytes,wrapper_bytes,v3_ready,claimed_objects,pending_claim_objects,abandoned_kept_objects,deleting_objects,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days FROM v2_registers WHERE id = 1",
-                &[],
-            )
-            .map_err(RowsError::Storage)?;
-        if let Some(row) = rows.first() {
-            let row = row.deref();
+        let snapshot = self.fence_registers.lock().unwrap().take();
+        let row = match snapshot.filter(|(writes, _)| {
+            *writes == self.counting.counters.rows_written.load(Ordering::SeqCst)
+        }) {
+            Some((_, row)) => Some(row),
+            None => self.register_row()?,
+        };
+        if let Some(row) = row {
             return Ok(Registers {
                 account_incarnation: self
                     .counting
@@ -6453,6 +6519,58 @@ mod index_membership_tests {
         let after = rows.counting().counters().snapshot();
         assert_eq!(after.rows_read, before.rows_read);
         assert_eq!(after.rows_written, before.rows_written);
+    }
+
+    #[test]
+    fn backup_wipe_fence_reuses_register_read_only_inside_synchronous_transaction() {
+        let mut rows = regression_rows();
+        rows.apply(&[Effect::UpdateRegisters(Registers {
+            quota_bytes: 100,
+            ..Registers::default()
+        })])
+        .unwrap();
+        let before = rows.counting().counters().snapshot().rows_read;
+        assert_eq!(rows.registers().unwrap().quota_bytes, 100);
+        let ordinary = rows.counting().counters().snapshot().rows_read - before;
+        let before = rows.counting().counters().snapshot().rows_read;
+        rows.with_backup_wipe_fence(|page| {
+            assert_eq!(page.registers()?.quota_bytes, 100);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            rows.counting().counters().snapshot().rows_read - before,
+            ordinary,
+            "the fence reuses the already-required keyed register read"
+        );
+        assert!(rows.fence_registers.lock().unwrap().is_none());
+        rows.with_backup_wipe_fence(|page| {
+            page.counting()
+                .exec_direct("UPDATE v2_registers SET quota_bytes=200 WHERE id=1", &[])
+                .unwrap();
+            assert_eq!(
+                page.registers()?.quota_bytes,
+                200,
+                "an intervening write invalidates the snapshot"
+            );
+            assert!(page.fork().fence_registers.lock().unwrap().is_none());
+            Ok(())
+        })
+        .unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rows.with_backup_wipe_fence::<()>(|_| panic!("injected fence panic"))
+        }));
+        assert!(panicked.is_err());
+        assert!(rows.fence_registers.lock().unwrap().is_none());
+        rows.counting()
+            .exec_direct("UPDATE v2_registers SET backup_wiping=1 WHERE id=1", &[])
+            .unwrap();
+        assert_eq!(rows.account_wipe_state().unwrap(), Some(true));
+        assert_eq!(
+            rows.with_backup_wipe_fence(|_| panic!("a wiping account must refuse before work")),
+            Err::<(), _>(RowsError::Conflict("backup_wipe_in_progress".into()))
+        );
+        assert!(rows.fence_registers.lock().unwrap().is_none());
     }
 
     fn regression_rows() -> SqlRows<IndexSqlEnvironment> {

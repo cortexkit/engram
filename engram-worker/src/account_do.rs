@@ -545,7 +545,7 @@ impl EngramAccountDo {
         let work = move || -> rows_sql::R<_> {
             // A request's admission is not authorization to write after an await:
             // purge can erase the account, or replace it with a new enrollment.
-            if !page.account_exists()? {
+            if page.account_wipe_state()? != Some(false) {
                 return Ok(None);
             }
             let incarnation = page.registers()?.account_incarnation;
@@ -616,14 +616,17 @@ impl EngramAccountDo {
                 rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters.clone()))
                     .with_request_time(request_now)
                     .with_schema_state(Arc::clone(&self.publish_schema_ready));
-            if !rows
-                .account_exists()
-                .map_err(|e| Error::RustError(e.to_string()))?
-            {
+            let account_state = rows
+                .account_wipe_state()
+                .map_err(|e| Error::RustError(e.to_string()))?;
+            if account_state.is_none() {
                 return self
                     .attach_test_counters(Response::error("account not found", 404)?, &counters);
             }
             let post = req.method() == Method::Post;
+            if account_state == Some(true) {
+                return crate::typed_error(409, "backup_wipe_in_progress");
+            }
             let incarnation = post
                 .then(|| self.capture_request_incarnation(&rows))
                 .transpose()?;
@@ -711,11 +714,40 @@ impl EngramAccountDo {
             )
             .with_request_time(request_now)
             .with_schema_state(Arc::clone(&self.publish_schema_ready));
-        if purge_request && wiping {
-            // The registers and migration markers may already be erased. Do
-            // not bootstrap schema or consult account state between wipe pages.
+        let account_state = rows
+            .account_wipe_state()
+            .map_err(|e| Error::RustError(e.to_string()))?;
+        if purge_request
+            && (wiping
+                || (account_state.is_none() && followup.as_ref().is_some_and(|f| f.wipe.is_some())))
+        {
+            // Registers may already be erased. Resume the live checkpoint
+            // without bootstrapping schema, and acknowledge a terminal-ready
+            // retry even after the account rows are gone.
             let response = self.resume_purge_wipe(&rows).await?;
             return self.attach_test_counters(response, &counters);
+        }
+        // The backup checkpoint is independent of purge and survives every
+        // SQL/R2 page. Fence requests before schema preparation or dispatch:
+        // even reads can initialize migration rows in a partially emptied table.
+        let backup_wiping = account_state == Some(true);
+        if backup_wiping
+            && !(crate::test_hooks_enabled(&self.env) && req.path().ends_with("/test-v3"))
+        {
+            match crate::v3::wipe::refuse_write(&rows) {
+                Err(rows_sql::RowsError::Conflict(code)) => return crate::typed_error(409, &code),
+                Err(error) => return crate::internal_error("backup wipe fence", &error),
+                Ok(()) => {}
+            }
+        }
+        #[cfg(feature = "test-hooks")]
+        if crate::test_hooks_enabled(&self.env)
+            && req.path().ends_with("/test-v3")
+            && (backup_wiping || req.url()?.query() == Some("quiet_wipe=1"))
+        {
+            return crate::v3::hooks::dispatch(&mut req, &rows, self)
+                .await
+                .unwrap_or_else(|| Response::error("not found", 404));
         }
         if (req.path().ends_with("/meter") || req.path().ends_with("/session-meter"))
             && followup.is_some()
@@ -728,9 +760,7 @@ impl EngramAccountDo {
             return Response::ok("purged");
         }
 
-        let enrolled = rows
-            .account_exists()
-            .map_err(|e| Error::RustError(e.to_string()))?;
+        let enrolled = account_state.is_some();
         if !enrolled {
             if crate::test_hooks_enabled(&self.env) && req.path().ends_with("/test-usage") {
                 let response = self.test_usage_route(&mut req, &rows).await?;
@@ -1349,6 +1379,11 @@ impl EngramAccountDo {
         .map_err(|error| Error::RustError(error.to_string()))
     }
 
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn test_backup_wipe_alarm(&self) -> Result<Response> {
+        self.alarm_inner().await
+    }
+
     async fn alarm_inner(&self) -> Result<Response> {
         if crate::test_hooks_enabled(&self.env)
             && crate::do_rows::storage(&self.state)
@@ -1418,9 +1453,10 @@ impl EngramAccountDo {
             .with_product_meters(self.product_meters, false)
             .with_request_time(now)
             .with_schema_state(Arc::clone(&self.publish_schema_ready));
-        if !rows
-            .account_exists()
-            .map_err(|e| Error::RustError(e.to_string()))?
+        let account_state = rows
+            .account_wipe_state()
+            .map_err(|e| Error::RustError(e.to_string()))?;
+        if account_state.is_none()
             && crate::do_rows::storage(&self.state)
                 .get::<u64>("purge_usage_frozen_at")
                 .await?
@@ -1430,6 +1466,11 @@ impl EngramAccountDo {
                 crate::do_rows::storage(&self.state).delete_alarm().await?;
             }
             return Response::ok("account not found");
+        }
+        if account_state == Some(true) {
+            return self
+                .run_v3_alarm(crate::v3::routes::AlarmTask::BackupWipe, &rows, now)
+                .await;
         }
         rows.prepare_publish_schema()
             .map_err(|error| Error::RustError(error.to_string()))?;
@@ -1545,6 +1586,11 @@ impl EngramAccountDo {
         now: u64,
     ) -> Result<Response> {
         use crate::v3::{self, routes::AlarmTask};
+        if task != AlarmTask::BackupWipe
+            && v3::wipe::active(rows).map_err(|e| Error::RustError(e.to_string()))?
+        {
+            return Response::ok("backup wipe in progress");
+        }
         match task {
             AlarmTask::PublishExpiry => v3::publish::alarm(task, rows, self, now).await,
             AlarmTask::ResolveAbandoned => v3::settlement::alarm(task, rows, self, now).await,
@@ -1566,6 +1612,16 @@ impl EngramAccountDo {
     }
 
     pub(crate) async fn sweep_frozen(&self) -> Result<bool> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(
+                Arc::new(self.worker_sql.clone()),
+                rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge)),
+            ));
+            if crate::v3::wipe::active(&rows).map_err(|e| Error::RustError(e.to_string()))? {
+                return Ok(true);
+            }
+        }
         let (followup, frozen) = self.purge_runtime_state().await?;
         Ok(frozen || followup.is_some_and(|f| !f.ready))
     }
@@ -2085,7 +2141,7 @@ impl EngramAccountDo {
                             ));
                         }
                     }
-                    let result = work(&mut write_rows);
+                    let result = write_rows.with_backup_wipe_fence(work);
                     let refused = result.is_err();
                     *captured.borrow_mut() = Some(result);
                     if refused {
@@ -2105,7 +2161,7 @@ impl EngramAccountDo {
         {
             let _ = ownership;
             let mut write_rows = rows.fork();
-            work(&mut write_rows)
+            write_rows.with_backup_wipe_fence(work)
         }
     }
 
