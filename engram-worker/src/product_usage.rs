@@ -76,8 +76,10 @@ fn save_live<B: SqlBackend>(rows: &SqlRows<B>, fold: &StorageFoldState) -> R<()>
 }
 
 fn live_total<B: SqlBackend>(rows: &SqlRows<B>) -> R<u64> {
+    // Each account selects its live-byte source with v3_ready. Until that
+    // flag is set, its legacy plan still maintains the Live object total.
     rows.usage_scalar(
-        "SELECT used_bytes-stream_bytes-wrapper_bytes-unspent_allotment-pending_claim_bytes-abandoned_kept_bytes-deleting_bytes AS scalar FROM v2_registers WHERE id=1",
+        "SELECT CASE WHEN r.v3_ready=1 THEN r.used_bytes-r.stream_bytes-r.wrapper_bytes-r.unspent_allotment-r.pending_claim_bytes-r.abandoned_kept_bytes-r.deleting_bytes ELSE COALESCE((SELECT bytes FROM v2_object_totals WHERE state=1),0) END AS scalar FROM (SELECT 1) LEFT JOIN v2_registers r ON r.id=1",
         &[],
     )?
     .map(count)
@@ -92,9 +94,9 @@ fn live_total<B: SqlBackend>(rows: &SqlRows<B>) -> R<u64> {
 /// one immutable start (`metered_since`) per resource at `now`, so coverage
 /// begins at activation even on a quiet account that never uploads or
 /// restores. The `stored_live_byte_hours` level starts from the
-/// quota registers, which every claim transition keeps current, so an
-/// account that already holds objects costs one keyed
-/// read here instead of a scan of its objects.
+/// account's live total: the legacy Live total while v3_ready is unset and
+/// the quota registers afterwards. Both sources are keyed reads, never an
+/// object scan; `live_total` owns the account-plan selection.
 pub fn activate<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
     if !rows.product_meters || now == 0 || live(rows)?.is_some() {
         return Ok(());
