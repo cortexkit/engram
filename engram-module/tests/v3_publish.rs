@@ -103,6 +103,13 @@ fn scenario(mode: &str) {
             assert!(state["calling_device_head"]["manifest_id"].is_string());
             let readiness = worker.account_rows(account,"SELECT v3_ready FROM v2_registers WHERE id=1").unwrap();
             assert_eq!(readiness[0][0].as_deref(), Some("1"), "wrapper-first genesis must be v3 ready");
+            if mode == "reuse" {
+                let sweep = worker.account_rows(account,"SELECT deadline FROM v2_tasks WHERE kind=110").unwrap();
+                assert_eq!(sweep.len(),1,"the first v3 commit must arm the daily sweep");
+                let deadline: u64 = sweep[0][0].as_deref().unwrap().parse().unwrap();
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+                assert!(deadline > now && deadline <= now + 24*60*60*1000,"first sweep deadline: {deadline}");
+            }
             let raised = client.post_v2(account,"lifecycle",&json!({"operation":"quota_set","quota_bytes":100_000_001}),engram_worker_harness::V2Credential::AccountJwt).unwrap();
             assert_eq!(raised.status,200,"{}",raised.text());
             let readiness = worker.account_rows(account,"SELECT v3_ready FROM v2_registers WHERE id=1").unwrap();
@@ -125,8 +132,13 @@ fn scenario(mode: &str) {
         let aside = daemon.temp_dir.join("staging-aside");
         std::fs::rename(&staging, &aside).unwrap();
         let target = daemon.temp_dir.join("restore-first");
+        if mode == "cloud_only" {
+            let db = rusqlite::Connection::open(daemon.temp_dir.join("data/cortexkit/engram/store.db")).unwrap();
+            assert_eq!(db.execute("DELETE FROM generations WHERE device_seq=1",[]).unwrap(),1,"the restore must resolve its manifest digest through /generations, not the local ledger");
+        }
         call(&mut stream, route, "restore.run", json!({"generation":first["result"]["generation"],"targetRoot":target,"workerUrl":proxy.url(),"accountJwt":jwt}), true).await;
         assert_eq!(std::fs::read(target.join("configs_tree/stable.bin")).unwrap(), payload);
+        if mode == "cloud_only" { return; }
         std::fs::rename(&aside, &staging).unwrap();
         proxy.take_requests();
         let mut second_params = params.clone();
@@ -271,6 +283,10 @@ fn scenario(mode: &str) {
 #[test]
 fn v3_fresh_reuse_and_cloud_restore() {
     scenario("reuse");
+}
+#[test]
+fn v3_cloud_only_generation_uses_manifest_digest_not_replay_digest() {
+    scenario("cloud_only");
 }
 #[test]
 fn v3_resume_keeps_receipts_and_reads_back_lost_commit() {

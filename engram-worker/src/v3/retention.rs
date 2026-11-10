@@ -955,7 +955,10 @@ fn generation_response<B: SqlBackend>(req: &Request, rows: &SqlRows<B>) -> Resul
         } else {
             ""
         };
-        let page=query::<_,ListRow>(rows,&format!("SELECT device,rank,manifest_id,commit_hash,published_at,state FROM v3_generations {predicate} ORDER BY device,rank LIMIT {GENERATIONS_PAGE_ROWS}"),&args)?;
+        // The listing's commit hash authenticates the signed root manifest.
+        // The stored commit_hash instead identifies a replayed publish request;
+        // exposing it as a CommitRef would make cloud-only restores fail.
+        let page=query::<_,ListRow>(rows,&format!("SELECT device,rank,manifest_id,head_hash AS commit_hash,published_at,state FROM v3_generations {predicate} ORDER BY device,rank LIMIT {GENERATIONS_PAGE_ROWS}"),&args)?;
         let next = if page.len() == GENERATIONS_PAGE_ROWS {
             let last = page.last().unwrap();
             Some(generation_key_cursor(

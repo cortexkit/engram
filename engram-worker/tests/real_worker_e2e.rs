@@ -923,6 +923,9 @@ impl V2Account {
                 "control_head": control_head,
                 "control_record": record,
                 "device": pseudonym,
+                // These scenarios use the legacy object ledger and retention
+                // walker, not generation sets. Both test-hook gates are required.
+                "test_old_plan": true,
             }),
             V2Credential::AccountJwt,
             std::time::Duration::from_secs(60),

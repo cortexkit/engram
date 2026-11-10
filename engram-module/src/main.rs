@@ -31394,31 +31394,52 @@ mod tests {
             "reservation must charge the published generation"
         );
         drop(proxy);
-        // Claiming a fresh object creates its v2_objects row even before PUT.
-        // Inspect all such rows, so a claimed-but-never-uploaded repo object
-        // cannot hide behind a clean list of received PUT requests.
+        // The new plan stores batches rather than per-object ledger rows.
+        // Inspect all claim ids at the wire as well as durable batch bytes so
+        // a claimed-but-never-uploaded object cannot hide behind the PUT set.
         let ks = state.enrollment().unwrap();
-        let objects = worker
-            .account_rows(
-                ks.account_id,
-                "SELECT lower(hex(object_id)) FROM v2_objects ORDER BY object_id",
-            )
-            .unwrap();
-        let claimed = objects
-            .into_iter()
-            .map(|row| row[0].clone().unwrap())
+        let claimed = requests
+            .iter()
+            .filter_map(|request| request.json_body.as_ref())
+            .filter(|body| body["request"]["op"] == "v3.claim_batch")
+            .flat_map(|body| body["request"]["claims"].as_array().unwrap())
+            .map(|claim| {
+                hex16(
+                    &serde_json::from_value::<engram_core::client_ops::PublishClaim>(claim.clone())
+                        .unwrap()
+                        .object_id,
+                )
+            })
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(claimed, allowed, "every declared object must be claimed");
-        let reservations = worker
+        let batch_bytes = worker
             .account_rows(
                 ks.account_id,
                 &format!(
-                    "SELECT bytes FROM v2_reservations WHERE pub_id = X'{}'",
+                    "SELECT SUM(bytes) FROM v3_claim_batches WHERE domain=0 AND owner=X'{}'",
                     hex16(&row.pub_id)
                 ),
             )
             .unwrap();
-        assert_eq!(reservations, vec![vec![Some(row.staged_bytes.to_string())]]);
+        assert_eq!(
+            batch_bytes,
+            vec![vec![Some(row.staged_bytes.to_string())]],
+            "the Worker must durably record every claimed wire byte"
+        );
+        let reservations = worker
+            .account_rows(
+                ks.account_id,
+                &format!(
+                    "SELECT state,unspent_allotment FROM v3_reservations WHERE pub_id = X'{}'",
+                    hex16(&row.pub_id)
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            reservations,
+            vec![vec![Some("1".into()), Some("0".into())]],
+            "the exact reservation is committed with no unspent bytes"
+        );
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
         drop(worker);
