@@ -331,6 +331,15 @@ macro_rules! integer {
     })*};
 }
 integer!(u8, u32, u64);
+impl<A: Binary, B: Binary> Binary for (A, B) {
+    fn write(&self, out: &mut Vec<u8>) {
+        self.0.write(out);
+        self.1.write(out);
+    }
+    fn read(input: &mut &[u8]) -> Result<Self> {
+        Ok((A::read(input)?, B::read(input)?))
+    }
+}
 impl Binary for bool {
     fn write(&self, out: &mut Vec<u8>) {
         u8::from(*self).write(out);
@@ -586,29 +595,16 @@ record!(Mark { at, seq, ids });
 
 impl<B: SqlBackend> Store for SqlStore<'_, B> {
     fn registers(&self) -> Result<Registers> {
+        // SQLite exposes booleans as integers; JSON's boolean expression keeps
+        // the core register shape independent of that storage representation.
         #[derive(Deserialize)]
         struct Row {
-            used_bytes: u64,
-            quota_bytes: u64,
-            stream_bytes: u64,
-            wrapper_bytes: u64,
-            event_seq: u64,
-            watermark: u64,
-            halted: i64,
+            payload: String,
         }
-        let mut rows=self.query::<Row>("SELECT used_bytes,quota_bytes,stream_bytes,wrapper_bytes,event_seq,watermark,halted FROM v2_registers WHERE id=1",&[])?;
-        Ok(rows
-            .pop()
-            .map(|r| Registers {
-                used_bytes: r.used_bytes,
-                quota_bytes: r.quota_bytes,
-                stream_bytes: r.stream_bytes,
-                wrapper_bytes: r.wrapper_bytes,
-                event_seq: r.event_seq,
-                watermark: r.watermark,
-                halted: r.halted != 0,
-            })
-            .unwrap_or_default())
+        let row = self.query::<Row>("SELECT json_object('used_bytes',used_bytes,'quota_bytes',quota_bytes,'stream_bytes',stream_bytes,'wrapper_bytes',wrapper_bytes,'unspent_allotment',unspent_allotment,'claimed_bytes',claimed_bytes,'claimed_objects',claimed_objects,'pending_claim_bytes',pending_claim_bytes,'pending_claim_objects',pending_claim_objects,'abandoned_kept_bytes',abandoned_kept_bytes,'abandoned_kept_objects',abandoned_kept_objects,'deleting_bytes',deleting_bytes,'deleting_objects',deleting_objects,'uploaded_bytes',uploaded_bytes,'event_seq',event_seq,'watermark',watermark,'halted',json(CASE WHEN halted=0 THEN 'false' ELSE 'true' END)) AS payload FROM v2_registers WHERE id=1", &[])?;
+        row.first()
+            .map(|r| serde_json::from_str(&r.payload).map_err(|_| Refusal::SetCorrupt))
+            .unwrap_or_else(|| Ok(Registers::default()))
     }
     fn reservation(&self, id: Id) -> Result<Option<Reservation>> {
         self.one(
@@ -702,8 +698,8 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
     }
     fn uncharged(&self, id: Id) -> Result<bool> {
         Ok(self
-            .read_chunks::<Id>("v3_uncharged", None)?
-            .binary_search(&id)
+            .read_chunks::<(Id, u64)>("v3_uncharged", None)?
+            .binary_search_by_key(&id, |(id, _)| *id)
             .is_ok())
     }
     fn deletions(&self) -> Result<Vec<Deletion>> {
@@ -732,6 +728,27 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
 }
 
 impl<B: SqlBackend> SqlStore<'_, B> {
+    pub fn prune_uncharged(&self, now: u64) -> Result<()> {
+        const RETAIN_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+        let values = self.read_chunks::<(Id, u64)>("v3_uncharged", None)?;
+        let effects = values
+            .into_iter()
+            .filter(|(_, at)| now.saturating_sub(*at) >= RETAIN_MS)
+            .map(|(id, _)| Effect::RemoveUncharged(id))
+            .collect::<Vec<_>>();
+        if !effects.is_empty() {
+            self.apply(&effects)?;
+        }
+        Ok(())
+    }
+
+    pub fn uncharged_deadline(&self) -> Result<Option<u64>> {
+        Ok(self
+            .read_chunks::<(Id, u64)>("v3_uncharged", None)?
+            .into_iter()
+            .map(|(_, at)| at.saturating_add(30 * 24 * 60 * 60 * 1000))
+            .min())
+    }
     fn read_chunks<T: Binary>(&self, table: &str, epoch: Option<i64>) -> Result<Vec<T>> {
         #[derive(Deserialize)]
         struct Row {
@@ -795,9 +812,10 @@ impl<B: SqlBackend> SqlStore<'_, B> {
 
     pub fn apply(&self, effects: &[Effect]) -> Result<()> {
         self.transaction(|| {
+            let uploaded_before = if effects.iter().any(|e|matches!(e,Effect::Registers(_))) { Some(self.registers()?.uploaded_bytes) } else { None };
             let mut candidates:Option<BTreeMap<Id,Candidate>>=None;
             let mut scan:Option<BTreeMap<Id,Candidate>>=None;
-            let mut uncharged:Option<BTreeSet<Id>>=None;
+            let mut uncharged:Option<BTreeMap<Id,u64>>=None;
             for effect in effects {
                 match effect {
                     Effect::Candidate(c)=>{if candidates.is_none(){candidates=Some(self.candidates()?.into_iter().map(|c|(c.object.id,c)).collect());}candidates.as_mut().unwrap().insert(c.object.id,c.clone());}
@@ -808,9 +826,9 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                         if scan.is_none(){scan=Some(self.scan_candidates()?.into_iter().map(|c|(c.object.id,c)).collect());}
                         let candidates=candidates.as_mut().unwrap();candidates.retain(|_,c|c.abandoned);candidates.append(scan.as_mut().unwrap());
                     }
-                    Effect::Uncharged(id)|Effect::RemoveUncharged(id)=>{
-                        if uncharged.is_none(){uncharged=Some(self.read_chunks::<Id>("v3_uncharged",None)?.into_iter().collect());}
-                        let set=uncharged.as_mut().unwrap();if matches!(effect,Effect::Uncharged(_)){set.insert(*id);}else{set.remove(id);}
+                    Effect::Uncharged(id,_)|Effect::RemoveUncharged(id)=>{
+                        if uncharged.is_none(){uncharged=Some(self.read_chunks::<(Id,u64)>("v3_uncharged",None)?.into_iter().collect());}
+                        let set=uncharged.as_mut().unwrap();if let Effect::Uncharged(_,at)=effect{set.insert(*id,*at);}else{set.remove(id);}
                     }
                     Effect::Mark(mark)=>{
                         scan=Some(BTreeMap::new());
@@ -829,6 +847,9 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             }
             if let Some(values)=scan{self.write_chunks("v3_candidates",Some(1),&values.into_values().collect::<Vec<_>>())?;}
             if let Some(values)=uncharged{self.write_chunks("v3_uncharged",None,&values.into_iter().collect::<Vec<_>>())?;}
+            if let Some(before) = uploaded_before {
+                crate::rows_sql::usage_rows::product::v3_changed(self.rows, before).map_err(storage_error)?;
+            }
             Ok(())
         })
     }
@@ -889,7 +910,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
     }
     fn apply_row(&self, effect: &Effect) -> Result<()> {
         match effect {
-            Effect::Registers(r)=>self.exec("INSERT INTO v2_registers(id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days,stream_bytes,wrapper_bytes,event_seq,watermark,halted) VALUES(1,?,?,0,0,0,0,0,NULL,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET used_bytes=excluded.used_bytes,quota_bytes=excluded.quota_bytes,stream_bytes=excluded.stream_bytes,wrapper_bytes=excluded.wrapper_bytes,event_seq=excluded.event_seq,watermark=excluded.watermark,halted=excluded.halted",&[number(r.used_bytes)?,number(r.quota_bytes)?,number(r.stream_bytes)?,number(r.wrapper_bytes)?,number(r.event_seq)?,number(r.watermark)?,SqlParam::Integer(i64::from(r.halted))]),
+            Effect::Registers(r)=>self.exec("INSERT INTO v2_registers(id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days,stream_bytes,wrapper_bytes,event_seq,watermark,halted,unspent_allotment,claimed_bytes,claimed_objects,pending_claim_bytes,pending_claim_objects,abandoned_kept_bytes,abandoned_kept_objects,deleting_bytes,deleting_objects,uploaded_bytes,open_claim_count,in_flight_deletion_count) VALUES(1,?,?,0,0,0,0,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET used_bytes=excluded.used_bytes,quota_bytes=excluded.quota_bytes,stream_bytes=excluded.stream_bytes,wrapper_bytes=excluded.wrapper_bytes,event_seq=excluded.event_seq,watermark=excluded.watermark,halted=excluded.halted,unspent_allotment=excluded.unspent_allotment,claimed_bytes=excluded.claimed_bytes,claimed_objects=excluded.claimed_objects,pending_claim_bytes=excluded.pending_claim_bytes,pending_claim_objects=excluded.pending_claim_objects,abandoned_kept_bytes=excluded.abandoned_kept_bytes,abandoned_kept_objects=excluded.abandoned_kept_objects,deleting_bytes=excluded.deleting_bytes,deleting_objects=excluded.deleting_objects,uploaded_bytes=excluded.uploaded_bytes,open_claim_count=excluded.open_claim_count,in_flight_deletion_count=excluded.in_flight_deletion_count",&[number(r.used_bytes)?,number(r.quota_bytes)?,number(r.stream_bytes)?,number(r.wrapper_bytes)?,number(r.event_seq)?,number(r.watermark)?,SqlParam::Integer(i64::from(r.halted)),number(r.unspent_allotment)?,number(r.claimed_bytes)?,number(r.claimed_objects)?,number(r.pending_claim_bytes)?,number(r.pending_claim_objects)?,number(r.abandoned_kept_bytes)?,number(r.abandoned_kept_objects)?,number(r.deleting_bytes)?,number(r.deleting_objects)?,number(r.uploaded_bytes)?,number(r.pending_claim_objects)?,number(r.deleting_objects)?]),
             Effect::Reservation(r)=>{
                 let payload=self.encode_record(owner(15,r.pub_id),r,false)?;
                 self.exec("INSERT INTO v3_reservations(pub_id,device,state,bytes,unspent_allotment,expires_at,sources,payload) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(pub_id) DO UPDATE SET device=excluded.device,state=excluded.state,bytes=excluded.bytes,unspent_allotment=excluded.unspent_allotment,expires_at=excluded.expires_at,sources=excluded.sources,payload=excluded.payload",&[blob(r.pub_id),blob(r.device),SqlParam::Integer(match r.state{ReservationState::Open=>0,ReservationState::Committed=>1,ReservationState::Expired=>2}),number(r.unspent)?,number(r.unspent)?,number(r.expires_at)?,blob(encode(&r.sources)),blob(payload)])
@@ -950,7 +971,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                 self.exec("INSERT INTO v3_deletion_batches(epoch,seq,batch_id,state,members,bytes,decremented,deleted_at) VALUES(?,0,?,?,?,?,?,?) ON CONFLICT(epoch,seq) DO UPDATE SET batch_id=excluded.batch_id,state=excluded.state,members=excluded.members,bytes=excluded.bytes,decremented=excluded.decremented,deleted_at=excluded.deleted_at",&[blob(d.batch_id),blob(d.batch_id),SqlParam::Integer(match d.state{DeleteState::Claimed=>0,DeleteState::IntentWritten=>1,DeleteState::Deleted=>2}),blob(payload),number(bytes)?,SqlParam::Integer(i64::from(d.decremented)),d.deleted_at.map_or(Ok(SqlParam::Null),number)?])
             }
             Effect::RemoveDeletion(id)=>self.delete_records("v3_deletion_batches","members","epoch=? AND seq=0",&[blob(id)]),
-            Effect::Uncharged(_)|Effect::RemoveUncharged(_)|Effect::Candidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates|Effect::RemoveCandidate(_)|Effect::Mark(_)=>unreachable!("chunk effects are coalesced by apply"),
+            Effect::Uncharged(_,_)|Effect::RemoveUncharged(_)|Effect::Candidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates|Effect::RemoveCandidate(_)|Effect::Mark(_)=>unreachable!("chunk effects are coalesced by apply"),
         }
     }
 }
@@ -1047,6 +1068,7 @@ fn sql_conformance<B: SqlBackend>(store: &SqlStore<B>) -> Result<()> {
         "UPDATE v2_registers SET v3_ready=1,pending_claim_bytes=27 WHERE id=1",
         &[],
     )?;
+    let registers = store.registers()?;
     store.apply(&[Effect::Registers(registers)])?;
     let legacy = crate::rows_sql::AccountRows::registers(store.rows).map_err(storage_error)?;
     crate::rows_sql::AccountRows::apply(

@@ -41,10 +41,25 @@ pub(crate) const READ_BUDGET_MS: u64 = 1_000;
 
 pub(crate) fn build<S: AccountRows>(rows: &S, account: String, at_ms: u64) -> R<AccountState> {
     let registers = rows.registers()?;
-    let objects = ObjectCounts {
-        live: rows.object_state_count(ObjectState::Live)?,
-        delete_pending: rows.object_state_count(ObjectState::DeletePending)?,
-        claimed: rows.object_state_count(ObjectState::Claimed)?,
+    let objects = if registers.v3_ready {
+        ObjectCounts {
+            live: registers
+                .claimed_objects
+                .checked_sub(registers.pending_claim_objects)
+                .and_then(|n| n.checked_sub(registers.abandoned_kept_objects))
+                .and_then(|n| n.checked_sub(registers.deleting_objects))
+                .ok_or_else(|| {
+                    crate::rows_sql::RowsError::Storage("invalid live object registers".into())
+                })?,
+            delete_pending: registers.deleting_objects,
+            claimed: registers.pending_claim_objects,
+        }
+    } else {
+        ObjectCounts {
+            live: rows.object_state_count(ObjectState::Live)?,
+            delete_pending: rows.object_state_count(ObjectState::DeletePending)?,
+            claimed: rows.object_state_count(ObjectState::Claimed)?,
+        }
     };
     let newest_generation = rows.newest_published_generation()?.map(|head| Generation {
         number: head.number,
@@ -135,6 +150,28 @@ pub(crate) async fn send(_: &worker::Env, _: &str) -> worker::Result<Option<Refu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v3_snapshot_counts_objects_from_registers_without_object_rows() {
+        use crate::rows_sql::{Effect, MemRows, Registers};
+        let mut rows = MemRows::new();
+        rows.apply(&[Effect::UpdateRegisters(Registers {
+            v3_ready: true,
+            used_bytes: 900,
+            claimed_objects: 12,
+            pending_claim_objects: 3,
+            abandoned_kept_objects: 2,
+            deleting_objects: 1,
+            ..Default::default()
+        })])
+        .unwrap();
+        let record = serde_json::to_value(build(&rows, "account".into(), 1).unwrap()).unwrap();
+        assert_eq!(record["used_bytes"], 900);
+        assert_eq!(
+            record["objects"],
+            serde_json::json!({"live":6,"delete_pending":1,"claimed":3})
+        );
+    }
 
     /// The expected text is the `accepted` body from the account service's
     /// receiver vectors (cortexkit-cloud

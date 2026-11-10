@@ -280,15 +280,24 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
     let keys = ReceiptKeys::derive(&crate::receipt_key(&account.env)?);
     if route == Route::CommitPage {
         let bytes = req.bytes().await?;
-        return respond(page(rows, &store, &bytes, device, now));
+        let result = page(rows, &store, &bytes, device, now);
+        // A malformed payload can still identify its owner. Refuse and expire
+        // that owner's declaration even if the rest of the page cannot decode.
+        let pub_id = bytes
+            .strip_prefix(b"ECP3")
+            .and_then(|b| b.get(..16))
+            .and_then(|b| b.try_into().ok());
+        return match (result, pub_id) {
+            (Err(error), Some(pub_id)) => {
+                respond_commit_error(rows, &store, pub_id, device, now, error)
+            }
+            (result, _) => respond(result),
+        };
     }
     let envelope = match req.json::<Envelope>().await {
         Ok(e) => e,
         Err(_) => return crate::typed_error(400, "invalid_request"),
     };
-    if let Err(error) = fence(rows, envelope.control_head.0) {
-        return respond(Err(error));
-    }
     match envelope.request {
         PublishRequest::Reserve {
             pub_id,
@@ -312,6 +321,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                 state: ReservationState::Open,
             };
             store.apply(&decide::reserve(&store, reservation, now)?)?;
+            super::settlement::arm(rows, now).map_err(corrupt)?;
             Ok(Reply::Reserved { pub_id })
         })),
         PublishRequest::ClaimBatch {
@@ -338,6 +348,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                 },
                 now,
             )?)?;
+            super::settlement::arm(rows, now).map_err(corrupt)?;
             let batch = store.batch(key)?.ok_or(Refusal::SetCorrupt)?;
             let context = ReceiptContext::from_verified_account(account_id, generation);
             Ok(Reply::Claimed {
@@ -355,17 +366,23 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                     .collect(),
             })
         })),
-        PublishRequest::CommitBegin(b) => respond(begin(
-            rows,
-            &store,
-            Header {
-                control_head: envelope.control_head,
-                begin: b,
-                published_at: now,
-            },
-            device,
-            now,
-        )),
+        PublishRequest::CommitBegin(b) => {
+            let pub_id = b.pub_id.0;
+            match begin(
+                rows,
+                &store,
+                Header {
+                    control_head: envelope.control_head,
+                    begin: b,
+                    published_at: now,
+                },
+                device,
+                now,
+            ) {
+                Ok(reply) => respond(Ok(reply)),
+                Err(error) => respond_commit_error(rows, &store, pub_id, device, now, error),
+            }
+        }
         request @ PublishRequest::Commit { .. } => {
             commit(
                 rows,
@@ -385,11 +402,11 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
 
 pub(crate) async fn alarm<B: SqlBackend + 'static>(
     task: super::routes::AlarmTask,
-    _rows: &SqlRows<B>,
-    _account: &EngramAccountDo,
-    _now: u64,
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    now: u64,
 ) -> Result<Response> {
-    super::unimplemented(&format!("{task:?}"))
+    super::settlement::alarm(task, rows, account, now).await
 }
 
 struct Prepared {
@@ -405,10 +422,10 @@ fn prepare<B: SqlBackend>(
     device: Id,
     now: u64,
 ) -> Decision<Prepared> {
+    open(store, pub_id, device, now)?;
     let h = header(rows, pub_id)?;
     let b = &h.begin;
     fence(rows, h.control_head.0)?;
-    open(store, pub_id, device, now)?;
     if b.device.0 != device {
         return Err(Refusal::HeadConflict);
     }
@@ -709,6 +726,7 @@ async fn commit<B: SqlBackend>(
         // The legacy journal has no production writer or reader; commit leaves it empty.
         exec(rows,"DELETE FROM v3_staging WHERE pub_id=?", &[blob(pub_id.0)])?;
         finish_publication_integration();
+        super::settlement::arm(rows,now).map_err(corrupt)?;
         Ok(Reply::HeadCasCommitted {manifest_id:*manifest_id,rank:*rank})
     });
     match result {
@@ -724,8 +742,8 @@ fn respond_commit_error<B: SqlBackend>(
     now: u64,
     error: Refusal,
 ) -> Result<Response> {
-    if error == Refusal::ReuseNotInSource {
-        let missing = (|| -> Decision<Option<Id>> {
+    let missing = if error == Refusal::ReuseNotInSource {
+        (|| -> Decision<Option<Id>> {
             let p = prepare(rows, store, pub_id, device, now)?;
             let reservation = store.reservation(pub_id)?.ok_or(Refusal::ClaimExpired)?;
             let sources = reservation
@@ -743,7 +761,38 @@ fn respond_commit_error<B: SqlBackend>(
             }))
         })()
         .ok()
-        .flatten();
+        .flatten()
+    } else {
+        None
+    };
+    let cleanup = store.transaction(|| {
+        if let Some(p) = store.reservation(pub_id)? {
+            if p.device == device
+                && p.state == ReservationState::Open
+                && (p.expires_at <= now
+                    || matches!(
+                        error,
+                        Refusal::InvalidInput
+                            | Refusal::HeadConflict
+                            | Refusal::ClaimBatchConflict
+                            | Refusal::ReuseNotInSource
+                            | Refusal::ReuseBeingDeleted
+                            | Refusal::AdditionWithoutClaim
+                            | Refusal::ReceiptInvalid
+                            | Refusal::SetDigestMismatch
+                            | Refusal::ClosureDigestMismatch
+                    ))
+            {
+                super::settlement::expire(rows, store, pub_id)?;
+                super::settlement::arm(rows, now).map_err(corrupt)?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = cleanup {
+        return respond(Err(e));
+    }
+    if error == Refusal::ReuseNotInSource {
         return Ok(
             Response::from_json(&engram_core::cloud::v3::refusal::RefusalReply {
                 code: error,

@@ -77,7 +77,7 @@ fn save_live<B: SqlBackend>(rows: &SqlRows<B>, fold: &StorageFoldState) -> R<()>
 
 fn live_total<B: SqlBackend>(rows: &SqlRows<B>) -> R<u64> {
     rows.usage_scalar(
-        "SELECT bytes AS scalar FROM v2_object_totals WHERE state=1",
+        "SELECT used_bytes-stream_bytes-wrapper_bytes-unspent_allotment-pending_claim_bytes-abandoned_kept_bytes-deleting_bytes AS scalar FROM v2_registers WHERE id=1",
         &[],
     )?
     .map(count)
@@ -92,8 +92,8 @@ fn live_total<B: SqlBackend>(rows: &SqlRows<B>) -> R<u64> {
 /// one immutable start (`metered_since`) per resource at `now`, so coverage
 /// begins at activation even on a quiet account that never uploads or
 /// restores. The `stored_live_byte_hours` level starts from the
-/// `v2_object_totals` row for state Live, which every object state change
-/// keeps current, so an account that already holds objects costs one keyed
+/// quota registers, which every claim transition keeps current, so an
+/// account that already holds objects costs one keyed
 /// read here instead of a scan of its objects.
 pub fn activate<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
     if !rows.product_meters || now == 0 || live(rows)?.is_some() {
@@ -174,6 +174,32 @@ pub fn object_changed<B: SqlBackend>(
             count(new.as_ref().unwrap().wire_len)?,
             now,
         )?;
+    }
+    Ok(())
+}
+
+/// Fold at the transition's timestamp, using the level before that transition
+/// for elapsed time. Replays leave the cumulative upload register unchanged.
+pub fn v3_changed<B: SqlBackend>(rows: &SqlRows<B>, uploaded_before: u64) -> R<()> {
+    if !rows.product_meters {
+        return Ok(());
+    }
+    let now = rows.request_time();
+    activate(rows, now)?;
+    let mut meta = rows.usage_meta_at(now)?;
+    integrate(rows, &mut meta, live_total(rows)?, now, false)?;
+    rows.save_usage_meta(&meta)?;
+    let uploaded = rows
+        .usage_scalar(
+            "SELECT uploaded_bytes AS scalar FROM v2_registers WHERE id=1",
+            &[],
+        )?
+        .unwrap_or(0);
+    let delta = count(uploaded)?
+        .checked_sub(uploaded_before)
+        .ok_or_else(|| storage("upload register regressed".into()))?;
+    if delta != 0 {
+        record(rows, UsageResource::UploadedBytes, delta, now)?;
     }
     Ok(())
 }

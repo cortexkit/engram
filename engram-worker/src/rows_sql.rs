@@ -2050,6 +2050,13 @@ struct V2RegistersSqlRow {
     account_generation: i64,
     delete_episode_seq: i64,
     used_bytes: i64,
+    stream_bytes: i64,
+    wrapper_bytes: i64,
+    v3_ready: i64,
+    claimed_objects: u64,
+    pending_claim_objects: u64,
+    abandoned_kept_objects: u64,
+    deleting_objects: u64,
     quota_bytes: i64,
     current_rank: i64,
     purging: i64,
@@ -3131,7 +3138,7 @@ impl<B: SqlBackend> SqlRows<B> {
             // retried page is told apart from a different one at its position.
             "CREATE TABLE IF NOT EXISTS v2_publication_pages (pub_id BLOB NOT NULL, page_index INTEGER NOT NULL, digest BLOB NOT NULL, PRIMARY KEY(pub_id, page_index))",
             "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER NOT NULL, task_key TEXT NOT NULL, cursor TEXT, deadline INTEGER NOT NULL, PRIMARY KEY(kind, task_key))",
-            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER, stream_bytes INTEGER NOT NULL DEFAULT 0, wrapper_bytes INTEGER NOT NULL DEFAULT 0, v3_ready INTEGER NOT NULL DEFAULT 0, unspent_allotment INTEGER NOT NULL DEFAULT 0, claimed_bytes INTEGER NOT NULL DEFAULT 0, claimed_objects INTEGER NOT NULL DEFAULT 0, pending_claim_bytes INTEGER NOT NULL DEFAULT 0, pending_claim_objects INTEGER NOT NULL DEFAULT 0, abandoned_kept_bytes INTEGER NOT NULL DEFAULT 0, abandoned_kept_objects INTEGER NOT NULL DEFAULT 0, deleting_bytes INTEGER NOT NULL DEFAULT 0, deleting_objects INTEGER NOT NULL DEFAULT 0, unknown_bytes INTEGER NOT NULL DEFAULT 0 CHECK(unknown_bytes=0), unknown_objects INTEGER NOT NULL DEFAULT 0 CHECK(unknown_objects=0), open_claim_count INTEGER NOT NULL DEFAULT 0, in_flight_deletion_count INTEGER NOT NULL DEFAULT 0, event_seq INTEGER NOT NULL DEFAULT 0, watermark INTEGER NOT NULL DEFAULT 0, halted INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER, stream_bytes INTEGER NOT NULL DEFAULT 0, wrapper_bytes INTEGER NOT NULL DEFAULT 0, v3_ready INTEGER NOT NULL DEFAULT 0, unspent_allotment INTEGER NOT NULL DEFAULT 0, claimed_bytes INTEGER NOT NULL DEFAULT 0, claimed_objects INTEGER NOT NULL DEFAULT 0, pending_claim_bytes INTEGER NOT NULL DEFAULT 0, pending_claim_objects INTEGER NOT NULL DEFAULT 0, abandoned_kept_bytes INTEGER NOT NULL DEFAULT 0, abandoned_kept_objects INTEGER NOT NULL DEFAULT 0, deleting_bytes INTEGER NOT NULL DEFAULT 0, deleting_objects INTEGER NOT NULL DEFAULT 0, uploaded_bytes INTEGER NOT NULL DEFAULT 0, unknown_bytes INTEGER NOT NULL DEFAULT 0 CHECK(unknown_bytes=0), unknown_objects INTEGER NOT NULL DEFAULT 0 CHECK(unknown_objects=0), open_claim_count INTEGER NOT NULL DEFAULT 0, in_flight_deletion_count INTEGER NOT NULL DEFAULT 0, event_seq INTEGER NOT NULL DEFAULT 0, watermark INTEGER NOT NULL DEFAULT 0, halted INTEGER NOT NULL DEFAULT 0)",
             "CREATE TABLE IF NOT EXISTS v2_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB NOT NULL, parent_manifest_id BLOB, published_at INTEGER NOT NULL, key_epoch INTEGER NOT NULL, state INTEGER NOT NULL, cursor TEXT, retire_after INTEGER, PRIMARY KEY(device, rank))",
             "CREATE INDEX IF NOT EXISTS v2_generations_manifest ON v2_generations(manifest_id, device, rank)",
             "CREATE TABLE IF NOT EXISTS v2_generation_entries (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, disposition INTEGER NOT NULL, object_count INTEGER NOT NULL, entry_state INTEGER NOT NULL, state_at INTEGER, cursor TEXT, edges_seen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(device, rank, entry_pseudonym))",
@@ -3233,6 +3240,7 @@ impl<B: SqlBackend> SqlRows<B> {
                     "abandoned_kept_objects INTEGER NOT NULL DEFAULT 0",
                     "deleting_bytes INTEGER NOT NULL DEFAULT 0",
                     "deleting_objects INTEGER NOT NULL DEFAULT 0",
+                    "uploaded_bytes INTEGER NOT NULL DEFAULT 0",
                     "unknown_bytes INTEGER NOT NULL DEFAULT 0 CHECK(unknown_bytes=0)",
                     "unknown_objects INTEGER NOT NULL DEFAULT 0 CHECK(unknown_objects=0)",
                     "open_claim_count INTEGER NOT NULL DEFAULT 0",
@@ -3848,7 +3856,7 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpdateSupportActiveEntries { dev, rank, id, delta } => ("UPDATE v2_support SET active_entries=active_entries+? WHERE device=? AND rank=? AND object_id=?", vec![SqlParam::Integer(*delta), SqlParam::Blob(dev.to_vec()), SqlParam::Integer(sql_i64(*rank)?), SqlParam::Blob(id.to_vec())]),
             Effect::RecordNonce { nonce, seen_at } => ("INSERT OR REPLACE INTO v2_nonces (nonce,seen_at) VALUES (?,?)", vec![SqlParam::Blob(nonce.to_vec()), SqlParam::Integer(sql_i64(*seen_at)?)]),
             Effect::RecordRate { key, timestamp } => ("INSERT INTO v2_rates (rate_key,timestamp) VALUES (?,?)", vec![SqlParam::Text(key.key.clone()), SqlParam::Integer(sql_i64(*timestamp)?)]),
-            Effect::UpdateRegisters(row) => ("INSERT INTO v2_registers (id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days) VALUES (1,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET used_bytes=excluded.used_bytes,quota_bytes=excluded.quota_bytes,current_rank=excluded.current_rank,account_generation=excluded.account_generation,delete_episode_seq=excluded.delete_episode_seq,purging=excluded.purging,retention_keep_generations=excluded.retention_keep_generations,retention_keep_days=excluded.retention_keep_days", vec![SqlParam::Integer(sql_i64(row.used_bytes)?), SqlParam::Integer(sql_i64(row.quota_bytes)?), SqlParam::Integer(sql_i64(row.current_rank)?), SqlParam::Integer(sql_i64(row.account_generation)?), SqlParam::Integer(sql_i64(row.delete_episode_seq)?), SqlParam::Integer(i64::from(row.purging)), SqlParam::Integer(sql_i64(row.retention_keep_generations)?), row.retention_keep_days.map_or(SqlParam::Null, |days| SqlParam::Integer(i64::from(days)))]),
+            Effect::UpdateRegisters(row) => ("INSERT INTO v2_registers (id,used_bytes,stream_bytes,wrapper_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days) VALUES (1,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET used_bytes=excluded.used_bytes,stream_bytes=excluded.stream_bytes,wrapper_bytes=excluded.wrapper_bytes,quota_bytes=excluded.quota_bytes,current_rank=excluded.current_rank,account_generation=excluded.account_generation,delete_episode_seq=excluded.delete_episode_seq,purging=excluded.purging,retention_keep_generations=excluded.retention_keep_generations,retention_keep_days=excluded.retention_keep_days", vec![SqlParam::Integer(sql_i64(row.used_bytes)?), SqlParam::Integer(sql_i64(row.stream_bytes)?), SqlParam::Integer(sql_i64(row.wrapper_bytes)?), SqlParam::Integer(sql_i64(row.quota_bytes)?), SqlParam::Integer(sql_i64(row.current_rank)?), SqlParam::Integer(sql_i64(row.account_generation)?), SqlParam::Integer(sql_i64(row.delete_episode_seq)?), SqlParam::Integer(i64::from(row.purging)), SqlParam::Integer(sql_i64(row.retention_keep_generations)?), row.retention_keep_days.map_or(SqlParam::Null, |days| SqlParam::Integer(i64::from(days)))]),
             Effect::SetControlHead(head) => ("INSERT OR REPLACE INTO v2_control_meta (id,control_head) VALUES (1,?)", vec![SqlParam::Blob(head.to_vec())]),
             Effect::UpsertWrapper(row) => (
                 "INSERT OR REPLACE INTO v2_wrappers(locator,wire_b3,wire_len) VALUES(?,?,?)",
@@ -4963,7 +4971,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         let rows = self
             .counting
             .query_typed::<V2RegistersSqlRow>(
-                "SELECT used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days FROM v2_registers WHERE id = 1",
+                "SELECT used_bytes,stream_bytes,wrapper_bytes,v3_ready,claimed_objects,pending_claim_objects,abandoned_kept_objects,deleting_objects,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days FROM v2_registers WHERE id = 1",
                 &[],
             )
             .map_err(RowsError::Storage)?;
@@ -4984,6 +4992,13 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 account_generation: row.account_generation as u64,
                 delete_episode_seq: row.delete_episode_seq as u64,
                 used_bytes: row.used_bytes as u64,
+                stream_bytes: row.stream_bytes as u64,
+                wrapper_bytes: row.wrapper_bytes as u64,
+                v3_ready: row.v3_ready != 0,
+                claimed_objects: row.claimed_objects,
+                pending_claim_objects: row.pending_claim_objects,
+                abandoned_kept_objects: row.abandoned_kept_objects,
+                deleting_objects: row.deleting_objects,
                 quota_bytes: row.quota_bytes as u64,
                 current_rank: row.current_rank as u64,
                 purging: row.purging != 0,

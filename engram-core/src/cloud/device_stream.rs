@@ -203,6 +203,7 @@ pub fn append<S: AccountRows>(
             StreamRefusal::StorageCeilingExceeded,
         ));
     };
+    registers.stream_bytes += projected - registers.used_bytes;
     registers.used_bytes = projected;
     let mut effects = Vec::with_capacity(envelopes.len() + 2);
     for (envelope, wire) in envelopes.iter().zip(&request.entries) {

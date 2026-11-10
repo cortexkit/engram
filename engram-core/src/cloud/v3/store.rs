@@ -139,15 +139,46 @@ pub struct PinEvent {
     pub scope: Vec<Id>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct Registers {
     pub used_bytes: u64,
     pub quota_bytes: u64,
     pub stream_bytes: u64,
     pub wrapper_bytes: u64,
+    pub unspent_allotment: u64,
+    pub claimed_bytes: u64,
+    pub claimed_objects: u64,
+    pub pending_claim_bytes: u64,
+    pub pending_claim_objects: u64,
+    pub abandoned_kept_bytes: u64,
+    pub abandoned_kept_objects: u64,
+    pub deleting_bytes: u64,
+    pub deleting_objects: u64,
+    pub uploaded_bytes: u64,
     pub event_seq: u64,
     pub watermark: u64,
     pub halted: bool,
+}
+
+impl Registers {
+    pub fn live_bytes(&self) -> Result<u64> {
+        self.used_bytes
+            .checked_sub(self.stream_bytes)
+            .and_then(|n| n.checked_sub(self.wrapper_bytes))
+            .and_then(|n| n.checked_sub(self.unspent_allotment))
+            .and_then(|n| n.checked_sub(self.pending_claim_bytes))
+            .and_then(|n| n.checked_sub(self.abandoned_kept_bytes))
+            .and_then(|n| n.checked_sub(self.deleting_bytes))
+            .ok_or(Refusal::SetCorrupt)
+    }
+
+    pub fn live_objects(&self) -> Result<u64> {
+        self.claimed_objects
+            .checked_sub(self.pending_claim_objects)
+            .and_then(|n| n.checked_sub(self.abandoned_kept_objects))
+            .and_then(|n| n.checked_sub(self.deleting_objects))
+            .ok_or(Refusal::SetCorrupt)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,7 +264,7 @@ pub enum Effect {
     Pin(Pin),
     PinEvent(PinEvent),
     PrunePinEvents(u64),
-    Uncharged(Id),
+    Uncharged(Id, u64),
     RemoveUncharged(Id),
     Candidate(Candidate),
     ScanCandidate(Candidate),
@@ -299,7 +330,7 @@ impl MemStore {
                 }
                 Effect::PinEvent(e) => next.pin_events.push(e),
                 Effect::PrunePinEvents(seq) => next.pin_events.retain(|e| e.seq > seq),
-                Effect::Uncharged(id) => {
+                Effect::Uncharged(id, _) => {
                     next.uncharged.insert(id);
                 }
                 Effect::RemoveUncharged(id) => {
