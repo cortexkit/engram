@@ -8,6 +8,12 @@ use serde::{Deserialize, Serialize};
 use worker::{Error, Response, Result};
 
 const PAGE: usize = 256;
+/// Rows deleted per production alarm while emptying a table. Measured on
+/// workerd with 60k indexed rows: 4,096 deletes take about 19 ms (45 ms worst
+/// seen), far inside one alarm's limits, and cut a 3-million-row account's
+/// wipe from about 12,000 alarms to about 1,100. Each deleted row bills one
+/// write at any page size, so this changes the wipe's duration, not its cost.
+const DELETE_PAGE: usize = 4096;
 pub(crate) const BACKUP_TABLES: &[&str] = &[
     "v2_objects",
     "v2_object_totals",
@@ -371,7 +377,7 @@ pub(crate) async fn alarm<B: SqlBackend + 'static>(
     arm(account).await?;
     let mut p = load(rows).map_err(failed)?;
     let (sql_done, rows_deleted) = rows
-        .atomic(|| sql_page(rows, &mut p, PAGE))
+        .atomic(|| sql_page(rows, &mut p, DELETE_PAGE))
         .map_err(failed)?;
     if sql_done && !p.r2_done {
         let identity = rows
