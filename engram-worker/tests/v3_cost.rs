@@ -219,10 +219,10 @@ fn measure(acct: &Acct, name: &str, call: impl FnOnce() -> Response) -> Cell {
         rows_written,
         read_present,
         write_present,
-        // The usage probe after the operation is itself one DO request and one
-        // Worker request, and it does no R2 work.
-        do_requests: after.0 - before.0 - 1,
-        worker_requests: after.1 - before.1 - 1,
+        // usage before, then trace-clear, the operation, trace-take, and usage
+        // after. The three probes are not part of the operation.
+        do_requests: after.0 - before.0 - 3,
+        worker_requests: after.1 - before.1 - 3,
         class_a: after.2 - before.2 + i64::from(attempted),
         class_b: after.3 - before.3,
         trace,
@@ -415,7 +415,7 @@ fn publish_shape(
         page_writes +=
             measure(acct, &format!("{label} page {index}"), || acct.page(page)).rows_written;
     }
-    let counts_before = acct.fixture(json!({"action": "counts"}));
+    let chunks_before = acct.fixture(json!({"action": "query", "sql": "SELECT COUNT(*) AS n FROM v3_set_chunks"}));
     let committed = measure(acct, &format!("{label} commit"), || {
         acct.publish(Request::Commit {
             pub_id: Hex([pub_id; 16]),
@@ -425,9 +425,9 @@ fn publish_shape(
             head_hash: Hex([0x11; 32]),
         })
     });
-    let counts_after = acct.fixture(json!({"action": "counts"}));
+    let chunks_after = acct.fixture(json!({"action": "query", "sql": "SELECT COUNT(*) AS n FROM v3_set_chunks"}));
     say(format!(
-        "COST_COUNTS {label} before={counts_before} after={counts_after}"
+        "COST_CHUNKS {label} before={chunks_before} after={chunks_after}"
     ));
     let total_writes = reserve.rows_written
         + claim_writes
