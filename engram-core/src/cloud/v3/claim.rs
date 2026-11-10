@@ -18,6 +18,15 @@ pub struct ReceiptContext {
 }
 
 impl ReceiptContext {
+    /// Call only with values the edge took from a verified worker token and
+    /// carried in its internal header, never a request body or local state.
+    pub fn from_verified_account(account: Id, account_generation: u32) -> Self {
+        Self {
+            account,
+            account_generation,
+        }
+    }
+
     /// Call only after token signature/audience/expiry verification. Generation
     /// is not supplied by a request body or a daemon's local account state.
     pub fn from_verified_token(token: &WorkerTokenClaims) -> Result<Self, Invalid> {

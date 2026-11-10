@@ -1,25 +1,386 @@
-use super::routes::Route;
+//! Publication orchestration. All admission decisions run synchronously with
+//! their SQL effects; the generation mirror is the only external commit await.
+
+use super::{routes::Route, set_store::SetStore, store::SqlStore};
 use crate::account_do::{
-    rows_sql::{SqlBackend, SqlRows},
+    rows_sql::{AccountRows, SqlBackend, SqlParam, SqlRows},
     EngramAccountDo,
 };
+use engram_core::cloud::v3::{
+    claim::{self, ReceiptContext, ReceiptKeys},
+    decide::{self, ClaimRequest, Receipts, UploadProof},
+    genset::{GenSet, Section},
+    idset::OwnerKey,
+    mirror::GenerationMirror,
+    publication::{self, Counts, Declaration, Page},
+    publish_wire::{self, Begin, Envelope, Reply, Request as PublishRequest},
+    refusal::Refusal,
+    session::Hex,
+    store::*,
+    Id,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use worker::{Request, Response, Result};
 
+type Decision<T> = std::result::Result<T, Refusal>;
+fn corrupt<T>(_: T) -> Refusal {
+    Refusal::SetCorrupt
+}
+fn invalid<T>(_: T) -> Refusal {
+    Refusal::InvalidInput
+}
+fn blob(value: impl AsRef<[u8]>) -> SqlParam {
+    SqlParam::Blob(value.as_ref().to_vec())
+}
+fn number(value: u64) -> Decision<SqlParam> {
+    i64::try_from(value).map(SqlParam::Integer).map_err(invalid)
+}
+fn exec<B: SqlBackend>(rows: &SqlRows<B>, sql: &str, params: &[SqlParam]) -> Decision<()> {
+    rows.counting()
+        .exec_direct(sql, params)
+        .map(|_| ())
+        .map_err(corrupt)
+}
+fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(
+    rows: &SqlRows<B>,
+    sql: &str,
+    params: &[SqlParam],
+) -> Decision<Vec<T>> {
+    rows.counting()
+        .query_typed::<T>(sql, params)
+        .map(|rows| rows.into_iter().map(|r| r.into_inner()).collect())
+        .map_err(corrupt)
+}
+fn respond(result: Decision<Reply>) -> Result<Response> {
+    match result {
+        Ok(reply) => Response::from_json(&reply),
+        Err(error) => Ok(
+            Response::from_json(&serde_json::json!({"code":error.code()}))?
+                .with_status(error.http_status()),
+        ),
+    }
+}
+fn fence<B: SqlBackend>(rows: &SqlRows<B>, expected: [u8; 32]) -> Decision<()> {
+    if rows.control_head().map_err(corrupt)? != expected {
+        return Err(Refusal::HeadConflict);
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+struct Header {
+    control_head: Hex<32>,
+    begin: Begin,
+    published_at: u64,
+}
+#[derive(Deserialize)]
+struct StageRow {
+    page: i64,
+    #[serde(with = "serde_bytes")]
+    bytes: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    running_hash: Vec<u8>,
+}
+fn header<B: SqlBackend>(rows: &SqlRows<B>, pub_id: Id) -> Decision<Header> {
+    let row = query::<_, StageRow>(
+        rows,
+        "SELECT page,bytes,running_hash FROM v3_staging WHERE pub_id=? AND page=-1",
+        &[blob(pub_id)],
+    )?
+    .pop()
+    .ok_or(Refusal::InvalidInput)?;
+    serde_json::from_slice(&row.bytes).map_err(corrupt)
+}
+fn open<B: SqlBackend>(
+    store: &SqlStore<'_, B>,
+    pub_id: Id,
+    device: Id,
+    now: u64,
+) -> Decision<Reservation> {
+    let p = store.reservation(pub_id)?.ok_or(Refusal::ClaimExpired)?;
+    if p.device != device || p.state != ReservationState::Open || p.expires_at <= now {
+        return Err(Refusal::ClaimExpired);
+    }
+    Ok(p)
+}
+fn counts(begin: &Begin) -> Counts {
+    Counts {
+        entries: begin.entry_count,
+        members: begin.member_count,
+        uploads: begin.upload_count,
+    }
+}
+fn begin<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    store: &SqlStore<'_, B>,
+    h: Header,
+    device: Id,
+    now: u64,
+) -> Decision<Reply> {
+    store.transaction(|| {
+        fence(rows, h.control_head.0)?;
+        let b = &h.begin;
+        open(store, b.pub_id.0, device, now)?;
+        if b.device.0 != device
+            || b.page_count == 0
+            || b.page_count > publish_wire::MAX_PAGES
+            || b.upload_count > publish_wire::MAX_CLOSURE
+            || b.entry_count > publish_wire::MAX_ENTRIES
+            || b.member_count > publish_wire::MAX_MEMBERSHIPS
+        {
+            return Err(Refusal::InvalidInput);
+        }
+        if store.head(device)? != b.expected_manifest_id.map(|id| id.0)
+            || store
+                .generation(GenerationKey {
+                    device,
+                    rank: b.rank,
+                })?
+                .is_some()
+        {
+            return Err(Refusal::HeadConflict);
+        }
+        let existing = query::<_, StageRow>(
+            rows,
+            "SELECT page,bytes,running_hash FROM v3_staging WHERE pub_id=? AND page=-1",
+            &[blob(b.pub_id.0)],
+        )?;
+        let bytes = serde_json::to_vec(&h).map_err(corrupt)?;
+        if let Some(old) = existing.first() {
+            let old: Header = serde_json::from_slice(&old.bytes).map_err(corrupt)?;
+            if old.begin != h.begin || old.control_head != h.control_head {
+                return Err(Refusal::ClaimBatchConflict);
+            }
+        } else {
+            exec(
+                rows,
+                "INSERT INTO v3_staging(pub_id,page,bytes,running_hash) VALUES(?,-1,?,?)",
+                &[
+                    blob(b.pub_id.0),
+                    blob(bytes),
+                    blob(publication::chain_start(
+                        b.pub_id.0,
+                        device,
+                        b.rank,
+                        counts(b),
+                    )),
+                ],
+            )?;
+        }
+        Ok(Reply::Staged)
+    })
+}
+fn page<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    store: &SqlStore<'_, B>,
+    bytes: &[u8],
+    device: Id,
+    now: u64,
+) -> Decision<Reply> {
+    let p = Page::decode(bytes).map_err(invalid)?;
+    store.transaction(|| {
+        fence(rows, p.control_head)?;
+        let h = header(rows, p.pub_id)?;
+        open(store, p.pub_id, device, now)?;
+        if h.control_head.0 != p.control_head
+            || h.begin.device.0 != device
+            || p.page_index >= h.begin.page_count
+        {
+            return Err(Refusal::InvalidInput);
+        }
+        if let Some(old) = query::<_, StageRow>(
+            rows,
+            "SELECT page,bytes,running_hash FROM v3_staging WHERE pub_id=? AND page=?",
+            &[blob(p.pub_id), number(p.page_index)?],
+        )?
+        .pop()
+        {
+            return if old.bytes == bytes {
+                Ok(Reply::Staged)
+            } else {
+                Err(Refusal::ClaimBatchConflict)
+            };
+        }
+        #[derive(Deserialize)]
+        struct Size { bytes: usize }
+        let used = query::<_,Size>(rows,
+            "SELECT COALESCE(SUM(length(bytes)-60),0) AS bytes FROM v3_staging WHERE pub_id=? AND page>=0",
+            &[blob(p.pub_id)])?.pop().ok_or(Refusal::SetCorrupt)?.bytes;
+        if !publish_wire::declaration_size_allowed(used.saturating_add(p.payload.len())) {
+            return Err(Refusal::InvalidInput);
+        }
+        let previous = if p.page_index == 0 {
+            -1
+        } else {
+            i64::try_from(p.page_index - 1).map_err(invalid)?
+        };
+        let previous = query::<_, StageRow>(
+            rows,
+            "SELECT page,bytes,running_hash FROM v3_staging WHERE pub_id=? AND page=?",
+            &[blob(p.pub_id), SqlParam::Integer(previous)],
+        )?
+        .pop()
+        .ok_or(Refusal::InvalidInput)?;
+        let running: [u8; 32] = previous.running_hash.try_into().map_err(corrupt)?;
+        exec(
+            rows,
+            "INSERT INTO v3_staging(pub_id,page,bytes,running_hash) VALUES(?,?,?,?)",
+            &[
+                blob(p.pub_id),
+                number(p.page_index)?,
+                blob(bytes),
+                blob(publication::fold_page(&running, p.page_index, bytes)),
+            ],
+        )?;
+        Ok(Reply::Staged)
+    })
+}
+
 pub(crate) async fn put_object(
-    _req: Request,
-    _env: &worker::Env,
-    _object_id: &str,
+    req: Request,
+    env: &worker::Env,
+    object_id: &str,
 ) -> Result<Response> {
-    super::unimplemented("object_put")
+    crate::objects::put_object_v3(req, env, object_id).await
 }
 
 pub(crate) async fn handle<B: SqlBackend + 'static>(
     route: Route,
-    _req: &mut Request,
-    _rows: &SqlRows<B>,
-    _account: &EngramAccountDo,
+    req: &mut Request,
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
 ) -> Result<Response> {
-    super::unimplemented(route.key().1)
+    let device = req
+        .headers()
+        .get(crate::DEVICE_PSEUDONYM_HEADER)?
+        .and_then(|s| crate::decode_hex::<16>(&s));
+    let receipt_context = req.headers().get(crate::V3_RECEIPT_CONTEXT_HEADER)?;
+    let path_account = req.path().split('/').nth(2).unwrap_or_default().to_string();
+    let trusted = receipt_context
+        .as_deref()
+        .and_then(|s| s.split_once(':'))
+        .and_then(|(account, generation)| {
+            if account != path_account {
+                return None;
+            }
+            Some((
+                crate::decode_hex::<16>(account)?,
+                generation.parse::<u32>().ok()?,
+            ))
+        });
+    let (Some(device), Some((account_id, generation))) = (device, trusted) else {
+        return crate::typed_error(403, "device_token_required");
+    };
+    let store = match SqlStore::new(rows) {
+        Ok(store) => store,
+        Err(e) => return respond(Err(e)),
+    };
+    let now = rows.request_time();
+    let keys = ReceiptKeys::derive(&crate::receipt_key(&account.env)?);
+    if route == Route::CommitPage {
+        let bytes = req.bytes().await?;
+        return respond(page(rows, &store, &bytes, device, now));
+    }
+    let envelope = match req.json::<Envelope>().await {
+        Ok(e) => e,
+        Err(_) => return crate::typed_error(400, "invalid_request"),
+    };
+    if let Err(error) = fence(rows, envelope.control_head.0) {
+        return respond(Err(error));
+    }
+    match envelope.request {
+        PublishRequest::Reserve {
+            pub_id,
+            bytes,
+            expires_at,
+            sources,
+        } => respond(store.transaction(|| {
+            fence(rows, envelope.control_head.0)?;
+            let reservation = Reservation {
+                pub_id: pub_id.0,
+                device,
+                expires_at,
+                unspent: bytes,
+                sources: sources
+                    .into_iter()
+                    .map(|s| GenerationKey {
+                        device: s.device.0,
+                        rank: s.rank,
+                    })
+                    .collect(),
+                state: ReservationState::Open,
+            };
+            store.apply(&decide::reserve(&store, reservation, now)?)?;
+            Ok(Reply::Reserved { pub_id })
+        })),
+        PublishRequest::ClaimBatch {
+            pub_id,
+            batch_seq,
+            claims,
+        } => respond(store.transaction(|| {
+            fence(rows, envelope.control_head.0)?;
+            let key = BatchKey {
+                domain: Domain::Publish,
+                owner: pub_id.0,
+                seq_key: SeqKey::BatchSeq(batch_seq),
+            };
+            let mut batch_id = [0; 16];
+            getrandom::getrandom(&mut batch_id).map_err(corrupt)?;
+            store.apply(&decide::claim_admission(
+                &store,
+                ClaimRequest {
+                    key,
+                    batch_id,
+                    device,
+                    claims,
+                    writer: None,
+                },
+                now,
+            )?)?;
+            let batch = store.batch(key)?.ok_or(Refusal::SetCorrupt)?;
+            let context = ReceiptContext::from_verified_account(account_id, generation);
+            Ok(Reply::Claimed {
+                batch_id: Hex(batch.batch_id),
+                expires_at: batch.expires_at,
+                receipts: batch
+                    .claims
+                    .iter()
+                    .map(|c| {
+                        Hex(claim::mac(
+                            &keys.claim,
+                            &claim::claim_mac_input(context, batch.batch_id, c, batch.expires_at),
+                        ))
+                    })
+                    .collect(),
+            })
+        })),
+        PublishRequest::CommitBegin(b) => respond(begin(
+            rows,
+            &store,
+            Header {
+                control_head: envelope.control_head,
+                begin: b,
+                published_at: now,
+            },
+            device,
+            now,
+        )),
+        request @ PublishRequest::Commit { .. } => {
+            commit(
+                rows,
+                &store,
+                account,
+                account_id,
+                device,
+                envelope.control_head.0,
+                request,
+                &keys,
+                now,
+            )
+            .await
+        }
+    }
 }
 
 pub(crate) async fn alarm<B: SqlBackend + 'static>(
@@ -29,4 +390,366 @@ pub(crate) async fn alarm<B: SqlBackend + 'static>(
     _now: u64,
 ) -> Result<Response> {
     super::unimplemented(&format!("{task:?}"))
+}
+
+struct Prepared {
+    header: Header,
+    set: GenSet,
+    generation: Generation,
+    uploads: Vec<UploadProof>,
+}
+fn prepare<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    store: &SqlStore<'_, B>,
+    pub_id: Id,
+    device: Id,
+    now: u64,
+) -> Decision<Prepared> {
+    let h = header(rows, pub_id)?;
+    let b = &h.begin;
+    fence(rows, h.control_head.0)?;
+    open(store, pub_id, device, now)?;
+    if b.device.0 != device {
+        return Err(Refusal::HeadConflict);
+    }
+    let pages = query::<_,StageRow>(rows,"SELECT page,bytes,running_hash FROM v3_staging WHERE pub_id=? AND page>=0 ORDER BY page LIMIT 33", &[blob(pub_id)])?;
+    if pages.len() as u64 != b.page_count {
+        return Err(Refusal::InvalidInput);
+    }
+    let mut running = publication::chain_start(pub_id, device, b.rank, counts(b));
+    let mut payload = Vec::new();
+    for (index, row) in pages.iter().enumerate() {
+        let p = Page::decode(&row.bytes).map_err(invalid)?;
+        if row.page != index as i64
+            || p.page_index != index as u64
+            || p.pub_id != pub_id
+            || p.control_head != h.control_head.0
+        {
+            return Err(Refusal::InvalidInput);
+        }
+        running = publication::fold_page(&running, index as u64, &row.bytes);
+        if row.running_hash != running {
+            return Err(Refusal::SetCorrupt);
+        }
+        if !publish_wire::declaration_size_allowed(payload.len().saturating_add(p.payload.len())) {
+            return Err(Refusal::InvalidInput);
+        }
+        payload.extend(p.payload);
+    }
+    if running != b.commitment.0 {
+        return Err(Refusal::InvalidInput);
+    }
+    let declaration = Declaration::decode(&payload).map_err(invalid)?;
+    if declaration.entries.len() as u64 != b.entry_count
+        || declaration.uploads.len() as u64 != b.upload_count
+        || declaration
+            .entries
+            .iter()
+            .map(|e| e.members.len() as u64)
+            .sum::<u64>()
+            != b.member_count
+    {
+        return Err(Refusal::InvalidInput);
+    }
+    let full: Vec<Id> = declaration
+        .entries
+        .iter()
+        .flat_map(|e| e.members.iter().copied())
+        .chain(std::iter::once(b.manifest_id.0))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if full.len() > 65_536 {
+        return Err(Refusal::InvalidInput);
+    }
+    let positions = |ids: &[Id]| -> Decision<Vec<u32>> {
+        ids.iter()
+            .map(|id| full.binary_search(id).map(|p| p as u32).map_err(corrupt))
+            .collect()
+    };
+    let mut sections = vec![Section {
+        entry_pseudonym: [0; 16],
+        disposition: 0,
+        positions: positions(&[b.manifest_id.0])?,
+    }];
+    let mut captured = BTreeMap::new();
+    for entry in declaration.entries {
+        sections.push(Section {
+            entry_pseudonym: entry.pseudonym,
+            disposition: entry.disposition,
+            positions: positions(&entry.members)?,
+        });
+        if entry.disposition == 0 {
+            captured.insert(entry.pseudonym, entry.members);
+        }
+    }
+    let set = GenSet {
+        manifest: b.manifest_id.0,
+        full: full.clone(),
+        sections,
+    };
+    set.validate().map_err(invalid)?;
+    let batches: BTreeMap<_, _> = store
+        .owner_batches(Domain::Publish, pub_id)?
+        .into_iter()
+        .map(|b| (b.batch_id, b))
+        .collect();
+    let mut uploads = Vec::new();
+    for upload in declaration.uploads {
+        let batch = batches
+            .get(&upload.batch_id)
+            .ok_or(Refusal::AdditionWithoutClaim)?;
+        if !batch.claims.iter().any(|c| c == &upload.claim) {
+            return Err(Refusal::AdditionWithoutClaim);
+        }
+        uploads.push(UploadProof {
+            key: batch.key,
+            batch_id: upload.batch_id,
+            object_id: upload.claim.object_id,
+            receipt: upload.receipt,
+        });
+    }
+    let generation = Generation {
+        key: GenerationKey {
+            device,
+            rank: b.rank,
+        },
+        state: GenerationState::Retained,
+        manifest: b.manifest_id.0,
+        full,
+        generation_section: vec![b.manifest_id.0],
+        sections: captured,
+        floors: BTreeSet::new(),
+    };
+    Ok(Prepared {
+        header: h,
+        set,
+        generation,
+        uploads,
+    })
+}
+fn commit_hash(request: &PublishRequest) -> Decision<[u8; 32]> {
+    Ok(*blake3::hash(&serde_json::to_vec(request).map_err(corrupt)?).as_bytes())
+}
+fn committed<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    store: &SqlStore<'_, B>,
+    request: &PublishRequest,
+    device: Id,
+) -> Decision<Option<Reply>> {
+    let PublishRequest::Commit {
+        pub_id,
+        device: claimed,
+        rank,
+        manifest_id,
+        head_hash,
+    } = request
+    else {
+        return Err(Refusal::InvalidInput);
+    };
+    if claimed.0 != device {
+        return Err(Refusal::HeadConflict);
+    }
+    let Some(p) = store.reservation(pub_id.0)? else {
+        return Err(Refusal::ClaimExpired);
+    };
+    if p.device != device {
+        return Err(Refusal::HeadConflict);
+    }
+    if p.state != ReservationState::Committed {
+        return Ok(None);
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        #[serde(with = "serde_bytes")]
+        commit_hash: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        head_hash: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        manifest_id: Vec<u8>,
+    }
+    let row = query::<_, Row>(
+        rows,
+        "SELECT commit_hash,head_hash,manifest_id FROM v3_generations WHERE device=? AND rank=?",
+        &[blob(device), number(*rank)?],
+    )?
+    .pop()
+    .ok_or(Refusal::HeadConflict)?;
+    if row.commit_hash != commit_hash(request)?
+        || row.head_hash != head_hash.0
+        || row.manifest_id != manifest_id.0
+    {
+        return Err(Refusal::HeadConflict);
+    }
+    Ok(Some(Reply::HeadCasCommitted {
+        manifest_id: *manifest_id,
+        rank: *rank,
+    }))
+}
+// TODO(B2): install captured-entry rank floors and schedule retention evaluation
+// here once the retention module exposes its transactional integration helpers.
+fn finish_publication_integration() {}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    store: &SqlStore<'_, B>,
+    account: &EngramAccountDo,
+    account_id: Id,
+    device: Id,
+    control_head: [u8; 32],
+    request: PublishRequest,
+    keys: &ReceiptKeys,
+    now: u64,
+) -> Result<Response> {
+    let PublishRequest::Commit {
+        pub_id,
+        device: claimed,
+        rank,
+        manifest_id,
+        head_hash,
+    } = &request
+    else {
+        return respond(Err(Refusal::InvalidInput));
+    };
+    if claimed.0 != device {
+        return respond(Err(Refusal::HeadConflict));
+    }
+    match committed(rows, store, &request, device) {
+        Ok(Some(reply)) => return respond(Ok(reply)),
+        Err(e) => return respond(Err(e)),
+        Ok(None) => {}
+    }
+    let prepare_checked = || -> Decision<Prepared> {
+        fence(rows, control_head)?;
+        let p = prepare(rows, store, pub_id.0, device, now)?;
+        let b = &p.header.begin;
+        if b.rank != *rank
+            || b.manifest_id != *manifest_id
+            || b.head_hash != *head_hash
+            || p.header.control_head.0 != control_head
+        {
+            return Err(Refusal::HeadConflict);
+        }
+        // Validate receipts and membership before writing an unattached mirror.
+        decide::commit(
+            store,
+            decide::Commit {
+                pub_id: pub_id.0,
+                expected_manifest: b.expected_manifest_id.map(|id| id.0),
+                generation: p.generation.clone(),
+                uploads: p.uploads.clone(),
+            },
+            Receipts {
+                account: account_id,
+                keys,
+            },
+            now,
+        )?;
+        Ok(p)
+    };
+    let prepared = match store.transaction(prepare_checked) {
+        Ok(p) => p,
+        Err(e) => return respond_commit_error(rows, store, pub_id.0, device, now, e),
+    };
+    let hash = match commit_hash(&request) {
+        Ok(h) => h,
+        Err(e) => return respond(Err(e)),
+    };
+    let mirror = GenerationMirror {
+        device,
+        rank: *rank,
+        pub_id: pub_id.0,
+        manifest_id: manifest_id.0,
+        commit_hash: hash,
+        head_hash: head_hash.0,
+        published_at: prepared.header.published_at,
+        state: 0,
+        quarantined_at: None,
+        set_version: 0,
+        object_count: prepared.set.full.len() as u64,
+        mirror_written: true,
+        set: prepared.set,
+    };
+    let bytes = match mirror.encode() {
+        Ok(b) => b,
+        Err(_) => return respond(Err(Refusal::InvalidInput)),
+    };
+    let mirror_key = format!(
+        "{}/gen/{}/{:016}/{}",
+        crate::hex(&account_id),
+        crate::hex(&device),
+        rank,
+        crate::hex(&pub_id.0)
+    );
+    account
+        .env
+        .bucket("ENGRAM_OBJECTS")?
+        .put(mirror_key, bytes)
+        .execute()
+        .await?;
+    #[cfg(feature = "test-hooks")]
+    super::hooks::after_await(account, super::hooks::CrashPoint::MirrorPut)?;
+    let result = store.transaction(|| {
+        fence(rows,control_head)?;
+        if let Some(reply) = committed(rows,store,&request,device)? { return Ok(reply); }
+        // No await may split this reload, admission and effect application.
+        let p = prepare_checked()?;
+        let b = &p.header.begin;
+        let effects=decide::commit(store,decide::Commit {pub_id:pub_id.0,expected_manifest:b.expected_manifest_id.map(|id|id.0),generation:p.generation,uploads:p.uploads},Receipts {account:account_id,keys},now)?;
+        let sets=SetStore::new(rows)?;
+        let owner=OwnerKey::generation(device,*rank,0);
+        let encoded=p.set.encode().map_err(invalid)?;
+        let chunks=encoded.chunks(512*1024).map(<[u8]>::to_vec).collect::<Vec<_>>();
+        sets.put_chunks(owner,&chunks)?;
+        store.apply(&effects)?;
+        exec(rows,"UPDATE v3_generations SET commit_hash=?,head_hash=?,published_at=?,mirror_state=1 WHERE device=? AND rank=?", &[blob(hash),blob(head_hash.0),number(p.header.published_at)?,blob(device),number(*rank)?])?;
+        exec(rows,"UPDATE v2_registers SET current_rank=MAX(current_rank,?) WHERE id=1", &[number(*rank)?])?;
+        // The legacy journal has no production writer or reader; commit leaves it empty.
+        exec(rows,"DELETE FROM v3_staging WHERE pub_id=?", &[blob(pub_id.0)])?;
+        finish_publication_integration();
+        Ok(Reply::HeadCasCommitted {manifest_id:*manifest_id,rank:*rank})
+    });
+    match result {
+        Ok(reply) => respond(Ok(reply)),
+        Err(e) => respond_commit_error(rows, store, pub_id.0, device, now, e),
+    }
+}
+fn respond_commit_error<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    store: &SqlStore<'_, B>,
+    pub_id: Id,
+    device: Id,
+    now: u64,
+    error: Refusal,
+) -> Result<Response> {
+    if error == Refusal::ReuseNotInSource {
+        let missing = (|| -> Decision<Option<Id>> {
+            let p = prepare(rows, store, pub_id, device, now)?;
+            let reservation = store.reservation(pub_id)?.ok_or(Refusal::ClaimExpired)?;
+            let sources = reservation
+                .sources
+                .into_iter()
+                .filter_map(|key| match store.generation(key) {
+                    Ok(Some(g)) if g.state == GenerationState::Retained => Some(Ok(g)),
+                    Ok(_) => None,
+                    Err(e) => Some(Err(e)),
+                })
+                .collect::<Decision<Vec<_>>>()?;
+            Ok(p.generation.full.into_iter().find(|id| {
+                !p.uploads.iter().any(|u| u.object_id == *id)
+                    && !sources.iter().any(|g| g.full.binary_search(id).is_ok())
+            }))
+        })()
+        .ok()
+        .flatten();
+        return Ok(
+            Response::from_json(&engram_core::cloud::v3::refusal::RefusalReply {
+                code: error,
+                object_id: missing,
+            })?
+            .with_status(error.http_status()),
+        );
+    }
+    respond(Err(error))
 }
