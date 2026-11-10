@@ -128,12 +128,8 @@ impl Test {
         expect(&self.run("Retention"), 200);
     }
     fn state(&self, device: [u8; 16], rank: u64) -> Option<u64> {
-        self.inspect()["generations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|g| g["device"] == json!(device) && g["rank"] == rank)
-            .map(|g| g["state"].as_u64().unwrap())
+        self.fixture(json!({"action":"state","device":device,"rank":rank}))
+            .as_u64()
     }
     fn restore(&self, body: Value) -> HttpResponse {
         self.client
@@ -341,7 +337,8 @@ fn c1_floor_rank_stale_and_recapture() {
         Some(2),
         "a new capture restores the floor after an old release"
     );
-    t.fixture(json!({"action":"floors","device":DEVICE,"rank":3,"entries":[]}));
+    t.seed(DEVICE, 3, 0, None, t.now(), true, false);
+    t.fixture(json!({"action":"floors","device":DEVICE,"rank":3,"entries":vec![(ENTRY,1)]}));
     t.arm();
     t.retain();
     assert_eq!(
@@ -708,4 +705,143 @@ fn c1_generations_floor_entries_remain_retained() {
             "released entries follow generation state"
         );
     }
+}
+
+#[test]
+fn c1_pin_wire_without_protocol_selector() {
+    let (_h, t) = setup();
+    let now = t.now();
+    t.seed(DEVICE, 1, 0, None, 0, true, false);
+    let send = |body: Value| {
+        t.client
+            .post_v2(t.account, "restore", &body, V2Credential::WorkerToken)
+            .unwrap()
+    };
+    assert_eq!(
+        expect(
+            &send(
+                json!({"operation":"pin_set","pin_id":id16(50),"device":DEVICE,"rank":1u64<<53,"expires_at":now+HOUR})
+            ),
+            400
+        )["code"],
+        "sql_integer_precision_overflow"
+    );
+    assert_eq!(
+        expect(
+            &send(
+                json!({"operation":"pin_set","pin_id":id16(50),"device":DEVICE,"rank":1,"expires_at":now+DAY+HOUR})
+            ),
+            400
+        )["code"],
+        "pin_deadline_too_far"
+    );
+    expect(
+        &send(
+            json!({"operation":"pin_set","pin_id":id16(50),"device":DEVICE,"rank":1,"expires_at":now+HOUR}),
+        ),
+        200,
+    );
+    assert_eq!(
+        t.inspect()["pins"][0]["scope"],
+        json!(vec![id16(10), id16(11), id16(12), id16(13)])
+    );
+    expect(
+        &send(json!({"operation":"pin_renew","pin_id":id16(50),"expires_at":now+2*HOUR})),
+        200,
+    );
+    expect(
+        &send(json!({"operation":"pin_release","pin_id":id16(50)})),
+        200,
+    );
+    assert!(t.inspect()["pins"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn c1_generations_query_rejects_imprecise_rank() {
+    let (_h, t) = setup();
+    t.seed(DEVICE, 1, 0, None, 0, true, false);
+    let path = format!(
+        "generations?device={}&rank=9007199254740992",
+        "01".repeat(16)
+    );
+    let response = t
+        .client
+        .get_v2(t.account, &path, V2Credential::WorkerToken)
+        .unwrap();
+    assert_eq!(
+        expect(&response, 400)["code"],
+        "sql_integer_precision_overflow"
+    );
+}
+
+#[test]
+fn c1_generation_metadata_is_bounded_and_survives_effects() {
+    let (_h, t) = setup();
+    let entries = (0u64..4096)
+        .map(|n| {
+            let mut id = [55; 16];
+            id[8..].copy_from_slice(&n.to_be_bytes());
+            (id, 1)
+        })
+        .collect::<Vec<_>>();
+    for rank in [1, 2] {
+        t.seed(DEVICE, rank, 0, None, 0, true, false);
+        t.fixture(json!({"action":"floors","device":DEVICE,"rank":rank,"entries":entries}));
+    }
+    let before = t.fixture(json!({"action":"metadata_sizes","device":DEVICE}));
+    assert!(
+        before["floor_bytes"].as_u64().unwrap() <= 8,
+        "device floors cannot accumulate per-generation metadata"
+    );
+    let generations = before["generations"].as_array().unwrap();
+    assert_eq!(generations.len(), 2);
+    for generation in generations {
+        let bytes = generation["bytes"].as_u64().unwrap();
+        assert!(
+            bytes > 4096 * 17 && bytes < 80_000,
+            "each generation has its own bounded metadata wrapper: {bytes}"
+        );
+    }
+    for rank in [1, 2] {
+        t.fixture(json!({"action":"rewrite_generation","device":DEVICE,"rank":rank}));
+    }
+    assert_eq!(
+        t.fixture(json!({"action":"metadata_sizes","device":DEVICE})),
+        before,
+        "Generation effects must preserve commit metadata"
+    );
+    let path = format!("generations?device={}&rank=1", "01".repeat(16));
+    let response = t
+        .client
+        .get_v2(t.account, &path, V2Credential::WorkerToken)
+        .unwrap();
+    assert_eq!(expect(&response, 200)["rows"][0]["disposition"], 1);
+}
+
+#[test]
+fn c1_commit_floor_handover_writes_no_old_chunks_or_rows() {
+    let (_h, t) = setup();
+    let counts = t.fixture(json!({"action":"commit_floor_counters","device":DEVICE,"old":4}));
+    assert_eq!(
+        counts["commit"]["chunk_writes"], 0,
+        "floor handover cannot rewrite any old generation's set chunks"
+    );
+    assert_eq!(
+        counts["commit"]["generation_writes"], 0,
+        "floor handover leaves immutable generation rows alone"
+    );
+    assert_eq!(
+        counts["commit"]["floor_writes"], 2,
+        "one floor-map update and one publish-head update"
+    );
+    assert_eq!(
+        counts["state_only"]["chunk_writes"], 0,
+        "state-only Generation effects reuse existing chunks"
+    );
+    assert_eq!(counts["state_only"]["generation_writes"], 1);
+    assert_eq!(counts["state_only"]["floor_writes"], 2);
+    assert_eq!(
+        counts["identical"], counts["state_only"],
+        "replaying an identical Generation effect writes nothing"
+    );
 }

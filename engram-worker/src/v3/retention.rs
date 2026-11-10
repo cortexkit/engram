@@ -20,6 +20,7 @@ const TASK: i64 = 100;
 const PAGE: usize = 256;
 
 fn number(value: u64) -> R<SqlParam> {
+    crate::bounded_sql_integer(value).map_err(|code| RowsError::InvalidInput(code.into()))?;
     i64::try_from(value)
         .map(SqlParam::Integer)
         .map_err(|_| RowsError::InvalidInput("integer_out_of_range".into()))
@@ -66,7 +67,7 @@ pub(crate) fn ready<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
     )
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Floor {
     captured: u64,
     released: u64,
@@ -75,9 +76,6 @@ type Floors = BTreeMap<Id, Floor>;
 
 // v3_floors.floors is version 1: u32 version, u32 count, followed by
 // sorted (16-byte entry pseudonym, u64 captured_rank, u64 released_rank).
-// Then u32 generation count and sorted records: u64 rank, u32 UTF-8 mirror-key
-// length, key bytes, u32 entry count, sorted (16-byte pseudonym, u8 disposition).
-// Dispositions are the GenSet codes: 0 captured, 1 skipped, 2 excluded.
 // Every integer is little-endian. Empty bytes denote the initial empty map.
 // The separate head column belongs to publish and is never replaced here.
 fn encode_floors(floors: &Floors) -> Vec<u8> {
@@ -102,7 +100,7 @@ fn decode_floors(bytes: &[u8]) -> R<Floors> {
         return Err(corrupt());
     }
     let end = 8 + count * 32;
-    if bytes.len() < end {
+    if bytes.len() != end {
         return Err(corrupt());
     }
     let mut out = Floors::new();
@@ -139,93 +137,139 @@ fn floors<B: SqlBackend>(rows: &SqlRows<B>, device: Id) -> R<Floors> {
     .unwrap_or_else(|| Ok(Floors::new()))
 }
 fn write_floors<B: SqlBackend>(rows: &SqlRows<B>, device: Id, floors: &Floors) -> R<()> {
-    write_floor_state(rows, device, floors, &mirrors(rows, device)?)
+    exec(rows, "INSERT INTO v3_floors(device,floors) VALUES(?,?) ON CONFLICT(device) DO UPDATE SET floors=excluded.floors", &[blob(device),blob(encode_floors(floors))])
 }
 #[derive(Clone)]
 struct StoredGeneration {
     key: String,
     entries: BTreeMap<Id, u8>,
 }
-fn mirrors<B: SqlBackend>(rows: &SqlRows<B>, device: Id) -> R<BTreeMap<u64, StoredGeneration>> {
-    let mut out = BTreeMap::new();
-    if let Some(row) = query::<_, FloorRow>(
-        rows,
-        "SELECT floors FROM v3_floors WHERE device=?",
-        &[blob(device)],
-    )?
-    .pop()
-    {
-        if row.floors.is_empty() {
-            return Ok(out);
-        }
-        let entries = decode_floors(&row.floors)?;
-        let mut bytes = &row.floors[8 + entries.len() * 32..];
-        if bytes.is_empty() {
-            return Ok(out);
-        }
-        if bytes.len() < 4 {
-            return Err(corrupt());
-        }
-        let count = u32::from_le_bytes(bytes[..4].try_into().map_err(|_| corrupt())?);
-        bytes = &bytes[4..];
-        for _ in 0..count {
-            if bytes.len() < 12 {
-                return Err(corrupt());
-            }
-            let rank = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| corrupt())?);
-            let len = u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| corrupt())?) as usize;
-            bytes = &bytes[12..];
-            let key = String::from_utf8(bytes.get(..len).ok_or_else(corrupt)?.to_vec())
-                .map_err(|_| corrupt())?;
-            bytes = &bytes[len..];
-            if bytes.len() < 4 {
-                return Err(corrupt());
-            }
-            let count = u32::from_le_bytes(bytes[..4].try_into().map_err(|_| corrupt())?) as usize;
-            bytes = &bytes[4..];
-            if count > 4096 || count > bytes.len() / 17 {
-                return Err(corrupt());
-            }
-            let mut entries = BTreeMap::new();
-            for row in bytes[..count * 17].as_chunks::<17>().0 {
-                let entry: Id = row[..16].try_into().map_err(|_| corrupt())?;
-                if row[16] > 2 || entries.insert(entry, row[16]).is_some() {
-                    return Err(corrupt());
-                }
-            }
-            bytes = &bytes[count * 17..];
-            if out
-                .insert(rank, StoredGeneration { key, entries })
-                .is_some()
-            {
-                return Err(corrupt());
-            }
-        }
-        if !bytes.is_empty() {
-            return Err(corrupt());
-        }
-    }
-    Ok(out)
+#[derive(Deserialize)]
+struct GenerationPayload {
+    #[serde(with = "serde_bytes")]
+    payload: Vec<u8>,
 }
-fn write_floor_state<B: SqlBackend>(
+fn generation_payload<B: SqlBackend>(
     rows: &SqlRows<B>,
     device: Id,
-    floors: &Floors,
-    mirrors: &BTreeMap<u64, StoredGeneration>,
-) -> R<()> {
-    let mut bytes = encode_floors(floors);
-    bytes.extend((mirrors.len() as u32).to_le_bytes());
-    for (rank, metadata) in mirrors {
-        bytes.extend(rank.to_le_bytes());
-        bytes.extend((metadata.key.len() as u32).to_le_bytes());
-        bytes.extend(metadata.key.as_bytes());
-        bytes.extend((metadata.entries.len() as u32).to_le_bytes());
-        for (entry, disposition) in &metadata.entries {
-            bytes.extend(entry);
-            bytes.push(*disposition);
-        }
+    rank: u64,
+) -> R<Option<Vec<u8>>> {
+    Ok(query::<_, GenerationPayload>(
+        rows,
+        "SELECT payload FROM v3_generations WHERE device=? AND rank=?",
+        &[blob(device), number(rank)?],
+    )?
+    .pop()
+    .map(|row| row.payload))
+}
+
+// v3_generations.payload may wrap its core descriptor with 0xfd, version 1,
+// u32 length of the UTF-8 R2 key for the generation's mirror copy, key bytes,
+// u32 entry count, then sorted
+// (16-byte entry pseudonym, u8 disposition). Integers are little-endian;
+// dispositions are 0 captured, 1 skipped, 2 excluded. Metadata is bounded by
+// 4,096 entries and belongs to this generation row, never to the device's floors.
+fn metadata_end(bytes: &[u8]) -> R<Option<usize>> {
+    if bytes.first() != Some(&0xfd) {
+        return Ok(None);
     }
-    exec(rows, "INSERT INTO v3_floors(device,floors) VALUES(?,?) ON CONFLICT(device) DO UPDATE SET floors=excluded.floors", &[blob(device),blob(bytes)])
+    if bytes.len() < 10 || bytes[1] != 1 {
+        return Err(corrupt());
+    }
+    let key_len = u32::from_le_bytes(bytes[2..6].try_into().map_err(|_| corrupt())?) as usize;
+    if key_len > 512 || bytes.len() < 10 + key_len {
+        return Err(corrupt());
+    }
+    std::str::from_utf8(&bytes[6..6 + key_len]).map_err(|_| corrupt())?;
+    let start = 10 + key_len;
+    let count =
+        u32::from_le_bytes(bytes[start - 4..start].try_into().map_err(|_| corrupt())?) as usize;
+    if count > 4096 || count > (bytes.len() - start) / 17 {
+        return Err(corrupt());
+    }
+    let end = start + count * 17;
+    if bytes.len() == end {
+        return Err(corrupt());
+    }
+    let mut previous = None;
+    for row in bytes[start..end].as_chunks::<17>().0 {
+        let entry: Id = row[..16].try_into().map_err(|_| corrupt())?;
+        if row[16] > 2 || previous.is_some_and(|last| last >= entry) {
+            return Err(corrupt());
+        }
+        previous = Some(entry);
+    }
+    Ok(Some(end))
+}
+fn encode_metadata(metadata: &StoredGeneration, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0xfd, 1];
+    bytes.extend((metadata.key.len() as u32).to_le_bytes());
+    bytes.extend(metadata.key.as_bytes());
+    bytes.extend((metadata.entries.len() as u32).to_le_bytes());
+    for (entry, disposition) in &metadata.entries {
+        bytes.extend(entry);
+        bytes.push(*disposition);
+    }
+    bytes.extend(payload);
+    bytes
+}
+fn generation_metadata<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    device: Id,
+    rank: u64,
+) -> R<Option<StoredGeneration>> {
+    let Some(bytes) = generation_payload(rows, device, rank)? else {
+        return Ok(None);
+    };
+    let Some(end) = metadata_end(&bytes)? else {
+        return Ok(None);
+    };
+    let len = u32::from_le_bytes(bytes[2..6].try_into().map_err(|_| corrupt())?) as usize;
+    let key = String::from_utf8(bytes[6..6 + len].to_vec()).map_err(|_| corrupt())?;
+    let entries = bytes[10 + len..end]
+        .as_chunks::<17>()
+        .0
+        .iter()
+        .map(|row| Ok((row[..16].try_into().map_err(|_| corrupt())?, row[16])))
+        .collect::<R<_>>()?;
+    Ok(Some(StoredGeneration { key, entries }))
+}
+fn write_generation_metadata<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    device: Id,
+    rank: u64,
+    metadata: &StoredGeneration,
+) -> R<()> {
+    let bytes = generation_payload(rows, device, rank)?
+        .ok_or_else(|| RowsError::NotFound("generation".into()))?;
+    let payload = record_payload(&bytes).map_err(core_error)?;
+    exec(
+        rows,
+        "UPDATE v3_generations SET payload=? WHERE device=? AND rank=?",
+        &[
+            blob(encode_metadata(metadata, payload)),
+            blob(device),
+            number(rank)?,
+        ],
+    )
+}
+/// Generation effects replace their immutable snapshot but keep commit metadata.
+pub(crate) fn preserve_generation_metadata<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    key: GenerationKey,
+    payload: Vec<u8>,
+) -> std::result::Result<Vec<u8>, Refusal> {
+    let Some(bytes) =
+        generation_payload(rows, key.device, key.rank).map_err(|_| Refusal::SetCorrupt)?
+    else {
+        return Ok(payload);
+    };
+    let Some(end) = metadata_end(&bytes).map_err(|_| Refusal::SetCorrupt)? else {
+        return Ok(payload);
+    };
+    let mut wrapped = bytes[..end].to_vec();
+    wrapped.extend(payload);
+    Ok(wrapped)
 }
 
 /// Called inside the publish transaction with every entry's GenSet disposition.
@@ -244,6 +288,7 @@ pub(crate) fn record_commit_floors<B: SqlBackend>(
     }
     let entries = entries.iter().copied().collect::<BTreeMap<_, _>>();
     let mut current = floors(rows, device)?;
+    let before = current.clone();
     for (entry, disposition) in &entries {
         if *disposition != 0 {
             continue;
@@ -254,10 +299,14 @@ pub(crate) fn record_commit_floors<B: SqlBackend>(
         }
         floor.captured = rank;
     }
-    let mut keys = mirrors(rows, device)?;
-    keys.insert(
+    if current != before {
+        write_floors(rows, device, &current)?;
+    }
+    write_generation_metadata(
+        rows,
+        device,
         rank,
-        StoredGeneration {
+        &StoredGeneration {
             key: format!(
                 "{account}/gen/{}/{rank:016}/{}",
                 crate::hex(&device),
@@ -265,8 +314,7 @@ pub(crate) fn record_commit_floors<B: SqlBackend>(
             ),
             entries,
         },
-    );
-    write_floor_state(rows, device, &current, &keys)
+    )
 }
 
 fn release_floor<B: SqlBackend>(rows: &SqlRows<B>, device: Id, entry: Id, rank: u64) -> R<()> {
@@ -378,13 +426,14 @@ pub(crate) fn generation_effect_floors<B: SqlBackend>(
     rows: &SqlRows<B>,
     effects: &[engram_core::cloud::v3::store::Effect],
 ) -> std::result::Result<(), Refusal> {
-    let mut devices = BTreeMap::<Id, Floors>::new();
+    let mut devices = BTreeMap::<Id, (Floors, Floors)>::new();
     for effect in effects {
         if let engram_core::cloud::v3::store::Effect::Generation(g) = effect {
             if let std::collections::btree_map::Entry::Vacant(entry) = devices.entry(g.key.device) {
-                entry.insert(floors(rows, g.key.device).map_err(|_| Refusal::SetCorrupt)?);
+                let current = floors(rows, g.key.device).map_err(|_| Refusal::SetCorrupt)?;
+                entry.insert((current.clone(), current));
             }
-            let current = devices.get_mut(&g.key.device).ok_or(Refusal::SetCorrupt)?;
+            let (_, current) = devices.get_mut(&g.key.device).ok_or(Refusal::SetCorrupt)?;
             for (entry, floor) in current.iter_mut() {
                 if floor.captured == g.key.rank && !g.floors.contains(entry) {
                     floor.released = g.key.rank;
@@ -402,8 +451,10 @@ pub(crate) fn generation_effect_floors<B: SqlBackend>(
             }
         }
     }
-    for (device, current) in devices {
-        write_floors(rows, device, &current).map_err(|_| Refusal::SetCorrupt)?;
+    for (device, (before, current)) in devices {
+        if current != before {
+            write_floors(rows, device, &current).map_err(|_| Refusal::SetCorrupt)?;
+        }
     }
     Ok(())
 }
@@ -609,10 +660,13 @@ fn retention<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
 
 // A scope column starts with 0xfe, mode (0 full, 1 floor sections), u32 entry
 // count, sorted 16-byte pseudonyms, then the core materialized-pin descriptor.
-// SqlStore::encode_record defines that descriptor: it addresses the immutable
-// Pin record containing the exact sorted object ids protected at admission.
-// Counts are little-endian. The descriptor is immutable on renewal.
-pub(crate) fn scope_payload(bytes: &[u8]) -> std::result::Result<&[u8], Refusal> {
+// SqlStore::encode_record defines that descriptor: it addresses the Pin record
+// containing the exact sorted object ids protected at admission and its expiry.
+// Counts are little-endian. Renewal changes expiry, not the recorded membership.
+pub(crate) fn record_payload(bytes: &[u8]) -> std::result::Result<&[u8], Refusal> {
+    if let Some(end) = metadata_end(bytes).map_err(|_| Refusal::SetCorrupt)? {
+        return Ok(&bytes[end..]);
+    }
     if bytes.first() != Some(&0xfe) {
         return Ok(bytes);
     }
@@ -772,7 +826,7 @@ fn set_pin_expiry<B: SqlBackend>(
         .apply(&[engram_core::cloud::v3::store::Effect::Pin(pin)])
         .map_err(core_error)?;
     let payload = pin_scope_row(rows, pin_id)?;
-    let prefix = old.len() - scope_payload(&old).map_err(core_error)?.len();
+    let prefix = old.len() - record_payload(&old).map_err(core_error)?.len();
     let mut wrapped = old[..prefix].to_vec();
     wrapped.extend(payload);
     exec(
@@ -848,8 +902,7 @@ fn generation_response<B: SqlBackend>(req: &Request, rows: &SqlRows<B>) -> Resul
                         .ok_or_else(|| RowsError::InvalidInput("invalid_cursor".into()))
                 })
                 .transpose()?;
-            let metadata = mirrors(rows, device)?
-                .remove(&rank)
+            let metadata = generation_metadata(rows, device, rank)?
                 .ok_or_else(|| core_error(Refusal::GenerationNotRestorable))?;
             let entries = metadata
                 .entries
@@ -1031,7 +1084,7 @@ async fn remove_generations<B: SqlBackend + 'static>(
             continue;
         }
         let device: Id = g.device.as_slice().try_into().map_err(|_| corrupt())?;
-        let Some(key) = mirrors(rows, device)?.get(&g.rank).map(|m| m.key.clone()) else {
+        let Some(key) = generation_metadata(rows, device, g.rank)?.map(|m| m.key) else {
             worker::console_error!(
                 "generation removal refused: missing mirror key for rank {}",
                 g.rank
@@ -1063,9 +1116,7 @@ async fn remove_generations<B: SqlBackend + 'static>(
                 "DELETE FROM v3_generations WHERE device=? AND rank=? AND state=3",
                 &[blob(device), number(g.rank)?],
             )?;
-            let mut keys = mirrors(rows, device)?;
-            keys.remove(&g.rank);
-            write_floor_state(rows, device, &floors(rows, device)?, &keys)
+            Ok(())
         })?;
     }
     Ok(())
@@ -1131,6 +1182,79 @@ enum Fixture {
     MetadataPages {
         device: Id,
     },
+    State {
+        device: Id,
+        rank: u64,
+    },
+    MetadataSizes {
+        device: Id,
+    },
+    RewriteGeneration {
+        device: Id,
+        rank: u64,
+    },
+    CommitFloorCounters {
+        device: Id,
+        old: u8,
+    },
+}
+
+#[cfg(feature = "test-hooks")]
+fn commit_floor_counters<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    account: &str,
+    device: Id,
+    old: u8,
+) -> R<serde_json::Value> {
+    use engram_core::cloud::v3::store::Effect as V3;
+    use engram_core::{client_ops::PublishClaim, cloud::v3::claim};
+    if old == 0 || old > 16 {
+        return Err(RowsError::InvalidInput("fixture_generation_count".into()));
+    }
+    rows.atomic(||{
+        let store=super::store::SqlStore::new(rows).map_err(core_error)?;
+        exec(rows,"UPDATE v2_registers SET v3_ready=1 WHERE id=1",&[])?;
+        let mut setup=vec![];
+        let mut entries=vec![];
+        for rank in 1..=old {
+            let entry=[100+rank;16];entries.push((entry,0));
+            setup.push(V3::Generation(Generation{key:GenerationKey{device,rank:u64::from(rank)},state:GenerationState::Retained,manifest:[rank;16],full:vec![[rank;16]],generation_section:vec![[rank;16]],sections:BTreeMap::from([(entry,vec![])]),floors:BTreeSet::from([entry])}));
+        }
+        setup.push(V3::Head(device,[old;16]));store.apply(&setup).map_err(core_error)?;
+        for rank in 1..=old {record_commit_floors(rows,account,device,u64::from(rank),[rank;16],&[([100+rank;16],0)])?;}
+        let now=rows.request_time();
+        store.apply(&decide::reserve(&store,Reservation{pub_id:[60;16],device,state:ReservationState::Open,expires_at:now+DAY,unspent:1,sources:vec![]},now).map_err(core_error)?).map_err(core_error)?;
+        let key=BatchKey{domain:Domain::Publish,owner:[60;16],seq_key:SeqKey::BatchSeq(0)};
+        let manifest=PublishClaim{object_id:[70;16],object_type:engram_core::envelope::ObjectType::Manifest as u8,wire_len:1,wire_b3:[5;32]};
+        store.apply(&decide::claim_admission(&store,decide::ClaimRequest{key,batch_id:[80;16],device,claims:vec![manifest.clone()],writer:None},now).map_err(core_error)?).map_err(core_error)?;
+        for sql in ["CREATE TABLE c1_old_owners(owner_key BLOB PRIMARY KEY)","CREATE TABLE c1_old_generations(device BLOB,rank INTEGER,PRIMARY KEY(device,rank))","CREATE TABLE c1_write_audit(kind INTEGER NOT NULL)"] {exec(rows,sql,&[])?;}
+        for rank in 1..=old {
+            let mut owner=OwnerKey::generation(device,u64::from(rank),0);
+            exec(rows,"INSERT INTO c1_old_owners VALUES(?)",&[blob(owner.encode())])?;
+            owner.kind|=128;exec(rows,"INSERT INTO c1_old_owners VALUES(?)",&[blob(owner.encode())])?;
+            exec(rows,"INSERT INTO c1_old_generations VALUES(?,?)",&[blob(device),number(u64::from(rank))?])?;
+        }
+        for (op,which) in [("INSERT","new"),("UPDATE","new"),("DELETE","old")] {
+            exec(rows,&format!("CREATE TRIGGER c1_chunk_{op} AFTER {op} ON v3_set_chunks WHEN {which}.owner_key IN (SELECT owner_key FROM c1_old_owners) BEGIN INSERT INTO c1_write_audit VALUES(0); END"),&[])?;
+        }
+        exec(rows,"CREATE TRIGGER c1_generation_write AFTER UPDATE ON v3_generations WHEN (old.device,old.rank) IN (SELECT device,rank FROM c1_old_generations) BEGIN INSERT INTO c1_write_audit VALUES(1); END",&[])?;
+        exec(rows,"CREATE TRIGGER c1_floor_write AFTER UPDATE ON v3_floors BEGIN INSERT INTO c1_write_audit VALUES(2); END",&[])?;
+        let account_id=crate::decode_hex::<16>(account).ok_or_else(corrupt)?;
+        let keys=claim::ReceiptKeys::derive(&[9;32]);
+        let proof=decide::UploadProof{key,batch_id:[80;16],object_id:manifest.object_id,receipt:claim::mac(&keys.upload,&claim::upload_mac_input(account_id,[80;16],&manifest))};
+        let rank=u64::from(old)+1;
+        let generation=Generation{key:GenerationKey{device,rank},state:GenerationState::Retained,manifest:manifest.object_id,full:vec![manifest.object_id],generation_section:vec![manifest.object_id],sections:entries.iter().map(|(entry,_)|(*entry,vec![])).collect(),floors:BTreeSet::new()};
+        let effects=decide::commit(&store,decide::Commit{pub_id:[60;16],expected_manifest:Some([old;16]),generation,uploads:vec![proof]},decide::Receipts{account:account_id,keys:&keys},now).map_err(core_error)?;
+        store.apply(&effects).map_err(core_error)?;
+        record_commit_floors(rows,account,device,rank,[60;16],&entries)?;arm(rows,now)?;
+        #[derive(Deserialize,serde::Serialize)] struct Counters {chunk_writes:u64,generation_writes:u64,floor_writes:u64}
+        let counts=||->R<Counters>{query(rows,"SELECT COALESCE(SUM(kind=0),0) AS chunk_writes,COALESCE(SUM(kind=1),0) AS generation_writes,COALESCE(SUM(kind=2),0) AS floor_writes FROM c1_write_audit",&[])?.pop().ok_or_else(corrupt)};
+        let commit=counts()?;
+        let mut state=store.generation(GenerationKey{device,rank:1}).map_err(core_error)?.ok_or_else(corrupt)?;
+        state.state=GenerationState::Quarantined(now);store.apply(&[V3::Generation(state.clone())]).map_err(core_error)?;
+        let state_only=counts()?;store.apply(&[V3::Generation(state)]).map_err(core_error)?;
+        Ok(serde_json::json!({"commit":commit,"state_only":state_only,"identical":counts()?}))
+    })
 }
 
 #[cfg(feature = "test-hooks")]
@@ -1148,6 +1272,12 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
         .split('/')
         .nth(2)
         .ok_or_else(|| worker::Error::RustError("account path missing".into()))?;
+    if let Fixture::CommitFloorCounters { device, old } = &command {
+        return match commit_floor_counters(rows, account_name, *device, *old) {
+            Ok(value) => Response::from_json(&value),
+            Err(error) => row_response(error),
+        };
+    }
     if let Fixture::Mirror { key } = &command {
         return Response::from_json(
             &serde_json::json!({"exists":account.env.bucket("ENGRAM_OBJECTS")?.head(key).await?.is_some()}),
@@ -1166,6 +1296,39 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
         )
         .map_err(|e| worker::Error::RustError(e.to_string()))?;
         return Response::from_json(&audit);
+    }
+    if let Fixture::State { device, rank } = &command {
+        let rows = query::<_, StateRow>(
+            rows,
+            "SELECT state,quarantined_at FROM v3_generations WHERE device=? AND rank=?",
+            &[
+                blob(device),
+                number(*rank).map_err(|e| worker::Error::RustError(e.to_string()))?,
+            ],
+        )
+        .map_err(|e| worker::Error::RustError(e.to_string()))?;
+        return Response::from_json(&rows.first().map(|row| row.state));
+    }
+    if let Fixture::MetadataSizes { device } = &command {
+        #[derive(Deserialize, serde::Serialize)]
+        struct Size {
+            rank: u64,
+            bytes: u64,
+        }
+        #[derive(Deserialize)]
+        struct Count {
+            count: u64,
+        }
+        let sizes=query::<_,Size>(rows,"SELECT rank,length(payload) AS bytes FROM v3_generations WHERE device=? ORDER BY rank LIMIT 256",&[blob(device)]).map_err(|e|worker::Error::RustError(e.to_string()))?;
+        let floor = query::<_, Count>(
+            rows,
+            "SELECT length(floors) AS count FROM v3_floors WHERE device=?",
+            &[blob(device)],
+        )
+        .map_err(|e| worker::Error::RustError(e.to_string()))?;
+        return Response::from_json(
+            &serde_json::json!({"generations":sizes,"floor_bytes":floor.first().map(|r|r.count).unwrap_or(0)}),
+        );
     }
     let result = (|| -> R<Option<String>> {
         use engram_core::cloud::v3::store::Effect as V3;
@@ -1224,7 +1387,7 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                     .map(|entry| (*entry, if captured.contains(entry) { 0 } else { 1 }))
                     .collect::<Vec<_>>();
                 record_commit_floors(rows, account_name, device, rank, manifest, &entries)?;
-                return Ok(mirrors(rows, device)?.get(&rank).map(|m| m.key.clone()));
+                return Ok(generation_metadata(rows, device, rank)?.map(|m| m.key));
             }
             Fixture::Policy { keep, days } => {
                 let effects = lifecycle(
@@ -1308,9 +1471,13 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
             }
             Fixture::Arm => arm(rows, rows.request_time())?,
             Fixture::ForgetMirror { device, rank } => {
-                let mut keys = mirrors(rows, device)?;
-                keys.remove(&rank);
-                write_floor_state(rows, device, &floors(rows, device)?, &keys)?;
+                let bytes = generation_payload(rows, device, rank)?.ok_or_else(corrupt)?;
+                let payload = record_payload(&bytes).map_err(core_error)?;
+                exec(
+                    rows,
+                    "UPDATE v3_generations SET payload=? WHERE device=? AND rank=?",
+                    &[blob(payload), blob(device), number(rank)?],
+                )?;
             }
             Fixture::RowFailure { enabled } => exec(
                 rows,
@@ -1331,6 +1498,20 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                 for sql in ["CREATE TABLE c1_transition_audit(seq INTEGER PRIMARY KEY,old INTEGER,new INTEGER)","CREATE TRIGGER c1_gen_transition AFTER UPDATE OF state ON v3_generations BEGIN INSERT INTO c1_transition_audit(old,new) VALUES(old.state,new.state); END","CREATE TRIGGER c1_no_set_insert BEFORE INSERT ON v3_set_chunks BEGIN SELECT RAISE(ABORT,'retention rewrote set chunks'); END","CREATE TRIGGER c1_no_set_update BEFORE UPDATE ON v3_set_chunks BEGIN SELECT RAISE(ABORT,'retention rewrote set chunks'); END","CREATE TRIGGER c1_no_set_delete BEFORE DELETE ON v3_set_chunks BEGIN SELECT RAISE(ABORT,'retention rewrote set chunks'); END"] {exec(rows,sql,&[])?;}
             }
             Fixture::TransitionAudit => unreachable!(),
+            Fixture::State { .. } => unreachable!(),
+            Fixture::MetadataSizes { .. } => unreachable!(),
+            Fixture::CommitFloorCounters { .. } => unreachable!(),
+            Fixture::RewriteGeneration { device, rank } => {
+                let mut generation = store
+                    .generation(GenerationKey { device, rank })
+                    .map_err(core_error)?
+                    .ok_or_else(corrupt)?;
+                generation.full.push([250; 16]);
+                generation.generation_section.push([250; 16]);
+                store
+                    .apply(&[V3::Generation(generation)])
+                    .map_err(core_error)?;
+            }
             Fixture::MetadataPages { device } => {
                 exec(rows, "UPDATE v2_registers SET v3_ready=1 WHERE id=1", &[])?;
                 let mut effects = vec![];
@@ -1387,7 +1568,7 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
         let generations=generations(rows)?.into_iter().map(|g|serde_json::json!({"device":g.device,"rank":g.rank,"state":g.state,"at":g.quarantined_at})).collect::<Vec<_>>();
         let pins=store.pins().map_err(core_error)?.into_iter().map(|p|{
             let wrapped=pin_scope_row(rows,p.pin_id)?;
-            let prefix=wrapped.len()-scope_payload(&wrapped).map_err(core_error)?.len();
+            let prefix=wrapped.len()-record_payload(&wrapped).map_err(core_error)?.len();
             Ok(serde_json::json!({"id":p.pin_id,"scope":p.scope,"expires_at":p.expires_at,"scope_record":crate::hex(&wrapped[..prefix])}))
         }).collect::<R<Vec<_>>>()?;
         let chunks =

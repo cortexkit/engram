@@ -42,7 +42,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if req.method() != Method::Post || !req.path().ends_with("/restore") {
         return None;
     }
-    if crate::v3::retention::ready(rows).unwrap_or(false) {
+    let v3_ready = match crate::v3::retention::ready(rows) {
+        Ok(ready) => ready,
+        Err(error) => return Some(crate::internal_error("restore", &error)),
+    };
+    if v3_ready {
         return Some(
             crate::v3::retention::handle(crate::v3::routes::Route::PinSet, req, rows, account_do)
                 .await,
