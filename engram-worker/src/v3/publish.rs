@@ -734,6 +734,10 @@ async fn commit<B: SqlBackend>(
         super::retention::record_commit_floors(rows,&canonical_account,device,*rank,pub_id.0,&p.entries).map_err(corrupt)?;
         if super::retention::ready(rows).map_err(corrupt)? {
             super::retention::arm(rows,now).map_err(corrupt)?;
+            // The daily sweep has nothing to reclaim before a first commit, so
+            // it is armed here rather than on every new object instance, where
+            // the extra read would change the cost of an ordinary request.
+            super::sweep::arm(rows,now).map_err(corrupt)?;
         }
         super::settlement::arm(rows,now).map_err(corrupt)?;
         Ok(Reply::HeadCasCommitted {manifest_id:*manifest_id,rank:*rank})

@@ -401,7 +401,6 @@ impl EngramAccountDo {
         rows.atomic(|| {
             rows.backfill_reservation_alarm()?;
             rows.refresh_unfinished_index_alarm()?;
-            crate::v3::sweep::arm(rows, now)?;
             rows_sql::reclamation_tasks::backfill_reclamation_tasks(rows, now)
         })?;
         self.alarm_tasks_ready.set(true);

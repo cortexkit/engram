@@ -281,32 +281,30 @@ fn new_progress<B: SqlBackend>(rows: &SqlRows<B>, now: u64, f: AuditFence) -> R<
     })
 }
 
-pub(crate) fn halted_status<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
-    #[derive(Deserialize)]
-    struct Halted {
-        halted: u64,
-    }
-    let halted = query::<_, Halted>(rows, "SELECT halted FROM v2_registers WHERE id=1", &[])?
-        .first()
-        .is_some_and(|r| r.halted != 0);
-    if !halted {
-        return Ok(serde_json::Value::Null);
-    }
-    let p = progress(rows)?;
-    Ok(
-        serde_json::json!({"reason":p.as_ref().and_then(|p|p.health_reason.as_deref()).and_then(|s|s.strip_prefix("sweep_halted ")).unwrap_or("set_corrupt"),"at_ms":p.and_then(|p|p.halted_at).unwrap_or(0).to_string()}),
-    )
-}
-
-pub(crate) fn state<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
+/// The account state reply's `sweep_halted` and `v3` fields, from one read of
+/// the registers row. The sweep task row is read only when one of the two
+/// needs it, so an old-plan account pays a single extra row read per call.
+pub(crate) fn state_fields<B: SqlBackend>(
+    rows: &SqlRows<B>,
+) -> R<(serde_json::Value, serde_json::Value)> {
     #[derive(Deserialize)]
     struct Row {
         v3_ready: u64,
+        halted: u64,
         payload: String,
     }
-    let row=query::<_,Row>(rows,"SELECT v3_ready,json_object('used_bytes',used_bytes,'quota_bytes',quota_bytes,'stream_bytes',stream_bytes,'wrapper_bytes',wrapper_bytes,'unspent_allotment',unspent_allotment,'claimed_bytes',claimed_bytes,'claimed_objects',claimed_objects,'pending_claim_bytes',pending_claim_bytes,'pending_claim_objects',pending_claim_objects,'abandoned_kept_bytes',abandoned_kept_bytes,'abandoned_kept_objects',abandoned_kept_objects,'deleting_bytes',deleting_bytes,'deleting_objects',deleting_objects,'uploaded_bytes',uploaded_bytes,'event_seq',event_seq,'watermark',watermark,'halted',json(CASE WHEN halted=0 THEN 'false' ELSE 'true' END)) AS payload FROM v2_registers WHERE id=1",&[])?.pop().ok_or_else(||error("set_corrupt"))?;
+    let row=query::<_,Row>(rows,"SELECT v3_ready,halted,json_object('used_bytes',used_bytes,'quota_bytes',quota_bytes,'stream_bytes',stream_bytes,'wrapper_bytes',wrapper_bytes,'unspent_allotment',unspent_allotment,'claimed_bytes',claimed_bytes,'claimed_objects',claimed_objects,'pending_claim_bytes',pending_claim_bytes,'pending_claim_objects',pending_claim_objects,'abandoned_kept_bytes',abandoned_kept_bytes,'abandoned_kept_objects',abandoned_kept_objects,'deleting_bytes',deleting_bytes,'deleting_objects',deleting_objects,'uploaded_bytes',uploaded_bytes,'event_seq',event_seq,'watermark',watermark,'halted',json(CASE WHEN halted=0 THEN 'false' ELSE 'true' END)) AS payload FROM v2_registers WHERE id=1",&[])?.pop().ok_or_else(||error("set_corrupt"))?;
+    if row.v3_ready == 0 && row.halted == 0 {
+        return Ok((serde_json::Value::Null, serde_json::Value::Null));
+    }
+    let p = progress(rows)?;
+    let sweep_halted = if row.halted == 0 {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!({"reason":p.as_ref().and_then(|p|p.health_reason.as_deref()).and_then(|s|s.strip_prefix("sweep_halted ")).unwrap_or("set_corrupt"),"at_ms":p.as_ref().and_then(|p|p.halted_at).unwrap_or(0).to_string()})
+    };
     if row.v3_ready == 0 {
-        return Ok(serde_json::Value::Null);
+        return Ok((sweep_halted, serde_json::Value::Null));
     }
     let Some((r, live_bytes, live_objects)) = serde_json::from_str::<Registers>(&row.payload)
         .ok()
@@ -317,9 +315,8 @@ pub(crate) fn state<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
         })
     else {
         worker::console_error!("engram_sweep_corrupt_registers");
-        return Ok(serde_json::Value::Null);
+        return Ok((sweep_halted, serde_json::Value::Null));
     };
-    let p = progress(rows)?;
     let phase = match p.as_ref() {
         None => "idle",
         Some(p) if p.finished => "idle",
@@ -329,7 +326,7 @@ pub(crate) fn state<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
             SweepPhase::Delete | SweepPhase::Verify => "delete",
         },
     };
-    Ok(serde_json::json!({
+    let v3 = serde_json::json!({
         "registers":{
             "used_bytes":r.used_bytes.to_string(),"unspent_allotment":r.unspent_allotment.to_string(),
             "claimed_bytes":r.claimed_bytes.to_string(),"claimed_objects":r.claimed_objects.to_string(),
@@ -340,7 +337,8 @@ pub(crate) fn state<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
             "stream_bytes":r.stream_bytes.to_string(),"wrapper_bytes":r.wrapper_bytes.to_string(),"uploaded_bytes":r.uploaded_bytes.to_string()
         },
         "sweep":{"phase":phase,"epoch":p.as_ref().map(|p|p.epoch).unwrap_or(0).to_string(),"last_completed_at_ms":p.and_then(|p|p.last_completed_at).map(|n|n.to_string())}
-    }))
+    });
+    Ok((sweep_halted, v3))
 }
 fn release_mark<B: SqlBackend>(rows: &SqlRows<B>, store: &SqlStore<'_, B>) -> R<()> {
     if let Some(mark) = store.mark().map_err(core)? {
@@ -1187,8 +1185,7 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
             Fixture::StateReadCost=>{
                 let counters=rows.counting().counters();
                 let before=counters.rows_written.load(std::sync::atomic::Ordering::SeqCst);
-                let v3=state(rows)?;
-                let halted=halted_status(rows)?;
+                let (halted,v3)=state_fields(rows)?;
                 return Ok(serde_json::json!({"v3":v3,"sweep_halted":halted,"writes":counters.rows_written.load(std::sync::atomic::Ordering::SeqCst)-before}));
             }
             Fixture::DeleteAdvance{ms}=>{account.v3_hooks.borrow_mut().sweep_delete_advance=ms;}

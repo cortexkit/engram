@@ -828,12 +828,8 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(devices) => devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
         Err(error) => return Some(crate::internal_error(&path, &error)),
     };
-    let sweep_halted = match crate::v3::sweep::halted_status(rows) {
-        Ok(status) => status,
-        Err(error) => return Some(crate::internal_error(&path, &error)),
-    };
-    let v3 = match crate::v3::sweep::state(rows) {
-        Ok(state) => state,
+    let (sweep_halted, v3) = match crate::v3::sweep::state_fields(rows) {
+        Ok(fields) => fields,
         Err(error) => return Some(crate::internal_error(&path, &error)),
     };
     let payload = serde_json::json!({
