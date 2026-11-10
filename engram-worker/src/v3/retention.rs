@@ -17,6 +17,8 @@ use worker::{Request, Response, Result};
 const HOUR: u64 = 60 * 60 * 1000;
 const DAY: u64 = 24 * HOUR;
 const TASK: i64 = 100;
+// Task ranges: retention 100, settlement 101-109, sweep 110-119, sessions 120-129.
+pub(crate) const SWEEP_TASK: i64 = 110;
 const PAGE: usize = 256;
 
 fn number(value: u64) -> R<SqlParam> {
@@ -546,11 +548,23 @@ fn transition<B: SqlBackend>(rows: &SqlRows<B>, g: &Meta, state: u8, at: Option<
 fn retention<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
     let store = super::store::SqlStore::new(rows).map_err(core_error)?;
     let policy = rows.registers()?;
-    let pins = query::<_, PinMeta>(
-        rows,
-        "SELECT pin_id,device,rank,expires_at FROM v2_pins WHERE length(scope)>0",
-        &[],
-    )?;
+    let mut pins = Vec::new();
+    let mut pin_cursor = Vec::new();
+    loop {
+        let page = query::<_, PinMeta>(
+            rows,
+            &format!("SELECT pin_id,device,rank,expires_at FROM v2_pins WHERE length(scope)>0 AND pin_id>? ORDER BY pin_id LIMIT {PAGE}"),
+            &[blob(&pin_cursor)],
+        )?;
+        let complete = page.len() < PAGE;
+        if let Some(last) = page.last() {
+            pin_cursor.clone_from(&last.pin_id);
+        }
+        pins.extend(page);
+        if complete {
+            break;
+        }
+    }
     for pin in &pins {
         if pin.expires_at <= now {
             delete_pin(

@@ -1,30 +1,1303 @@
-use super::routes::{AlarmTask, SweepPhase};
+use super::{
+    retention::SWEEP_TASK,
+    routes::{AlarmTask, SweepPhase},
+    store::SqlStore,
+};
 use crate::account_do::{
-    rows_sql::{SqlBackend, SqlRows},
+    rows_sql::{AccountRows, RowsError, SqlBackend, SqlParam, SqlRows, R},
     EngramAccountDo,
 };
+use engram_core::cloud::v3::{
+    decide::{self, ClaimCheck, GRACE_MS},
+    idset::OwnerKey,
+    refusal::Refusal,
+    store::*,
+    Id,
+};
+use serde::{Deserialize, Serialize};
 use worker::{Response, Result};
+
+const HOUR: u64 = 3_600_000;
+const DAY: u64 = 24 * HOUR;
+// UTC 11:00 is outside the overnight capture window.
+const START_HOUR: u64 = 11 * HOUR;
+const STEPS: usize = 30;
+const MAX_BATCHES: u32 = 20;
+// Low kinds are IdSets; the high kinds are SqlStore's chunked record payloads.
+// Every collected kind must have its referencing table represented below.
+const OWNER_TABLES: &[(u8, &str)] = &[
+    (1, "v3_generations"),
+    (2, "v3_containers"),
+    (3, "v3_index_sets"),
+    (4, "v3_sweep"),
+    (15, "v3_reservations"),
+    (16, "v3_device_leases"),
+    (17, "v3_claim_batches"),
+    (20, "v3_open_batches"),
+    (129, "v3_generations"),
+    (130, "v3_containers"),
+    (131, "v3_index_sets"),
+    (132, "v2_pins"),
+    (133, "v3_pin_events"),
+    (134, "v3_deletion_batches"),
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct AuditFence {
+    reservations: u64,
+    batches: u64,
+    open: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Progress {
+    epoch: u64,
+    incarnation: Id,
+    phase: SweepPhase,
+    cursor: String,
+    listed_end: bool,
+    missing_after: Option<Id>,
+    verified_after: Option<Id>,
+    verified_members: Vec<(Id, Option<u64>)>,
+    reconciled: bool,
+    seq: u64,
+    batches: u32,
+    anomalies: u64,
+    list_steps: u64,
+    listed: u64,
+    audit_fence: AuditFence,
+    audit_ok: bool,
+    health_reason: Option<String>,
+    halted_at: Option<u64>,
+    last_completed_at: Option<u64>,
+    audit: Option<Audit>,
+    finished: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Audit {
+    listed: u64,
+    expected: u64,
+    delta: i128,
+}
+
+#[derive(Deserialize)]
+struct Task {
+    cursor: Option<String>,
+    deadline: u64,
+}
+
+fn error(e: impl ToString) -> RowsError {
+    RowsError::Storage(e.to_string())
+}
+fn core(e: Refusal) -> RowsError {
+    error(e.code())
+}
+fn clock(account: &EngramAccountDo) -> u64 {
+    let now = worker::Date::now().as_millis();
+    #[cfg(feature = "test-hooks")]
+    let now = account.v3_hooks.borrow().clock(&account.env, now);
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = account;
+    now
+}
+fn integer(n: u64) -> R<SqlParam> {
+    crate::bounded_sql_integer(n).map_err(error)?;
+    Ok(SqlParam::Integer(i64::try_from(n).map_err(error)?))
+}
+fn blob(b: impl AsRef<[u8]>) -> SqlParam {
+    SqlParam::Blob(b.as_ref().to_vec())
+}
+fn exec<B: SqlBackend>(rows: &SqlRows<B>, sql: &str, args: &[SqlParam]) -> R<()> {
+    rows.counting().exec_direct(sql, args).map_err(error)?;
+    Ok(())
+}
+fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(
+    rows: &SqlRows<B>,
+    sql: &str,
+    args: &[SqlParam],
+) -> R<Vec<T>> {
+    rows.counting()
+        .query_typed::<T>(sql, args)
+        .map(|v| v.into_iter().map(|r| r.into_inner()).collect())
+        .map_err(error)
+}
+fn task<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<Task>> {
+    Ok(query(
+        rows,
+        "SELECT cursor,deadline FROM v2_tasks WHERE kind=? AND task_key=''",
+        &[SqlParam::Integer(SWEEP_TASK)],
+    )?
+    .pop())
+}
+fn progress<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<Progress>> {
+    task(rows)?
+        .and_then(|t| t.cursor)
+        .map(|s| serde_json::from_str(&s).map_err(error))
+        .transpose()
+}
+fn save<B: SqlBackend>(rows: &SqlRows<B>, p: &Progress, deadline: u64) -> R<()> {
+    exec(rows,"INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(?,'',?,?) ON CONFLICT(kind,task_key) DO UPDATE SET cursor=excluded.cursor,deadline=excluded.deadline",&[SqlParam::Integer(SWEEP_TASK),SqlParam::Text(serde_json::to_string(p).map_err(error)?),integer(deadline)?])
+}
+fn next_start(now: u64) -> u64 {
+    let today = now / DAY * DAY + START_HOUR;
+    if today > now {
+        today
+    } else {
+        today.saturating_add(DAY)
+    }
+}
+pub(crate) fn arm<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
+    if super::retention::ready(rows)? {
+        exec(
+            rows,
+            "INSERT OR IGNORE INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(?,'',NULL,?)",
+            &[SqlParam::Integer(SWEEP_TASK), integer(next_start(now))?],
+        )?;
+    }
+    Ok(())
+}
+pub(crate) fn due_task<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<Option<AlarmTask>> {
+    if !allowed(rows)? {
+        // A paused task must not leave an overdue alarm spinning while the
+        // account waits for an operator or finishes a purge.
+        exec(
+            rows,
+            "UPDATE v2_tasks SET deadline=MAX(deadline,?) WHERE kind=? AND task_key=''",
+            &[integer(next_start(now))?, SqlParam::Integer(SWEEP_TASK)],
+        )?;
+        return Ok(None);
+    }
+    arm(rows, now)?;
+    Ok(task(rows)?
+        .filter(|t| t.deadline <= now)
+        .map(|_| AlarmTask::Sweep))
+}
+fn allowed<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
+    #[derive(Deserialize)]
+    struct Gate {
+        v3_ready: u64,
+        purging: u64,
+        halted: u64,
+    }
+    Ok(query::<_, Gate>(
+        rows,
+        "SELECT v3_ready,purging,halted FROM v2_registers WHERE id=1",
+        &[],
+    )?
+    .first()
+    .is_some_and(|r| r.v3_ready != 0 && r.purging == 0 && r.halted == 0))
+}
+fn current<B: SqlBackend>(rows: &SqlRows<B>, p: &Progress) -> R<bool> {
+    Ok(allowed(rows)?
+        && rows.registers()?.account_incarnation == p.incarnation
+        && progress(rows)?.as_ref() == Some(p))
+}
+fn fence<B: SqlBackend>(rows: &SqlRows<B>) -> R<AuditFence> {
+    #[derive(Deserialize)]
+    struct Count {
+        n: u64,
+    }
+    let count = |sql| -> R<u64> {
+        Ok(query::<_, Count>(rows, sql, &[])?
+            .first()
+            .ok_or_else(|| error("set_corrupt"))?
+            .n)
+    };
+    Ok(AuditFence {
+        reservations: count("SELECT COUNT(*) AS n FROM v3_reservations")?,
+        batches: count("SELECT COUNT(*) AS n FROM v3_claim_batches")?,
+        open: count("SELECT (SELECT COUNT(*) FROM v3_reservations WHERE state=0)+(SELECT COUNT(*) FROM v3_claim_batches WHERE state IN (0,2)) AS n")?,
+    })
+}
+fn audit_observe<B: SqlBackend>(rows: &SqlRows<B>, p: &mut Progress) -> R<()> {
+    // Closed reservation and claim-batch rows survive until scan completion.
+    // A changed row count therefore detects a reservation or claim batch that
+    // was created and closed while the listing request was suspended.
+    p.audit_ok &= p.audit_fence == fence(rows)? && p.audit_fence.open == 0;
+    Ok(())
+}
+fn halt<B: SqlBackend>(rows: &SqlRows<B>, reason: &str, now: u64) -> R<()> {
+    rows.atomic(|| {
+        exec(rows, "UPDATE v2_registers SET halted=1 WHERE id=1", &[])?;
+        let mut p = match progress(rows)? {
+            Some(p) => p,
+            None => new_progress(rows, now, AuditFence::default())?,
+        };
+        p.health_reason = Some(format!("sweep_halted {reason}"));
+        p.halted_at = Some(now);
+        save(rows, &p, next_start(now))?;
+        worker::console_error!("sweep_halted {reason}");
+        Ok(())
+    })
+}
+fn prefix<B: SqlBackend>(rows: &SqlRows<B>) -> R<String> {
+    let first = rows
+        .chain_page(0, None)?
+        .rows
+        .into_iter()
+        .next()
+        .ok_or_else(|| error("set_corrupt"))?;
+    let record =
+        engram_core::control::record_from_bytes(&first.wire).ok_or_else(|| error("set_corrupt"))?;
+    if let engram_core::control::RecordBody::Genesis { account_id, .. } = record.body {
+        Ok(format!("{}/", crate::hex(&account_id)))
+    } else {
+        Err(error("set_corrupt"))
+    }
+}
+fn mark_owner(seq: u64) -> OwnerKey {
+    let mut id = [0; 16];
+    id[..8].copy_from_slice(&seq.to_be_bytes());
+    OwnerKey {
+        kind: 4,
+        id,
+        version: 0,
+    }
+}
+fn new_progress<B: SqlBackend>(rows: &SqlRows<B>, now: u64, f: AuditFence) -> R<Progress> {
+    Ok(Progress {
+        epoch: now,
+        incarnation: rows.registers()?.account_incarnation,
+        phase: SweepPhase::Scan,
+        cursor: String::new(),
+        listed_end: false,
+        missing_after: None,
+        verified_after: None,
+        verified_members: Vec::new(),
+        reconciled: false,
+        seq: 0,
+        batches: 0,
+        anomalies: 0,
+        list_steps: 0,
+        listed: 0,
+        audit_ok: f.open == 0,
+        audit_fence: f,
+        health_reason: None,
+        halted_at: None,
+        last_completed_at: None,
+        audit: None,
+        finished: false,
+    })
+}
+
+pub(crate) fn halted_status<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
+    #[derive(Deserialize)]
+    struct Halted {
+        halted: u64,
+    }
+    let halted = query::<_, Halted>(rows, "SELECT halted FROM v2_registers WHERE id=1", &[])?
+        .first()
+        .is_some_and(|r| r.halted != 0);
+    if !halted {
+        return Ok(serde_json::Value::Null);
+    }
+    let p = progress(rows)?;
+    Ok(
+        serde_json::json!({"reason":p.as_ref().and_then(|p|p.health_reason.as_deref()).and_then(|s|s.strip_prefix("sweep_halted ")).unwrap_or("set_corrupt"),"at_ms":p.and_then(|p|p.halted_at).unwrap_or(0).to_string()}),
+    )
+}
+
+pub(crate) fn state<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
+    #[derive(Deserialize)]
+    struct Row {
+        v3_ready: u64,
+        payload: String,
+    }
+    let row=query::<_,Row>(rows,"SELECT v3_ready,json_object('used_bytes',used_bytes,'quota_bytes',quota_bytes,'stream_bytes',stream_bytes,'wrapper_bytes',wrapper_bytes,'unspent_allotment',unspent_allotment,'claimed_bytes',claimed_bytes,'claimed_objects',claimed_objects,'pending_claim_bytes',pending_claim_bytes,'pending_claim_objects',pending_claim_objects,'abandoned_kept_bytes',abandoned_kept_bytes,'abandoned_kept_objects',abandoned_kept_objects,'deleting_bytes',deleting_bytes,'deleting_objects',deleting_objects,'uploaded_bytes',uploaded_bytes,'event_seq',event_seq,'watermark',watermark,'halted',json(CASE WHEN halted=0 THEN 'false' ELSE 'true' END)) AS payload FROM v2_registers WHERE id=1",&[])?.pop().ok_or_else(||error("set_corrupt"))?;
+    if row.v3_ready == 0 {
+        return Ok(serde_json::Value::Null);
+    }
+    let Some((r, live_bytes, live_objects)) = serde_json::from_str::<Registers>(&row.payload)
+        .ok()
+        .and_then(|r| {
+            let live_bytes = r.live_bytes().ok()?;
+            let live_objects = r.live_objects().ok()?;
+            Some((r, live_bytes, live_objects))
+        })
+    else {
+        worker::console_error!("engram_sweep_corrupt_registers");
+        return Ok(serde_json::Value::Null);
+    };
+    let p = progress(rows)?;
+    let phase = match p.as_ref() {
+        None => "idle",
+        Some(p) if p.finished => "idle",
+        Some(p) => match p.phase {
+            SweepPhase::Mark => "mark",
+            SweepPhase::Scan => "scan",
+            SweepPhase::Delete | SweepPhase::Verify => "delete",
+        },
+    };
+    Ok(serde_json::json!({
+        "registers":{
+            "used_bytes":r.used_bytes.to_string(),"unspent_allotment":r.unspent_allotment.to_string(),
+            "claimed_bytes":r.claimed_bytes.to_string(),"claimed_objects":r.claimed_objects.to_string(),
+            "pending_claim_bytes":r.pending_claim_bytes.to_string(),"pending_claim_objects":r.pending_claim_objects.to_string(),
+            "abandoned_kept_bytes":r.abandoned_kept_bytes.to_string(),"abandoned_kept_objects":r.abandoned_kept_objects.to_string(),
+            "deleting_bytes":r.deleting_bytes.to_string(),"deleting_objects":r.deleting_objects.to_string(),
+            "live_bytes":live_bytes.to_string(),"live_objects":live_objects.to_string(),
+            "stream_bytes":r.stream_bytes.to_string(),"wrapper_bytes":r.wrapper_bytes.to_string(),"uploaded_bytes":r.uploaded_bytes.to_string()
+        },
+        "sweep":{"phase":phase,"epoch":p.as_ref().map(|p|p.epoch).unwrap_or(0).to_string(),"last_completed_at_ms":p.and_then(|p|p.last_completed_at).map(|n|n.to_string())}
+    }))
+}
+fn release_mark<B: SqlBackend>(rows: &SqlRows<B>, store: &SqlStore<'_, B>) -> R<()> {
+    if let Some(mark) = store.mark().map_err(core)? {
+        super::set_store::SetStore::new(rows)
+            .map_err(core)?
+            .delete_set(mark_owner(mark.seq))
+            .map_err(core)?;
+    }
+    exec(rows, "DELETE FROM v3_candidates WHERE epoch=1", &[])?;
+    exec(
+        rows,
+        "UPDATE v3_sweep SET payload=NULL,mark_owner=NULL,scan_cursor=NULL WHERE id=1",
+        &[],
+    )
+}
+
+fn release_orphaned_sets<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
+    #[derive(Deserialize)]
+    struct Record {
+        key: String,
+        #[serde(with = "serde_bytes")]
+        payload: Vec<u8>,
+    }
+    // Owner descriptors, including retained generations and unfinished index
+    // declarations, are the authority for a chunk's lifetime. Never infer an
+    // orphan from whether its objects happened to appear in the R2 listing.
+    let records = [
+        (
+            "v3_generations",
+            "hex(device)||printf('%016x',rank)",
+            "payload",
+        ),
+        ("v3_reservations", "hex(pub_id)", "payload"),
+        (
+            "v3_claim_batches",
+            "domain||hex(owner)||hex(seq_key)",
+            "claims",
+        ),
+        ("v3_open_batches", "CAST(id AS TEXT)", "payload"),
+        ("v3_sweep", "CAST(id AS TEXT)", "payload"),
+        (
+            "v3_deletion_batches",
+            "hex(epoch)||printf('%016x',seq)",
+            "members",
+        ),
+        ("v3_pin_events", "printf('%016x',event_seq)", "payload"),
+        ("v3_device_leases", "hex(device)", "payload"),
+        ("v3_containers", "hex(session_ref)", "payload"),
+        ("v3_index_sets", "hex(index_id)", "payload"),
+        ("v2_pins", "hex(pin_id)", "scope"),
+    ];
+    let mut live = std::collections::BTreeSet::new();
+    #[derive(Deserialize)]
+    struct SetOwner {
+        #[serde(with = "serde_bytes")]
+        id: Vec<u8>,
+        version: u32,
+    }
+    for (kind,sql) in [
+        (2,"SELECT session_ref AS id,set_version AS version FROM v3_containers WHERE session_ref>? ORDER BY session_ref LIMIT 256"),
+        (3,"SELECT index_id AS id,0 AS version FROM v3_index_sets WHERE index_id>? ORDER BY index_id LIMIT 256"),
+    ] {
+        let mut cursor=Vec::new();
+        loop {
+            let page=query::<_,SetOwner>(rows,sql,&[blob(&cursor)])?;
+            for owner in &page {live.insert(OwnerKey{kind,id:owner.id.as_slice().try_into().map_err(error)?,version:owner.version}.encode().to_vec());}
+            if page.len()<256 {break;}
+            cursor.clone_from(&page.last().ok_or_else(||error("set_corrupt"))?.id);
+        }
+    }
+    #[derive(Deserialize)]
+    struct GenerationOwner {
+        #[serde(with = "serde_bytes")]
+        device: Vec<u8>,
+        rank: u64,
+        set_version: u32,
+    }
+    let mut device = Vec::new();
+    let mut rank = 0;
+    loop {
+        let page=query::<_,GenerationOwner>(rows,"SELECT device,rank,set_version FROM v3_generations WHERE device>? OR (device=? AND rank>?) ORDER BY device,rank LIMIT 256",&[blob(&device),blob(&device),integer(rank)?])?;
+        for generation in &page {
+            live.insert(
+                OwnerKey::generation(
+                    generation.device.as_slice().try_into().map_err(error)?,
+                    generation.rank,
+                    generation.set_version,
+                )
+                .encode()
+                .to_vec(),
+            );
+        }
+        if page.len() < 256 {
+            break;
+        }
+        let last = page.last().ok_or_else(|| error("set_corrupt"))?;
+        device.clone_from(&last.device);
+        rank = last.rank;
+    }
+    for (table, key, column) in records {
+        let mut cursor = String::new();
+        loop {
+            let page = query::<_, Record>(
+            rows,
+            &format!("SELECT {key} AS key,{column} AS payload FROM {table} WHERE length({column})>0 AND ({key})>? ORDER BY key LIMIT 256"),
+            &[SqlParam::Text(cursor.clone())],
+        )?;
+            for record in &page {
+                let payload = super::retention::record_payload(&record.payload).map_err(core)?;
+                match payload.first() {
+                    Some(0) => {}
+                    Some(1) if payload.len() >= 22 => {
+                        let id: Id = payload[2..18].try_into().map_err(error)?;
+                        let version =
+                            u32::from_le_bytes(payload[18..22].try_into().map_err(error)?);
+                        live.insert(
+                            OwnerKey {
+                                kind: payload[1],
+                                id,
+                                version,
+                            }
+                            .encode()
+                            .to_vec(),
+                        );
+                    }
+                    _ => return Err(error("set_corrupt")),
+                }
+            }
+            if page.len() < 256 {
+                break;
+            }
+            cursor = page.last().ok_or_else(|| error("set_corrupt"))?.key.clone();
+        }
+    }
+    #[derive(Deserialize)]
+    struct Owner {
+        #[serde(with = "serde_bytes")]
+        owner_key: Vec<u8>,
+    }
+    let mut cursor = Vec::new();
+    let mut unknown = std::collections::BTreeSet::new();
+    loop {
+        let page=query::<_,Owner>(rows,"SELECT DISTINCT owner_key FROM v3_set_chunks WHERE owner_key>? ORDER BY owner_key LIMIT 256",&[blob(&cursor)])?;
+        for owner in &page {
+            // Only kinds whose lifetime is mapped above may be collected.
+            // Future owner kinds must remain safe until their table is added.
+            let kind = owner.owner_key.first().copied().unwrap_or(0);
+            if owner.owner_key.len() != 24 || !OWNER_TABLES.iter().any(|(known, _)| *known == kind)
+            {
+                if unknown.insert(kind) {
+                    worker::console_error!("engram_sweep_unknown_set_owner {kind}");
+                }
+                continue;
+            }
+            if !live.contains(&owner.owner_key) {
+                exec(
+                    rows,
+                    "DELETE FROM v3_set_chunks WHERE owner_key=?",
+                    &[blob(&owner.owner_key)],
+                )?;
+            }
+        }
+        if page.len() < 256 {
+            break;
+        }
+        cursor = page
+            .last()
+            .ok_or_else(|| error("set_corrupt"))?
+            .owner_key
+            .clone();
+    }
+    Ok(())
+}
+fn begin<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<bool> {
+    if !allowed(rows)? {
+        return Ok(false);
+    }
+    let store = SqlStore::new(rows).map_err(core)?;
+    rows.atomic(|| {
+        if let Some(p) = progress(rows)? {
+            if !p.finished || now < p.epoch.saturating_add(DAY) {
+                return Ok(false);
+            }
+        }
+        let f = fence(rows)?;
+        let mut p = new_progress(rows, now, f)?;
+        p.last_completed_at = progress(rows)?.and_then(|p| p.last_completed_at);
+        save(rows, &p, now)?;
+        let effects = decide::mark(&store, now).map_err(core)?;
+        if effects
+            .iter()
+            .any(|e| matches!(e,Effect::Registers(r) if r.halted))
+        {
+            let reason = decide::live_contributors(&store, now)
+                .err()
+                .unwrap_or(Refusal::SetCorrupt);
+            halt(rows, reason.code(), now)?;
+            return Ok(false);
+        }
+        store.apply(&effects).map_err(core)?;
+        let m = store
+            .mark()
+            .map_err(core)?
+            .ok_or_else(|| error("set_corrupt"))?;
+        let owner = mark_owner(m.seq);
+        exec(
+            rows,
+            "UPDATE v3_sweep SET epoch=?,mark_owner=?,scan_cursor='' WHERE id=1",
+            &[blob(now.to_be_bytes()), blob(owner.encode())],
+        )?;
+        Ok(true)
+    })
+}
 
 pub(crate) async fn alarm<B: SqlBackend + 'static>(
     _task: AlarmTask,
-    _rows: &SqlRows<B>,
-    _account: &EngramAccountDo,
-    _now: u64,
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    now: u64,
 ) -> Result<Response> {
-    run_phase(SweepPhase::Mark, _rows, _account, _now).await
+    run(rows, account, now, None).await
 }
-
+#[cfg(feature = "test-hooks")]
 pub(crate) async fn run_phase<B: SqlBackend + 'static>(
     phase: SweepPhase,
-    _rows: &SqlRows<B>,
-    _account: &EngramAccountDo,
-    _now: u64,
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    now: u64,
 ) -> Result<Response> {
-    super::unimplemented(&format!("Sweep::{phase:?}"))
+    run(rows, account, now, Some(phase)).await
 }
 
-/// The scheduler implementation will select a durable task here. Registration
-/// alone must not start a destructive background job on an existing account.
-pub(crate) fn due_task<B: SqlBackend>(_rows: &SqlRows<B>, _now: u64) -> Option<AlarmTask> {
-    None
+async fn run<B: SqlBackend + 'static>(
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    now: u64,
+    requested: Option<SweepPhase>,
+) -> Result<Response> {
+    let result = run_inner(rows, account, now, requested).await;
+    match result {
+        Ok(message) => Response::ok(message),
+        Err(e) => {
+            let text = e.to_string();
+            if ["set_corrupt", "closure_digest_mismatch", "intent_mismatch"]
+                .iter()
+                .any(|s| text.contains(s))
+            {
+                let reason = if text.contains("closure_digest_mismatch") {
+                    "closure_digest_mismatch"
+                } else if text.contains("intent_mismatch") {
+                    "intent_mismatch"
+                } else {
+                    "set_corrupt"
+                };
+                halt(rows, reason, now).map_err(|e| worker::Error::RustError(e.to_string()))?;
+                return Response::from_json(
+                    &serde_json::json!({"code":"sweep_halted","reason":reason}),
+                )
+                .map(|r| r.with_status(409));
+            }
+            Err(worker::Error::RustError(text))
+        }
+    }
+}
+async fn run_inner<B: SqlBackend + 'static>(
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    now: u64,
+    requested: Option<SweepPhase>,
+) -> R<&'static str> {
+    if account.sweep_frozen().await.map_err(error)? || !allowed(rows)? {
+        return Ok("sweep disabled");
+    }
+    let store = SqlStore::new(rows).map_err(core)?;
+    if let Some(mut p) = progress(rows)? {
+        if !p.finished && now >= p.epoch.saturating_add(DAY) {
+            rows.atomic(|| {
+                release_mark(rows, &store)?;
+                p.finished = true;
+                save(rows, &p, next_start(now))
+            })?;
+            return Ok("sweep abandoned");
+        }
+    }
+    if requested == Some(SweepPhase::Mark) || progress(rows)?.is_none_or(|p| p.finished) {
+        if requested.is_none() && task(rows)?.is_some_and(|t| t.deadline > now) {
+            return Ok("sweep not due");
+        }
+        begin(rows, now)?;
+        return Ok("sweep marked");
+    }
+    let steps = STEPS;
+    #[cfg(feature = "test-hooks")]
+    let steps = account
+        .v3_hooks
+        .borrow()
+        .sweep_steps
+        .unwrap_or(steps)
+        .min(steps);
+    for _ in 0..steps {
+        if account.sweep_frozen().await.map_err(error)? || !allowed(rows)? {
+            return Ok("sweep disabled");
+        }
+        let Some(p) = progress(rows)? else {
+            return Ok("sweep idle");
+        };
+        if p.finished {
+            break;
+        }
+        if let Some(phase) = requested {
+            let matches = phase == p.phase
+                || (phase == SweepPhase::Verify && p.phase == SweepPhase::Scan && p.listed_end);
+            if !matches {
+                break;
+            }
+        }
+        match p.phase {
+            SweepPhase::Scan => scan_step(rows, account, p, now).await?,
+            SweepPhase::Delete => delete_step(rows, account, p, now).await?,
+            SweepPhase::Verify => finish(rows, p, now)?,
+            SweepPhase::Mark => return Err(error("set_corrupt")),
+        }
+    }
+    Ok("sweep advanced")
+}
+
+fn direct_id(prefix: &str, key: &str) -> Option<Id> {
+    let name = key.strip_prefix(prefix)?;
+    if name.len() != 32
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    crate::decode_hex(name)
+}
+fn next_batch(p: &mut Progress) -> R<Id> {
+    p.seq = p.seq.checked_add(1).ok_or_else(|| error("set_corrupt"))?;
+    let mut id = [0; 16];
+    id[..8].copy_from_slice(&p.epoch.to_be_bytes());
+    id[8..].copy_from_slice(&p.seq.to_be_bytes());
+    Ok(id)
+}
+
+async fn scan_step<B: SqlBackend + 'static>(
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    mut p: Progress,
+    now: u64,
+) -> R<()> {
+    let store = SqlStore::new(rows).map_err(core)?;
+    let prefix = prefix(rows)?;
+    let bucket = account.env.bucket("ENGRAM_OBJECTS").map_err(error)?;
+    if !p.listed_end {
+        // The service can return a short, truncated page. Only truncated=false
+        // completes a listing; the cursor advances even across foreign keys.
+        let mut list = bucket
+            .list()
+            .prefix(prefix.clone())
+            .delimiter("/")
+            .limit(1000);
+        #[cfg(feature = "test-hooks")]
+        if let Some(limit) = account.v3_hooks.borrow().sweep_list_limit {
+            list = list.limit(limit);
+        }
+        if !p.cursor.is_empty() {
+            list = list.start_after(p.cursor.clone());
+        }
+        let page = list.execute().await.map_err(error)?;
+        if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
+            return Ok(());
+        }
+        let mut objects = Vec::new();
+        let mut listed = p.listed;
+        let mut cursor = p.cursor.clone();
+        for object in page.objects() {
+            let key = object.key();
+            cursor = cursor.max(key.clone());
+            if let Some(id) = direct_id(&prefix, &key) {
+                objects.push(Object {
+                    id,
+                    wire_len: object.size(),
+                    uploaded_at: object.uploaded().as_millis(),
+                });
+                if !store.uncharged(id).map_err(core)? {
+                    listed = listed
+                        .checked_add(object.size())
+                        .ok_or_else(|| error("set_corrupt"))?;
+                }
+            } else {
+                worker::console_error!("engram_sweep_foreign_key {key}");
+            }
+        }
+        for common in page.delimited_prefixes() {
+            cursor = cursor.max(common);
+        }
+        if page.truncated() && cursor <= p.cursor {
+            return Err(error("R2 listing cursor did not advance"));
+        }
+        let merged = decide::scan_merge(&store, &objects).map_err(core)?;
+        if !merged.retry_delete.is_empty() {
+            worker::console_error!("engram_sweep_delete_retry {}", merged.retry_delete.len());
+            bucket
+                .delete_multiple(
+                    merged
+                        .retry_delete
+                        .iter()
+                        .map(|id| format!("{prefix}{}", crate::hex(id)))
+                        .collect::<Vec<_>>(),
+                )
+                .await
+                .map_err(error)?;
+            #[cfg(feature = "test-hooks")]
+            super::hooks::after_await(account, super::hooks::CrashPoint::R2Delete)
+                .map_err(error)?;
+            if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
+                return Ok(());
+            }
+        }
+        rows.atomic(|| {
+            store.apply(&merged.effects).map_err(core)?;
+            audit_observe(rows, &mut p)?;
+            p.listed = listed;
+            p.list_steps += 1;
+            p.cursor = cursor;
+            p.listed_end = !page.truncated();
+            exec(
+                rows,
+                "UPDATE v3_sweep SET scan_cursor=? WHERE id=1",
+                &[SqlParam::Text(p.cursor.clone())],
+            )?;
+            save(rows, &p, now)
+        })?;
+        return Ok(());
+    }
+    let mut missing = decide::missing_candidates(&store).map_err(core)?;
+    missing.sort_by_key(|c| c.object.id);
+    if let Some(c) = missing
+        .into_iter()
+        .find(|c| p.missing_after.is_none_or(|id| c.object.id > id))
+    {
+        let object = bucket
+            .head(format!("{prefix}{}", crate::hex(&c.object.id)))
+            .await
+            .map_err(error)?;
+        if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
+            return Ok(());
+        }
+        rows.atomic(|| {
+            audit_observe(rows, &mut p)?;
+            if object.is_none() {
+                worker::console_error!(
+                    "engram_sweep_missing_candidate {}",
+                    crate::hex(&c.object.id)
+                );
+                let id = next_batch(&mut p)?;
+                store
+                    .apply(
+                        &decide::confirm_missing(&store, c.object.id, id, clock(account))
+                            .map_err(core)?,
+                    )
+                    .map_err(core)?;
+            }
+            p.missing_after = Some(c.object.id);
+            save(rows, &p, now)
+        })?;
+        return Ok(());
+    }
+    let mut deletions = store.deletions().map_err(core)?;
+    deletions.sort_by_key(|d| d.batch_id);
+    if let Some(d) = deletions.into_iter().find(|d| {
+        d.state == DeleteState::Deleted && p.verified_after.is_none_or(|id| d.batch_id > id)
+    }) {
+        if let Some(m) = d.members.get(p.verified_members.len()) {
+            let object = bucket
+                .head(format!("{prefix}{}", crate::hex(&m.object.id)))
+                .await
+                .map_err(error)?;
+            if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
+                return Ok(());
+            }
+            return rows.atomic(|| {
+                p.verified_members
+                    .push((m.object.id, object.map(|o| o.uploaded().as_millis())));
+                audit_observe(rows, &mut p)?;
+                save(rows, &p, now)
+            });
+        }
+        rows.atomic(|| {
+            store
+                .apply(
+                    &decide::verify_deletion(&store, d.batch_id, &p.verified_members)
+                        .map_err(core)?,
+                )
+                .map_err(core)?;
+            p.verified_after = Some(d.batch_id);
+            p.verified_members.clear();
+            audit_observe(rows, &mut p)?;
+            save(rows, &p, now)
+        })?;
+        return Ok(());
+    }
+    rows.atomic(|| {
+        audit_observe(rows, &mut p)?;
+        if p.audit_ok {
+            let r = store.registers().map_err(core)?;
+            let expected = r
+                .used_bytes
+                .checked_sub(r.stream_bytes)
+                .and_then(|n| n.checked_sub(r.wrapper_bytes))
+                .ok_or_else(|| error("set_corrupt"))?;
+            let audit = Audit {
+                listed: p.listed,
+                expected,
+                delta: i128::from(p.listed) - i128::from(expected),
+            };
+            worker::console_log!(
+                "engram_quota_audit {{listed: {}, expected: {}, delta: {}}}",
+                audit.listed,
+                audit.expected,
+                audit.delta
+            );
+            if audit.delta != 0 {
+                worker::console_error!("quota_audit_mismatch");
+                p.health_reason = Some("quota_audit_mismatch".into());
+            }
+            p.audit = Some(audit);
+        }
+        // complete_scan promotes this listing's candidates to the completed
+        // candidate set and advances the watermark before releasing event sets.
+        let mark = store
+            .mark()
+            .map_err(core)?
+            .ok_or_else(|| error("set_corrupt"))?;
+        let merged = store
+            .event_batches()
+            .map_err(core)?
+            .into_iter()
+            .filter(|b| {
+                matches!(b.state, BatchState::Committed | BatchState::Resolved)
+                    && b.named_seq <= mark.seq
+            })
+            .map(|b| b.batch_id)
+            .collect::<Vec<_>>();
+        store
+            .apply(&decide::complete_scan(&store).map_err(core)?)
+            .map_err(core)?;
+        super::retention::scan_completed(rows, now)?;
+        super::sessions::index_cleanup(rows, now, true).map_err(core)?;
+        let sets = super::set_store::SetStore::new(rows).map_err(core)?;
+        for id in merged {
+            sets.delete_set(OwnerKey {
+                kind: 17,
+                id,
+                version: 0,
+            })
+            .map_err(core)?;
+        }
+        release_mark(rows, &store)?;
+        release_orphaned_sets(rows)?;
+        p.reconciled = true;
+        p.last_completed_at = Some(now);
+        p.phase = SweepPhase::Delete;
+        save(rows, &p, now)
+    })
+}
+
+fn intent(d: &Deletion) -> Vec<u8> {
+    let mut bytes = b"engram-retired-v3\0".to_vec();
+    bytes.extend(d.batch_id);
+    bytes.extend((d.members.len() as u32).to_be_bytes());
+    for m in &d.members {
+        bytes.extend(m.object.id);
+        bytes.extend(m.object.wire_len.to_be_bytes());
+        bytes.extend(m.object.uploaded_at.to_be_bytes());
+    }
+    bytes
+}
+fn intent_key(prefix: &str, id: Id) -> String {
+    format!(
+        "{prefix}retired/v3/{}/{}",
+        u64::from_be_bytes(id[..8].try_into().unwrap()),
+        u64::from_be_bytes(id[8..].try_into().unwrap())
+    )
+}
+fn claim<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    p: &mut Progress,
+    now: u64,
+) -> R<()> {
+    let store = SqlStore::new(rows).map_err(core)?;
+    let id = next_batch(p)?;
+    let result = decide::claim_deletion(&store, id, now).map_err(core)?;
+    p.anomalies += result.anomalies.len() as u64;
+    for anomaly in &result.anomalies {
+        worker::console_error!("engram_sweep_claim_anomaly C4 {}", crate::hex(anomaly));
+    }
+    let mut halted = result
+        .effects
+        .iter()
+        .any(|e| matches!(e,Effect::Registers(r) if r.halted));
+    #[cfg(feature = "test-hooks")]
+    let c7 = account.v3_hooks.borrow().sweep_c7.clone();
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = account;
+    let contributors = decide::live_contributors(&store, now).map_err(core)?;
+    #[cfg(feature = "test-hooks")]
+    let contributors = {
+        let mut c = contributors;
+        c.push(decide::Contributor {
+            kind: decide::ContributorKind::C7,
+            ids: c7,
+        });
+        c
+    };
+    let mut reason = "set_corrupt".to_string();
+    for c in store.candidates().map_err(core)? {
+        if (c.abandoned || c.first_seen.saturating_add(GRACE_MS) <= now)
+            && !store
+                .deletions()
+                .map_err(core)?
+                .iter()
+                .any(|d| d.members.iter().any(|m| m.object.id == c.object.id))
+        {
+            if let ClaimCheck::Halt(kind) = decide::deletion_claim_check(&contributors, c.object.id)
+            {
+                halted = true;
+                reason = format!("{kind:?}");
+                break;
+            }
+        }
+    }
+    if halted {
+        halt(rows, &reason, now)?;
+        return Ok(());
+    }
+    let has_batch = result
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::Deletion(_)));
+    store.apply(&result.effects).map_err(core)?;
+    if has_batch {
+        p.batches += 1;
+    } else {
+        p.phase = SweepPhase::Verify;
+    }
+    save(rows, p, now)
+}
+async fn delete_step<B: SqlBackend + 'static>(
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    mut p: Progress,
+    now: u64,
+) -> R<()> {
+    let store = SqlStore::new(rows).map_err(core)?;
+    // Finish existing durable deletion claims before opening a new batch.
+    let pending = store
+        .deletions()
+        .map_err(core)?
+        .into_iter()
+        .find(|d| d.state != DeleteState::Deleted);
+    let Some(d) = pending else {
+        if p.batches >= MAX_BATCHES {
+            p.phase = SweepPhase::Verify;
+            save(rows, &p, now)?;
+            return Ok(());
+        }
+        return rows.atomic(|| claim(rows, account, &mut p, now));
+    };
+    let prefix = prefix(rows)?;
+    let bucket = account.env.bucket("ENGRAM_OBJECTS").map_err(error)?;
+    if d.state == DeleteState::Claimed {
+        let bytes = intent(&d);
+        let key = intent_key(&prefix, d.batch_id);
+        let written = bucket
+            .put(&key, bytes.clone())
+            .only_if(worker::Conditional {
+                etag_does_not_match: Some("*".into()),
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .map_err(error)?;
+        #[cfg(feature = "test-hooks")]
+        super::hooks::after_await(account, super::hooks::CrashPoint::IntentPut).map_err(error)?;
+        if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
+            return Ok(());
+        }
+        if written.is_none() {
+            let object = bucket
+                .get(&key)
+                .execute()
+                .await
+                .map_err(error)?
+                .ok_or_else(|| error("intent_mismatch"))?;
+            let existing = object
+                .body()
+                .ok_or_else(|| error("intent_mismatch"))?
+                .bytes()
+                .await
+                .map_err(error)?;
+            if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
+                return Ok(());
+            }
+            if existing != bytes {
+                return Err(error("intent_mismatch"));
+            }
+        }
+        rows.atomic(|| {
+            store
+                .apply(&decide::intent_written(&store, d.batch_id).map_err(core)?)
+                .map_err(core)
+        })?;
+        return Ok(());
+    }
+    bucket
+        .delete_multiple(
+            d.members
+                .iter()
+                .map(|m| format!("{prefix}{}", crate::hex(&m.object.id)))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .map_err(error)?;
+    #[cfg(feature = "test-hooks")]
+    account.v3_hooks.borrow_mut().sweep_delete_ack();
+    #[cfg(feature = "test-hooks")]
+    super::hooks::after_await(account, super::hooks::CrashPoint::R2Delete).map_err(error)?;
+    if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
+        return Ok(());
+    }
+    // The timestamp must follow R2's acknowledgement, not the alarm start;
+    // upload ordering uses this boundary to distinguish a new object.
+    let deleted_at = clock(account);
+    rows.atomic(|| {
+        store
+            .apply(&decide::confirm_delete(&store, d.batch_id, deleted_at).map_err(core)?)
+            .map_err(core)?;
+        Ok(())
+    })
+}
+fn finish<B: SqlBackend>(rows: &SqlRows<B>, mut p: Progress, now: u64) -> R<()> {
+    p.finished = true;
+    save(
+        rows,
+        &p,
+        next_start(now.max(p.epoch.saturating_add(DAY - 1))),
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum Fixture {
+    Init,
+    Inspect,
+    StateReadCost,
+    Sql {
+        sql: String,
+    },
+    Query {
+        sql: String,
+    },
+    Object {
+        key: String,
+        bytes: Vec<u8>,
+    },
+    Head {
+        key: String,
+    },
+    Remove {
+        key: String,
+    },
+    Candidate {
+        id: Id,
+        bytes: u64,
+        first_seen: u64,
+        #[serde(default)]
+        uncharged: bool,
+        #[serde(default)]
+        abandoned: bool,
+    },
+    Contributor {
+        kind: String,
+        id: Id,
+    },
+    ListLimit {
+        limit: u32,
+    },
+    Objects {
+        count: u32,
+    },
+    Candidates {
+        count: u32,
+    },
+    Deleted {
+        id: Id,
+        deleted_at: u64,
+        #[serde(default)]
+        state: Option<u8>,
+    },
+    Stats,
+    ReplayDelete,
+    DeleteAdvance {
+        ms: i64,
+    },
+    OrphanSet,
+    UnknownSet,
+    VerifyBatch {
+        count: u32,
+    },
+    SessionIndex {
+        live: bool,
+    },
+    StepLimit {
+        steps: usize,
+    },
+    Generations {
+        count: u32,
+    },
+}
+
+#[cfg(feature = "test-hooks")]
+pub(crate) async fn fixture<B: SqlBackend + 'static>(
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    data: serde_json::Value,
+) -> Result<Response> {
+    let action: Fixture =
+        serde_json::from_value(data).map_err(|e| worker::Error::RustError(e.to_string()))?;
+    let store = SqlStore::new(rows).map_err(|e| worker::Error::RustError(e.code().into()))?;
+    let result: R<serde_json::Value>=async {
+        match action {
+            Fixture::Init=>{
+                exec(rows,"UPDATE v2_registers SET v3_ready=1,used_bytes=0,stream_bytes=0,wrapper_bytes=0,halted=0 WHERE id=1",&[])?;
+                arm(rows,rows.request_time())?;
+            }
+            Fixture::StateReadCost=>{
+                let counters=rows.counting().counters();
+                let before=counters.rows_written.load(std::sync::atomic::Ordering::SeqCst);
+                let v3=state(rows)?;
+                let halted=halted_status(rows)?;
+                return Ok(serde_json::json!({"v3":v3,"sweep_halted":halted,"writes":counters.rows_written.load(std::sync::atomic::Ordering::SeqCst)-before}));
+            }
+            Fixture::DeleteAdvance{ms}=>{account.v3_hooks.borrow_mut().sweep_delete_advance=ms;}
+            Fixture::StepLimit{steps}=>{account.v3_hooks.borrow_mut().sweep_steps=Some(steps);}
+            Fixture::OrphanSet=>{super::set_store::SetStore::new(rows).map_err(core)?.put_chunks(OwnerKey{kind:17,id:[88;16],version:0},&[vec![1,2,3]]).map_err(core)?;}
+            Fixture::UnknownSet=>{for id in [[88;16],[89;16]] {super::set_store::SetStore::new(rows).map_err(core)?.put_chunks(OwnerKey{kind:250,id,version:0},&[vec![1,2,3]]).map_err(core)?;}}
+            Fixture::VerifyBatch{count}=>{
+                let members=(0..count).map(|i|{
+                    let mut id=[0;16];id[12..].copy_from_slice(&i.to_be_bytes());
+                    Candidate{object:Object{id,wire_len:7,uploaded_at:0},first_seen:0,uncharged:false,abandoned:false}
+                }).collect();
+                store.apply(&[Effect::Deletion(Deletion{batch_id:[90;16],members,state:DeleteState::Deleted,decremented:true,deleted_at:Some(0)})]).map_err(core)?;
+            }
+            Fixture::ListLimit{limit}=>{account.v3_hooks.borrow_mut().sweep_list_limit=Some(limit);}
+            Fixture::Objects{count}=>{
+                let bucket=account.env.bucket("ENGRAM_OBJECTS").map_err(error)?;
+                let prefix=prefix(rows)?;
+                for i in 0..count {
+                    let mut id=[0;16];id[12..].copy_from_slice(&i.to_be_bytes());
+                    bucket.put(format!("{prefix}{}",crate::hex(&id)),vec![0;7]).execute().await.map_err(error)?;
+                }
+            }
+            Fixture::Candidates{count}=>{
+                let effects=(0..count).map(|i|{
+                    let mut id=[0;16];id[12..].copy_from_slice(&i.to_be_bytes());
+                    Effect::Candidate(Candidate{object:Object{id,wire_len:1,uploaded_at:0},first_seen:0,uncharged:false,abandoned:true})
+                }).collect::<Vec<_>>();
+                store.apply(&effects).map_err(core)?;
+                exec(rows,"UPDATE v2_registers SET claimed_bytes=?,claimed_objects=?,abandoned_kept_bytes=?,abandoned_kept_objects=? WHERE id=1",&[integer(u64::from(count))?,integer(u64::from(count))?,integer(u64::from(count))?,integer(u64::from(count))?])?;
+            }
+            Fixture::Generations{count}=>{
+                let effects=(1..=count).map(|rank|{
+                    let mut manifest=[0;16];manifest[12..].copy_from_slice(&rank.to_be_bytes());
+                    Effect::Generation(Generation{key:GenerationKey{device:[31;16],rank:u64::from(rank)},state:GenerationState::Retained,manifest,full:vec![manifest],generation_section:vec![manifest],sections:Default::default(),floors:Default::default()})
+                }).collect::<Vec<_>>();
+                store.apply(&effects).map_err(core)?;
+                let owner=OwnerKey::generation([31;16],u64::from(count),0);
+                let chunks=engram_core::cloud::v3::idset::encode(owner,1,&[[7;16]]).map_err(|_|error("set_corrupt"))?;
+                super::set_store::SetStore::new(rows).map_err(core)?.put_chunks(owner,&chunks).map_err(core)?;
+            }
+            Fixture::Deleted{id,deleted_at,state}=>{
+                let mut batch=[0;16];batch[0]=250;
+                let state=match state.unwrap_or(2){0=>DeleteState::Claimed,1=>DeleteState::IntentWritten,_=>DeleteState::Deleted};
+                store.apply(&[Effect::Deletion(Deletion{batch_id:batch,members:vec![Candidate{object:Object{id,wire_len:7,uploaded_at:0},first_seen:0,uncharged:false,abandoned:false}],state,decremented:state==DeleteState::Deleted,deleted_at:(state==DeleteState::Deleted).then_some(deleted_at)})]).map_err(core)?;
+            }
+            Fixture::ReplayDelete=>{
+                let d=store.deletions().map_err(core)?.into_iter().next().ok_or_else(||error("missing fixture deletion"))?;
+                store.apply(&decide::confirm_delete(&store,d.batch_id,rows.request_time()).map_err(core)?).map_err(core)?;
+            }
+            Fixture::Stats=>{
+                let batches=store.deletions().map_err(core)?;
+                let ids=batches.iter().flat_map(|d|d.members.iter().map(|m|m.object.id)).collect::<Vec<_>>();
+                let unique=ids.iter().copied().collect::<std::collections::BTreeSet<_>>();
+                return Ok(serde_json::json!({"batches":batches.len(),"members":ids.len(),"unique":unique.len(),"max_members":batches.iter().map(|d|d.members.len()).max().unwrap_or(0),"candidates":store.candidates().map_err(core)?.len(),"abandoned":store.candidates().map_err(core)?.iter().filter(|c|c.abandoned).count(),"first_seen":store.candidates().map_err(core)?.iter().map(|c|c.first_seen).collect::<Vec<_>>(),"scan":store.scan_candidates().map_err(core)?.iter().map(|c|serde_json::json!({"id":c.object.id,"first_seen":c.first_seen})).collect::<Vec<_>>()}));
+            }
+            Fixture::Inspect=>{
+                return Ok(serde_json::json!({"now":rows.request_time(),"progress":progress(rows)?,"registers":query::<_,serde_json::Value>(rows,"SELECT * FROM v2_registers WHERE id=1",&[])?}));
+            }
+            Fixture::Sql{sql}=>{exec(rows,&sql,&[])?;}
+            Fixture::Query{sql}=>{return Ok(serde_json::json!(query::<_,serde_json::Value>(rows,&sql,&[])?));}
+            Fixture::Object{key,bytes}=>{account.env.bucket("ENGRAM_OBJECTS").map_err(error)?.put(key,bytes).execute().await.map_err(error)?;}
+            Fixture::Head{key}=>{return Ok(serde_json::json!({"exists":account.env.bucket("ENGRAM_OBJECTS").map_err(error)?.head(key).await.map_err(error)?.is_some()}));}
+            Fixture::Remove{key}=>{account.env.bucket("ENGRAM_OBJECTS").map_err(error)?.delete(key).await.map_err(error)?;}
+            Fixture::Candidate{id,bytes,first_seen,uncharged,abandoned}=>{
+                let new=!store.candidates().map_err(core)?.iter().any(|c|c.object.id==id) && !store.deletions().map_err(core)?.iter().any(|d|d.members.iter().any(|m|m.object.id==id));
+                store.apply(&[Effect::Candidate(Candidate{object:Object{id,wire_len:bytes,uploaded_at:0},first_seen,uncharged,abandoned})]).map_err(core)?;
+                if uncharged {store.apply(&[Effect::Uncharged(id,0)]).map_err(core)?;}
+                else if new {exec(rows,"UPDATE v2_registers SET claimed_bytes=claimed_bytes+?,claimed_objects=claimed_objects+1,abandoned_kept_bytes=abandoned_kept_bytes+?,abandoned_kept_objects=abandoned_kept_objects+? WHERE id=1",&[integer(bytes)?,integer(if abandoned{bytes}else{0})?,integer(u64::from(abandoned))?])?;}
+            }
+            Fixture::SessionIndex{live}=>{
+                use engram_core::cloud::v3::{closure::{Index,IndexKind},session::{Head,Hex},idset::content_digest};
+                super::sessions::index_cleanup(rows,rows.request_time(),false).map_err(core)?;
+                let id=[36;16];let session=[37;16];let member=[7;16];
+                store.apply(&[Effect::Index(id,Index{session_ref:session,kind:IndexKind::Leaf,finalized:true,members:vec![member]})]).map_err(core)?;
+                let metadata=serde_json::json!({"session_ref":crate::hex(&session),"index":{"object_id":crate::hex(&id),"batch_id":crate::hex(&[35;16]),"receipt":crate::hex(&[0;16])},"count":1,"digest":crate::hex(&content_digest(&[member])),"finalized":true});
+                exec(rows,"INSERT INTO v3_session_indexes(index_id,session_ref,declared_at,payload) VALUES(?,?,?,?)",&[blob(id),blob(session),integer(rows.request_time())?,blob(metadata.to_string())])?;
+                if live {
+                    store.apply(&[Effect::Container(Container{session_ref:session,holder_device:[31;16],holder_term:1,released:false,bind_gen:1,head:Head{seq:1,token_object_id:Some(Hex([38;16])),token_digest:Some(Hex([0;32])),header_hash:Some(Hex([0;32]))},set:vec![id],set_version:1,closure_digest:content_digest(&[member,id,[38;16]]),handoff_to:None})]).map_err(core)?;
+                }
+            }
+            Fixture::Contributor{kind,id}=>{
+                use engram_core::{client_ops::PublishClaim,cloud::v3::{session::{Head,Hex},closure::{Index,IndexKind},idset::content_digest}};
+                let now=rows.request_time();
+                let mut r=store.registers().map_err(core)?;
+                let key=GenerationKey{device:[31;16],rank:1};
+                let effects=match kind.as_str() {
+                    "C1"|"C2"=>vec![Effect::Generation(Generation{key,state:if kind=="C1"{GenerationState::Retained}else{GenerationState::Retired},manifest:id,full:vec![id],generation_section:vec![id],sections:std::collections::BTreeMap::from([([32;16],vec![])]),floors:if kind=="C2"{std::collections::BTreeSet::from([[32;16]])}else{Default::default()}})],
+                    "C3"=>vec![Effect::Pin(Pin{pin_id:[33;16],generation:key,expires_at:now+DAY,scope:vec![id]})],
+                    "E2"=>{r.event_seq+=1;vec![Effect::PinEvent(PinEvent{seq:r.event_seq,scope:vec![id]}),Effect::Registers(r)]},
+                    "E1"|"C4"=>{
+                        let key=BatchKey{domain:Domain::Publish,owner:[34;16],seq_key:SeqKey::BatchSeq(1)};
+                        let mut open=store.open_batches().map_err(core)?;
+                        if kind=="C4" {open.insert(key);}else{r.event_seq+=1;}
+                        vec![Effect::Batches{put:vec![Batch{key,batch_id:[35;16],device:[31;16],expires_at:now+DAY,claims:vec![PublishClaim{object_id:id,object_type:0,wire_len:7,wire_b3:[0;32]}],settlements:vec![if kind=="C4"{Settlement::Pending}else{Settlement::Named}],state:if kind=="C4"{BatchState::Open}else{BatchState::Committed},named_seq:if kind=="C4"{0}else{r.event_seq}}],remove:vec![],open},Effect::Registers(r)]
+                    }
+                    "C5"|"C6"|"closure_mismatch"=>{
+                        let set=if kind=="C6"{vec![[36;16]]}else{vec![id]};
+                        let mut closure=set.clone();closure.push([38;16]);if kind=="C6"{closure.push(id);}closure.sort();
+                        let mut effects=vec![];
+                        if kind=="C6"{effects.push(Effect::Index([36;16],Index{session_ref:[37;16],kind:IndexKind::Leaf,members:vec![id],finalized:true}));}
+                        effects.push(Effect::Container(Container{session_ref:[37;16],holder_device:[31;16],holder_term:1,released:false,bind_gen:1,head:Head{seq:1,token_object_id:Some(Hex([38;16])),token_digest:Some(Hex([0;32])),header_hash:Some(Hex([0;32]))},set,set_version:1,closure_digest:if kind=="closure_mismatch"{[0;16]}else{content_digest(&closure)},handoff_to:None}));
+                        effects
+                    }
+                    "C7"=>{account.v3_hooks.borrow_mut().sweep_c7=vec![id];vec![]}
+                    _=>return Err(error("unknown fixture contributor")),
+                };
+                store.apply(&effects).map_err(core)?;
+            }
+        }
+        Ok(serde_json::json!({"ok":true}))
+    }.await;
+    match result {
+        Ok(v) => Response::from_json(&v),
+        Err(e) => Err(worker::Error::RustError(e.to_string())),
+    }
 }
