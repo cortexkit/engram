@@ -1,15 +1,377 @@
-use super::routes::Route;
+use super::{routes::Route, set_store::storage_error, store::SqlStore};
 use crate::account_do::{
-    rows_sql::{SqlBackend, SqlRows},
+    rows_sql::{AccountRows, SqlBackend, SqlParam, SqlRows},
     EngramAccountDo,
+};
+use engram_core::cloud::v3::{
+    decide,
+    lease_wire::{DeviceLeaseRefusal, DeviceLeaseReply, DeviceLeaseRequest},
+    refusal::Refusal,
+    session::{Hex, SessionReply, SessionRequest},
+    store::{Container, Effect, Lease, MemStore, Store, Writer},
 };
 use worker::{Request, Response, Result};
 
+const LEASE_MS: u64 = 60_000;
+type Decision<T> = std::result::Result<T, Refusal>;
+
+#[derive(serde::Deserialize)]
+struct LeaseRow {
+    term: u64,
+    #[serde(with = "serde_bytes")]
+    instance_id: Vec<u8>,
+    expires_at: u64,
+    renewed_at: u64,
+}
+
+/// The session entry point for the device fence and opportunistic renewal.
+/// SessionCas, SessionClaimBatch, IndexDeclare/Chunk/Finalize and every Cut
+/// mutation must call this before loading the container binding or checking
+/// operation-specific preconditions. No caller may await between this fence
+/// and its synchronous load/decide/apply transaction.
+/// Only DeviceLeaseRenew sets `explicit`; other session requests renew only
+/// after one third of the lease duration has elapsed.
+pub(crate) fn fence_and_renew<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    writer: Writer,
+    now: u64,
+    explicit: bool,
+) -> Decision<DeviceLeaseReply> {
+    let store = SqlStore::new(rows)?;
+    store.transaction(|| {
+        let row = rows.counting().query_typed::<LeaseRow>(
+            "SELECT term,instance_id,expires_at,renewed_at FROM v3_device_leases WHERE device=?",
+            &[SqlParam::Blob(writer.device.to_vec())],
+        ).map_err(storage_error)?.into_iter().next().ok_or(Refusal::DeviceLeaseNotActive)?;
+        let mut lease = Lease {
+            term: row.term,
+            instance: row
+                .instance_id
+                .as_slice()
+                .try_into()
+                .map_err(storage_error)?,
+            expires_at: row.expires_at,
+        };
+        // Fence the same single-row snapshot used for renewal, through the core
+        // decision, without reading the lease a second time.
+        let mut snapshot = MemStore::default();
+        snapshot.leases.insert(writer.device, lease.clone());
+        decide::device_fence(&snapshot, writer, now)?;
+        let mut renewed_at = row.renewed_at;
+        if explicit || now.saturating_sub(renewed_at) > LEASE_MS / 3 {
+            lease.expires_at = now.checked_add(LEASE_MS).ok_or(Refusal::InvalidInput)?;
+            renewed_at = now;
+            store.put_lease(writer.device, &lease, renewed_at)?;
+        }
+        Ok(lease_reply(lease, None, renewed_at))
+    })
+}
+
+fn refusal(code: Refusal) -> Result<Response> {
+    crate::typed_error(code.http_status(), code.code())
+}
+
+// Registration selects on `operation`; the shared session wire tags on `op`.
+// Adapt only the routing tag so the shared strict body decoder remains authoritative.
+fn session_body(mut body: serde_json::Value, route: Route) -> Decision<SessionRequest> {
+    let object = body.as_object_mut().ok_or(Refusal::InvalidInput)?;
+    if object
+        .remove("operation")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .as_deref()
+        != Some(route.key().1)
+        || object.contains_key("op")
+    {
+        return Err(Refusal::InvalidInput);
+    }
+    object.insert("op".into(), route.key().1.trim_start_matches("v3.").into());
+    serde_json::from_value(body).map_err(|_| Refusal::InvalidInput)
+}
+
+fn lease_reply(lease: Lease, previous: Option<[u8; 16]>, renewed_at: u64) -> DeviceLeaseReply {
+    DeviceLeaseReply {
+        term: lease.term,
+        instance_id: Hex(lease.instance),
+        previous_instance_id: previous.map(Hex),
+        renewed_at,
+        expires_at: lease.expires_at,
+    }
+}
+
 pub(crate) async fn handle<B: SqlBackend + 'static>(
     route: Route,
-    _req: &mut Request,
-    _rows: &SqlRows<B>,
+    req: &mut Request,
+    rows: &SqlRows<B>,
     _account: &EngramAccountDo,
 ) -> Result<Response> {
-    super::unimplemented(route.key().1)
+    if route == Route::ContainerRead {
+        return super::unimplemented(route.key().1);
+    }
+    let Some(device) = req
+        .headers()
+        .get(crate::DEVICE_PSEUDONYM_HEADER)?
+        .and_then(|v| engram_core::wire_hex::decode::<16>(&v))
+    else {
+        return crate::typed_error(403, "device_token_required");
+    };
+    let body = match req.json::<serde_json::Value>().await {
+        Ok(body) => body,
+        Err(_) => return refusal(Refusal::InvalidInput),
+    };
+    let now = rows.request_time();
+    let store = match SqlStore::new(rows) {
+        Ok(store) => store,
+        Err(code) => return refusal(code),
+    };
+    if matches!(route, Route::DeviceLease | Route::DeviceLeaseRenew) {
+        let request = match serde_json::from_value::<DeviceLeaseRequest>(body) {
+            Ok(request) => request,
+            Err(_) => return refusal(Refusal::InvalidInput),
+        };
+        return match request {
+            DeviceLeaseRequest::Acquire {
+                instance_id: Hex(instance),
+            } if route == Route::DeviceLease => {
+                let result = store.transaction(|| {
+                    let old = store.lease(device)?;
+                    if let Some(old) = old
+                        .as_ref()
+                        .filter(|l| l.expires_at > now && l.instance != instance)
+                    {
+                        return Ok(Err(old.instance));
+                    }
+                    let new_term = old.as_ref().is_none_or(|l| l.expires_at <= now);
+                    let term = old
+                        .as_ref()
+                        .map_or(0, |l| l.term)
+                        .checked_add(u64::from(new_term))
+                        .ok_or(Refusal::InvalidInput)?;
+                    let lease = Lease {
+                        term,
+                        instance,
+                        expires_at: now.checked_add(LEASE_MS).ok_or(Refusal::InvalidInput)?,
+                    };
+                    store.put_lease(device, &lease, now)?;
+                    Ok(Ok(lease_reply(
+                        lease,
+                        old.filter(|_| new_term).map(|l| l.instance),
+                        now,
+                    )))
+                });
+                match result {
+                    Ok(Ok(reply)) => Response::from_json(&reply),
+                    Ok(Err(instance)) => Response::from_json(&DeviceLeaseRefusal::OtherInstance {
+                        instance_id: Hex(instance),
+                    })
+                    .map(|r| r.with_status(409)),
+                    Err(code) => refusal(code),
+                }
+            }
+            DeviceLeaseRequest::Renew {
+                term,
+                instance_id: Hex(instance),
+            } if route == Route::DeviceLeaseRenew => {
+                let result = fence_and_renew(
+                    rows,
+                    Writer {
+                        device,
+                        term,
+                        instance,
+                    },
+                    now,
+                    true,
+                );
+                match result {
+                    Ok(reply) => Response::from_json(&reply),
+                    Err(code) => refusal(code),
+                }
+            }
+            _ => refusal(Refusal::InvalidInput),
+        };
+    }
+    let request = match session_body(body, route) {
+        Ok(request) => request,
+        Err(code) => return refusal(code),
+    };
+    let (term, instance) = match &request {
+        SessionRequest::ContainerBind {
+            term, instance_id, ..
+        }
+        | SessionRequest::ContainerRelease {
+            term, instance_id, ..
+        }
+        | SessionRequest::ContainerTake {
+            term, instance_id, ..
+        } => (*term, instance_id.0),
+        _ => return refusal(Refusal::InvalidInput),
+    };
+    let writer = Writer {
+        device,
+        term,
+        instance,
+    };
+    if let Err(code) = fence_and_renew(rows, writer, now, false) {
+        return refusal(code);
+    }
+    let result = store.transaction(|| match request {
+        SessionRequest::ContainerBind {
+            session_ref,
+            expected_head,
+            expected_bind_gen,
+            ..
+        } => {
+            let effects = decide::container_bind(
+                &store,
+                session_ref.0,
+                writer,
+                &expected_head,
+                expected_bind_gen,
+                now,
+            )?;
+            store.apply(&effects)?;
+            let c = store
+                .container(session_ref.0)?
+                .ok_or(Refusal::ContainerNotBound)?;
+            Ok(SessionReply::ContainerBound {
+                head: c.head,
+                bind_gen: c.bind_gen,
+            })
+        }
+        SessionRequest::ContainerRelease {
+            session_ref,
+            expected_seq,
+            expected_bind_gen,
+            ..
+        } => {
+            let mut c = store
+                .container(session_ref.0)?
+                .ok_or(Refusal::ContainerNotBound)?;
+            holder(&c, writer)?;
+            expected(&c, expected_seq, expected_bind_gen)?;
+            c.released = true;
+            c.bind_gen = c.bind_gen.checked_add(1).ok_or(Refusal::InvalidInput)?;
+            store.apply(&[Effect::Container(c.clone())])?;
+            Ok(SessionReply::ContainerReleased {
+                head: c.head,
+                bind_gen: c.bind_gen,
+            })
+        }
+        SessionRequest::ContainerTake {
+            session_ref,
+            expected_seq,
+            expected_bind_gen,
+            force,
+            ..
+        } => {
+            let c = store
+                .container(session_ref.0)?
+                .ok_or(Refusal::ContainerNotBound)?;
+            let holder_live = store
+                .lease(c.holder_device)?
+                .is_some_and(|l| l.expires_at > now);
+            let c = take_binding(
+                c,
+                writer,
+                holder_live,
+                expected_seq,
+                expected_bind_gen,
+                force,
+            )?;
+            store.apply(&[Effect::Container(c.clone())])?;
+            Ok(SessionReply::ContainerTaken {
+                head: c.head,
+                bind_gen: c.bind_gen,
+            })
+        }
+        _ => Err(Refusal::InvalidInput),
+    });
+    match result {
+        Ok(reply) => Response::from_json(&reply),
+        Err(code) => refusal(code),
+    }
+}
+
+fn holder(c: &Container, w: Writer) -> Decision<()> {
+    if c.holder_device != w.device || c.holder_term != w.term || c.released {
+        return Err(Refusal::TakenOver);
+    }
+    if c.handoff_to.is_some() {
+        return Err(Refusal::ContainerHandedOff);
+    }
+    Ok(())
+}
+
+fn expected(c: &Container, seq: u64, bind_gen: u64) -> Decision<()> {
+    if c.head.seq != seq {
+        return Err(Refusal::HeadConflict);
+    }
+    if c.bind_gen != bind_gen {
+        return Err(Refusal::TakenOver);
+    }
+    Ok(())
+}
+
+fn take_binding(
+    mut c: Container,
+    writer: Writer,
+    holder_live: bool,
+    seq: u64,
+    bind_gen: u64,
+    force: bool,
+) -> Decision<Container> {
+    // session.force_take and session.park_repair obtain operator approval
+    // in the daemon's operator_confirm gate before sending force=true.
+    // The cloud trusts that assertion from an enrolled device token.
+    if !force && !c.released && holder_live && c.handoff_to != Some(writer.device) {
+        return Err(Refusal::TakenOver);
+    }
+    expected(&c, seq, bind_gen)?;
+    c.holder_device = writer.device;
+    c.holder_term = writer.term;
+    c.released = false;
+    c.handoff_to = None;
+    c.bind_gen = c.bind_gen.checked_add(1).ok_or(Refusal::InvalidInput)?;
+    Ok(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handed_off_take_preserves_references_and_consumes_handoff() {
+        let writer = Writer {
+            device: [2; 16],
+            term: 7,
+            instance: [3; 16],
+        };
+        let c = Container {
+            session_ref: [4; 16],
+            holder_device: [1; 16],
+            holder_term: 2,
+            released: false,
+            bind_gen: 8,
+            head: decide::empty_head(),
+            set: vec![[5; 16]],
+            set_version: 9,
+            closure_digest: [6; 16],
+            handoff_to: Some(writer.device),
+        };
+        let mut foreign = c.clone();
+        foreign.handoff_to = Some([8; 16]);
+        assert_eq!(
+            take_binding(foreign, writer, true, 0, 8, false),
+            Err(Refusal::TakenOver)
+        );
+        let taken = take_binding(c.clone(), writer, true, 0, 8, false).unwrap();
+        assert_eq!(taken.holder_device, writer.device);
+        assert_eq!(taken.holder_term, writer.term);
+        assert_eq!(taken.bind_gen, 9);
+        assert!(!taken.released);
+        assert_eq!(taken.handoff_to, None);
+        assert_eq!(taken.head, c.head);
+        assert_eq!(taken.set, c.set);
+        assert_eq!(taken.set_version, c.set_version);
+        assert_eq!(taken.closure_digest, c.closure_digest);
+    }
 }

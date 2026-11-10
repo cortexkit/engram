@@ -789,8 +789,8 @@ impl<B: SqlBackend> SqlStore<'_, B> {
     }
     /// Lease lifecycle handlers persist a row after the core has admitted it.
     /// The core Effect enum intentionally contains no lease-admission decision.
-    pub fn put_lease(&self, device: Id, lease: &Lease) -> Result<()> {
-        self.transaction(||self.exec("INSERT INTO v3_device_leases(device,term,instance_id,expires_at,payload) VALUES(?,?,?,?,?) ON CONFLICT(device) DO UPDATE SET term=excluded.term,instance_id=excluded.instance_id,expires_at=excluded.expires_at,payload=excluded.payload",&[blob(device),number(lease.term)?,blob(lease.instance),number(lease.expires_at)?,blob(self.encode_record(owner(16,device),lease,false)?)]))
+    pub fn put_lease(&self, device: Id, lease: &Lease, renewed_at: u64) -> Result<()> {
+        self.transaction(||self.exec("INSERT INTO v3_device_leases(device,term,instance_id,expires_at,renewed_at,payload) VALUES(?,?,?,?,?,?) ON CONFLICT(device) DO UPDATE SET term=excluded.term,instance_id=excluded.instance_id,expires_at=excluded.expires_at,renewed_at=excluded.renewed_at,payload=excluded.payload",&[blob(device),number(lease.term)?,blob(lease.instance),number(lease.expires_at)?,number(renewed_at)?,blob(self.encode_record(owner(16,device),lease,false)?)]))
     }
 
     pub fn apply(&self, effects: &[Effect]) -> Result<()> {
@@ -1143,7 +1143,7 @@ fn sql_conformance<B: SqlBackend>(store: &SqlStore<B>) -> Result<()> {
         instance: [7; 16],
         expires_at: 100,
     };
-    store.put_lease([8; 16], &lease)?;
+    store.put_lease([8; 16], &lease, 40)?;
     if store.lease([8; 16])? != Some(lease) {
         return Err(Refusal::SetCorrupt);
     }
