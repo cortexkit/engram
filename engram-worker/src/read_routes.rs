@@ -48,6 +48,9 @@ pub fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if !path.ends_with("/chain") && !path.ends_with("/generations") {
         return None;
     }
+    if let Some(response) = crate::v3::retention::generation_dispatch(req, rows) {
+        return Some(response);
+    }
     Some(serve(req, rows))
 }
 
