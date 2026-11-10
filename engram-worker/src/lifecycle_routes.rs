@@ -153,6 +153,14 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         return Some(typed_error(400, "bad_account_id"));
     };
     if let LifecycleRequest::SignedAct { record } = request {
+        let backup_wipe = engram_core::control::record_from_bytes(&record).is_some_and(|record| {
+            matches!(record.body, RecordBody::Lifecycle(LifecycleAct::BackupWipe))
+        });
+        if backup_wipe {
+            if let Err(error) = crate::v3::wipe::arm(account_do).await {
+                return Some(Err(error));
+            }
+        }
         // Verify, derive, apply and append inside one transaction, so the
         // head the record was checked against is the head it moves.
         let cache = std::rc::Rc::clone(&account_do.verified_fold);
@@ -161,6 +169,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 let (effects, new_head) =
                     signed_act_effects_cached(&*write_rows, &record, Some(&cache))?;
                 write_rows.apply(&effects)?;
+                if backup_wipe {
+                    crate::v3::wipe::begin_backup_wipe(write_rows)?;
+                }
                 Ok(new_head)
             })
             .await;
@@ -803,14 +814,15 @@ mod tests {
     }
 
     #[test]
-    fn backup_wipe_refuses_without_changing_chain_head_or_registers() {
+    fn backup_wipe_unauthorized_signer_preserves_chain_and_registers() {
         let mut fixture = Fixture::new(false);
         let chain = fixture.rows.chain_page(0, None).unwrap().rows;
         let head = fixture.rows.control_head().unwrap();
         let registers = fixture.rows.registers().unwrap();
-        let wire = fixture.sign(&fixture.device, LifecycleAct::BackupWipe);
+        let outsider = SigningKey::from_bytes(&[0x77; 32]);
+        let wire = fixture.sign(&outsider, LifecycleAct::BackupWipe);
 
-        assert_eq!(fixture.land(&wire), Err("control_record_invalid".into()));
+        assert_eq!(fixture.land(&wire), Err(super::SIGNER_UNAUTHORIZED.into()));
         assert_eq!(fixture.rows.chain_page(0, None).unwrap().rows, chain);
         assert_eq!(fixture.rows.control_head().unwrap(), head);
         assert_eq!(fixture.rows.registers().unwrap(), registers);

@@ -30,9 +30,9 @@ use worker::{Request, Response, Result};
 type Decision<T> = std::result::Result<T, Refusal>;
 const DAY: u64 = 86_400_000;
 const PAGE: usize = 256;
-const SESSION_BATCH_EXPIRY: i64 = 120;
-const SESSION_INDEX_EXPIRY: i64 = 121;
-const SCHEMA: &[&str] = &[
+pub(crate) const SESSION_BATCH_EXPIRY: i64 = 120;
+pub(crate) const SESSION_INDEX_EXPIRY: i64 = 121;
+pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS v3_session_headers (session_ref BLOB PRIMARY KEY, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_session_indexes (index_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, declared_at INTEGER NOT NULL, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_session_index_chunks (index_id BLOB NOT NULL, chunk INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(index_id,chunk)) WITHOUT ROWID",

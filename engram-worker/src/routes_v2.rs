@@ -996,6 +996,13 @@ async fn dispatch_v3<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
 ) -> Result<Response> {
     use crate::v3::{self, routes::Route};
+    let ready = match v3::retention::ready(rows) {
+        Ok(ready) => ready,
+        Err(error) => return crate::internal_error("v3 readiness", &error),
+    };
+    if let Some(code) = v3::routes::readiness_refusal(route, ready) {
+        return crate::typed_error(409, code);
+    }
     match route {
         Route::ObjectPut => v3::publish::handle(route, req, rows, account_do).await,
         Route::Reserve
