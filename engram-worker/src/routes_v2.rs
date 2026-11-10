@@ -828,6 +828,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(devices) => devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
         Err(error) => return Some(crate::internal_error(&path, &error)),
     };
+    let sweep_halted = match crate::v3::sweep::halted_status(rows) {
+        Ok(status) => status,
+        Err(error) => return Some(crate::internal_error(&path, &error)),
+    };
     let payload = serde_json::json!({
         "account_generation": registers.account_generation,
         "used_bytes": registers.used_bytes,
@@ -835,6 +839,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         "current_rank": registers.current_rank,
         "purging": registers.purging,
         "retention_keep_generations": registers.retention_keep_generations,
+        "sweep_halted": sweep_halted,
         "retention_keep_days": registers.retention_keep_days,
         "control_head": control_head,
         "roster": roster.devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),

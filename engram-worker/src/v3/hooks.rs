@@ -34,6 +34,8 @@ impl CrashPoint {
 pub struct Controls {
     offset_ms: i64,
     crash: Option<CrashPoint>,
+    pub(crate) sweep_c7: Vec<engram_core::cloud::v3::Id>,
+    pub(crate) sweep_list_limit: Option<u32>,
 }
 
 impl Controls {
@@ -83,6 +85,7 @@ enum Command {
     RunSweepPhase { phase: SweepPhase },
     StoreConformance,
     RetentionFixture { data: serde_json::Value },
+    SweepFixture { data: serde_json::Value },
     Reset,
 }
 
@@ -115,6 +118,9 @@ pub(crate) async fn dispatch<B: SqlBackend + 'static>(
                 Command::RetentionFixture { data } => {
                     return super::retention::fixture(rows, account, &req.path(), data).await
                 }
+                Command::SweepFixture { data } => {
+                    return super::sweep::fixture(rows, account, data).await
+                }
                 Command::Reset => *account.v3_hooks.borrow_mut() = Controls::default(),
             }
             Response::ok("configured")
@@ -132,6 +138,7 @@ mod tests {
         let mut controls = Controls {
             offset_ms: 250,
             crash: None,
+            ..Default::default()
         };
         assert_eq!(controls.offset_clock(false, 1000), 1000);
         assert_eq!(controls.offset_clock(true, 1000), 1250);
@@ -161,6 +168,7 @@ mod tests {
             let mut controls = Controls {
                 offset_ms: 0,
                 crash: Some(*point),
+                ..Default::default()
             };
             assert!(!controls.hit(false, *point));
             assert!(controls.hit(true, *point));

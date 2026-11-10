@@ -1,0 +1,725 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use ed25519_dalek::SigningKey;
+use engram_core::control::{self, RecordBody};
+use engram_worker_harness::{
+    runtime_or_skip, HttpResponse, V2Credential, WorkerClient, WorkerHarness,
+};
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Mutex, MutexGuard, OnceLock,
+};
+
+const DAY: u64 = 86_400_000;
+const GRACE: u64 = 7 * DAY;
+const CLOCK: u64 = 30 * DAY;
+const ID: [u8; 16] = [7; 16];
+
+fn harness() -> MutexGuard<'static, WorkerHarness> {
+    static H: OnceLock<Mutex<WorkerHarness>> = OnceLock::new();
+    H.get_or_init(|| {
+        Mutex::new(
+            WorkerHarness::start(runtime_or_skip().expect("sweep tests require workerd"), &[])
+                .unwrap(),
+        )
+    })
+    .lock()
+    .unwrap_or_else(|p| p.into_inner())
+}
+struct Test {
+    client: WorkerClient,
+    account: [u8; 16],
+}
+fn setup() -> (MutexGuard<'static, WorkerHarness>, Test) {
+    static NEXT: AtomicU8 = AtomicU8::new(60);
+    let harness = harness();
+    let account = [NEXT.fetch_add(1, Ordering::Relaxed); 16];
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let device = engram_core::cloud::sync::device_pseudonym(&key.verifying_key().to_bytes());
+    let record = control::sign_record(
+        [0; 32],
+        0,
+        &key,
+        RecordBody::Genesis {
+            account_id: account,
+            keyset_id: [2; 16],
+            device_pseudonym: device,
+            recovery_authority_pubkey: SigningKey::from_bytes(&[43; 32]).verifying_key().to_bytes(),
+            bmk_commitment: [3; 32],
+            wrapper_locator: [4; 32],
+            ts: 1,
+        },
+    );
+    let head = control::record_hash(&record);
+    let mut client = harness.client_for_account(account).unwrap();
+    expect(&client.post_v2(account,"lifecycle",&json!({"operation":"genesis_create","account_generation":1,"quota_bytes":1000000,"control_head":head,"control_record":control::record_to_bytes(&record),"device":device}),V2Credential::AccountJwt).unwrap(),200);
+    client.mint_worker_token(account, &key, head, 1).unwrap();
+    let test = Test { client, account };
+    test.hook(json!({"operation":"clock_offset","offset_ms":CLOCK}));
+    test.fixture(json!({"action":"init"}));
+    (harness, test)
+}
+fn expect(response: &HttpResponse, status: u16) -> Value {
+    assert_eq!(response.status, status, "{}", response.text());
+    response.json().unwrap_or(Value::Null)
+}
+impl Test {
+    fn hook(&self, body: Value) -> HttpResponse {
+        self.client
+            .post_v2(self.account, "test-v3", &body, V2Credential::AccountJwt)
+            .unwrap()
+    }
+    fn fixture(&self, data: Value) -> Value {
+        expect(
+            &self.hook(json!({"operation":"sweep_fixture","data":data})),
+            200,
+        )
+    }
+    fn inspect(&self) -> Value {
+        self.fixture(json!({"action":"inspect"}))
+    }
+    fn now(&self) -> u64 {
+        self.inspect()["now"].as_u64().unwrap()
+    }
+    fn sql(&self, sql: impl Into<String>) {
+        self.fixture(json!({"action":"sql","sql":sql.into()}));
+    }
+    fn query(&self, sql: &str) -> Value {
+        self.fixture(json!({"action":"query","sql":sql}))
+    }
+    fn phase(&self, phase: &str) -> HttpResponse {
+        self.hook(json!({"operation":"run_sweep_phase","phase":phase}))
+    }
+    fn run(&self, phase: &str) {
+        expect(&self.phase(phase), 200);
+    }
+    fn offset(&self, extra: u64) {
+        expect(
+            &self.hook(json!({"operation":"clock_offset","offset_ms":CLOCK+extra})),
+            200,
+        );
+    }
+    fn key(&self, id: [u8; 16]) -> String {
+        format!("{}/{}", hex(&self.account), hex(&id))
+    }
+    fn object(&self, key: impl Into<String>, bytes: Vec<u8>) {
+        self.fixture(json!({"action":"object","key":key.into(),"bytes":bytes}));
+    }
+    fn exists(&self, key: impl Into<String>) -> bool {
+        self.fixture(json!({"action":"head","key":key.into()}))["exists"]
+            .as_bool()
+            .unwrap()
+    }
+    fn candidate(&self, id: [u8; 16], uncharged: bool, abandoned: bool) {
+        self.fixture(json!({"action":"candidate","id":id,"bytes":7,"first_seen":self.now()-GRACE-1000,"uncharged":uncharged,"abandoned":abandoned}));
+    }
+    fn contributor(&self, kind: &str) {
+        self.fixture(json!({"action":"contributor","kind":kind,"id":ID}));
+    }
+    fn count(&self, table: &str) -> u64 {
+        self.query(&format!("SELECT COUNT(*) AS n FROM {table}"))[0]["n"]
+            .as_u64()
+            .unwrap()
+    }
+    fn reg(&self, name: &str) -> u64 {
+        self.inspect()["registers"][0][name].as_u64().unwrap()
+    }
+    fn prepare_delete(&self) {
+        self.object(self.key(ID), vec![1; 7]);
+        self.sql("UPDATE v2_registers SET used_bytes=7,claimed_bytes=7 WHERE id=1");
+        self.candidate(ID, false, false);
+        self.run("Mark");
+        self.run("Scan");
+        assert_eq!(self.inspect()["progress"]["phase"], "Delete");
+    }
+}
+fn hex(id: &[u8]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn v3_sweep_deletes_once_and_verifies_next_scan() {
+    let (_h, t) = setup();
+    t.prepare_delete();
+    t.run("Delete");
+    assert!(!t.exists(t.key(ID)));
+    assert_eq!(t.reg("used_bytes"), 0);
+    assert_eq!(t.reg("deleting_bytes"), 0);
+    assert_eq!(
+        t.query("SELECT state,decremented FROM v3_deletion_batches")[0],
+        json!({"state":2,"decremented":1})
+    );
+    t.run("Delete");
+    assert_eq!(t.reg("used_bytes"), 0);
+    t.run("Verify");
+    t.offset(DAY + 1000);
+    t.run("Mark");
+    t.run("Scan");
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+}
+
+fn halt_case(kind: &str) {
+    let (_h, t) = setup();
+    t.prepare_delete();
+    t.contributor(kind);
+    t.run("Delete");
+    assert_eq!(t.reg("halted"), 1);
+    assert_eq!(
+        t.inspect()["progress"]["health_reason"],
+        format!("sweep_halted {kind}")
+    );
+    assert!(t.exists(t.key(ID)));
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+    t.run("Delete");
+    assert!(t.exists(t.key(ID)), "a halt must survive later alarms");
+}
+macro_rules! halt_tests {($($test:ident:$kind:literal),* $(,)?)=>{$(#[test] fn $test(){halt_case($kind);})*};}
+halt_tests! {
+    v3_sweep_e1_halts:"E1",
+    v3_sweep_c1_halts:"C1",
+    v3_sweep_c2_halts:"C2",
+    v3_sweep_c5_halts:"C5",
+    v3_sweep_c6_halts:"C6",
+    v3_sweep_c7_halts:"C7",
+}
+fn drop_case(kind: &str, anomalies: u64) {
+    let (_h, t) = setup();
+    t.prepare_delete();
+    t.contributor(kind);
+    t.run("Delete");
+    assert_eq!(t.reg("halted"), 0);
+    assert!(t.exists(t.key(ID)));
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+    assert_eq!(t.count("v3_candidates"), 0);
+    assert_eq!(t.inspect()["progress"]["anomalies"], anomalies);
+}
+#[test]
+fn v3_sweep_e2_drops() {
+    drop_case("E2", 0);
+}
+#[test]
+fn v3_sweep_c3_drops() {
+    drop_case("C3", 0);
+}
+#[test]
+fn v3_sweep_c4_is_anomaly() {
+    drop_case("C4", 1);
+}
+
+#[test]
+fn v3_sweep_closure_mismatch_halts_mark() {
+    let (_h, t) = setup();
+    t.contributor("closure_mismatch");
+    t.run("Mark");
+    assert_eq!(t.reg("halted"), 1);
+    assert_eq!(
+        t.inspect()["progress"]["health_reason"],
+        "sweep_halted closure_digest_mismatch"
+    );
+    assert_eq!(t.count("v3_candidates"), 0);
+}
+fn corrupt_chunk(invalid: bool) {
+    let (_h, t) = setup();
+    t.contributor("C1");
+    assert!(t.count("v3_set_chunks") > 0);
+    if invalid {
+        t.sql("UPDATE v3_set_chunks SET bytes=x'01'");
+    } else {
+        t.sql("DELETE FROM v3_set_chunks");
+    }
+    t.run("Mark");
+    assert_eq!(t.reg("halted"), 1);
+    assert_eq!(
+        t.inspect()["progress"]["health_reason"],
+        "sweep_halted set_corrupt"
+    );
+}
+#[test]
+fn v3_sweep_missing_chunk_halts() {
+    corrupt_chunk(false);
+}
+#[test]
+fn v3_sweep_invalid_chunk_halts() {
+    corrupt_chunk(true);
+}
+
+#[test]
+fn v3_sweep_quota_audit_reports_delta_and_excludes_uncharged() {
+    let (_h, t) = setup();
+    t.object(t.key(ID), vec![1; 7]);
+    t.object(t.key([8; 16]), vec![2; 11]);
+    t.candidate([8; 16], true, false);
+    t.sql("UPDATE v2_registers SET used_bytes=30,stream_bytes=5,wrapper_bytes=3 WHERE id=1");
+    t.run("Mark");
+    t.run("Scan");
+    let p = &t.inspect()["progress"];
+    assert_eq!(p["audit"], json!({"listed":7,"expected":22,"delta":-15}));
+    assert_eq!(p["health_reason"], "quota_audit_mismatch");
+    assert_eq!(t.reg("halted"), 0);
+    assert_eq!(t.reg("used_bytes"), 30, "audit must not repair quota");
+}
+
+#[test]
+fn v3_sweep_mark_protects_live_keys_and_records_watermark() {
+    let (_h, t) = setup();
+    t.object(t.key(ID), vec![1; 7]);
+    t.candidate(ID, false, false);
+    t.contributor("C1");
+    t.sql("UPDATE v2_registers SET event_seq=42,watermark=4 WHERE id=1");
+    t.run("Mark");
+    let m = t.query("SELECT mark_time,mark_seq,length(mark_owner) AS owner FROM v3_sweep");
+    assert_eq!(m[0]["mark_seq"], 42);
+    assert_eq!(m[0]["owner"], 24);
+    assert_eq!(t.reg("watermark"), 4);
+    t.run("Scan");
+    assert_eq!(t.reg("watermark"), 42);
+    assert_eq!(t.count("v3_candidates"), 0);
+    t.run("Delete");
+    assert!(t.exists(t.key(ID)));
+}
+
+#[test]
+fn v3_sweep_abandon_does_not_complete_scan() {
+    let (_h, t) = setup();
+    t.sql("UPDATE v2_registers SET event_seq=99,watermark=2 WHERE id=1");
+    t.candidate(ID, false, false);
+    t.run("Mark");
+    t.offset(DAY + 1000);
+    t.run("Scan");
+    assert_eq!(t.reg("watermark"), 2);
+    assert_eq!(t.count("v3_candidates"), 1);
+    assert_eq!(t.inspect()["progress"]["finished"], true);
+    assert_eq!(
+        t.query("SELECT cursor FROM v2_tasks WHERE kind=100")
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn v3_sweep_daily_cadence_and_purge_gate() {
+    let (_h, t) = setup();
+    let deadline = t.query("SELECT deadline FROM v2_tasks WHERE kind=110")[0]["deadline"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(deadline % DAY, 11 * 3_600_000);
+    t.run("Mark");
+    let epoch = t.inspect()["progress"]["epoch"].clone();
+    t.run("Scan");
+    t.run("Delete");
+    t.run("Verify");
+    t.run("Mark");
+    assert_eq!(t.inspect()["progress"]["epoch"], epoch);
+    t.sql("UPDATE v2_registers SET purging=1 WHERE id=1");
+    t.offset(DAY + 1000);
+    t.run("Mark");
+    assert_eq!(t.inspect()["progress"]["epoch"], epoch);
+    t.sql("UPDATE v2_registers SET purging=0,v3_ready=0 WHERE id=1");
+    t.run("Mark");
+    assert_eq!(t.inspect()["progress"]["epoch"], epoch);
+}
+
+#[test]
+fn v3_sweep_missing_candidate_refunds_once() {
+    let (_h, t) = setup();
+    t.candidate(ID, false, false);
+    t.sql("UPDATE v2_registers SET used_bytes=7 WHERE id=1");
+    t.run("Mark");
+    t.run("Scan");
+    assert_eq!(t.reg("used_bytes"), 0);
+    assert_eq!(t.count("v3_candidates"), 0);
+    t.run("Scan");
+    assert_eq!(t.reg("used_bytes"), 0);
+}
+
+#[test]
+fn v3_sweep_foreign_keys_are_not_candidates() {
+    let (_h, t) = setup();
+    for name in [
+        "README",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "abc",
+        "wrapper/nested",
+    ] {
+        t.object(format!("{}/{name}", hex(&t.account)), vec![1; 7]);
+    }
+    t.run("Mark");
+    t.run("Scan");
+    t.run("Delete");
+    assert_eq!(t.count("v3_candidates"), 0);
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+    assert!(t.exists(format!("{}/README", hex(&t.account))));
+    assert!(t.exists(format!("{}/wrapper/nested", hex(&t.account))));
+}
+
+#[test]
+fn v3_sweep_intent_and_delete_crashes_resume_once() {
+    let (_h, t) = setup();
+    t.prepare_delete();
+    expect(
+        &t.hook(json!({"operation":"crash_after","point":"IntentPut"})),
+        200,
+    );
+    assert_eq!(t.phase("Delete").status, 500);
+    assert_eq!(t.reg("deleting_bytes"), 7);
+    assert_eq!(t.reg("used_bytes"), 7);
+    assert_eq!(
+        t.query("SELECT state FROM v3_deletion_batches")[0]["state"],
+        0
+    );
+    expect(
+        &t.hook(json!({"operation":"crash_after","point":"R2Delete"})),
+        200,
+    );
+    assert_eq!(t.phase("Delete").status, 500);
+    assert!(!t.exists(t.key(ID)));
+    assert_eq!(t.reg("used_bytes"), 7);
+    assert_eq!(
+        t.query("SELECT state FROM v3_deletion_batches")[0]["state"],
+        1
+    );
+    t.run("Delete");
+    assert_eq!(t.reg("used_bytes"), 0);
+    assert_eq!(t.reg("deleting_bytes"), 0);
+}
+
+#[test]
+fn v3_sweep_scan_pages_by_truncated_and_yields_after_thirty_lists() {
+    let (_h, t) = setup();
+    t.fixture(json!({"action":"objects","count":35}));
+    t.fixture(json!({"action":"list_limit","limit":1}));
+    t.sql("UPDATE v2_registers SET used_bytes=245 WHERE id=1");
+    t.run("Mark");
+    t.run("Scan");
+    let p = &t.inspect()["progress"];
+    assert_eq!(p["phase"], "Scan");
+    assert_eq!(p["list_steps"], 30);
+    assert_eq!(p["listed_end"], false);
+    assert_eq!(p["listed"], 210);
+    t.run("Scan");
+    assert_eq!(t.inspect()["progress"]["phase"], "Delete");
+    assert_eq!(t.inspect()["progress"]["listed"], 245);
+    assert_eq!(t.fixture(json!({"action":"stats"}))["candidates"], 35);
+}
+
+#[test]
+fn v3_sweep_scan_new_candidates_keep_mark_time_and_skip_recent_uploads() {
+    let (_h, t) = setup();
+    t.object(t.key(ID), vec![1; 7]);
+    t.run("Mark");
+    let mark = t.inspect()["progress"]["epoch"].as_u64().unwrap();
+    t.run("Scan");
+    t.run("Delete");
+    t.run("Verify");
+    assert_eq!(
+        t.fixture(json!({"action":"stats"}))["first_seen"],
+        json!([mark])
+    );
+    // Real R2 timestamps use wall time; a negative test clock offset puts the
+    // next mark before the upload-window boundary without forging R2 metadata.
+    expect(
+        &t.hook(json!({"operation":"clock_offset","offset_ms":-1000})),
+        200,
+    );
+    t.sql("DELETE FROM v2_tasks WHERE kind=110");
+    t.run("Mark");
+    t.run("Scan");
+    let q = t.query("SELECT mark_time FROM v3_sweep")[0]["mark_time"]
+        .as_u64()
+        .unwrap();
+    assert!(q < mark);
+    // The old candidate retains its first sighting even when recently listed.
+    assert_eq!(
+        t.fixture(json!({"action":"stats"}))["first_seen"],
+        json!([mark])
+    );
+    t.object(t.key([9; 16]), vec![1; 7]);
+    t.sql("DELETE FROM v2_tasks WHERE kind=110");
+    t.run("Mark");
+    t.run("Scan");
+    assert_eq!(t.fixture(json!({"action":"stats"}))["candidates"], 1);
+}
+
+#[test]
+fn v3_sweep_scan_deleted_reupload_becomes_new_candidate() {
+    let (_h, t) = setup();
+    t.object(t.key(ID), vec![1; 7]);
+    t.fixture(json!({"action":"deleted","id":ID,"deleted_at":0}));
+    t.sql("UPDATE v2_registers SET used_bytes=7 WHERE id=1");
+    t.run("Mark");
+    t.run("Scan");
+    assert!(t.exists(t.key(ID)));
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+    assert_eq!(t.fixture(json!({"action":"stats"}))["candidates"], 1);
+    t.run("Delete");
+    assert_eq!(t.reg("used_bytes"), 7);
+}
+
+#[test]
+fn v3_sweep_scan_retries_old_deleted_key_without_refund() {
+    let (_h, t) = setup();
+    t.object(t.key(ID), vec![1; 7]);
+    t.fixture(json!({"action":"deleted","id":ID,"deleted_at":t.now()}));
+    t.run("Mark");
+    t.run("Scan");
+    assert!(!t.exists(t.key(ID)));
+    assert_eq!(t.reg("used_bytes"), 0);
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+}
+
+#[test]
+fn v3_sweep_scan_open_batch_disables_audit() {
+    let (_h, t) = setup();
+    t.contributor("C4");
+    t.run("Mark");
+    t.run("Scan");
+    assert_eq!(t.inspect()["progress"]["audit"], Value::Null);
+}
+
+#[test]
+fn v3_sweep_scan_removing_generation_needs_completed_not_abandoned_scan() {
+    let (_h, t) = setup();
+    let device = [1u8; 16];
+    let manifest = [10u8; 16];
+    expect(&t.hook(json!({"operation":"retention_fixture","data":{"action":"seed","device":device,"rank":1,"manifest":manifest,"full":vec![manifest],"generation_section":vec![manifest],"sections":[],"state":3,"at":0,"published_at":0,"head":false,"captured":[]}})),200);
+    expect(
+        &t.hook(json!({"operation":"run_alarm","task":"GenerationRemoval"})),
+        200,
+    );
+    assert_eq!(t.count("v3_generations"), 1);
+    t.run("Mark");
+    t.offset(DAY + 1000);
+    t.run("Scan");
+    expect(
+        &t.hook(json!({"operation":"run_alarm","task":"GenerationRemoval"})),
+        200,
+    );
+    assert_eq!(t.count("v3_generations"), 1);
+    let before = t.query("SELECT cursor FROM v2_tasks WHERE kind=100")[0]["cursor"].clone();
+    t.offset(2 * DAY + 2000);
+    t.run("Mark");
+    t.run("Scan");
+    let after = t.query("SELECT cursor FROM v2_tasks WHERE kind=100")[0]["cursor"].clone();
+    assert_ne!(before, after);
+    expect(
+        &t.hook(json!({"operation":"run_alarm","task":"GenerationRemoval"})),
+        200,
+    );
+    assert_eq!(t.count("v3_generations"), 0);
+}
+
+#[test]
+fn v3_sweep_scan_twenty_batches_of_one_thousand_are_disjoint() {
+    let (_h, t) = setup();
+    t.fixture(json!({"action":"candidates","count":20001}));
+    t.sql("UPDATE v2_registers SET used_bytes=20001,abandoned_kept_bytes=20001 WHERE id=1");
+    t.run("Mark");
+    t.run("Scan");
+    for _ in 0..3 {
+        t.run("Delete");
+    }
+    let stats = t.fixture(json!({"action":"stats"}));
+    assert_eq!(stats["batches"], 20);
+    assert_eq!(stats["members"], 20000);
+    assert_eq!(stats["unique"], 20000);
+    assert_eq!(stats["max_members"], 1000);
+    assert_eq!(stats["candidates"], 1);
+    assert_eq!(t.reg("used_bytes"), 1);
+    assert_eq!(t.reg("abandoned_kept_bytes"), 1);
+}
+
+#[test]
+fn v3_sweep_scan_intent_mismatch_halts() {
+    let (_h, t) = setup();
+    t.prepare_delete();
+    expect(
+        &t.hook(json!({"operation":"crash_after","point":"IntentPut"})),
+        200,
+    );
+    assert_eq!(t.phase("Delete").status, 500);
+    let epoch = t.inspect()["progress"]["epoch"].as_u64().unwrap();
+    t.object(
+        format!("{}/retired/v3/{epoch}/1", hex(&t.account)),
+        vec![99],
+    );
+    expect(&t.phase("Delete"), 409);
+    assert_eq!(
+        t.inspect()["progress"]["health_reason"],
+        "sweep_halted intent_mismatch"
+    );
+    assert!(t.exists(t.key(ID)));
+    assert_eq!(t.reg("used_bytes"), 7);
+}
+
+#[test]
+fn v3_sweep_scan_prunes_merged_events_and_owned_sets() {
+    let (_h, t) = setup();
+    t.contributor("E1");
+    t.contributor("E2");
+    assert!(t.count("v3_pin_events") > 0);
+    assert!(t.count("v3_set_chunks") > 0);
+    t.run("Mark");
+    assert_eq!(t.count("v3_claim_batches"), 1);
+    t.run("Scan");
+    assert_eq!(t.reg("watermark"), 2);
+    assert_eq!(t.count("v3_claim_batches"), 0);
+    assert_eq!(t.count("v3_pin_events"), 0);
+    assert_eq!(t.count("v3_set_chunks"), 0);
+}
+
+#[test]
+fn v3_sweep_scan_pin_metadata_pages_preserve_last_pin() {
+    let (_h, t) = setup();
+    let device = [31u8; 16];
+    let manifest = [10u8; 16];
+    expect(&t.hook(json!({"operation":"retention_fixture","data":{"action":"seed","device":device,"rank":1,"manifest":manifest,"full":vec![manifest],"generation_section":vec![manifest],"sections":[],"state":2,"at":null,"published_at":0,"head":false,"captured":[]}})),200);
+    t.contributor("C3");
+    let pin = hex(&[33; 16]);
+    for n in 0..256u32 {
+        t.sql(format!("INSERT INTO v2_pins(pin_id,device,rank,created_at,expires_at,scope) SELECT x'{n:032x}',device,999,created_at,expires_at,scope FROM v2_pins WHERE pin_id=x'{pin}'"));
+    }
+    assert_eq!(t.count("v2_pins"), 257);
+    expect(
+        &t.hook(json!({"operation":"retention_fixture","data":{"action":"arm"}})),
+        200,
+    );
+    expect(
+        &t.hook(json!({"operation":"run_alarm","task":"Retention"})),
+        200,
+    );
+    assert_eq!(t.query("SELECT state FROM v3_generations")[0]["state"], 2);
+}
+
+#[test]
+fn v3_sweep_final_account_state_exposes_halt_until_operator_clear() {
+    let (_h, t) = setup();
+    let state = || {
+        expect(
+            &t.client
+                .get_v2(t.account, "state", V2Credential::WorkerToken)
+                .unwrap(),
+            200,
+        )
+    };
+    assert_eq!(state()["sweep_halted"], Value::Null);
+    t.prepare_delete();
+    t.contributor("C1");
+    t.run("Delete");
+    let status = state()["sweep_halted"].clone();
+    assert_eq!(status["reason"], "C1");
+    assert!(status["at_ms"].as_str().unwrap().parse::<u64>().unwrap() > 0);
+    t.run("Delete");
+    assert_eq!(state()["sweep_halted"], status);
+    assert!(t.exists(t.key(ID)));
+    t.sql("UPDATE v2_registers SET halted=0 WHERE id=1");
+    assert_eq!(state()["sweep_halted"], Value::Null);
+}
+
+#[test]
+fn v3_sweep_final_uncharged_delete_never_decrements() {
+    let (_h, t) = setup();
+    t.object(t.key(ID), vec![1; 7]);
+    t.candidate(ID, true, false);
+    t.run("Mark");
+    t.run("Scan");
+    expect(
+        &t.hook(json!({"operation":"crash_after","point":"IntentPut"})),
+        200,
+    );
+    assert_eq!(t.phase("Delete").status, 500);
+    assert_eq!(t.reg("deleting_bytes"), 0);
+    assert_eq!(t.reg("used_bytes"), 0);
+    t.run("Delete");
+    assert_eq!(t.reg("used_bytes"), 0);
+    assert!(!t.exists(t.key(ID)));
+    assert_eq!(t.count("v3_uncharged"), 0);
+}
+
+#[test]
+fn v3_sweep_final_new_candidate_waits_a_full_grace() {
+    let (_h, t) = setup();
+    t.object(t.key(ID), vec![1; 7]);
+    t.sql("UPDATE v2_registers SET used_bytes=7 WHERE id=1");
+    t.run("Mark");
+    t.run("Scan");
+    t.run("Delete");
+    assert!(t.exists(t.key(ID)));
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+    t.run("Verify");
+    t.offset(GRACE + 1000);
+    t.run("Mark");
+    t.run("Scan");
+    t.run("Delete");
+    assert!(!t.exists(t.key(ID)));
+    assert_eq!(t.reg("used_bytes"), 0);
+}
+
+#[test]
+fn v3_sweep_owner_existing_batch_prevents_a_second_claim() {
+    let (_h, t) = setup();
+    t.prepare_delete();
+    expect(
+        &t.hook(json!({"operation":"crash_after","point":"IntentPut"})),
+        200,
+    );
+    assert_eq!(t.phase("Delete").status, 500);
+    t.candidate(ID, false, false);
+    t.run("Delete");
+    assert_eq!(t.count("v3_deletion_batches"), 1);
+    assert_eq!(t.reg("used_bytes"), 0);
+    assert_eq!(t.reg("halted"), 0);
+    assert_eq!(t.fixture(json!({"action":"stats"}))["candidates"], 0);
+}
+
+#[test]
+fn v3_sweep_owner_decremented_flag_guards_direct_replay() {
+    let (_h, t) = setup();
+    t.prepare_delete();
+    t.run("Delete");
+    assert_eq!(t.reg("used_bytes"), 0);
+    t.fixture(json!({"action":"replay_delete"}));
+    assert_eq!(t.reg("used_bytes"), 0);
+}
+
+#[test]
+fn v3_sweep_owner_claimed_intent_and_abandoned_skip_scan() {
+    let (_h, t) = setup();
+    t.object(t.key(ID), vec![1; 7]);
+    t.fixture(json!({"action":"deleted","id":ID,"deleted_at":0,"state":0}));
+    t.run("Mark");
+    t.run("Scan");
+    assert_eq!(t.fixture(json!({"action":"stats"}))["candidates"], 0);
+    t.sql("DELETE FROM v2_tasks WHERE kind=110");
+    t.fixture(json!({"action":"deleted","id":ID,"deleted_at":0,"state":1}));
+    t.run("Mark");
+    t.run("Scan");
+    assert_eq!(t.fixture(json!({"action":"stats"}))["candidates"], 0);
+    t.sql("DELETE FROM v3_deletion_batches");
+    t.sql("DELETE FROM v2_tasks WHERE kind=110");
+    t.candidate(ID, false, true);
+    t.run("Mark");
+    t.run("Scan");
+    assert_eq!(t.fixture(json!({"action":"stats"}))["abandoned"], 1);
+}
+
+#[test]
+fn v3_sweep_owner_head_prevents_a_false_missing_refund() {
+    let (_h, t) = setup();
+    t.fixture(json!({"action":"objects","count":35}));
+    let missing = [0u8; 16];
+    t.fixture(json!({"action":"remove","key":t.key(missing)}));
+    t.fixture(json!({"action":"list_limit","limit":1}));
+    t.candidate(missing, false, false);
+    t.sql("UPDATE v2_registers SET used_bytes=7 WHERE id=1");
+    t.run("Mark");
+    t.run("Scan");
+    assert_eq!(t.inspect()["progress"]["listed_end"], false);
+    t.object(t.key(missing), vec![1; 7]);
+    t.run("Scan");
+    assert_eq!(t.reg("used_bytes"), 7);
+    assert!(t.exists(t.key(missing)));
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+}
