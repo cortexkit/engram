@@ -1241,6 +1241,62 @@ fn product_live_integral_activation_boundary_idle_and_mid_hour_change_are_exact(
 }
 
 #[test]
+fn product_live_integral_new_plan_registers_match_the_legacy_byte_history() {
+    let mut rows = account_rows(T0);
+    // A different legacy total makes using the old plan's source observable.
+    rows.apply(&[product_object(9, ObjectState::Live, 999)])
+        .unwrap();
+    let mut registers = rows.registers().unwrap();
+    registers.used_bytes = 212;
+    registers.stream_bytes = 11;
+    registers.wrapper_bytes = 13;
+    rows.apply(&[Effect::UpdateRegisters(registers)]).unwrap();
+    rows.counting().exec_direct(
+        "UPDATE v2_registers SET v3_ready=1,unspent_allotment=17,claimed_bytes=171,pending_claim_bytes=19,abandoned_kept_bytes=23,deleting_bytes=29 WHERE id=1",
+        &[],
+    ).unwrap();
+    rows = rows
+        .with_product_meters(true, true)
+        .with_request_time(T0 + H / 4);
+    rows.atomic(|| usage::product::activate(&rows, T0 + H / 4))
+        .unwrap();
+    rows.set_request_time(T0 + H / 2);
+    rows.atomic(|| {
+        rows.counting().exec_direct(
+            "UPDATE v2_registers SET used_bytes=used_bytes+200,claimed_bytes=claimed_bytes+200 WHERE id=1",
+            &[],
+        ).map_err(RowsError::Storage)?;
+        usage::product::v3_changed(&rows, 0)
+    }).unwrap();
+    usage::seal_and_fold(&mut rows, T0 + 2 * H).unwrap();
+    assert_eq!(
+        product_fact(&rows, "stored_live_byte_hours", T0),
+        Some("175".into())
+    );
+    assert_eq!(
+        product_fact(&rows, "stored_live_byte_hours", T0 + H),
+        Some("300".into())
+    );
+
+    rows.set_request_time(T0 + 2 * H + H / 2);
+    rows.atomic(|| {
+        rows.counting()
+            .exec_direct(
+                "UPDATE v2_registers SET deleting_bytes=deleting_bytes+200 WHERE id=1",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        usage::product::v3_changed(&rows, 0)
+    })
+    .unwrap();
+    usage::seal_and_fold(&mut rows, T0 + 3 * H).unwrap();
+    assert_eq!(
+        product_fact(&rows, "stored_live_byte_hours", T0 + 2 * H),
+        Some("200".into())
+    );
+}
+
+#[test]
 fn product_live_storage_does_not_discard_a_long_idle_gap() {
     let mut rows = account_rows(T0).with_product_meters(true, true);
     rows.apply(&[product_object(1, ObjectState::Live, 7)])
