@@ -18457,33 +18457,40 @@ impl EngramState {
                 ));
             }
         };
-        // Debug builds only: grow the declaration by about this many bytes
-        // with skipped entries, so a test can publish a declaration larger
-        // than one request body (the Worker's 16 MiB cap) without capturing
-        // ~64k objects. Each padding entry carries the longest reason a
-        // declaration admits, so the padding fits the entry cap. The entries
-        // carry no objects, so claims and uploads are unchanged.
+        // Debug builds only: grow the binary declaration with entries sharing
+        // the real closure. Shared membership costs transport bytes but no
+        // additional claims or PUTs. Reason strings are not part of the v3
+        // stream, so inflating skipped reasons would not exercise page bounds.
         let declaration = match params["testInflateDeclarationBytes"].as_u64() {
             Some(padding) if cfg!(debug_assertions) => {
-                const PADDING_ENTRY_BYTES: u64 =
-                    engram_core::client_ops::PUBLICATION_REASON_CAP as u64;
                 let mut declaration = declaration;
+                let objects: Vec<_> = declaration.closure.iter().map(|c| c.object_id).collect();
+                let entry_bytes = 21 + 16 * objects.len() as u64;
                 let mut remaining = padding;
                 let mut index = 0u32;
                 while remaining > 0 {
-                    let bytes = remaining.min(PADDING_ENTRY_BYTES);
+                    if declaration.entries.len() == engram_core::client_ops::PUBLICATION_ENTRY_CAP {
+                        return Err((
+                            "capture_failed".into(),
+                            "test declaration padding exceeds the entry cap".into(),
+                        ));
+                    }
                     let mut entry_pseudonym = [0xFD; 16];
-                    entry_pseudonym[12..].copy_from_slice(&index.to_be_bytes());
+                    entry_pseudonym[12..].copy_from_slice(&(u32::MAX - index).to_be_bytes());
                     declaration
                         .entries
                         .push(engram_core::client_ops::PublicationEntry {
                             entry_pseudonym,
-                            disposition: engram_core::client_ops::PublicationDisposition::Skipped(
-                                "x".repeat(bytes as usize),
-                            ),
-                            object_count: 0,
+                            disposition: engram_core::client_ops::PublicationDisposition::Captured,
+                            object_count: objects.len() as u64,
                         });
-                    remaining -= bytes;
+                    declaration.support.extend(objects.iter().map(|object_id| {
+                        engram_core::client_ops::PublicationSupport {
+                            entry_pseudonym,
+                            object_id: *object_id,
+                        }
+                    }));
+                    remaining = remaining.saturating_sub(entry_bytes);
                     index += 1;
                 }
                 declaration

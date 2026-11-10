@@ -3779,6 +3779,15 @@ impl CloudTarget {
             publish_wire::{self, Begin, Envelope, Reply, Request, Source},
             session::Hex,
         };
+        let started = std::time::Instant::now();
+        let commit_started = std::cell::Cell::new(false);
+        let commit_requests = std::cell::Cell::new(0u64);
+        let commit_pages = std::cell::Cell::new(0u64);
+        let commit_round_trip_ms = std::cell::Cell::new(0u128);
+        let log_success = |counts: &PublishUploadCounts| {
+            eprintln!("engram: v3 publish committed requests={} pages={} uploaded_bytes={} elapsed_ms={} round_trip_ms={}",
+                commit_requests.get(),commit_pages.get(),counts.transferred_bytes,started.elapsed().as_millis(),commit_round_trip_ms.get());
+        };
         let invalid = |error: &dyn std::fmt::Display| CloudError::Http(error.to_string());
         let mut declaration = p.declaration.clone();
         declaration.normalize();
@@ -3831,6 +3840,7 @@ impl CloudTarget {
         if matches!(head_landing()?, Landing::Landed) {
             counts.resumed_objects = claims.len() as u64;
             counts.resumed_bytes = plan.bytes;
+            log_success(&counts);
             return Ok((publish_success_response(p.rank, counts), p.journal_cursor));
         }
         let url = format!("{}/a/{}/publish", self.base_url, hex(&p.account_id));
@@ -3846,7 +3856,14 @@ impl CloudTarget {
             } else {
                 request.header("content-type", "application/json")
             };
-            let reply = exchange(request.body(body))?;
+            let at = std::time::Instant::now();
+            let exchanged = exchange(request.body(body));
+            if commit_started.get() {
+                commit_requests.set(commit_requests.get() + 1);
+                commit_pages.set(commit_pages.get() + u64::from(binary));
+                commit_round_trip_ms.set(commit_round_trip_ms.get() + at.elapsed().as_millis());
+            }
+            let reply = exchanged?;
             if reply.status != 200 {
                 let text = reply.error_text();
                 self.maybe_discard_stale_token(reply.status, &text);
@@ -4139,6 +4156,7 @@ impl CloudTarget {
             &pages,
         )
         .map_err(|_| CloudError::Http("invalid commitment".into()))?;
+        commit_started.set(true);
         if post(Request::CommitBegin(Begin {
             pub_id: Hex(p.pub_id),
             device: Hex(p.device_pseudonym),
@@ -4180,6 +4198,7 @@ impl CloudTarget {
         if !matches!(head_landing()?, Landing::Landed) {
             return Err(CloudError::CasNotLanded);
         }
+        log_success(&counts);
         let mut response = publish_success_response(p.rank, counts);
         response["reservedBytes"] = serde_json::json!(reservation.bytes);
         Ok((response, p.journal_cursor))
