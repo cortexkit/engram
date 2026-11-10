@@ -86,23 +86,14 @@ fn query<B: SqlBackend, T: for<'de> Deserialize<'de>>(
         .map_err(RowsError::Storage)
 }
 fn exists<B: SqlBackend>(rows: &SqlRows<B>, table: &str) -> R<bool> {
-    Ok(!query::<_, serde_json::Value>(
-        rows,
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-        &[table.into()],
-    )?
-    .is_empty())
+    match query::<_, serde_json::Value>(rows, &format!("SELECT 1 FROM \"{table}\" LIMIT 0"), &[]) {
+        Ok(_) => Ok(true),
+        Err(RowsError::Storage(error)) if error.contains("no such table") => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 pub(crate) fn active<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
-    if !exists(rows, "v2_backup_wipe")? {
-        return Ok(false);
-    }
-    Ok(!query::<_, serde_json::Value>(
-        rows,
-        "SELECT 1 FROM v2_backup_wipe WHERE id=1 AND wiping=1",
-        &[],
-    )?
-    .is_empty())
+    Ok(rows.account_wipe_state()? == Some(true))
 }
 pub(crate) fn refuse_write<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
     if active(rows)? {
@@ -129,15 +120,13 @@ struct Progress {
 /// Called only after signature verification, in the chain-append transaction.
 pub(crate) fn begin_backup_wipe<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
     refuse_write(rows)?;
-    exec(rows, "CREATE TABLE IF NOT EXISTS v2_backup_wipe(id INTEGER PRIMARY KEY CHECK(id=1), wiping INTEGER NOT NULL, progress TEXT NOT NULL)", &[])?;
     exec(
         rows,
-        "INSERT OR REPLACE INTO v2_backup_wipe VALUES(1,1,?)",
+        "UPDATE v2_registers SET backup_wiping=1,backup_wipe_progress=?,v3_ready=0 WHERE id=1",
         &[serde_json::to_string(&Progress::default())
             .map_err(|e| RowsError::Storage(e.to_string()))?
             .into()],
     )?;
-    exec(rows, "UPDATE v2_registers SET v3_ready=0 WHERE id=1", &[])?;
     Ok(())
 }
 
@@ -208,7 +197,7 @@ fn delete_raw_task(kind: i64) -> R<bool> {
 fn save<B: SqlBackend>(rows: &SqlRows<B>, progress: &Progress) -> R<()> {
     exec(
         rows,
-        "UPDATE v2_backup_wipe SET progress=? WHERE id=1",
+        "UPDATE v2_registers SET backup_wipe_progress=? WHERE id=1 AND backup_wiping=1",
         &[serde_json::to_string(progress)
             .map_err(|e| RowsError::Storage(e.to_string()))?
             .into()],
@@ -222,14 +211,18 @@ fn load<B: SqlBackend>(rows: &SqlRows<B>) -> R<Progress> {
     }
     let checkpoint = query::<_, Checkpoint>(
         rows,
-        "SELECT progress FROM v2_backup_wipe WHERE id=1 AND wiping=1",
+        "SELECT backup_wipe_progress AS progress FROM v2_registers WHERE id=1 AND backup_wiping=1",
         &[],
     )?
     .pop()
     .ok_or_else(|| RowsError::Storage("backup wipe checkpoint missing".into()))?;
     serde_json::from_str(&checkpoint.progress).map_err(|e| RowsError::Storage(e.to_string()))
 }
-fn sql_page<B: SqlBackend>(rows: &SqlRows<B>, p: &mut Progress) -> R<(bool, usize)> {
+fn sql_page<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    p: &mut Progress,
+    delete_limit: usize,
+) -> R<(bool, usize)> {
     let mut deleted = 0;
     let tables = v3_tables();
     let total = BACKUP_TABLES.len() + EMPTIED.len() + tables.len();
@@ -241,8 +234,8 @@ fn sql_page<B: SqlBackend>(rows: &SqlRows<B>, p: &mut Progress) -> R<(bool, usiz
         } else {
             tables[p.table - BACKUP_TABLES.len() - EMPTIED.len()]
         };
-        deleted = crate::rows_sql::purge_rows::empty_page(rows, name, PAGE)?;
-        if deleted < PAGE {
+        deleted = crate::rows_sql::purge_rows::empty_page(rows, name, delete_limit)?;
+        if deleted < delete_limit {
             p.table += 1;
         }
     } else if !p.tasks_done {
@@ -358,8 +351,7 @@ fn finish_backup_wipe<B: SqlBackend>(rows: &SqlRows<B>, p: &Progress) -> R<()> {
         .stream_bytes
         .checked_add(p.wrapper_bytes)
         .ok_or_else(|| RowsError::Storage("kept bytes overflow".into()))?;
-    exec(rows, "UPDATE v2_registers SET used_bytes=?,stream_bytes=?,wrapper_bytes=?,current_rank=0,unspent_allotment=0,claimed_bytes=0,claimed_objects=0,pending_claim_bytes=0,pending_claim_objects=0,abandoned_kept_bytes=0,abandoned_kept_objects=0,deleting_bytes=0,deleting_objects=0,uploaded_bytes=0,unknown_bytes=0,unknown_objects=0,open_claim_count=0,in_flight_deletion_count=0,event_seq=0,watermark=0,halted=0,v3_ready=1 WHERE id=1", &[used.try_into()?,p.stream_bytes.try_into()?,p.wrapper_bytes.try_into()?])?;
-    exec(rows, "UPDATE v2_backup_wipe SET wiping=0 WHERE id=1", &[])?;
+    exec(rows, "UPDATE v2_registers SET used_bytes=?,stream_bytes=?,wrapper_bytes=?,current_rank=0,unspent_allotment=0,claimed_bytes=0,claimed_objects=0,pending_claim_bytes=0,pending_claim_objects=0,abandoned_kept_bytes=0,abandoned_kept_objects=0,deleting_bytes=0,deleting_objects=0,uploaded_bytes=0,unknown_bytes=0,unknown_objects=0,open_claim_count=0,in_flight_deletion_count=0,event_seq=0,watermark=0,halted=0,v3_ready=1,backup_wiping=0,backup_wipe_progress=NULL WHERE id=1", &[used.try_into()?,p.stream_bytes.try_into()?,p.wrapper_bytes.try_into()?])?;
     Ok(())
 }
 
@@ -378,7 +370,9 @@ pub(crate) async fn alarm<B: SqlBackend + 'static>(
     // a future invocation responsible for the next page.
     arm(account).await?;
     let mut p = load(rows).map_err(failed)?;
-    let (sql_done, rows_deleted) = rows.atomic(|| sql_page(rows, &mut p)).map_err(failed)?;
+    let (sql_done, rows_deleted) = rows
+        .atomic(|| sql_page(rows, &mut p, PAGE))
+        .map_err(failed)?;
     if sql_done && !p.r2_done {
         let identity = rows
             .account_identity()
@@ -430,6 +424,17 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
 ) -> Result<Response> {
     let failed = |e: RowsError| Error::RustError(e.to_string());
     match data["action"].as_str() {
+        Some("benchmark_page") => {
+            let limit = data["limit"].as_u64().unwrap_or(PAGE as u64).clamp(1, 4096) as usize;
+            let before = rows.counting().counters().snapshot().rows_written;
+            let mut p = load(rows).map_err(failed)?;
+            let (_, deleted) = rows
+                .atomic(|| sql_page(rows, &mut p, limit))
+                .map_err(failed)?;
+            Response::from_json(
+                &serde_json::json!({"rows_deleted":deleted,"rows_written":rows.counting().counters().snapshot().rows_written-before}),
+            )
+        }
         Some("alarm") => account.test_backup_wipe_alarm().await,
         Some("frozen") => Response::from_json(&account.sweep_frozen().await?),
         Some("page") => {

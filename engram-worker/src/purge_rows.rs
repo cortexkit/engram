@@ -28,14 +28,7 @@ pub fn wipe_sql_page<B: SqlBackend>(rows: &SqlRows<B>, progress: &mut WipeProgre
         return Ok(());
     }
     if progress.v2_done {
-        let tables = &progress.v3_tables;
-        if let Some(table) = tables.get(progress.v3_table) {
-            if empty_page(rows, table, WIPE_ROWS_PER_SLICE)? < WIPE_ROWS_PER_SLICE {
-                progress.v3_table += 1;
-            }
-        }
-        progress.sql_done = progress.v3_table == tables.len();
-        return Ok(());
+        return wipe_v3_page(rows, progress, WIPE_ROWS_PER_SLICE);
     }
     rows.counting()
         .exec_direct("DROP TRIGGER IF EXISTS v2_usage_origin_kept", &[])
@@ -70,22 +63,40 @@ pub fn wipe_sql_page<B: SqlBackend>(rows: &SqlRows<B>, progress: &mut WipeProgre
         remaining = remaining.saturating_sub(deleted);
     }
     progress.v2_done = remaining > 0 && tables.len() < SCHEMA_PAGE_TABLES;
+    if progress.v2_done {
+        wipe_v3_page(rows, progress, remaining)?;
+    }
+    Ok(())
+}
+
+fn wipe_v3_page<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    progress: &mut WipeProgress,
+    mut remaining: usize,
+) -> R<()> {
+    // Skip empty or absent tables within the same purge-wipe alarm invocation
+    // instead of scheduling another invocation for each table. Cap metadata
+    // work as well as the total rows erased.
+    for _ in 0..64 {
+        let Some(table) = progress.v3_tables.get(progress.v3_table) else {
+            break;
+        };
+        if remaining == 0 {
+            break;
+        }
+        let deleted = empty_page(rows, table, remaining)?;
+        if deleted < remaining {
+            progress.v3_table += 1;
+        }
+        remaining = remaining.saturating_sub(deleted);
+    }
+    progress.sql_done = progress.v3_table == progress.v3_tables.len();
     Ok(())
 }
 
 /// Bounded deletion works for composite-key WITHOUT ROWID tables as well as
 /// legacy rowid tables. Table names come from the caller's explicit inventory.
 pub(crate) fn empty_page<B: SqlBackend>(rows: &SqlRows<B>, table: &str, limit: usize) -> R<usize> {
-    let exists = rows
-        .counting()
-        .query_typed::<serde_json::Value>(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-            &[table.into()],
-        )
-        .map_err(RowsError::Storage)?;
-    if exists.is_empty() {
-        return Ok(0);
-    }
     #[derive(Deserialize)]
     struct Column {
         name: String,
@@ -95,6 +106,9 @@ pub(crate) fn empty_page<B: SqlBackend>(rows: &SqlRows<B>, table: &str, limit: u
         .counting()
         .query_typed::<Column>(&format!("PRAGMA table_info(\"{table}\")"), &[])
         .map_err(RowsError::Storage)?;
+    if columns.is_empty() {
+        return Ok(0);
+    }
     columns.retain(|c| c.pk > 0);
     columns.sort_by_key(|c| c.pk);
     let keys = if columns.is_empty() {

@@ -199,6 +199,80 @@ fn success(r: reqwest::blocking::Response) -> Value {
     assert_eq!(status, 200, "{body}");
     serde_json::from_str(&body).unwrap_or(Value::Null)
 }
+
+#[test]
+fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
+    let h = harness();
+    let a = Account::new(&h);
+    // Warm the ordinary state route before comparing identical requests.
+    expect(&a.client.state(a.id).unwrap(), 200);
+    let before = a.client.state(a.id).unwrap();
+    expect(&before, 200);
+    let before = before.row_counters().expect("state row counters").rows_read;
+    for n in 0..100 {
+        a.sql(format!(
+            "CREATE TABLE v2_cost_probe_{n:03}(id INTEGER PRIMARY KEY)"
+        ));
+    }
+    let after = a.client.state(a.id).unwrap();
+    expect(&after, 200);
+    let after = after.row_counters().expect("state row counters").rows_read;
+    println!(
+        "ordinary state rows read: before={before}, after 100 unrelated schema tables={after}"
+    );
+    assert_eq!(
+        before, 28,
+        "ordinary state keeps its pre-wipe-fence row-read budget"
+    );
+    assert_eq!(
+        after, before,
+        "the backup-wipe fence must not scan the account schema on ordinary requests"
+    );
+}
+
+#[test]
+fn g1a_wipe_sql_page_latency_and_write_amplification() {
+    let h = harness();
+    let mut a = Account::new(&h);
+    a.sql("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<60000) INSERT INTO v2_objects(object_id,object_type,state,wire_len,wire_b3,upload_seq,refcount,unreferenced_since,session_provenance,claim_expiry,session_claim_fate) SELECT randomblob(16),1,1,1000,zeroblob(32),x,1,NULL,NULL,NULL,0 FROM n");
+    a.start();
+    for limit in [256, 1024, 4096] {
+        let mut timings = Vec::new();
+        let mut writes = 0;
+        for _ in 0..8 {
+            let start = std::time::Instant::now();
+            let result = a.fixture(json!({"action":"benchmark_page","limit":limit}));
+            timings.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(result["rows_deleted"], limit);
+            writes += result["rows_written"].as_u64().unwrap();
+        }
+        let mean = timings.iter().sum::<f64>() / timings.len() as f64;
+        let max = timings.iter().copied().fold(0.0, f64::max);
+        println!("wipe SQL page sample: limit={limit}, samples=8, mean_roundtrip_ms={mean:.3}, max_roundtrip_ms={max:.3}, rows_written={writes}, rows_deleted={}",limit*8);
+    }
+    a.finish();
+    let keys = (0..8000)
+        .map(|n| a.key(&format!("data/{n:05}")))
+        .collect::<Vec<_>>();
+    for chunk in keys.chunks(250) {
+        a.fixture(json!({"action":"objects","keys":chunk}));
+    }
+    a.start();
+    while a.fixture(json!({"action":"progress"}))["progress"]["wrappers_done"] != true {
+        expect(&a.page(), 200);
+    }
+    let mut timings = Vec::new();
+    for _ in 0..8 {
+        let start = std::time::Instant::now();
+        expect(&a.page(), 200);
+        timings.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mean = timings.iter().sum::<f64>() / timings.len() as f64;
+    let max = timings.iter().copied().fold(0.0, f64::max);
+    assert_eq!(a.fixture(json!({"action":"keys"})), json!([]));
+    println!("wipe R2 page sample: keys_per_page=1000, samples=8, mean_roundtrip_ms={mean:.3}, max_roundtrip_ms={max:.3}, keys_deleted=8000");
+    a.finish();
+}
 impl Account {
     fn http(&self) -> reqwest::blocking::Client {
         runtime::local_http_client().build().unwrap()
@@ -564,7 +638,10 @@ fn g1a_unknown_task_fails_closed_and_purge_covers_without_rowid_v3_inventory() {
     a.sql("WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<600) INSERT INTO v3_session_index_chunks SELECT x'01',x,'1' FROM n");
     let result = a.fixture(json!({"action":"purge"}));
     assert_eq!(result["done"], true);
-    assert!(result["pages"].as_u64().unwrap() > inventory["v3"].as_array().unwrap().len() as u64);
+    assert!(
+        result["pages"].as_u64().unwrap() >= 3,
+        "600 rows must still require at least three bounded delete pages"
+    );
     for (table, count) in result["v3"].as_object().unwrap() {
         assert_eq!(count[0]["n"], 0, "purge {table}");
     }
@@ -595,7 +672,7 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
     let mut kept = Vec::new();
     for table in tables.as_array().unwrap() {
         let name = table["name"].as_str().unwrap();
-        if matches!(name, "v2_tasks" | "v2_registers" | "v2_backup_wipe") {
+        if matches!(name, "v2_tasks" | "v2_registers") {
             continue;
         }
         a.seed(name);
@@ -736,6 +813,8 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
     assert_eq!(r["wrapper_bytes"], 1 + 599 * 7);
     assert_eq!(r["used_bytes"], 3 + 599 * 5 + 1 + 599 * 7);
     assert_eq!(r["v3_ready"], 1);
+    assert_eq!(r["backup_wiping"], 0);
+    assert_eq!(r["backup_wipe_progress"], Value::Null);
     for field in [
         "current_rank",
         "unspent_allotment",
