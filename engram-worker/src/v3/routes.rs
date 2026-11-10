@@ -1,4 +1,8 @@
 //! The closed inventory of v3 operations, including operations sharing a URL.
+//!
+//! Signed cut publish and read remain on `/a/:id/cut/:cutId`: its existing
+//! first-write-wins manifest/abort receipts are account rows, not object rows,
+//! so the cut contract does not need a second v3 session operation.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReferenceKind {
@@ -38,12 +42,8 @@ pub enum Route {
     IndexDeclare,
     IndexChunk,
     IndexFinalize,
-    CutSeal,
     CutHandoff,
     CutTakeover,
-    CutAccept,
-    CutAbort,
-    CutRelease,
     ReleaseEntryFloors,
     RetentionPolicySet,
     BackupWipe,
@@ -73,12 +73,8 @@ impl Route {
         Self::IndexDeclare,
         Self::IndexChunk,
         Self::IndexFinalize,
-        Self::CutSeal,
         Self::CutHandoff,
         Self::CutTakeover,
-        Self::CutAccept,
-        Self::CutAbort,
-        Self::CutRelease,
         Self::ReleaseEntryFloors,
         Self::RetentionPolicySet,
         Self::BackupWipe,
@@ -110,12 +106,8 @@ impl Route {
             Self::IndexDeclare => ("session", "v3.index_declare"),
             Self::IndexChunk => ("session", "v3.index_chunk"),
             Self::IndexFinalize => ("session", "v3.index_finalize"),
-            Self::CutSeal => ("session", "v3.cut.seal"),
             Self::CutHandoff => ("session", "v3.cut.handoff"),
             Self::CutTakeover => ("session", "v3.cut.takeover"),
-            Self::CutAccept => ("session", "v3.cut.accept"),
-            Self::CutAbort => ("session", "v3.cut.abort"),
-            Self::CutRelease => ("session", "v3.cut.release"),
             Self::ReleaseEntryFloors => ("lifecycle", "release_entry_floors"),
             Self::RetentionPolicySet => ("lifecycle", "retention_policy_set"),
             Self::BackupWipe => ("lifecycle", "backup_wipe"),
@@ -164,12 +156,8 @@ impl Route {
             | Self::IndexDeclare
             | Self::IndexChunk
             | Self::IndexFinalize
-            | Self::CutSeal
             | Self::CutHandoff
-            | Self::CutTakeover
-            | Self::CutAccept
-            | Self::CutAbort
-            | Self::CutRelease => Credential::Device,
+            | Self::CutTakeover => Credential::Device,
         }
     }
 
@@ -197,12 +185,8 @@ impl Route {
             | Self::IndexDeclare
             | Self::IndexChunk
             | Self::IndexFinalize
-            | Self::CutSeal
             | Self::CutHandoff
             | Self::CutTakeover
-            | Self::CutAccept
-            | Self::CutAbort
-            | Self::CutRelease
             | Self::ReleaseEntryFloors
             | Self::RetentionPolicySet
             | Self::BackupWipe => engram_core::client_ops::MAX_SIGNED_OP_BYTES,
@@ -263,15 +247,13 @@ pub const fn reference_kind(route: Route) -> ReferenceKind {
         // name those bytes in a live reference.
         Route::ObjectPut => ReferenceKind::BindingOnly,
         Route::Commit | Route::SessionCas | Route::PinSet | Route::PinRenew => ReferenceKind::Event,
-        Route::CutSeal => ReferenceKind::Handover,
         Route::DeviceLease
         | Route::DeviceLeaseRenew
         | Route::ContainerBind
         | Route::ContainerRelease
         | Route::ContainerTake
         | Route::CutHandoff
-        | Route::CutTakeover
-        | Route::CutAccept => ReferenceKind::BindingOnly,
+        | Route::CutTakeover => ReferenceKind::BindingOnly,
         Route::Reserve
         | Route::ClaimBatch
         | Route::CommitBegin
@@ -284,8 +266,6 @@ pub const fn reference_kind(route: Route) -> ReferenceKind {
         | Route::IndexDeclare
         | Route::IndexChunk
         | Route::IndexFinalize
-        | Route::CutAbort
-        | Route::CutRelease
         | Route::ReleaseEntryFloors
         | Route::RetentionPolicySet
         | Route::BackupWipe => ReferenceKind::None,

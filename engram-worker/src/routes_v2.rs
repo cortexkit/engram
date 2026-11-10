@@ -891,12 +891,8 @@ async fn dispatch_v3<B: rows_sql::SqlBackend + 'static>(
         | Route::IndexDeclare
         | Route::IndexChunk
         | Route::IndexFinalize
-        | Route::CutSeal
         | Route::CutHandoff
-        | Route::CutTakeover
-        | Route::CutAccept
-        | Route::CutAbort
-        | Route::CutRelease => v3::sessions::handle(route, req, rows, account_do).await,
+        | Route::CutTakeover => v3::sessions::handle(route, req, rows, account_do).await,
         Route::ReleaseEntryFloors | Route::RetentionPolicySet | Route::BackupWipe => {
             lifecycle_routes::dispatch(req, rows, account_do)
                 .await

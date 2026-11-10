@@ -275,8 +275,9 @@ fn settlement_is_once_only_and_abandoned_bypasses_only_grace() {
         settle(&s, key, &observations, at - 1),
         Err(Refusal::ClaimExpired)
     );
-    s.apply(&settle(&s, key, &observations, at).unwrap())
-        .unwrap();
+    let effects = settle(&s, key, &observations, at).unwrap();
+    assert!(effects.contains(&Effect::Uncharged(id(21), at)));
+    s.apply(&effects).unwrap();
     assert_eq!(
         s.batches[&key].settlements,
         [
@@ -288,11 +289,19 @@ fn settlement_is_once_only_and_abandoned_bypasses_only_grace() {
     );
     assert_eq!(s.batches[&key].state, BatchState::Resolved);
     assert_eq!(s.registers.used_bytes, 2);
+    assert_eq!(s.registers.pending_claim_bytes, 0);
+    assert_eq!(s.registers.claimed_bytes, 2);
+    assert_eq!(s.registers.abandoned_kept_bytes, 1);
+    assert_eq!(s.registers.uploaded_bytes, 1);
+    assert_eq!(s.registers.live_bytes().unwrap(), 1);
+    assert_eq!(s.registers.live_objects().unwrap(), 1);
     assert!(s.uncharged.contains(&id(21)));
     assert!(!s.uncharged.contains(&id(22)));
     assert!(settle(&s, key, &observations, at).unwrap().is_empty());
     let deletion = claim_deletion(&s, id(70), at).unwrap();
     s.apply(&deletion.effects).unwrap();
+    assert_eq!(s.registers.abandoned_kept_bytes, 0);
+    assert_eq!(s.registers.deleting_bytes, 1);
     assert_eq!(s.deletions[&id(70)].members[0].object.id, id(23));
     s.apply(&intent_written(&s, id(70)).unwrap()).unwrap();
     s.apply(&confirm_delete(&s, id(70), at).unwrap()).unwrap();
@@ -541,6 +550,8 @@ fn commit_rechecks_source_retention_receipts_and_delete_fence() {
 fn scan_abandonment_keeps_completed_candidates_and_reupload_is_new() {
     let mut s = store();
     s.registers.used_bytes = 1;
+    s.registers.claimed_bytes = 1;
+    s.registers.claimed_objects = 1;
     let object = Object {
         id: id(20),
         wire_len: 1,
@@ -594,4 +605,116 @@ fn scan_abandonment_keeps_completed_candidates_and_reupload_is_new() {
         deleted_at + MAX_EDGE_UPLOAD_MS + 2
     );
     assert_eq!(s.registers.used_bytes, 0);
+}
+
+proptest::proptest! {
+    #[test]
+    fn quota_families_match_after_interleaved_settlement(steps in proptest::collection::vec((0u8..8,0u8..6),1..80)) {
+        let mut s=store();
+        s.registers.stream_bytes=7;
+        s.registers.wrapper_bytes=11;
+        s.registers.used_bytes=18;
+        let now=MAX_RESERVATION_MS+MAX_EDGE_UPLOAD_MS+1;
+        for (slot,action) in steps {
+            let owner=id(slot+10);
+            let key=BatchKey{domain:Domain::Publish,owner,seq_key:SeqKey::BatchSeq(0)};
+            let effects=match action {
+                0=>reserve(&s,Reservation{pub_id:owner,device:id(1),expires_at:MAX_RESERVATION_MS,unspent:17,sources:vec![],state:ReservationState::Open},0),
+                1=>claim_admission(&s,ClaimRequest{key,batch_id:owner,device:id(1),claims:vec![claim(id(slot+30))],writer:None},1),
+                2=>expire_reservation(&s,owner),
+                3|4=>settle(&s,key,&[(id(slot+30),if action==3 {HeadObservation::Absent}else{HeadObservation::OwnBind{uploaded_at:2}})],now),
+                _=>claim_deletion(&s,id(slot+60),now).map(|d|d.effects),
+            };
+            if let Ok(effects)=effects {s.apply(&effects).unwrap();}
+            let pending=s.deletions.values().filter(|d|d.state!=DeleteState::Deleted).map(|d|d.batch_id).collect::<Vec<_>>();
+            for batch in pending {
+                let effects=intent_written(&s,batch).unwrap();s.apply(&effects).unwrap();
+                let effects=confirm_delete(&s,batch,now).unwrap();s.apply(&effects).unwrap();
+            }
+            let unspent=s.reservations.values().map(|p|p.unspent).sum::<u64>();
+            let claims=s.batches.values().flat_map(|b|b.claims.iter().zip(&b.settlements)).filter(|(_,state)|**state!=Settlement::Refunded).map(|(c,_)|c.wire_len).sum::<u64>();
+            let deleted=s.deletions.values().filter(|d|d.decremented).flat_map(|d|&d.members).filter(|m|!m.uncharged).map(|m|m.object.wire_len).sum::<u64>();
+            let r=&s.registers;
+            proptest::prop_assert_eq!(r.unspent_allotment,unspent);
+            proptest::prop_assert_eq!(r.claimed_bytes,claims-deleted);
+            proptest::prop_assert_eq!(r.used_bytes,unspent+claims-deleted+7+11);
+            proptest::prop_assert_eq!(r.used_bytes,r.unspent_allotment+r.claimed_bytes+r.stream_bytes+r.wrapper_bytes);
+            proptest::prop_assert!(r.live_bytes().is_ok());
+            proptest::prop_assert!(r.live_objects().is_ok());
+        }
+    }
+}
+
+#[test]
+fn late_put_after_refund_deletes_without_a_second_quota_debit() {
+    let mut s = store();
+    bind(&mut s, 10, 1, 0);
+    let key = session_claim(&mut s, 10, 1, 1, &[id(20)], 0);
+    let at = SESSION_CLAIM_TTL_MS + MAX_EDGE_UPLOAD_MS;
+    s.apply(&expire_session_batch(&s, key, at).unwrap())
+        .unwrap();
+    s.apply(&settle(&s, key, &[(id(20), HeadObservation::Absent)], at).unwrap())
+        .unwrap();
+    assert_eq!(s.registers.used_bytes, 0);
+    s.apply(&mark(&s, at + MAX_EDGE_UPLOAD_MS + 2).unwrap())
+        .unwrap();
+    s.apply(
+        &scan_merge(
+            &s,
+            &[Object {
+                id: id(20),
+                wire_len: 1,
+                uploaded_at: at + 1,
+            }],
+        )
+        .unwrap()
+        .effects,
+    )
+    .unwrap();
+    s.apply(&complete_scan(&s).unwrap()).unwrap();
+    assert!(s.candidates[&id(20)].uncharged);
+    s.apply(
+        &claim_deletion(&s, id(70), at + MAX_EDGE_UPLOAD_MS + GRACE_MS + 3)
+            .unwrap()
+            .effects,
+    )
+    .unwrap();
+    s.apply(&intent_written(&s, id(70)).unwrap()).unwrap();
+    s.apply(&confirm_delete(&s, id(70), at + MAX_EDGE_UPLOAD_MS + GRACE_MS + 3).unwrap())
+        .unwrap();
+    assert_eq!(s.registers.used_bytes, 0);
+    assert_eq!(s.registers.claimed_bytes, 0);
+    assert!(!s.uncharged.contains(&id(20)));
+}
+
+#[test]
+fn deletion_halt_does_not_move_counters_for_a_partial_batch() {
+    let mut s = store();
+    s.registers.used_bytes = 2;
+    s.registers.claimed_bytes = 2;
+    s.registers.claimed_objects = 2;
+    for n in [20, 21] {
+        s.candidates.insert(
+            id(n),
+            Candidate {
+                object: Object {
+                    id: id(n),
+                    wire_len: 1,
+                    uploaded_at: 0,
+                },
+                first_seen: 0,
+                uncharged: false,
+                abandoned: false,
+            },
+        );
+    }
+    let g = generation(1, 1, vec![id(21)]);
+    s.generations.insert(g.key, g);
+    let before = s.registers.clone();
+    s.apply(&claim_deletion(&s, id(70), GRACE_MS + 1).unwrap().effects)
+        .unwrap();
+    assert!(s.registers.halted);
+    assert_eq!(s.registers.deleting_bytes, before.deleting_bytes);
+    assert_eq!(s.registers.deleting_objects, before.deleting_objects);
+    assert!(s.deletions.is_empty());
 }

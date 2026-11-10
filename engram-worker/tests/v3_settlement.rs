@@ -1,0 +1,791 @@
+//! Quota transitions are exercised through the real edge, account SQL and R2.
+use ed25519_dalek::SigningKey;
+use engram_core::{
+    client_ops::PublishClaim,
+    cloud::v3::{
+        claim::{ClaimHeader, CLAIM_HEADER},
+        decide::{MAX_EDGE_UPLOAD_MS, MAX_RESERVATION_MS},
+        publication::{self, Counts, Declaration, Entry, Page, Upload},
+        publish_wire::{Begin, Envelope, Reply, Request, Stored},
+        session::Hex,
+    },
+    envelope::{self, Encoding, ObjectContext, ObjectType},
+};
+use engram_worker_harness::{self as runtime, V2Credential, WorkerClient, WorkerHarness};
+use reqwest::blocking::Response;
+use serde_json::{json, Value};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+fn hex(bytes: &[u8]) -> String {
+    runtime::hex(bytes)
+}
+struct Account {
+    harness: WorkerHarness,
+    client: WorkerClient,
+    id: [u8; 16],
+    device: [u8; 16],
+    head: [u8; 32],
+    at: u64,
+}
+impl Account {
+    fn new() -> Self {
+        let harness =
+            WorkerHarness::start(runtime::runtime_or_skip().expect("workerd required"), &[])
+                .unwrap();
+        let id = [0x41; 16];
+        let signer = SigningKey::from_bytes(&[0x42; 32]);
+        let device = engram_core::cloud::sync::device_pseudonym(&signer.verifying_key().to_bytes());
+        let record = engram_core::control::sign_record(
+            [0; 32],
+            0,
+            &signer,
+            engram_core::control::RecordBody::Genesis {
+                account_id: id,
+                keyset_id: [0x43; 16],
+                device_pseudonym: device,
+                recovery_authority_pubkey: SigningKey::from_bytes(&[0x44; 32])
+                    .verifying_key()
+                    .to_bytes(),
+                bmk_commitment: [0x45; 32],
+                wrapper_locator: [0x46; 32],
+                ts: 1,
+            },
+        );
+        let head = engram_core::control::record_hash(&record);
+        let mut client = harness.client_for_account(id).unwrap();
+        let response=client.post_v2(id,"lifecycle",&json!({"operation":"genesis_create","account_generation":0,"quota_bytes":1_000_000,"control_head":head,"control_record":engram_core::control::record_to_bytes(&record),"device":device}),V2Credential::AccountJwt).unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+        client.mint_worker_token(id, &signer, head, 0).unwrap();
+        Self {
+            harness,
+            client,
+            id,
+            device,
+            head,
+            at: now(),
+        }
+    }
+    fn url(&self, route: &str) -> String {
+        format!("{}/a/{}/{}", self.harness.base_url(), hex(&self.id), route)
+    }
+    fn http(&self) -> reqwest::blocking::Client {
+        runtime::local_http_client().build().unwrap()
+    }
+    fn post(&self, request: Request) -> Response {
+        self.http()
+            .post(self.url("publish"))
+            .bearer_auth(self.client.worker_token().unwrap())
+            .header("x-engram-test-now-ms", self.at)
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_vec(&Envelope {
+                    control_head: Hex(self.head),
+                    request,
+                })
+                .unwrap(),
+            )
+            .send()
+            .unwrap()
+    }
+    fn ok(&self, request: Request) -> Reply {
+        serde_json::from_value(success(self.post(request))).unwrap()
+    }
+    fn reserve(&self, p: u8, bytes: u64, expires_at: u64) {
+        self.ok(Request::Reserve {
+            pub_id: Hex([p; 16]),
+            bytes,
+            expires_at,
+            sources: vec![],
+        });
+    }
+    fn claim(&self, p: u8, claims: Vec<PublishClaim>) -> (Hex<16>, u64, Vec<Hex<16>>) {
+        match self.ok(Request::ClaimBatch {
+            pub_id: Hex([p; 16]),
+            batch_seq: 0,
+            claims,
+        }) {
+            Reply::Claimed {
+                batch_id,
+                expires_at,
+                receipts,
+            } => (batch_id, expires_at, receipts),
+            r => panic!("{r:?}"),
+        }
+    }
+    fn put(&self, claim: &PublishClaim, bytes: &[u8], header: &ClaimHeader) -> Response {
+        self.http()
+            .put(format!(
+                "{}/o/{}",
+                self.harness.base_url(),
+                hex(&claim.object_id)
+            ))
+            .bearer_auth(self.client.worker_token().unwrap())
+            .header("x-engram-test-now-ms", self.at)
+            .header(CLAIM_HEADER, header.encode())
+            .body(bytes.to_vec())
+            .send()
+            .unwrap()
+    }
+    fn upload(&self, p: u8, objects: &[(PublishClaim, Vec<u8>)]) -> Vec<Upload> {
+        let (batch_id, expires_at, receipts) =
+            self.claim(p, objects.iter().map(|o| o.0.clone()).collect());
+        objects
+            .iter()
+            .zip(receipts)
+            .map(|((claim, body), receipt)| {
+                let header = ClaimHeader {
+                    batch_id: batch_id.0,
+                    object_type: claim.object_type,
+                    wire_len: claim.wire_len,
+                    wire_b3: claim.wire_b3,
+                    expires_at,
+                    mac: receipt.0,
+                };
+                let stored: Stored =
+                    serde_json::from_value(success(self.put(claim, body, &header))).unwrap();
+                Upload {
+                    claim: claim.clone(),
+                    batch_id: batch_id.0,
+                    receipt: stored.receipt.0,
+                }
+            })
+            .collect()
+    }
+    fn stage(
+        &self,
+        p: u8,
+        rank: u64,
+        manifest: [u8; 16],
+        expected: Option<[u8; 16]>,
+        entries: Vec<Entry>,
+        uploads: Vec<Upload>,
+    ) -> (Begin, Vec<u8>) {
+        let d = Declaration { entries, uploads };
+        let counts = Counts {
+            entries: d.entries.len() as u64,
+            members: d.entries.iter().map(|e| e.members.len() as u64).sum(),
+            uploads: d.uploads.len() as u64,
+        };
+        let page = Page {
+            pub_id: [p; 16],
+            page_index: 0,
+            control_head: self.head,
+            payload: d.encode().unwrap(),
+        }
+        .encode()
+        .unwrap();
+        let b = Begin {
+            pub_id: Hex([p; 16]),
+            device: Hex(self.device),
+            rank,
+            manifest_id: Hex(manifest),
+            expected_manifest_id: expected.map(Hex),
+            head_hash: Hex([p; 32]),
+            entry_count: counts.entries,
+            member_count: counts.members,
+            upload_count: counts.uploads,
+            page_count: 1,
+            commitment: Hex(publication::commitment(
+                [p; 16],
+                self.device,
+                rank,
+                counts,
+                self.head,
+                std::slice::from_ref(&page),
+            )
+            .unwrap()),
+        };
+        self.ok(Request::CommitBegin(b.clone()));
+        success(self.page(&page));
+        (b, page)
+    }
+    fn page(&self, page: &[u8]) -> Response {
+        self.http()
+            .post(self.url("publish"))
+            .bearer_auth(self.client.worker_token().unwrap())
+            .header("x-engram-test-now-ms", self.at)
+            .header("content-type", "application/octet-stream")
+            .header("x-engram-operation", "v3.commit_page")
+            .body(page.to_vec())
+            .send()
+            .unwrap()
+    }
+    fn commit(&self, b: &Begin) -> Response {
+        self.post(Request::Commit {
+            pub_id: b.pub_id,
+            device: b.device,
+            rank: b.rank,
+            manifest_id: b.manifest_id,
+            head_hash: b.head_hash,
+        })
+    }
+    fn hook_response(&self, value: Value) -> Response {
+        self.http()
+            .post(self.url("test-v3"))
+            .bearer_auth(self.client.worker_token().unwrap())
+            .header("x-engram-test-now-ms", self.at)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&value).unwrap())
+            .send()
+            .unwrap()
+    }
+    fn hook(&self, value: Value) -> Value {
+        success(self.hook_response(value))
+    }
+    fn run(&self, task: &str) -> Value {
+        self.hook(json!({"operation":"run_alarm","task":task}))
+    }
+    fn sql(&mut self, sql: &str) -> Vec<Vec<String>> {
+        self.harness
+            .account_rows(self.id, sql)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(|v| v.unwrap_or_default()).collect())
+            .collect()
+    }
+    fn registers(&mut self) -> Vec<u64> {
+        self.sql("SELECT used_bytes,unspent_allotment,claimed_bytes,pending_claim_bytes,abandoned_kept_bytes,deleting_bytes,uploaded_bytes,stream_bytes,wrapper_bytes FROM v2_registers")[0].iter().map(|s|s.parse().unwrap()).collect()
+    }
+}
+fn success(response: Response) -> Value {
+    let status = response.status();
+    let body = response.text().unwrap();
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_str(&body).unwrap_or(Value::String(body))
+}
+fn refusal(response: Response, code: &str) {
+    let status = response.status();
+    let body = response.text().unwrap();
+    assert!(!status.is_success(), "expected {code}, got {body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["code"], code);
+}
+fn object(a: &Account, id: u8, kind: ObjectType) -> (PublishClaim, Vec<u8>) {
+    let wire = envelope::seal(
+        &[9; 32],
+        &ObjectContext {
+            account_id: a.id,
+            keyset_id: [0x43; 16],
+            key_epoch: 0,
+            object_type: kind,
+            object_id: [id; 16],
+            encoding: Encoding::Raw,
+        },
+        &[id; 24],
+        &[id; 32],
+    )
+    .unwrap();
+    (
+        PublishClaim {
+            object_id: [id; 16],
+            object_type: kind as u8,
+            wire_len: wire.len() as u64,
+            wire_b3: *blake3::hash(&wire).as_bytes(),
+        },
+        wire,
+    )
+}
+fn entry(id: u8, disposition: u8, members: Vec<[u8; 16]>) -> Entry {
+    Entry {
+        pseudonym: [id; 16],
+        disposition,
+        members,
+    }
+}
+
+fn header(claim: &PublishClaim, batch_id: Hex<16>, expires_at: u64, mac: Hex<16>) -> ClaimHeader {
+    ClaimHeader {
+        batch_id: batch_id.0,
+        object_type: claim.object_type,
+        wire_len: claim.wire_len,
+        wire_b3: claim.wire_b3,
+        expires_at,
+        mac: mac.0,
+    }
+}
+#[test]
+fn expiry_refunds_allotment_and_resolution_crash_retries_each_outcome_once() {
+    let mut a = Account::new();
+    let own = object(&a, 0x50, ObjectType::Manifest);
+    let absent = object(&a, 0x51, ObjectType::Chunk);
+    let expiry = a.at + 60_000;
+    a.reserve(1, 10_000, expiry);
+    let (batch, expires, macs) = a.claim(1, vec![own.0.clone(), absent.0.clone()]);
+    success(a.put(&own.0, &own.1, &header(&own.0, batch, expires, macs[0])));
+    let (b, _) = a.stage(1, 1, own.0.object_id, None, vec![], vec![]);
+    a.at = expiry;
+    a.run("PublishExpiry");
+    assert_eq!(
+        a.sql("SELECT state,unspent_allotment FROM v3_reservations")[0],
+        vec!["2", "0"]
+    );
+    assert_eq!(a.sql("SELECT count(*) FROM v3_staging")[0][0], "0");
+    refusal(a.commit(&b), "claim_expired");
+    assert_eq!(a.registers()[0], own.0.wire_len + absent.0.wire_len);
+    a.at = expiry + MAX_EDGE_UPLOAD_MS - 1;
+    assert_eq!(a.run("ResolveAbandoned")["heads"], 0);
+    a.at += 1;
+    a.hook(json!({"operation":"crash_after","point":"ResolutionHead"}));
+    assert!(a
+        .hook_response(json!({"operation":"run_alarm","task":"ResolveAbandoned"}))
+        .status()
+        .is_server_error());
+    assert_eq!(a.registers()[0], own.0.wire_len + absent.0.wire_len);
+    assert_eq!(a.run("ResolveAbandoned")["heads"], 2);
+    assert_eq!(a.sql("SELECT state FROM v3_claim_batches")[0][0], "3");
+    let r = a.registers();
+    assert_eq!(
+        &r[..7],
+        &[own.0.wire_len, 0, own.0.wire_len, 0, own.0.wire_len, 0, 0]
+    );
+    assert_eq!(a.sql("SELECT count(*) FROM v3_uncharged")[0][0], "1");
+    assert_eq!(a.sql("SELECT count(*) FROM v3_abandoned")[0][0], "1");
+    assert_eq!(a.run("ResolveAbandoned")["heads"], 0);
+    assert_eq!(a.registers(), r);
+}
+
+#[test]
+fn structural_page_refusal_expires_staging_and_refunds_immediately() {
+    let mut a = Account::new();
+    a.reserve(2, 10_000, a.at + 60_000);
+    let o = object(&a, 0x52, ObjectType::Manifest);
+    let uploads = a.upload(2, std::slice::from_ref(&o));
+    let (b, mut page) = a.stage(2, 1, o.0.object_id, None, vec![], uploads);
+    *page.last_mut().unwrap() ^= 1;
+    refusal(a.page(&page), "claim_batch_conflict");
+    assert_eq!(
+        a.sql("SELECT state,unspent_allotment FROM v3_reservations")[0],
+        vec!["2", "0"]
+    );
+    assert_eq!(a.sql("SELECT count(*) FROM v3_staging")[0][0], "0");
+    assert_eq!(a.sql("SELECT state FROM v3_claim_batches")[0][0], "2");
+    assert_eq!(a.registers()[0], o.0.wire_len);
+    refusal(a.commit(&b), "claim_expired");
+    a.reserve(13, 1_000, a.at + 60_000);
+    let (_, page) = a.stage(13, 1, o.0.object_id, None, vec![], vec![]);
+    refusal(a.page(&page[..20]), "invalid_input");
+    assert_eq!(
+        a.sql("SELECT count(*) FROM v3_reservations WHERE state=0")[0][0],
+        "0"
+    );
+    assert_eq!(a.sql("SELECT count(*) FROM v3_staging")[0][0], "0");
+    assert_eq!(a.registers()[0], o.0.wire_len);
+}
+
+#[test]
+fn foreign_bind_refund_does_not_mark_another_claims_object_uncharged() {
+    let mut a = Account::new();
+    let o = object(&a, 0x53, ObjectType::Chunk);
+    let expiry = a.at + 60_000;
+    a.reserve(3, 10_000, expiry);
+    a.upload(3, std::slice::from_ref(&o));
+    a.at = expiry + MAX_EDGE_UPLOAD_MS;
+    a.run("PublishExpiry");
+    a.run("ResolveAbandoned");
+    a.reserve(4, 10_000, a.at + 60_000);
+    a.claim(4, vec![o.0.clone()]);
+    a.at += 60_000 + MAX_EDGE_UPLOAD_MS;
+    a.run("PublishExpiry");
+    a.hook(json!({"operation":"crash_after","point":"ResolutionHead"}));
+    assert!(a
+        .hook_response(json!({"operation":"run_alarm","task":"ResolveAbandoned"}))
+        .status()
+        .is_server_error());
+    assert_eq!(a.run("ResolveAbandoned")["heads"], 1);
+    assert_eq!(a.registers()[0], o.0.wire_len);
+    assert_eq!(a.registers()[4], o.0.wire_len);
+    assert_eq!(a.sql("SELECT count(*) FROM v3_uncharged")[0][0], "0");
+    assert!(a
+        .sql("SELECT state FROM v3_claim_batches")
+        .iter()
+        .all(|r| r[0] == "3"));
+}
+
+#[test]
+fn absence_refund_survives_late_put_and_marker_expires_after_thirty_days() {
+    let mut a = Account::new();
+    let o = object(&a, 0x54, ObjectType::Chunk);
+    let started = a.at;
+    let expiry = a.at + 60_000;
+    a.reserve(5, 10_000, expiry);
+    let (batch_id, expires_at, mac) = a.claim(5, vec![o.0.clone()]);
+    let h = header(&o.0, batch_id, expires_at, mac[0]);
+    let refunded = expiry + MAX_EDGE_UPLOAD_MS;
+    a.at = refunded;
+    a.run("PublishExpiry");
+    a.hook(json!({"operation":"crash_after","point":"ResolutionHead"}));
+    assert!(a
+        .hook_response(json!({"operation":"run_alarm","task":"ResolveAbandoned"}))
+        .status()
+        .is_server_error());
+    a.run("ResolveAbandoned");
+    assert_eq!(a.registers()[0], 0);
+    // Reuse the edge admission time to model an already-admitted PUT whose
+    // R2 write lands after the absence refund.
+    a.at = started;
+    success(a.put(&o.0, &o.1, &h));
+    assert_eq!(a.registers()[0], 0);
+    a.at = refunded + 1;
+    a.reserve(6, 10_000, a.at + 60_000);
+    refusal(
+        a.post(Request::ClaimBatch {
+            pub_id: Hex([6; 16]),
+            batch_seq: 0,
+            claims: vec![o.0.clone()],
+        }),
+        "object_exists",
+    );
+    a.at = refunded + 30 * 24 * 60 * 60 * 1000 - 1;
+    a.run("ResolveAbandoned");
+    assert_eq!(a.sql("SELECT count(*) FROM v3_uncharged")[0][0], "1");
+    a.at += 1;
+    a.run("ResolveAbandoned");
+    assert_eq!(a.sql("SELECT count(*) FROM v3_uncharged")[0][0], "0");
+}
+
+#[test]
+fn reserve_cap_is_48_hours_and_resolver_heads_at_most_100_claims() {
+    let mut a = Account::new();
+    a.reserve(7, 10_000, a.at + MAX_RESERVATION_MS);
+    refusal(
+        a.post(Request::Reserve {
+            pub_id: Hex([8; 16]),
+            bytes: 10_000,
+            expires_at: a.at + MAX_RESERVATION_MS + 1,
+            sources: vec![],
+        }),
+        "reservation_too_long",
+    );
+    let expiry = a.at + 60_000;
+    a.reserve(9, 10_000, expiry);
+    a.claim(
+        9,
+        (1..=101)
+            .map(|n| PublishClaim {
+                object_id: [n; 16],
+                object_type: ObjectType::Chunk as u8,
+                wire_len: 1,
+                wire_b3: [0; 32],
+            })
+            .collect(),
+    );
+    a.at = expiry + MAX_EDGE_UPLOAD_MS;
+    a.run("PublishExpiry");
+    assert_eq!(a.run("ResolveAbandoned")["heads"], 100);
+    assert_eq!(a.sql("SELECT state FROM v3_claim_batches")[0][0], "2");
+    assert_eq!(a.run("ResolveAbandoned")["heads"], 1);
+    assert_eq!(a.sql("SELECT state FROM v3_claim_batches")[0][0], "3");
+}
+
+#[test]
+fn abandoned_claim_resolves_by_production_alarm_without_run_now() {
+    let mut a = Account::new();
+    let expiry = now() + 2_000;
+    a.at = now();
+    a.reserve(10, 10_000, expiry);
+    a.claim(
+        10,
+        vec![PublishClaim {
+            object_id: [0x55; 16],
+            object_type: ObjectType::Chunk as u8,
+            wire_len: 9,
+            wire_b3: [0; 32],
+        }],
+    );
+    std::thread::sleep(Duration::from_millis(MAX_EDGE_UPLOAD_MS + 5_000));
+    assert_eq!(a.sql("SELECT state FROM v3_claim_batches")[0][0], "3");
+    assert_eq!(a.registers()[0], 0);
+}
+
+#[test]
+fn stream_append_and_wrapper_bind_charge_family_registers_atomically() {
+    use engram_core::device_stream::*;
+    let mut a = Account::new();
+    let signer = SigningKey::from_bytes(&[0x42; 32]);
+    let keys = StreamStableKeys::from_epoch_zero(Some(&[9; 32])).unwrap();
+    let tag = keys.module_tag("magic-context");
+    let plaintext = b"memory stream";
+    let wire = seal_stream(
+        StreamHeader {
+            common: CommonHeader {
+                envelope_version: STREAM_VERSION,
+                account_id: a.id,
+                signer: signer.verifying_key().to_bytes(),
+                control_head: a.head,
+                control_seq: 0,
+                key_id: KeyId { epoch: 0 },
+                nonce: [7; 24],
+            },
+            writer: a.device,
+            module_tag: tag,
+            seq: 1,
+            entry_digest: keys.entry_digest(&a.device, &tag, 1, plaintext).unwrap(),
+        },
+        plaintext,
+        &[9; 32],
+        &signer,
+    )
+    .unwrap()
+    .encode();
+    let append = StreamAppendRequest {
+        module_tag: tag,
+        seq: 1,
+        fence: None,
+        entries: vec![wire.clone()],
+    }
+    .encode()
+    .unwrap();
+    let before = a.registers();
+    success(
+        a.http()
+            .post(a.url("stream/append"))
+            .bearer_auth(a.client.worker_token().unwrap())
+            .body(append.clone())
+            .send()
+            .unwrap(),
+    );
+    let stream = a.registers();
+    assert_eq!(stream[0] - before[0], wire.len() as u64);
+    assert_eq!(stream[7] - before[7], wire.len() as u64);
+    success(
+        a.http()
+            .post(a.url("stream/append"))
+            .bearer_auth(a.client.worker_token().unwrap())
+            .body(append)
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(a.registers(), stream);
+    let mut wrapper = vec![7; 96];
+    wrapper[..4].copy_from_slice(b"ENGW");
+    let response = a
+        .client
+        .put_wrapper(&[0x56; 32], &wrapper, V2Credential::AccountJwt)
+        .unwrap();
+    assert_eq!(response.status, 200, "{}", response.text());
+    let bound = a.registers();
+    assert_eq!(bound[0] - stream[0], 96);
+    assert_eq!(bound[8] - stream[8], 96);
+    let response = a
+        .client
+        .put_wrapper(&[0x56; 32], &wrapper, V2Credential::AccountJwt)
+        .unwrap();
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(a.registers(), bound);
+}
+
+#[test]
+fn named_claims_meter_once_and_live_byte_hours_exclude_unspent_allotments() {
+    let mut a = Account::new();
+    let flag = a.harness.persist_dir().join("product-meters-enabled");
+    a.harness
+        .with_worker_stopped(|_| std::fs::write(&flag, b"1").map_err(|e| e.to_string()))
+        .unwrap();
+    a.sql("UPDATE v2_registers SET v3_ready=1 RETURNING v3_ready");
+    a.at = (now() / 3_600_000 + 1) * 3_600_000;
+    let manifest = object(&a, 0x57, ObjectType::Manifest);
+    let chunk = object(&a, 0x58, ObjectType::Chunk);
+    a.reserve(11, 10_000, a.at + 60_000);
+    let uploads = a.upload(11, &[manifest.clone(), chunk.clone()]);
+    let (b, _) = a.stage(
+        11,
+        1,
+        manifest.0.object_id,
+        None,
+        vec![entry(0x90, 0, vec![chunk.0.object_id])],
+        uploads,
+    );
+    let total = manifest.0.wire_len + chunk.0.wire_len;
+    success(a.commit(&b));
+    success(a.commit(&b));
+    assert_eq!(a.registers()[6], total);
+    assert_eq!(
+        a.sql("SELECT level FROM v2_usage_live")[0][0],
+        total.to_string()
+    );
+    assert_eq!(
+        a.sql("SELECT SUM(quantity) FROM v2_usage_product_open WHERE resource='uploaded_bytes'")[0]
+            [0],
+        total.to_string()
+    );
+    a.at += 3_600_000;
+    a.reserve(12, 10_000, a.at + 60_000);
+    assert_eq!(
+        a.sql("SELECT level FROM v2_usage_live")[0][0],
+        total.to_string()
+    );
+    assert_eq!(
+        a.sql("SELECT quantity FROM v2_usage_facts WHERE resource='stored_live_byte_hours'")[0][0],
+        total.to_string()
+    );
+}
+
+fn recorded_mirror_key(a: &mut Account, rank: u64) -> String {
+    let encoded = &a.sql(&format!(
+        "SELECT hex(payload) FROM v3_generations WHERE rank={rank}"
+    ))[0][0];
+    let bytes = (0..encoded.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&encoded[i..i + 2], 16).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(&bytes[..2], &[0xfd, 1]);
+    let len = u32::from_le_bytes(bytes[2..6].try_into().unwrap()) as usize;
+    String::from_utf8(bytes[6..6 + len].to_vec()).unwrap()
+}
+
+#[test]
+fn commit_records_true_floor_rank_dispositions_and_exact_mirror_key() {
+    use engram_core::control::{self, EntryFloor, LifecycleAct, RecordBody};
+    let mut a = Account::new();
+    a.sql("UPDATE v2_registers SET v3_ready=1 RETURNING v3_ready");
+    a.at = now() + 3_600_000;
+    let first = object(&a, 0x60, ObjectType::Manifest);
+    a.reserve(20, 10_000, a.at + 60_000);
+    let uploads = a.upload(20, std::slice::from_ref(&first));
+    let (b, _) = a.stage(
+        20,
+        1,
+        first.0.object_id,
+        None,
+        vec![entry(0x90, 0, vec![])],
+        uploads,
+    );
+    success(a.commit(&b));
+    let second = object(&a, 0x61, ObjectType::Manifest);
+    a.reserve(21, 10_000, a.at + 60_000);
+    let uploads = a.upload(21, std::slice::from_ref(&second));
+    let (b, _) = a.stage(
+        21,
+        2,
+        second.0.object_id,
+        Some(first.0.object_id),
+        vec![
+            entry(0x90, 1, vec![]),
+            entry(0x91, 0, vec![]),
+            entry(0x92, 2, vec![]),
+        ],
+        uploads,
+    );
+    success(a.commit(&b));
+    let recorded = recorded_mirror_key(&mut a, 2);
+    assert_eq!(
+        recorded,
+        format!(
+            "{}/gen/{}/{:016}/{}",
+            hex(&a.id),
+            hex(&a.device),
+            2,
+            hex(&[21; 16])
+        )
+    );
+    assert_eq!(
+        a.hook(json!({"operation":"retention_fixture","data":{"action":"mirror","key":recorded}}))
+            ["exists"],
+        true
+    );
+    let generations = success(
+        a.http()
+            .get(a.url(&format!("generations?device={}&rank=2", hex(&a.device))))
+            .bearer_auth(a.client.worker_token().unwrap())
+            .header("x-engram-protocol", "3")
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(
+        generations["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (
+                row["entry_pseudonym"].as_str().unwrap().to_owned(),
+                row["disposition"].as_u64().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (hex(&[0x90; 16]), 1),
+            (hex(&[0x91; 16]), 0),
+            (hex(&[0x92; 16]), 2)
+        ]
+    );
+    let release = |rank| {
+        let record = control::sign_record(
+            a.head,
+            1,
+            &SigningKey::from_bytes(&[0x42; 32]),
+            RecordBody::Lifecycle(LifecycleAct::ReleaseEntryFloors {
+                floors: vec![EntryFloor {
+                    device: a.device,
+                    rank,
+                    entry: [0x90; 16],
+                }],
+            }),
+        );
+        a.client
+            .post_v2(
+                a.id,
+                "lifecycle",
+                &json!({"operation":"signed_act","record":control::record_to_bytes(&record)}),
+                V2Credential::AccountJwt,
+            )
+            .unwrap()
+    };
+    let stale = release(2);
+    assert_eq!(stale.status, 409, "{}", stale.text());
+    assert_eq!(stale.json().unwrap()["code"], "floor_rank_stale");
+    let accepted = release(1);
+    assert_eq!(accepted.status, 200, "{}", accepted.text());
+}
+
+#[test]
+fn successful_commit_arms_retention_that_retires_an_old_generation() {
+    use engram_core::cloud::v3::decide::GRACE_MS;
+    let mut a = Account::new();
+    a.sql("UPDATE v2_registers SET v3_ready=1 RETURNING v3_ready");
+    a.at = now() + 3_600_000;
+    let first = object(&a, 0x62, ObjectType::Manifest);
+    a.reserve(22, 10_000, a.at + 60_000);
+    let uploads = a.upload(22, std::slice::from_ref(&first));
+    let (b, _) = a.stage(
+        22,
+        1,
+        first.0.object_id,
+        None,
+        vec![entry(0x90, 0, vec![])],
+        uploads,
+    );
+    success(a.commit(&b));
+    a.hook(
+        json!({"operation":"retention_fixture","data":{"action":"policy","keep":1,"days":null}}),
+    );
+    a.sql(&format!(
+        "UPDATE v3_generations SET state=1,quarantined_at={} WHERE rank=1 RETURNING rank",
+        a.at - GRACE_MS - 1
+    ));
+    a.sql("DELETE FROM v2_tasks WHERE kind=100 RETURNING kind");
+    let second = object(&a, 0x63, ObjectType::Manifest);
+    a.reserve(23, 10_000, a.at + 60_000);
+    let uploads = a.upload(23, std::slice::from_ref(&second));
+    let (b, _) = a.stage(
+        23,
+        2,
+        second.0.object_id,
+        Some(first.0.object_id),
+        vec![entry(0x90, 0, vec![])],
+        uploads,
+    );
+    success(a.commit(&b));
+    assert_eq!(
+        a.sql("SELECT deadline FROM v2_tasks WHERE kind=100"),
+        vec![vec![a.at.to_string()]]
+    );
+    a.run("Retention");
+    assert_eq!(
+        a.sql("SELECT state FROM v3_generations WHERE rank=1")[0][0],
+        "2"
+    );
+}

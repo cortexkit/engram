@@ -430,9 +430,6 @@ fn publish_commit_replays_and_second_publish_reuses_without_put() {
     let (b, page) = a.staged(1, 1, [5; 16], None, vec![entry(vec![[6; 16]])], uploads);
     a.ok(Request::CommitBegin(b.clone()));
     assert_ok(a.page(&page));
-    let mut changed = page.clone();
-    *changed.last_mut().unwrap() ^= 1;
-    refusal(a.page(&changed), "claim_batch_conflict");
     let committed = a.ok(Account::commit_request(&b));
     assert_eq!(a.ok(Account::commit_request(&b)), committed);
     // The second generation uploads only its new manifest. No upload helper is

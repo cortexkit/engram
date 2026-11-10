@@ -181,6 +181,7 @@ pub fn reserve(s: &impl Store, reservation: Reservation, now: u64) -> Result<Vec
     source_admission(s, &reservation.sources)?;
     let mut r = s.registers()?;
     charge(&mut r, reservation.unspent)?;
+    r.unspent_allotment = add(r.unspent_allotment, reservation.unspent)?;
     Ok(vec![Effect::Reservation(reservation), Effect::Registers(r)])
 }
 
@@ -270,6 +271,7 @@ pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Resul
         }
         bytes = add(bytes, c.wire_len)?;
     }
+    let count = claims.len() as u64;
     let batch = Batch {
         key,
         batch_id,
@@ -287,12 +289,25 @@ pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Resul
             .checked_sub(bytes)
             .ok_or(Refusal::PublishStorageCeilingExceeded)?;
         effects.push(Effect::Reservation(p));
+        let mut r = s.registers()?;
+        r.unspent_allotment = sub(r.unspent_allotment, bytes)?;
+        claim_registers(&mut r, bytes, count)?;
+        effects.push(Effect::Registers(r));
     } else {
         let mut r = s.registers()?;
         charge(&mut r, bytes)?;
+        claim_registers(&mut r, bytes, count)?;
         effects.push(Effect::Registers(r));
     }
     Ok(effects)
+}
+
+fn claim_registers(r: &mut Registers, bytes: u64, count: u64) -> Result<()> {
+    r.claimed_bytes = add(r.claimed_bytes, bytes)?;
+    r.claimed_objects = add(r.claimed_objects, count)?;
+    r.pending_claim_bytes = add(r.pending_claim_bytes, bytes)?;
+    r.pending_claim_objects = add(r.pending_claim_objects, count)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -334,16 +349,28 @@ fn uploaded(
     }
     Ok((b, pos))
 }
-fn name(batches: &mut BTreeMap<BatchKey, Batch>, mut b: Batch, pos: usize, seq: u64) {
+fn name(
+    batches: &mut BTreeMap<BatchKey, Batch>,
+    mut b: Batch,
+    pos: usize,
+    seq: u64,
+    r: &mut Registers,
+) -> Result<()> {
     let row = batches.entry(b.key).or_insert_with(|| {
         b.named_seq = seq;
         b
     });
-    row.settlements[pos] = Settlement::Named;
+    if row.settlements[pos] == Settlement::Pending {
+        r.pending_claim_bytes = sub(r.pending_claim_bytes, row.claims[pos].wire_len)?;
+        r.pending_claim_objects = sub(r.pending_claim_objects, 1)?;
+        r.uploaded_bytes = add(r.uploaded_bytes, row.claims[pos].wire_len)?;
+        row.settlements[pos] = Settlement::Named;
+    }
     row.named_seq = seq;
     if row.settlements.iter().all(|s| *s == Settlement::Named) {
         row.state = BatchState::Committed;
     }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -408,7 +435,7 @@ pub fn commit(s: &impl Store, c: Commit, receipts: Receipts<'_>, now: u64) -> Re
         {
             return invalid();
         }
-        name(&mut batches, b, pos, seq);
+        name(&mut batches, b, pos, seq, &mut r)?;
     }
     if !uploads.contains(&g.manifest) || uploads.iter().any(|id| g.full.binary_search(id).is_err())
     {
@@ -436,6 +463,7 @@ pub fn commit(s: &impl Store, c: Commit, receipts: Receipts<'_>, now: u64) -> Re
         batches.insert(b.key, b);
     }
     r.used_bytes = sub(r.used_bytes, p.unspent)?;
+    r.unspent_allotment = sub(r.unspent_allotment, p.unspent)?;
     p.unspent = 0;
     p.state = ReservationState::Committed;
     let mut effects = vec![];
@@ -465,6 +493,7 @@ pub fn expire_reservation(s: &impl Store, pub_id: Id) -> Result<Vec<Effect>> {
     }
     let mut r = s.registers()?;
     r.used_bytes = sub(r.used_bytes, p.unspent)?;
+    r.unspent_allotment = sub(r.unspent_allotment, p.unspent)?;
     p.unspent = 0;
     p.state = ReservationState::Expired;
     let batches = s
@@ -527,16 +556,22 @@ pub fn settle(
             continue;
         }
         let c = &b.claims[pos];
+        r.pending_claim_bytes = sub(r.pending_claim_bytes, c.wire_len)?;
+        r.pending_claim_objects = sub(r.pending_claim_objects, 1)?;
         match observation {
             HeadObservation::Absent | HeadObservation::ForeignBind => {
                 b.settlements[pos] = Settlement::Refunded;
                 r.used_bytes = sub(r.used_bytes, c.wire_len)?;
+                r.claimed_bytes = sub(r.claimed_bytes, c.wire_len)?;
+                r.claimed_objects = sub(r.claimed_objects, 1)?;
                 if matches!(observation, HeadObservation::Absent) {
-                    effects.push(Effect::Uncharged(*id));
+                    effects.push(Effect::Uncharged(*id, now));
                 }
             }
             HeadObservation::OwnBind { uploaded_at } => {
                 b.settlements[pos] = Settlement::Kept;
+                r.abandoned_kept_bytes = add(r.abandoned_kept_bytes, c.wire_len)?;
+                r.abandoned_kept_objects = add(r.abandoned_kept_objects, 1)?;
                 effects.push(Effect::Candidate(Candidate {
                     object: Object {
                         id: *id,
@@ -656,7 +691,7 @@ pub fn session_cas(
             .find(|p| p.object_id == *id)
             .ok_or(Refusal::AdditionWithoutClaim)?;
         let (b, pos) = session_upload(s, c.session_ref, cas.writer, proof, receipts, now)?;
-        name(&mut batches, b, pos, seq);
+        name(&mut batches, b, pos, seq, &mut r)?;
     }
     c.set_version = c.set_version.checked_add(1).ok_or(Refusal::InvalidInput)?;
     c.closure_digest = cas.closure_digest;
@@ -1034,6 +1069,12 @@ pub fn confirm_missing(s: &impl Store, id: Id, batch_id: Id, now: u64) -> Result
     let mut r = s.registers()?;
     if !c.uncharged {
         r.used_bytes = sub(r.used_bytes, c.object.wire_len)?;
+        r.claimed_bytes = sub(r.claimed_bytes, c.object.wire_len)?;
+        r.claimed_objects = sub(r.claimed_objects, 1)?;
+        if c.abandoned {
+            r.abandoned_kept_bytes = sub(r.abandoned_kept_bytes, c.object.wire_len)?;
+            r.abandoned_kept_objects = sub(r.abandoned_kept_objects, 1)?;
+        }
     }
     Ok(vec![
         Effect::Registers(r),
@@ -1168,6 +1209,18 @@ pub fn claim_deletion(s: &impl Store, batch_id: Id, now: u64) -> Result<DeleteCl
         }
     }
     if !members.is_empty() {
+        // No counters move until every deletion claim check has passed. If a
+        // later check finds the candidate still referenced and returns `Halt`,
+        // the page stops without installing a partial batch.
+        for c in members.iter().filter(|c| !c.uncharged) {
+            r.deleting_bytes = add(r.deleting_bytes, c.object.wire_len)?;
+            r.deleting_objects = add(r.deleting_objects, 1)?;
+            if c.abandoned {
+                r.abandoned_kept_bytes = sub(r.abandoned_kept_bytes, c.object.wire_len)?;
+                r.abandoned_kept_objects = sub(r.abandoned_kept_objects, 1)?;
+            }
+        }
+        effects.push(Effect::Registers(r));
         effects.push(Effect::Deletion(Deletion {
             batch_id,
             members,
@@ -1214,6 +1267,11 @@ pub fn confirm_delete(s: &impl Store, batch_id: Id, now: u64) -> Result<Vec<Effe
         .filter(|m| !m.uncharged)
         .try_fold(0, |n, m| add(n, m.object.wire_len))?;
     r.used_bytes = sub(r.used_bytes, bytes)?;
+    r.claimed_bytes = sub(r.claimed_bytes, bytes)?;
+    r.deleting_bytes = sub(r.deleting_bytes, bytes)?;
+    let count = d.members.iter().filter(|m| !m.uncharged).count() as u64;
+    r.claimed_objects = sub(r.claimed_objects, count)?;
+    r.deleting_objects = sub(r.deleting_objects, count)?;
     d.decremented = true;
     d.state = DeleteState::Deleted;
     d.deleted_at = Some(now);
