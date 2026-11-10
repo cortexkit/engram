@@ -355,7 +355,7 @@ fn structural_page_refusal_expires_staging_and_refunds_immediately() {
     a.reserve(2, 10_000, a.at + 60_000);
     let o = object(&a, 0x52, ObjectType::Manifest);
     let uploads = a.upload(2, std::slice::from_ref(&o));
-    let (_, mut page) = a.stage(2, 1, o.0.object_id, None, vec![], uploads);
+    let (b, mut page) = a.stage(2, 1, o.0.object_id, None, vec![], uploads);
     *page.last_mut().unwrap() ^= 1;
     refusal(a.page(&page), "claim_batch_conflict");
     assert_eq!(
@@ -365,6 +365,7 @@ fn structural_page_refusal_expires_staging_and_refunds_immediately() {
     assert_eq!(a.sql("SELECT count(*) FROM v3_staging")[0][0], "0");
     assert_eq!(a.sql("SELECT state FROM v3_claim_batches")[0][0], "2");
     assert_eq!(a.registers()[0], o.0.wire_len);
+    refusal(a.commit(&b), "claim_expired");
     a.reserve(13, 1_000, a.at + 60_000);
     let (_, page) = a.stage(13, 1, o.0.object_id, None, vec![], vec![]);
     refusal(a.page(&page[..20]), "invalid_input");
@@ -621,5 +622,170 @@ fn named_claims_meter_once_and_live_byte_hours_exclude_unspent_allotments() {
     assert_eq!(
         a.sql("SELECT quantity FROM v2_usage_facts WHERE resource='stored_live_byte_hours'")[0][0],
         total.to_string()
+    );
+}
+
+fn recorded_mirror_key(a: &mut Account, rank: u64) -> String {
+    let encoded = &a.sql(&format!(
+        "SELECT hex(payload) FROM v3_generations WHERE rank={rank}"
+    ))[0][0];
+    let bytes = (0..encoded.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&encoded[i..i + 2], 16).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(&bytes[..2], &[0xfd, 1]);
+    let len = u32::from_le_bytes(bytes[2..6].try_into().unwrap()) as usize;
+    String::from_utf8(bytes[6..6 + len].to_vec()).unwrap()
+}
+
+#[test]
+fn commit_records_true_floor_rank_dispositions_and_exact_mirror_key() {
+    use engram_core::control::{self, EntryFloor, LifecycleAct, RecordBody};
+    let mut a = Account::new();
+    a.sql("UPDATE v2_registers SET v3_ready=1 RETURNING v3_ready");
+    a.at = now() + 3_600_000;
+    let first = object(&a, 0x60, ObjectType::Manifest);
+    a.reserve(20, 10_000, a.at + 60_000);
+    let uploads = a.upload(20, std::slice::from_ref(&first));
+    let (b, _) = a.stage(
+        20,
+        1,
+        first.0.object_id,
+        None,
+        vec![entry(0x90, 0, vec![])],
+        uploads,
+    );
+    success(a.commit(&b));
+    let second = object(&a, 0x61, ObjectType::Manifest);
+    a.reserve(21, 10_000, a.at + 60_000);
+    let uploads = a.upload(21, std::slice::from_ref(&second));
+    let (b, _) = a.stage(
+        21,
+        2,
+        second.0.object_id,
+        Some(first.0.object_id),
+        vec![
+            entry(0x90, 1, vec![]),
+            entry(0x91, 0, vec![]),
+            entry(0x92, 2, vec![]),
+        ],
+        uploads,
+    );
+    success(a.commit(&b));
+    let recorded = recorded_mirror_key(&mut a, 2);
+    assert_eq!(
+        recorded,
+        format!(
+            "{}/gen/{}/{:016}/{}",
+            hex(&a.id),
+            hex(&a.device),
+            2,
+            hex(&[21; 16])
+        )
+    );
+    assert_eq!(
+        a.hook(json!({"operation":"retention_fixture","data":{"action":"mirror","key":recorded}}))
+            ["exists"],
+        true
+    );
+    let generations = success(
+        a.http()
+            .get(a.url(&format!("generations?device={}&rank=2", hex(&a.device))))
+            .bearer_auth(a.client.worker_token().unwrap())
+            .header("x-engram-protocol", "3")
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(
+        generations["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (
+                row["entry_pseudonym"].as_str().unwrap().to_owned(),
+                row["disposition"].as_u64().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (hex(&[0x90; 16]), 1),
+            (hex(&[0x91; 16]), 0),
+            (hex(&[0x92; 16]), 2)
+        ]
+    );
+    let release = |rank| {
+        let record = control::sign_record(
+            a.head,
+            1,
+            &SigningKey::from_bytes(&[0x42; 32]),
+            RecordBody::Lifecycle(LifecycleAct::ReleaseEntryFloors {
+                floors: vec![EntryFloor {
+                    device: a.device,
+                    rank,
+                    entry: [0x90; 16],
+                }],
+            }),
+        );
+        a.client
+            .post_v2(
+                a.id,
+                "lifecycle",
+                &json!({"operation":"signed_act","record":control::record_to_bytes(&record)}),
+                V2Credential::AccountJwt,
+            )
+            .unwrap()
+    };
+    let stale = release(2);
+    assert_eq!(stale.status, 409, "{}", stale.text());
+    assert_eq!(stale.json().unwrap()["code"], "floor_rank_stale");
+    let accepted = release(1);
+    assert_eq!(accepted.status, 200, "{}", accepted.text());
+}
+
+#[test]
+fn successful_commit_arms_retention_that_retires_an_old_generation() {
+    use engram_core::cloud::v3::decide::GRACE_MS;
+    let mut a = Account::new();
+    a.sql("UPDATE v2_registers SET v3_ready=1 RETURNING v3_ready");
+    a.at = now() + 3_600_000;
+    let first = object(&a, 0x62, ObjectType::Manifest);
+    a.reserve(22, 10_000, a.at + 60_000);
+    let uploads = a.upload(22, std::slice::from_ref(&first));
+    let (b, _) = a.stage(
+        22,
+        1,
+        first.0.object_id,
+        None,
+        vec![entry(0x90, 0, vec![])],
+        uploads,
+    );
+    success(a.commit(&b));
+    a.hook(
+        json!({"operation":"retention_fixture","data":{"action":"policy","keep":1,"days":null}}),
+    );
+    a.sql(&format!(
+        "UPDATE v3_generations SET state=1,quarantined_at={} WHERE rank=1 RETURNING rank",
+        a.at - GRACE_MS - 1
+    ));
+    a.sql("DELETE FROM v2_tasks WHERE kind=100 RETURNING kind");
+    let second = object(&a, 0x63, ObjectType::Manifest);
+    a.reserve(23, 10_000, a.at + 60_000);
+    let uploads = a.upload(23, std::slice::from_ref(&second));
+    let (b, _) = a.stage(
+        23,
+        2,
+        second.0.object_id,
+        Some(first.0.object_id),
+        vec![entry(0x90, 0, vec![])],
+        uploads,
+    );
+    success(a.commit(&b));
+    assert_eq!(
+        a.sql("SELECT deadline FROM v2_tasks WHERE kind=100"),
+        vec![vec![a.at.to_string()]]
+    );
+    a.run("Retention");
+    assert_eq!(
+        a.sql("SELECT state FROM v3_generations WHERE rank=1")[0][0],
+        "2"
     );
 }

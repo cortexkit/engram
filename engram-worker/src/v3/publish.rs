@@ -414,6 +414,7 @@ struct Prepared {
     set: GenSet,
     generation: Generation,
     uploads: Vec<UploadProof>,
+    entries: Vec<(Id, u8)>,
 }
 fn prepare<B: SqlBackend>(
     rows: &SqlRows<B>,
@@ -490,6 +491,11 @@ fn prepare<B: SqlBackend>(
         positions: positions(&[b.manifest_id.0])?,
     }];
     let mut captured = BTreeMap::new();
+    let entries = declaration
+        .entries
+        .iter()
+        .map(|e| (e.pseudonym, e.disposition))
+        .collect();
     for entry in declaration.entries {
         sections.push(Section {
             entry_pseudonym: entry.pseudonym,
@@ -543,6 +549,7 @@ fn prepare<B: SqlBackend>(
         set,
         generation,
         uploads,
+        entries,
     })
 }
 fn commit_hash(request: &PublishRequest) -> Decision<[u8; 32]> {
@@ -603,11 +610,6 @@ fn committed<B: SqlBackend>(
         rank: *rank,
     }))
 }
-// Not yet wired: the commit transaction must also record the captured entries'
-// rank floors and arm retention, through the helpers in `v3/retention.rs`
-// (`record_commit_floors` and `arm`), once those helpers are merged.
-fn finish_publication_integration() {}
-
 #[allow(clippy::too_many_arguments)]
 async fn commit<B: SqlBackend>(
     rows: &SqlRows<B>,
@@ -633,6 +635,10 @@ async fn commit<B: SqlBackend>(
     if claimed.0 != device {
         return respond(Err(Refusal::HeadConflict));
     }
+    let canonical_account = match rows.account_identity() {
+        Ok(Some(identity)) if crate::decode_hex::<16>(&identity) == Some(account_id) => identity,
+        _ => return respond(Err(Refusal::InvalidInput)),
+    };
     match committed(rows, store, &request, device) {
         Ok(Some(reply)) => return respond(Ok(reply)),
         Err(e) => return respond(Err(e)),
@@ -695,7 +701,7 @@ async fn commit<B: SqlBackend>(
     };
     let mirror_key = format!(
         "{}/gen/{}/{:016}/{}",
-        crate::hex(&account_id),
+        canonical_account,
         crate::hex(&device),
         rank,
         crate::hex(&pub_id.0)
@@ -725,7 +731,10 @@ async fn commit<B: SqlBackend>(
         exec(rows,"UPDATE v2_registers SET current_rank=MAX(current_rank,?) WHERE id=1", &[number(*rank)?])?;
         // The legacy journal has no production writer or reader; commit leaves it empty.
         exec(rows,"DELETE FROM v3_staging WHERE pub_id=?", &[blob(pub_id.0)])?;
-        finish_publication_integration();
+        super::retention::record_commit_floors(rows,&canonical_account,device,*rank,pub_id.0,&p.entries).map_err(corrupt)?;
+        if super::retention::ready(rows).map_err(corrupt)? {
+            super::retention::arm(rows,now).map_err(corrupt)?;
+        }
         super::settlement::arm(rows,now).map_err(corrupt)?;
         Ok(Reply::HeadCasCommitted {manifest_id:*manifest_id,rank:*rank})
     });
