@@ -744,9 +744,9 @@ fn pin_effects<B: SqlBackend>(
                 return Err(RowsError::Conflict("pin_count_limit".into()));
             }
             if existing.as_ref().is_some_and(|pin| pin.expires_at > now) {
-                // A live pin already protects its exact object ids from deletion
-                // (C3 in the contributor enumeration), so no deletion batch may
-                // claim them. Repeating a set renews that existing reference;
+                // A live pin already protects its exact object ids from deletion:
+                // the deletion claim drops any candidate a live pin's scope
+                // names, so no deletion batch may claim them. Repeating a set renews that existing reference;
                 // it does not recompute moving floors or admit a new scope.
                 return set_pin_expiry(rows, &store, pin_id, expires_at);
             }
