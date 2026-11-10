@@ -408,6 +408,145 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     Ok(response)
 }
 
+/// Authenticate the single-object claim before reading any ciphertext. A bind
+/// identifies one admission, not just bytes, so another claim cannot overwrite it.
+pub(crate) async fn put_object_v3(
+    mut req: Request,
+    env: &Env,
+    object_id: &str,
+) -> Result<Response> {
+    use engram_core::cloud::v3::{claim::*, publish_wire::Stored, session::Hex};
+    use futures_util::StreamExt;
+
+    let credentials = match auth::verify_request_jwt(&req, env).await {
+        Ok(credentials) => credentials,
+        Err(response) => return response,
+    };
+    let Some(token) = credentials.worker.as_ref() else {
+        return typed_upload_error(403, "device_token_required");
+    };
+    let context = match ReceiptContext::from_verified_token(token) {
+        Ok(context) => context,
+        Err(_) => return typed_upload_error(403, "receipt_invalid"),
+    };
+    let Some(account) = auth::account_hex_from_sub(&credentials.sub) else {
+        return typed_upload_error(401, "malformed_account_identity");
+    };
+    let account_id = parse_hex::<16>(&account)?;
+    let Some(path) = canonical_object_path(&account, object_id) else {
+        return typed_upload_error(400, "malformed_object_id");
+    };
+    let header = match req
+        .headers()
+        .get(CLAIM_HEADER)?
+        .and_then(|s| ClaimHeader::decode(&s).ok())
+    {
+        Some(header) => header,
+        None => return typed_upload_error(403, "receipt_invalid"),
+    };
+    let keys = ReceiptKeys::derive(&crate::receipt_key(env)?);
+    if !header.verify(context, path.object_id, &keys.claim) {
+        return typed_upload_error(403, "receipt_invalid");
+    }
+    let now = crate::request_now(&req, env)?;
+    let clock_override = req.headers().get(crate::TEST_CLOCK_HEADER)?.is_some();
+    let expired = || {
+        receipt_deadline_elapsed(
+            header.expires_at,
+            if clock_override {
+                now
+            } else {
+                Date::now().as_millis()
+            },
+        )
+    };
+    if expired() {
+        return typed_upload_error(409, "claim_expired");
+    }
+    let length = match req
+        .headers()
+        .get("content-length")?
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        Some(length) => length,
+        None => return typed_upload_error(411, "content_length_required"),
+    };
+    if length != header.wire_len {
+        return typed_upload_error(400, "content_length_mismatch");
+    }
+    let Some(cap) = crate::wire_cap_for_type(header.object_type) else {
+        return typed_upload_error(400, "invalid_request");
+    };
+    if length > cap || exceeds_edge_buffer_limit(length) {
+        return typed_upload_error(413, "object_exceeds_type_cap");
+    }
+    let mut body = Vec::with_capacity(length as usize);
+    let mut stream = req.stream()?;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if body.len().saturating_add(chunk.len()) as u64 > length {
+            return typed_upload_error(400, "content_length_mismatch");
+        }
+        body.extend(chunk);
+        if expired() {
+            return typed_upload_error(409, "claim_expired");
+        }
+    }
+    if !bytes_match_binding(&body, header.object_type, length, &header.wire_b3) {
+        return typed_upload_error(409, "object_binding_mismatch");
+    }
+    let metadata: std::collections::HashMap<String, String> = [
+        ("b3".into(), hex(&header.wire_b3)),
+        ("len".into(), length.to_string()),
+        ("bind".into(), hex(&bind(account_id, header.batch_id))),
+    ]
+    .into();
+    let objects = bucket(env)?;
+    let matching = |object: &Object| -> Result<bool> {
+        let stored = object.custom_metadata()?;
+        Ok(object.size() == length && metadata.iter().all(|(k, v)| stored.get(k) == Some(v)))
+    };
+    let attempted = match objects.head(&path.r2_key).await? {
+        Some(object) if matching(&object)? => false,
+        Some(_) => return typed_upload_error(409, "object_exists"),
+        None => {
+            if expired() {
+                return typed_upload_error(409, "claim_expired");
+            }
+            let written = objects
+                .put(&path.r2_key, body)
+                .only_if(Conditional {
+                    etag_does_not_match: Some("*".into()),
+                    ..Default::default()
+                })
+                .custom_metadata(metadata.clone())
+                .execute()
+                .await?;
+            if written.is_none() {
+                match objects.head(&path.r2_key).await? {
+                    Some(object) if matching(&object)? => {}
+                    _ => return typed_upload_error(409, "object_exists"),
+                }
+            }
+            true
+        }
+    };
+    let mut response = Response::from_json(&Stored {
+        stored: true,
+        receipt: Hex(mac(
+            &keys.upload,
+            &upload_mac_input(account_id, header.batch_id, &header.claim(path.object_id)),
+        )),
+    })?;
+    if crate::test_hooks_enabled(env) {
+        response.headers_mut().set(
+            HEADER_TEST_R2_PUT,
+            if attempted { "attempted" } else { "skipped" },
+        )?;
+    }
+    Ok(response)
+}
+
 pub async fn get_object(
     req: Request,
     env: &Env,
@@ -427,7 +566,7 @@ pub async fn get_object(
     };
     let object = bucket(env)?.get(&object_path.r2_key).execute().await?;
     let mut egress_bytes = 0;
-    let response = match object {
+    let mut response = match object {
         Some(object) => {
             let size = object.size();
             let body = object
@@ -452,11 +591,12 @@ pub async fn get_object(
         }
         None => Response::error("not found", 404)?,
     };
+    let restore_pin = req.headers().get(crate::metering::RESTORE_PIN_HEADER)?;
     let mut restore_reads = std::collections::BTreeMap::new();
     if egress_bytes > 0 {
-        if let Some(pin) = req.headers().get(crate::metering::RESTORE_PIN_HEADER)? {
-            if parse_hex::<16>(&pin).is_ok() && pin == pin.to_ascii_lowercase() {
-                restore_reads.insert(pin, egress_bytes);
+        if let Some(pin) = restore_pin.as_ref() {
+            if parse_hex::<16>(pin).is_ok() && *pin == pin.to_ascii_lowercase() {
+                restore_reads.insert(pin.clone(), egress_bytes);
             }
         }
     }
@@ -466,20 +606,27 @@ pub async fn get_object(
     // if the pin is one of its own unexpired pins. The report is sent once and
     // never retried: a lost report undercounts the user's usage, and no
     // retry can ever count the same GET twice.
-    crate::defer_edge_read_meter(
-        ctx,
-        env,
-        &account_hex,
-        crate::metering::EdgeMeterReport {
-            costs: crate::metering::MeterDelta {
-                r2_class_b_ops: 1,
-                worker_requests: 1,
-                egress_bytes,
-                ..Default::default()
+    if restore_pin.is_some() {
+        crate::defer_edge_read_meter(
+            ctx,
+            env,
+            &account_hex,
+            crate::metering::EdgeMeterReport {
+                costs: crate::metering::MeterDelta {
+                    r2_class_b_ops: 1,
+                    worker_requests: 1,
+                    egress_bytes,
+                    ..Default::default()
+                },
+                restore_reads,
             },
-            restore_reads,
-        },
-    );
+        );
+        if crate::test_hooks_enabled(env) {
+            response
+                .headers_mut()
+                .set("x-engram-test-meter-scheduled", "1")?;
+        }
+    }
     Ok(response)
 }
 

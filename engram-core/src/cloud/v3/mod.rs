@@ -12,6 +12,7 @@ pub mod genset;
 pub mod idset;
 pub mod mirror;
 pub mod publication;
+pub mod publish_wire;
 pub mod refusal;
 pub mod session;
 pub mod store;

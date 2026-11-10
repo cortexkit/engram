@@ -242,6 +242,8 @@ const _: () = assert!(
 /// Device identity authenticated at the edge. Forward it only from the Worker
 /// to an internal Durable Object, never to an external recipient.
 pub(crate) const DEVICE_PSEUDONYM_HEADER: &str = "x-engram-device-pseudonym";
+/// Edge-authenticated receipt context; never copied from client headers.
+pub(crate) const V3_RECEIPT_CONTEXT_HEADER: &str = "x-engram-v3-receipt-context";
 
 /// Client headers that carry AUTHORIZATION the Durable Object re-verifies for
 /// itself, and must therefore survive the edge's request rebuild.
@@ -1794,6 +1796,10 @@ async fn forward_to_account_do(
         }
     }
     if let Some(worker) = claims.worker.as_ref() {
+        forwarded.headers_mut()?.set(
+            V3_RECEIPT_CONTEXT_HEADER,
+            &format!("{}:{}", worker.sub, worker.generation),
+        )?;
         let pseudonym = worker
             .device_pseudonym
             .iter()
