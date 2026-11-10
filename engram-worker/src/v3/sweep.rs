@@ -959,13 +959,17 @@ fn claim<B: SqlBackend>(
         c
     };
     let mut reason = "set_corrupt".to_string();
+    // Read the in-flight deletion members once: re-reading them per candidate
+    // costs row reads proportional to candidates times batches.
+    let deleting: std::collections::BTreeSet<Id> = store
+        .deletions()
+        .map_err(core)?
+        .iter()
+        .flat_map(|d| d.members.iter().map(|m| m.object.id))
+        .collect();
     for c in store.candidates().map_err(core)? {
         if (c.abandoned || c.first_seen.saturating_add(GRACE_MS) <= now)
-            && !store
-                .deletions()
-                .map_err(core)?
-                .iter()
-                .any(|d| d.members.iter().any(|m| m.object.id == c.object.id))
+            && !deleting.contains(&c.object.id)
         {
             if let ClaimCheck::Halt(kind) = decide::deletion_claim_check(&contributors, c.object.id)
             {
