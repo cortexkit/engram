@@ -74,8 +74,11 @@ pub(crate) fn observe_account(
 ) {
     let runtime = runtime(target, account, device);
     // Protocol discovery itself reads account state while holding the runtime
-    // lock. It installs that observation on return; other state reads can
-    // invalidate a legacy admission cache immediately after a backup wipe.
+    // lock, and installs that observation on return. Any other state read that
+    // sees the new-plan `v3` object also drops a cached old-plan decision at
+    // once: the account can switch plans while the daemon runs (the cloud
+    // backup wipe marks it new-plan), and stale cached bindings would keep
+    // sessions on the old protocol.
     if let Ok(mut lease) = runtime.try_lock() {
         if state["v3"].is_object() && lease.v3 != Some(true) {
             lease.v3 = Some(true);

@@ -6549,7 +6549,8 @@ impl EngramStore {
 
     /// Discard only the refused CAS attempt and make its retry durable. Expired
     /// claims also invalidate unconfirmed uploads, which must be rebuilt from
-    /// the retained WAL rather than named again with an expired receipt.
+    /// the session's retained local log (`session_wal`) rather than named again
+    /// with an expired receipt.
     pub fn record_session_cas_refusal_v3(
         &self,
         session: [u8; 16],
