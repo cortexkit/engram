@@ -8309,11 +8309,11 @@ impl EngramState {
             })?;
         }
 
-        // Drive slices until the sweep reports terminal. Each call deletes at
-        // most one page, so a bounded budget here is what turns ~250 round trips
-        // into one operator action; the wall-clock cap only bounds a single
-        // management request, and the returned resume hint stays accurate
-        // because the sweep is idempotent and R2 listing is ground truth.
+        // Drive slices until the Worker acknowledges the account wipe. Its
+        // durable alarm owns the later sweep for still-valid upload receipts;
+        // waiting for that sweep here can outlive the management request by hours.
+        // The wall-clock cap bounds paging and usage acknowledgement, not the
+        // receipt window. A re-run resumes the same idempotent wipe.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
         let mut incomplete_slices = 0;
         loop {
@@ -8353,7 +8353,8 @@ impl EngramState {
             };
             let terminal = result["ok"].as_str() == Some("purged")
                 || result["status"].as_str() == Some("purged")
-                || result["terminal"].as_bool() == Some(true);
+                || result["terminal"].as_bool() == Some(true)
+                || result["complete"].as_bool() == Some(true);
             if terminal {
                 return complete_local_purge(kf, store, ks.account_id, result);
             }
@@ -12059,6 +12060,13 @@ fn generation_commit_ref(row: &engram_store::GenerationRow) -> engram_core::comm
 }
 
 fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
+    if error.is_purge_followup_pending() {
+        return (
+            "purge_followup_pending".into(),
+            "Cloud cleanup from the purge is still finishing; try again after the upload window."
+                .into(),
+        );
+    }
     if error.is_storage_ceiling_refusal() {
         return (
             engram_core::cloud::rows::STORAGE_CEILING_EXCEEDED.into(),
@@ -12150,7 +12158,7 @@ fn complete_local_purge(
         },
     )?;
     Ok(
-        json!({ "purged": true, "complete": true, "status": "purged", "detail": "cloud state deleted; local staged data remains available in local-only mode", "job": result }),
+        json!({ "purged": true, "complete": true, "status": "purged", "detail": "cloud account state deleted; local staged data remains available in local-only mode", "cloudCleanup": "The cloud finishes removing any late uploads within the upload window. Re-enrollment is unavailable until that cleanup finishes.", "job": result }),
     )
 }
 
@@ -18541,6 +18549,9 @@ impl EngramState {
                 target
                     .put_wrapper(&ks.wrapper_locator, &ks.wrapper_wire)
                     .map_err(|error| {
+                        if error.is_purge_followup_pending() {
+                            return cloud_route_error(error);
+                        }
                         let code = if matches!(error, cloud::CloudError::UploadTransport { .. }) {
                             engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE
                         } else {
@@ -18560,7 +18571,13 @@ impl EngramState {
                 ks.genesis_wire.clone(),
                 quota_bytes,
             )
-            .map_err(|error| ("cloud_genesis_failed".into(), format!("{error:?}")))?;
+            .map_err(|error| {
+                if error.is_purge_followup_pending() {
+                    cloud_route_error(error)
+                } else {
+                    ("cloud_genesis_failed".into(), format!("{error:?}"))
+                }
+            })?;
             sync_chain(&target, &ks, kf)?;
         }
         ks = self.enrollment_checked()?.ok_or((

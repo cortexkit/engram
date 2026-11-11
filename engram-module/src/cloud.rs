@@ -1439,9 +1439,9 @@ impl CloudTarget {
         )
     }
 
-    /// Start or resume the Worker-side deletion job.  The current Worker
-    /// endpoint performs an idempotent drain and returns `purged`; deployments
-    /// that split it into a job return 202 and are polled by `purge_status`.
+    /// Start or resume one bounded page of the Worker-side deletion job.
+    /// `complete: true` acknowledges the account wipe, not the later sweep for
+    /// late uploads: the Worker's durable alarm owns that receipt-window cleanup.
     ///
     /// Sends `bearer()` rather than the account JWT directly. The sweep needs
     /// hundreds of invocations on a large account, far outliving a 900s account
@@ -2365,6 +2365,13 @@ impl CloudError {
     pub fn is_device_not_enrolled_refusal(&self) -> bool {
         matches!(self, Self::Rejected(403, body)
             if typed_refusal_code(body).as_deref() == Some("device_not_enrolled"))
+    }
+
+    /// A completed account wipe still fences re-enrollment while the alarm
+    /// removes uploads admitted by receipts issued before the purge.
+    pub fn is_purge_followup_pending(&self) -> bool {
+        matches!(self, Self::Rejected(409, body)
+            if typed_refusal_code(body).as_deref() == Some("purge_followup_pending"))
     }
 
     /// True when the Worker refused at the account's storage safety ceiling.
@@ -4388,7 +4395,20 @@ mod tests {
             if body.contains("purge_followup_pending")),
             "{error:?}"
         );
+        assert!(error.is_purge_followup_pending(), "{error:?}");
         assert_eq!(engram_worker_harness::join_test_thread(server).unwrap(), 1);
+    }
+
+    #[test]
+    fn purge_followup_refusal_requires_a_typed_conflict() {
+        for (status, body) in [
+            (403, r#"{"code":"purge_followup_pending"}"#),
+            (409, r#"{"code":"another_conflict"}"#),
+            (409, r#"{"detail":"purge_followup_pending"}"#),
+            (409, "purge_followup_pending"),
+        ] {
+            assert!(!CloudError::Rejected(status, body.into()).is_purge_followup_pending());
+        }
     }
 
     #[test]
