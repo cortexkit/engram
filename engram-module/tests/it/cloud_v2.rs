@@ -71,12 +71,23 @@ async fn rpc(
     method: &str,
     params: Value,
 ) -> Value {
+    rpc_with_wait(stream, route, corr, method, params, CLOUD_WORK_TIMEOUT).await
+}
+
+async fn rpc_with_wait(
+    stream: &mut tokio::net::TcpStream,
+    route: (u16, u32),
+    corr: u64,
+    method: &str,
+    params: Value,
+    wait: std::time::Duration,
+) -> Value {
     let frame = route_request_with(
         stream,
         route,
         corr,
         serde_json::json!({ "method": method, "params": params }),
-        CLOUD_WORK_TIMEOUT,
+        wait,
     )
     .await;
     assert_eq!(
@@ -1494,6 +1505,12 @@ fn stored_batch_markers(daemon_dir: &std::path::Path) -> Vec<(u64, bool)> {
 /// a full 4,096-claim batch plus the manifest and index pieces in a second.
 const MANY_OBJECT_FILES: usize = 4096;
 
+// This cloud-only restore performs 4,098–4,099 GETs: it took 480–505 seconds
+// alone and exceeded 600 seconds in the full suite. The completed-batch and
+// partial-batch resume fixtures get 20 minutes for this cloud-only restore;
+// other cloud work keeps its 600-second limit.
+const MANY_OBJECT_RESTORE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1200);
+
 fn many_object_file(index: usize) -> Vec<u8> {
     format!("resume fixture object {index:05}\n")
         .into_bytes()
@@ -1582,7 +1599,12 @@ async fn assert_cloud_restore_of_many_object_fixture(
     );
     drop(local_store);
     let target = temp_dir.join("resume-restored");
-    rpc(
+    let started = std::time::Instant::now();
+    eprintln!(
+        "many-object restore.run: entries={MANY_OBJECT_FILES} timeout_s={}",
+        MANY_OBJECT_RESTORE_TIMEOUT.as_secs()
+    );
+    rpc_with_wait(
         consumer,
         route,
         90,
@@ -1593,8 +1615,13 @@ async fn assert_cloud_restore_of_many_object_fixture(
             "workerUrl": worker_url,
             "accountJwt": account_jwt,
         }),
+        MANY_OBJECT_RESTORE_TIMEOUT,
     )
     .await;
+    eprintln!(
+        "many-object restore.run completed: elapsed_s={:.3}",
+        started.elapsed().as_secs_f64()
+    );
     for index in 0..MANY_OBJECT_FILES {
         assert_eq!(
             std::fs::read(target.join(format!("resume_t{index:05}/object-{index:05}.txt")))
