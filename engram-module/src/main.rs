@@ -12063,8 +12063,7 @@ fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
     if error.is_purge_followup_pending() {
         return (
             "purge_followup_pending".into(),
-            "Cloud cleanup from the purge is still finishing; try again after the upload window."
-                .into(),
+            cloud::purge_cleanup_message(error.purge_cleanup_until_ms()),
         );
     }
     if error.is_storage_ceiling_refusal() {
@@ -12157,8 +12156,9 @@ fn complete_local_purge(
             )
         },
     )?;
+    let cleanup = cloud::purge_cleanup_message(result["cleanupUntilMs"].as_u64());
     Ok(
-        json!({ "purged": true, "complete": true, "status": "purged", "detail": "cloud account state deleted; local staged data remains available in local-only mode", "cloudCleanup": "The cloud finishes removing any late uploads within the upload window. Re-enrollment is unavailable until that cleanup finishes.", "job": result }),
+        json!({ "purged": true, "complete": true, "status": "purged", "detail": "cloud account state deleted; local staged data remains available in local-only mode", "cloudCleanup": cleanup, "job": result }),
     )
 }
 
@@ -40094,13 +40094,14 @@ mod tests {
             .put_pending_purge(engram_store::PendingPurge { account_id })
             .unwrap();
 
-        complete_local_purge(
+        let purged = complete_local_purge(
             state.keystore.as_ref().unwrap(),
             store,
             account_id,
             json!({"ok": "purged"}),
         )
         .unwrap();
+        assert_eq!(purged["cloudCleanup"], "Cloud cleanup from the purge finishes within about 48 hours; re-enabling backup works after that.");
 
         assert!(state.enrollment().unwrap().cloud_purged);
         assert!(

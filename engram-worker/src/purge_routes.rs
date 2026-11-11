@@ -62,11 +62,21 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                         return Some(Err(error));
                     }
                 }
-                Response::from_json(&serde_json::json!({
+                let mut reply = serde_json::json!({
                     "objects_deleted": progress.objects_deleted,
                     "complete": progress.complete,
                     "cursor": progress.cursor,
-                }))
+                });
+                if progress.complete {
+                    match account_do.purge_runtime_state().await {
+                        Ok((Some(followup), _)) => {
+                            reply["cleanupUntilMs"] = followup.deadline.into()
+                        }
+                        Ok((None, _)) => {}
+                        Err(error) => return Some(Err(error)),
+                    }
+                }
+                Response::from_json(&reply)
             }
             Err(error) => Err(error),
         },

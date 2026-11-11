@@ -4989,6 +4989,12 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
                 .unwrap()
                 + 180_000
         });
+        let cleanup_message = format!(
+            "Cloud cleanup from the purge can finish after {}; try re-enabling backup after that. Final cleanup can start then, and a retry soon after usually works.",
+            chrono::DateTime::from_timestamp_millis((deadline.div_ceil(60_000) * 60_000) as i64)
+                .unwrap()
+                .format("%H:%M UTC on %-d %b")
+        );
         let started = std::time::Instant::now();
         let purged = rpc(
             &mut consumer,
@@ -5007,7 +5013,8 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
         assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
         assert_eq!(purged["result"]["purged"], json!(true), "{purged}");
         assert_eq!(purged["result"]["job"]["complete"], true, "{purged}");
-        assert!(purged["result"]["cloudCleanup"].as_str().unwrap().contains("within the upload window"), "{purged}");
+        assert_eq!(purged["result"]["job"]["cleanupUntilMs"], deadline, "{purged}");
+        assert_eq!(purged["result"]["cloudCleanup"], cleanup_message, "{purged}");
 
         let genesis = engram_core::control::sign_record(
             [0; 32],
@@ -5033,7 +5040,9 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
         });
         let refused = create();
         assert_eq!(refused.status, 409, "{}", refused.text());
-        assert_eq!(refused.json().unwrap()["code"], "purge_followup_pending");
+        let refused = refused.json().unwrap();
+        assert_eq!(refused["code"], "purge_followup_pending");
+        assert_eq!(refused["cleanupUntilMs"], deadline, "{refused}");
 
         // Re-enable through the module too: its setup path must explain
         // the same fence instead of reporting an opaque upload failure.
@@ -5051,7 +5060,7 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
             "sourceRoot":source, "workerUrl":worker_url, "accountJwt":account_jwt,
         })).await;
         assert_eq!(refused["code"], "publish_purge_followup_pending", "{refused}");
-        assert_eq!(refused["message"], "Cloud cleanup from the purge is still finishing; try again after the upload window.", "{refused}");
+        assert_eq!(refused["message"], cleanup_message, "{refused}");
 
         let followup_at = |at: u64| tokio::task::block_in_place(|| {
             let response = client.post_v2_with_header(account_id, "test-usage?quiet=1",
@@ -5061,6 +5070,7 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
             response.json().unwrap()
         });
         let before = followup_at(deadline - 1);
+        assert_eq!(before["cleanupUntilMs"], deadline, "{before}");
         assert_eq!(before["ran"], false, "{before}");
         assert_eq!(before["pending"], true, "{before}");
         let mut finished = false;

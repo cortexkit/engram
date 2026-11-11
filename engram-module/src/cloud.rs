@@ -893,6 +893,30 @@ fn publication_reservation_lifetime_ms(batches: u64, pages: u64) -> Result<u64, 
     Ok(lifetime_ms)
 }
 
+pub fn purge_cleanup_message(cleanup_until_ms: Option<u64>) -> String {
+    // Round up so the displayed minute never precedes the checkpoint deadline.
+    if let Some(deadline) = cleanup_until_ms
+        .and_then(|value| value.checked_add(59_999))
+        .map(|value| value / 60_000 * 60_000)
+        .and_then(|value| i64::try_from(value).ok())
+        .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+    {
+        return format!(
+            "Cloud cleanup from the purge can finish after {}; try re-enabling backup after that. Final cleanup can start then, and a retry soon after usually works.",
+            deadline.format("%H:%M UTC on %-d %b")
+        );
+    }
+    // Older Workers omit the checkpoint's deadline. Use the 48-hour ceiling
+    // PUBLICATION_RESERVATION_MAX_TTL_MS, not the usual 12-hour minimum, plus
+    // MAX_EDGE_UPLOAD_MS. Round to hours for the explicitly approximate wording.
+    let bound_ms =
+        PUBLICATION_RESERVATION_MAX_TTL_MS + engram_core::cloud::v3::decide::MAX_EDGE_UPLOAD_MS;
+    let hours = (bound_ms + 30 * 60_000) / (60 * 60_000);
+    format!(
+        "Cloud cleanup from the purge finishes within about {hours} hours; re-enabling backup works after that."
+    )
+}
+
 const _: () = assert!(
     COMMIT_REQUEST_REPLAY_COST_MS * MEASURED_PAGE_REQUESTS_IN_CEILING
         >= MEASURED_PUBLISH_CEILING_MS,
@@ -2372,6 +2396,19 @@ impl CloudError {
     pub fn is_purge_followup_pending(&self) -> bool {
         matches!(self, Self::Rejected(409, body)
             if typed_refusal_code(body).as_deref() == Some("purge_followup_pending"))
+    }
+
+    pub fn purge_cleanup_until_ms(&self) -> Option<u64> {
+        if !self.is_purge_followup_pending() {
+            return None;
+        }
+        let Self::Rejected(_, body) = self else {
+            return None;
+        };
+        serde_json::from_str::<serde_json::Value>(body)
+            .ok()?
+            .get("cleanupUntilMs")?
+            .as_u64()
     }
 
     /// True when the Worker refused at the account's storage safety ceiling.
@@ -4387,7 +4424,7 @@ mod tests {
     fn wrapper_put_preserves_purge_followup_pending_conflict() {
         let (target, server) = upload_server(vec![UploadReply::Http(
             409,
-            r#"{"code":"purge_followup_pending"}"#,
+            r#"{"code":"purge_followup_pending","cleanupUntilMs":1704110700000}"#,
         )]);
         let error = target.put_wrapper(&[0xab; 32], b"wrapper").unwrap_err();
         assert!(
@@ -4396,7 +4433,29 @@ mod tests {
             "{error:?}"
         );
         assert!(error.is_purge_followup_pending(), "{error:?}");
+        assert_eq!(error.purge_cleanup_until_ms(), Some(1_704_110_700_000));
         assert_eq!(engram_worker_harness::join_test_thread(server).unwrap(), 1);
+    }
+
+    #[test]
+    fn purge_cleanup_message_renders_deadline_or_bounded_fallback() {
+        assert_eq!(
+            purge_cleanup_message(Some(1_704_110_700_000)),
+            "Cloud cleanup from the purge can finish after 12:05 UTC on 1 Jan; try re-enabling backup after that. Final cleanup can start then, and a retry soon after usually works."
+        );
+        assert_eq!(
+            purge_cleanup_message(Some(1_704_110_700_001)),
+            "Cloud cleanup from the purge can finish after 12:06 UTC on 1 Jan; try re-enabling backup after that. Final cleanup can start then, and a retry soon after usually works."
+        );
+        let fallback = "Cloud cleanup from the purge finishes within about 48 hours; re-enabling backup works after that.";
+        assert_eq!(purge_cleanup_message(None), fallback);
+        assert_eq!(purge_cleanup_message(Some(u64::MAX)), fallback);
+        let old_worker = CloudError::Rejected(409, r#"{"code":"purge_followup_pending"}"#.into());
+        assert!(old_worker.is_purge_followup_pending());
+        assert_eq!(
+            purge_cleanup_message(old_worker.purge_cleanup_until_ms()),
+            fallback
+        );
     }
 
     #[test]

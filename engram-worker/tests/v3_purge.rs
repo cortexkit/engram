@@ -750,8 +750,22 @@ fn g1b_purge_fences_new_ownership_until_final_sweep() {
     let h = harness();
     let mut a = Account::new(&h, 0xc1);
     a.publish(20);
+    let deadline = a.query("SELECT MAX(expires_at) AS expiry FROM v3_claim_batches")[0]["expiry"]
+        .as_u64()
+        .unwrap()
+        + 180_000;
     a.sign_purge();
     a.wipe();
+    let checkpoint = a.followup_at(deadline - 1);
+    assert_eq!(checkpoint["cleanupUntilMs"], deadline);
+    let completed = expect(&a.delete(), 200);
+    assert_eq!(completed["complete"], true);
+    assert_eq!(completed["cleanupUntilMs"], checkpoint["cleanupUntilMs"]);
+    let head = a.head;
+    let refused = expect(&a.genesis(), 409);
+    a.head = head;
+    assert_eq!(refused["code"], "purge_followup_pending");
+    assert_eq!(refused["cleanupUntilMs"], checkpoint["cleanupUntilMs"]);
     a.ownership_fenced();
     a.finish();
     expect(&a.genesis(), 200);

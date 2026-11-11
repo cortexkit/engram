@@ -691,7 +691,9 @@ impl EngramAccountDo {
             if let Err(rows_sql::RowsError::Conflict(code)) =
                 purge_lifecycle::refuse_ownership(pending)
             {
-                return crate::typed_error(409, &code);
+                return self
+                    .attach_purge_cleanup_deadline(crate::typed_error(409, &code)?)
+                    .await;
             }
         }
         let purge_request = req.method() == Method::Delete && req.path().ends_with("/purge");
@@ -911,7 +913,8 @@ impl EngramAccountDo {
                 self.rearm_request_alarm(&rows, incarnation).await?;
             }
         }
-        let response = attach_publish_timing(response?, &counters, request_now)?;
+        let response = self.attach_purge_cleanup_deadline(response?).await?;
+        let response = attach_publish_timing(response, &counters, request_now)?;
         self.attach_test_counters(response, &counters)
     }
 
@@ -1185,6 +1188,7 @@ impl EngramAccountDo {
                     return Response::from_json(&serde_json::json!({"ran":false,"pending":false}));
                 };
                 let ran = rows.request_time() >= followup.deadline;
+                let cleanup_until_ms = followup.deadline;
                 if ran {
                     if body["capture"].as_bool() == Some(true) {
                         self.test_followup_capture_pause.wait().await?;
@@ -1195,7 +1199,9 @@ impl EngramAccountDo {
                     .get::<purge_lifecycle::Followup>("purge_followup")
                     .await?
                     .is_some();
-                Response::from_json(&serde_json::json!({"ran":ran,"pending":pending}))
+                Response::from_json(
+                    &serde_json::json!({"ran":ran,"pending":pending,"cleanupUntilMs":cleanup_until_ms}),
+                )
             }
             Some("atomicity_probe") => {
                 // This branch is reached only after the test-binding gate in fetch_inner.
