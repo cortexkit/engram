@@ -1134,6 +1134,25 @@ pub struct CloudTailUploader {
 }
 
 impl TailUploader for CloudTailUploader {
+    fn consumes_pending_claim(&self, error: &UploadError) -> bool {
+        if error.consumes_pending_claim() {
+            return true;
+        }
+        let UploadError::Rejected(body) = error else {
+            return false;
+        };
+        let value = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+        matches!(
+            value["code"].as_str(),
+            Some(
+                "delete_pending_reuse"
+                    | "retired_id"
+                    | "object_id_bound_differently"
+                    | "claim_seq_conflict"
+            )
+        ) && self.target.session_is_v3(self.account_id).ok() == Some(false)
+    }
+
     fn receipt(&self, object: [u8; 16]) -> Option<engram_core::cloud::v3::session::Uploaded> {
         self.target
             .session_runtime(self.account_id)

@@ -53,6 +53,15 @@ pub(crate) fn runtime(
         .clone()
 }
 
+#[cfg(test)]
+pub(crate) fn legacy_fixture(target: &CloudTarget, account: [u8; 16], device: [u8; 16]) {
+    // Offline v2 doubles already know their protocol and have no account-state route.
+    let runtime = runtime(target, account, device);
+    let mut lease = runtime.lock().unwrap();
+    lease.v3 = Some(false);
+    lease.publish();
+}
+
 pub(crate) fn admits(account: [u8; 16], device: [u8; 16], session: [u8; 16]) -> bool {
     ADMISSION
         .get_or_init(Default::default)
@@ -63,6 +72,17 @@ pub(crate) fn admits(account: [u8; 16], device: [u8; 16], session: [u8; 16]) -> 
         .any(|(_, a)| {
             a.legacy
                 || (a.expires.is_some_and(|at| Instant::now() < at) && a.bound.contains(&session))
+        })
+}
+
+pub(crate) fn is_legacy(account: [u8; 16], device: [u8; 16]) -> bool {
+    ADMISSION
+        .get_or_init(Default::default)
+        .lock()
+        .expect("admission cache")
+        .iter()
+        .any(|((_, a, d, i), admission)| {
+            *a == account && *d == device && *i == instance_id() && admission.legacy
         })
 }
 

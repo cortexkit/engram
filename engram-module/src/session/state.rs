@@ -338,6 +338,7 @@ pub fn visit_records(
 #[derive(Debug)]
 pub enum FoldError {
     Invalid(String),
+    LegacyClaimConflict { watermark: u64 },
 }
 impl From<String> for FoldError {
     fn from(error: String) -> Self {
@@ -351,6 +352,15 @@ impl From<&str> for FoldError {
 }
 impl From<crate::cloud::CloudError> for FoldError {
     fn from(error: crate::cloud::CloudError) -> Self {
+        if let crate::cloud::CloudError::Rejected(409, body) = &error {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+                if value["code"] == "claim_seq_conflict" {
+                    if let Some(watermark) = value["watermark"].as_u64() {
+                        return Self::LegacyClaimConflict { watermark };
+                    }
+                }
+            }
+        }
         Self::from(super::lease_driver::upload_cloud_error(error))
     }
 }
