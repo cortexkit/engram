@@ -10,6 +10,8 @@ const SESSION: [u8; 16] = [0xa1; 16];
 
 struct RetentionDevice<'a> {
     worker: &'a WorkerHarness,
+    session_url: String,
+    _session_proxy: Option<RecordingProxy>,
     daemon: support::TestDaemon,
     _module: subc_daemon::SupervisedModule,
     operator: tokio::net::TcpStream,
@@ -26,13 +28,18 @@ struct RetentionDevice<'a> {
 
 impl<'a> RetentionDevice<'a> {
     async fn enroll(worker: &'a WorkerHarness, jwt: &str) -> Self {
-        Self::enroll_at(worker, &worker.base_url(), jwt).await
+        let proxy =
+            tokio::task::block_in_place(|| RecordingProxy::start(worker.base_url()).unwrap());
+        let mut device = Self::enroll_at(worker, &proxy.url(), jwt).await;
+        device._session_proxy = Some(proxy);
+        device
     }
 
     async fn enroll_at(worker: &'a WorkerHarness, url: &str, jwt: &str) -> Self {
         let (daemon, module, mut operator, operator_route, handle) =
             open_supervised_engram_for_door().await;
-        let (recovery_code, keys) = enroll_and_publish_for_recovery(
+        let (recovery_code, keys) = enroll_and_publish_for_old_plan_sessions(
+            worker,
             &mut operator,
             operator_route,
             &daemon.temp_dir,
@@ -46,6 +53,8 @@ impl<'a> RetentionDevice<'a> {
             open_door_participant(&daemon, &handle, "entorhinal").await;
         Self {
             worker,
+            session_url: url.into(),
+            _session_proxy: None,
             daemon,
             _module: module,
             operator,
@@ -80,6 +89,8 @@ impl<'a> RetentionDevice<'a> {
         let keys = read_keystore(&daemon.temp_dir);
         Self {
             worker,
+            session_url: worker.base_url(),
+            _session_proxy: None,
             daemon,
             _module: module,
             operator,
@@ -344,7 +355,7 @@ impl<'a> RetentionDevice<'a> {
         }
     }
 
-    async fn fold(&mut self, worker: &WorkerHarness, jwt: &str) {
+    async fn fold(&mut self, _worker: &WorkerHarness, jwt: &str) {
         // Empty operator admissions drive the production barrier-count trigger
         // without adding records or changing the participant's stream end.
         for barrier in 0..64 {
@@ -353,7 +364,7 @@ impl<'a> RetentionDevice<'a> {
                 self.operator_route,
                 200 + barrier,
                 "session.admit",
-                json!({"sessionRef":hex(&SESSION),"workerUrl":worker.base_url(),"accountJwt":jwt}),
+                json!({"sessionRef":hex(&SESSION),"workerUrl":self.session_url,"accountJwt":jwt}),
             )
             .await;
             assert!(

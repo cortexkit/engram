@@ -1099,6 +1099,16 @@ fn v3_object_exists(
     v3_test_hook(client,account,json!({"operation":"sweep_fixture","data":{"action":"head","key":format!("{}/{id}",hex(&account))}}))["exists"].as_bool().unwrap()
 }
 
+fn use_old_plan_sessions(worker: &WorkerHarness, keys: &Value) {
+    let account = bytes(keys, "account_id");
+    let client = worker.client_for_account(account).unwrap();
+    v3_test_hook(
+        &client,
+        account,
+        json!({"operation":"sweep_fixture","data":{"action":"sql","sql":"UPDATE v2_registers SET v3_ready=0 WHERE id=1"}}),
+    );
+}
+
 /// Drive real retention and whole sweep epochs across both quarantine and
 /// candidate grace periods. No row seeding or manual object deletion is used:
 /// disappearance in R2 is the control that proves reclamation actually ran.
@@ -3385,6 +3395,32 @@ async fn enroll_and_publish_for_recovery(
     )
     .unwrap();
     (recovery_code, keystore)
+}
+
+async fn enroll_and_publish_for_old_plan_sessions(
+    worker: &WorkerHarness,
+    consumer: &mut tokio::net::TcpStream,
+    route: (u16, u32),
+    temp_dir: &std::path::Path,
+    session_url: &str,
+    account_jwt: &str,
+) -> (String, Value) {
+    // The plan cache only upgrades. Bootstrap the new-plan backup directly,
+    // then use a fresh proxy endpoint for old-plan sessions; production never
+    // switches back to old-plan after a new-plan backup.
+    assert_ne!(session_url, worker.base_url());
+    let enrolled =
+        enroll_and_publish_for_recovery(consumer, route, temp_dir, &worker.base_url(), account_jwt)
+            .await;
+    tokio::task::block_in_place(|| use_old_plan_sessions(worker, &enrolled.1));
+    // Discover the old protocol with an unacquired probe, not a writer lease:
+    // first-copy fixtures must still stage their entire WAL before acquisition.
+    let mut probe =
+        json!({"sessionRef":hex(&[0xff;16]),"workerUrl":session_url,"accountJwt":account_jwt});
+    rpc(consumer, route, 13, "session.register", probe.clone()).await;
+    probe["includeCloudArchives"] = true.into();
+    rpc(consumer, route, 14, "session.status", probe).await;
+    enrolled
 }
 
 /// The Worker's chain, read with the account JWT, decoded and verified.
@@ -5844,7 +5880,7 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
     runtime.block_on(async {
         let (a, _a_module, mut a_stream, a_route, a_log) = open_engram_route_with_storage_logged().await;
         a_log.keep_lease_timeline(worker.diagnostic_log("module-a-lease.log").unwrap());
-        let (code, a_keys) = enroll_and_publish_for_recovery(&mut a_stream, a_route, &a.temp_dir, &url, &jwt).await;
+        let (code, a_keys) = enroll_and_publish_for_old_plan_sessions(&worker, &mut a_stream, a_route, &a.temp_dir, &url, &jwt).await;
         let config_dir = a.temp_dir.join("config/cortexkit");
         std::fs::create_dir_all(&config_dir).unwrap();
         let jwt_path = config_dir.join("account.jwt");
@@ -6411,7 +6447,7 @@ fn session_first_copy_backlogs(sizes: &[usize]) {
     let url = proxy.url();
     tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
         let (daemon, _module, mut stream, route, _log) = open_engram_route_with_storage_logged().await;
-        let (_, keys) = enroll_and_publish_for_recovery(&mut stream, route, &daemon.temp_dir, &url, &jwt).await;
+        let (_, keys) = enroll_and_publish_for_old_plan_sessions(&worker, &mut stream, route, &daemon.temp_dir, &url, &jwt).await;
         for (case, &size) in sizes.iter().enumerate() {
             let id = [0xA0 + case as u8; 16];
             let params = json!({"sessionRef": hex(&id), "workerUrl": url, "accountJwt": jwt});
@@ -6446,6 +6482,9 @@ fn session_first_copy_backlogs(sizes: &[usize]) {
             let claims: Vec<engram_core::cloud::rows::SessionClaimWire> = requests.iter().filter_map(|request| request.json_body.as_ref())
                 .filter(|body| body["operation"] == "session_claim_batch")
                 .flat_map(|body| body["claims"].as_array().unwrap()).map(|claim| serde_json::from_value(claim.clone()).unwrap()).collect();
+            assert!(requests.iter().any(|request| request.json_body.as_ref().is_some_and(|body| body["operation"] == "session_claim_batch"))
+                && !requests.iter().any(|request| request.json_body.as_ref().and_then(|body| body["operation"].as_str()).is_some_and(|op| op.starts_with("v3."))),
+                "the session phase must use v2 claims, never v3 lease or session operations");
             let tails = claims.iter().filter(|claim| is_session_tail_claim(claim)).count();
             let slabs = claims.iter().filter(|claim| claim.object_type == engram_core::envelope::ObjectType::Slab as u8 && claim.session_provenance.first_seq > 0).count();
             if size >= 4 * 1024 * 1024 {
@@ -6520,7 +6559,7 @@ fn session_full_wal_fold_transfer(baseline_mib: &[u64]) {
         .unwrap();
     runtime.block_on(async {
         let (a, _module, mut stream, route, _log) = open_engram_route_with_storage_logged().await;
-        let (_code, keys) = enroll_and_publish_for_recovery(&mut stream, route, &a.temp_dir, &url, &jwt).await;
+        let (_code, keys) = enroll_and_publish_for_old_plan_sessions(&worker, &mut stream, route, &a.temp_dir, &url, &jwt).await;
         // The independent renewal timer reads the persisted cloud target, just
         // as a long-lived shipped module does, while the fixture admits its WAL.
         let config_dir = a.temp_dir.join("config/cortexkit");
@@ -6978,7 +7017,7 @@ fn session_door_two_principals_replay_and_cache_from_real_worker() {
     let url = proxy.url();
     tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
         let (a,a_module,mut operator,a_route,a_handle) = open_supervised_engram_for_door().await;
-        let (code,a_keys) = enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
+        let (code,a_keys) = enroll_and_publish_for_old_plan_sessions(&worker,&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
         configure_door_cloud(&a,&url,&jwt);
         let (mc,mut mc_stream,mc_route) = open_door_participant(&a,&a_handle,"mc").await;
         let (broca,mut broca_stream,broca_route) = open_door_participant(&a,&a_handle,"broca").await;
@@ -7099,7 +7138,7 @@ fn session_door_holder_reads_back_after_fold_prunes_its_wal_from_real_worker() {
     let url = proxy.url();
     tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
         let (a,a_module,mut operator,a_route,a_handle) = open_supervised_engram_for_door().await;
-        enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
+        enroll_and_publish_for_old_plan_sessions(&worker,&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
         configure_door_cloud(&a,&url,&jwt);
         let (mc,mut mc_stream,mc_route) = open_door_participant(&a,&a_handle,"mc").await;
         let (ent,mut cut_stream,cut_route) = open_door_participant(&a,&a_handle,"entorhinal").await;
@@ -7258,7 +7297,7 @@ fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
     let url = proxy.url();
     tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
         let (a,a_module,mut operator,a_route,a_handle)=open_supervised_engram_for_door().await;
-        let (code,a_keys)=enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
+        let (code,a_keys)=enroll_and_publish_for_old_plan_sessions(&worker,&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
         configure_door_cloud(&a,&url,&jwt);
         let (a_mc,mut a_stream,a_stream_route)=open_door_participant(&a,&a_handle,"mc").await;
         let (a_ent,mut a_cut,a_cut_route)=open_door_participant(&a,&a_handle,"entorhinal").await;
@@ -7681,9 +7720,15 @@ fn cut_abort_delayed_put_and_lost_receipts_restart_real_worker() {
         .block_on(async {
             let (a, a_module, mut operator, a_route, a_handle) =
                 open_supervised_engram_for_door().await;
-            let (code, _) =
-                enroll_and_publish_for_recovery(&mut operator, a_route, &a.temp_dir, &url, &jwt)
-                    .await;
+            let (code, _) = enroll_and_publish_for_old_plan_sessions(
+                &worker,
+                &mut operator,
+                a_route,
+                &a.temp_dir,
+                &url,
+                &jwt,
+            )
+            .await;
             configure_door_cloud(&a, &url, &jwt);
             let (a_mc, _, _) = open_door_participant(&a, &a_handle, "mc").await;
             let (a_ent, mut a_cut, mut a_cut_route) =
@@ -9393,7 +9438,7 @@ fn cut_reads_use_published_bytes_after_two_device_divergence_real_worker() {
     let url = proxy.url();
     tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
         let (a,a_module,mut operator,a_route,a_handle)=open_supervised_engram_for_door().await;
-        let (code,_)=enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
+        let (code,_)=enroll_and_publish_for_old_plan_sessions(&worker,&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
         configure_door_cloud(&a,&url,&jwt);
         let (a_mc,mut a_stream,a_stream_route)=open_door_participant(&a,&a_handle,"mc").await;
         let (b,b_module,mut b_operator,b_route,b_handle)=open_supervised_engram_for_door().await;
