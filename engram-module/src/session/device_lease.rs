@@ -1,0 +1,538 @@
+//! Process-local authority for v3 sessions. Nothing in this cache survives a
+//! daemon restart: a durable lease row alone never authorizes a local append.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+use crate::cloud::{CloudError, CloudTarget};
+use engram_core::cloud::v3::{
+    lease_wire::DeviceLeaseReply,
+    session::{Container, Head, Hex, SessionReply, SessionRequest},
+};
+
+type Key = (String, [u8; 16], [u8; 16], [u8; 16]);
+type Registry = HashMap<Key, Arc<Mutex<DeviceLease>>>;
+static LEASES: OnceLock<Mutex<Registry>> = OnceLock::new();
+static INSTANCE: OnceLock<[u8; 16]> = OnceLock::new();
+static ADMISSION: OnceLock<Mutex<HashMap<Key, Admission>>> = OnceLock::new();
+
+struct Admission {
+    legacy: bool,
+    expires: Option<Instant>,
+    bound: Vec<[u8; 16]>,
+}
+
+pub(crate) fn instance_id() -> [u8; 16] {
+    *INSTANCE.get_or_init(|| {
+        let mut id = [0; 16];
+        getrandom::getrandom(&mut id).expect("OS CSPRNG");
+        id
+    })
+}
+
+pub(crate) fn runtime(
+    target: &CloudTarget,
+    account: [u8; 16],
+    device: [u8; 16],
+) -> Arc<Mutex<DeviceLease>> {
+    let key = (target.base_url.clone(), account, device, instance_id());
+    LEASES
+        .get_or_init(Default::default)
+        .lock()
+        .expect("device lease registry")
+        .entry(key.clone())
+        .or_insert_with(|| {
+            Arc::new(Mutex::new(DeviceLease {
+                key: Some(key),
+                ..Default::default()
+            }))
+        })
+        .clone()
+}
+
+pub(crate) fn admits(account: [u8; 16], device: [u8; 16], session: [u8; 16]) -> bool {
+    ADMISSION
+        .get_or_init(Default::default)
+        .lock()
+        .expect("admission cache")
+        .iter()
+        .filter(|((_, a, d, i), _)| *a == account && *d == device && *i == instance_id())
+        .any(|(_, a)| {
+            a.legacy
+                || (a.expires.is_some_and(|at| Instant::now() < at) && a.bound.contains(&session))
+        })
+}
+
+pub(crate) fn observe_account(
+    target: &CloudTarget,
+    account: [u8; 16],
+    device: [u8; 16],
+    state: &serde_json::Value,
+) {
+    let runtime = runtime(target, account, device);
+    // Protocol discovery itself reads account state while holding the runtime
+    // lock. It installs that observation on return; other state reads can
+    // invalidate a legacy admission cache immediately after a backup wipe.
+    if let Ok(mut lease) = runtime.try_lock() {
+        if state["v3"].is_object() && lease.v3 != Some(true) {
+            lease.v3 = Some(true);
+            lease.bindings.clear();
+            lease.publish();
+        }
+    };
+}
+
+#[derive(Clone)]
+struct Binding {
+    generation: u64,
+    term: u64,
+    acquire_id: [u8; 16],
+}
+
+#[derive(Default)]
+pub(crate) struct DeviceLease {
+    key: Option<Key>,
+    pub(crate) v3: Option<bool>,
+    term: u64,
+    expires: Option<Instant>,
+    renew_at: Option<Instant>,
+    renewed_at: Option<Instant>,
+    bindings: HashMap<[u8; 16], Binding>,
+    pub(crate) receipts: HashMap<[u8; 16], engram_core::cloud::v3::session::Uploaded>,
+}
+
+fn invalid(message: &str) -> CloudError {
+    CloudError::Http(message.into())
+}
+
+pub(crate) fn busy(unuploaded: u64, written_at: Option<u64>, now: u64) -> bool {
+    unuploaded > 0 || written_at.is_some_and(|at| now.saturating_sub(at) < 30 * 60 * 1000)
+}
+
+impl DeviceLease {
+    pub(crate) fn protocol(
+        &mut self,
+        target: &CloudTarget,
+        account: [u8; 16],
+    ) -> Result<bool, CloudError> {
+        if let Some(v3) = self.v3 {
+            return Ok(v3);
+        }
+        let state = target.get_state(&account)?;
+        let v3 = state.get("v3").is_some_and(serde_json::Value::is_object);
+        self.v3 = Some(v3);
+        self.publish();
+        Ok(v3)
+    }
+
+    fn live(&self) -> bool {
+        self.expires.is_some_and(|at| Instant::now() < at)
+    }
+
+    fn publish(&self) {
+        if let Some(key) = &self.key {
+            ADMISSION
+                .get_or_init(Default::default)
+                .lock()
+                .expect("admission cache")
+                .insert(
+                    key.clone(),
+                    Admission {
+                        legacy: self.v3 == Some(false),
+                        expires: self.expires,
+                        bound: self
+                            .bindings
+                            .iter()
+                            .filter(|(_, b)| b.term == self.term)
+                            .map(|(id, _)| *id)
+                            .collect(),
+                    },
+                );
+        }
+    }
+
+    fn observe(&mut self, reply: DeviceLeaseReply, started: Instant) -> Result<(), CloudError> {
+        if reply.instance_id.0 != instance_id() {
+            return Err(invalid("device lease reply names another instance"));
+        }
+        if self.term != reply.term || !self.live() {
+            self.bindings.clear();
+        }
+        self.term = reply.term;
+        let lifetime = Duration::from_millis(
+            reply
+                .expires_at
+                .saturating_sub(reply.renewed_at)
+                .min(60_000),
+        );
+        self.expires = Some(started + lifetime);
+        self.renew_at = Some(started + lifetime / 3);
+        self.renewed_at = Some(started);
+        self.publish();
+        Ok(())
+    }
+
+    pub(crate) fn acquire(
+        &mut self,
+        target: &CloudTarget,
+        account: [u8; 16],
+    ) -> Result<(), CloudError> {
+        if self.live() {
+            return Ok(());
+        }
+        self.bindings.clear();
+        self.publish();
+        let started = Instant::now();
+        let reply = target.v3_session_request(
+            account,
+            &serde_json::json!({
+                "operation":"v3.device_lease", "instance_id":Hex(instance_id())
+            }),
+        )?;
+        let reply =
+            serde_json::from_value(reply).map_err(|_| invalid("invalid device lease reply"))?;
+        self.observe(reply, started)
+    }
+
+    pub(crate) fn renew(
+        &mut self,
+        target: &CloudTarget,
+        account: [u8; 16],
+    ) -> Result<Duration, CloudError> {
+        if !self.live() {
+            self.bindings.clear();
+            return Err(CloudError::Rejected(
+                409,
+                "{\"code\":\"device_lease_not_active\"}".into(),
+            ));
+        }
+        if self.renew_at.is_none_or(|at| Instant::now() >= at) {
+            let started = Instant::now();
+            let reply = target.v3_session_request(account, &serde_json::json!({
+                "operation":"v3.device_lease_renew", "term":self.term, "instance_id":Hex(instance_id())
+            }))?;
+            self.observe(
+                serde_json::from_value(reply).map_err(|_| invalid("invalid renewal reply"))?,
+                started,
+            )?;
+        }
+        Ok(self
+            .expires
+            .unwrap()
+            .saturating_duration_since(Instant::now()))
+    }
+
+    pub(crate) fn writer(&self) -> Result<(u64, [u8; 16]), CloudError> {
+        if !self.live() {
+            return Err(CloudError::Rejected(
+                409,
+                "{\"code\":\"device_lease_not_active\"}".into(),
+            ));
+        }
+        Ok((self.term, instance_id()))
+    }
+
+    pub(crate) fn next_renewal(&self) -> Duration {
+        self.renew_at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn traffic(&mut self, started: Instant) {
+        if self
+            .renewed_at
+            .is_some_and(|at| started.saturating_duration_since(at) >= Duration::from_secs(20))
+        {
+            self.renewed_at = Some(started);
+            // A mutation can leave an existing lease unchanged during its first
+            // third. Its reply does not carry the renewal timestamp, so only
+            // the remaining two thirds are guaranteed from this request's start.
+            self.expires = Some(started + Duration::from_secs(40));
+        }
+        self.renew_at = Some(started + Duration::from_secs(20));
+        self.publish();
+    }
+
+    pub(crate) fn invalidate(&mut self, session: [u8; 16]) {
+        self.bindings.remove(&session);
+        self.publish();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_for_test(&mut self) {
+        self.expires = Some(Instant::now() - Duration::from_millis(1));
+        self.publish();
+    }
+
+    pub(crate) fn acquire_id(&self, session: [u8; 16]) -> Option<[u8; 16]> {
+        self.bindings.get(&session).map(|b| b.acquire_id)
+    }
+
+    pub(crate) fn bind_generation(&self, session: [u8; 16]) -> Option<u64> {
+        self.bindings.get(&session).map(|b| b.generation)
+    }
+
+    pub(crate) fn bind(
+        &mut self,
+        target: &CloudTarget,
+        account: [u8; 16],
+        session: [u8; 16],
+        acquire_id: [u8; 16],
+        force: bool,
+    ) -> Result<(u64, u64), CloudError> {
+        self.acquire(target, account)?;
+        let (_, container) = read(target, account, session)?;
+        let head = container
+            .as_ref()
+            .map(|c| c.head.clone())
+            .unwrap_or_else(empty_head);
+        let generation = container.as_ref().map_or(0, |c| c.bind_gen);
+        let request = if force {
+            SessionRequest::ContainerTake {
+                session_ref: Hex(session),
+                term: self.term,
+                instance_id: Hex(instance_id()),
+                expected_seq: head.seq,
+                expected_bind_gen: generation,
+                force: true,
+            }
+        } else {
+            SessionRequest::ContainerBind {
+                session_ref: Hex(session),
+                term: self.term,
+                instance_id: Hex(instance_id()),
+                expected_head: head.clone(),
+                expected_bind_gen: generation,
+            }
+        };
+        let started = Instant::now();
+        let response = send(target, account, request);
+        let response = match response {
+            Err(CloudError::Rejected(_, ref body)) if !force && body.contains("taken_over") => {
+                // A non-forced take is admitted only once the previous device's
+                // lease expires. The caller still runs TakeoverVerify afterwards.
+                send(
+                    target,
+                    account,
+                    SessionRequest::ContainerTake {
+                        session_ref: Hex(session),
+                        term: self.term,
+                        instance_id: Hex(instance_id()),
+                        expected_seq: head.seq,
+                        expected_bind_gen: generation,
+                        force: false,
+                    },
+                )?
+            }
+            other => other?,
+        };
+        let generation = match response {
+            SessionReply::ContainerBound { bind_gen, .. }
+            | SessionReply::ContainerTaken { bind_gen, .. } => bind_gen,
+            _ => return Err(invalid("unexpected bind reply")),
+        };
+        self.bindings.insert(
+            session,
+            Binding {
+                generation,
+                term: self.term,
+                acquire_id,
+            },
+        );
+        self.traffic(started);
+        Ok((
+            self.term,
+            self.expires
+                .unwrap()
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64,
+        ))
+    }
+
+    pub(crate) fn release(
+        &mut self,
+        target: &CloudTarget,
+        account: [u8; 16],
+        session: [u8; 16],
+        term: u64,
+        generation: Option<u64>,
+    ) -> Result<(), CloudError> {
+        let binding = self
+            .bindings
+            .get(&session)
+            .cloned()
+            .ok_or_else(|| invalid("container has no current bind"))?;
+        if binding.term != term || generation != Some(binding.generation) {
+            return Err(invalid("release names an older bind"));
+        }
+        let (_, container) = read(target, account, session)?;
+        let seq = container
+            .ok_or_else(|| invalid("container absent"))?
+            .head
+            .seq;
+        // Evict before sending: a lost release reply cannot leave admission open.
+        self.bindings.remove(&session);
+        self.receipts.clear();
+        self.publish();
+        send(
+            target,
+            account,
+            SessionRequest::ContainerRelease {
+                session_ref: Hex(session),
+                term,
+                instance_id: Hex(instance_id()),
+                expected_seq: seq,
+                expected_bind_gen: binding.generation,
+            },
+        )?;
+        Ok(())
+    }
+}
+
+pub(crate) fn empty_head() -> Head {
+    Head {
+        seq: 0,
+        token_object_id: None,
+        token_digest: None,
+        header_hash: None,
+    }
+}
+
+pub(crate) fn send(
+    target: &CloudTarget,
+    account: [u8; 16],
+    request: SessionRequest,
+) -> Result<SessionReply, CloudError> {
+    let mut body = serde_json::to_value(request).map_err(|_| invalid("invalid session request"))?;
+    let op = body.as_object_mut().unwrap().remove("op").unwrap();
+    body["operation"] = format!("v3.{}", op.as_str().unwrap()).into();
+    serde_json::from_value(target.v3_session_request(account, &body)?)
+        .map_err(|_| invalid("invalid session reply"))
+}
+
+pub(crate) fn read(
+    target: &CloudTarget,
+    account: [u8; 16],
+    session: [u8; 16],
+) -> Result<(u64, Option<Container>), CloudError> {
+    match send(
+        target,
+        account,
+        SessionRequest::ContainerRead {
+            session_ref: Hex(session),
+        },
+    )? {
+        SessionReply::ContainerRead {
+            now_do_ms,
+            container,
+        } => Ok((now_do_ms, container)),
+        _ => Err(invalid("unexpected container read reply")),
+    }
+}
+
+pub(crate) fn status(
+    target: &CloudTarget,
+    account: [u8; 16],
+    session: [u8; 16],
+) -> Result<serde_json::Value, CloudError> {
+    let (now, container) = read(target, account, session)?;
+    let Some(c) = container else {
+        return Ok(
+            serde_json::json!({"term":0,"holder":null,"unexpired":false,"expiryDoMs":0,"nowDoMs":now,"tokenSeq":0,"currentBlobB3":null,"headerInterval":[],"cumulativeArchiveIndex":[]}),
+        );
+    };
+    Ok(
+        serde_json::json!({"term":c.holder_term,"holder":c.holder_device,"unexpired":!c.released && c.holder_lease_unexpired,"expiryDoMs":c.holder_lease_expires_at,"nowDoMs":now,"tokenSeq":c.head.seq,"currentBlobB3":c.head.token_digest,"currentObjectId":c.head.token_object_id,"currentHeaderHash":c.head.header_hash,"headerInterval":c.header_interval,"cumulativeArchiveIndex":c.cumulative_archive_index,"lastCasWasFold":c.last_cas_was_fold,"plane":c.plane,"handoffTo":c.handoff_to,"cutId":c.cut_id,"parked":c.parked,"forked":c.forked}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(term: u64) -> DeviceLeaseReply {
+        DeviceLeaseReply {
+            term,
+            instance_id: Hex(instance_id()),
+            previous_instance_id: None,
+            expires_at: 60_000,
+            renewed_at: 0,
+        }
+    }
+
+    #[test]
+    fn f1_busy_means_unuploaded_or_written_within_thirty_minutes() {
+        assert!(!busy(0, None, 2_000_000));
+        assert!(busy(1, None, 2_000_000));
+        assert!(busy(0, Some(200_001), 2_000_000));
+        assert!(!busy(0, Some(200_000), 2_000_000));
+    }
+
+    #[test]
+    fn f1_current_term_bind_is_required_after_start_lapse_and_release() {
+        let target = CloudTarget::new("http://bind-cache-test".into(), String::new(), None);
+        let runtime = runtime(&target, [0xb1; 16], [0xb2; 16]);
+        let mut driver = runtime.lock().unwrap();
+        driver.v3 = Some(true);
+        driver.observe(reply(1), Instant::now()).unwrap();
+        assert!(!admits([0xb1; 16], [0xb2; 16], [0xb3; 16]));
+        driver.bindings.insert(
+            [0xb3; 16],
+            Binding {
+                generation: 1,
+                term: 1,
+                acquire_id: [1; 16],
+            },
+        );
+        driver.publish();
+        // Admission uses a separate snapshot, not the mutex held across renew's
+        // HTTP request, so a network stall cannot block an otherwise local admit.
+        assert!(admits([0xb1; 16], [0xb2; 16], [0xb3; 16]));
+        driver.expires = Some(Instant::now() - Duration::from_millis(1));
+        driver.publish();
+        assert!(!admits([0xb1; 16], [0xb2; 16], [0xb3; 16]));
+        driver.observe(reply(2), Instant::now()).unwrap();
+        assert!(driver.bindings.is_empty());
+        assert!(!admits([0xb1; 16], [0xb2; 16], [0xb3; 16]));
+        driver.bindings.insert(
+            [0xb3; 16],
+            Binding {
+                generation: 3,
+                term: 2,
+                acquire_id: [2; 16],
+            },
+        );
+        driver.publish();
+        driver.invalidate([0xb3; 16]);
+        assert!(!admits([0xb1; 16], [0xb2; 16], [0xb3; 16]));
+    }
+
+    #[test]
+    fn f1_traffic_reply_keeps_only_guaranteed_remaining_lease() {
+        let started = Instant::now();
+        let mut driver = DeviceLease::default();
+        driver.observe(reply(1), started).unwrap();
+        driver.traffic(started + Duration::from_secs(30));
+        assert_eq!(driver.expires, Some(started + Duration::from_secs(70)));
+    }
+
+    #[test]
+    fn f1_renew_after_third_lifetime_without_traffic() {
+        let started = Instant::now();
+        let mut driver = DeviceLease {
+            v3: Some(true),
+            ..Default::default()
+        };
+        driver.observe(reply(1), started).unwrap();
+        assert_eq!(driver.renew_at, Some(started + Duration::from_secs(20)));
+        driver.traffic(started + Duration::from_secs(10));
+        assert_eq!(driver.renew_at, Some(started + Duration::from_secs(30)));
+        assert_eq!(driver.expires, Some(started + Duration::from_secs(60)));
+        driver.traffic(started + Duration::from_secs(30));
+        assert_eq!(driver.expires, Some(started + Duration::from_secs(70)));
+        assert_eq!(driver.renew_at, Some(started + Duration::from_secs(50)));
+    }
+}

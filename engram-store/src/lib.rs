@@ -1295,6 +1295,26 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 57,
+        statements: r#"
+        CREATE TABLE session_upload_receipts_v3 (
+            session_ref BLOB NOT NULL CHECK(length(session_ref)=16),
+            batch_id BLOB NOT NULL CHECK(length(batch_id)=16),
+            object_id BLOB NOT NULL CHECK(length(object_id)=16),
+            receipt BLOB NOT NULL CHECK(length(receipt)=16),
+            PRIMARY KEY(session_ref,batch_id,object_id)
+        ) STRICT;
+        CREATE TABLE session_activity_v3 (
+            session_ref BLOB PRIMARY KEY CHECK(length(session_ref)=16),
+            written_at_ms INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE session_cas_intents_v3 (
+            session_ref BLOB PRIMARY KEY CHECK(length(session_ref)=16),
+            request BLOB NOT NULL
+        ) STRICT;
+        "#,
+    },
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.
@@ -1465,6 +1485,7 @@ fn append_record_conn(
         "INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",
         params![session_ref, seq, bytes],
     )?;
+    record_session_activity_v3(conn, session_ref)?;
     index_session_record(conn, session_ref, seq as u64, &record)?;
     conn.execute("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset", params![session_ref, stream, sql_u64(end)?])?;
     Ok(SessionRecordAppend::Appended {
@@ -1476,6 +1497,31 @@ fn append_record_conn(
 
 fn cut_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn record_session_activity_v3(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64;
+    conn.execute("INSERT INTO session_activity_v3(session_ref,written_at_ms) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET written_at_ms=MAX(written_at_ms,excluded.written_at_ms)", params![session, now])?;
+    Ok(())
+}
+
+fn insert_session_receipt_v3(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    proof: &engram_core::cloud::v3::session::Uploaded,
+) -> rusqlite::Result<()> {
+    let changed = conn.execute("INSERT INTO session_upload_receipts_v3(session_ref,batch_id,object_id,receipt) VALUES(?1,?2,?3,?4) ON CONFLICT(session_ref,batch_id,object_id) DO UPDATE SET receipt=excluded.receipt WHERE receipt=excluded.receipt", params![session, proof.batch_id.0, proof.object_id.0, proof.receipt.0])?;
+    if changed != 1 {
+        return Err(store_conflict("session upload receipt conflict"));
+    }
+    Ok(())
 }
 
 fn cut_load(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result<Option<CutRow>> {
@@ -2481,6 +2527,12 @@ pub struct CompletedTailUploadRow {
     /// Sealed object binding, distinct from the pending claim's WAL binding.
     pub wire_len: u64,
     pub wire_b3: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCasRetryV3 {
+    FreshToken,
+    FreshClaims,
 }
 
 /// Every field sent when re-claiming an object, plus its local sealing keyset.
@@ -4563,6 +4615,7 @@ impl EngramStore {
             if let Some(frame) = &frame {
                 index_session_record(conn, session_ref, seq, frame)?;
             }
+            record_session_activity_v3(conn, session_ref)?;
             Ok(seq)
         })
     }
@@ -6336,9 +6389,21 @@ impl EngramStore {
         &self,
         tail: &CompletedTailUploadRow,
     ) -> Result<(), EngramStoreError> {
+        self.complete_tail_upload_v3(tail, None)
+    }
+
+    pub fn complete_tail_upload_v3(
+        &self,
+        tail: &CompletedTailUploadRow,
+        receipt: Option<&engram_core::cloud::v3::session::Uploaded>,
+    ) -> Result<(), EngramStoreError> {
         let bytes =
             serde_json::to_vec(tail).map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
         self.with_conn_fenced(|conn| {
+            if let Some(receipt) = receipt {
+                if receipt.object_id.0 != tail.claim.object_id { return Err(store_conflict("receipt names a different tail")); }
+                insert_session_receipt_v3(conn, tail.claim.session_ref, receipt)?;
+            }
             let existing: Option<Vec<u8>> = conn.query_row("SELECT binding FROM completed_tail_uploads WHERE session_ref=?1 AND object_id=?2", params![tail.claim.session_ref, tail.claim.object_id], |row| row.get(0)).optional()?;
             if let Some(existing) = existing {
                 return if existing == bytes { Ok(()) } else { Err(store_conflict("completed tail binding conflict")) };
@@ -6353,6 +6418,172 @@ impl EngramStore {
             Ok(())
         })?;
         Ok(())
+    }
+
+    pub fn put_session_upload_receipt_v3(
+        &self,
+        session: [u8; 16],
+        proof: &engram_core::cloud::v3::session::Uploaded,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| insert_session_receipt_v3(conn, session, proof))
+    }
+
+    pub fn session_upload_receipts_v3(
+        &self,
+        session: [u8; 16],
+    ) -> Result<Vec<engram_core::cloud::v3::session::Uploaded>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let mut statement = conn.prepare("SELECT batch_id,object_id,receipt FROM session_upload_receipts_v3 WHERE session_ref=?1 ORDER BY batch_id,object_id")?;
+            let receipts = statement.query_map(params![session], |row| Ok(engram_core::cloud::v3::session::Uploaded {
+                batch_id:engram_core::cloud::v3::session::Hex(fixed_bytes(row.get::<_, Vec<u8>>(0)?, "invalid batch id")?),
+                object_id:engram_core::cloud::v3::session::Hex(fixed_bytes(row.get::<_, Vec<u8>>(1)?, "invalid object id")?),
+                receipt:engram_core::cloud::v3::session::Hex(fixed_bytes(row.get::<_, Vec<u8>>(2)?, "invalid receipt")?),
+            }))?.collect();
+            receipts
+        }).map_err(Into::into)
+    }
+
+    pub fn session_written_at_v3(
+        &self,
+        session: [u8; 16],
+    ) -> Result<Option<u64>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT written_at_ms FROM session_activity_v3 WHERE session_ref=?1",
+                    params![session],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+            })
+            .map(|v| v.map(|n| n as u64))
+            .map_err(Into::into)
+    }
+
+    pub fn clear_session_authority_v3(&self, session: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM session_upload_receipts_v3 WHERE session_ref=?1",
+                params![session],
+            )?;
+            conn.execute(
+                "DELETE FROM session_activity_v3 WHERE session_ref=?1",
+                params![session],
+            )?;
+            conn.execute(
+                "DELETE FROM session_cas_intents_v3 WHERE session_ref=?1",
+                params![session],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn put_session_cas_intent_v3(
+        &self,
+        session: [u8; 16],
+        request: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute("INSERT INTO session_cas_intents_v3(session_ref,request) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET request=excluded.request WHERE request=excluded.request", params![session, request])?;
+            if changed != 1 { return Err(store_conflict("a different session CAS intent is live")); }
+            Ok(())
+        })
+    }
+
+    pub fn session_cas_intent_v3(
+        &self,
+        session: [u8; 16],
+    ) -> Result<Option<Vec<u8>>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT request FROM session_cas_intents_v3 WHERE session_ref=?1",
+                    params![session],
+                    |row| row.get(0),
+                )
+                .optional()
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn clear_session_cas_intent_v3(
+        &self,
+        session: [u8; 16],
+        expected: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM session_cas_intents_v3 WHERE session_ref=?1 AND request=?2",
+                params![session, expected],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Commit the exact cloud-confirmed checkpoint and retire its send intent
+    /// together. A crash can see the pending send or its locally recorded checkpoint,
+    /// never a cleared intent with no record of what the cloud accepted.
+    pub fn complete_session_cas_v3(
+        &self,
+        session: [u8; 16],
+        request: &[u8],
+        token: [u8; 16],
+        seq: u64,
+        roots: &[[u8; 16]],
+        journal: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        let mut roots = roots.to_vec();
+        roots.sort_unstable();
+        roots.dedup();
+        let roots: Vec<u8> = roots.into_iter().flatten().collect();
+        self.with_conn_fenced(|conn| {
+            let current: Option<Vec<u8>> = conn.query_row("SELECT request FROM session_cas_intents_v3 WHERE session_ref=?1", params![session], |row| row.get(0)).optional()?;
+            if current.as_deref().is_some_and(|bytes| bytes != request) { return Err(store_conflict("session CAS intent changed")); }
+            let changed = conn.execute("INSERT INTO session_protected_unions(session_ref,token_object_id,token_seq,roots) VALUES(?1,?2,?3,?4) ON CONFLICT(session_ref) DO UPDATE SET token_object_id=excluded.token_object_id,token_seq=excluded.token_seq,roots=excluded.roots WHERE excluded.token_seq>token_seq OR (excluded.token_seq=token_seq AND excluded.token_object_id=token_object_id AND excluded.roots=roots)", params![session,token,sql_u64(seq)?,roots])?;
+            if changed != 1 { return Err(store_conflict("session protected union changed")); }
+            conn.execute("INSERT INTO writer_fold_state(session_ref,fold_recovery_journal) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET fold_recovery_journal=excluded.fold_recovery_journal", params![session,journal])?;
+            conn.execute("DELETE FROM session_cas_intents_v3 WHERE session_ref=?1 AND request=?2", params![session,request])?;
+            Ok(())
+        })
+    }
+
+    /// Discard only the refused CAS attempt and make its retry durable. Expired
+    /// claims also invalidate unconfirmed uploads, which must be rebuilt from
+    /// the retained WAL rather than named again with an expired receipt.
+    pub fn record_session_cas_refusal_v3(
+        &self,
+        session: [u8; 16],
+        request: &[u8],
+        token: [u8; 16],
+        action: SessionCasRetryV3,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let current: Option<Vec<u8>> = conn.query_row("SELECT request FROM session_cas_intents_v3 WHERE session_ref=?1", params![session], |row| row.get(0)).optional()?;
+            if current.as_deref() != Some(request) { return Err(store_conflict("CAS refusal no longer names the live intent")); }
+            conn.execute("DELETE FROM session_cas_intents_v3 WHERE session_ref=?1 AND request=?2", params![session,request])?;
+            if action == SessionCasRetryV3::FreshClaims {
+                conn.execute("DELETE FROM session_upload_receipts_v3 WHERE session_ref=?1", params![session])?;
+                let confirmed: i64 = conn.query_row("SELECT uploaded_through FROM writer_upload_watermarks WHERE session_ref=?1", params![session], |row| row.get(0)).optional()?.unwrap_or(0);
+                let tails = {
+                    let mut statement = conn.prepare("SELECT binding FROM completed_tail_uploads WHERE session_ref=?1")?;
+                    let tails = statement.query_map(params![session], |row| {
+                        let bytes: Vec<u8> = row.get(0)?;
+                        serde_json::from_slice::<CompletedTailUploadRow>(&bytes).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(e)))
+                    })?.collect::<Result<Vec<_>, _>>()?;
+                    tails
+                };
+                for tail in tails {
+                    if tail.claim.last_seq > confirmed as u64 {
+                        conn.execute("DELETE FROM completed_tail_uploads WHERE session_ref=?1 AND object_id=?2", params![session,tail.claim.object_id])?;
+                    }
+                }
+                conn.execute("DELETE FROM pending_tail_claims WHERE session_ref=?1 AND last_seq>?2", params![session,confirmed])?;
+            } else {
+                conn.execute("DELETE FROM session_upload_receipts_v3 WHERE session_ref=?1 AND object_id=?2", params![session,token])?;
+            }
+            conn.execute("INSERT INTO session_writer_schedule VALUES(?1,0,250) ON CONFLICT(session_ref) DO UPDATE SET retry_at_unix_ms=0,debounce_ms=250",params![session])?;
+            Ok(())
+        })
     }
 
     pub fn completed_tail_uploads(
@@ -6735,6 +6966,9 @@ impl EngramStore {
             conn.execute("INSERT INTO cloud_state(id,purged) VALUES(1,1) ON CONFLICT(id) DO UPDATE SET purged=1", [])?;
             conn.execute("DELETE FROM publication_upload_receipts", [])?;
             conn.execute("DELETE FROM publication_sources", [])?;
+            conn.execute("DELETE FROM session_upload_receipts_v3", [])?;
+            conn.execute("DELETE FROM session_activity_v3", [])?;
+            conn.execute("DELETE FROM session_cas_intents_v3", [])?;
             Ok(())
         })?;
         Ok(())
@@ -6885,6 +7119,9 @@ impl EngramStore {
             for table in CUT_COORDINATION_TABLES {
                 conn.execute(&format!("DELETE FROM {table}"), [])?;
             }
+            conn.execute("DELETE FROM session_upload_receipts_v3", [])?;
+            conn.execute("DELETE FROM session_activity_v3", [])?;
+            conn.execute("DELETE FROM session_cas_intents_v3", [])?;
             Ok(())
         })?;
         Ok(())
@@ -11748,6 +11985,182 @@ mod tests {
                     "{cleanup}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn f1_receipt_completion_is_atomic_and_survives_restart() {
+        use engram_core::cloud::v3::session::{Hex, Uploaded};
+        let (dir, s) = store();
+        let tail = sample_completed_tail([0xc1; 16]);
+        let proof = Uploaded {
+            object_id: Hex(tail.claim.object_id),
+            batch_id: Hex([2; 16]),
+            receipt: Hex([3; 16]),
+        };
+        s.put_pending_tail_claim(&tail.claim).unwrap();
+        s.inner.with_conn(|c| c.execute_batch("CREATE TRIGGER fail_completed BEFORE INSERT ON completed_tail_uploads BEGIN SELECT RAISE(ABORT,'test rollback'); END;")).unwrap();
+        assert!(s.complete_tail_upload_v3(&tail, Some(&proof)).is_err());
+        assert!(s
+            .session_upload_receipts_v3(tail.claim.session_ref)
+            .unwrap()
+            .is_empty());
+        assert!(s
+            .pending_tail_claim(tail.claim.session_ref)
+            .unwrap()
+            .is_some());
+        s.inner
+            .with_conn(|c| c.execute_batch("DROP TRIGGER fail_completed"))
+            .unwrap();
+        s.complete_tail_upload_v3(&tail, Some(&proof)).unwrap();
+        s.put_session_cas_intent_v3(tail.claim.session_ref, b"signed request only")
+            .unwrap();
+        s.append_session_wal(tail.claim.session_ref, b"local")
+            .unwrap();
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert_eq!(
+            s.session_upload_receipts_v3(tail.claim.session_ref)
+                .unwrap(),
+            vec![proof]
+        );
+        assert_eq!(
+            s.completed_tail_uploads(tail.claim.session_ref).unwrap(),
+            vec![tail.clone()]
+        );
+        assert!(s
+            .session_cas_intent_v3(tail.claim.session_ref)
+            .unwrap()
+            .is_some());
+        assert!(s
+            .session_written_at_v3(tail.claim.session_ref)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn f1_cas_intent_and_confirmation_commit_together() {
+        let (_dir, s) = store();
+        let session = [0xc2; 16];
+        s.put_session_cas_intent_v3(session, b"request").unwrap();
+        assert!(s.put_session_cas_intent_v3(session, b"different").is_err());
+        assert!(s
+            .complete_session_cas_v3(session, b"different", [3; 16], 1, &[[4; 16]], b"coverage")
+            .is_err());
+        assert!(s.session_protected_union(session).unwrap().is_none());
+        assert!(s.session_cas_intent_v3(session).unwrap().is_some());
+        s.complete_session_cas_v3(session, b"request", [3; 16], 1, &[[4; 16]], b"coverage")
+            .unwrap();
+        assert!(s.session_cas_intent_v3(session).unwrap().is_none());
+        assert_eq!(
+            s.session_protected_union(session)
+                .unwrap()
+                .unwrap()
+                .token_object_id,
+            [3; 16]
+        );
+        assert_eq!(
+            s.writer_fold_recovery_journal(session).unwrap(),
+            Some(b"coverage".to_vec())
+        );
+    }
+
+    #[test]
+    fn f1_cas_refusal_records_retry_and_invalidates_receipts_atomically() {
+        use engram_core::cloud::v3::session::{Hex, Uploaded};
+        for action in [
+            SessionCasRetryV3::FreshToken,
+            SessionCasRetryV3::FreshClaims,
+        ] {
+            let (_dir, s) = store();
+            let session = [0xc7; 16];
+            let token = [0xc8; 16];
+            let tail = sample_completed_tail(session);
+            let proof = Uploaded {
+                object_id: Hex(tail.claim.object_id),
+                batch_id: Hex([2; 16]),
+                receipt: Hex([3; 16]),
+            };
+            s.put_pending_tail_claim(&tail.claim).unwrap();
+            s.complete_tail_upload_v3(&tail, Some(&proof)).unwrap();
+            s.put_session_upload_receipt_v3(
+                session,
+                &Uploaded {
+                    object_id: Hex(token),
+                    ..proof.clone()
+                },
+            )
+            .unwrap();
+            s.append_session_wal(session, b"retained").unwrap();
+            s.put_session_cas_intent_v3(session, b"request").unwrap();
+            assert!(s
+                .record_session_cas_refusal_v3(session, b"stale", token, action)
+                .is_err());
+            s.inner.with_conn(|c| c.execute_batch("CREATE TRIGGER fail_retry BEFORE INSERT ON session_writer_schedule BEGIN SELECT RAISE(ABORT,'test rollback'); END;")).unwrap();
+            assert!(s
+                .record_session_cas_refusal_v3(session, b"request", token, action)
+                .is_err());
+            assert_eq!(s.session_upload_receipts_v3(session).unwrap().len(), 2);
+            assert!(s.session_cas_intent_v3(session).unwrap().is_some());
+            assert_eq!(s.completed_tail_uploads(session).unwrap(), vec![tail]);
+            s.inner
+                .with_conn(|c| c.execute_batch("DROP TRIGGER fail_retry"))
+                .unwrap();
+            s.record_session_cas_refusal_v3(session, b"request", token, action)
+                .unwrap();
+            assert!(s.session_cas_intent_v3(session).unwrap().is_none());
+            assert_eq!(s.writer_schedule(session).unwrap(), Some((0, 250)));
+            if action == SessionCasRetryV3::FreshClaims {
+                assert!(s.session_upload_receipts_v3(session).unwrap().is_empty());
+                assert!(s.completed_tail_uploads(session).unwrap().is_empty());
+            } else {
+                assert_eq!(s.session_upload_receipts_v3(session).unwrap(), vec![proof]);
+            }
+            assert_eq!(s.session_wal_watermark(session).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn f1_session_authority_is_cleared_on_unenroll_purge_and_scoped_clear() {
+        use engram_core::cloud::v3::session::{Hex, Uploaded};
+        for cleanup in ["unenroll", "mark_purged", "purge", "scoped_clear"] {
+            let (_dir, s) = store();
+            let session = [0xc3; 16];
+            s.put_session_upload_receipt_v3(
+                session,
+                &Uploaded {
+                    object_id: Hex([1; 16]),
+                    batch_id: Hex([2; 16]),
+                    receipt: Hex([3; 16]),
+                },
+            )
+            .unwrap();
+            s.put_session_cas_intent_v3(session, b"request").unwrap();
+            s.append_session_wal(session, b"local").unwrap();
+            match cleanup {
+                "unenroll" => s.clear_for_unenroll().unwrap(),
+                "mark_purged" => s.mark_cloud_purged().unwrap(),
+                "purge" => {
+                    s.put_pending_purge(PendingPurge {
+                        account_id: [4; 16],
+                    })
+                    .unwrap();
+                    s.complete_pending_purge([4; 16]).unwrap();
+                }
+                _ => s.clear_session_authority_v3(session).unwrap(),
+            }
+            assert!(
+                s.session_upload_receipts_v3(session).unwrap().is_empty(),
+                "{cleanup}"
+            );
+            assert!(
+                s.session_cas_intent_v3(session).unwrap().is_none(),
+                "{cleanup}"
+            );
+            assert!(
+                s.session_written_at_v3(session).unwrap().is_none(),
+                "{cleanup}"
+            );
         }
     }
 

@@ -21,6 +21,9 @@ use subc_protocol::FrameType;
 #[path = "session_retention.rs"]
 mod session_retention;
 
+#[path = "session_v3_f1.rs"]
+mod session_v3_f1;
+
 /// Every test here runs a real Worker, a real engram module and an in-process
 /// subc daemon, and drives uploads through them. Run in parallel on one
 /// machine they contend badly enough that a later Worker misses its 240 s

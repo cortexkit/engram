@@ -9,6 +9,10 @@ pub(crate) enum Outcome {
     RetrySetup,
     Refused,
     Renewed(Duration),
+    Scheduled {
+        remaining: Duration,
+        after: Duration,
+    },
 }
 
 pub(crate) async fn run<F>(tick: F)
@@ -49,6 +53,11 @@ where
         tick = returned_tick;
         let now = Instant::now();
         let delay = match outcome {
+            Outcome::Scheduled { remaining, after } => {
+                margin = Some(now + remaining);
+                backoff = Duration::from_millis(250);
+                after.max(Duration::from_millis(1))
+            }
             Outcome::Renewed(remaining) => {
                 margin = Some(now + remaining);
                 backoff = Duration::from_millis(250);

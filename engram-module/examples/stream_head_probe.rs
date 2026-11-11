@@ -15,6 +15,9 @@
 #[path = "../src/cloud.rs"]
 mod cloud;
 #[allow(dead_code)]
+#[path = "../src/session/device_lease.rs"]
+pub(crate) mod device_lease_impl;
+#[allow(dead_code)]
 #[path = "../src/keystore.rs"]
 mod keystore;
 #[allow(dead_code)]
@@ -24,6 +27,7 @@ mod private_data;
 #[path = "../src/session/writer.rs"]
 pub(crate) mod writer_impl;
 mod session {
+    pub(crate) use crate::device_lease_impl as device_lease;
     pub(crate) use crate::writer_impl as writer;
 }
 #[cfg(windows)]
