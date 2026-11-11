@@ -226,7 +226,11 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
                 .enrollment()
                 .ok_or_else(|| refusal("unavailable"))?
                 .device_pseudonym;
-            seal(store, id, &items, author)
+            let reply = seal(store, id, &items, author)?;
+            for session in sessions {
+                crate::request_session_flush(state, session).map_err(storage)?;
+            }
+            Ok(reply)
         }
         "cut.release" => {
             let ks = state.enrollment().ok_or_else(|| refusal("unavailable"))?;

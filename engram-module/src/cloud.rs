@@ -2011,7 +2011,7 @@ impl CloudTarget {
             return Err(CloudError::Rejected(
                 409,
                 serde_json::json!({
-                    "code":"session_v3_index_required", "operation":operation
+                    "code":"invalid_input", "operation":operation
                 })
                 .to_string(),
             ));
@@ -2061,6 +2061,11 @@ impl CloudTarget {
         account: [u8; 16],
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, CloudError> {
+        if body["operation"] == "v3.session_cas" {
+            return self
+                .session_once(account, body)
+                .map_err(AttemptError::into_cloud_error);
+        }
         retrying("v3 session request", || self.session_once(account, body))
     }
 
@@ -3618,6 +3623,17 @@ impl CloudTarget {
         account: [u8; 16],
         upload: &crate::session::writer::TailUpload,
     ) -> Result<(), CloudError> {
+        self.put_v3_session_batch(account, std::slice::from_ref(upload), |_| Ok(()))
+    }
+
+    fn put_v3_session_batch(
+        &self,
+        account: [u8; 16],
+        uploads: &[crate::session::writer::TailUpload],
+        mut accepted: impl FnMut(u64) -> Result<(), CloudError>,
+    ) -> Result<(), CloudError> {
+        let mut uploads: Vec<_> = uploads.iter().collect();
+        uploads.sort_unstable_by_key(|upload| upload.object_id);
         use engram_core::cloud::v3::{
             claim::{ClaimHeader, CLAIM_HEADER},
             session::{Hex, Uploaded},
@@ -3625,23 +3641,44 @@ impl CloudTarget {
         };
         let runtime = self.session_runtime(account)?;
         let (term, instance) = runtime.lock().expect("device lease").writer()?;
-        let metadata = engram_core::envelope::parse_header(&upload.bytes)
-            .map_err(|_| CloudError::Http("invalid session object envelope".into()))?;
-        let claim = engram_core::client_ops::PublishClaim {
-            object_id: upload.object_id,
-            object_type: metadata.object_type as u8,
-            wire_len: upload.bytes.len() as u64,
-            wire_b3: *blake3::hash(&upload.bytes).as_bytes(),
-        };
-        let mut client_key = [0; 16];
-        getrandom::getrandom(&mut client_key).expect("OS CSPRNG");
+        let session = uploads
+            .first()
+            .ok_or_else(|| CloudError::Http("empty session batch".into()))?
+            .session_ref;
+        if uploads.iter().any(|u| u.session_ref != session) {
+            return Err(CloudError::Http("mixed session batch".into()));
+        }
+        let claims = uploads
+            .iter()
+            .map(|upload| {
+                let metadata = engram_core::envelope::parse_header(&upload.bytes)
+                    .map_err(|_| CloudError::Http("invalid session object envelope".into()))?;
+                Ok(engram_core::client_ops::PublishClaim {
+                    object_id: upload.object_id,
+                    object_type: metadata.object_type as u8,
+                    wire_len: upload.bytes.len() as u64,
+                    wire_b3: *blake3::hash(&upload.bytes).as_bytes(),
+                })
+            })
+            .collect::<Result<Vec<_>, CloudError>>()?;
+        // Immutable object identities make a lost claim reply replay the same
+        // batch, including when the durable fold plan is resumed after restart.
+        let mut key = blake3::Hasher::new();
+        key.update(b"engram/session-batch/v3");
+        key.update(&term.to_le_bytes());
+        key.update(&instance);
+        for claim in &claims {
+            key.update(&claim.object_id);
+            key.update(&claim.wire_b3);
+        }
+        let client_key = key.finalize().as_bytes()[..16].try_into().unwrap();
         let body = serde_json::to_value(Envelope {
-            session_ref: Hex(upload.session_ref),
+            session_ref: Hex(session),
             term,
             instance_id: Hex(instance),
             request: Request::ClaimBatch {
                 client_key: Hex(client_key),
-                claims: vec![claim.clone()],
+                claims: claims.clone(),
             },
         })
         .map_err(|e| CloudError::Http(e.to_string()))?;
@@ -3657,52 +3694,55 @@ impl CloudTarget {
         else {
             return Err(CloudError::Http("unexpected claim reply".into()));
         };
-        if receipts.len() != 1 {
+        if receipts.len() != uploads.len() {
             return Err(CloudError::Http("invalid claim receipt count".into()));
         }
-        let header = ClaimHeader {
-            batch_id: batch_id.0,
-            object_type: claim.object_type,
-            wire_len: claim.wire_len,
-            wire_b3: claim.wire_b3,
-            expires_at,
-            mac: receipts[0].0,
-        }
-        .encode();
-        let stored = retrying("v3 session upload", || {
-            let reply = exchange(
-                self.client()
-                    .put(format!("{}/o/{}", self.base_url, hex(&upload.object_id)))
-                    .bearer_auth(self.bearer()?)
-                    .header(CLAIM_HEADER, &header)
-                    .body(upload.bytes.clone()),
-            )?;
-            if reply.status != 200 {
-                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+        accepted(expires_at)?;
+        for ((upload, claim), receipt) in uploads.iter().zip(&claims).zip(&receipts) {
+            let header = ClaimHeader {
+                batch_id: batch_id.0,
+                object_type: claim.object_type,
+                wire_len: claim.wire_len,
+                wire_b3: claim.wire_b3,
+                expires_at,
+                mac: receipt.0,
             }
-            serde_json::from_slice::<engram_core::cloud::v3::publish_wire::Stored>(&reply.body)
-                .map_err(|e| CloudError::Http(e.to_string()).into())
-        })?;
-        if !stored.stored {
-            return Err(CloudError::Http("session object was not stored".into()));
-        }
-        let proof = Uploaded {
-            object_id: Hex(upload.object_id),
-            batch_id,
-            receipt: stored.receipt,
-        };
-        runtime
-            .lock()
-            .expect("device lease")
-            .receipts
-            .insert(upload.object_id, proof);
-        let observed = self
-            .get_object(&upload.object_id)?
-            .ok_or_else(|| CloudError::Http("uploaded session object missing".into()))?;
-        if observed != upload.bytes {
-            return Err(CloudError::Equivocation(
-                "session object changed during PUT".into(),
-            ));
+            .encode();
+            let stored = retrying("v3 session upload", || {
+                let reply = exchange(
+                    self.client()
+                        .put(format!("{}/o/{}", self.base_url, hex(&upload.object_id)))
+                        .bearer_auth(self.bearer()?)
+                        .header(CLAIM_HEADER, &header)
+                        .body(upload.bytes.clone()),
+                )?;
+                if reply.status != 200 {
+                    return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+                }
+                serde_json::from_slice::<engram_core::cloud::v3::publish_wire::Stored>(&reply.body)
+                    .map_err(|e| CloudError::Http(e.to_string()).into())
+            })?;
+            if !stored.stored {
+                return Err(CloudError::Http("session object was not stored".into()));
+            }
+            let proof = Uploaded {
+                object_id: Hex(upload.object_id),
+                batch_id,
+                receipt: stored.receipt,
+            };
+            runtime
+                .lock()
+                .expect("device lease")
+                .receipts
+                .insert(upload.object_id, proof);
+            let observed = self
+                .get_object(&upload.object_id)?
+                .ok_or_else(|| CloudError::Http("uploaded session object missing".into()))?;
+            if observed != upload.bytes {
+                return Err(CloudError::Equivocation(
+                    "session object changed during PUT".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -3734,7 +3774,7 @@ impl CloudTarget {
         if self.session_is_v3(account_id)? {
             return Err(CloudError::Rejected(
                 409,
-                "{\"code\":\"session_v3_index_required\"}".into(),
+                "{\"code\":\"invalid_input\"}".into(),
             ));
         }
         if uploads.is_empty() || uploads.len() > engram_core::cloud::token::MAX_SESSION_CLAIM_BATCH
@@ -3822,6 +3862,9 @@ impl CloudTarget {
         uploads: &[crate::session::writer::TailUpload],
         mut accepted: impl FnMut(u64) -> Result<(), CloudError>,
     ) -> Result<(), CloudError> {
+        if self.session_is_v3(account_id)? {
+            return self.put_v3_session_batch(account_id, uploads, accepted);
+        }
         let mut receipt =
             self.claim_session_fold_receipt(account_id, account_generation, uploads)?;
         accepted(receipt.expires_at)?;
@@ -3876,6 +3919,52 @@ impl CloudTarget {
         index_id: [u8; 16],
         index: &engram_core::commit::SessionIndex,
     ) -> Result<(), CloudError> {
+        if self.session_is_v3(ks.account_id)? {
+            use engram_core::cloud::v3::{
+                idset,
+                session_wire::{IndexKind, Request},
+            };
+            // Finalize has an exact replay rule. Probe it first so recovery
+            // never re-declares an index finalized before a lost reply.
+            if self
+                .session_index_v3(
+                    ks.account_id,
+                    session_ref,
+                    Request::IndexFinalize {
+                        index_id: engram_core::cloud::v3::session::Hex(index_id),
+                    },
+                )
+                .is_ok()
+            {
+                return Ok(());
+            }
+            let runtime = self.session_runtime(ks.account_id)?;
+            let runtime = runtime.lock().expect("device lease");
+            let proof = runtime
+                .receipts
+                .get(&index_id)
+                .cloned()
+                .ok_or_else(|| CloudError::Http("index upload receipt missing".into()))?;
+            drop(runtime);
+            let mut members: Vec<_> = index.entries.iter().map(|e| e.obj.object_id).collect();
+            members.sort_unstable();
+            return self.session_index_v3(
+                ks.account_id,
+                session_ref,
+                Request::IndexDeclare {
+                    index: proof,
+                    kind: match index.level {
+                        engram_core::commit::SessionIndexLevel::Leaf => IndexKind::Leaf,
+                        engram_core::commit::SessionIndexLevel::Super => IndexKind::Super,
+                    },
+                    count: members
+                        .len()
+                        .try_into()
+                        .map_err(|_| CloudError::Http("index too large".into()))?,
+                    digest: engram_core::cloud::v3::session::Hex(idset::content_digest(&members)),
+                },
+            );
+        }
         use ed25519_dalek::Signer;
         use engram_core::cloud::rows::{IndexLevel, IndexRegistration, SignedIndexDeclaration};
         let mut ids: Vec<_> = index
@@ -3921,6 +4010,49 @@ impl CloudTarget {
         index_id: [u8; 16],
         index: &engram_core::commit::SessionIndex,
     ) -> Result<(), CloudError> {
+        if self.session_is_v3(ks.account_id)? {
+            use engram_core::cloud::v3::{idset, session::Hex, session_wire::Request};
+            if self
+                .session_index_v3(
+                    ks.account_id,
+                    session_ref,
+                    Request::IndexFinalize {
+                        index_id: Hex(index_id),
+                    },
+                )
+                .is_ok()
+            {
+                return Ok(());
+            }
+            let mut members: Vec<_> = index.entries.iter().map(|e| e.obj.object_id).collect();
+            members.sort_unstable();
+            for (chunk, members) in members.chunks(idset::IDSET_CHUNK_IDS).enumerate() {
+                let runtime = self.session_runtime(ks.account_id)?;
+                let runtime = runtime.lock().expect("device lease");
+                let receipts = members
+                    .iter()
+                    .filter_map(|id| runtime.receipts.get(id).cloned())
+                    .collect();
+                drop(runtime);
+                self.session_index_v3(
+                    ks.account_id,
+                    session_ref,
+                    Request::IndexChunk {
+                        index_id: Hex(index_id),
+                        chunk: chunk as u32,
+                        members: members.iter().copied().map(Hex).collect(),
+                        receipts,
+                    },
+                )?;
+            }
+            return self.session_index_v3(
+                ks.account_id,
+                session_ref,
+                Request::IndexFinalize {
+                    index_id: Hex(index_id),
+                },
+            );
+        }
         use engram_core::cloud::rows::{IndexChild, IndexChildKind, INDEX_ROWS_PER_CHUNK};
         let children: Vec<_> = index
             .entries
@@ -3954,6 +4086,38 @@ impl CloudTarget {
             "finalize",
             engram_core::cloud::rows::encode_index_finalize(),
         )
+    }
+
+    fn session_index_v3(
+        &self,
+        account: [u8; 16],
+        session: [u8; 16],
+        request: engram_core::cloud::v3::session_wire::Request,
+    ) -> Result<(), CloudError> {
+        use engram_core::cloud::v3::{
+            session::Hex,
+            session_wire::{Envelope, Reply},
+        };
+        let runtime = self.session_runtime(account)?;
+        let (term, instance) = runtime.lock().expect("device lease").writer()?;
+        let body = serde_json::to_value(Envelope {
+            session_ref: Hex(session),
+            term,
+            instance_id: Hex(instance),
+            request,
+        })
+        .map_err(|e| CloudError::Http(e.to_string()))?;
+        let started = std::time::Instant::now();
+        let reply: Reply = serde_json::from_value(self.v3_session_request(account, &body)?)
+            .map_err(|e| CloudError::Http(e.to_string()))?;
+        if !matches!(
+            reply,
+            Reply::IndexDeclared | Reply::IndexChunkStored | Reply::IndexFinalized
+        ) {
+            return Err(CloudError::Http("unexpected index reply".into()));
+        }
+        runtime.lock().expect("device lease").traffic(started);
+        Ok(())
     }
 
     fn post_session_index(

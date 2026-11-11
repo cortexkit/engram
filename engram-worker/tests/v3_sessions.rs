@@ -519,6 +519,85 @@ fn d2_index_receipts_finalize_and_cas_transitive_additions() {
 }
 
 #[test]
+fn f2_lost_index_declare_reply_replays_without_writes_and_folds() {
+    let f = Fixture::new();
+    f.setup();
+    let objects = vec![
+        f.object(1, ObjectType::Slab),
+        f.object(2, ObjectType::PageMap),
+        f.object(3, ObjectType::Token),
+    ];
+    let uploads = f.upload(1, &objects);
+    let claim_replay =
+        ok(f.send(f.claim(1, objects.iter().map(|(claim, _)| claim.clone()).collect())));
+    assert_eq!(
+        claim_replay["expires_at"],
+        json!((f.now + 15 * 60 * 1000).to_string())
+    );
+    let declare = f.request(Request::IndexDeclare {
+        index: uploads[1].clone(),
+        kind: IndexKind::Leaf,
+        count: 1,
+        digest: Hex(idset::content_digest(&[[1; 16]])),
+    });
+    // Ignore the first response, as a client disconnected after admission does.
+    drop(f.send(declare.clone()));
+    let replay = f.send(declare);
+    assert_eq!(replay.row_counters().unwrap().rows_written, 0);
+    ok(replay);
+    ok(f.send(f.request(Request::IndexChunk {
+        index_id: Hex([2; 16]),
+        chunk: 0,
+        members: vec![Hex([1; 16])],
+        receipts: vec![uploads[0].clone()],
+    })));
+    ok(f.send(f.request(Request::IndexFinalize {
+        index_id: Hex([2; 16]),
+    })));
+    let mut cas = f.cas(
+        &uploads[2],
+        objects[2].0.wire_b3,
+        vec![[2; 16]],
+        uploads[..2].to_vec(),
+    );
+    cas["closure_digest"] = json!(hex(&idset::content_digest(&[[1; 16], [2; 16], [3; 16]])));
+    ok(f.send(cas));
+    assert_eq!(f.read()["container"]["head"]["seq"], 1);
+}
+
+#[test]
+fn f2_index_declare_mismatched_or_finalized_replays_are_refused() {
+    let f = Fixture::new();
+    f.setup();
+    let objects = vec![f.object(1, ObjectType::PageMap)];
+    let uploads = f.upload(1, &objects);
+    let declare = f.request(Request::IndexDeclare {
+        index: uploads[0].clone(),
+        kind: IndexKind::Leaf,
+        count: 0,
+        digest: Hex(idset::content_digest(&[])),
+    });
+    ok(f.send(declare.clone()));
+    ok(f.send(declare.clone()));
+    for (field, value) in [
+        ("kind", json!("super")),
+        ("count", json!(1)),
+        ("digest", json!(hex(&[9; 16]))),
+    ] {
+        let mut bad = declare.clone();
+        bad[field] = value;
+        refused(f.send(bad), "invalid_input");
+    }
+    let mut bad = declare.clone();
+    bad["term"] = json!(2);
+    assert_ne!(f.send(bad).status, 200);
+    ok(f.send(f.request(Request::IndexFinalize {
+        index_id: Hex([1; 16]),
+    })));
+    refused(f.send(declare), "invalid_input");
+}
+
+#[test]
 fn d2_index_rejects_unfinalized_super_member_and_wrong_count_digest() {
     let f = Fixture::new();
     f.setup();

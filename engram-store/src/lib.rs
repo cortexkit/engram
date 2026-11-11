@@ -6300,6 +6300,30 @@ impl EngramStore {
         Ok(())
     }
 
+    /// Retire an expired, uncommitted v3 fold and record its delayed replan
+    /// atomically. The caller has read the cloud head and proved non-commitment.
+    /// Retained WAL and fallback input outlive the discarded object bindings.
+    pub fn replan_expired_session_fold_v3(
+        &self,
+        session: [u8; 16],
+        expected: &WriterFoldPlan,
+        journal: &[u8],
+        retry_at: u64,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let pending: Vec<u8> = conn.query_row("SELECT pending_fold FROM writer_fold_state WHERE session_ref=?1", params![session], |r| r.get(0))?;
+            let StoredWriterFold::Plan(plan) = serde_json::from_slice(&pending).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(e)))?;
+            if plan != *expected { return Err(store_conflict("expired fold changed during replan")); }
+            for object in &plan.objects {
+                conn.execute("DELETE FROM session_upload_receipts_v3 WHERE session_ref=?1 AND object_id=?2", params![session, object.object_id])?;
+            }
+            conn.execute("DELETE FROM session_cas_intents_v3 WHERE session_ref=?1", params![session])?;
+            conn.execute("UPDATE writer_fold_state SET pending_fold=NULL,cas_sent=0,fold_recovery_journal=?2 WHERE session_ref=?1", params![session,journal])?;
+            conn.execute("INSERT INTO session_writer_schedule VALUES(?1,?2,250) ON CONFLICT(session_ref) DO UPDATE SET retry_at_unix_ms=excluded.retry_at_unix_ms,debounce_ms=250",params![session,sql_u64(retry_at)?])?;
+            Ok(())
+        })
+    }
+
     /// Prepare a fresh session publication after the cloud refused a token
     /// update outright (nothing committed). The caller has already checked
     /// the cloud's confirmed head and that the refused fold plan is not in
@@ -11552,6 +11576,47 @@ mod tests {
         assert_eq!(s.completed_tail_uploads(session).unwrap(), vec![tail]);
         assert_eq!(s.read_session_wal(session, 3, 4).unwrap(), b"threefour");
         assert_eq!(s.append_session_wal(session, b"five").unwrap(), 5);
+    }
+
+    #[test]
+    fn f2_expired_fold_replan_is_atomic_and_preserves_wal() {
+        use engram_core::cloud::v3::session::{Hex, Uploaded};
+        let (_dir, s) = store();
+        let session = [0x6a; 16];
+        let plan = sample_fold_plan();
+        s.append_session_wal(session, b"retained").unwrap();
+        s.put_writer_fold_plan(session, &plan, &[]).unwrap();
+        s.put_session_cas_intent_v3(session, b"intent").unwrap();
+        let proof = Uploaded {
+            object_id: Hex(plan.objects[0].object_id),
+            batch_id: Hex([2; 16]),
+            receipt: Hex([3; 16]),
+        };
+        s.put_session_upload_receipt_v3(session, &proof).unwrap();
+        s.inner.with_conn(|c| c.execute_batch("CREATE TRIGGER fail_replan BEFORE INSERT ON session_writer_schedule BEGIN SELECT RAISE(ABORT,'rollback'); END;")).unwrap();
+        assert!(s
+            .replan_expired_session_fold_v3(session, &plan, b"replan", 300_000)
+            .is_err());
+        assert_eq!(
+            s.pending_writer_fold_plan(session).unwrap(),
+            Some(plan.clone())
+        );
+        assert!(s.session_cas_intent_v3(session).unwrap().is_some());
+        assert_eq!(s.session_upload_receipts_v3(session).unwrap(), vec![proof]);
+        s.inner
+            .with_conn(|c| c.execute_batch("DROP TRIGGER fail_replan"))
+            .unwrap();
+        s.replan_expired_session_fold_v3(session, &plan, b"replan", 300_000)
+            .unwrap();
+        assert!(s.pending_writer_fold_plan(session).unwrap().is_none());
+        assert!(s.session_cas_intent_v3(session).unwrap().is_none());
+        assert!(s.session_upload_receipts_v3(session).unwrap().is_empty());
+        assert_eq!(
+            s.writer_fold_recovery_journal(session).unwrap(),
+            Some(b"replan".to_vec())
+        );
+        assert_eq!(s.writer_schedule(session).unwrap(), Some((300_000, 250)));
+        assert_eq!(s.read_session_wal(session, 1, 1).unwrap(), b"retained");
     }
 
     #[test]

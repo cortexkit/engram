@@ -560,6 +560,7 @@ fn checkpoint(
         .session_checkpoint_end(session_ref, stream, start)
         .map_err(storage)?
         .unwrap_or(end);
+    crate::request_session_flush(state, session_ref).map_err(storage)?;
     Ok(json!({"start":start,"end":end}))
 }
 
@@ -589,6 +590,7 @@ fn trim(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     let status = store
         .request_session_trim(session_ref, stream, floor, plane)
         .map_err(|e| retention_error(TRIM, e))?;
+    crate::request_session_flush(state, session_ref).map_err(storage)?;
     Ok(json!({
         "requestedFloor": status.requested_floor,
         "committedFloor": status.committed_floor,

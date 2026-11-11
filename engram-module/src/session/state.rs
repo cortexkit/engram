@@ -169,6 +169,55 @@ pub fn read_index(
     read_index_cached(target, ks, reference, level, None)
 }
 
+/// Reconstruct the finalized index graph from authenticated encrypted objects.
+/// The same graph feeds the shared closure function used by the account.
+pub fn v3_indexes(
+    target: &CloudTarget,
+    ks: &Keystore,
+    commit: Option<&engram_core::commit::CommitRef>,
+    session_ref: [u8; 16],
+) -> Result<std::collections::BTreeMap<[u8; 16], engram_core::cloud::v3::closure::Index>, String> {
+    use engram_core::cloud::v3::closure::{Index, IndexKind};
+    let mut out = std::collections::BTreeMap::new();
+    let Some(commit) = commit else { return Ok(out) };
+    let state = read_authenticated_commit(target, ks, commit, None)?;
+    let history = state.history();
+    let mut pending: Vec<_> = history
+        .closed_super_indexes
+        .iter()
+        .chain(history.open_super_index.iter())
+        .cloned()
+        .map(|r| (r, Level::Super))
+        .collect();
+    pending.extend(history.open_leaf.iter().cloned().map(|r| (r, Level::Leaf)));
+    while let Some((reference, level)) = pending.pop() {
+        if out.contains_key(&reference.object_id) {
+            continue;
+        }
+        let index = read_index(target, ks, &reference, level)?;
+        if level == Level::Super {
+            pending.extend(index.entries.iter().map(|e| (e.obj.clone(), Level::Leaf)));
+        }
+        let mut members: Vec<_> = index.entries.iter().map(|e| e.obj.object_id).collect();
+        members.sort_unstable();
+        members.dedup();
+        out.insert(
+            reference.object_id,
+            Index {
+                session_ref,
+                kind: if level == Level::Leaf {
+                    IndexKind::Leaf
+                } else {
+                    IndexKind::Super
+                },
+                finalized: true,
+                members,
+            },
+        );
+    }
+    Ok(out)
+}
+
 fn read_index_cached(
     target: &CloudTarget,
     ks: &Keystore,

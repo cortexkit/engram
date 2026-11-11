@@ -703,6 +703,45 @@ pub fn session_cas(
     ])
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IndexDeclaration {
+    pub session_ref: Id,
+    pub device: Id,
+    pub term: u64,
+    pub instance: Id,
+    pub index: super::session::Uploaded,
+    pub super_index: bool,
+    pub count: u32,
+    pub digest: super::Digest,
+}
+
+/// Only an unfinished, byte-identical declaration by its original writer may
+/// replay. A finalized index must use finalize's own replay rule instead.
+pub fn index_declare_replay(
+    s: &impl Store,
+    saved: Option<&IndexDeclaration>,
+    requested: &IndexDeclaration,
+    w: Writer,
+    now: u64,
+) -> Result<bool> {
+    bound(s, requested.session_ref, w, now)?;
+    if requested.device != w.device || requested.term != w.term || requested.instance != w.instance
+    {
+        return invalid();
+    }
+    let Some(index) = s.index(requested.index.object_id.0)? else {
+        return Ok(false);
+    };
+    if saved != Some(requested)
+        || index.finalized
+        || index.session_ref != requested.session_ref
+        || (index.kind == IndexKind::Super) != requested.super_index
+    {
+        return invalid();
+    }
+    Ok(true)
+}
+
 pub fn index_declare(
     s: &impl Store,
     id: Id,

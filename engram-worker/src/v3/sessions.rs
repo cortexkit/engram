@@ -154,6 +154,8 @@ fn save_headers<B: SqlBackend>(rows: &SqlRows<B>, id: Id, h: &Headers) -> Decisi
 }
 #[derive(Serialize, Deserialize)]
 struct IndexMeta {
+    #[serde(default)]
+    declaration: Option<decide::IndexDeclaration>,
     session_ref: Hex<16>,
     index: Uploaded,
     count: u32,
@@ -449,6 +451,30 @@ fn mutate<B: SqlBackend>(
             digest,
         } => {
             bound(store, owner, writer)?;
+            let declaration = decide::IndexDeclaration {
+                session_ref: owner,
+                device: writer.device,
+                term: writer.term,
+                instance: writer.instance,
+                index: upload.clone(),
+                super_index: kind == wire::IndexKind::Super,
+                count,
+                digest: digest.0,
+            };
+            let saved: Option<IndexMeta> = load(
+                rows,
+                "SELECT payload FROM v3_session_indexes WHERE index_id=?",
+                &[blob(upload.object_id.0)],
+            )?;
+            if decide::index_declare_replay(
+                store,
+                saved.as_ref().and_then(|m| m.declaration.as_ref()),
+                &declaration,
+                writer,
+                now,
+            )? {
+                return Ok(Reply::IndexDeclared);
+            }
             let p = proof(store, owner, &upload)?;
             let index = Index {
                 session_ref: owner,
@@ -469,6 +495,7 @@ fn mutate<B: SqlBackend>(
                 now,
             )?)?;
             let m = IndexMeta {
+                declaration: Some(declaration),
                 session_ref: e.session_ref,
                 index: upload,
                 count,
@@ -938,6 +965,97 @@ mod tests {
             instance: [5; 16],
         }
     }
+    #[test]
+    fn f2_index_declaration_replay_matches_memory_and_sql() {
+        let rows = rows();
+        let sql = SqlStore::new(&rows).unwrap();
+        let mut mem = MemStore::default();
+        mem.leases
+            .insert(DEVICE, sql.lease(DEVICE).unwrap().unwrap());
+        mem.containers
+            .insert(OWNER, sql.container(OWNER).unwrap().unwrap());
+        let declaration = decide::IndexDeclaration {
+            session_ref: OWNER,
+            device: DEVICE,
+            term: 1,
+            instance: writer().instance,
+            index: Uploaded {
+                object_id: Hex(INDEX),
+                batch_id: Hex([6; 16]),
+                receipt: Hex([7; 16]),
+            },
+            super_index: false,
+            count: 2,
+            digest: [8; 16],
+        };
+        assert_eq!(
+            decide::index_declare_replay(&mem, None, &declaration, writer(), 1),
+            Ok(false)
+        );
+        let effect = Effect::Index(
+            INDEX,
+            Index {
+                session_ref: OWNER,
+                kind: IndexKind::Leaf,
+                finalized: false,
+                members: vec![],
+            },
+        );
+        mem.apply(std::slice::from_ref(&effect)).unwrap();
+        sql.apply(&[effect]).unwrap();
+        let mut cases = vec![declaration.clone(); 9];
+        cases[1].session_ref = [10; 16];
+        cases[2].device = [10; 16];
+        cases[3].term += 1;
+        cases[4].instance = [10; 16];
+        cases[5].index.receipt = Hex([10; 16]);
+        cases[6].super_index = true;
+        cases[7].count += 1;
+        cases[8].digest = [10; 16];
+        for (i, request) in cases.iter().enumerate() {
+            let expected =
+                decide::index_declare_replay(&mem, Some(&declaration), request, writer(), 1);
+            assert_eq!(
+                decide::index_declare_replay(&sql, Some(&declaration), request, writer(), 1),
+                expected
+            );
+            if i == 0 {
+                assert_eq!(expected, Ok(true));
+            } else {
+                assert!(expected.is_err(), "case {i}");
+            }
+        }
+        {
+            let finalized = true;
+            let effect = Effect::Index(
+                INDEX,
+                Index {
+                    session_ref: OWNER,
+                    kind: IndexKind::Leaf,
+                    finalized,
+                    members: vec![],
+                },
+            );
+            mem.apply(std::slice::from_ref(&effect)).unwrap();
+            sql.apply(&[effect]).unwrap();
+            assert!(decide::index_declare_replay(
+                &mem,
+                Some(&declaration),
+                &declaration,
+                writer(),
+                1
+            )
+            .is_err());
+            assert!(decide::index_declare_replay(
+                &sql,
+                Some(&declaration),
+                &declaration,
+                writer(),
+                1
+            )
+            .is_err());
+        }
+    }
     fn rows() -> SqlRows<Sqlite> {
         let (backend, _) = crate::session_sql_state::sql_fact_row_tests::sql_rows();
         let counters = RequestCounters::new(Arc::new(InstanceGauge::new("d2-sessions".into())));
@@ -1014,6 +1132,7 @@ mod tests {
         ])
         .unwrap();
         let m = IndexMeta {
+            declaration: None,
             session_ref: Hex(OWNER),
             index: Uploaded {
                 object_id: Hex(id),

@@ -985,6 +985,15 @@ pub fn build_checkpoint_token_v3(
     build_checkpoint_token_with_digest(context, body, holder_key, None, true)
 }
 
+pub fn build_fold_token_v3(
+    context: &TokenBuildContext,
+    body: TokenBody,
+    holder_key: &SigningKey,
+    marker: Option<&FoldMarker>,
+) -> Result<BuiltToken, TokenError> {
+    build_checkpoint_token_with_digest(context, body, holder_key, marker, true)
+}
+
 fn build_checkpoint_token_with_digest(
     context: &TokenBuildContext,
     body: TokenBody,

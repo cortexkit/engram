@@ -370,6 +370,20 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         self.acquire_id = None;
         self.observe_expiry(reply.expiry_do_ms, reply.now_do_ms, wall_now_ms());
         self.persist()?;
+        if self.release_generation.is_some() {
+            // Rebinding a v3 container can keep the device term unchanged.
+            // Its previous idle observation must not release the new bind.
+            let _guard = crate::FOLD_RECOVERY_LANE
+                .lock()
+                .map_err(|e| engram_store::EngramStoreError::InvalidData(e.to_string()))?;
+            let mut journal = crate::read_fold_journal(&self.store, self.session_ref)
+                .map_err(engram_store::EngramStoreError::InvalidData)?;
+            journal.idle_observation = None;
+            journal.idle_release_term = None;
+            journal.cycle_started_unix_ms = None;
+            crate::write_fold_journal(&self.store, self.session_ref, &journal)
+                .map_err(engram_store::EngramStoreError::InvalidData)?;
+        }
         Ok(reply)
     }
 
@@ -1113,6 +1127,7 @@ fn parse_lease_status(status: &serde_json::Value) -> Result<LeaseRead, Transport
 /// ancestry header with the object protection request, then read the exact
 /// cloud token head to classify success even after a lost HTTP response.
 pub struct CloudTokenCasPublisher<'a> {
+    pub keystore: &'a crate::keystore::Keystore,
     pub token_claim_seq: u64,
     pub store: &'a EngramStore,
     pub target: CloudTarget,
@@ -1131,6 +1146,35 @@ pub struct CloudTailUploader {
     pub keyset_id: [u8; 16],
     pub key_epoch: u32,
     pub bmk: [u8; 32],
+}
+
+/// V3 prepares immutable tail bindings durably before claiming the cycle's
+/// complete batch. V2 retains its per-tail upload and cursor recovery policy.
+pub struct CycleTailUploader {
+    pub inner: CloudTailUploader,
+    pub batch: bool,
+}
+
+impl TailUploader for CycleTailUploader {
+    fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError> {
+        if self.batch {
+            Ok(())
+        } else {
+            self.inner.put_tail(upload)
+        }
+    }
+    fn consumes_pending_claim(&self, error: &UploadError) -> bool {
+        self.inner.consumes_pending_claim(error)
+    }
+    fn receipt(&self, object: [u8; 16]) -> Option<engram_core::cloud::v3::session::Uploaded> {
+        self.inner.receipt(object)
+    }
+    fn claim_context(&self) -> (u64, u64) {
+        self.inner.claim_context()
+    }
+    fn wire_metadata(&self, upload: &TailUpload) -> Result<(u64, [u8; 32]), UploadError> {
+        self.inner.wire_metadata(upload)
+    }
 }
 
 impl TailUploader for CloudTailUploader {
@@ -1368,9 +1412,6 @@ impl CloudTokenCasPublisher<'_> {
             idset,
             session::{Header, Hex, SessionReply, SessionRequest, SetUpdate},
         };
-        if request.fold_marker.is_some() || request.ancestry_header.body.folded_commit.is_some() {
-            return Err(UploadError::Rejected("session_v3_index_required".into()));
-        }
         let seq = request.ancestry_header.body.token_seq;
         let object = request.new_blob.object_id;
         let digest = request.new_blob.object_b3();
@@ -1452,10 +1493,29 @@ impl CloudTokenCasPublisher<'_> {
         set.retain(|id| *id != object);
         set.sort_unstable();
         set.dedup();
-        let mut closure = set.clone();
-        closure.push(object);
-        closure.sort_unstable();
-        closure.dedup();
+        drop(runtime);
+        let indexes = super::state::v3_indexes(
+            &self.target,
+            self.keystore,
+            request.ancestry_header.body.folded_commit.as_ref(),
+            self.session_ref,
+        )
+        .map_err(UploadError::Rejected)?;
+        let closure =
+            engram_core::cloud::v3::closure::closure(self.session_ref, &set, object, |id| {
+                indexes.get(id).cloned()
+            })
+            .map_err(|e| UploadError::Rejected(e.to_string()))?;
+        let closure_digest =
+            engram_core::cloud::v3::closure::closure_digest(self.session_ref, &set, object, |id| {
+                indexes.get(id).cloned()
+            })
+            .map_err(|e| UploadError::Rejected(e.to_string()))?;
+        let runtime = self
+            .target
+            .session_runtime(self.account_id)
+            .map_err(upload_cloud_error)?;
+        let runtime = runtime.lock().expect("device lease");
         let token = runtime
             .receipts
             .get(&object)
@@ -1478,9 +1538,12 @@ impl CloudTokenCasPublisher<'_> {
                 seq,
                 token,
                 header: Box::new(Header(request.ancestry_header.clone())),
-                fold_marker: None,
+                fold_marker: request
+                    .fold_marker
+                    .clone()
+                    .map(|marker| Box::new(engram_core::cloud::v3::session::Fold(marker))),
                 new_set_digest: Hex(idset::content_digest(&set)),
-                closure_digest: Hex(idset::content_digest(&closure)),
+                closure_digest: Hex(closure_digest),
                 set: SetUpdate::Full(set.into_iter().map(Hex).collect()),
                 receipts,
             },
