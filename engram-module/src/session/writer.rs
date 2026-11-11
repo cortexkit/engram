@@ -251,6 +251,9 @@ impl From<&PendingTailClaim> for engram_store::PendingTailClaimRow {
 
 pub trait TailUploader {
     fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError>;
+    fn consumes_pending_claim(&self, error: &UploadError) -> bool {
+        error.consumes_pending_claim()
+    }
     fn receipt(&self, _object: [u8; 16]) -> Option<engram_core::cloud::v3::session::Uploaded> {
         None
     }
@@ -856,7 +859,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                         Ok(uploaded)
                     };
                 }
-                Err(error) if error.consumes_pending_claim() => {
+                Err(error) if self.uploader.consumes_pending_claim(&error) => {
                     self.next_claim_seq =
                         self.next_claim_seq.max(claim.claim_seq.saturating_add(1));
                     self.persist_claim_seq(store)

@@ -5925,12 +5925,58 @@ mod tests {
             account_generation: 4,
             device_pseudonym: [5; 16],
         };
+        crate::session::device_lease::legacy_fixture(
+            target,
+            credentials.account_id,
+            credentials.device_pseudonym,
+        );
         *target.mint_creds.lock().unwrap() = Some(credentials.clone());
         *target.token.lock().unwrap() = Some(TokenState {
             token: "worker-token".into(),
             exp_unix: u64::MAX,
             credentials,
         });
+    }
+
+    #[test]
+    fn legacy_claim_consumption_does_not_extend_the_v3_refusal_set() {
+        use crate::session::writer::{TailUploader, UploadError};
+        let target = CloudTarget::new(
+            "http://offline-refusal-fixture".into(),
+            "fixture".into(),
+            None,
+        );
+        with_cached_worker_token(&target);
+        let uploader = crate::session::lease_driver::CloudTailUploader {
+            target: target.clone(),
+            account_id: [2; 16],
+            account_generation: 4,
+            keyset_id: [4; 16],
+            key_epoch: 0,
+            bmk: [5; 32],
+        };
+        let errors = [
+            "retired_id",
+            "delete_pending_reuse",
+            "object_id_bound_differently",
+            "claim_seq_conflict",
+        ]
+        .map(|code| {
+            UploadError::from_status_body(
+                409,
+                &serde_json::json!({"code":code,"watermark":42}).to_string(),
+            )
+        });
+        assert!(errors
+            .iter()
+            .all(|e| matches!(e, UploadError::Rejected(_)) && uploader.consumes_pending_claim(e)));
+        crate::session::device_lease::observe_account(
+            &target,
+            [2; 16],
+            [5; 16],
+            &serde_json::json!({"v3":{}}),
+        );
+        assert!(errors.iter().all(|e| !uploader.consumes_pending_claim(e)));
     }
 
     #[test]
@@ -6986,6 +7032,11 @@ pub(crate) mod fold_test_server {
                 account_generation: 1,
                 device_pseudonym: [3; 16],
             };
+            crate::session::device_lease::legacy_fixture(
+                &target,
+                credentials.account_id,
+                credentials.device_pseudonym,
+            );
             *target.mint_creds.lock().unwrap() = Some(credentials.clone());
             *target.token.lock().unwrap() = Some(TokenState {
                 token: "fixture".into(),
