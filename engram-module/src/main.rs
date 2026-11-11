@@ -16765,19 +16765,9 @@ impl EngramState {
         capture_cost: &mut Option<engram_core::staging::CaptureCost>,
         manifest_upload_limit: u64,
     ) -> Result<serde_json::Value, (String, String)> {
-        let mut repo_budget = repo_budget::RepoBudget::default();
-        loop {
-            repo_budget.changed = false;
-            let result = self.backup_run_attempt(
-                params,
-                capture_cost,
-                manifest_upload_limit,
-                &mut repo_budget,
-            );
-            if !repo_budget.changed {
-                return result;
-            }
-        }
+        repo_budget::run(&mut std::io::stderr(), |repo_budget| {
+            self.backup_run_attempt(params, capture_cost, manifest_upload_limit, repo_budget)
+        })
     }
 
     fn backup_run_attempt(
@@ -17305,7 +17295,15 @@ impl EngramState {
             &std::collections::BTreeMap::new(),
             budget_needs.clone(),
         )
-        .map_err(|error| repo_budget.refusal(&budget_projection, error))?;
+        .map_err(|mut error| {
+            error.used = error.used.saturating_add(piece_reserve);
+            error.limit = closure_limit;
+            repo_budget.refusal(
+                &budget_projection,
+                &std::collections::BTreeMap::new(),
+                error,
+            )
+        })?;
 
         // Staging under the keystore's data dir (module-owned space) begins only
         // after the fleet-wide projection has proved this generation feasible.
@@ -17454,13 +17452,20 @@ impl EngramState {
                                  the whole database"
                             ),
                         ),
-                        engram_core::staging::StageError::GenerationClosureOverCap(refusal) => {
+                        engram_core::staging::StageError::GenerationClosureOverCap(mut refusal) => {
                             let mut projection = budget_projection.clone();
-                            projection.extend(generation_closure_by_entry(journal, &dedup));
+                            let mut captured = generation_closure_by_entry(journal, &dedup);
+                            projection.extend(captured.clone());
                             for consumer in &refusal.top_consumers {
                                 projection.insert(consumer.entry_id.clone(), consumer.objects);
+                                captured.insert(consumer.entry_id.clone(), consumer.objects);
                             }
-                            repo_budget.refusal(&projection, refusal)
+                            // Entry caps subtract the other entries' captures and
+                            // reserves. Restore those charges for a fleet-wide log.
+                            refusal.used = closure_limit
+                                .saturating_add(refusal.used.saturating_sub(refusal.limit));
+                            refusal.limit = closure_limit;
+                            repo_budget.refusal(&projection, &captured, refusal)
                         }
                         e => (
                             "capture_failed".to_string(),
@@ -17518,7 +17523,11 @@ impl EngramState {
             &fixed_closure,
             budget_needs,
         )
-        .map_err(|error| repo_budget.refusal(&fixed_projection, error))?;
+        .map_err(|mut error| {
+            error.used = error.used.saturating_add(piece_reserve);
+            error.limit = closure_limit;
+            repo_budget.refusal(&fixed_projection, &fixed_closure, error)
+        })?;
         let mut budgeted = engram_core::staging::BudgetedHeadMaps {
             head_maps: &mut *head_maps,
             budget,
@@ -17667,7 +17676,8 @@ impl EngramState {
             closure_limit,
         )
         .map_err(|error| {
-            repo_budget.refusal(&generation_closure_by_entry(&journal, &dedup), error)
+            let captured = generation_closure_by_entry(&journal, &dedup);
+            repo_budget.refusal(&captured, &captured, error)
         })?;
         // Reserve the signed identity before building the commit. The same
         // fenced read snapshots the newest surviving parent, while the durable
@@ -17990,7 +18000,7 @@ impl EngramState {
                             );
                         }
                     }
-                    repo_budget.refusal(&projection, error)
+                    repo_budget.refusal(&projection, &projection, error)
                 })?;
         journal.publication = Some(engram_core::staging::PublicationPlan {
             declaration,
@@ -32197,6 +32207,59 @@ mod tests {
         );
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn repo_over_backup_limit_many_repos_replan_once_and_log() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((worker, path, state, _, mut params)) = session_fix_worker([0xd3; 16]) else {
+            return;
+        };
+        write_fleet_module(&path, "critical", "critical/state", 0x42);
+        params["descriptorPath"] = json!(path.join("critical/engram-catalog.json"));
+        params["sourceRoot"] = json!(path.join("critical"));
+        params["testGenerationClosureLimit"] = json!(5);
+        let root = repos::tests::unlinked_dir(&path).join("repo");
+        repos::tests::init_repo(&root, "a\nb\nc\nd\n");
+        for name in ["a", "b", "c", "d"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("note"), name.as_bytes()).unwrap();
+        }
+        register_test_roots(&state, vec![root.clone()]);
+        let mut attempts = 0;
+        let mut log = Vec::new();
+        let response = repo_budget::run(&mut log, |budget| {
+            attempts += 1;
+            state.backup_run_attempt(&params, &mut None, capture_manifest::UPLOAD_LIMIT, budget)
+        })
+        .unwrap();
+        assert_eq!(response["published"], true);
+        assert_eq!(attempts, 2, "one refusal and one publishing attempt");
+        let journal = run_journal(&state, &response);
+        assert!(journal.entries.contains_key("critical/state"));
+        for name in ["a", "b"] {
+            assert!(!journal.entries.contains_key(&repos::entry_id(&root, name)));
+        }
+        for name in ["c", "d"] {
+            assert!(journal.entries.contains_key(&repos::entry_id(&root, name)));
+        }
+        let log = String::from_utf8(log).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        for expected in [
+            "restarting capture",
+            "attempt=1",
+            "projected=7 limit=5",
+            "dropped_entries=2 dropped_objects=2",
+            "critical/state:captured=0,reserved=1",
+        ] {
+            assert!(log.contains(expected), "missing {expected}: {log}");
+        }
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+        drop(worker);
     }
 
     #[test]
