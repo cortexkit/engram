@@ -471,6 +471,29 @@ impl Account {
         }
         panic!("purge follow-up did not converge");
     }
+    fn capture_pause(&self, armed: Option<bool>) -> bool {
+        expect(
+            &self
+                .client
+                .post_v2(
+                    self.id,
+                    "test-usage?quiet=1",
+                    &json!({"op":"purge_pause","stage":"followup_capture","armed":armed}),
+                    V2Credential::AccountJwt,
+                )
+                .unwrap(),
+            200,
+        )["entered"]
+            == true
+    }
+    fn assert_object(&self, object: &(PublishClaim, Vec<u8>)) {
+        let response = self
+            .client
+            .get_object(&runtime::hex(&object.0.object_id))
+            .unwrap();
+        expect(&response, 200);
+        assert_eq!(response.body, object.1, "new-account bytes changed");
+    }
     fn ownership_fenced(&mut self) {
         let head = self.head;
         assert_eq!(
@@ -732,4 +755,123 @@ fn g1b_purge_fences_new_ownership_until_final_sweep() {
     a.ownership_fenced();
     a.finish();
     expect(&a.genesis(), 200);
+}
+
+#[test]
+fn g1b_purge_rechecks_v3_session_cohorts() {
+    let mut h = harness();
+    let mut a = Account::new(&h, 0xc2);
+    a.session_cas();
+    let deadline = a.query("SELECT MAX(expires_at) AS expiry FROM v3_claim_batches")[0]["expiry"]
+        .as_u64()
+        .unwrap()
+        + 180_001;
+    a.seed_empty("v2_session_hold_roots");
+    assert_eq!(a.count("v2_session_hold_roots"), 1);
+    assert_eq!(a.count("v3_containers"), 1);
+    let late_session = runtime::hex(&[0x55; 16]);
+    let late_row = a.inserts("v3_containers")[0].replace(&runtime::hex(&SESSION), &late_session);
+    let late_count =
+        format!("SELECT COUNT(*) AS n FROM v3_containers WHERE session_ref=x'{late_session}'");
+    assert_eq!(a.query(&late_count)[0]["n"], 0);
+    // Keep the first committed slice in legacy SQL so the v3 session rows are
+    // still pending when a second cohort lands after the purge checkpoint.
+    a.sql("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<600) INSERT INTO v2_session_objects(session_ref) SELECT CAST(printf('%016d',x) AS BLOB) FROM n");
+    a.hook(json!({"operation":"crash_after","point":"WipePage"}));
+    a.sign_purge();
+    expect(&a.delete(), 500);
+    a.ownership_fenced();
+    // Insert offline because full purge deliberately fences the SQL test route.
+    // The harness restarts the Worker after the insert. Raw SQL models admitted
+    // work; cleanup must read current cohorts, not an initial snapshot.
+    let inserted = h
+        .account_rows(
+            a.id,
+            &format!("{late_row} RETURNING (SELECT COUNT(*) FROM v3_containers)"),
+        )
+        .unwrap();
+    assert_eq!(inserted[0][0].as_deref(), Some("2"));
+    a.wipe();
+    // Inspect before a SQL test request prepares fresh schema singleton rows.
+    let residue = h.v2_row_residue(a.id).unwrap().unwrap();
+    assert!(
+        residue.iter().all(|(_, count)| *count == 0),
+        "purge must wipe holds and every account row family: {residue:?}"
+    );
+    assert_eq!(
+        a.query(&late_count)[0]["n"],
+        0,
+        "purge missed the late v3 session cohort"
+    );
+    assert_eq!(a.count("v3_containers"), 0);
+    a.ownership_fenced();
+    a.finish_at(deadline);
+}
+
+#[test]
+fn g1b_late_upload_sweep_preserves_recreated_account_objects() {
+    let h = harness();
+    let mut a = Account::new(&h, 0xc3);
+    let late = a.publish(20);
+    let deadline = late.expiry + 180_000;
+    a.sign_purge();
+    a.wipe();
+    let late_key = a.key(&runtime::hex(&late.object.0.object_id));
+    assert!(!a.exists(&late_key));
+    success(a.put(&late.object, late.batch, late.expiry, late.mac));
+    assert!(a.exists(&late_key));
+    assert_eq!(a.followup_at(deadline - 1)["ran"], false);
+
+    // Pause an earlier follow-up before it rechecks the stored purge progress.
+    // A second follow-up finishes the sweep before real genesis and publication.
+    a.capture_pause(Some(true));
+    let client = h.client_for_account(a.id).unwrap();
+    let id = a.id;
+    let stale = std::thread::spawn(move || {
+        client.post_v2_with_header(
+            id,
+            "test-usage?quiet=1",
+            &json!({"op":"followup","capture":true}),
+            V2Credential::AccountJwt,
+            "x-engram-test-now-ms",
+            &(deadline + 1).to_string(),
+        )
+    });
+    // Always release and join the captured request, even if a race assertion
+    // panics, so a failed test cannot leave a blocked Worker request behind.
+    let race = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let timeout = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !a.capture_pause(None) {
+            assert!(
+                std::time::Instant::now() < timeout,
+                "follow-up was not captured"
+            );
+        }
+        assert_eq!(a.followup_at(deadline + 1)["ran"], true);
+        a.finish_at(deadline + 1);
+        assert!(!a.exists(&late_key), "final sweep left the old late upload");
+        expect(&a.genesis(), 200);
+        a.client.mint_worker_token(a.id, &a.key, a.head, 1).unwrap();
+        a.publish(30);
+        let objects = [
+            a.object(30, ObjectType::Manifest),
+            a.object(31, ObjectType::Chunk),
+        ];
+        for object in &objects {
+            a.assert_object(object);
+        }
+        objects
+    }));
+    a.capture_pause(Some(false));
+    let response = stale.join().unwrap().unwrap();
+    let objects = race.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert_eq!(
+        expect(&response, 200)["pending"],
+        false,
+        "stale final sweep resurrected a completed purge"
+    );
+    assert_eq!(a.followup_at(deadline + 1)["pending"], false);
+    for object in &objects {
+        a.assert_object(object);
+    }
 }

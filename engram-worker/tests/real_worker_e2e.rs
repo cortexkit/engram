@@ -64,11 +64,6 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["session", "reclamation"],
     ),
     (
-        "session_purge_fences_genesis_and_rechecks_new_cohorts",
-        session_deletion_safety::purge_session_cohort,
-        &["session", "purge"],
-    ),
-    (
         "session_unforwarded_candidate_cancel_converges",
         session_deletion_safety::cancel_unforwarded,
         &["session"],
@@ -397,11 +392,6 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         "publication_page_rolls_back_mid_page_failure",
         publication_page_rolls_back_mid_page_failure,
         &["publish", "state"],
-    ),
-    (
-        "late_upload_sweep_preserves_new_account_objects",
-        late_upload_sweep_preserves_new_account_objects,
-        &["purge", "publish", "object"],
     ),
     (
         "purge_followup_refuses_reenrollment_until_sweep_finishes",
@@ -789,7 +779,6 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
         | "session_foreign_union_refused_before_hold_or_forward"
         | "stale_purge_followup_cannot_fence_reenrolled_account"
         | "purge_fences_suspended_request_bookkeeping"
-        | "session_purge_fences_genesis_and_rechecks_new_cohorts"
         | "session_unforwarded_candidate_cancel_converges"
         | "session_batch_floor_fresh_same_seq_converges"
         | "session_returning_holder_resolves_superseded_hold"
@@ -828,7 +817,6 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
         | "lapsed_restore_pin_is_swept_by_the_alarm_and_frees_its_object"
         | "state_capture_for_the_module_gc_status_matches_its_fixture"
         | "purge_drains_partial_hour_and_keeps_refused_facts"
-        | "late_upload_sweep_preserves_new_account_objects"
         | "purge_followup_refuses_reenrollment_until_sweep_finishes"
         | "purge_followup_preserves_pre_genesis_ownership"
         | "purge_followup_refuses_inflight_wrapper_commit"
@@ -7235,141 +7223,6 @@ fn purge_drains_partial_hour_and_keeps_refused_facts(
                 Some(false),
                 "flagged facts are never deleted by a retry",
             )?;
-        }
-    }
-    Ok(())
-}
-
-fn late_upload_sweep_preserves_new_account_objects(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    for reenroll in [false, true] {
-        let marker = if reenroll { 0xc6 } else { 0xc5 };
-        let mut old = V2Account::create(&harness, marker, 1_000_000)?;
-        stub(&old, "reset", serde_json::json!({}))?;
-        let object_id = [marker; 16];
-        let wire = object_wire(old.id, object_id, marker, ObjectType::Chunk);
-        let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
-        let expiry = now_ms() + 600_000;
-        let _receipt = old.reserve_and_claim([marker.wrapping_add(1); 16], expiry, claims)?;
-        let session = [marker; 16];
-        let lease = old.client.post_v2(old.id, "session", &serde_json::json!({"operation":"lease_acquire", "session_ref":session, "acquire_id":([marker;16]), "holder":old.pseudonym, "expires_at":now_ms()+60_000, "force":false}), V2Credential::WorkerToken)?;
-        assert_response(&lease, 200, "session residue fixture")?;
-        let alarm = test_usage(
-            &old,
-            serde_json::json!({"op":"session_alarm", "session":real_worker::hex(&session), "arm":true}),
-        )?;
-        assert_equal(
-            alarm["alarm"].is_null(),
-            false,
-            "session alarm fixture is scheduled",
-        )?;
-        let before = harness.session_row_residue(old.id, session)?;
-        if !before.iter().any(|(_, count)| *count > 0) {
-            return Err("session residue fixture was empty".into());
-        }
-        assert_response(
-            &old.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?,
-            200,
-            "late-upload purge request",
-        )?;
-        let purged = old
-            .client
-            .delete_v2(old.id, "purge", V2Credential::WorkerToken)?;
-        assert_response(
-            &purged,
-            200,
-            &format!(
-                "purge does not wait for outstanding receipt expiry: {}",
-                purged.text()
-            ),
-        )?;
-        assert_equal(
-            purged.json()?["complete"].as_bool(),
-            Some(true),
-            "user purge completes before receipt expires",
-        )?;
-        let after = harness.session_row_residue(old.id, session)?;
-        if after.iter().any(|(_, count)| *count != 0) {
-            return Err(format!("purge left session residue: {after:?}"));
-        }
-        let alarm = old.client.post_v2(
-            old.id,
-            "test-usage?quiet=1",
-            &serde_json::json!({"op":"session_alarm", "session":real_worker::hex(&session)}),
-            V2Credential::AccountJwt,
-        )?;
-        assert_response(&alarm, 200, "session alarm after purge")?;
-        assert_equal(
-            alarm.json()?["alarm"].is_null(),
-            true,
-            "purge clears session alarms",
-        )?;
-        let new_id = [marker.wrapping_add(2); 16];
-        // Model a receipted PUT whose R2 write completes after the last purge
-        // listing. The upload was admitted earlier; only its landing is delayed.
-        let late_key = format!(
-            "{}/{}",
-            real_worker::hex(&old.id),
-            real_worker::hex(&object_id)
-        );
-        harness.put_r2_fixture(&late_key, &wire)?;
-        let before = old.client.post_v2_with_header(
-            old.id,
-            "test-usage?quiet=1",
-            &serde_json::json!({"op":"followup"}),
-            V2Credential::AccountJwt,
-            "x-engram-test-now-ms",
-            &(expiry + 179_999).to_string(),
-        )?;
-        assert_response(&before, 200, "follow-up before final deadline")?;
-        assert_equal(
-            before.json()?["ran"].as_bool(),
-            Some(false),
-            "sweep waits through edge upload bound",
-        )?;
-        let after = old.client.post_v2_with_header(
-            old.id,
-            "test-usage?quiet=1",
-            &serde_json::json!({"op":"followup"}),
-            V2Credential::AccountJwt,
-            "x-engram-test-now-ms",
-            &(expiry + 180_001).to_string(),
-        )?;
-        assert_response(&after, 200, "follow-up after final deadline")?;
-        assert_equal(
-            after.json()?["ran"].as_bool(),
-            Some(true),
-            "stored follow-up survives purge",
-        )?;
-        finish_followup(&old, expiry)?;
-        if old.r2_object(&object_id)?.is_some() {
-            return Err("late pre-purge upload survived the final sweep".into());
-        }
-        // The new account is created only after the final sweep has cleared
-        // the purge follow-up checkpoint; before that, ownership is refused.
-        if reenroll {
-            let mut new = V2Account::create(&harness, marker, 1_000_000)?;
-            let new_wire = object_wire(new.id, new_id, marker, ObjectType::Chunk);
-            let new_claims = vec![claim_for(new_id, ObjectType::Chunk, &new_wire)];
-            let receipt = new.reserve_and_claim(
-                [marker.wrapping_add(3); 16],
-                expiry + 600_000,
-                new_claims.clone(),
-            )?;
-            assert_response(
-                &new.client.put_object(
-                    &real_worker::hex(&new_id),
-                    &new_wire,
-                    Some((&receipt, &new_claims)),
-                )?,
-                200,
-                "new account's claimed upload after follow-up",
-            )?;
-        }
-        if reenroll && old.r2_object(&new_id)?.is_none() {
-            return Err("follow-up deleted the new account's owned upload".into());
         }
     }
     Ok(())
