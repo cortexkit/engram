@@ -354,6 +354,14 @@ impl TokenBlob {
         *blake3::hash(&self.encoded()).as_bytes()
     }
 
+    /// Digest of the v3 stored object: the encrypted envelope alone. Unlike
+    /// v2's `wire_b3`, this excludes the object id because v3 stores the id in
+    /// the R2 key, not in the object bytes. The envelope key derivation still
+    /// binds the id, so the ciphertext cannot open under another object id.
+    pub fn object_b3(&self) -> [u8; 32] {
+        *blake3::hash(&self.wire).as_bytes()
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, TokenError> {
         if bytes.len() < 16 {
             return Err(TokenError::Malformed);
@@ -769,6 +777,36 @@ mod tests {
         let bytes = body.canonical_bytes().unwrap();
         assert_eq!(TokenBody::decode(&bytes).unwrap(), body);
         assert_ne!(token_hash(&bytes), *blake3::hash(&bytes).as_bytes());
+    }
+
+    #[test]
+    fn v3_object_digest_covers_stored_envelope_and_ciphertext_binds_id() {
+        use crate::envelope::{ObjectContext, ObjectType};
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let context = ObjectContext {
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            object_id: [3; 16],
+            object_type: ObjectType::Token,
+            key_epoch: 1,
+            encoding: crate::envelope::Encoding::Raw,
+        };
+        let blob = TokenBlob::seal(
+            context.object_id,
+            &[4; 32],
+            &context,
+            &[5; 24],
+            &body().sign(&key).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(blob.object_b3(), *blake3::hash(&blob.wire).as_bytes());
+        assert_ne!(blob.object_b3(), blob.wire_b3());
+        assert!(blob.open(&[4; 32], &context).is_ok());
+        let wrong = ObjectContext {
+            object_id: [6; 16],
+            ..context
+        };
+        assert!(blob.open(&[4; 32], &wrong).is_err());
     }
 
     #[test]

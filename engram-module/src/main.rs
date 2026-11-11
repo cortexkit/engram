@@ -1484,6 +1484,7 @@ struct PublishFailure {
 /// after every run, and on scheduler ticks — all off the probe path.
 #[derive(Default, Clone)]
 struct HealthSnapshot {
+    account_id: Option<[u8; 16]>,
     last_journal: Option<LastJournal>,
     session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
     session_backup_blocked: bool,
@@ -4648,7 +4649,9 @@ impl EngramState {
             .read()
             .map(|refusal| refusal.clone())
             .unwrap_or_default();
-        let status = if !snap.capture_halted
+        let sweep_halted = cloud::sweep_halted(snap.account_id);
+        let status = if sweep_halted.is_none()
+            && !snap.capture_halted
             && capture_failure_halted == Some(false)
             && !publish_loud
             && snap.last_publish_failure.is_none()
@@ -4668,13 +4671,19 @@ impl EngramState {
         } else {
             HealthStatus::Degraded
         };
-        let detail = health_detail(&HealthDetailSnapshot {
+        let mut detail = health_detail(&HealthDetailSnapshot {
             backup: &snap,
             now_unix,
             readiness_refused: readiness_refusal.is_some(),
             catalog_write_failed: self.catalog_write_error.is_some(),
             capture_failure_halted,
         });
+        if let Some(halt) = &sweep_halted {
+            detail = format!(
+                "Cloud cleanup stopped: {}; it needs an operator. {detail}",
+                halt.reason
+            );
+        }
         let capture_halted = if snap.capture_halted {
             Some(true)
         } else {
@@ -4683,6 +4692,7 @@ impl EngramState {
         let capture_idle =
             snap.capture_outcome_code.as_deref() == Some(engram_store::NOTHING_TO_CAPTURE_CODE);
         let mut metrics = json!({
+            "sweepHalted": sweep_halted,
             "lastJournal": last_journal_json(snap.last_journal.as_ref()),
             "journalWarningReason": if journal_large { Some("journal_plaintext_above_half_cap") } else { None },
             // Enrollment is unknown, not false, when the keystore is unreadable.
@@ -4973,9 +4983,13 @@ impl EngramState {
                 )
             })
             .unwrap_or_default();
-        let (enrolled, keystore_error) = match self.enrollment_checked() {
-            Ok(enrollment) => (enrollment.is_some(), None),
-            Err((_, detail)) => (false, Some(detail)),
+        let (enrolled, keystore_error, account_id) = match self.enrollment_checked() {
+            Ok(enrollment) => (
+                enrollment.is_some(),
+                None,
+                enrollment.map(|ks| ks.account_id),
+            ),
+            Err((_, detail)) => (false, Some(detail), None),
         };
         // A store that cannot be read must not become a snapshot that reads
         // as "never published, nothing staged, nothing halted". Every one of
@@ -5166,6 +5180,7 @@ impl EngramState {
             prior_publish_failure.clone()
         };
         let snapshot = HealthSnapshot {
+            account_id,
             last_journal,
             session_history_errors: self.session_history_errors(),
             session_backup_blocked: self.session_backup_blocked(),
@@ -8510,6 +8525,27 @@ impl EngramState {
             "no_storage".into(),
             "session admission requires the module store".into(),
         ))?;
+        if let Some((ks, target)) = self.enrollment().zip(cloud_target(params)) {
+            target.ensure_worker_token(&ks).map_err(cloud_route_error)?;
+            if target
+                .session_is_v3(ks.account_id)
+                .map_err(cloud_route_error)?
+            {
+                session_door::writable_using(self, session_ref, Some(target)).map_err(|error| {
+                    (
+                        error["error"].as_str().unwrap_or("unavailable").into(),
+                        error.to_string(),
+                    )
+                })?;
+            }
+        } else if self.enrollment().is_some_and(|ks| {
+            !session::device_lease::admits(ks.account_id, ks.device_pseudonym, session_ref)
+        }) {
+            return Err((
+                "lease_acquiring".into(),
+                "a current-term cloud bind is required before admission".into(),
+            ));
+        }
         let row = store.get_lease_state(session_ref).map_err(store_error)?;
         let mut row = match row {
             Some(row) => row,
@@ -8865,6 +8901,26 @@ impl EngramState {
             }
         }
         if let Err((code, reason)) = &result {
+            if reason.starts_with("writer_defect:") {
+                return Err(self.persist_session_writer_stop(store, session_ref, reason.clone()));
+            }
+            if matches!(
+                code.as_str(),
+                "lease_acquiring" | "lease_held_elsewhere" | "container_handed_off"
+            ) && target
+                .session_is_v3(ks.account_id)
+                .map_err(cloud_route_error)?
+            {
+                target
+                    .session_runtime(ks.account_id)
+                    .map_err(cloud_route_error)?
+                    .lock()
+                    .expect("device lease")
+                    .invalidate(session_ref);
+                if code == "lease_held_elsewhere" {
+                    self.verify_foreign_session(target, ks, session_ref)?;
+                }
+            }
             if code == "session_union_foreign_object" {
                 let message = format!("session_union_foreign_object: session {} token names another owner's object: {reason}. Local data is retained; renewal is stopped and the lease is not released", hex16(&session_ref));
                 return Err(self.persist_session_writer_stop(store, session_ref, message));
@@ -9022,10 +9078,84 @@ impl EngramState {
         force_fold: bool,
         store: &engram_store::EngramStore,
     ) -> Result<session::WriterOutcome, (String, String)> {
+        let v3 = target
+            .session_is_v3(ks.account_id)
+            .map_err(cloud_route_error)?;
+        if v3
+            && store
+                .pending_writer_fold_plan(session_ref)
+                .map_err(store_error)?
+                .is_some()
+        {
+            return Err((
+                "session_v3_index_required".into(),
+                "session folds require the v3 index writer".into(),
+            ));
+        }
         // Final folds must finish before handoff; ordinary admission and timer
         // uploads can defer until the independent renewal job resolves doubt.
         let row =
             self.session_writer_lease_row_in_store(target, ks, session_ref, force_fold, store)?;
+        if v3 {
+            if let Some(encoded) = store
+                .session_cas_intent_v3(session_ref)
+                .map_err(store_error)?
+            {
+                let pending =
+                    engram_core::cloud::session_gateway::TokenCasRequest::decode(&encoded)
+                        .map_err(|e| {
+                            ("unavailable".into(), format!("invalid CAS intent: {e:?}"))
+                        })?;
+                let (_, current) = session::device_lease::read(target, ks.account_id, session_ref)
+                    .map_err(cloud_route_error)?;
+                let landed = current.as_ref().is_some_and(|c| {
+                    c.head.token_object_id.map(|id| id.0) == Some(pending.new_blob.object_id)
+                        && c.head.token_digest.map(|d| d.0) == Some(pending.new_blob.object_b3())
+                        && c.head.header_hash.map(|h| h.0) == pending.ancestry_header.hash().ok()
+                });
+                let same_term = row.classification_term == Some(pending.expected_term);
+                let predecessor_matches = current.as_ref().is_some_and(|c| {
+                    c.head.seq.checked_add(1) == Some(pending.ancestry_header.body.token_seq)
+                        && c.head.token_digest.map_or([0; 32], |d| d.0) == pending.expected_blob_b3
+                });
+                if landed || (same_term && predecessor_matches) {
+                    use session::writer::TokenCasPublisher;
+                    let mut publisher = session::lease_driver::CloudTokenCasPublisher {
+                        token_claim_seq: store
+                            .writer_claim_seq(session_ref)
+                            .map_err(store_error)?
+                            .unwrap_or(0),
+                        store,
+                        target: target.clone(),
+                        account_id: ks.account_id,
+                        session_ref,
+                        account_generation: ks.account_generation,
+                    };
+                    publisher
+                        .cas(pending)
+                        .map_err(|e| session_upload_error(e, "unavailable"))?;
+                    return Ok(session::WriterOutcome::Uploaded(0));
+                }
+                // A new term or a changed predecessor cannot replay this header.
+                // Cloud abandoned-claim resolution (ResolveAbandoned) reclaims
+                // the pending token if it never committed; confirmed tokens
+                // remain protected by the cloud's state.
+                store
+                    .record_session_cas_refusal_v3(
+                        session_ref,
+                        &encoded,
+                        pending.new_blob.object_id,
+                        engram_store::SessionCasRetryV3::FreshToken,
+                    )
+                    .map_err(store_error)?;
+                if same_term {
+                    return Err((
+                        "lease_acquiring".into(),
+                        "a newer token head requires verification".into(),
+                    ));
+                }
+            }
+        }
         if let Some((retry_at, _)) = store.writer_schedule(session_ref).map_err(store_error)? {
             let now = session_wall_now_ms();
             if now < retry_at {
@@ -9084,8 +9214,10 @@ impl EngramState {
                     if intent.token_object_id == blob.object_id
                         && intent.token_seq == token.body.token_seq
                     {
-                        target.session_request(ks.account_id, &json!({"operation": "session_roots_attest", "session_ref": session_ref, "device": ks.device_pseudonym, "roots": intent.roots, "token_seq": token.body.token_seq}))
+                        if !v3 {
+                            target.session_request(ks.account_id, &json!({"operation": "session_roots_attest", "session_ref": session_ref, "device": ks.device_pseudonym, "roots": intent.roots, "token_seq": token.body.token_seq}))
                             .map_err(|error| session_upload_error(session::lease_driver::upload_cloud_error(error), "writer_cloud_failed"))?;
+                        }
                         store
                             .put_session_root(&engram_store::SessionRootRow {
                                 session_ref,
@@ -9095,7 +9227,9 @@ impl EngramState {
                                 )?,
                             })
                             .map_err(store_error)?;
-                        prune_settled_session_floors(store, target, ks, session_ref)?;
+                        if !v3 {
+                            prune_settled_session_floors(store, target, ks, session_ref)?;
+                        }
                     }
                 }
             }
@@ -9112,20 +9246,27 @@ impl EngramState {
         let account_generation = target
             .current_generation(&ks.account_id)
             .map_err(|error| ("writer_cloud_failed".into(), format!("{error:?}")))?;
-        let authoritative_claim_seq = target
-            .session_request(
-                ks.account_id,
-                &json!({
-                    "operation": "session_claim_watermark", "session_ref": session_ref,
-                    "account_generation": account_generation,
-                }),
-            )
-            .map_err(cloud_route_error)?["claim_seq"]
-            .as_u64()
-            .ok_or((
-                "writer_claim_failed".into(),
-                "account claim watermark missing".into(),
-            ))?;
+        let authoritative_claim_seq = if v3 {
+            store
+                .writer_claim_seq(session_ref)
+                .map_err(store_error)?
+                .unwrap_or(0)
+        } else {
+            target
+                .session_request(
+                    ks.account_id,
+                    &json!({
+                        "operation": "session_claim_watermark", "session_ref": session_ref,
+                        "account_generation": account_generation,
+                    }),
+                )
+                .map_err(cloud_route_error)?["claim_seq"]
+                .as_u64()
+                .ok_or((
+                    "writer_claim_failed".into(),
+                    "account claim watermark missing".into(),
+                ))?
+        };
         store
             .put_writer_claim_seq(
                 session_ref,
@@ -9201,7 +9342,8 @@ impl EngramState {
             .map_err(|error| ("writer_barrier_failed".into(), error.to_string()))?;
         writer.persist_watermark(store).map_err(store_error)?;
         let pending_tail = store.pending_tail_claim(session_ref).map_err(store_error)?;
-        let local_backlog = if no_completed_tails
+        let local_backlog = if !v3
+            && no_completed_tails
             && !pending_tail.is_some_and(|claim| claim.last_seq > head_last_seq)
         {
             writer.local_backlog()
@@ -9221,20 +9363,26 @@ impl EngramState {
         }
         refresh_writer_claims(store, target, ks, session_ref, session_wall_now_ms())
             .map_err(|error| ("writer_claim_failed".into(), error))?;
-        if local_backlog.is_none() && completed.is_empty() && !force_fold && !writer.fold_due(now) {
+        if local_backlog.is_none()
+            && completed.is_empty()
+            && !force_fold
+            && (v3 || !writer.fold_due(now))
+        {
             writer.persist_fold_state(store).map_err(store_error)?;
             // No ordinary fold is due (folds take precedence and are
             // published below), so this pass may take one bounded compaction
             // step. Each completed step raises the barrier count, which
             // eventually makes an ordinary fold due even without new appends.
-            writer_compaction_step(
-                store,
-                target,
-                ks,
-                session_ref,
-                &mut writer,
-                account_generation,
-            )?;
+            if !v3 {
+                writer_compaction_step(
+                    store,
+                    target,
+                    ks,
+                    session_ref,
+                    &mut writer,
+                    account_generation,
+                )?;
+            }
             return Ok(session::WriterOutcome::Uploaded(uploaded));
         }
 
@@ -9247,7 +9395,11 @@ impl EngramState {
         ))?;
         let current = read_current_session_token(target, ks, session_ref)
             .map_err(|error| ("writer_token_failed".into(), error))?;
-        let expected_blob_b3 = current.as_ref().map_or([0; 32], |(blob, _)| blob.wire_b3());
+        let expected_blob_b3 =
+            current.as_ref().map_or(
+                [0; 32],
+                |(blob, _)| if v3 { blob.object_b3() } else { blob.wire_b3() },
+            );
         let predecessor_header_hash = match current.as_ref() {
             Some(_) => status["currentHeaderHash"]
                 .as_str()
@@ -9309,7 +9461,7 @@ impl EngramState {
             bmk,
             predecessor_header_hash,
         };
-        let fold_due = local_backlog.is_some() || writer.fold_due(now) || force_fold;
+        let fold_due = !v3 && (local_backlog.is_some() || writer.fold_due(now) || force_fold);
         if fold_due {
             // A direct local fold covers its bounded durable suffix, whereas a
             // tail-backed fold must stop at the uploaded-through position.
@@ -9458,9 +9610,12 @@ impl EngramState {
         let root_hash = body
             .plaintext_hash()
             .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
-        let token =
+        let token = if v3 {
+            session::writer::build_checkpoint_token_v3(&build_context, body, &holder_key)
+        } else {
             session::writer::build_checkpoint_token(&build_context, body, &holder_key, None)
-                .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
+        }
+        .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
         let mut protected_union =
             engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
                 &token.body,
@@ -9911,6 +10066,14 @@ impl EngramState {
             // FORCE. The driver persists the takeover state and acquire id
             // before the signed account/session request is issued.
             let target_for_verify = target.clone();
+            let v3 = target
+                .session_is_v3(ks.account_id)
+                .map_err(cloud_route_error)?;
+            if v3 {
+                row.state = engram_store::LeaseState::TakeoverVerify;
+                row.acquire_id = None;
+                store.put_lease_state(&row).map_err(store_error)?;
+            }
             let transport = session::lease_driver::CloudLeaseTransport {
                 target,
                 account_id: ks.account_id,
@@ -9920,9 +10083,12 @@ impl EngramState {
             let mut driver =
                 session::lease_driver::LeaseDriver::load(store, session_ref, transport)
                     .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
-            let reply = driver
-                .acquire(true)
-                .map_err(|error| ("force_take_failed".into(), format!("{error:?}")))?;
+            let reply = if v3 {
+                driver.acquire_takeover(true)
+            } else {
+                driver.acquire(true)
+            }
+            .map_err(|error| ("force_take_failed".into(), format!("{error:?}")))?;
             // The acquire lands in TAKEOVER_VERIFY; §16.4 verification is
             // what makes the lease ACTIVE and opens the publication axis.
             self.complete_takeover_verify(&target_for_verify, &ks, session_ref)?;
@@ -10043,6 +10209,18 @@ impl EngramState {
                 "only PARKED sessions accept repair commands".into(),
             ));
         }
+        if abandon && retry.is_none() {
+            row.state = engram_store::LeaseState::Inactive;
+            row.acquire_id = None;
+            row.renewal_deadline_unix_ms = None;
+            store.put_lease_state(&row).map_err(store_error)?;
+            store
+                .clear_session_authority_v3(session_ref)
+                .map_err(store_error)?;
+            return Ok(
+                json!({"sessionRef":hex16(&session_ref),"leaseState":"inactive","retryGeneration":retry,"abandoned":true}),
+            );
+        }
         let (ks, target) = match (self.enrollment(), cloud_target(params)) {
             (Some(ks), Some(target)) => {
                 ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
@@ -10068,7 +10246,7 @@ impl EngramState {
         if retry.is_some() {
             driver
                 .operator_retry()
-                .and_then(|_| driver.acquire_takeover(false).map(|_| ()))
+                .and_then(|_| driver.acquire_takeover(true).map(|_| ()))
                 .map_err(|error| ("park_retry_failed".into(), format!("{error:?}")))?;
             self.complete_takeover_verify(&target_for_verify, &ks, session_ref)?;
         } else {
@@ -10135,6 +10313,26 @@ impl EngramState {
         )
     }
 
+    fn verify_foreign_session(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+    ) -> Result<(), (String, String)> {
+        let cache = session_door::read_cache(self, ks, session_ref)?;
+        if read_current_session_token_cached(target, ks, session_ref, Some(&cache))
+            .map_err(|e| ("unavailable".into(), e))?
+            .is_some()
+        {
+            let status = target
+                .session_status(ks.account_id, session_ref)
+                .map_err(cloud_route_error)?;
+            verified_session_headers_cached(target, ks, session_ref, &status, None, Some(&cache))
+                .map_err(|e| ("unavailable".into(), e))?;
+        }
+        Ok(())
+    }
+
     /// §16.4 steps 2-3, run after every successful acquire: verify the
     /// cloud head (or accept an empty session), then check publication
     /// headroom. The lease only becomes ACTIVE — and the writer gate only
@@ -10160,6 +10358,9 @@ impl EngramState {
         session_ref: [u8; 16],
         store: &engram_store::EngramStore,
     ) -> Result<(), (String, String)> {
+        let v3 = target
+            .session_is_v3(ks.account_id)
+            .map_err(cloud_route_error)?;
         // A completed acquisition can expire while verification is pending.
         // Check authority before importing anything, even for an empty session
         // or a head whose protected union already matches the local binding.
@@ -10216,7 +10417,7 @@ impl EngramState {
                             "takeover_verification_failed".into(),
                             "signed head header missing".into(),
                         ))?;
-                        if head.token_blob_b3 != blob.wire_b3()
+                        if head.token_blob_b3 != if v3 { blob.object_b3() } else { blob.wire_b3() }
                             || head.body
                                 != token
                                     .body
@@ -10238,7 +10439,11 @@ impl EngramState {
                                 hook();
                             }
                         });
-                        let identity = (token.body.token_seq, blob.object_id, blob.wire_b3());
+                        let identity = (
+                            token.body.token_seq,
+                            blob.object_id,
+                            if v3 { blob.object_b3() } else { blob.wire_b3() },
+                        );
                         let mut fence = TakeoverImportFence::new(
                             store,
                             target,
@@ -10335,10 +10540,13 @@ impl EngramState {
                     .map_err(|error| ("publication_axis_failed".into(), format!("{error:?}")))?;
             }
         }
-        if store
-            .session_protected_union(session_ref)
-            .map_err(store_error)?
-            .is_some()
+        if !target
+            .session_is_v3(ks.account_id)
+            .map_err(cloud_route_error)?
+            && store
+                .session_protected_union(session_ref)
+                .map_err(store_error)?
+                .is_some()
         {
             self.attest_reseed_session_index_with_cache(target, Some((session_ref, &cache)))?;
         }
@@ -10462,6 +10670,13 @@ impl EngramState {
                 engram_store::LeaseState::Active
                     | engram_store::LeaseState::Uncertain
                     | engram_store::LeaseState::TakeoverVerify
+            ) && session::device_lease::busy(
+                store
+                    .session_wal_watermark(row.session_ref)
+                    .unwrap_or(u64::MAX)
+                    .saturating_sub(row.ack_through_seq),
+                store.session_written_at_v3(row.session_ref).ok().flatten(),
+                session_wall_now_ms(),
             )
         }) {
             return Outcome::Idle;
@@ -10529,6 +10744,30 @@ impl EngramState {
         };
         *refused_identity = None;
         let target = &renewal_target;
+        if target.session_is_v3(ks.account_id).unwrap_or(false) {
+            let runtime = match target.session_runtime(ks.account_id) {
+                Ok(runtime) => runtime,
+                Err(_) => return Outcome::RetrySetup,
+            };
+            let remaining = match runtime
+                .lock()
+                .expect("device lease")
+                .renew(target, ks.account_id)
+            {
+                Ok(remaining) => remaining,
+                Err(_) => return Outcome::RetrySetup,
+            };
+            let deadline = session_wall_now_ms().saturating_add(remaining.as_millis() as u64);
+            for row in rows {
+                let mut renewed = row.clone();
+                renewed.renewal_deadline_unix_ms = Some(deadline);
+                if store.compare_lease_state(&row, &renewed).is_err() {
+                    return Outcome::RetrySetup;
+                }
+            }
+            let after = runtime.lock().expect("device lease").next_renewal();
+            return Outcome::Scheduled { remaining, after };
+        }
         let mut renewal_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         for row in rows.into_iter().filter(|row| {
             matches!(
@@ -11246,9 +11485,7 @@ impl EngramState {
                 persisted.token_seq,
             );
             if let Err(cloud::CloudError::Rejected(status, body)) = &mutation {
-                if session::writer::UploadError::from_status_body(*status, body)
-                    == session::writer::UploadError::SessionUnionForeignObject
-                {
+                if session::writer::UploadError::from_status_body(*status, body).writer_defect() {
                     let message = format!("session_union_foreign_object: session {} attestation names another owner's object. Local data is retained; renewal is stopped and the lease is not released", hex16(&row.session_ref));
                     return Err(self.persist_session_writer_stop(store, row.session_ref, message));
                 }
@@ -13045,7 +13282,14 @@ fn import_verified_session_head(
             ks.device_pseudonym,
             token.body.token_seq,
             blob.object_id,
-            blob.wire_b3(),
+            if target
+                .session_is_v3(ks.account_id)
+                .map_err(cloud_route_error)?
+            {
+                blob.object_b3()
+            } else {
+                blob.wire_b3()
+            },
         );
         if !changes.is_empty() {
             return Err((
@@ -14016,6 +14260,12 @@ fn refresh_writer_claims(
     session_ref: [u8; 16],
     now: u64,
 ) -> Result<(), String> {
+    if target
+        .session_is_v3(ks.account_id)
+        .map_err(|e| format!("{e:?}"))?
+    {
+        return Ok(());
+    }
     use engram_core::cloud::rows::{SessionClaimProvenanceWire, SessionClaimWire};
     let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
     let mut journal = read_fold_journal(store, session_ref)?;
@@ -14316,14 +14566,8 @@ fn resume_writer_fold(
             }
         }
         if let Err(cloud::CloudError::Rejected(status, body)) = &mutation {
-            match session::writer::UploadError::from_status_body(*status, body) {
-                session::writer::UploadError::SessionRootDeletePending => {
-                    return Err(format!("session_root_delete_pending: {body}"))
-                }
-                session::writer::UploadError::SessionUnionForeignObject => {
-                    return Err(format!("session_union_foreign_object: {body}"))
-                }
-                _ => {}
+            if session::writer::UploadError::from_status_body(*status, body).writer_defect() {
+                return Err(format!("writer_defect: {body}"));
             }
         }
         writer_fold_crash_point("after_cas").map_err(|(_, message)| message)?;
@@ -15081,12 +15325,41 @@ fn read_current_session_token_cached(
     }) {
         return Err("current token holder signature is invalid".into());
     }
+    if target
+        .session_is_v3(ks.account_id)
+        .map_err(|e| format!("{e:?}"))?
+    {
+        let status = target
+            .session_status(ks.account_id, session_ref)
+            .map_err(|e| format!("{e:?}"))?;
+        let headers =
+            verified_session_headers_cached(target, ks, session_ref, &status, None, cache)?;
+        let head = headers.first().ok_or("signed token header missing")?;
+        verify_v3_token_bytes(&blob, &token, head)?;
+    }
     if !was_cached {
         if let Some(cache) = cache {
             cache.put(blob.object_id, &blob.wire)?;
         }
     }
     Ok(Some((blob, token)))
+}
+
+fn verify_v3_token_bytes(
+    blob: &engram_core::cloud::token::TokenBlob,
+    token: &engram_core::cloud::token::SignedToken,
+    head: &engram_core::cloud::token::AncestryHeader,
+) -> Result<(), String> {
+    if head.token_blob_b3 != blob.object_b3()
+        || head.body
+            != token
+                .body
+                .header_body_with_predecessor_hash(head.body.predecessor_header_hash)
+                .map_err(|e| format!("{e:?}"))?
+    {
+        return Err("cloud token bytes do not match the signed header".into());
+    }
+    Ok(())
 }
 
 fn read_session_token_fields(
@@ -22360,17 +22633,23 @@ impl Drop for InFlightOp<'_> {
 
 fn session_upload_error(error: session::writer::UploadError, fallback: &str) -> (String, String) {
     match error {
-        session::writer::UploadError::SessionUnionForeignObject => (
-            "session_union_foreign_object".into(),
-            "a token union member is not owned by this session".into(),
-        ),
-        session::writer::UploadError::ClaimSeqConflict { watermark } => {
-            ("claim_seq_conflict".into(), watermark.to_string())
+        session::writer::UploadError::DeviceLeaseNotActive
+        | session::writer::UploadError::DeviceLeaseOtherInstance
+        | session::writer::UploadError::ContainerNotBound => {
+            ("lease_acquiring".into(), format!("{error:?}"))
         }
-        session::writer::UploadError::SessionRootDeletePending => (
-            "session_root_delete_pending".into(),
-            "a token union member is already being deleted".into(),
+        session::writer::UploadError::TakenOver => (
+            "lease_held_elsewhere".into(),
+            "TakeoverVerify required".into(),
         ),
+        session::writer::UploadError::ContainerHandedOff => (
+            "container_handed_off".into(),
+            "container was handed off".into(),
+        ),
+        defect if defect.writer_defect() => {
+            eprintln!("engram: session writer defect: {defect:?}");
+            ("unavailable".into(), format!("writer_defect: {defect:?}"))
+        }
         session::writer::UploadError::StorageCeiling => (
             engram_core::cloud::rows::STORAGE_CEILING_EXCEEDED.into(),
             engram_core::cloud::rows::STORAGE_CEILING_MESSAGE.into(),
@@ -22379,6 +22658,9 @@ fn session_upload_error(error: session::writer::UploadError, fallback: &str) -> 
     }
 }
 fn session_writer_stop_code(message: &str) -> &'static str {
+    if message.starts_with("writer_defect:") {
+        return "unavailable";
+    }
     if message.starts_with("session_union_foreign_object:") {
         "session_union_foreign_object"
     } else {
@@ -22396,9 +22678,6 @@ fn session_writer_error(error: session::writer::WriterError, fallback: &str) -> 
 }
 fn session_fold_error(error: session::state::FoldError) -> (String, String) {
     match error {
-        session::state::FoldError::ClaimConflict { watermark } => {
-            ("claim_seq_conflict".into(), watermark.to_string())
-        }
         session::state::FoldError::Invalid(error) => ("writer_fold_failed".into(), error),
     }
 }
@@ -41092,6 +41371,636 @@ mod tests {
         drop(proxy);
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn session_v3_f1_sweep_halt_degrades_health_and_null_clears_it() {
+        let (_path, state) = ceremony_test_state();
+        let account = [0xde; 16];
+        *state.health_cache.write().unwrap() = HealthSnapshot {
+            account_id: Some(account),
+            computed_at: Some(std::time::Instant::now()),
+            ..Default::default()
+        };
+        cloud::observe_sweep_health(account, &json!({"sweep_halted":null})).unwrap();
+        let before = state.health_report();
+        assert!(before.2["sweepHalted"].is_null());
+        assert!(!before.1.contains("Cloud cleanup stopped"));
+        cloud::observe_sweep_health(
+            account,
+            &json!({"sweep_halted":{"reason":"C1","at_ms":"9007199254740993"}}),
+        )
+        .unwrap();
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, HealthStatus::Degraded);
+        assert!(
+            detail.contains("Cloud cleanup stopped: C1; it needs an operator"),
+            "{detail}"
+        );
+        assert_eq!(
+            metrics["sweepHalted"],
+            json!({"reason":"C1","at_ms":"9007199254740993"})
+        );
+        cloud::observe_sweep_health(account, &json!({"sweep_halted":null})).unwrap();
+        let after = state.health_report();
+        assert!(after.2["sweepHalted"].is_null());
+        assert!(!after.1.contains("Cloud cleanup stopped"));
+        assert_eq!(after.0, before.0);
+    }
+
+    #[test]
+    fn session_v3_f1_idle_lease_does_not_even_resolve_a_cloud_target() {
+        let (_path, state) = ceremony_test_state();
+        let session = [0xdd; 16];
+        state
+            .session_register(&json!({"sessionRef":hex16(&session)}))
+            .unwrap();
+        let store = state.store.as_ref().unwrap();
+        let mut row = store.get_lease_state(session).unwrap().unwrap();
+        row.state = engram_store::LeaseState::Active;
+        store.put_lease_state(&row).unwrap();
+        state.session_scheduler_tick_with_target(|| {
+            panic!("idle renewal must do no configuration or network work")
+        });
+    }
+
+    #[test]
+    fn session_v3_f1_refusals_reach_door_codes_and_writer_defects_stop() {
+        use session::writer::UploadError as E;
+        let (_path, state) = ceremony_test_state();
+        let store = state.store.as_ref().unwrap();
+        for (wire, expected, code) in [
+            (
+                "device_lease_not_active",
+                E::DeviceLeaseNotActive,
+                "lease_acquiring",
+            ),
+            (
+                "device_lease_other_instance",
+                E::DeviceLeaseOtherInstance,
+                "lease_acquiring",
+            ),
+            (
+                "container_not_bound",
+                E::ContainerNotBound,
+                "lease_acquiring",
+            ),
+            ("taken_over", E::TakenOver, "lease_held_elsewhere"),
+            (
+                "container_handed_off",
+                E::ContainerHandedOff,
+                "container_handed_off",
+            ),
+            ("set_digest_mismatch", E::SetDigestMismatch, "unavailable"),
+            (
+                "closure_digest_mismatch",
+                E::ClosureDigestMismatch,
+                "unavailable",
+            ),
+            (
+                "addition_without_claim",
+                E::AdditionWithoutClaim,
+                "unavailable",
+            ),
+            ("claim_batch_conflict", E::ClaimBatchConflict, "unavailable"),
+        ] {
+            let decoded = E::from_status_body(409, &json!({"code":wire}).to_string());
+            assert_eq!(decoded, expected);
+            let (door, detail) = session_upload_error(decoded, "unavailable");
+            assert_eq!(door, code, "{wire}");
+            if matches!(
+                wire,
+                "set_digest_mismatch"
+                    | "closure_digest_mismatch"
+                    | "addition_without_claim"
+                    | "claim_batch_conflict"
+            ) {
+                assert!(expected.writer_defect(), "{wire} must stop the writer");
+                assert!(detail.starts_with("writer_defect:"));
+                let refused = state.persist_session_writer_stop(store, [0xef; 16], detail);
+                assert_eq!(refused.0, "unavailable");
+                assert!(state.session_history_errors().contains_key(&[0xef; 16]));
+            }
+            assert!(matches!(
+                E::from_status_body(503, &json!({"code":wire}).to_string()),
+                E::Rejected(_)
+            ));
+        }
+        for removed in [
+            "retired_id",
+            "delete_pending_reuse",
+            "object_id_bound_differently",
+            "claim_seq_conflict",
+            "session_root_delete_pending",
+            "session_union_foreign_object",
+        ] {
+            assert!(
+                matches!(
+                    E::from_status_body(409, &json!({"code":removed}).to_string()),
+                    E::Rejected(_)
+                ),
+                "{removed}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_v3_f1_first_admit_binds_before_write_and_lands_first_cas_real_worker() {
+        let _serial = SESSION_FIX_TESTS.lock().unwrap();
+        let session = [0xd1; 16];
+        let Some((worker, _path, state, _target, mut params)) = session_fix_worker(session) else {
+            return;
+        };
+        let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
+        let mut lose_bind_reply = true;
+        proxy.set_fault(Some(Box::new(move |request| {
+            if lose_bind_reply
+                && request
+                    .json_body
+                    .as_ref()
+                    .is_some_and(|b| b["operation"] == "v3.container_bind")
+            {
+                lose_bind_reply = false;
+                Some(engram_worker_harness::proxy::ProxyFault::DropResponse)
+            } else {
+                None
+            }
+        })));
+        params["workerUrl"] = json!(proxy.url());
+        let target = cloud::CloudTarget::new(
+            proxy.url(),
+            params["accountJwt"].as_str().unwrap().to_owned(),
+            None,
+        );
+        let ks = state.enrollment().unwrap();
+        target.ensure_worker_token(&ks).unwrap();
+        assert!(target.session_is_v3(ks.account_id).unwrap());
+        params["walBytes"] = json!("68656c6c6f");
+        let first = state.session_admit(&params).unwrap_err();
+        assert_eq!(first.0, "lease_acquiring", "{first:?}");
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(store.session_wal_watermark(session).unwrap(), 0);
+        let (_, bound) = session::device_lease::read(&target, ks.account_id, session).unwrap();
+        assert_eq!(bound.unwrap().bind_gen, 1);
+        let requests = proxy.take_requests();
+        let binds: Vec<_> = requests
+            .iter()
+            .filter_map(|r| r.json_body.as_ref())
+            .filter(|b| b["operation"] == "v3.container_bind")
+            .collect();
+        assert_eq!(
+            binds.len(),
+            2,
+            "lost bind reply must replay the same operation"
+        );
+        assert_eq!(binds[0], binds[1]);
+        let admitted = state.session_admit(&params).unwrap();
+        assert_eq!(
+            store.session_wal_watermark(session).unwrap(),
+            1,
+            "{admitted}"
+        );
+        let (_, container) = session::device_lease::read(&target, ks.account_id, session).unwrap();
+        assert_eq!(container.unwrap().head.seq, 1, "{admitted}");
+        let (blob, token) = read_current_session_token(&target, &ks, session)
+            .unwrap()
+            .unwrap();
+        assert_eq!(token.body.last_seq, 1);
+        assert!(!store
+            .session_upload_receipts_v3(session)
+            .unwrap()
+            .is_empty());
+        let key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let (epoch, bmk) = ks.write_key().unwrap();
+        let status = target.session_status(ks.account_id, session).unwrap();
+        let context = session::writer::TokenBuildContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: epoch,
+            bmk,
+            predecessor_header_hash: hex_to_32(status["currentHeaderHash"].as_str().unwrap())
+                .unwrap(),
+        };
+        let mut body = token.body.clone();
+        body.token_seq += 1;
+        body.predecessor_token_hash = token.body.plaintext_hash().unwrap();
+        let signed = body.sign(&key).unwrap();
+        let mut built = session::writer::build_checkpoint_token_v3(&context, body, &key).unwrap();
+        built.ancestry_header = engram_core::cloud::token::AncestryHeader::sign(
+            built.ancestry_header.body.clone(),
+            [0xf0; 32],
+            None,
+            &key,
+        )
+        .unwrap();
+        assert!(
+            verify_v3_token_bytes(&built.blob, &signed, &built.ancestry_header)
+                .unwrap_err()
+                .contains("do not match")
+        );
+        let mut union = engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
+            &built.body,
+            None,
+        )
+        .unwrap();
+        union.push(built.blob.object_id);
+        union.sort_unstable();
+        union.dedup();
+        let request = session::writer::token_cas_request(
+            token.body.term,
+            blob.object_b3(),
+            built,
+            None,
+            union,
+        );
+        let mut publisher = session::lease_driver::CloudTokenCasPublisher {
+            token_claim_seq: store.writer_claim_seq(session).unwrap().unwrap_or(0) + 1,
+            store,
+            target: target.clone(),
+            account_id: ks.account_id,
+            session_ref: session,
+            account_generation: ks.account_generation,
+        };
+        let refused = session::writer::TokenCasPublisher::cas(&mut publisher, request).unwrap_err();
+        assert!(
+            format!("{refused:?}").contains("invalid_input"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            target.session_status(ks.account_id, session).unwrap()["tokenSeq"],
+            1
+        );
+    }
+
+    #[test]
+    fn session_v3_f1_competing_creators_expired_takeover_and_delayed_release_real_worker() {
+        use engram_core::cloud::v3::session::{Hex, SessionRequest};
+        use session::lease_driver::{CloudLeaseTransport, LeaseTransport, TransportError};
+        let _serial = SESSION_FIX_TESTS.lock().unwrap();
+        let session = [0xd4; 16];
+        let Some((worker, _path, state, target, params)) = session_fix_worker(session) else {
+            return;
+        };
+        let ks = state.enrollment().unwrap();
+        target.ensure_worker_token(&ks).unwrap();
+        let mut first = CloudLeaseTransport {
+            target: target.clone(),
+            account_id: ks.account_id,
+            session_ref: session,
+            holder: ks.device_pseudonym,
+        };
+        let acquired = first.acquire(session, [1; 16], false).unwrap();
+        let release = SessionRequest::ContainerRelease {
+            session_ref: Hex(session),
+            term: acquired.term,
+            instance_id: Hex(session::device_lease::instance_id()),
+            expected_seq: 0,
+            expected_bind_gen: 1,
+        };
+        first
+            .release_bound(session, acquired.term, Some(1))
+            .unwrap();
+        first.acquire(session, [2; 16], false).unwrap();
+        assert!(session::device_lease::send(&target, ks.account_id, release).is_err());
+        let (_, container) = session::device_lease::read(&target, ks.account_id, session).unwrap();
+        let container = container.unwrap();
+        assert_eq!(container.bind_gen, 3);
+        assert!(!container.released);
+        let other = fold_scale_worker::second_device(&worker, &state);
+        let next = cloud::CloudTarget::new(
+            worker.base_url(),
+            params["accountJwt"].as_str().unwrap().to_owned(),
+            None,
+        );
+        next.ensure_worker_token(&other).unwrap();
+        let mut second = CloudLeaseTransport {
+            target: next.clone(),
+            account_id: other.account_id,
+            session_ref: session,
+            holder: other.device_pseudonym,
+        };
+        assert_eq!(
+            second.acquire(session, [3; 16], false).unwrap_err(),
+            TransportError::ForeignHolder
+        );
+        let ks = state.enrollment().unwrap();
+        let current = cloud::CloudTarget::new(
+            worker.base_url(),
+            params["accountJwt"].as_str().unwrap().to_owned(),
+            None,
+        );
+        current.ensure_worker_token(&ks).unwrap();
+        current
+            .v3_session_request(
+                ks.account_id,
+                &json!({"operation":"v3.container_read","session_ref":Hex(session)}),
+            )
+            .unwrap();
+        let mut client = worker.client_for_account(ks.account_id).unwrap();
+        client
+            .mint_worker_token(
+                ks.account_id,
+                &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+                ks.control_head,
+                ks.account_generation,
+            )
+            .unwrap();
+        struct SessionClock(Option<u64>);
+        impl Drop for SessionClock {
+            fn drop(&mut self) {
+                cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(self.0));
+            }
+        }
+        let _clock = SessionClock(
+            cloud::SESSION_TEST_NOW_MS
+                .with(|clock| clock.replace(Some(session_wall_now_ms() + 61_000))),
+        );
+        next.session_runtime(ks.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .expire_for_test();
+        second.acquire(session, [4; 16], false).unwrap();
+        let (_, container) = session::device_lease::read(&next, ks.account_id, session).unwrap();
+        assert_eq!(container.unwrap().holder_device.0, other.device_pseudonym);
+        current
+            .session_runtime(ks.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .expire_for_test();
+        let refused = session_door::writable_using(&state, session, Some(current)).unwrap_err();
+        assert_eq!(refused["error"], "lease_held_elsewhere", "{refused}");
+        assert_eq!(
+            state.session_force_take(&params).unwrap_err().0,
+            "confirmation_required"
+        );
+        let mut forced = params.clone();
+        forced["confirm"] = json!(true);
+        let taken = state.session_force_take(&forced).unwrap();
+        assert_eq!(taken["leaseState"], "active");
+        let (_, taken) = session::device_lease::read(&next, ks.account_id, session).unwrap();
+        assert_eq!(taken.unwrap().holder_device.0, ks.device_pseudonym);
+        let store = state.store.as_ref().unwrap();
+        let mut row = store.get_lease_state(session).unwrap().unwrap();
+        row.state = engram_store::LeaseState::Parked;
+        store.put_lease_state(&row).unwrap();
+        let mut retry = params.clone();
+        retry["retryGeneration"] = json!(1);
+        assert_eq!(
+            state.session_park_repair(&retry).unwrap()["leaseState"],
+            "active"
+        );
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .session_wal_watermark(session)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn session_v3_f1_park_abandon_is_local_and_keeps_wal() {
+        let (_path, state) = ceremony_test_state();
+        let session = [0xdc; 16];
+        state
+            .session_register(&json!({"sessionRef":hex16(&session)}))
+            .unwrap();
+        let store = state.store.as_ref().unwrap();
+        let mut row = store.get_lease_state(session).unwrap().unwrap();
+        row.state = engram_store::LeaseState::Parked;
+        store.put_lease_state(&row).unwrap();
+        store.append_session_wal(session, b"local").unwrap();
+        let abandoned = state
+            .session_park_repair(&json!({"sessionRef":hex16(&session),"abandon":true}))
+            .unwrap();
+        assert_eq!(abandoned["leaseState"], "inactive");
+        assert_eq!(store.session_wal_watermark(session).unwrap(), 1);
+        assert!(store.session_written_at_v3(session).unwrap().is_none());
+    }
+
+    struct F1PendingCas {
+        fixture: SessionFixFixture,
+        proxy: engram_worker_harness::proxy::RecordingProxy,
+        request: engram_core::cloud::session_gateway::TokenCasRequest,
+    }
+
+    fn f1_pending_cas(session: [u8; 16]) -> Option<F1PendingCas> {
+        let (worker, path, state, _target, mut params) = session_fix_worker(session)?;
+        let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
+        params["workerUrl"] = json!(proxy.url());
+        let target = cloud::CloudTarget::new(
+            proxy.url(),
+            params["accountJwt"].as_str().unwrap().into(),
+            None,
+        );
+        let ks = state.enrollment().unwrap();
+        target.ensure_worker_token(&ks).unwrap();
+        assert_eq!(
+            session_door::writable_using(&state, session, Some(target.clone())).unwrap_err()
+                ["error"],
+            "lease_acquiring"
+        );
+        let store = state.store.as_ref().unwrap();
+        store.append_session_wal(session, b"hello").unwrap();
+        session::lease_driver::TOKEN_CAS_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|| {
+                panic!("interrupt after token upload before CAS")
+            }))
+        });
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || state.drive_session_writer_once(&target, &ks, session, false)
+        ))
+        .is_err());
+        let encoded = store.session_cas_intent_v3(session).unwrap().unwrap();
+        let request =
+            engram_core::cloud::session_gateway::TokenCasRequest::decode(&encoded).unwrap();
+        assert!(store
+            .session_upload_receipts_v3(session)
+            .unwrap()
+            .iter()
+            .any(|proof| proof.object_id.0 == request.new_blob.object_id));
+        Some(F1PendingCas {
+            fixture: (worker, path, state, target, params),
+            proxy,
+            request,
+        })
+    }
+
+    fn f1_token_collision_remints(deleting: bool) {
+        let _serial = SESSION_FIX_TESTS.lock().unwrap();
+        let session = [if deleting { 0xe8 } else { 0xe7 }; 16];
+        let Some((worker, _path, state, _target, params)) = session_fix_worker(session) else {
+            return;
+        };
+        let ks = state.enrollment().unwrap();
+        let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
+        let target = cloud::CloudTarget::new(
+            proxy.url(),
+            params["accountJwt"].as_str().unwrap().into(),
+            None,
+        );
+        target.ensure_worker_token(&ks).unwrap();
+        assert_eq!(
+            session_door::writable_using(&state, session, Some(target.clone())).unwrap_err()
+                ["error"],
+            "lease_acquiring"
+        );
+        let store = state.store.as_ref().unwrap();
+        store.append_session_wal(session, b"hello").unwrap();
+        let refused_id = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let observed = refused_id.clone();
+        let client = worker.client_for_account(ks.account_id).unwrap();
+        let mut injected = false;
+        proxy.set_fault(Some(Box::new(move |request| {
+            if let Some(body)=request.json_body.as_ref().filter(|body|body["operation"]=="v3.session_claim_batch") {
+                for value in body["claims"].as_array().unwrap() {
+                    let claim:engram_core::client_ops::PublishClaim=serde_json::from_value(value.clone()).unwrap();
+                    if claim.object_type==engram_core::envelope::ObjectType::Token as u8 && observed.lock().unwrap().is_none() {
+                        *observed.lock().unwrap()=Some(claim.object_id);
+                    }
+                }
+            }
+            let object=*observed.lock().unwrap();
+            if let Some(object)=object {
+                let token_put=request.method=="PUT" && request.path.ends_with(&hex16(&object));
+                let token_claim=request.json_body.as_ref().is_some_and(|body|body["operation"]=="v3.session_claim_batch");
+                if !injected && ((deleting && token_claim) || (!deleting && token_put)) {
+                    injected=true;
+                    // The deletion gate refuses a claim; a conflicting R2 object
+                    // refuses the following PUT. Neither may reuse the token id.
+                    let data=if deleting {json!({"action":"deleted","id":object,"deleted_at":0,"state":0})}
+                        else {json!({"action":"object","key":format!("{}/{}",hex16(&ks.account_id),hex16(&object)),"bytes":[1,2,3]})};
+                    let reply=client.post_v2(ks.account_id,"test-v3",&json!({"operation":"sweep_fixture","data":data}),engram_worker_harness::V2Credential::AccountJwt).unwrap();
+                    assert_eq!(reply.status,200,"{}",reply.text());
+                }
+            }
+            None
+        })));
+        proxy.take_requests();
+        let refused = state
+            .drive_session_writer_once(&target, &ks, session, false)
+            .err()
+            .expect("the token upload must be refused");
+        assert!(
+            refused.1.contains(if deleting {
+                "ObjectBeingDeleted"
+            } else {
+                "ObjectExists"
+            }),
+            "{refused:?}"
+        );
+        let object = refused_id.lock().unwrap().unwrap();
+        assert!(
+            store.session_cas_intent_v3(session).unwrap().is_none(),
+            "refused token must not remain replayable"
+        );
+        assert!(store
+            .session_upload_receipts_v3(session)
+            .unwrap()
+            .iter()
+            .all(|proof| proof.object_id.0 != object));
+        let refused_requests = proxy.take_requests();
+        if !deleting {
+            assert!(
+                refused_requests
+                    .iter()
+                    .any(|r| r.method == "PUT" && r.path.ends_with(&hex16(&object))),
+                "the real R2 PUT must refuse the conflicting object"
+            );
+        }
+        proxy.set_fault(None);
+        let retry_at = store
+            .writer_schedule(session)
+            .unwrap()
+            .map_or(0, |schedule| schedule.0);
+        let wait = retry_at.saturating_sub(session_wall_now_ms());
+        assert!(wait < 2_000);
+        std::thread::sleep(std::time::Duration::from_millis(wait + 1));
+        state
+            .drive_session_writer_once(&target, &ks, session, false)
+            .unwrap();
+        let (_, current) = session::device_lease::read(&target, ks.account_id, session).unwrap();
+        let current = current.unwrap();
+        assert_eq!(current.head.seq, 1);
+        assert_ne!(current.head.token_object_id.unwrap().0, object);
+        assert!(
+            !proxy
+                .take_requests()
+                .iter()
+                .any(|r| r.method == "PUT" && r.path.ends_with(&hex16(&object))),
+            "the refused id must never be retried"
+        );
+        assert_eq!(store.session_wal_watermark(session).unwrap(), 1);
+    }
+
+    #[test]
+    fn session_v3_f1_token_object_exists_remints_before_retry_real_worker() {
+        f1_token_collision_remints(false);
+    }
+
+    #[test]
+    fn session_v3_f1_token_object_being_deleted_remints_before_retry_real_worker() {
+        f1_token_collision_remints(true);
+    }
+
+    #[test]
+    fn session_v3_f1_cas_expired_claims_are_reclaimed_and_reuploaded_real_worker() {
+        use engram_core::cloud::v3::session::Hex;
+        let _serial = SESSION_FIX_TESTS.lock().unwrap();
+        let session = [0xe9; 16];
+        let Some(f) = f1_pending_cas(session) else {
+            return;
+        };
+        let (_worker, _path, state, target, _params) = &f.fixture;
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        let old = store.session_upload_receipts_v3(session).unwrap();
+        struct Clock(Option<u64>);
+        impl Drop for Clock {
+            fn drop(&mut self) {
+                cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(self.0));
+            }
+        }
+        let _clock = Clock(cloud::SESSION_TEST_NOW_MS.with(|clock| clock.get()));
+        let base = session_wall_now_ms();
+        // Advance beyond claim expiry while keeping the same device term live.
+        // Otherwise a lease refusal would hide the expired-receipt rule.
+        for step in 1..=31 {
+            cloud::SESSION_TEST_NOW_MS.with(|clock| clock.set(Some(base + step * 30_000)));
+            target.v3_session_request(ks.account_id,&json!({"operation":"v3.device_lease_renew","term":f.request.expected_term,"instance_id":Hex(session::device_lease::instance_id())})).unwrap();
+        }
+        let refused = state
+            .drive_session_writer_once(target, &ks, session, false)
+            .err()
+            .expect("the expired claim must be refused");
+        assert!(refused.1.contains("ClaimExpired"), "{refused:?}");
+        assert!(store.session_cas_intent_v3(session).unwrap().is_none());
+        assert!(store
+            .session_upload_receipts_v3(session)
+            .unwrap()
+            .is_empty());
+        assert!(store.completed_tail_uploads(session).unwrap().is_empty());
+        assert_eq!(store.session_wal_watermark(session).unwrap(), 1);
+        f.proxy.take_requests();
+        state
+            .drive_session_writer_once(target, &ks, session, false)
+            .unwrap();
+        let requests = f.proxy.take_requests();
+        assert!(
+            requests.iter().filter(|r| r.method == "PUT").count() >= 2,
+            "both tail and token require fresh uploads"
+        );
+        let new = store.session_upload_receipts_v3(session).unwrap();
+        assert_eq!(new.len(), 2);
+        assert!(new
+            .iter()
+            .all(|proof| old.iter().all(|old| old.batch_id != proof.batch_id)));
+        let (_, current) = session::device_lease::read(target, ks.account_id, session).unwrap();
+        assert_eq!(current.unwrap().head.seq, 1);
     }
 
     fn session_fix_acquire(

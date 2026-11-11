@@ -600,22 +600,69 @@ fn trim(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
 /// acquired session has a cloud token, the scheduler verifies and imports its
 /// records before allowing new appends.
 pub(crate) fn writable(state: &EngramState, session_ref: [u8; 16]) -> Result<()> {
+    writable_using(state, session_ref, None)
+}
+
+pub(crate) fn writable_using(
+    state: &EngramState,
+    session_ref: [u8; 16],
+    supplied: Option<crate::cloud::CloudTarget>,
+) -> Result<()> {
     let store = state
         .store
         .as_ref()
         .ok_or_else(|| refusal("lease_unavailable"))?;
-    let lease = store
+    let mut lease = store
         .get_lease_state(session_ref)
         .map_err(storage)?
         .map_or(LeaseState::Inactive, |row| row.state);
-    if lease_admits(lease)? {
+    if lease != LeaseState::TakeoverVerify
+        && lease_admits(lease)?
+        && state.enrollment().is_none_or(|ks| {
+            session::device_lease::admits(ks.account_id, ks.device_pseudonym, session_ref)
+        })
+    {
         return Ok(());
     }
-    let ks = state
-        .enrollment()
-        .ok_or_else(|| refusal("lease_unavailable"))?;
-    let target = crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
-        .ok_or_else(|| refusal("lease_unavailable"))?;
+    let ks = state.enrollment().ok_or_else(|| {
+        refusal(if lease == LeaseState::TakeoverVerify {
+            "lease_acquiring"
+        } else {
+            "lease_unavailable"
+        })
+    })?;
+    let target = supplied
+        .or_else(|| crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref()))
+        .ok_or_else(|| {
+            refusal(if lease == LeaseState::TakeoverVerify {
+                "lease_acquiring"
+            } else {
+                "lease_unavailable"
+            })
+        })?;
+    let v3 = target
+        .session_is_v3(ks.account_id)
+        .map_err(|_| refusal("unavailable"))?;
+    if lease == LeaseState::TakeoverVerify {
+        if v3 {
+            state
+                .complete_takeover_verify(&target, &ks, session_ref)
+                .map_err(route_error)?;
+        }
+        return Err(refusal("lease_acquiring"));
+    }
+    if v3 && matches!(lease, LeaseState::Active | LeaseState::Uncertain) {
+        let mut row = store
+            .get_lease_state(session_ref)
+            .map_err(storage)?
+            .ok_or_else(|| refusal("unavailable"))?;
+        row.state = LeaseState::LocalOnly;
+        row.acquire_id = None;
+        store.put_lease_state(&row).map_err(storage)?;
+        lease = LeaseState::LocalOnly;
+    } else if !v3 && lease_admits(lease)? {
+        return Ok(());
+    }
     let ks = state
         .enrollment()
         .ok_or_else(|| refusal("lease_unavailable"))?;
@@ -648,12 +695,24 @@ pub(crate) fn writable(state: &EngramState, session_ref: [u8; 16]) -> Result<()>
     if acquired.is_err() {
         if matches!(
             acquired,
+            Err(session::lease_driver::DriverError::Transport(
+                session::lease_driver::TransportError::HandedOff
+            ))
+        ) {
+            return Err(refusal("container_handed_off"));
+        }
+        if matches!(
+            acquired,
             Err(session::lease_driver::DriverError::ForeignHolder)
         ) {
+            state
+                .verify_foreign_session(&target, &ks, session_ref)
+                .map_err(route_error)?;
             return Err(refusal("lease_held_elsewhere"));
         }
         return Err(refusal(
-            if lease == LeaseState::AcquireAmbiguous
+            if v3
+                || lease == LeaseState::AcquireAmbiguous
                 || matches!(acquired, Err(session::lease_driver::DriverError::Ambiguous))
             {
                 "lease_acquiring"
@@ -663,13 +722,23 @@ pub(crate) fn writable(state: &EngramState, session_ref: [u8; 16]) -> Result<()>
         ));
     }
     let cache = read_cache(state, &ks, session_ref).map_err(route_error)?;
-    match crate::read_current_session_token_cached(&target, &ks, session_ref, Some(&cache))
-        .map_err(|_| refusal("lease_unavailable"))?
-    {
-        None => state
-            .complete_takeover_verify(&target, &ks, session_ref)
-            .map_err(route_error),
-        Some(_) => Err(refusal("lease_acquiring")),
+    let verified =
+        match crate::read_current_session_token_cached(&target, &ks, session_ref, Some(&cache))
+            .map_err(|_| refusal("lease_unavailable"))?
+        {
+            None => state
+                .complete_takeover_verify(&target, &ks, session_ref)
+                .map_err(route_error),
+            Some(_) if v3 => state
+                .complete_takeover_verify(&target, &ks, session_ref)
+                .map_err(route_error),
+            Some(_) => Err(refusal("lease_acquiring")),
+        };
+    verified?;
+    if v3 {
+        Err(refusal("lease_acquiring"))
+    } else {
+        Ok(())
     }
 }
 
@@ -718,6 +787,11 @@ fn admit_locally(
         .unwrap_or(0);
     if from != end {
         return Err(json!({"error":"offset_mismatch","expectedOffset":end}));
+    }
+    if state.enrollment().is_some_and(|ks| {
+        !session::device_lease::admits(ks.account_id, ks.device_pseudonym, session_ref)
+    }) {
+        return Ok(None);
     }
     let lease = store
         .get_lease_state(session_ref)

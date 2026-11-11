@@ -338,7 +338,6 @@ pub fn visit_records(
 #[derive(Debug)]
 pub enum FoldError {
     Invalid(String),
-    ClaimConflict { watermark: u64 },
 }
 impl From<String> for FoldError {
     fn from(error: String) -> Self {
@@ -358,9 +357,6 @@ impl From<crate::cloud::CloudError> for FoldError {
 impl From<super::writer::UploadError> for FoldError {
     fn from(error: super::writer::UploadError) -> Self {
         match error {
-            super::writer::UploadError::ClaimSeqConflict { watermark } => {
-                Self::ClaimConflict { watermark }
-            }
             super::writer::UploadError::StorageCeiling => Self::Invalid(format!(
                 "fold upload: {}",
                 engram_core::cloud::rows::STORAGE_CEILING_MESSAGE

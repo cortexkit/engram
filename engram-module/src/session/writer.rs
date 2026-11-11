@@ -135,12 +135,18 @@ impl WalSource for StoreWalSource<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadError {
     BatchFloor { retry_after_do_ms: u64 },
-    DeletePendingReuse,
-    RetiredId,
-    ObjectIdBoundDifferently,
-    ClaimSeqConflict { watermark: u64 },
-    SessionRootDeletePending,
-    SessionUnionForeignObject,
+    DeviceLeaseNotActive,
+    DeviceLeaseOtherInstance,
+    ContainerNotBound,
+    TakenOver,
+    ContainerHandedOff,
+    ObjectExists,
+    ObjectBeingDeleted,
+    ClaimExpired,
+    SetDigestMismatch,
+    ClosureDigestMismatch,
+    AdditionWithoutClaim,
+    ClaimBatchConflict,
     CloudPlaneVersionMismatch,
     StorageCeiling,
     Rejected(String),
@@ -159,15 +165,18 @@ impl UploadError {
                 .filter(|retry| *retry > 0)
                 .map(|retry_after_do_ms| Self::BatchFloor { retry_after_do_ms })
                 .unwrap_or_else(|| Self::Rejected(body.to_owned())),
-            (409, Some("delete_pending_reuse")) => Self::DeletePendingReuse,
-            (409, Some("retired_id")) => Self::RetiredId,
-            (409, Some("object_id_bound_differently")) => Self::ObjectIdBoundDifferently,
-            (409, Some("session_root_delete_pending")) => Self::SessionRootDeletePending,
-            (409, Some("session_union_foreign_object")) => Self::SessionUnionForeignObject,
-            (409, Some("claim_seq_conflict")) => match value["watermark"].as_u64() {
-                Some(watermark) => Self::ClaimSeqConflict { watermark },
-                None => Self::Rejected(body.to_string()),
-            },
+            (409, Some("device_lease_not_active")) => Self::DeviceLeaseNotActive,
+            (409, Some("device_lease_other_instance")) => Self::DeviceLeaseOtherInstance,
+            (409, Some("container_not_bound")) => Self::ContainerNotBound,
+            (409, Some("taken_over")) => Self::TakenOver,
+            (409, Some("container_handed_off")) => Self::ContainerHandedOff,
+            (409, Some("object_exists")) => Self::ObjectExists,
+            (409, Some("object_being_deleted")) => Self::ObjectBeingDeleted,
+            (409, Some("claim_expired")) => Self::ClaimExpired,
+            (409, Some("set_digest_mismatch")) => Self::SetDigestMismatch,
+            (409, Some("closure_digest_mismatch")) => Self::ClosureDigestMismatch,
+            (409, Some("addition_without_claim")) => Self::AdditionWithoutClaim,
+            (409, Some("claim_batch_conflict")) => Self::ClaimBatchConflict,
             (426, Some("cloud_plane_version_mismatch")) => Self::CloudPlaneVersionMismatch,
             // The account's storage safety ceiling refused the claim; nothing
             // was admitted, so the pending claim stays for a later retry. Both
@@ -181,12 +190,16 @@ impl UploadError {
     }
 
     pub fn consumes_pending_claim(&self) -> bool {
+        matches!(self, Self::ObjectExists | Self::ObjectBeingDeleted)
+    }
+
+    pub fn writer_defect(&self) -> bool {
         matches!(
             self,
-            Self::DeletePendingReuse
-                | Self::RetiredId
-                | Self::ObjectIdBoundDifferently
-                | Self::ClaimSeqConflict { .. }
+            Self::SetDigestMismatch
+                | Self::ClosureDigestMismatch
+                | Self::AdditionWithoutClaim
+                | Self::ClaimBatchConflict
         )
     }
 }
@@ -238,6 +251,9 @@ impl From<&PendingTailClaim> for engram_store::PendingTailClaimRow {
 
 pub trait TailUploader {
     fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError>;
+    fn receipt(&self, _object: [u8; 16]) -> Option<engram_core::cloud::v3::session::Uploaded> {
+        None
+    }
     fn wire_metadata(&self, upload: &TailUpload) -> Result<(u64, [u8; 32]), UploadError> {
         Ok((
             upload.bytes.len() as u64,
@@ -707,7 +723,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                         .clear_pending_tail_claim(self.session_ref)
                         .map_err(|error| WriterError::Wal(error.to_string()))?;
                     self.pending_tail = None;
-                    return Err(WriterError::Upload(UploadError::ObjectIdBoundDifferently));
+                    return Err(WriterError::Upload(UploadError::ClaimExpired));
                 }
                 claim
             } else {
@@ -796,13 +812,16 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                     // the pending claim. Recovery can then reference the same
                     // uploaded object without resealing under a rotated key.
                     store
-                        .complete_tail_upload(&engram_store::CompletedTailUploadRow {
-                            claim: (&claim).into(),
-                            raw_len: completed.len,
-                            raw_b3: completed.digest,
-                            wire_len: completed.wire_len,
-                            wire_b3: completed.wire_b3,
-                        })
+                        .complete_tail_upload_v3(
+                            &engram_store::CompletedTailUploadRow {
+                                claim: (&claim).into(),
+                                raw_len: completed.len,
+                                raw_b3: completed.digest,
+                                wire_len: completed.wire_len,
+                                wire_b3: completed.wire_b3,
+                            },
+                            self.uploader.receipt(claim.object_id).as_ref(),
+                        )
                         .map_err(|error| WriterError::Wal(error.to_string()))?;
                     self.next_claim_seq =
                         self.next_claim_seq.max(claim.claim_seq.saturating_add(1));
@@ -952,6 +971,24 @@ pub fn build_checkpoint_token(
     holder_key: &SigningKey,
     fold_marker: Option<&FoldMarker>,
 ) -> Result<BuiltToken, TokenError> {
+    build_checkpoint_token_with_digest(context, body, holder_key, fold_marker, false)
+}
+
+pub fn build_checkpoint_token_v3(
+    context: &TokenBuildContext,
+    body: TokenBody,
+    holder_key: &SigningKey,
+) -> Result<BuiltToken, TokenError> {
+    build_checkpoint_token_with_digest(context, body, holder_key, None, true)
+}
+
+fn build_checkpoint_token_with_digest(
+    context: &TokenBuildContext,
+    body: TokenBody,
+    holder_key: &SigningKey,
+    fold_marker: Option<&FoldMarker>,
+    v3: bool,
+) -> Result<BuiltToken, TokenError> {
     let signed = body.sign(holder_key)?;
     let mut object_id = [0u8; 16];
     getrandom::getrandom(&mut object_id).expect("OS CSPRNG");
@@ -968,7 +1005,7 @@ pub fn build_checkpoint_token(
     let blob = TokenBlob::seal(object_id, &context.bmk, &object_context, &nonce, &signed)?;
     let ancestry_header = AncestryHeader::sign(
         body.header_body_with_predecessor_hash(context.predecessor_header_hash)?,
-        blob.wire_b3(),
+        if v3 { blob.object_b3() } else { blob.wire_b3() },
         fold_marker,
         holder_key,
     )?;
@@ -1588,33 +1625,33 @@ mod tests {
             ),
             (
                 409,
-                serde_json::json!({"code": "delete_pending_reuse"}),
-                UploadError::DeletePendingReuse,
+                serde_json::json!({"code": "object_exists"}),
+                UploadError::ObjectExists,
             ),
             (
                 409,
-                serde_json::json!({"code": "retired_id"}),
-                UploadError::RetiredId,
+                serde_json::json!({"code": "object_being_deleted"}),
+                UploadError::ObjectBeingDeleted,
             ),
             (
                 409,
-                serde_json::json!({"code": "object_id_bound_differently"}),
-                UploadError::ObjectIdBoundDifferently,
+                serde_json::json!({"code": "claim_expired"}),
+                UploadError::ClaimExpired,
             ),
             (
                 409,
-                serde_json::json!({"code": "claim_seq_conflict", "watermark": 400}),
-                UploadError::ClaimSeqConflict { watermark: 400 },
+                serde_json::json!({"code": "claim_batch_conflict"}),
+                UploadError::ClaimBatchConflict,
             ),
             (
                 409,
-                serde_json::json!({"code":"session_union_foreign_object"}),
-                UploadError::SessionUnionForeignObject,
+                serde_json::json!({"code":"addition_without_claim"}),
+                UploadError::AdditionWithoutClaim,
             ),
             (
                 409,
-                serde_json::json!({"code":"session_root_delete_pending"}),
-                UploadError::SessionRootDeletePending,
+                serde_json::json!({"code":"set_digest_mismatch"}),
+                UploadError::SetDigestMismatch,
             ),
             (
                 426,
@@ -1652,7 +1689,7 @@ mod tests {
             UploadError::from_status_body(503, r#"{"code":"session_root_delete_pending"}"#),
             UploadError::Rejected(_)
         ));
-        assert!(!UploadError::SessionRootDeletePending.consumes_pending_claim());
+        assert!(!UploadError::ClaimExpired.consumes_pending_claim());
         assert!(!UploadError::StorageCeiling.consumes_pending_claim());
     }
 
@@ -1714,7 +1751,7 @@ mod tests {
     struct RefusingUpload;
     impl TailUploader for RefusingUpload {
         fn put_tail(&mut self, _: TailUpload) -> Result<(), UploadError> {
-            Err(UploadError::RetiredId)
+            Err(UploadError::ObjectExists)
         }
     }
 
@@ -1727,10 +1764,59 @@ mod tests {
         writer.barrier().unwrap();
         assert!(matches!(
             writer.upload_after_barrier(&store, now),
-            Err(WriterError::Upload(UploadError::RetiredId))
+            Err(WriterError::Upload(UploadError::ObjectExists))
         ));
         assert_eq!(store.writer_claim_seq(session_ref).unwrap(), Some(1));
         assert!(store.pending_tail_claim(session_ref).unwrap().is_none());
+    }
+
+    #[test]
+    fn f1_object_refusals_remint_but_claim_expiry_reclaims_the_same_object() {
+        struct Once {
+            error: UploadError,
+            ids: Vec<[u8; 16]>,
+        }
+        impl TailUploader for Once {
+            fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError> {
+                self.ids.push(upload.object_id);
+                if self.ids.len() == 1 {
+                    Err(self.error.clone())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        for error in [
+            UploadError::ObjectExists,
+            UploadError::ObjectBeingDeleted,
+            UploadError::ClaimExpired,
+        ] {
+            let (_dir, store) = test_store();
+            let now = Instant::now();
+            let mut writer = WriterLoop::new(
+                [0xe1; 16],
+                Wal { watermark: 1 },
+                Once {
+                    error: error.clone(),
+                    ids: vec![],
+                },
+                now,
+            );
+            writer.barrier().unwrap();
+            assert!(
+                matches!(writer.upload_after_barrier(&store, now), Err(WriterError::Upload(e)) if e == error)
+            );
+            writer
+                .upload_after_barrier(&store, now + Duration::from_secs(1))
+                .unwrap();
+            let (_, uploader) = writer.into_parts();
+            assert_eq!(uploader.ids.len(), 2);
+            assert_eq!(
+                uploader.ids[0] == uploader.ids[1],
+                error == UploadError::ClaimExpired,
+                "{error:?}"
+            );
+        }
     }
 
     #[test]

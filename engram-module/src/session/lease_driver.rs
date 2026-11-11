@@ -19,6 +19,9 @@ pub enum TransportError {
     Timeout,
     Rejected(String),
     Unavailable(String),
+    Acquiring,
+    ForeignHolder,
+    HandedOff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +64,17 @@ pub trait LeaseTransport {
     ) -> Result<AcquireReply, TransportError>;
     fn renew(&mut self, session_ref: [u8; 16], term: u64) -> Result<RenewReply, TransportError>;
     fn release(&mut self, session_ref: [u8; 16], term: u64) -> Result<(), TransportError>;
+    fn bind_generation(&self, _session: [u8; 16]) -> Option<u64> {
+        None
+    }
+    fn release_bound(
+        &mut self,
+        session: [u8; 16],
+        term: u64,
+        _generation: Option<u64>,
+    ) -> Result<(), TransportError> {
+        self.release(session, term)
+    }
     fn signed_read(&mut self, session_ref: [u8; 16]) -> Result<LeaseRead, TransportError>;
 }
 
@@ -101,6 +115,7 @@ pub struct LeaseDriver<T> {
     renewal_deadline_unix_ms: Option<u64>,
     persisted: LeaseRow,
     observed_expiry_do_ms: Option<u64>,
+    release_generation: Option<u64>,
 }
 
 impl<T: LeaseTransport> LeaseDriver<T> {
@@ -134,6 +149,7 @@ impl<T: LeaseTransport> LeaseDriver<T> {
                 return Self::load(&store, session_ref, transport);
             }
         };
+        let release_generation = transport.bind_generation(session_ref);
         Ok(Self {
             store,
             transport,
@@ -143,6 +159,7 @@ impl<T: LeaseTransport> LeaseDriver<T> {
             renewal_deadline_unix_ms,
             persisted,
             observed_expiry_do_ms: None,
+            release_generation,
         })
     }
 
@@ -187,6 +204,23 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         self.persist()?;
         match self.transport.acquire(self.session_ref, acquire_id, force) {
             Ok(reply) => self.complete_acquire(reply),
+            Err(TransportError::Acquiring) => {
+                self.state =
+                    session_lease::transition(self.state, LeaseEvent::AcquireTimedOut).state;
+                self.persist()?;
+                Err(DriverError::Ambiguous)
+            }
+            Err(TransportError::ForeignHolder) => {
+                self.state =
+                    session_lease::transition(self.state, LeaseEvent::AcquireSuperseded).state;
+                self.acquire_id = None;
+                self.store.put_lease_loss_cause(
+                    self.session_ref,
+                    Some(engram_store::LeaseLossCause::ForeignHolder),
+                )?;
+                self.persist()?;
+                Err(DriverError::ForeignHolder)
+            }
             Err(error) => {
                 self.state =
                     session_lease::transition(self.state, LeaseEvent::AcquireTimedOut).state;
@@ -327,6 +361,7 @@ impl<T: LeaseTransport> LeaseDriver<T> {
     }
 
     fn complete_acquire(&mut self, reply: AcquireReply) -> Result<AcquireReply, DriverError> {
+        self.release_generation = self.transport.bind_generation(self.session_ref);
         self.state = session_lease::transition(
             self.state,
             LeaseEvent::AcquireSucceeded { term: reply.term },
@@ -611,7 +646,9 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         // durable. Carry the send error through the same signed readback that
         // the adjacent renewal path already uses, then surface it only if the
         // read proves that we still hold this term.
-        let send_outcome = self.transport.release(self.session_ref, term);
+        let send_outcome =
+            self.transport
+                .release_bound(self.session_ref, term, self.release_generation);
         match send_outcome {
             Ok(()) => self.complete_release(),
             Err(send_error) => match self.transport.signed_read(self.session_ref) {
@@ -652,7 +689,9 @@ impl<T: LeaseTransport> LeaseDriver<T> {
             }
             _ => return Err(DriverError::AdmissionRefused),
         };
-        self.persist()
+        self.persist()?;
+        self.store.clear_session_authority_v3(self.session_ref)?;
+        Ok(())
     }
 
     fn release_readback_unknown(&mut self) -> Result<(), DriverError> {
@@ -812,6 +851,37 @@ pub struct CloudLeaseTransport {
 }
 
 impl LeaseTransport for CloudLeaseTransport {
+    fn bind_generation(&self, session: [u8; 16]) -> Option<u64> {
+        self.target
+            .session_runtime(self.account_id)
+            .ok()?
+            .lock()
+            .ok()?
+            .bind_generation(session)
+    }
+
+    fn release_bound(
+        &mut self,
+        session: [u8; 16],
+        term: u64,
+        generation: Option<u64>,
+    ) -> Result<(), TransportError> {
+        if self
+            .target
+            .session_is_v3(self.account_id)
+            .map_err(cloud_transport_error)?
+        {
+            return self
+                .target
+                .session_runtime(self.account_id)
+                .map_err(cloud_transport_error)?
+                .lock()
+                .expect("device lease")
+                .release(&self.target, self.account_id, session, term, generation)
+                .map_err(cloud_transport_error);
+        }
+        self.release(session, term)
+    }
     fn holder(&self) -> [u8; 16] {
         self.holder
     }
@@ -822,6 +892,33 @@ impl LeaseTransport for CloudLeaseTransport {
         acquire_id: [u8; 16],
         force: bool,
     ) -> Result<AcquireReply, TransportError> {
+        if self
+            .target
+            .session_is_v3(self.account_id)
+            .map_err(cloud_transport_error)?
+        {
+            let runtime = self
+                .target
+                .session_runtime(self.account_id)
+                .map_err(cloud_transport_error)?;
+            let (term, remaining) = runtime
+                .lock()
+                .expect("device lease")
+                .bind(
+                    &self.target,
+                    self.account_id,
+                    self.session_ref,
+                    acquire_id,
+                    force,
+                )
+                .map_err(cloud_transport_error)?;
+            let now = wall_now_ms();
+            return Ok(AcquireReply {
+                term,
+                expiry_do_ms: now.saturating_add(remaining),
+                now_do_ms: now,
+            });
+        }
         let status = self
             .target
             .session_request(
@@ -846,6 +943,29 @@ impl LeaseTransport for CloudLeaseTransport {
     }
 
     fn renew(&mut self, _: [u8; 16], term: u64) -> Result<RenewReply, TransportError> {
+        if self
+            .target
+            .session_is_v3(self.account_id)
+            .map_err(cloud_transport_error)?
+        {
+            let runtime = self
+                .target
+                .session_runtime(self.account_id)
+                .map_err(cloud_transport_error)?;
+            let remaining = runtime
+                .lock()
+                .expect("device lease")
+                .renew(&self.target, self.account_id)
+                .map_err(cloud_transport_error)?;
+            let now = wall_now_ms();
+            return Ok(RenewReply {
+                term,
+                same_holder: true,
+                unexpired: true,
+                expiry_do_ms: now.saturating_add(remaining.as_millis() as u64),
+                now_do_ms: now,
+            });
+        }
         let status = self
             .target
             .session_request(
@@ -867,6 +987,20 @@ impl LeaseTransport for CloudLeaseTransport {
     }
 
     fn release(&mut self, _: [u8; 16], term: u64) -> Result<(), TransportError> {
+        if self
+            .target
+            .session_is_v3(self.account_id)
+            .map_err(cloud_transport_error)?
+        {
+            return self
+                .target
+                .session_runtime(self.account_id)
+                .map_err(cloud_transport_error)?
+                .lock()
+                .expect("device lease")
+                .release(&self.target, self.account_id, self.session_ref, term, None)
+                .map_err(cloud_transport_error);
+        }
         let status = self
             .target
             .session_request(
@@ -898,7 +1032,21 @@ impl LeaseTransport for CloudLeaseTransport {
                 }),
             )
             .map_err(cloud_transport_error)?;
-        parse_lease_status(&status)
+        let mut read = parse_lease_status(&status)?;
+        if self
+            .target
+            .session_is_v3(self.account_id)
+            .map_err(cloud_transport_error)?
+        {
+            read.acquire_id = self
+                .target
+                .session_runtime(self.account_id)
+                .map_err(cloud_transport_error)?
+                .lock()
+                .expect("device lease")
+                .acquire_id(self.session_ref);
+        }
+        Ok(read)
     }
 }
 
@@ -986,6 +1134,16 @@ pub struct CloudTailUploader {
 }
 
 impl TailUploader for CloudTailUploader {
+    fn receipt(&self, object: [u8; 16]) -> Option<engram_core::cloud::v3::session::Uploaded> {
+        self.target
+            .session_runtime(self.account_id)
+            .ok()?
+            .lock()
+            .ok()?
+            .receipts
+            .get(&object)
+            .cloned()
+    }
     fn claim_context(&self) -> (u64, u64) {
         (
             u64::from(self.account_generation),
@@ -1033,6 +1191,13 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
         &mut self,
         request: engram_core::cloud::session_gateway::TokenCasRequest,
     ) -> Result<(), UploadError> {
+        if self
+            .target
+            .session_is_v3(self.account_id)
+            .map_err(upload_cloud_error)?
+        {
+            return self.cas_v3(request);
+        }
         let seq = request.ancestry_header.body.token_seq;
         let object_id = request.new_blob.object_id;
         let blob_b3 = request.new_blob.wire_b3();
@@ -1175,6 +1340,232 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
     }
 }
 
+impl CloudTokenCasPublisher<'_> {
+    fn cas_v3(
+        &mut self,
+        request: engram_core::cloud::session_gateway::TokenCasRequest,
+    ) -> Result<(), UploadError> {
+        use engram_core::cloud::v3::{
+            idset,
+            session::{Header, Hex, SessionReply, SessionRequest, SetUpdate},
+        };
+        if request.fold_marker.is_some() || request.ancestry_header.body.folded_commit.is_some() {
+            return Err(UploadError::Rejected("session_v3_index_required".into()));
+        }
+        let seq = request.ancestry_header.body.token_seq;
+        let object = request.new_blob.object_id;
+        let digest = request.new_blob.object_b3();
+        let encoded = request
+            .encode()
+            .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;
+        let hash = request
+            .ancestry_header
+            .hash()
+            .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;
+        // Exact readback handles a reply lost after CAS committed, without
+        // attempting another claim for an object already named by the head.
+        let (_, current) =
+            super::device_lease::read(&self.target, self.account_id, self.session_ref)
+                .map_err(upload_cloud_error)?;
+        if current.as_ref().is_some_and(|c| {
+            c.head.seq == seq
+                && c.head.token_object_id == Some(Hex(object))
+                && c.head.token_digest == Some(Hex(digest))
+                && c.head.header_hash == Some(Hex(hash))
+        }) {
+            return self.record_v3_cas(&request);
+        }
+        self.store
+            .put_session_cas_intent_v3(self.session_ref, &encoded)
+            .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;
+        let runtime = self
+            .target
+            .session_runtime(self.account_id)
+            .map_err(upload_cloud_error)?;
+        {
+            let mut runtime = runtime.lock().expect("device lease");
+            for proof in self
+                .store
+                .session_upload_receipts_v3(self.session_ref)
+                .map_err(|e| UploadError::Rejected(format!("{e:?}")))?
+            {
+                runtime.receipts.insert(proof.object_id.0, proof);
+            }
+        }
+        if !runtime
+            .lock()
+            .expect("device lease")
+            .receipts
+            .contains_key(&object)
+        {
+            if let Err(error) = self.target.put_session_tail(
+                self.account_id,
+                self.account_generation,
+                TailUpload {
+                    object_id: object,
+                    session_ref: self.session_ref,
+                    claim_seq: self.token_claim_seq,
+                    first_seq: 0,
+                    last_seq: 0,
+                    bytes: request.new_blob.wire.clone(),
+                },
+            ) {
+                let error = upload_cloud_error(error);
+                if error.consumes_pending_claim() {
+                    self.record_v3_refusal(
+                        &request,
+                        &encoded,
+                        engram_store::SessionCasRetryV3::FreshToken,
+                    )?;
+                }
+                return Err(error);
+            }
+            let proof = runtime.lock().expect("device lease").receipts[&object].clone();
+            self.store
+                .put_session_upload_receipt_v3(self.session_ref, &proof)
+                .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;
+        }
+        #[cfg(test)]
+        token_cas_test_hook();
+        let runtime = runtime.lock().expect("device lease");
+        let (term, instance) = runtime.writer().map_err(upload_cloud_error)?;
+        let mut set = request.protected_union.clone();
+        set.retain(|id| *id != object);
+        set.sort_unstable();
+        set.dedup();
+        let mut closure = set.clone();
+        closure.push(object);
+        closure.sort_unstable();
+        closure.dedup();
+        let token = runtime
+            .receipts
+            .get(&object)
+            .cloned()
+            .ok_or(UploadError::AdditionWithoutClaim)?;
+        let receipts = closure
+            .iter()
+            .filter_map(|id| runtime.receipts.get(id).cloned())
+            .collect();
+        drop(runtime);
+        let started = std::time::Instant::now();
+        let reply = super::device_lease::send(
+            &self.target,
+            self.account_id,
+            SessionRequest::SessionCas {
+                session_ref: Hex(self.session_ref),
+                term,
+                instance_id: Hex(instance),
+                expected_seq: seq.saturating_sub(1),
+                seq,
+                token,
+                header: Box::new(Header(request.ancestry_header.clone())),
+                fold_marker: None,
+                new_set_digest: Hex(idset::content_digest(&set)),
+                closure_digest: Hex(idset::content_digest(&closure)),
+                set: SetUpdate::Full(set.into_iter().map(Hex).collect()),
+                receipts,
+            },
+        );
+        match reply {
+            Ok(SessionReply::SessionCasCommitted { .. }) => {
+                self.target
+                    .session_runtime(self.account_id)
+                    .map_err(upload_cloud_error)?
+                    .lock()
+                    .expect("device lease")
+                    .traffic(started);
+                self.record_v3_cas(&request)
+            }
+            Err(error) => {
+                let (_, current) =
+                    super::device_lease::read(&self.target, self.account_id, self.session_ref)
+                        .map_err(upload_cloud_error)?;
+                if current.is_some_and(|c| {
+                    c.head.seq == seq
+                        && c.head.token_object_id == Some(Hex(object))
+                        && c.head.token_digest == Some(Hex(digest))
+                        && c.head.header_hash == Some(Hex(hash))
+                }) {
+                    self.record_v3_cas(&request)
+                } else {
+                    let error = upload_cloud_error(error);
+                    if error == UploadError::ClaimExpired {
+                        self.record_v3_refusal(
+                            &request,
+                            &encoded,
+                            engram_store::SessionCasRetryV3::FreshClaims,
+                        )?;
+                    } else if error.consumes_pending_claim()
+                        || matches!(&error,UploadError::Rejected(body) if body.contains("\"head_conflict\""))
+                    {
+                        self.record_v3_refusal(
+                            &request,
+                            &encoded,
+                            engram_store::SessionCasRetryV3::FreshToken,
+                        )?;
+                    }
+                    Err(error)
+                }
+            }
+            _ => Err(UploadError::Rejected("unexpected CAS reply".into())),
+        }
+    }
+
+    fn record_v3_refusal(
+        &self,
+        request: &engram_core::cloud::session_gateway::TokenCasRequest,
+        encoded: &[u8],
+        action: engram_store::SessionCasRetryV3,
+    ) -> Result<(), UploadError> {
+        self.store
+            .record_session_cas_refusal_v3(
+                self.session_ref,
+                encoded,
+                request.new_blob.object_id,
+                action,
+            )
+            .map_err(|e| UploadError::Rejected(format!("CAS refusal persistence: {e:?}")))?;
+        let runtime = self
+            .target
+            .session_runtime(self.account_id)
+            .map_err(upload_cloud_error)?;
+        let mut runtime = runtime.lock().expect("device lease");
+        if action == engram_store::SessionCasRetryV3::FreshClaims {
+            runtime.receipts.clear();
+        } else {
+            runtime.receipts.remove(&request.new_blob.object_id);
+        }
+        Ok(())
+    }
+
+    fn record_v3_cas(
+        &self,
+        request: &engram_core::cloud::session_gateway::TokenCasRequest,
+    ) -> Result<(), UploadError> {
+        let _lane = crate::FOLD_RECOVERY_LANE
+            .lock()
+            .map_err(|e| UploadError::Rejected(e.to_string()))?;
+        let mut journal = crate::read_fold_journal(self.store, self.session_ref)
+            .map_err(UploadError::Rejected)?;
+        journal.confirmed_last_seq = journal
+            .confirmed_last_seq
+            .max(request.ancestry_header.body.last_seq);
+        let encoded = request
+            .encode()
+            .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;
+        self.store
+            .complete_session_cas_v3(
+                self.session_ref,
+                &encoded,
+                request.new_blob.object_id,
+                request.ancestry_header.body.token_seq,
+                &request.protected_union,
+                &serde_json::to_vec(&journal).map_err(|e| UploadError::Rejected(e.to_string()))?,
+            )
+            .map_err(|e| UploadError::Rejected(format!("{e:?}")))
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static TOKEN_CAS_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
@@ -1199,6 +1590,35 @@ pub(crate) fn upload_cloud_error(error: crate::cloud::CloudError) -> UploadError
 
 fn cloud_transport_error(error: crate::cloud::CloudError) -> TransportError {
     match error {
+        crate::cloud::CloudError::Rejected(409, ref body)
+            if serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .is_some_and(|v| v["code"] == "taken_over") =>
+        {
+            TransportError::ForeignHolder
+        }
+        crate::cloud::CloudError::Rejected(409, ref body)
+            if serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .is_some_and(|v| v["code"] == "container_handed_off") =>
+        {
+            TransportError::HandedOff
+        }
+        crate::cloud::CloudError::Rejected(_, ref body)
+            if serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v["code"].as_str().map(str::to_owned))
+                .is_some_and(|code| {
+                    matches!(
+                        code.as_str(),
+                        "device_lease_not_active"
+                            | "device_lease_other_instance"
+                            | "container_not_bound"
+                    )
+                }) =>
+        {
+            TransportError::Acquiring
+        }
         crate::cloud::CloudError::Rejected(408 | 429 | 502 | 503 | 504, _) => {
             TransportError::Timeout
         }
@@ -1385,6 +1805,54 @@ mod tests {
             store.get_lease_state([1; 16]).unwrap().unwrap().state,
             engram_store::LeaseState::TakeoverVerify
         );
+    }
+
+    #[test]
+    fn f1_release_clears_receipts_activity_and_cas_intent() {
+        use engram_core::cloud::v3::session::{Hex, Uploaded};
+        let (_dir, store) = store();
+        let session = [0xc4; 16];
+        let mut driver = LeaseDriver::load(
+            &store,
+            session,
+            RecordingTransport {
+                store: Arc::new(Mutex::new(vec![])),
+                holder: [1; 16],
+                read_results: VecDeque::new(),
+                acquire_results: vec![Ok(AcquireReply {
+                    term: 1,
+                    expiry_do_ms: wall_now_ms() + 60_000,
+                    now_do_ms: wall_now_ms(),
+                })],
+                renew_results: VecDeque::new(),
+                release_results: VecDeque::from([Ok(())]),
+            },
+        )
+        .unwrap();
+        driver.acquire(false).unwrap();
+        driver.takeover_verified().unwrap();
+        store
+            .put_session_upload_receipt_v3(
+                session,
+                &Uploaded {
+                    object_id: Hex([2; 16]),
+                    batch_id: Hex([3; 16]),
+                    receipt: Hex([4; 16]),
+                },
+            )
+            .unwrap();
+        store
+            .put_session_cas_intent_v3(session, b"request")
+            .unwrap();
+        store.append_session_wal(session, b"local").unwrap();
+        driver.release().unwrap();
+        assert!(store
+            .session_upload_receipts_v3(session)
+            .unwrap()
+            .is_empty());
+        assert!(store.session_cas_intent_v3(session).unwrap().is_none());
+        assert!(store.session_written_at_v3(session).unwrap().is_none());
+        assert_eq!(store.session_wal_watermark(session).unwrap(), 1);
     }
     fn release_transport(
         calls: Arc<Mutex<Vec<String>>>,

@@ -79,6 +79,57 @@ pub(crate) fn cloud_plane_version_mismatch_message(found: Option<u64>) -> String
     )
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct SweepHalted {
+    pub reason: String,
+    pub at_ms: String,
+}
+
+static SWEEP_HEALTH: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<[u8; 16], Option<SweepHalted>>>,
+> = std::sync::OnceLock::new();
+
+pub(crate) fn sweep_halted(account: Option<[u8; 16]>) -> Option<SweepHalted> {
+    account.and_then(|a| {
+        SWEEP_HEALTH
+            .get_or_init(Default::default)
+            .lock()
+            .ok()?
+            .get(&a)
+            .cloned()
+            .flatten()
+    })
+}
+
+pub(crate) fn observe_sweep_health(
+    account: [u8; 16],
+    state: &serde_json::Value,
+) -> Result<(), CloudError> {
+    let halted: Option<SweepHalted> = serde_json::from_value(
+        state
+            .get("sweep_halted")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    )
+    .map_err(|e| CloudError::InvalidStateReply(format!("invalid sweep halt: {e}")))?;
+    if halted.as_ref().is_some_and(|h| {
+        h.at_ms
+            .parse::<u64>()
+            .ok()
+            .is_none_or(|n| n.to_string() != h.at_ms)
+    }) {
+        return Err(CloudError::InvalidStateReply(
+            "invalid sweep halt time".into(),
+        ));
+    }
+    SWEEP_HEALTH
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| CloudError::Http("sweep health cache poisoned".into()))?
+        .insert(account, halted);
+    Ok(())
+}
+
 #[derive(Clone)]
 struct TokenState {
     token: String,
@@ -1075,8 +1126,11 @@ impl CloudTarget {
             }
             Ok(reply)
         })?;
-        serde_json::from_slice(&reply.body)
-            .map_err(|e| CloudError::InvalidStateReply(format!("bad json: {e}")))
+        let state = serde_json::from_slice(&reply.body)
+            .map_err(|e| CloudError::InvalidStateReply(format!("bad json: {e}")))?;
+        observe_sweep_health(*account_id, &state)?;
+        crate::session::device_lease::observe_account(self, *account_id, *pseudonym, &state);
+        Ok(state)
     }
 
     fn nonce() -> [u8; 24] {
@@ -1921,6 +1975,23 @@ impl CloudTarget {
             .get("operation")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
+        if operation.starts_with("v3.") {
+            return self.v3_session_request(account_id, body);
+        }
+        if self.session_is_v3(account_id)? {
+            if operation == "lease_read" {
+                let session = serde_json::from_value::<[u8; 16]>(body["session_ref"].clone())
+                    .map_err(|_| CloudError::Http("invalid session reference".into()))?;
+                return crate::session::device_lease::status(self, account_id, session);
+            }
+            return Err(CloudError::Rejected(
+                409,
+                serde_json::json!({
+                    "code":"session_v3_index_required", "operation":operation
+                })
+                .to_string(),
+            ));
+        }
         if matches!(operation, "lease_acquire" | "lease_renew" | "lease_release") {
             return self.session_lease_mutation(account_id, body);
         }
@@ -1932,6 +2003,41 @@ impl CloudTarget {
             self.session_once(account_id, body)
                 .map_err(AttemptError::into_cloud_error)
         }
+    }
+
+    pub(crate) fn session_runtime(
+        &self,
+        account: [u8; 16],
+    ) -> Result<
+        std::sync::Arc<std::sync::Mutex<crate::session::device_lease::DeviceLease>>,
+        CloudError,
+    > {
+        let device = self
+            .mint_creds
+            .lock()
+            .map_err(|_| CloudError::Http("credential cache poisoned".into()))?
+            .as_ref()
+            .map(|c| c.device_pseudonym)
+            .ok_or_else(|| CloudError::Http("session requires device credentials".into()))?;
+        Ok(crate::session::device_lease::runtime(self, account, device))
+    }
+
+    pub(crate) fn session_is_v3(&self, account: [u8; 16]) -> Result<bool, CloudError> {
+        self.session_runtime(account)?
+            .lock()
+            .map_err(|_| CloudError::Http("device lease poisoned".into()))?
+            .protocol(self, account)
+    }
+
+    /// Replay only operations whose bodies carry their complete identity and
+    /// fences. A lost bind response must repeat the original expected head and
+    /// generation, not read a newer generation and accidentally bind twice.
+    pub(crate) fn v3_session_request(
+        &self,
+        account: [u8; 16],
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, CloudError> {
+        retrying("v3 session request", || self.session_once(account, body))
     }
 
     fn session_lease_mutation(
@@ -3444,6 +3550,9 @@ impl CloudTarget {
         account_generation: u32,
         upload: crate::session::writer::TailUpload,
     ) -> Result<(), CloudError> {
+        if self.session_is_v3(account_id)? {
+            return self.put_v3_session_object(account_id, &upload);
+        }
         self.put_session_fold_batch(
             account_id,
             account_generation,
@@ -3455,6 +3564,100 @@ impl CloudTarget {
         if observed != upload.bytes {
             return Err(CloudError::Equivocation(
                 "session tail PUT readback changed the immutable wire binding".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn put_v3_session_object(
+        &self,
+        account: [u8; 16],
+        upload: &crate::session::writer::TailUpload,
+    ) -> Result<(), CloudError> {
+        use engram_core::cloud::v3::{
+            claim::{ClaimHeader, CLAIM_HEADER},
+            session::{Hex, Uploaded},
+            session_wire::{Envelope, Reply, Request},
+        };
+        let runtime = self.session_runtime(account)?;
+        let (term, instance) = runtime.lock().expect("device lease").writer()?;
+        let metadata = engram_core::envelope::parse_header(&upload.bytes)
+            .map_err(|_| CloudError::Http("invalid session object envelope".into()))?;
+        let claim = engram_core::client_ops::PublishClaim {
+            object_id: upload.object_id,
+            object_type: metadata.object_type as u8,
+            wire_len: upload.bytes.len() as u64,
+            wire_b3: *blake3::hash(&upload.bytes).as_bytes(),
+        };
+        let mut client_key = [0; 16];
+        getrandom::getrandom(&mut client_key).expect("OS CSPRNG");
+        let body = serde_json::to_value(Envelope {
+            session_ref: Hex(upload.session_ref),
+            term,
+            instance_id: Hex(instance),
+            request: Request::ClaimBatch {
+                client_key: Hex(client_key),
+                claims: vec![claim.clone()],
+            },
+        })
+        .map_err(|e| CloudError::Http(e.to_string()))?;
+        let started = std::time::Instant::now();
+        let reply: Reply = serde_json::from_value(self.v3_session_request(account, &body)?)
+            .map_err(|_| CloudError::Http("invalid session claim reply".into()))?;
+        runtime.lock().expect("device lease").traffic(started);
+        let Reply::Claimed {
+            batch_id,
+            expires_at,
+            receipts,
+        } = reply
+        else {
+            return Err(CloudError::Http("unexpected claim reply".into()));
+        };
+        if receipts.len() != 1 {
+            return Err(CloudError::Http("invalid claim receipt count".into()));
+        }
+        let header = ClaimHeader {
+            batch_id: batch_id.0,
+            object_type: claim.object_type,
+            wire_len: claim.wire_len,
+            wire_b3: claim.wire_b3,
+            expires_at,
+            mac: receipts[0].0,
+        }
+        .encode();
+        let stored = retrying("v3 session upload", || {
+            let reply = exchange(
+                self.client()
+                    .put(format!("{}/o/{}", self.base_url, hex(&upload.object_id)))
+                    .bearer_auth(self.bearer()?)
+                    .header(CLAIM_HEADER, &header)
+                    .body(upload.bytes.clone()),
+            )?;
+            if reply.status != 200 {
+                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+            }
+            serde_json::from_slice::<engram_core::cloud::v3::publish_wire::Stored>(&reply.body)
+                .map_err(|e| CloudError::Http(e.to_string()).into())
+        })?;
+        if !stored.stored {
+            return Err(CloudError::Http("session object was not stored".into()));
+        }
+        let proof = Uploaded {
+            object_id: Hex(upload.object_id),
+            batch_id,
+            receipt: stored.receipt,
+        };
+        runtime
+            .lock()
+            .expect("device lease")
+            .receipts
+            .insert(upload.object_id, proof);
+        let observed = self
+            .get_object(&upload.object_id)?
+            .ok_or_else(|| CloudError::Http("uploaded session object missing".into()))?;
+        if observed != upload.bytes {
+            return Err(CloudError::Equivocation(
+                "session object changed during PUT".into(),
             ));
         }
         Ok(())
@@ -3484,6 +3687,12 @@ impl CloudTarget {
         account_generation: u32,
         uploads: &[crate::session::writer::TailUpload],
     ) -> Result<SessionFoldReceipt, CloudError> {
+        if self.session_is_v3(account_id)? {
+            return Err(CloudError::Rejected(
+                409,
+                "{\"code\":\"session_v3_index_required\"}".into(),
+            ));
+        }
         if uploads.is_empty() || uploads.len() > engram_core::cloud::token::MAX_SESSION_CLAIM_BATCH
         {
             return Err(CloudError::Http("session_claim_batch_size_invalid".into()));

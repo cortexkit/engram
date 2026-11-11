@@ -58,6 +58,9 @@ fn fixture() -> Option<Fixture> {
         )
         .unwrap();
     assert_eq!(reply.status, 200, "{}", reply.text());
+    // These tests cover per-session leases on the v2 routes until those routes are removed.
+    let legacy=client.post_v2(account,"test-v3",&json!({"operation":"sweep_fixture","data":{"action":"sql","sql":"UPDATE v2_registers SET v3_ready=0 WHERE id=1"}}),V2Credential::AccountJwt).unwrap();
+    assert_eq!(legacy.status, 200, "{}", legacy.text());
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
     let target = CloudTarget::new(proxy.url(), client.account_jwt().to_owned(), None);
     let creds = MintCreds {
@@ -69,6 +72,8 @@ fn fixture() -> Option<Fixture> {
     };
     *target.mint_creds.lock().unwrap() = Some(creds.clone());
     target.mint_worker_token_attempts(&creds, false).unwrap();
+    assert!(!target.session_is_v3(account).unwrap());
+    proxy.take_requests();
     Some((worker, proxy, target, account, holder))
 }
 
