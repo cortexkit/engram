@@ -88,6 +88,31 @@ fn v3_owned_objects<B: rows_sql::SqlBackend>(
 }
 
 impl EngramAccountDo {
+    // Ownership can also be refused by a transaction after request admission.
+    // Include the purge follow-up deadline in the response to those late refusals.
+    pub(super) async fn attach_purge_cleanup_deadline(
+        &self,
+        mut response: Response,
+    ) -> Result<Response> {
+        if response.status_code() != 409 {
+            return Ok(response);
+        }
+        let Ok(mut body) = response.cloned()?.json::<serde_json::Value>().await else {
+            return Ok(response);
+        };
+        if body["code"].as_str() != Some("purge_followup_pending") {
+            return Ok(response);
+        }
+        let (followup, _) = self.purge_runtime_state().await?;
+        if let Some(followup) = followup {
+            body["cleanupUntilMs"] = followup.deadline.into();
+            return Ok(Response::from_json(&body)?
+                .with_status(409)
+                .with_headers(response.headers().clone()));
+        }
+        Ok(response)
+    }
+
     async fn arm_purge_fence(&self, account: &str) -> Result<()> {
         let account = account.to_owned();
         crate::do_rows::storage(&self.state)
@@ -397,14 +422,19 @@ impl EngramAccountDo {
         let followup = crate::do_rows::storage(&self.state)
             .get::<Followup>("purge_followup")
             .await?;
+        let cleanup_until_ms = followup.as_ref().map(|followup| followup.deadline);
         let complete = if followup.is_none_or(|followup| followup.ready) {
             true
         } else {
             self.delete_all_state(rows).await?
         };
-        Response::from_json(
-            &serde_json::json!({"objects_deleted":0,"complete":complete,"cursor":null}),
-        )
+        let mut reply = serde_json::json!({"objects_deleted":0,"complete":complete,"cursor":null});
+        if complete {
+            if let Some(deadline) = cleanup_until_ms {
+                reply["cleanupUntilMs"] = deadline.into();
+            }
+        }
+        Response::from_json(&reply)
     }
 
     pub(super) async fn purge_followup(&self, _observed: Followup, now: u64) -> Result<Response> {

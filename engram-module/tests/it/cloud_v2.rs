@@ -4812,7 +4812,9 @@ fn the_recovery_path_refuses_every_record_but_a_recovery_reset() {
 /// the enrolled device (the chain read back ends with it and `/state` equals
 /// its values), `engram.quota_set` lowers through a signed `QuotaLower` and
 /// raises as a plain request, a later publish still syncs past the new
-/// records, and `engram.purge` lands a signed `PurgeRequest` and completes.
+/// records, and `engram.purge` acknowledges the account wipe without waiting
+/// for the alarm's receipt-window cleanup. Re-enrollment stays fenced until
+/// that cleanup finishes.
 #[test]
 fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
     if crate::support::run_as_ckdev_test() {
@@ -4977,6 +4979,23 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
         .await;
         assert_eq!(published["result"]["published"], true, "{published}");
 
+        let deadline = tokio::task::block_in_place(|| {
+            v3_test_hook(
+                &client,
+                account_id,
+                json!({"operation":"wipe_fixture","data":{"action":"query","sql":"SELECT MAX(expires_at) AS expiry FROM v3_claim_batches"}}),
+            )[0]["expiry"]
+                .as_u64()
+                .unwrap()
+                + 180_000
+        });
+        let cleanup_message = format!(
+            "Cloud cleanup from the purge can finish after {}; try re-enabling backup after that. Final cleanup can start then, and a retry soon after usually works.",
+            chrono::DateTime::from_timestamp_millis((deadline.div_ceil(60_000) * 60_000) as i64)
+                .unwrap()
+                .format("%H:%M UTC on %-d %b")
+        );
+        let started = std::time::Instant::now();
         let purged = rpc(
             &mut consumer,
             route,
@@ -4989,7 +5008,83 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
             }),
         )
         .await;
+        let elapsed = started.elapsed();
+        eprintln!("module purge account-wipe acknowledgement took {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
         assert_eq!(purged["result"]["purged"], json!(true), "{purged}");
+        assert_eq!(purged["result"]["job"]["complete"], true, "{purged}");
+        assert_eq!(purged["result"]["job"]["cleanupUntilMs"], deadline, "{purged}");
+        assert_eq!(purged["result"]["cloudCleanup"], cleanup_message, "{purged}");
+
+        let genesis = engram_core::control::sign_record(
+            [0; 32],
+            0,
+            &device,
+            RecordBody::Genesis {
+                account_id,
+                keyset_id: [2; 16],
+                device_pseudonym: bytes::<16>(&keystore, "device_pseudonym"),
+                recovery_authority_pubkey: SigningKey::from_bytes(&[43; 32]).verifying_key().to_bytes(),
+                bmk_commitment: [3; 32],
+                wrapper_locator: [4; 32],
+                ts: 1,
+            },
+        );
+        let create = || tokio::task::block_in_place(|| {
+            client.post_v2(account_id, "lifecycle", &json!({
+                "operation":"genesis_create", "account_generation":1, "quota_bytes":quota,
+                "control_head":engram_core::control::record_hash(&genesis),
+                "control_record":engram_core::control::record_to_bytes(&genesis),
+                "device":bytes::<16>(&keystore, "device_pseudonym"),
+            }), V2Credential::AccountJwt).unwrap()
+        });
+        let refused = create();
+        assert_eq!(refused.status, 409, "{}", refused.text());
+        let refused = refused.json().unwrap();
+        assert_eq!(refused["code"], "purge_followup_pending");
+        assert_eq!(refused["cleanupUntilMs"], deadline, "{refused}");
+
+        // Re-enable through the module too: its setup path must explain
+        // the same fence instead of reporting an opaque upload failure.
+        rpc(&mut consumer, route, 25, "engram.unenroll", json!({
+            "confirmPhrase":"delete my local engram enrollment",
+        })).await;
+        let enrolled = rpc(&mut consumer, route, 26, "engram.enroll", json!({
+            "accountJwt":account_jwt, "quotaBytes":quota,
+        })).await;
+        rpc(&mut consumer, route, 27, "engram.recovery_confirm", json!({
+            "recoveryCode":enrolled["result"]["recoveryCode"],
+        })).await;
+        let refused = rpc_error(&mut consumer, route, 28, "backup.run", json!({
+            "descriptorPath":daemon.temp_dir.join("recovery-catalog.json"),
+            "sourceRoot":source, "workerUrl":worker_url, "accountJwt":account_jwt,
+        })).await;
+        assert_eq!(refused["code"], "publish_purge_followup_pending", "{refused}");
+        assert_eq!(refused["message"], cleanup_message, "{refused}");
+
+        let followup_at = |at: u64| tokio::task::block_in_place(|| {
+            let response = client.post_v2_with_header(account_id, "test-usage?quiet=1",
+                &json!({"op":"followup"}), V2Credential::AccountJwt,
+                "x-engram-test-now-ms", &at.to_string()).unwrap();
+            assert_eq!(response.status, 200, "{}", response.text());
+            response.json().unwrap()
+        });
+        let before = followup_at(deadline - 1);
+        assert_eq!(before["cleanupUntilMs"], deadline, "{before}");
+        assert_eq!(before["ran"], false, "{before}");
+        assert_eq!(before["pending"], true, "{before}");
+        let mut finished = false;
+        for _ in 0..32 {
+            let progress = followup_at(deadline + 1);
+            assert_eq!(progress["ran"], true, "{progress}");
+            if progress["pending"] == false {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "final late-upload sweep did not finish");
+        let created = create();
+        assert_eq!(created.status, 200, "{}", created.text());
         daemon
     });
 }
