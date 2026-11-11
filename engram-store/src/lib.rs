@@ -202,6 +202,63 @@ const CUT_COORDINATION_TABLES: [&str; 5] = [
     "session_cuts",
 ];
 
+/// The daemon half of the backup wipe keeps these tables untouched: the
+/// enrollment and key-rotation intents, the restore journal, the verify
+/// history, the capture-attempt gauge and the account's purge markers. Agent
+/// sync and device streams have no tables in this store. The generation
+/// allocator row is kept but reset; see `wipe_backup_plane_rows`. The
+/// pending-wipe marker is removed by the transaction that performs the wipe.
+const BACKUP_WIPE_KEPT_TABLES: [&str; 13] = [
+    "backup_plane_wipe_pending",
+    "capture_attempt_latch",
+    "cloud_state",
+    "enrollment_challenges",
+    "enrollment_intents",
+    "generation_seq_watermark",
+    "pending_enrollment",
+    "pending_purge",
+    "pending_recovery_confirm",
+    "restore_journal",
+    "restore_unit_runs",
+    "rotation_wal",
+    "scheduled_verify_runs",
+];
+
+/// Backup-plane tables the backup wipe empties by name: published and staged
+/// generations with their publication state, the dedup map, the PageDb
+/// slab-death map that head maps are built from, the journal cursor, and
+/// rows that name a generation number the wipe makes meaningless.
+/// `generations` comes before the two aggregates its triggers maintain.
+///
+/// Session and container state is not listed here: every table with a
+/// `session_ref` column is emptied, so a session table a later migration adds
+/// is wiped without being named. `root_store` and the cut tables without a
+/// `session_ref` column are covered by `BACKUP_WIPE_SESSION_TABLES` and
+/// `CUT_COORDINATION_TABLES`.
+const BACKUP_WIPE_PLANE_TABLES: [&str; 17] = [
+    "generations",
+    "generation_status_counts",
+    "published_history_summary",
+    "generation_retirement_tombstones",
+    "publication_attempts",
+    "publication_claim_batches",
+    "publication_replan_exclusions",
+    "publication_reservations",
+    "publication_sources",
+    "publication_upload_receipts",
+    "dedup_map_chunks",
+    "dedup_map_meta",
+    "page_db_slab_deaths",
+    "journal_chain",
+    "last_publish_failure",
+    "descriptor_rejection_latch",
+    "descriptor_rejection_modules",
+];
+
+/// Session state the backup wipe empties although it has no `session_ref`
+/// column: the persisted session token root set.
+const BACKUP_WIPE_SESSION_TABLES: [&str; 1] = ["root_store"];
+
 // Historical SQL retains redundant comments and singleton UNIQUE constraints so
 // already-applied migrations remain reproducible; schema cleanup is appended.
 // SQLite requires separate INSERT/UPDATE triggers, even when their bodies match.
@@ -1313,6 +1370,21 @@ const MIGRATIONS: &[Migration] = &[
             session_ref BLOB PRIMARY KEY CHECK(length(session_ref)=16),
             request BLOB NOT NULL
         ) STRICT;
+        "#,
+    },
+    Migration {
+        version: 58,
+        // The v3 cloud plane starts from an empty backup and session plane, so
+        // this device's copy of the old plane is wiped once. The deletions run
+        // in `EngramStore::open` (`wipe_backup_plane_rows`) because their
+        // table list is derived from the schema, which SQL here cannot do.
+        // This row schedules them; the transaction that performs them removes
+        // it, so a crash before that commit wipes again on the next open.
+        statements: r#"
+        CREATE TABLE backup_plane_wipe_pending (
+            id INTEGER PRIMARY KEY CHECK(id = 1)
+        ) STRICT;
+        INSERT INTO backup_plane_wipe_pending(id) VALUES(1);
         "#,
     },
 ];
@@ -2684,6 +2756,115 @@ fn clear_publication_rows(
     Ok(())
 }
 
+/// Delete one session's v3 cloud-authority rows (upload receipts, last write
+/// time, unsent CAS request), or every session's when `session` is `None`.
+fn clear_session_authority_v3_rows(
+    conn: &rusqlite::Connection,
+    session: Option<[u8; 16]>,
+) -> Result<(), rusqlite::Error> {
+    for table in [
+        "session_upload_receipts_v3",
+        "session_activity_v3",
+        "session_cas_intents_v3",
+    ] {
+        match session {
+            Some(session) => conn.execute(
+                &format!("DELETE FROM {table} WHERE session_ref=?1"),
+                params![session],
+            )?,
+            None => conn.execute(&format!("DELETE FROM {table}"), [])?,
+        };
+    }
+    Ok(())
+}
+
+/// Every table in the store that is not owned by `cortexkit-store` itself.
+fn module_tables(conn: &rusqlite::Connection) -> Result<Vec<String>, rusqlite::Error> {
+    let mut statement = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' \
+         AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )?;
+    let tables = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(tables
+        .into_iter()
+        .filter(|table| !table.starts_with(STORE_OWNED_TABLE_PREFIX))
+        .collect())
+}
+
+fn has_session_ref_column(
+    conn: &rusqlite::Connection,
+    table: &str,
+) -> Result<bool, rusqlite::Error> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='session_ref')",
+        params![table],
+        |row| row.get(0),
+    )
+}
+
+/// The tables the daemon half of the backup wipe empties, in deletion order.
+///
+/// Every table must be either kept or wiped: an unclassified table refuses
+/// the wipe rather than guessing, so a table a later migration adds without a
+/// `session_ref` column has to be placed in one of the lists above.
+fn backup_wipe_tables(conn: &rusqlite::Connection) -> Result<Vec<String>, rusqlite::Error> {
+    let mut session_tables = Vec::new();
+    for table in module_tables(conn)? {
+        let listed = BACKUP_WIPE_KEPT_TABLES.contains(&table.as_str())
+            || BACKUP_WIPE_PLANE_TABLES.contains(&table.as_str())
+            || BACKUP_WIPE_SESSION_TABLES.contains(&table.as_str())
+            || CUT_COORDINATION_TABLES.contains(&table.as_str());
+        if listed {
+            continue;
+        }
+        if !has_session_ref_column(conn, &table)? {
+            return Err(store_conflict("backup_wipe_unclassified_table"));
+        }
+        session_tables.push(table);
+    }
+    // Cut children before `session_cuts`, which they reference; then the
+    // derived per-session tables, and the backup plane last.
+    Ok(CUT_COORDINATION_TABLES
+        .iter()
+        .chain(BACKUP_WIPE_SESSION_TABLES.iter())
+        .map(|table| (*table).to_string())
+        .chain(session_tables)
+        .chain(
+            BACKUP_WIPE_PLANE_TABLES
+                .iter()
+                .map(|table| (*table).to_string()),
+        )
+        .collect())
+}
+
+/// The daemon half of the backup wipe: forget this device's copy of the
+/// backup and session plane that the cloud wipe deletes, and restart the
+/// sequences that must agree with the emptied cloud.
+///
+/// After the cloud wipe the account has no generation, so the next one this
+/// device signs is rank 1 (`reserved_through` 0). Its publication journal is
+/// empty, and the Worker admits a journal append only at `seq == tail + 1`,
+/// starting from 0 when there is no tail, so the journal cursor row is
+/// deleted and reads as `(0, zero id)` again. `captured_through` restarts with
+/// the ranks it is compared against. The enrolment fence is unchanged: the
+/// device stays enrolled to the same account.
+fn wipe_backup_plane_rows(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
+    let tables = backup_wipe_tables(conn)?;
+    clear_session_authority_v3_rows(conn, None)?;
+    for table in tables {
+        conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
+    }
+    conn.execute(
+        "UPDATE generation_seq_watermark SET reserved_through=0, captured_through=0 WHERE id=1",
+        [],
+    )?;
+    conn.execute("DELETE FROM sqlite_sequence WHERE name='generations'", [])?;
+    conn.execute("DELETE FROM backup_plane_wipe_pending", [])?;
+    Ok(())
+}
+
 impl EngramStore {
     fn with_conn_fenced<T>(
         &self,
@@ -2720,6 +2901,15 @@ impl EngramStore {
     }
 
     pub fn open(descriptor: &StorageDescriptor) -> Result<Self, EngramStoreError> {
+        Self::open_with_chain(descriptor, MIGRATIONS)
+    }
+
+    /// `open` with a prefix of the migration chain, so tests can inspect a
+    /// store as an older binary left it.
+    fn open_with_chain(
+        descriptor: &StorageDescriptor,
+        chain: &'static [Migration],
+    ) -> Result<Self, EngramStoreError> {
         let inner = open_sqlite(descriptor)?;
         // Migration 36 removed the generic append journal. An unfinished old
         // operation must be recovered by its original binary before that journal
@@ -2731,7 +2921,31 @@ impl EngramStore {
         if pending_legacy {
             return Err(EngramStoreError::PendingLegacyControlAppends);
         }
-        let outcome = inner.migrate(NS, MIGRATIONS)?;
+        let outcome = inner.migrate(NS, chain)?;
+        // Migration 58 schedules the one-time wipe of the old backup plane;
+        // it runs here, in one transaction with the removal of its marker.
+        inner.with_conn_fenced(|conn| {
+            let scheduled = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='backup_plane_wipe_pending')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .and_then(|exists| {
+                    if !exists {
+                        return Ok(false);
+                    }
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM backup_plane_wipe_pending)",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )
+                })?;
+            if scheduled {
+                wipe_backup_plane_rows(conn)?;
+            }
+            Ok(())
+        })?;
         // Schema 47 removes obsolete tables and columns, so older binaries
         // cannot safely query this store. A later schema can also introduce
         // serialized values this binary cannot decode.
@@ -6485,21 +6699,14 @@ impl EngramStore {
     }
 
     pub fn clear_session_authority_v3(&self, session: [u8; 16]) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            conn.execute(
-                "DELETE FROM session_upload_receipts_v3 WHERE session_ref=?1",
-                params![session],
-            )?;
-            conn.execute(
-                "DELETE FROM session_activity_v3 WHERE session_ref=?1",
-                params![session],
-            )?;
-            conn.execute(
-                "DELETE FROM session_cas_intents_v3 WHERE session_ref=?1",
-                params![session],
-            )?;
-            Ok(())
-        })
+        self.with_conn_fenced(|conn| clear_session_authority_v3_rows(conn, Some(session)))
+    }
+
+    /// Run the daemon half of the backup wipe after the cloud wipe completes
+    /// (`wipe_backup_plane_rows`). Migration 58 runs the same wipe once at
+    /// open; this entry point keeps an account wiped again later consistent.
+    pub fn wipe_backup_plane(&self) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(wipe_backup_plane_rows)
     }
 
     pub fn put_session_cas_intent_v3(
@@ -8946,7 +9153,7 @@ mod tests {
                 "INSERT INTO lease_state(session_ref,state,renewal_deadline_unix_ms,updated_at) VALUES(zeroblob(16),'active',123456,0)"
             )).unwrap();
         }
-        let store = EngramStore::open(&descriptor).unwrap();
+        let store = open_before_backup_wipe(&descriptor);
         assert_eq!(
             store
                 .get_lease_state([0; 16])
@@ -8957,7 +9164,7 @@ mod tests {
         );
         store.put_writer_schedule([0; 16], 900_000, 500).unwrap();
         drop(store);
-        let reopened = EngramStore::open(&descriptor).unwrap();
+        let reopened = open_before_backup_wipe(&descriptor);
         assert_eq!(
             reopened.writer_schedule([0; 16]).unwrap(),
             Some((900_000, 500))
@@ -8986,11 +9193,8 @@ mod tests {
                 Ok(())
             }).unwrap();
         }
-        let s = EngramStore::open(&descriptor).unwrap();
-        assert_eq!(
-            s.schema_head().unwrap(),
-            u64::from(MIGRATIONS.last().unwrap().version)
-        );
+        let s = open_before_backup_wipe(&descriptor);
+        assert_eq!(s.schema_head().unwrap(), schema_before_backup_wipe());
         assert_eq!(
             s.get_lease_state([0; 16])
                 .unwrap()
@@ -9013,8 +9217,7 @@ mod tests {
         assert_eq!(s.generation_stats().unwrap().staged, 1);
         drop(s);
         assert_eq!(
-            EngramStore::open(&descriptor)
-                .unwrap()
+            open_before_backup_wipe(&descriptor)
                 .generation_stats()
                 .unwrap()
                 .staged,
@@ -9657,11 +9860,8 @@ mod tests {
                 .unwrap();
         }
 
-        let store = EngramStore::open(&descriptor).unwrap();
-        assert_eq!(
-            store.schema_head().unwrap(),
-            EngramStore::binary_schema_head()
-        );
+        let store = open_before_backup_wipe(&descriptor);
+        assert_eq!(store.schema_head().unwrap(), schema_before_backup_wipe());
         let row = store.generation(Some(1)).unwrap().unwrap();
         assert_eq!(row.new_objects, None);
         assert_eq!(row.new_bytes, None);
@@ -9763,6 +9963,253 @@ mod tests {
         &MIGRATIONS[..end]
     }
 
+    /// Open with every migration before 58, the backup-plane wipe. Upgrade
+    /// tests of earlier migrations seed backup and session rows and then read
+    /// them back, which the wipe would delete before they could look.
+    fn open_before_backup_wipe(descriptor: &StorageDescriptor) -> EngramStore {
+        EngramStore::open_with_chain(descriptor, migrations_before(58)).unwrap()
+    }
+
+    fn schema_before_backup_wipe() -> u64 {
+        u64::from(migrations_before(58).last().unwrap().version)
+    }
+
+    /// Put one row in every module table, whatever its columns. CHECK
+    /// constraints are suspended so placeholder values fit any column, and
+    /// every BLOB is the same zero id so the cut tables' references to
+    /// `session_cuts` resolve.
+    fn seed_every_table(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON;")?;
+        let mut tables = module_tables(conn)?;
+        tables.sort_by_key(|table| table != "session_cuts");
+        for table in &tables {
+            let mut statement =
+                conn.prepare("SELECT name, type FROM pragma_table_info(?1) ORDER BY cid")?;
+            let columns = statement
+                .query_map(params![table], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let names = columns
+                .iter()
+                .map(|(name, _)| format!("\"{name}\""))
+                .collect::<Vec<_>>()
+                .join(",");
+            let values = columns
+                .iter()
+                .map(|(_, kind)| match kind.to_ascii_uppercase().as_str() {
+                    "INTEGER" | "INT" => "1",
+                    "REAL" => "1.0",
+                    "TEXT" => "'x'",
+                    _ => "zeroblob(16)",
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            conn.execute(
+                &format!("INSERT OR IGNORE INTO \"{table}\"({names}) VALUES({values})"),
+                [],
+            )?;
+        }
+        conn.execute_batch("PRAGMA ignore_check_constraints=OFF;")?;
+        Ok(())
+    }
+
+    fn table_rows(
+        conn: &rusqlite::Connection,
+        table: &str,
+    ) -> Result<Vec<Vec<rusqlite::types::Value>>, rusqlite::Error> {
+        let mut statement = conn.prepare(&format!("SELECT * FROM \"{table}\""))?;
+        let width = statement.column_count();
+        let rows = statement
+            .query_map([], |row| {
+                (0..width)
+                    .map(|index| row.get::<_, rusqlite::types::Value>(index))
+                    .collect::<Result<Vec<_>, _>>()
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The daemon part of the backup wipe inventory, written out from the
+    /// clean-start plan rather than read from the constants the wipe uses:
+    /// enrollment and key-rotation intents, the restore journal, verify state
+    /// and account markers are kept; everything else in the store is backup
+    /// or session state and is emptied.
+    const KEPT_BY_BACKUP_WIPE: [&str; 12] = [
+        "capture_attempt_latch",
+        "cloud_state",
+        "enrollment_challenges",
+        "enrollment_intents",
+        "generation_seq_watermark",
+        "pending_enrollment",
+        "pending_purge",
+        "pending_recovery_confirm",
+        "restore_journal",
+        "restore_unit_runs",
+        "rotation_wal",
+        "scheduled_verify_runs",
+    ];
+
+    #[test]
+    fn migration_58_wipes_the_backup_plane_and_keeps_the_rest_of_the_inventory() {
+        let dir = store_dir();
+        let descriptor = descriptor_at(&dir);
+        let mut kept_before = BTreeMap::new();
+        let seeded;
+        {
+            let older = open_sqlite(&descriptor).unwrap();
+            older.migrate(NS, migrations_before(58)).unwrap();
+            seeded = older
+                .with_conn_fenced(|conn| {
+                    seed_every_table(conn)?;
+                    conn.execute(
+                        "UPDATE generation_seq_watermark SET reserved_through=9, captured_through=8, enrollment_generation=3",
+                        [],
+                    )?;
+                    let tables = module_tables(conn)?;
+                    for table in &tables {
+                        assert!(!table_rows(conn, table)?.is_empty(), "{table} was not seeded");
+                        if KEPT_BY_BACKUP_WIPE.contains(&table.as_str())
+                            && table != "generation_seq_watermark"
+                        {
+                            kept_before.insert(table.clone(), table_rows(conn, table)?);
+                        }
+                    }
+                    Ok(tables)
+                })
+                .unwrap();
+        }
+        // The v3 session tables the session writer clears per container are
+        // part of the seeded inventory.
+        for table in [
+            "session_upload_receipts_v3",
+            "session_activity_v3",
+            "session_cas_intents_v3",
+        ] {
+            assert!(seeded.iter().any(|seeded| seeded == table), "{table}");
+        }
+
+        let s = EngramStore::open(&descriptor).unwrap();
+        s.inner
+            .with_conn(|conn| {
+                for table in module_tables(conn)? {
+                    let rows = table_rows(conn, &table)?;
+                    if let Some(before) = kept_before.get(&table) {
+                        assert_eq!(&rows, before, "kept table {table} changed");
+                    } else if !KEPT_BY_BACKUP_WIPE.contains(&table.as_str()) {
+                        assert!(rows.is_empty(), "{table} survived the backup wipe");
+                    }
+                }
+                let watermark = conn.query_row(
+                    "SELECT reserved_through, captured_through, enrollment_generation FROM generation_seq_watermark WHERE id=1",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+                )?;
+                assert_eq!(watermark, (0, 0, 3), "ranks restart; the enrolment fence does not");
+                Ok(())
+            })
+            .unwrap();
+        // The emptied cloud journal admits seq 0 first, and its first
+        // generation is rank 1.
+        assert_eq!(s.journal_cursor().unwrap(), (0, [0; 16]));
+        let reservation = s.reserve_generation().unwrap();
+        assert_eq!(reservation.device_seq(), 1);
+        assert_eq!(reservation.parent_commit_hash(), None);
+        drop(s);
+
+        // The wipe ran once: the rank reserved after it survives the next open.
+        let reopened = EngramStore::open(&descriptor).unwrap();
+        reopened
+            .inner
+            .with_conn(|conn| {
+                assert_eq!(
+                    conn.query_row(
+                        "SELECT reserved_through FROM generation_seq_watermark WHERE id=1",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn backup_wipe_clears_every_session_authority_v3_table() {
+        let (_dir, s) = store();
+        let session = [7; 16];
+        s.put_session_cas_intent_v3(session, b"request").unwrap();
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute(
+                    "INSERT INTO session_upload_receipts_v3(session_ref,batch_id,object_id,receipt) VALUES(?1,?2,?3,?4)",
+                    params![session, [1u8; 16], [2u8; 16], [3u8; 16]],
+                )?;
+                conn.execute(
+                    "INSERT INTO session_activity_v3(session_ref,written_at_ms) VALUES(?1,5)",
+                    params![session],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        s.put_pending_purge(PendingPurge {
+            account_id: [4; 16],
+        })
+        .unwrap();
+
+        s.wipe_backup_plane().unwrap();
+
+        s.inner
+            .with_conn(|conn| {
+                for table in [
+                    "session_upload_receipts_v3",
+                    "session_activity_v3",
+                    "session_cas_intents_v3",
+                ] {
+                    assert!(table_rows(conn, table)?.is_empty(), "{table}");
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(s.session_written_at_v3(session).unwrap(), None);
+        assert!(s.pending_purge().unwrap().is_some());
+    }
+
+    #[test]
+    fn backup_wipe_derives_session_tables_and_refuses_an_unclassified_table() {
+        let (_dir, s) = store();
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE later_session_state(session_ref BLOB PRIMARY KEY, n INTEGER) STRICT;
+                     INSERT INTO later_session_state VALUES(zeroblob(16), 1);",
+                )
+            })
+            .unwrap();
+        s.wipe_backup_plane().unwrap();
+        s.inner
+            .with_conn(|conn| {
+                assert!(table_rows(conn, "later_session_state")?.is_empty());
+                Ok(())
+            })
+            .unwrap();
+
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE later_unclassified(n INTEGER) STRICT;
+                     INSERT INTO later_unclassified VALUES(1);",
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            s.wipe_backup_plane(),
+            Err(EngramStoreError::Conflict(StoreConflict {
+                reason: "backup_wipe_unclassified_table"
+            }))
+        ));
+    }
     #[test]
     fn each_capture_attempt_persists_the_caller_that_started_it() {
         let (_dir, store) = store();
@@ -10118,7 +10565,7 @@ mod tests {
                 .with_conn(|conn| conn.execute_batch("VACUUM"))
                 .unwrap();
         }
-        let s = EngramStore::open(&descriptor).unwrap();
+        let s = open_before_backup_wipe(&descriptor);
         let reservation = s.reserve_generation().unwrap();
         assert_eq!(
             reservation.device_seq(),
@@ -11294,8 +11741,8 @@ mod tests {
                 Ok(())
             }).unwrap();
         }
-        let s = EngramStore::open(&descriptor).unwrap();
-        assert_eq!(s.schema_head().unwrap(), EngramStore::binary_schema_head());
+        let s = open_before_backup_wipe(&descriptor);
+        assert_eq!(s.schema_head().unwrap(), schema_before_backup_wipe());
         s.inner
             .with_conn(|conn| {
                 assert!(conn

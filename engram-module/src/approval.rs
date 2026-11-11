@@ -108,6 +108,7 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             )?;
             "permanently purge the backup account and all cloud backups".into()
         }
+        BACKUP_WIPE_OP => "wipe every backup and conversation-stream copy in the cloud and in this machine's engram store; keep the account, enrolled devices, agent records and memory streams".into(),
         UNENROLL_OP => {
             phrase(params, "confirmPhrase", "delete my local engram enrollment")?;
             "delete local enrollment, keys, staged backups and session read cache".into()
@@ -411,7 +412,12 @@ fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Re
     }
     if matches!(
         method,
-        RETENTION_SET_OP | QUOTA_SET_OP | PURGE_OP | RECOVER_OP | EXPORT_GENERATION_OP
+        RETENTION_SET_OP
+            | QUOTA_SET_OP
+            | PURGE_OP
+            | BACKUP_WIPE_OP
+            | RECOVER_OP
+            | EXPORT_GENERATION_OP
     ) {
         let target = cloud_target_for_publish(params)?;
         let code = match method {
@@ -449,6 +455,7 @@ mod tests {
                 PURGE_OP,
                 json!({"confirmPhrase":"delete my cloud backups permanently"}),
             ),
+            (BACKUP_WIPE_OP, json!({})),
             (
                 UNENROLL_OP,
                 json!({"confirmPhrase":"delete my local engram enrollment"}),
@@ -498,7 +505,7 @@ mod tests {
     fn destructive_and_secret_bearing_requests_each_have_an_effect_summary() {
         let state = EngramState::default();
         let requests = valid_requests();
-        assert_eq!(requests.len(), 15);
+        assert_eq!(requests.len(), 16);
         let gated = requests
             .iter()
             .map(|(method, _)| *method)
@@ -525,6 +532,30 @@ mod tests {
         assert_eq!(
             describe(&state, RESTORE_RUN_OP, &json!({"dryRun":true})).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn backup_wipe_asks_for_confirmation_naming_what_it_deletes_and_keeps() {
+        let state = EngramState::default();
+        let effect = describe(&state, BACKUP_WIPE_OP, &json!({}))
+            .unwrap()
+            .expect("a backup wipe must ask the person before any work");
+        for named in [
+            "every backup and conversation-stream copy",
+            "in the cloud",
+            "this machine's engram store",
+            "keep the account",
+            "enrolled devices",
+            "agent records",
+            "memory streams",
+        ] {
+            assert!(effect.contains(named), "{named}: {effect}");
+        }
+        // Only a gated method reaches preflight; an ungated one returns None.
+        assert_eq!(
+            prepare(&state, BACKUP_WIPE_OP, &json!({})).unwrap_err().0,
+            "not_enrolled"
         );
     }
 

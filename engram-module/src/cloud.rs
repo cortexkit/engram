@@ -1470,6 +1470,22 @@ impl CloudTarget {
         )
     }
 
+    /// Append the signed `BackupWipe` act. The Worker sets its wipe flag in
+    /// the same transaction, then refuses every other account route,
+    /// `/state` included, until its paged alarm finishes. The caller therefore
+    /// observes progress and completion by polling `/state`.
+    pub fn backup_wipe_request(
+        &self,
+        account_id: [u8; 16],
+        signer: &ed25519_dalek::SigningKey,
+    ) -> Result<serde_json::Value, CloudError> {
+        self.post_lifecycle_act(
+            &account_id,
+            signer,
+            engram_core::control::LifecycleAct::BackupWipe,
+        )
+    }
+
     pub fn quota_adjust(
         &self,
         account_id: [u8; 16],
