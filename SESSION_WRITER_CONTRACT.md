@@ -1,6 +1,13 @@
 # Session Writer Contract
 
-This file is the review gate for the session writer, including the plane-3 opt-in retention extension to Cloud Plane v2. The Rust enum, HTTP decoder, and Broca harness scenario matrix must change together.
+This file is the review gate for the session writer on [Cloud Plane v3](CLOUD_PLANE_V3.md). The Rust enum, HTTP decoder, and Broca scenario matrix must change together. The participant methods, door refusals, byte limits and opt-in retention rule remain unchanged.
+
+The session `plane_version` is a data-format version, not the cloud bookkeeping
+version: 2 is the ordinary-fold format and 3 is the retention format used by
+checkpoints, trims and compaction. Plane-2 folds remain valid on Cloud Plane v3.
+
+The cloud authority is the account Durable Object (DO). The writer publishes
+from its local write-ahead log (WAL) with compare-and-swap (CAS) updates.
 
 ## Closed `UploadError` set
 
@@ -9,255 +16,132 @@ This file is the review gate for the session writer, including the plane-3 opt-i
 ```rust
 pub enum UploadError {
     BatchFloor { retry_after_do_ms: u64 },
-    DeletePendingReuse,
-    RetiredId,
-    ObjectIdBoundDifferently,
-    ClaimSeqConflict { watermark: u64 },
-    SessionRootDeletePending,
-    SessionUnionForeignObject,
+    DeviceLeaseNotActive,
+    DeviceLeaseOtherInstance,
+    ContainerNotBound,
+    TakenOver,
+    ContainerHandedOff,
+    ObjectExists,
+    ObjectBeingDeleted,
+    ClaimExpired,
+    SetDigestMismatch,
+    ClosureDigestMismatch,
+    AdditionWithoutClaim,
+    ClaimBatchConflict,
     CloudPlaneVersionMismatch,
     StorageCeiling,
     Rejected(String),
 }
 ```
 
-`Rejected(String)` survives for failures that are not members of the terminal set, including transport failures, malformed error responses, and unknown server codes. It is not a terminal refusal and never consumes a pending tail claim. The terminal set remains enforceable because every known terminal wire code has an explicit enum variant, the decoder matches those codes before the catch-all, and `session_upload_refusals_keep_the_closed_typed_contract` checks that each known terminal wire code decodes to its own variant. The scenario table below describes how the writer schedules retries and handles each upload refusal.
+`Rejected(String)` carries transport failures, malformed error responses and
+codes without a typed writer variant. It never consumes a pending tail claim.
+A known code under the wrong HTTP status also becomes `Rejected`; status alone
+is not enough to identify a refusal. The decoder and
+`session_upload_refusals_keep_the_closed_typed_contract` pin this boundary.
 
-`cloud_plane_version_mismatch` is a member of this closed typed set. The module-side version preflight produces it; its wire and writer contract is fixed here.
+Only `ObjectExists` and `ObjectBeingDeleted` consume a refused pending tail
+claim: persist the advanced `claim_seq` before clearing the pending row, then
+mint a fresh random object id. Never retry either refusal with the same id.
+The four digest/claim-consistency variants are writer defects, not retry hints.
+`CloudPlaneVersionMismatch` stops the attempt until the deployment is upgraded;
+it does not consume the claim. `StorageCeiling` admits nothing and preserves the
+claim until the account's fixed storage safety ceiling is raised or space is
+reclaimed. The remaining variants preserve the pending attempt while the writer
+performs the action below; preserving bytes is not permission to write under an
+inactive or foreign binding.
 
-## Status and body mapping
+## Status, writer action and door mapping
 
-An error body is JSON with a required string field named `code`. The writer decodes status and body together; status alone is never enough to identify a typed refusal.
+An error body is JSON with a required string `code`. These are the typed
+status/body pairs. The door column describes `session.admit` when a refusal
+prevents admission; a successfully recovered writer operation returns normally.
+The method-specific refusal tables remain authoritative: `session.cover` does
+not expose admission-only lease codes, and internal codes not listed for a
+stream method become `unavailable`. Operator errors may retain a more specific
+internal code, such as `storage_ceiling_exceeded` or `batch_floor`.
 
-| HTTP status | body fields | `UploadError` |
-|---|---|---|
-| `429` | `{"code":"batch_floor","retryAfterDoMs":N}` | `BatchFloor { retry_after_do_ms: N }` |
-| `409` | `{"code":"delete_pending_reuse"}` | `DeletePendingReuse` |
-| `409` | `{"code":"retired_id"}` | `RetiredId` |
-| `409` | `{"code":"object_id_bound_differently"}` | `ObjectIdBoundDifferently` |
-| `409` | `{"code":"claim_seq_conflict","watermark":N}` | `ClaimSeqConflict { watermark: N }` |
-| `409` | `{"code":"session_root_delete_pending"}` | `SessionRootDeletePending` |
-| `409` | `{"code":"session_union_foreign_object","object_id":<hex>}` | `SessionUnionForeignObject` |
-| `426` | `{"code":"cloud_plane_version_mismatch"}` | `CloudPlaneVersionMismatch` |
-| `409` | `{"code":"storage_ceiling_exceeded"}` or the older `{"code":"quota_exceeded"}` | `StorageCeiling` |
-| any other status/body pair, including a known code under the wrong status | arbitrary | `Rejected(String)` |
+| HTTP | body `code` | `UploadError` | writer action | door code if surfaced |
+|---|---|---|---|---|
+| `429` | `batch_floor` with positive integer `retryAfterDoMs` | `BatchFloor { retry_after_do_ms }` | Preserve the pending claim and persist a retry deadline across restart; wait at most 30 seconds before re-observing. A successful retry resets the debounce to 250 ms. | `unavailable` |
+| `409` | `device_lease_not_active` | `DeviceLeaseNotActive` | Acquire the device lease and bind the container in its current term before any local write. | `lease_acquiring` |
+| `409` | `device_lease_other_instance` | `DeviceLeaseOtherInstance` | Wait for the other daemon instance's lease to lapse, then acquire and bind. A restart within the 60-second device lease does not authorize two instances. | `lease_acquiring` |
+| `409` | `container_not_bound` | `ContainerNotBound` | Complete `container_bind` before admitting bytes or claiming/CASing; claim and CAS never create a container. A bind in progress also answers `lease_acquiring`. | `lease_acquiring` |
+| `409` | `taken_over` | `TakenOver` | Run TakeoverVerify before making the local lease writable; if another device holds the container, stop this writer and use that holder or arrange handoff. | `lease_held_elsewhere` |
+| `409` | `container_handed_off` | `ContainerHandedOff` | Keep the container non-writable here and continue on the receiver. | `container_handed_off` |
+| `409` | `object_exists` | `ObjectExists` | Consume the refused pending claim, mint a fresh id and claim again; replan uncommitted fold objects when necessary. Never retry the same id. | `unavailable` |
+| `409` | `object_being_deleted` | `ObjectBeingDeleted` | Consume the refused pending claim, mint a fresh id and claim again. Do not wait for deletion and reuse the condemned id. | `unavailable` |
+| `409` | `claim_expired` | `ClaimExpired` | Claim again. A pending tail may keep its immutable id and bytes; an expired CAS publication is reconciled against the head before fresh claims are prepared. | `unavailable` |
+| `409` | `set_digest_mismatch` | `SetDigestMismatch` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
+| `409` | `closure_digest_mismatch` | `ClosureDigestMismatch` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
+| `409` | `addition_without_claim` | `AdditionWithoutClaim` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
+| `409` | `claim_batch_conflict` | `ClaimBatchConflict` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
+| `426` | `cloud_plane_version_mismatch` | `CloudPlaneVersionMismatch` | Stop the attempt without advancing `claim_seq`; upgrade the deployment before retrying. This is not the retention opt-in refusal. | `unavailable` |
+| `409` | `storage_ceiling_exceeded` or `quota_exceeded` | `StorageCeiling` | Preserve the pending claim; retry only after the account's storage safety ceiling permits it. | `unavailable` |
+| any other status/body pair | unknown, malformed, or wrong-status code | `Rejected(String)` | Preserve immutable pending state across retry/restart; reconcile an ambiguous CAS from the cloud head before changing its candidate. No terminal consumption is inferred from an unknown code. | `unavailable` |
 
-A `429` `batch_floor` body without a positive integer `retryAfterDoMs` is malformed and maps to `Rejected(String)`; there is no guessed retry delay. Each typed refusal test observes both the wire status/body and the resulting enum variant.
+A `429` `batch_floor` without a positive unsigned integer `retryAfterDoMs` is
+malformed and becomes `Rejected`; the writer never guesses a delay. The
+`quota_exceeded` spelling is a decoder alias, not an additional enum variant.
+Local `lease_not_writable` remains the refusal for a non-writable terminal lease
+state; the v3 wire vocabulary adds no new participant-door refusal.
 
-A `claim_seq_conflict` without an unsigned integer `watermark` is malformed.
-The writer persists `max(local, watermark)` and rebuilds with fresh immutable
-object ids, retrying the session operation once. A second conflict is an error,
-not a loop. This lets a newly enrolled device continue a session without a
-cross-object watermark read on every lease observation.
+### Other v3 operation refusals
 
-The four v2 terminal claim variants (`DeletePendingReuse`, `RetiredId`, `ObjectIdBoundDifferently`, and `ClaimSeqConflict`) consume `PendingTailClaim` and advance `claim_seq`, forcing the next attempt to derive a fresh object id. `CloudPlaneVersionMismatch` also stops the current attempt but does not advance `claim_seq`: the client must upgrade before retrying. `StorageCeiling` (the account's fixed storage safety ceiling, `quota_bytes`, refused the claim) admits nothing and does not consume the pending claim, so the claim is retried once the ceiling is raised or space is reclaimed. A Worker deployed before the code was renamed still sends `quota_exceeded`, so both codes decode to it. `BatchFloor` and `Rejected` preserve the pending attempt for retry.
+The closed v3 operation vocabulary in `engram-core/src/cloud/v3/refusal.rs`
+also contains the following codes. They do not add `UploadError` variants.
+Except for the explicit head-conflict reconciliation, they reach the writer as
+`Rejected` with no typed automatic recovery; pending bytes and claims remain
+intact. Their source operation must be repaired rather than treating them as an
+instruction to consume a claim. All surface as `unavailable` at a stream door.
+This includes refusals intended for backup or retention operations, not normally
+issued to a session writer.
 
-## Settlement refusals
+| HTTP | v3 refusal | writer action | door code |
+|---|---|---|---|
+| `409` | `head_conflict` | Read the authenticated container head. Confirm an exact accepted candidate, or prepare a fresh token against the observed head without dropping local WAL. | `unavailable` |
+| `409` | `backup_wipe_required` | Leave local data intact; complete the operator-confirmed backup wipe before v3 work can resume. | `unavailable` |
+| `500` | `set_corrupt` | Keep local data and report the cloud set failure; do not infer an accepted head or discard pending bytes. | `unavailable` |
+| `400` | `invalid_input` | Preserve pending state and diagnose the rejected request; no typed claim recovery. | `unavailable` |
+| `403` | `receipt_invalid` | Preserve pending state and diagnose the receipt/authentication failure; no typed claim recovery. | `unavailable` |
+| `400` | `reservation_too_long` | Repair the backup reservation expiry; no session claim-consumption action. | `unavailable` |
+| `409` | `floor_rank_stale` | Reconcile the retention operation's rank; no session claim-consumption action. | `unavailable` |
+| `409` | `generation_not_restorable` | Select a restorable generation for the pin operation; no session claim-consumption action. | `unavailable` |
+| `409` | `source_not_retained` | Replan the backup publication with an admissible source; no session claim-consumption action. | `unavailable` |
+| `409` | `reuse_not_in_source` | Replan backup reuse against the selected source; no session claim-consumption action. | `unavailable` |
+| `409` | `reuse_being_deleted` | Replan the backup publication without the deleting reuse id; no session claim-consumption action. | `unavailable` |
+| `409` | `publish_storage_ceiling_exceeded` | Wait for the backup reservation's storage ceiling to permit publication; no typed session recovery. | `unavailable` |
 
-`SessionRootDeletePending` is the single deletion-family refusal on token CAS
-and roots attestation. A root or index descendant is delete-claimed,
-DeletePending, Deleted, or missing. The account returns
-`409 {"code":"session_root_delete_pending","detail":<original cause>}` so the
-writer rebuilds rather than retrying condemned bindings. A refused token CAS
-does not commit its head or settlement outbox. The writer verifies the confirmed
-head, removes only provably uncommitted upload/fold bindings, and rebuilds once
-with fresh claims from durable WAL/fallback bytes. It keeps claim watermarks
-and all local bytes. A fold's planned union stays in its durable publication
-payload until signed ancestry proves its token committed, including after a lost
-reply or restart. Only then does it replace the local protected union used for
-attestation. Rebuilding a refused fold preserves an older confirmed union. A
-legacy speculative union is cleared only when its token object id and sequence
-match the exact refused pending fold; a different union at that sequence or
-later is refused as `root_rebuild_union_binding_mismatch` and left intact.
-When authenticated ancestry confirms a new fold, its proven union may replace
-an orphaned legacy binding at the same or a later sequence. This repair fences
-the exact observed row and completing plan in one store transaction; another
-pending plan or local confirmation watermarks prevent overwriting a live or
-confirmed binding. Ordinary union writes keep their monotonic binding checks.
-The tail/checkpoint publisher uses the same repair after an authenticated
-`lease_read` matches the accepted token's sequence, object id, blob hash and
-header hash. That exact tuple proves acceptance of the candidate bytes and
-signed header, rather than relying on the CAS response alone. Tail repair has
-no completing fold plan and refuses if any fold plan is pending; the same
-snapshot and confirmation-watermark fences protect live and confirmed unions.
-The fold-recovery journal records `root_rebuild_pending` in the same store
-transaction that drops the refused attempt's uncommitted upload and fold
-bindings: a restart resumes the fresh publication rather than the refused plan,
-and another root refusal stops instead of granting a second rebuild.
+## Claims and atomic publication
 
-A second refusal on the rebuilt publication stops that session's writer with
-`session_history_unrepairable`. Status and `ck health engram` name the session
-and report degraded health. Renewal and automatic writer/takeover ticks stop;
-the lease is not released and is left to lapse for operator intervention.
-The settlement hold protects every union object and finalized index descendant
-named by an accepted head until settlement transfers that protection to roots,
-and claim expiry and delete claims both honour it. An object a committed head
-names therefore cannot become DeletePending while that head stands. Reaching
-this stop means a bug, or data written before holds existed, not a normal
-handoff. All local data is retained.
+Session containers, device leases, claim batches and CAS state live in the
+account DO. A device lease is fenced by device, daemon `instance_id` and term;
+a container binding additionally uses `bind_gen`. A successful bind is required
+before local admission. Binding with expected generation 0 and an empty head is
+the only way to create a new container; replay of a lost successful bind is
+idempotent. A delayed release cannot release a newer binding.
 
-The cloud keeps whatever a committed session head names until a later head
-replaces it or the account is purged. Before forwarding a token CAS, the account
-records a settlement hold on its claimed union and its finalized index children
-and grandchildren. Claim expiry and delete confirmation honor that hold; quota
-stays charged. Settlement replaces the hold with roots in the same transaction.
-A terminal refusal retains the hold, and ending the writer's lease does not
-release the committed head's data.
+`session_claim_batch` uses a durable `client_key` for idempotent retry and gives
+new uploads a 15-minute claim window. The writer seals and PUTs the claimed
+bytes, retains their upload receipts, and sends `session_cas` with the proposed
+set, closure and digests. The account validates the binding, expected head,
+claims and receipts, then commits the head, sets and claim settlement in one
+transaction. There is no session DO, cross-DO settlement outbox, asynchronous
+settlement acknowledgement or separate roots attestation.
 
-Settlement and its acknowledgement carry the random account incarnation minted
-at genesis and the exact `(seq, blob_b3)` candidate. The account rechecks both
-inside its ownership transaction before any claim or root effects. A stale
-incarnation or candidate is terminally refused without changing rows. Session
-purge clears stored outboxes but cannot retract reverse deliveries already in
-flight. Re-enrollment mints a new incarnation, so comparing the delivered id
-with the current account register rejects those old calls.
-Acknowledgement applies only to the matching incarnation and candidate still
-stored in the session outbox, never a reused sequence.
-
-Holds have no time limit, just like session roots. Each session/holder keeps one
-committed set of at most 512 union ids and at most one provisional forward of
-the same size (1,024 ids during an uncertain forward). These are union-root
-bounds; finalized index membership also protects descendants. A holder that
-never returns retains its hold indefinitely, including its quota charge. Lease
-expiry is not abandonment proof and cannot release an accepted head's data.
-Account purge wipes both hold tables along with the account's other row families.
-
-An identical retry does not create another hold. The session recognizes an
-exact committed-head replay before lease or pacing checks, even after the lease
-expires. A refusal carries its current head: a matching `(seq, blob_b3)` promotes
-the provisional; an occupied or later sequence with a different blob proves it
-cannot commit and releases only that provisional. A lower or absent head, or a
-refusal status alone, cannot prove that an earlier forward will not arrive.
-
-Before admitting a different candidate while a provisional remains unresolved,
-the account asks the session to `cancel_candidate` for that exact sequence and
-blob and its account-assigned, per-session candidate generation. The session
-transaction reports `committed`, `superseded`, or advances a durable
-`cancelled_through` generation fence and reports `cancelled`. Late delivery of
-an uncommitted candidate at or below that fence cannot commit. The fence is a
-single monotone register, not a sequence/blob tombstone set; a fresh candidate
-at the same sequence receives a higher generation and can commit normally.
-The account promotes a committed candidate or releases a superseded/cancelled
-provisional before preparing the new one. Failed or malformed cancellation
-replies retain both sets and return retryable `session_hold_head_unresolved`.
-
-Claim-expiry scans examine at most 90 candidates per page in `(claim_expiry,
-object_id)` order. Held candidates consume that budget and advance the persisted
-cursor. A completed held pass schedules a 15-minute recheck, rather than spinning
-on the same expired prefix; released claims are reconsidered in later passes.
-Purge persists its ownership fence before awaiting session purges, drains
-session references until a fresh query is empty, and only then wipes account
-rows. Genesis and other ownership writes return `purge_followup_pending` until
-the final late-upload sweep completes.
-
-After a token CAS, the session object's alarm delivers the CAS to the account object, which settles the session's claimed tails (`Claimed` to `Live`). No writer request returns the outcome, so these codes are NOT members of the `UploadError` set above. The session object records them on the refused outbox entry, and every `lease_read` returns them under `outboxRefused` (`[{seq, refusals: [{objectId, code}]}]`, oldest first). A refused entry is never delivered again. This set is closed:
-
-| code | meaning | row effect |
-|---|---|---|
-| `claim_expired` | an unheld claim's expiry passed before settlement, or the row already left `Claimed` (`DeletePending`/`Deleted`) | an unheld still-`Claimed` row moves to `DeletePending`; no refund, and delete-confirm charges its bytes off once |
-| `claim_generation_superseded` | an account key reset increments `account_generation`; an unheld claim whose stored generation differs from that counter is no longer authorized | as `claim_expired` |
-| `upload_unverified` | R2 holds no object with the claim's exact size and `b3` | no root is added through that object; the row stays `Claimed`, and any accepted-head hold remains in force |
-| `session_claim_missing` | the token protects an id with no account row | none |
-| `outbox_payload_malformed` | the stored CAS body does not decode (`objectId` is null) | none |
-| `outbox_session_mismatch` | the stored CAS names another session (`objectId` is null) | none |
-| `session_settle_incarnation_mismatch` | the delivery belongs to an earlier account enrollment (`objectId` is null) | none; terminal refusal |
-| `session_settle_candidate_mismatch` | the delivery does not match the holder's exact held `(seq, blob_b3)` candidate (`objectId` is null) | none; terminal refusal. If this session's committed token head already has a higher sequence than the refused entry, that entry can never settle: its update was superseded. So the session object deletes the entry instead of keeping it; it is not listed under `outboxRefused` and does not advance `lastSettledTokenSeq` |
-
-A claim that no delivery ever settles (for example, the writer stopped before its token CAS) is retired the same way when its claim expiry passes.
-
-Expiry after an accepted CAS no longer produces `claim_expired` while its hold
-is intact. Settlement still reports that terminal code for unheld legacy
-deliveries or rows already DeletePending/Deleted; core row tests retain that
-defensive path. The pre-CAS expired-claim scenario now expects the named early
-CAS refusal, remains charged while DeletePending, and refunds only at deletion.
-
-A TokenHeadCas whose union names a still-`Claimed` object (directly or through
-a finalized index) whose claim expiry has passed, or whose claim predates the
-last account key reset, is refused with `409 {"code":"session_root_delete_pending",
-"detail":"claim_expired"}` or `"detail":"claim_generation_superseded"`, unless
-some settlement hold already covers that object. Nothing is recorded or
-forwarded; the writer rebuilds with fresh object ids as for any
-`session_root_delete_pending`.
-
-A SessionRootsAttest is bound to the account enrollment that admitted it. If
-the account is purged and created again under the same id while the request
-waits on its R2 checks, it is refused with
-`409 {"code":"session_attestation_incarnation_mismatch"}` and records nothing.
-The hold updates a TokenHeadCas makes after its forward returns are bound the
-same way and refuse with `409 {"code":"session_hold_incarnation_mismatch"}`.
-So is the hold update after a `cancel_candidate` reply, and so is every forward
-itself: the account checks, after the purge fence and before sending, that its
-incarnation still equals the one the request recorded its hold (or, for an
-attestation, its roots) under, and otherwise refuses without forwarding.
-Lease, lease-read and outbox-read requests are bound to the enrollment that
-admitted them and refuse with
-`409 {"code":"session_forward_incarnation_mismatch"}`; an index declaration or
-finalization is bound to the enrollment that recorded it and refuses with
-`409 {"code":"session_index_incarnation_mismatch"}`.
-
-The session object delivers each holder's outbox entries in sequence order.
-When one holder's entry fails transiently, that holder's later entries wait,
-but other holders' entries are still delivered; the retry delay keeps
-doubling, up to five minutes, while any holder keeps failing. Each delivery
-run continues after the entries the previous run looked at, so a holder with
-many waiting entries cannot keep other holders' later entries from being
-reached. Other holders' entries are reached however many holders are
-failing at once: the session object stores each holder a delivery run has to
-hold back as its own row, so one pass reaches every holder's oldest waiting
-entry. An entry written before
-entries carried the account incarnation is refused with
-`session_settle_incarnation_mismatch` without being delivered, which is the
-answer the account gives to every such delivery.
-
-`SessionRootsAttest` carries the confirmed `token_seq`. The account checks the
-holder's committed hold sequence and its per-device attestation watermark in
-the same transaction that replaces roots; an older request is refused with
-`session_attestation_stale`. The session DO also stores the per-device sequence
-with its root set. A session token may name only objects whose account row
-has this session's provenance, including every finalized index descendant.
-TokenHeadCas checks the whole union in the ownership transaction before
-recording a hold or forwarding. SessionRootsAttest applies the same admission
-rule before checking bytes and again when committing roots. A foreign id
-refuses the whole request with `409 {"code":"session_union_foreign_object",
-"object_id":<hex>}`; no protection is recorded and previous roots stay intact.
-The writer treats this refusal as a contract violation: it stops the session
-with degraded health, keeps all local data, and does not release its lease.
-All valid ids with this session's provenance are retained.
-Settlement may accumulate at most 1,024 roots per holder between attestations.
-Attestation replaces that accumulated set with its at-most-512-id union; its new
-union is validated without adding the old set against replacement capacity, so
-even a disjoint attestation can shrink a full set. Repeated attestations do not
-accumulate roots.
-
-Settlement also maintains a per-session monotonic max-settled-seq register.
-When an attestation's `token_seq` equals that register, the same Account DO
-transaction replaces the attester's roots, removes other devices' roots with
-lower attested seqs, and raises those devices' attestation watermarks to fence
-late requests (`session_attestation_stale`). An attestation below the register
-removes no other holder's roots. Handoff alone releases no roots: the new
-holder must first attest the full inherited union. Objects no current head
-reaches receive `unreferenced_since` when their last protection is removed,
-then follow the existing seven-day reclamation grace and rechecks.
-
-Finalized index registrations are immutable and survive unfinished-index TTL
-cleanup; only purge wipes them, after fencing settlement and purging session
-stores. `index_membership_unrecorded` during settlement therefore remains a
-retryable storage/admission inconsistency, not a normal terminal data refusal.
-Logical registration batches use the 256-row page cap; SqlRows splits them into
-at most 90 bound ids per statement. Child reads use separate 30-row pages.
-
-`SessionRootsAttest` first admits the union's row ownership and deletion state. A deleted, delete-claimed, or missing root or index child returns `session_root_delete_pending`, even if its bytes are also absent. Only an admissible row whose R2 size or `b3` does not match returns `409 {"code":"session_root_bytes_unverified","object_id":<hex>}`. Admission is rechecked inside the transaction after HEAD awaits and before any byte refusal. Nothing is recorded on refusal; the device's previous root set stays in force.
-
-The shipped writer does not read `outboxRefused` yet. What it should do about a refused tail is not yet part of this contract.
-
-`lastSettledTokenSeq` is the greatest successfully acknowledged outbox sequence,
-not a contiguous prefix: a later successful entry can pass an earlier parked
-refusal. Consumers needing proof that every entry settled must also inspect the
-pending and refused entries rather than relying on this scalar alone.
+A lost CAS reply is not a refusal. Read `container_read` and compare the exact
+candidate sequence, token object id, token digest and signed-header hash before
+recording success. If it did not commit, retain the WAL and publication journal
+needed for reconciliation or a fresh attempt. Claim expiry requires fresh
+claims, not replay of expired receipts. The fold's planned closure becomes the
+confirmed local closure only after the candidate is proven accepted. Committed
+head and closure membership protect objects independently of lease expiry;
+releasing or handing off a container does not delete its data.
 
 ## Durable pending claim
 
-Before the first `SessionClaimBatch`, the writer durably installs one immutable value:
+Before the first `session_claim_batch`, the writer durably installs one
+immutable value:
 
 ```rust
 pub struct PendingTailClaim {
@@ -278,41 +162,54 @@ WAL plaintext length and digest. `TailUploader::wire_metadata` derives the exact
 sealed-wire length and digest under the persisted generation and key epoch;
 those sealed values go into the account claim and the token's `ObjRef`.
 
-Ambiguous PUT and finalize retries reuse all nine fields byte-for-byte. Frames made durable after installation wait for the next claim. A key rotation invalidates the attempt through `ObjectIdBoundDifferently`; it never reseals new bytes under the old object id.
+Ambiguous PUT and local upload-completion retries reuse all nine fields
+byte-for-byte. Frames made durable after installation wait for the next claim.
+A changed account generation or key epoch invalidates the pending attempt
+locally: advance and persist `claim_seq`, clear that attempt and report
+`ClaimExpired` before allocating a fresh id. Never reseal changed bytes under an
+old object id. Successful upload completion durably stores the plaintext/wire
+bindings and receipt before clearing pending state; token replacement is a
+separate step.
 
 ## Broca scenario matrix
 
-The scenario is the owner of the named variant and must assert the status, `code` field, decoded variant, and scheduling effect. No variant may lack a scenario and no scenario may name an unlisted variant.
+S1 to S8 name the writer scenarios, not additional refusal variants. Every
+variant above belongs to one row; grouped variants each require their own
+assertions. A wire refusal must assert HTTP status, `code`, decoded variant and
+writer/door action. Local preflight and transport failures instead assert their
+local error path. The matrix describes the v3 contract, not the removed v2
+`broca_harness` executable.
 
-| variant | `broca_harness` scenario | required schedule/assertion |
+| scenario | variants | required schedule/assertion |
 |---|---|---|
-| `BatchFloor` | S1 | `429` plus retry delay preserves the pending claim and schedules retry after the server delay, capped at 30 seconds before re-observation. |
-| `Rejected` | S2 | an unknown refusal remains retryable and preserves the immutable pending claim across restart. |
-| `ClaimSeqConflict` | S3 | abort followed by retry consumes the stale pending claim, advances `claim_seq`, and reaches `Live` within the second sequence. |
-| `ObjectIdBoundDifferently` | S4 | rotation between claim and retry consumes the pending claim and derives a fresh object id before resealing. |
-| `DeletePendingReuse` | S5 | a token-bearing delete-pending id is terminal, advances `claim_seq`, and is not reused by the fold retry. |
-| `RetiredId` | S6 | a delete-confirmed id is terminal, advances `claim_seq`, and restart derives a fresh id. |
-| `CloudPlaneVersionMismatch` | S7 | `426` plus the typed code stops handoff without advancing `claim_seq` and requires an upgrade. |
-| `SessionRootDeletePending` | S8 | `409` rejects the token's condemned object references; replace only uncommitted references with fresh claims from the confirmed head once, or persist `session_history_unrepairable` and stop without releasing the lease. |
-| `SessionUnionForeignObject` | `session_foreign_union_stops_degraded_and_keeps_local_data_real_worker` | `409` names a foreign id and stops the session with degraded health; preserve local bytes and the lease. |
+| S1 — pacing | `BatchFloor` | A positive server delay preserves the pending claim and survives restart, with a 30-second cap before re-observation; malformed delays decode to `Rejected`. |
+| S2 — retryable/ceiling failure | `Rejected`, `StorageCeiling` | Unknown codes, wrong statuses and transport ambiguity preserve the immutable pending claim across restart. The storage ceiling admits nothing and preserves the claim until capacity permits retry; stream-door failures remain `unavailable`. |
+| S3 — acquire and bind | `DeviceLeaseNotActive`, `DeviceLeaseOtherInstance`, `ContainerNotBound` | The first admit after restart or lease lapse answers `lease_acquiring` before any local write. Two daemons on one device cannot both write; a lost first-bind reply retries idempotently, and claim/CAS cannot create a container. |
+| S4 — ownership change | `TakenOver`, `ContainerHandedOff` | Run TakeoverVerify before making the local writer Active. A foreign holder answers `lease_held_elsewhere`; a handed-off container answers `container_handed_off`. A stale release cannot undo a newer `bind_gen`. |
+| S5 — immutable-id collision | `ObjectExists`, `ObjectBeingDeleted` | Persist the consumed sequence, clear the refused pending claim and claim a fresh random id. Restart and fold recovery never reuse the refused identity or drop confirmed data. |
+| S6 — expired claim | `ClaimExpired` | Claim again without replaying expired receipts. A pending tail can retain its immutable object identity; CAS/fold recovery first checks the head and prepares fresh claims or a fresh publication from retained bytes. A rotation invalidates the old local attempt before resealing. |
+| S7 — format preflight | `CloudPlaneVersionMismatch` | The typed `426` mismatch stops the attempt without advancing `claim_seq` and requires an upgrade. Plane-2 ordinary folds remain valid; the separate plane-3 retention opt-in and its no-op refusal remain unchanged. |
+| S8 — writer defects | `SetDigestMismatch`, `ClosureDigestMismatch`, `AdditionWithoutClaim`, `ClaimBatchConflict` | Each `409` logs a writer defect, persists the session's stopped/degraded state, retains all local data, answers `unavailable` and does not retry automatically. |
 
-The deterministic schedule test additionally pins abort/retry (S3), key rotation/retry (S4), and delete-claim/delete-confirm/retry (S5/S6). The writer reaches `Live` within two `claim_seq` values whenever it is not aborted again before the refreshed expiry.
+Current coverage includes the typed-contract and pending-claim tests in
+`session::writer::tests`,
+`session_v3_f1_refusals_reach_door_codes_and_writer_defects_stop`, and the v3
+session/claim/fold integration tests. The matrix is a contract inventory, not a
+claim that one harness test alone exercises every wire and scheduling path.
 
-## CI gate
+## Focused verification
 
-The contract and scenario matrix stay green under:
-
-```text
-cargo gate -p engram-module --bin ck-engram session
-```
-
-The real-Worker lifecycle test admits records on two streams, `host` (the host
-harness's transcript) and `mc` (Magic Context's session state), and checks that
-both replay byte for byte without engram interpreting either payload:
+Run the typed-contract and writer-state checks without a full daemon suite:
 
 ```text
-ENGRAM_REQUIRE_WORKER_RUNTIME=1 cargo gate -p engram-module --test it session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker
+cargo test --locked -p engram-module --bin ck-engram -- session::writer::tests
+cargo test --locked -p engram-module --bin ck-engram -- session_v3_f1_refusals_reach_door_codes_and_writer_defects_stop
 ```
+
+The participant-door and real-Worker session tests remain the behavioral gate
+for unchanged admission, cover, read and cut-bound replay. Install the local
+Worker runtime and use the shared per-job build cache when running those tests,
+as required by the repository worker guide.
 
 ## Opaque producer records and cloud replay
 
@@ -625,7 +522,7 @@ carried in the protocol error's `detail` object.
 | `offset_out_of_range` | `session.digest` | The requested end exceeds the durable end; `detail.streamEnd` names it. | Stop |
 | `below_floor` | `session.digest` | The requested end precedes the committed trim floor; `detail.floor` names it. | Stop |
 | `digest_unindexed` | `session.digest` | No running-hash index row ends at the requested end, or its hash chain is unknown; verification is impossible. | Stop |
-| `plane_version_unsupported` | `session.checkpoint`, `session.trim`, `cut.release` | The cloud plane version is below the one that enables retention; the operator has not switched it on. | NoOp |
+| `plane_version_unsupported` | `session.checkpoint`, `session.trim`, `cut.release` | The session data-format capability is below 3, which enables retention; the operator has not switched it on. | NoOp |
 | `checkpoint_invalid_offsets` | `session.checkpoint` | `start` is not a record start or `end` not a record end of the caller's stream, `start >= end`, `end` is above the durable end, or `start` is below the committed floor. | Stop |
 | `checkpoint_unindexed` | `session.checkpoint` | No record index row (or signed floor) ends exactly at a nonzero `start`, so the SHA-256 state there is unknown; declare a later checkpoint. | Stop |
 | `trim_checkpoint_unknown` | `session.trim` | `floor` is not the `start` of a checkpoint declared on this device; declare it with session.checkpoint first (declarations do not move with the session). | Stop |
@@ -653,7 +550,8 @@ offset 0 or its authenticated floor: a record that does not continue the
 stream's last indexed end gets no row, so an untrimmed stream whose earlier
 records predate the index has an unknown digest rather than a wrong one.
 Ordinary uploaded-WAL pruning preserves index rows; retention-specific pruning
-below the committed floor waits for settlement and re-attestation.
+below the committed floor waits for confirmed atomic CAS settlement and the
+matching local confirmation metadata.
 
 Two readers rely on the index instead of payload bytes. `cloudOffset` is the
 largest indexed `end_offset` of the caller's stream among rows whose sequence
@@ -670,8 +568,8 @@ digest.
 Synthetic floor rows live separately from `session_record_index`, keyed by
 `(session_ref, stream)`, with `{floor, sha_chaining, sha_tail}`. They are written
 from the signed commit with the confirmed-state mirror, before takeover imports
-retained records and when the compacting holder settles. A floor row counts as
-covered and supplies the digest at the floor; seal and digest lookup refuse
+retained records and when the compacting holder confirms its CAS. A floor row
+counts as covered and supplies the digest at the floor; seal and digest lookup refuse
 ends below it. It is authoritative even on a returning holder: ignore ordinary
 rows ending at or below the floor, including a conflicting row ending exactly
 there, and always chain a record beginning at the floor from the floor row.
@@ -702,50 +600,53 @@ clears the token's individual tails, and protects the complete fold closure.
 This does not interpret transcript kinds or snapshot contents. The signed
 ancestry-header archive remains a separate `TokenHeaderArchive` object.
 
-The Worker stores live signed headers and archived signed headers as per-fact
-rows, bounded by the core model's interval and cumulative archive limits.
-`lease_read` returns `headerInterval`, `cumulativeArchiveIndex`, and
-`lastCasWasFold`; a fold archives only prior headers and starts the live interval
-with its own header. Archives omitted by a new cumulative index are removed
-from both the model and SQL persistence. After every confirmed token replacement,
-the writer re-attests the current full protected set, replacing obsolete roots.
+`container_read` returns the live signed-header interval, cumulative archive
+index and whether the last CAS was a fold. A fold archives prior headers and
+starts the live interval with its own signed header. Verification begins in
+that interval and follows authenticated archive references only when needed.
+The account DO stores the container's head, set and closure; each accepted CAS
+replaces their protection atomically, without a second attestation request.
 
-The v2 HTTP plane has no execution ledger, no single-use authorization handles,
-and no acknowledgement ledger. Edge-verified enrolled-device authentication
-(`session_routes::dispatch`) and the holder, term, expiry, sequence and exact-head
-CAS fence (`session_sql_state::process_session_request`) protect mutations against
-replay. The persisted settlement outbox (`outbox_plan` / `drain_outbox`) and the
-account's claim rows and watermarks (`session_routes::apply_claim_batch` /
-`rows::session_claim` / `rows::session_settle`)
-retain the data needed for crash-safe settlement instead of an execution ledger.
+Enrolled-device authentication, the active device lease's instance and term,
+the container binding, and expected-head/sequence checks fence mutations.
+Durable claim batches, receipts and the local publication journal support
+crash-safe retry. There is no cross-DO forwarding or acknowledgement ledger.
 
-Token CAS updates have a 250 ms minimum spacing per session. The session DO
-commits its last accepted update time with the head and outbox. Exact-head retries
-are idempotent and do not consume another interval. Requests inside the interval
-return the positive remaining duration as `retryAfterDoMs`; the writer persists
-its retry deadline across reconstruction and restart. A successful retry resets
-the debounce to 250 ms.
+The daemon retains 250 ms minimum spacing between CAS publications, including
+synchronous triggers and back-to-back backlog cycles. It persists retry
+deadlines across reconstruction and restart, and bounds a `batch_floor` wait to
+30 seconds before re-observation. This pacing is separate from the ordinary
+five-minute flush cycle while bytes are pending. Cover, handoff, `cut.seal`,
+trim and checkpoint request an immediate cycle; a remaining backlog starts
+another cycle without waiting five minutes.
 
-Lease renewal runs independently of the capture/publication guard and the
-session upload lock. It mints credentials once with a five-second deadline and
-uses server time for lease expiry; it does not replay the control chain or
-re-attest roots on each tick. Slow uploads run in a separate job. Released leases
-retain their fencing term, and the next acquire advances it.
+Device-lease renewal runs independently of the capture/publication guard and
+session upload lock. It renews the shared 60-second device lease while any
+container is busy, using server lease timing rather than replaying the control
+chain or checking every protected object. Slow uploads run in a separate job.
+With no busy container it sends no renewal; an idle released container makes no
+cloud requests. The next acquisition advances the device term and requires a
+container bind before writes.
 
 ## Plane-3 retention formats and replay
 
 ### Plane-3 activation
 
-The ordinary cloud preflight still requires plane version 2. Retention has a
-separate **worker-wide plane version 3** gate: no ESC2 commit or ESI2 leaf may
-be written and `session.checkpoint`, `session.trim` and `cut.release` refuse
+The ordinary cloud preflight accepts a reported version of at least 2.
+This version advertises the session data-format capability, not a choice of
+cloud bookkeeping protocol. Plane 2 keeps ordinary ESC1/ESI1 folds valid on the
+v3 routes. Retention has a separate **worker-wide plane version 3** gate: no
+ESC2 commit or ESI2 leaf may be written and `session.checkpoint`, `session.trim`
+and `cut.release` refuse
 `plane_version_unsupported` until the version switch is set to 3. Entorhinal
 treats that release refusal as a no-op, not a failed move. Reader support can
 therefore ship before the operator enables new writers.
 
 The deployment switch is `ENGRAM_CLOUD_PLANE_VERSION=3` on the Worker. An unset
-binding or `"2"` serves plane 2; `"3"` serves plane 3, and any other value fails
-closed with `invalid_cloud_plane_version`. `/health` advertises that version.
+binding or `"2"` advertises session format capability 2; `"3"` enables retention
+format writes, and any other value fails closed with
+`invalid_cloud_plane_version`. `/health` advertises that version. Both settings
+use Cloud Plane v3 bookkeeping; neither restores the retired cloud protocol.
 The module probes it before retention calls; if the cloud is unreachable, an
 existing retention-aware confirmed mirror is local proof of plane 3, but a
 reported version below 3 always refuses. Without either proof the call returns
@@ -847,7 +748,7 @@ requests; while a compaction plan exists it refuses `cut_trim_in_flight`.
 `cas_sent` is a durable **separate column on the plan row**, not part of the
 serialized `WriterFoldPlan`: recovery finds the journal publication by
 whole-plan equality. It is set in a fenced write **before** the first
-`token_head_cas` transport call, including when a restart occurs before sending.
+`session_cas` transport call, including when a restart occurs before sending.
 On a failed resume recheck:
 
 - Before `cas_sent`, discard the plan and journal without sending.
@@ -856,11 +757,9 @@ On a failed resume recheck:
   seal fenced until reconciliation finds the header (complete) or a different
   header at seq >= `token_seq` that supersedes its `expected_seq` (discard).
 - Once term, holder, expiry or account generation proves the lease no longer
-  held, discard plan and journal. The Session DO accepts an exact committed
-  replay before other checks and refuses an uncommitted stale-lease request.
-- `header_interval_requires_fold` discards even a sent plan: that refusal
-  proves the unchanged expected head, and shrinking the interval requires a
-  fold that supersedes the delayed CAS.
+  held, discard the uncommitted plan and journal. A candidate proven committed
+  by signed ancestry completes locally instead. Expired claims also fence an
+  uncommitted delayed CAS and allow replanning from retained bytes.
 
 ### Bounded closed-history sweep
 
@@ -895,17 +794,20 @@ the entire closed history across many steps, and takeover needs no new local
 checkpoint declaration to finish it. Compaction is not subject to ordinary
 fold index-object caps; claim-batch and protected-union caps still apply.
 
-Completing a compaction CAS does **not** prune local WAL or index rows. Local
-pruning below committed floors waits until that head is settled and roots are
-re-attested, preserving all WAL/fallback bytes needed by root rebuild. Floor
-rows remain. Dropped cloud objects use existing root reclamation and the
-seven-day grace; trim adds no cloud delete route or early refund.
+Sending a compaction CAS does **not** prune local WAL or index rows. After signed
+ancestry confirms the atomic CAS, completion records the local protected union,
+root confirmation and fold watermarks before attempting local pruning. The
+store still checks the completed/settled sequence, matching local root
+confirmation, unreleased cuts and the retained suffix; WAL/fallback bytes
+needed for recovery and floor rows remain. Dropped cloud objects become
+eligible for the account's mark-and-sweep only after the seven-day grace and
+deletion rechecks; trim adds no cloud delete route or early refund.
 
 ## Backup publication isolation
 
-Backup generation claims and closure pages refuse any object with session
-provenance with HTTP `409 {"code":"publication_session_object"}`, including
-exact-Live reuse. Slab is a valid backup object type, but session slabs belong
-to session reclamation and must never be named by a backup generation. A
-refused closure page aborts the staged publication, like other closure admission
-failures; a refused claim batch changes no reservation or object accounting.
+Backup publications use their own claim batches and retained-source membership
+checks; session publications use container-scoped claims and the container's
+existing closure. A session reference is not proof of admissible backup reuse.
+The account's mark-and-sweep includes retained backup generations and container
+closures as separate live contributors. See [Cloud Plane v3](CLOUD_PLANE_V3.md)
+for publication admission and deletion checks.
