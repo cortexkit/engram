@@ -8494,9 +8494,9 @@ mod tests {
     /// Random heads from the writer that gave every page its own slot: slabs
     /// in page order, zero pages apart from content, or shuffled; full or
     /// shorter slabs; slots dead long enough for the age rule; pages changed
-    /// since; captures with and without a cap. The capture refuses a model
-    /// that differs from what it emits, and the staged closure is recounted
-    /// here. The redundancy rule never grows the closure and takes a Base
+    /// since; captures with and without a cap. The capture itself refuses
+    /// when the closure its planner projected differs from the closure it
+    /// emits, and this test also recounts the staged closure independently. The redundancy rule never grows the closure and takes a Base
     /// whenever it selects, and every capture restores byte for byte.
     #[test]
     fn redundancy_rule_on_random_old_writer_heads() {
