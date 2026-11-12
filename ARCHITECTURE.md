@@ -3,7 +3,7 @@
 Engram is encrypted, zero-knowledge backup for the CortexKit fleet. A local
 daemon module (`ck-engram`) captures the stores other modules declare, seals
 every object client-side, and publishes generations to a cloud plane: one
-Cloudflare Worker, two Durable Object classes and one R2 bucket. Each object
+Cloudflare Worker, one account Durable Object class and one R2 bucket. Each object
 gets its own XChaCha20-Poly1305 key, derived by HKDF-SHA256 from a backup
 master key (BMK) the server never sees; the info string binds the role, format,
 account, key epoch, object type, object id and encoding (`envelope.rs`
@@ -23,11 +23,12 @@ control chain and roster fold, signed requests, account ceremonies, the
 recovery wrapper and enrollment codec, catalogs, capture and staging, the
 manifest and its index pieces, the restore engine, the publish wire types, and
 the session, cut, agent-sync and device-stream wire formats. Under `cloud/` it
-holds the `AccountRows` row model with an in-memory `MemRows`, the reclamation
-and reconstruction decisions, sync, session lease and token logic, and the
-device-stream append decision. Features: `client` (zstd, MessagePack, file
-permissions) and `capture-db` (rusqlite, implies `client`) are on by default;
-the Worker builds core with neither.
+holds the `AccountRows` row model with an in-memory `MemRows` for shared account
+services, and `cloud/v3/` contains set codecs, publish and session admissions,
+retention and sweep decisions over a `Store`/`Effect` interface. Core also owns
+sync, session token formats and the device-stream append decision. Features:
+`client` (zstd, MessagePack, file permissions) and `capture-db` (rusqlite,
+implies `client`) are on by default; the Worker builds core with neither.
 
 **engram-store**: the module's local SQLite store (`lib.rs`: `MIGRATIONS` and
 `EngramStore`; `retention.rs`: session trim and checkpoint state). It holds
@@ -58,10 +59,11 @@ so engram does not back itself up).
 
 **engram-worker**: the cloud plane (wasm). The edge authenticates, classifies
 routes, enforces body caps, and serves object and wrapper PUT/GET itself.
-Everything else goes to the account Durable Object, which dispatches by route
-family over `SqlRows`. The session Durable Object owns session leases, token
-heads and the settlement outbox. Retired checkout-claim rows in older accounts
-are kept but inert; no route reads them and new accounts never create the table.
+Everything else goes to the account Durable Object, which dispatches shared
+account services over `SqlRows` and backup/session operations through `v3/`.
+The account object owns generation sets, claims, sweep state, device leases and
+session containers. There is no session DO class or settlement outbox: session
+CAS and claim settlement share one account storage transaction.
 
 **engram-worker-harness**: runs the real Worker under a local Worker runtime
 (`workerd`/Wrangler) for the real-cloud tests. It never addresses a deployed
@@ -69,15 +71,19 @@ Worker.
 
 ## Rules that bite
 
-- **Every Durable Object read is a narrow SQL read.** State is accessed through
-  `AccountRows` methods that are keyed or paged (cursor plus a cap of about 256).
-  Variable key sets are chunked at 90 bind parameters (`SQL_BIND_PARAM_CAP`).
-  Nothing loads the whole account. Work that can exceed one page is split into
-  pages whose progress lives in a staged or task row, not in a larger
-  transaction.
-- **One row or register per fact.** There are rows for each object, pending
-  binding, reservation, reservation hold, generation, generation entry, support
-  edge, head, pin, journal record and nonce. The account-wide scalars
+- **Every Durable Object read is keyed, paged or a bounded number of set
+  chunks.** Shared account services use narrow `AccountRows` reads; v3 uses
+  keyed metadata and owner/version-keyed DO BLOB sets. Set chunks hold at most
+  32,768 ids; owner/version metadata bounds the number of chunks to read, and
+  chunk addresses and digests are validated. Variable SQL key sets respect
+  `SQL_BIND_PARAM_CAP`. Mark may union the live sets in memory within the
+  measured DO limits; it does not load an account-wide per-object table. Work
+  that spans pages persists its cursor in task or sweep
+  state so another invocation can resume it.
+- **Sets replace per-object backup rows.** Generation closures, entry sections
+  and container/index membership live in set chunks, not object, hold or support
+  rows. Metadata rows describe reservations, claim batches, generations,
+  containers, leases, pins, journal records and nonces. The account-wide scalars
   (`account_generation`, `used_bytes`, `quota_bytes`, `current_rank`,
   `purging`, retention) are fields of the single registers row. Writes are
   `Effect` batches applied in one storage transaction.
@@ -98,15 +104,18 @@ Worker.
 - **Capability is the route** (`account_route_credential_denial`). Worker
   tokens are refused on `/lifecycle` and `/recovery`, which take the account
   JWT (human, CortexKit identity). Account JWTs are refused on publish, roster,
-  restore, session, reclamation, generations, purge, identity-log, record,
-  session-index, cut, stream and stream-heads, which need a device worker
+  restore, session, generations, purge, identity-log, record, cut, stream and
+  stream-heads, which need a device worker
   token. `/chain` admits both, because a machine recovering after losing every
   device has only the account JWT. The edge forwards the device pseudonym
   header only from a verified worker token, and the account object checks that
   device's roster membership on every POST and DELETE outside agent sync.
-- **A pending row is never evidence of a PUT.** Before admitting an uploaded
-  member, the account object runs `R2.head` and checks its size and `b3`
-  metadata.
+- **Reference admission uses edge upload receipts, not per-object R2 HEADs.**
+  A claim receipt permits a PUT; the upload receipt returned after storage or
+  verification of an identical stored binding proves that upload to commit or
+  session CAS. Reuse must belong to a Retained source generation. The edge
+  still checks existing R2 bindings on PUT, and expired-claim resolution and
+  sweep verification still use HEAD; commit and CAS admit by receipt.
 - **Nothing escapes as a bare 500.** The edge, the Durable Objects and each
   route family wrap errors with the route name. Agent-sync and stream routes
   answer a typed `unavailable` instead.
@@ -283,39 +292,39 @@ both forever.
 
 ## Publish
 
-`cloud.rs::publish`, `rows_sql.rs::process_publish`. Every request is
-`POST /a/:id/publish` with a worker token and a JSON `PublishEnvelope` that
-carries the expected control head; a mismatch refuses with
-`control_head_mismatch`.
-1. `Reserve { pub_id, bytes, expires_at }` debits `used_bytes` against the
-   quota (stored 0 means the 10 GiB default) and inserts a reservation row. The
-   reply is a signed reservation token. A full account refuses
-   `publish_storage_ceiling_exceeded`, which the module persists as its last
-   publish failure and reports in health.
-2. `ClaimBatch` (≤256 claims of `(id, type, wire_len, wire_b3)`) classifies
-   each claim. **Reuse** means the id is already Live with the same binding and
-   gets only a hold row. An **Upload** gets a pending row and a hold row. Index
-   pieces are claimed like any other object; the root keeps its own Manifest
-   claim. The reply is a claim receipt signed with `RECEIPT_KEY`. The module
-   persists batches and receipts, so a retry reuses them rather than minting
-   new ids.
-3. `PUT /o/:id` for the Upload set only. Session tails use the same route with
-   a session-domain receipt. The edge verifies the receipt and batch headers
-   (`x-engram-claim-*`), the length, the digest and the header type, then writes
-   create-if-absent with R2 metadata `{b3, len, res}`. No Durable Object call is
-   made.
-4. `HeadCasBegin` stores the `PublicationDeclaration` (entries, closure,
-   support edges; caps of 4,096 entries, 65,536 objects and 2^20 edges) and a
-   staged generation, fenced on the device's expected head. Index pieces are
-   closure members with a support edge from every entry whose items they hold,
-   so retention, reclamation and restore pins protect them as they protect
-   chunks. `HeadCasPage` replays the declaration in 256-record pages that must
-   match exactly; each page's objects are R2-head verified. `HeadCasCommit`
-   requires every page. It refunds unspent allotment, marks the generation
-   Retained, upserts the head and queues a `PublicationMaterialize` task, which
-   flips claims to Live, or to DeletePending when they are outside the closure.
-5. An abandoned publication expires: the account alarm rolls staged rows back
-   page by page, and a reservation sweep releases expired reservations.
+`engram-module/src/cloud.rs::publish` drives worker `v3/publish.rs`.
+Requests use `/a/:id/publish`, a device worker token and the expected
+control-head fence; commit pages have a binary body.
+
+1. `v3.reserve` names a publication, byte allotment, expiry and Retained source
+   generations. It charges the allotment against quota and refuses an expiry
+   beyond 48 hours (`reservation_too_long`).
+2. `v3.claim_batch` claims only new objects. Batches are keyed by domain, owner
+   and sequence key, with a separate random batch id. A singleton open-batch
+   directory bounds overlap checks without scanning historical batches.
+   Claimed bytes come from the reservation's allotment, not a second charge.
+   The daemon persists the exact claim replies for interruption recovery.
+3. `PUT /o/:id` carries `x-engram-claim-v3`. The edge checks the account
+   incarnation, MAC, type, length and digest before the conditional R2 write,
+   and returns an upload receipt only after storage succeeds or an identical
+   stored binding is verified. No account DO call is made for the PUT.
+4. `v3.commit_begin`, binary `v3.commit_page` and `v3.commit` carry entry
+   membership, support and upload proofs under a checked page commitment.
+   Every closure id must have this publication's upload proof or belong to a
+   reserved source still Retained at commit (`reuse_not_in_source` otherwise).
+   Index pieces and the Manifest claim belong to the closure too.
+5. Before installing SQL state, the Worker writes an `EGM1` generation mirror
+   to R2, then rechecks admission. Naming claims, installing the GenSet and
+   generation, advancing the expected device head and refunding unused
+   allotment happen in one transaction. A refused commit may leave an orphan
+   mirror; orphan-mirror scanning and reconstruction are not implemented.
+
+Expiry refunds only unused allotment. Unnamed claims resolve after expiry plus
+the 180-second upload window: R2 HEAD checks distinguish absent/foreign keys
+from own-bound abandoned uploads. Claimed bytes remain charged until proven
+absent/foreign or deleted. The quota ledger is
+`used_bytes = unspent_allotment + claimed_bytes + stream_bytes + wrapper_bytes`.
+Details: [`CLOUD_PLANE_V3.md`](CLOUD_PLANE_V3.md#publish-and-quota).
 
 ## Restore and verify
 
@@ -365,25 +374,25 @@ worker token: an EdDSA JWS of at most 30 minutes, verified by the edge against
 **Writer.** A session container is identified by an opaque 16-byte
 `sessionRef`. Records are appended to a local WAL and indexed with a running
 SHA-256 per stream. The writer (`session/writer.rs`) uploads sealed tail slabs
-and replaces the session's checkpoint token under a lease, then folds tails
-into packed slabs: a fold is a signed commit (ESC1, or ESC2 on plane 3)
-stored in a `Slab` envelope. A first copy with at least 4 MiB of unbacked WAL
-and nothing uploaded folds directly from the WAL, without uploading tails.
-Token CAS updates are spaced at least 250 ms per session.
+and replaces the session's checkpoint token under a device lease, then folds
+tails into packed slabs: a fold is a signed commit (ESC1 for ordinary
+format-2 folds, ESC2 for retention-format writes) stored in a `Slab` envelope.
+A first copy with at least 4 MiB of unbacked WAL and nothing uploaded folds
+directly from the WAL, without uploading tails. Pending bytes normally flush
+on a five-minute cadence; cover, handoff, `cut.seal`, trim and checkpoint bypass
+the cadence. A backlog permits back-to-back cycles; an idle released container
+makes no requests.
 
-**Cloud.** `SessionClaimBatch` runs on the account object, where the quota
-ledger lives. Lease, `TokenHeadCas`, roots attestation and the outbox are
-forwarded to the session object's rows. Each accepted token CAS stores an
-outbox entry and arms the session object's alarm, which delivers it to the
-account object's internal `/account/<id>/session-settle` route (never forwarded
-by the edge, MAC-checked under a key derived from `RECEIPT_KEY`). There, in one
-transaction, the account object makes the session's R2-verified claims `Live`
-and adds them to the holder's session roots; it refuses expired and pre-reseed
-claims without a refund. The session object deletes the entry once the account
-has answered; a terminal refusal is recorded on the entry instead. A claim
-still `Claimed` at its expiry is retired to `DeletePending`. Each claim records
-whether a confirmed state ever named it: an `Abandoned` upload may be deleted
-without the reclamation grace, a named one waits the full grace.
+**Cloud.** One 60-second lease per device is fenced by daemon `instance_id`
+and term, rather than one lease per session. A restart or lease lapse makes the
+door answer `lease_acquiring` until the daemon acquires a lease and binds the
+container. `container_bind` is the only creation path, and `bind_gen` prevents
+a delayed release from undoing a newer bind. Claim, CAS, bind, release and take
+all run in the account DO (`v3/leases.rs`, `v3/sessions.rs`). Session CAS checks
+upload receipts, raw-set and expanded-closure digests, names the claims and
+installs the new head/set atomically. There is no cross-DO outbox or later
+settlement step. Newly referenced token and index descendants need claims too;
+retained closure members are handovers, not new uploads.
 
 **Participant door.** Modules write their own streams through `session-door`.
 The stream label is `reserved:<module_id>` from the daemon-attested caller,
@@ -391,7 +400,7 @@ never from the request. `session.admit {sessionRef, fromOffset, bytes}` appends
 at most 1 MiB raw per call and requires `fromOffset` to equal the stream's
 durable end (`offset_mismatch`); it is local work and never waits for an
 upload. `session.offsets` reads `{durableOffset, cloudOffset}` locally;
-`session.cover` runs the writer until everything admitted is in the cloud;
+`session.cover` drives a bounded writer pass and reports its confirmed progress;
 `session.read` reads flat byte ranges, from the cloud copy when local history
 was folded away; `session.digest` answers the stream's SHA-256 from the local
 index. Refusals are a closed, classified set (`STREAM_REFUSALS`,
@@ -405,13 +414,16 @@ manifest naming each stream's end, published at `/a/:id/cut/:cutId`
 verified manifest, with `floor` and `midstate` once the stream is trimmed. An
 empty cut (an agent with no sessions) is valid.
 
-**Plane 3 trimming.** With `ENGRAM_CLOUD_PLANE_VERSION=3` (production),
-participants may declare checkpoints (`session.checkpoint`) and raise a stream's
-floor (`session.trim`); folds then write ESC2 commits and ESI2 indexes that
-sign each stream's floor and SHA-256 midstate, and history below the floor is
-pruned locally and released in the cloud. Unreleased cuts hold their history
-until `cut.release`. Going back to plane 2 is not a safe rollback once plane-3
-commits exist. Details: `SESSION_WRITER_CONTRACT.md`.
+**Session retention format.** A session's `plane_version` is its data format,
+not the cloud bookkeeping version. Format 2 remains valid for ordinary folds;
+format 3 enables checkpoints, trims and compaction. With
+`ENGRAM_CLOUD_PLANE_VERSION=3` (production), participants may declare
+checkpoints (`session.checkpoint`) and raise a stream's floor (`session.trim`);
+retention writes use ESC2 commits and ESI2 indexes that sign each stream's
+floor and SHA-256 midstate. History below the floor is pruned locally and
+released in the cloud. Unreleased cuts hold their history until `cut.release`.
+A client that cannot decode the retention format must refuse it, not downgrade
+it to format 2. Details: `SESSION_WRITER_CONTRACT.md`.
 
 ## Agent sync and device streams
 
@@ -431,20 +443,29 @@ before the first invalid one, and `stream.heads` lists every device's head.
 
 ## Reclamation and retention
 
-Retention and deletion are server-side row policy (`cloud/reclamation.rs`,
-`cloud/reconstruction.rs`), driven by the account alarm
-(`reclamation_tasks.rs`): each alarm runs one bounded page of entry demotion,
-delete claim and execute, or generation delete, with its progress in a task
-row, about every six hours. Only row state can authorize a delete; there is no
-client-authored plan. The account's retention keeps the newest
-`keepGenerations` generations and those younger than `keepDays`
-(`engram.retention_set`, a signed lifecycle act); an account with no policy
-retires nothing. An object that has lost its last reference waits the
-reclamation grace of 7 days (`RECLAMATION_GRACE_DAYS`, server clock) before it
-can be claimed for deletion. Deletion leaves a small deletion marker
-(`<account>/retired/...`) for disaster reconstruction. `POST /a/:id/reclamation`
-exposes the same operations and reconstruction directly, but only with the test
-controls; production deployments refuse it (`reclamation_owned_by_scheduler`).
+Retention policy in core `cloud/v3/decide.rs` and worker `v3/retention.rs`
+advances generations through Retained, Quarantined, Retired and Removing.
+Entry floors and full/entry restore pins protect the relevant sets. Generation
+record and mirror removal are separate from object deletion: they remove
+contributors, not ciphertext directly.
+
+The account alarm drives a daily mark-and-sweep (`v3/sweep.rs`). Mark unions
+Retained generation closures, protected entry sections, pins, container
+closures and Open/Resolving claims. An event watermark protects references
+admitted during the epoch. The R2 scan advances through listing pages until
+`truncated` is false and compares the listing with the mark and previous
+sightings. Normally an unreferenced object needs two sightings at least seven
+days apart; abandoned
+uploads that were never named have a separate path. A fresh claim check closes
+the mark-to-delete race before a deletion batch is persisted.
+
+Deletion writes a MACed intent under `{account}/retired/v3/` before issuing R2
+deletes. After R2 acknowledges a delete, `confirm_delete` refunds quota and marks
+the batch Deleted. Later listing/HEAD verification confirms absence or accepts
+a re-upload newer than the confirmed deletion. Corrupt sets, closure-digest
+mismatch and safety-check anomalies halt the sweep. There is no `/reclamation`
+route and no implemented server reconstruction from R2 mirrors. See
+[`CLOUD_PLANE_V3.md`](CLOUD_PLANE_V3.md#mark-and-sweep).
 
 ## Lifecycle, enrollment, recovery
 
@@ -453,11 +474,16 @@ controls; production deployments refuse it (`reclamation_owned_by_scheduler`).
   `ENGRAM_ENFORCE_ATTESTATION=1` (production) an engram-enable attestation is
   required and bound to the account, genesis record hash and wrapper locator.
 - **Signed acts.** Only `genesis_create` and a quota raise run on the account
-  JWT alone. Purge, retention, entry-floor release, unknown-object reclaim, the
+  JWT alone. Purge, backup wipe, retention, entry-floor release, the
   reseed family and lowering the quota arrive as `signed_act`: a control-chain
   record (`RecordBody::Lifecycle`) signed by a roster device (the recovery
   authority for reseed override), verified, applied and appended in one
   transaction (`DESTRUCTIVE_AUTH.md`).
+- **Backup wipe.** `engram.backup_wipe` runs the signed `BackupWipe` act and
+  resumable server wipe, then migrates the daemon's backup/session state.
+  Pre-v3 accounts refuse publish, claim and session operations with
+  `backup_wipe_required` until ready. The wipe preserves identity, roster,
+  wrappers, agent sync, device streams and usage; it is not full-account purge.
 - **Purge.** `DELETE /a/:id/purge` (worker token) runs only after a signed
   purge act set `purging`, and deletes R2 objects in resumable 1,000-key
   slices. The persisted `purge_followup` checkpoint fences genesis and
@@ -481,8 +507,9 @@ controls; production deployments refuse it (`reclamation_owned_by_scheduler`).
 The account object buffers usage per hour (`usage_rows.rs`) and drains it to
 the account service's usage ledger over the `USAGE_INGEST` service binding,
 including the four product meters (`ENGRAM_PRODUCT_METERS=1`). The edge posts
-read egress to the account object's `/meter` route. Independently, an hourly
-`engram-account-state/v1` snapshot goes through `USAGE_INGEST.accountState`
+pinned read egress to the account object's `/meter` route; unpinned object GETs
+make no meter request and their request counts come from Cloudflare analytics.
+Independently, an hourly `engram-account-state/v1` snapshot goes through `USAGE_INGEST.accountState`
 when `ENGRAM_ACCOUNT_STATE=1`; its refusals never share or gate usage delivery
 (`account_state.rs`, `engram-worker/METERING.md`).
 
@@ -500,11 +527,11 @@ Paths are relative to each crate's `src/` (core, module, worker).
 | Database capture, free-page zeroing, table exclusion | core `capture_db.rs`, `page_exclude.rs` |
 | Object cap accounting; repo includes | core `reference_budget.rs`; `repo_backup.rs` |
 | Restore engine | core `restore.rs`, `restore_fs.rs`, `native_paths.rs` |
-| Publish wire types, receipts | core `client_ops.rs`, `publish.rs` |
-| Row model, effects, `MemRows` | core `cloud/rows.rs` |
-| Reclamation, reconstruction | core `cloud/reclamation.rs`, `cloud/reconstruction.rs` |
+| Publish wire types, claims, receipts | core `client_ops.rs`, `cloud/v3/publish_wire.rs`, `cloud/v3/publication.rs`, `cloud/v3/claim.rs` |
+| Shared account row model, effects, `MemRows` | core `cloud/rows.rs` |
+| V3 decisions, store trait, sets, closures | core `cloud/v3/decide.rs`, `cloud/v3/store.rs`, `cloud/v3/idset.rs`, `cloud/v3/genset.rs`, `cloud/v3/closure.rs` |
 | Sync, device auth, worker tokens | core `cloud/sync.rs`, `cloud/gateway.rs`, `worker_token.rs`, `jwt.rs` |
-| Session lease, tokens, session formats | core `cloud/session_lease.rs`, `cloud/session_gateway.rs`, `cloud/token.rs`, `commit/session_v2.rs`, `session_index.rs` |
+| Session wire, tokens, session formats | core `cloud/v3/session_wire.rs`, `cloud/token.rs`, `commit/session_v2.rs`, `session_index.rs` |
 | Agent-sync, cut and device-stream wire | core `agent_sync.rs`, `cut.rs`, `device_stream.rs`, `cloud/device_stream.rs` |
 | Local store, migrations, session retention | `engram-store/src/lib.rs`, `retention.rs` |
 | Daemon, management ops, scheduler, health | module `main.rs`, `config.rs`, `signals.rs` |
@@ -515,27 +542,31 @@ Paths are relative to each crate's `src/` (core, module, worker).
 | Agent sync, device streams | module `agent_sync.rs`, `device_streams.rs` |
 | Unit restore, export, keystore | module `restore_unit.rs`, `export.rs`, `keystore.rs` |
 | Edge routing, credentials, size caps | worker `lib.rs`, `auth.rs` |
-| Object and wrapper PUT/GET | worker `objects.rs`, `wrapper_routes.rs` |
-| Account DO, route families, SQL rows, publish | worker `account_do.rs`, `routes_v2.rs`, `*_routes.rs`, `rows_sql.rs` |
-| Reclamation alarm | worker `reclamation_tasks.rs` |
-| Session DO | worker `session_do.rs`, `session_sql_state.rs` |
+| Object and wrapper PUT/GET | worker `objects.rs`, `wrapper_routes.rs`, `wrapper_row_routes.rs` |
+| Account DO, shared account routes and rows | worker `account_do.rs`, `routes_v2.rs`, `*_routes.rs`, `rows_sql.rs` |
+| V3 route registry, SQL adapter, set chunks | worker `v3/routes.rs`, `v3/store.rs`, `v3/set_store.rs` |
+| Publish and expired-claim settlement | worker `v3/publish.rs`, `v3/settlement.rs` |
+| Retention and sweep alarms | worker `v3/retention.rs`, `v3/sweep.rs` |
+| Device leases and session containers | worker `v3/leases.rs`, `v3/sessions.rs` |
+| Backup wipe and account purge | worker `v3/wipe.rs`, `purge_lifecycle.rs`, `purge_rows.rs` |
 | Metering, account state | worker `metering.rs`, `usage_rows.rs`, `product_usage.rs`, `account_state.rs` |
 
 ## Deeper documents
 
-- `CLOUD_PLANE_V2.md`: the cloud-plane design (rows, routes, publish, quota,
-  sync). `CLOUD_PLANE_V2_PAGEMAP.md` covers page maps and
-  `CLOUD_PLANE_V2_RECLAMATION.md` retention, reclamation and reconstruction.
-  These are design text; where they differ, the code wins.
+- `CLOUD_PLANE_V3.md`: the built cloud plane: sets, upload receipts, publish,
+  quota, retention, sweep, device-leased sessions, PageDb and the clean start.
+  Its implementation boundaries distinguish built behavior from extensions.
 - `SESSION_WRITER_CONTRACT.md`: session writer, participant door, refusal
-  sets and plane-3 formats.
+  sets and session retention formats.
 - `RESTORE_CONTRACT.md`: the cross-module unit restore contract.
 - `AGENT_SYNC.md`: the agent-move design (draft) and the cut wire shapes.
 - `device-streams.md`: the memory-stream wire contract.
 - `SCHEMAS.stage2.md`: management operation schemas and reply caps.
-- `FILETREE_PACKING.md`, `DECLARATION_PAGING.md`: implemented designs.
+- `FILETREE_PACKING.md`: the implemented filetree packing design.
 - `DESTRUCTIVE_AUTH.md`: signed lifecycle acts (implemented).
 - `engram-worker/METERING.md`: usage metering and account-state snapshots.
-- `RETENTION.md`, `OBJECT_BUDGET.md`: drafts, not implemented.
-- `CUTOVER_RUNBOOK.md`: the runbook used to move the account onto plane v2.
+- `RETENTION.md`, `OBJECT_BUDGET.md`: historical analyses and proposals; see
+  `CLOUD_PLANE_V3.md` for current cloud retention and publication behavior.
+- `CUTOVER_RUNBOOK.md`: the historical v2 cutover runbook, not the v3 clean-start
+  procedure (see `CLOUD_PLANE_V3.md`).
 - `CI.md`: CI workflows and gates.

@@ -7,7 +7,8 @@ engram/
 ├── engram-core/              pure logic, no I/O (the Worker builds it without `client`)
 │   ├── src/                  envelope, control chain, catalogs, capture, manifest, restore,
 │   │                         session/cut/agent-sync/device-stream wire formats
-│   ├── src/cloud/            row model (AccountRows, MemRows), reclamation, sync, session lease
+│   ├── src/cloud/            shared account rows (AccountRows, MemRows), sync, device streams
+│   │   └── v3/              sets, receipts, pure admission/retention/sweep decisions (Store, Effect)
 │   ├── src/commit/           pieced manifest index (pieced.rs), session formats (session_v2.rs)
 │   ├── tests/it/             cross-module suites; tests/vectors/ golden vectors
 │   └── examples/             probes and diagnostics (catalog_check, head_probe, manifest_probe, …)
@@ -18,13 +19,18 @@ engram/
 │   ├── src/session/          session writer, lease driver, renewal, read cache
 │   ├── src/session_door.rs   participant streams; cut_ops.rs moves
 │   ├── src/agent_sync.rs     identity log and records; device_streams.rs memory streams
-│   ├── tests/it/             daemon E2E (cloud_v2.rs, skeleton_e2e.rs, operator_confirm_e2e.rs, …)
+│   ├── tests/it/             daemon E2E (cloud_v2.rs hosts v3 scenarios), session_v3_f1.rs,
+│   │                         skeleton_e2e.rs, operator_confirm_e2e.rs, …
 │   └── examples/             fleet_op (operator client for a live daemon) and read-only probes
-├── engram-worker/            Cloudflare Worker + Durable Objects (wasm)
+├── engram-worker/            Cloudflare Worker + account Durable Object (wasm)
 │   ├── src/lib.rs            edge router, credential table, body caps
-│   ├── src/account_do.rs     account DO; dispatches through routes_v2.rs to *_routes.rs over rows_sql.rs
-│   ├── src/session_do.rs     session DO (+ session_sql_state.rs)
-│   ├── tests/it/             row, publish, reclamation, session and metering suites
+│   ├── src/account_do.rs     account DO; routes_v2.rs dispatches shared account and v3 routes
+│   ├── src/rows_sql.rs       shared account SQL rows and storage transaction boundary
+│   ├── src/v3/              routes.rs registry; store.rs + set_store.rs SQL/BLOB adapters;
+│   │                         publish.rs, settlement.rs, retention.rs, sweep.rs,
+│   │                         leases.rs, sessions.rs, wipe.rs (no separate session DO)
+│   ├── tests/it/             shared rows, SQLite adapter, usage metering and account state
+│   ├── tests/v3_*.rs         publish, quota, retention, sweep, leases, sessions, wipe and purge
 │   ├── tests/real_worker_e2e.rs  scenarios against the real local Worker runtime
 │   ├── METERING.md           usage metering and account-state snapshots
 │   └── wrangler.toml         DO, R2 and service bindings, production switches
@@ -40,7 +46,7 @@ defines the gates: `cargo gate` (tests with `--locked`), `cargo lint`
 (workspace clippy over all targets), `cargo wasm` (worker clippy on
 `wasm32-unknown-unknown`) and `cargo wincheck` (workspace clippy for Windows).
 A core change can fail only on wasm. Real-cloud tests need the local Worker
-runtime (`npm ci --prefix engram-worker`); they fail rather than skip without it
+runtime (`npm ci --prefix engram-worker --ignore-scripts`); they fail rather than skip without it
 unless `ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=1`. `.cortexkit/WORKER.md` says which
 checks a worker runs and which the head runs after merge.
 
@@ -62,18 +68,24 @@ checks a worker runs and which the head runs after merge.
 - **A method on an internal service**: add it to that service's `METHODS` and
   its dispatch (`agent_sync.rs`, `session_door.rs` or `device_streams.rs`), and
   keep its refusals in the service's published set.
-- **A cloud row read**: add the method to `AccountRows` in
-  `engram-core/src/cloud/rows.rs` and implement it in both `MemRows` and
-  `SqlRows` (`engram-worker/src/rows_sql.rs`). Keep it keyed or paged.
-- **A cloud row decision**: put it in `engram-core/src/cloud/` as a function
-  over `AccountRows` that returns `Effect`s. The worker route applies them in
-  one transaction.
-- **An account route**: add a `*_routes.rs` file and call it from
-  `routes_v2.rs::dispatch`. In `engram-worker/src/lib.rs`, add the path to
-  `classify_edge_route`, `account_route_credential_denial` and
-  `account_route_content_length_limit`.
+- **A cloud read**: shared account services use `AccountRows` in
+  `engram-core/src/cloud/rows.rs`, implemented by `MemRows` and worker
+  `SqlRows` (`engram-worker/src/rows_sql.rs`). V3 backup/session state uses
+  `Store` in `engram-core/src/cloud/v3/store.rs` and worker `v3/store.rs`, with
+  owner/version-keyed chunks in `v3/set_store.rs`. Every DO read must be keyed,
+  paged or a bounded number of set chunks; no account-wide per-object scan.
+- **A backup/session decision**: put pure decisions in
+  `engram-core/src/cloud/v3/decide.rs` over `Store`, returning v3 `Effect`s.
+  Worker `v3/` handlers load and apply them inside a storage transaction.
+  Shared account services retain their `AccountRows`/`Effect` model.
+- **An account route**: dispatch shared account handlers through
+  `engram-worker/src/routes_v2.rs`. Register v3 routes in `v3/routes.rs`,
+  including the exhaustive `reference_kind` classification, and dispatch to
+  the owning `v3/` handler. Keep edge classification, credential and size
+  tables in `engram-worker/src/lib.rs` consistent with the served routes.
 - **Tests**: put unit tests in an inline `mod tests` block in the file they
   test, and cross-module suites under the crate's `tests/it/`. Behaviour that
   depends on the real Worker runtime goes in
-  `engram-worker/tests/real_worker_e2e.rs`, or in `engram-module/tests/it/`
-  when it needs the daemon too.
+  `engram-worker/tests/real_worker_e2e.rs` and the per-behavior
+  `engram-worker/tests/v3_*.rs` integration tests, or in
+  `engram-module/tests/it/` when it needs the daemon too.

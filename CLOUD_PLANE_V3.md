@@ -1,10 +1,10 @@
 # Cloud plane v3
 
 This is the implementation guide for the cloud plane at integration commit
-`dea8b96a5e6fba7702f114edd29e7c4a4408f936`. It replaces
-`CLOUD_PLANE_V2.md`, `CLOUD_PLANE_V2_RECLAMATION.md` and
-`CLOUD_PLANE_V2_PAGEMAP.md`. Source links below describe the built system, not
-proposed extensions.
+`dea8b96a5e6fba7702f114edd29e7c4a4408f936`. It replaces the retired v2
+cloud-plane, reclamation, page-map, citation and changelog guides, and the
+separate declaration-paging guide. Source links below describe the built
+system, not proposed extensions.
 
 The cloud plane stores generation closures as sets, claims only new uploads,
 proves reuse against a retained generation, and reclaims unreferenced data by
