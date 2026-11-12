@@ -575,6 +575,9 @@ fn a_page_db_whose_own_consolidated_closure_cannot_fit_is_refused_typed_with_not
     let fleet = fleet("single", 4);
     let (entry_id, path) = &fleet.page_dbs[0];
     let head = &fleet.heads.0[entry_id];
+    // Free about 500 pages (four rows to a page), which `secure_delete`
+    // zero-fills, so the entry's content needs fewer slabs than its pages.
+    free_pages(&fleet._connections[0], 1, 2_000);
     let conn = Connection::open(path).unwrap();
     let pages: u64 = conn
         .query_row("PRAGMA page_count", [], |row| row.get(0))

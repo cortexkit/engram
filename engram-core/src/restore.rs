@@ -482,7 +482,18 @@ const SLAB_CACHE_CAPACITY: usize = 4;
 /// is fetched and checked on its own.
 #[derive(Default)]
 struct SlabCache {
-    slabs: Vec<(ObjRef, std::rc::Rc<Vec<u8>>)>,
+    slabs: Vec<CachedSlab>,
+}
+
+struct CachedSlab {
+    slab: ObjRef,
+    bytes: std::rc::Rc<Vec<u8>>,
+    /// Page slots of this copy already hashed and found to hold the digest
+    /// recorded here. Many page-map rows can name one slot (every zeroed page
+    /// of a database may share a single slot), so a restore hashes each slot
+    /// of a cached slab once instead of once per row.
+    #[cfg(feature = "capture-db")]
+    verified_pages: BTreeMap<u16, [u8; 32]>,
 }
 
 impl SlabCache {
@@ -511,12 +522,20 @@ impl SlabCache {
         source: &dyn ChunkSource,
         slab: &ObjRef,
     ) -> Result<std::rc::Rc<Vec<u8>>, RestoreError> {
-        let bytes = match self.slabs.iter().position(|(cached, _)| cached == slab) {
+        Ok(std::rc::Rc::clone(&self.cached(source, slab)?.bytes))
+    }
+
+    /// The cached copy of `slab`, fetched and verified on a miss, and made the
+    /// most recently used.
+    fn cached(
+        &mut self,
+        source: &dyn ChunkSource,
+        slab: &ObjRef,
+    ) -> Result<&mut CachedSlab, RestoreError> {
+        match self.slabs.iter().position(|cached| &cached.slab == slab) {
             Some(position) => {
                 let hit = self.slabs.remove(position);
-                let bytes = std::rc::Rc::clone(&hit.1);
                 self.slabs.push(hit);
-                bytes
             }
             None => {
                 let bytes = match fetch_verified_object(source, slab, ObjectType::Slab) {
@@ -529,11 +548,40 @@ impl SlabCache {
                 if self.slabs.len() == SLAB_CACHE_CAPACITY {
                     self.slabs.remove(0);
                 }
-                self.slabs.push((slab.clone(), std::rc::Rc::clone(&bytes)));
-                bytes
+                self.slabs.push(CachedSlab {
+                    slab: slab.clone(),
+                    bytes,
+                    #[cfg(feature = "capture-db")]
+                    verified_pages: BTreeMap::new(),
+                });
             }
-        };
-        Ok(bytes)
+        }
+        Ok(self
+            .slabs
+            .last_mut()
+            .expect("the slab was just made the most recent entry"))
+    }
+
+    /// The bytes of the page `row` names in `slab`, checked against the row's
+    /// digest. A slot of the cached copy already found to hold that digest is
+    /// not hashed again; a row naming the same slot with another digest is
+    /// checked, and refused, on its own.
+    #[cfg(feature = "capture-db")]
+    fn page(
+        &mut self,
+        source: &dyn ChunkSource,
+        slab: &ObjRef,
+        page_bytes: usize,
+        row: &crate::capture_db::PageMapRow,
+    ) -> Result<(std::rc::Rc<Vec<u8>>, std::ops::Range<usize>), RestoreError> {
+        let cached = self.cached(source, slab)?;
+        if cached.verified_pages.get(&row.offset) != Some(&row.page_digest) {
+            crate::capture_db::verify_page_row(page_bytes, &cached.bytes, row)
+                .map_err(RestoreError::PageMap)?;
+            cached.verified_pages.insert(row.offset, row.page_digest);
+        }
+        let start = row.offset as usize * page_bytes;
+        Ok((std::rc::Rc::clone(&cached.bytes), start..start + page_bytes))
     }
 }
 
@@ -678,15 +726,10 @@ fn restore_page_db_with_mode(
         for idx in 0..map.header.page_count {
             let (row, slab_ref) = page_map_row(&map, idx)?;
 
-            let slab_bytes = slab_cache.bytes(source, &slab_ref.to_obj_ref())?;
-
-            crate::capture_db::verify_page_row(page_bytes, &slab_bytes, row)
-                .map_err(RestoreError::PageMap)?;
-
-            let offset = row.offset as usize;
-            let page_slice = &slab_bytes[offset * page_bytes..(offset + 1) * page_bytes];
+            let (slab_bytes, page) =
+                slab_cache.page(source, &slab_ref.to_obj_ref(), page_bytes, row)?;
             use std::io::Write as _;
-            file.write_all(page_slice)?;
+            file.write_all(&slab_bytes[page])?;
         }
 
         use std::io::Write as _;
@@ -975,9 +1018,17 @@ pub fn verify_object(source: &dyn ChunkSource, object: &VerifyObject) -> Result<
         } => {
             let bytes = fetch_page_slab(source, slab)
                 .map_err(|error| failure(item_path, describe_verify_error(&error)))?;
+            // Rows that share a slot (every zeroed page of a database may name
+            // one) need that slot hashed once: a slot already found to hold a
+            // row's digest is not hashed again for the next row naming it.
+            let mut verified: BTreeMap<u16, [u8; 32]> = BTreeMap::new();
             for row in rows {
+                if verified.get(&row.offset) == Some(&row.page_digest) {
+                    continue;
+                }
                 crate::capture_db::verify_page_row(*page_bytes as usize, &bytes, row)
                     .map_err(|error| failure(item_path, error.to_string()))?;
+                verified.insert(row.offset, row.page_digest);
             }
             Ok(())
         }
@@ -4271,7 +4322,7 @@ mod tests {
             );
             assert!(cache.slabs.len() <= 4);
         }
-        assert_eq!(cache.slabs[0].0.object_id, [3; 16]);
+        assert_eq!(cache.slabs[0].slab.object_id, [3; 16]);
         assert_eq!(cache.bytes(&source, &refs[0]).unwrap().as_slice(), &[1; 64]);
         assert_eq!(cache.slabs.len(), 4);
     }

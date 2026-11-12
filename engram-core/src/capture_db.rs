@@ -4845,7 +4845,9 @@ mod tests {
         assert_eq!(selection.age_rule_slabs, 1);
         assert_eq!(selection.escalation_slabs, 1);
         assert!(selection.escalated);
-        assert_eq!(selection.projected_closure, 3);
+        // Six pages but four distinct digests (the changed pages repeat pages
+        // 0 and 1), so one new slab of four slots plus the Base root.
+        assert_eq!(selection.projected_closure, 2);
     }
 
     #[test]
