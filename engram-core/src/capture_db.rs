@@ -4846,7 +4846,9 @@ mod tests {
         assert_eq!(selection.escalation_slabs, 1);
         assert!(selection.escalated);
         // Six pages but four distinct digests (the changed pages repeat pages
-        // 0 and 1), so one new slab of four slots plus the Base root.
+        // 0 and 1), so the closure is one new slab of four slots plus the one
+        // object of the new page map: escalation rewrites the map as a Base,
+        // and a map this small is a single unsplit object.
         assert_eq!(selection.projected_closure, 2);
     }
 
