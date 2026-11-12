@@ -11,3 +11,4 @@ mod launch_nonce_windows;
 mod operator_confirm_e2e;
 mod skeleton_e2e;
 mod startup_readiness_e2e;
+mod v3_session_scenarios;
