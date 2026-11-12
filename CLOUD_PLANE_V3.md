@@ -1,0 +1,611 @@
+# Cloud plane v3
+
+This is the implementation guide for the cloud plane at integration commit
+`dea8b96a5e6fba7702f114edd29e7c4a4408f936`. It replaces
+`CLOUD_PLANE_V2.md`, `CLOUD_PLANE_V2_RECLAMATION.md` and
+`CLOUD_PLANE_V2_PAGEMAP.md`. Source links below describe the built system, not
+proposed extensions.
+
+The cloud plane stores generation closures as sets, claims only new uploads,
+proves reuse against a retained generation, and reclaims unreferenced data by
+mark and sweep. Session containers share their account Durable Object (DO) and
+use device leases rather than a DO per session.
+
+**Terminology:** cloud plane v3 is the backup bookkeeping implementation.
+A session's `plane_version` is a separate data-format discriminator: format 2
+is used for ordinary folds; format 3 is the retention format used by
+checkpoints, trims and compaction. Format-2 folds remain valid; they are not
+compatibility with the retired cloud plane.
+
+## Contents
+
+1. [Boundaries and storage](#boundaries-and-storage)
+2. [Sets and closures](#sets-and-closures)
+3. [Publish and quota](#publish-and-quota)
+4. [Retention, entry floors and restore pins](#retention-entry-floors-and-restore-pins)
+5. [Mark and sweep](#mark-and-sweep)
+6. [Device-leased sessions](#device-leased-sessions)
+7. [PageDb capture and restore](#pagedb-capture-and-restore)
+8. [Clean start and account purge](#clean-start-and-account-purge)
+9. [Metering and operational state](#metering-and-operational-state)
+10. [Implementation boundaries](#implementation-boundaries)
+
+## Boundaries and storage
+
+The edge Worker authenticates requests and handles object I/O in R2. The
+account DO owns transactional cloud metadata. Pure admissions and sweep
+decisions live in [`cloud/v3/decide.rs`](engram-core/src/cloud/v3/decide.rs),
+over the [`Store`/`Effect` interface](engram-core/src/cloud/v3/store.rs);
+[`v3/store.rs`](engram-worker/src/v3/store.rs) is the SQL adapter.
+
+The authoritative route registry is
+[`v3/routes.rs`](engram-worker/src/v3/routes.rs#L106-L332). Publish and session
+requests use distinct `v3.*` operation names on `/a/{account}/publish` and
+`/a/{account}/session`; binary commit pages use `x-engram-operation:
+v3.commit_page`. Restore pin operations retain their `pin_set`, `pin_renew`
+and `pin_release` names. `reference_kind` classifies each route's ability to
+create references. Dispatch is in
+[`routes_v2.rs`](engram-worker/src/routes_v2.rs#L513-L556): that filename is
+not evidence of a second backup protocol. Legacy publish/settlement, row
+reclamation and session-DO/outbox implementations are not the current plane.
+
+R2 stores ciphertext at `{account}/{object_id}`, generation mirrors under
+`{account}/gen/`, and batched deletion intents under
+`{account}/retired/v3/`. Wrapper keys remain separate under `wrapper/`.
+See [`objects.rs`](engram-worker/src/objects.rs), the mirror write in
+[`v3/publish.rs`](engram-worker/src/v3/publish.rs#L738-L806), the intent key in
+[`v3/sweep.rs`](engram-worker/src/v3/sweep.rs#L954-L960), and
+[`v3/wipe.rs`](engram-worker/src/v3/wipe.rs). Agent identity logs, records and
+device streams stay in account rows, outside the object sweep; the wipe's
+explicit keep inventory preserves them.
+
+## Sets and closures
+
+An **IdSet** is a strictly sorted, duplicate-free list of 16-byte object ids.
+`EIS1` chunks hold at most 32,768 ids plus a 92-byte header. The header binds
+owner, kind, chunk index/count, bounds and a domain-separated content digest.
+Even an empty set has one explicit chunk: a missing chunk cannot mean empty.
+`idset::read` validates every chunk and the whole-set digest, returning
+`set_corrupt` with the offending owner/chunk on failure. See
+[`idset.rs`](engram-core/src/cloud/v3/idset.rs#L1-L179).
+
+Sets are keyed by **owner and version**, not by content hash. Owners distinguish
+generations `(device, rank)`, container set versions, indexes and sweep marks.
+Equal sets owned by different generations are separate. The only built set
+backend is DO SQL BLOB rows in `v3_set_chunks`, implemented by
+[`SetStore`](engram-worker/src/v3/set_store.rs#L7-L69); this is not an R2
+set-object backend.
+
+A **GenSet** contains the full sorted closure and sections expressed as
+positions in it. Section zero contains the manifest alone; ordered entry
+sections have Captured, Skipped or Excluded dispositions. Only Captured
+sections have members, and all full-set positions must be covered. See
+[`genset.rs`](engram-core/src/cloud/v3/genset.rs#L13-L70).
+
+A session's raw protected set is not its closure: closure also includes the
+token object and members reached through finalized leaf/super indexes.
+[`closure.rs`](engram-core/src/cloud/v3/closure.rs) computes that expansion;
+admission and sweep use the expanded closure, not just the raw set.
+
+## Publish and quota
+
+The daemon persists its reservation, exact claim replies and per-object upload
+receipts, so interruption can resume the same publication. Its sender is
+[`cloud.rs::publish`](engram-module/src/cloud.rs#L3616-L4045); the Worker
+implementation is [`v3/publish.rs`](engram-worker/src/v3/publish.rs).
+
+1. **Reserve** (`v3.reserve`) names the publication, byte allotment, expiry and
+   source generations. Sources must be `Retained` at admission. A reservation
+   charges the allotment against quota and refuses an expiry beyond 48 hours
+   with `reservation_too_long`. Exact retries are idempotent. See
+   `source_admission` and `reserve` in
+   [`decide.rs`](engram-core/src/cloud/v3/decide.rs#L152-L184).
+2. **Claim new objects** (`v3.claim_batch`). A batch is keyed by
+   `(domain, owner, seq_key)`: publish uses the publication id and batch
+   sequence; sessions use the container id and client key. The random
+   `batch_id` is separate. `v3_open_batches` is a singleton directory of Open
+   and Resolving batches, updated atomically with state changes, so overlap
+   checks do not scan retained historical batches. Claim admission refuses
+   conflicting batches, ids in overlapping open batches or the uncharged-id
+   list, and ids being deleted. It moves
+   publish bytes from unspent allotment to claimed/pending bytes without
+   charging them twice. See `claim_admission` and `batch_effect` in
+   [`decide.rs`](engram-core/src/cloud/v3/decide.rs#L62-L301).
+3. **PUT ciphertext** to `/o/{id}` with `x-engram-claim-v3`. The edge verifies
+   the MAC against the verified account generation, object id/type, wire length,
+   digest, batch and expiry; it checks the body before a conditional R2 write.
+   Metadata binds the key to that admission. An identical binding can replay;
+   another binding returns `object_exists`, never an overwrite. An upload
+   receipt is returned only after accepted storage or an identical stored bind.
+   See [`claim.rs`](engram-core/src/cloud/v3/claim.rs) and
+   [`put_object_v3`](engram-worker/src/objects.rs#L73-L212).
+4. **Declare and commit** (`v3.commit_begin`, binary `v3.commit_page`,
+   `v3.commit`). The declaration carries entry membership, support and upload
+   proofs, with page order/counts and a commitment checked before admission.
+   It is separate from the encrypted manifest. See
+   [`publication.rs`](engram-core/src/cloud/v3/publication.rs),
+   [`publish_wire.rs`](engram-core/src/cloud/v3/publish_wire.rs), and
+   [`prepare`](engram-worker/src/v3/publish.rs#L474-L609).
+5. **Install the generation** only after rechecking the reservation, expected
+   device head, sections, receipts and reuse. Every closure id must be either
+   an uploaded claim of this publication or a member of a reserved source still
+   `Retained` at commit. Stale reuse returns `reuse_not_in_source`; active
+   deletion also blocks reuse. The manifest itself must be uploaded as a
+   Manifest claim. Naming claims, advancing the head, installing the generation
+   and refunding remaining allotment are one transaction. See
+   [`decide.rs::commit`](engram-core/src/cloud/v3/decide.rs#L384-L488).
+
+Before SQL commit, the Worker PUTs an `EGM1` generation mirror to R2 and then
+rechecks admission before installing SQL state. The mirror format includes
+generation metadata, the GenSet and full IdSet chunks:
+[`mirror.rs`](engram-core/src/cloud/v3/mirror.rs) and
+[`v3/publish.rs`](engram-worker/src/v3/publish.rs#L738-L806). A refused commit
+can therefore leave an orphan mirror; there is no built orphan-mirror scan.
+
+### Settlement and the quota ledger
+
+```text
+used_bytes = unspent_allotment + claimed_bytes + stream_bytes + wrapper_bytes
+```
+
+Claimed bytes stay charged until confirmed deleted or proven absent/foreign
+during resolution. Reservation expiry refunds only unused allotment. Unnamed
+claims resolve after expiry plus the 180-second edge-upload window: R2 HEAD
+observations refund absent/foreign bindings, while an own-bound upload becomes
+an abandoned, still-charged deletion candidate. An absence refund leaves an
+uncharged-id record so a late PUT is not refunded again by the sweep. See
+`expire_reservation` and `settle` in
+[`decide.rs`](engram-core/src/cloud/v3/decide.rs#L490-L595) and the alarm-driven
+[`v3/settlement.rs`](engram-worker/src/v3/settlement.rs). The 48-hour maximum
+plus the upload window is shorter than the seven-day deletion grace
+([constants](engram-core/src/cloud/v3/decide.rs#L16-L19)).
+
+Stream and wrapper bytes are separate registers, not backup-object rows. Their
+values survive a backup wipe by recomputation from kept rows; metering derives
+object Live totals from registers rather than walking objects.
+
+## Retention, entry floors and restore pins
+
+Generation states move forward only:
+
+```text
+Retained -> Quarantined -> Retired -> Removing -> removed
+```
+
+The retention pass evaluates per-device keep-count and optional age policy.
+Heads and open reservation sources are excluded from quarantine; retirement
+waits through seven days of quarantine and respects live pins and heads.
+An eligible retired generation enters Removing only after its floors no longer
+hold it and no pin/head blocks it. See `retention` in
+[`v3/retention.rs`](engram-worker/src/v3/retention.rs#L524-L684).
+
+Entry floors preserve the last captured section even when newer generations
+skip or exclude that entry. Only Captured advances the floor. The signed
+`ReleaseEntryFloors` act releases a particular captured rank; a stale rank
+returns `floor_rank_stale`, so an old confirmation cannot release a newer
+capture. See `record_commit_floors` and `release_floor` in
+[`v3/retention.rs`](engram-worker/src/v3/retention.rs#L285-L339).
+
+New restore pins have these scopes, materialized as exact object ids:
+
+| Generation at admission | Pin scope |
+| --- | --- |
+| Retained | Full GenSet |
+| Quarantined, still within quarantine grace | Full GenSet |
+| Retired with floors | Generation section plus the floor entry sections |
+| Otherwise, or scope intersects active deletion | `generation_not_restorable` |
+
+See [`pin_scope`](engram-core/src/cloud/v3/decide.rs#L817-L863). A pin does not
+reverse the generation's state. Renewing/replaying a live pin keeps its exact
+scope rather than recalculating moving floors; expired pins need fresh
+admission. Pins expire at most 24 hours ahead and the account limit is 64.
+See [`restore_routes.rs`](engram-worker/src/restore_routes.rs#L20-L31) and
+[`pin_effects`](engram-worker/src/v3/retention.rs#L741-L863).
+
+Generation-record removal is separate from object deletion: the retention
+implementation removes generation metadata, set chunks and its mirror only
+after a completed scan strictly later than entry into Removing, and after the
+watermark has consumed relevant pin events. It deletes the mirror before
+atomically deleting the set/payload and generation row, with an incarnation
+fence. See `remove_generations` in
+[`retention.rs`](engram-worker/src/v3/retention.rs#L1089-L1138). Losing a
+generation reference does not directly delete each member; the sweep below
+makes that decision.
+
+## Mark and sweep
+
+The production contributor enumeration is
+[`live_contributors`](engram-core/src/cloud/v3/decide.rs#L865-L967), used both
+for mark and the synchronous deletion-claim check:
+
+| Kind | Protection |
+| --- | --- |
+| C1 | Full closure of each Retained generation |
+| C2 | Generation section and floor sections of non-Removing, non-Retained generations with floors |
+| C3 | Exact scopes of unexpired pins |
+| C4 | Pending claims in Open/Resolving batches; upload protection, not reader references |
+| C5 | Container protected set and current token object |
+| C6 | Finalized index descendants reached by containers |
+| C7 | Reconstruction protection; always empty in this build |
+| E1 | Named claims in batches whose `named_seq` is after the event watermark |
+| E2 | Pin-event scopes after that watermark |
+
+The Worker persists epoch, phase, listing position and deletion progress in
+[`v3/sweep.rs`](engram-worker/src/v3/sweep.rs). It schedules daily sweeps
+(11:00 UTC), bounds each run to 30 steps and each sweep to 20 deletion batches.
+A sweep older than a day is abandoned rather than using an indefinitely stale
+mark. Ready, purge, halt and account-incarnation fences guard progress.
+
+1. **Mark:** store the sorted contributor union and event sequence. Missing or
+   invalid set chunks and a container closure-digest mismatch halt the sweep;
+   they never become an empty live set. See `mark` in
+   [`decide.rs`](engram-core/src/cloud/v3/decide.rs#L969-L988) and `begin`/`run`
+   in [`sweep.rs`](engram-worker/src/v3/sweep.rs#L513-L675).
+2. **Scan:** list direct 32-hex object keys under the account prefix, at most
+   1,000 per page, using R2 size and upload time. Only `truncated == false`
+   ends the listing: a short page is not completion. The implementation
+   advances a `start_after` key across objects and delimited prefixes; it does
+   not descend into wrapper, mirror or intent subdirectories. See `direct_id`
+   and `scan_step` in
+   [`sweep.rs`](engram-worker/src/v3/sweep.rs#L678-L809).
+3. **Age candidates:** outside-mark keys retain their first-seen time across
+   completed scans. New candidates inside the 180-second upload exclusion
+   window are skipped. Ordinary candidates need seven days since first seen;
+   resolved abandoned uploads need no additional grace because they were never
+   reader references. A missing listing entry requires a confirming HEAD,
+   not an inferred absence. Only completed scans advance the event watermark
+   and prune consumed events. See `scan_merge`, `complete_scan`,
+   `missing_candidates` and `confirm_missing` in
+   [`decide.rs`](engram-core/src/cloud/v3/decide.rs#L996-L1157).
+4. **Claim deletion:** atomically re-enumerate current contributors and claim
+   at most 1,000 candidates. A hit on E1/C1/C2/C5/C6/C7 halts the sweep with no
+   partial batch. A hit on C3/E2 drops the candidate. A C4 hit drops it and logs
+   an anomaly. See `deletion_claim_check` and `claim_deletion` in
+   [`decide.rs`](engram-core/src/cloud/v3/decide.rs#L1166-L1273).
+5. **Delete and verify:** write/verify a conditional batched R2 intent, then
+   delete the member keys. After R2 acknowledgement, decrement quota once,
+   guarded by the durable batch flag. Pending batches resume after a crash.
+   Later listing/HEAD verification distinguishes an old surviving upload from
+   a strictly newer incarnation using `uploaded_at > deleted_at`. Admission
+   blocks ids in batches not yet Deleted, not ids in Deleted history. See
+   [`sweep.rs`](engram-worker/src/v3/sweep.rs#L943-L1133), `confirm_delete` and
+   `verify_deletion` in
+   [`decide.rs`](engram-core/src/cloud/v3/decide.rs#L1133-L1324), and
+   [`SqlStore::active_deletion`](engram-worker/src/v3/store.rs#L896-L936).
+
+Safety depends on both the grace and reference admission: reuse hands over
+from a live source, while claims/pins produce events. The claim check closes
+the gap after mark; the active deletion fence closes the gap from claim to R2
+delete. There is no permanent per-object retired-id tombstone.
+
+The scan also performs a quota audit when its reservation/batch fence permits
+a coherent comparison. It compares charged listed bytes to
+`used_bytes - stream_bytes - wrapper_bytes`, emits `engram_quota_audit`, and
+reports `quota_audit_mismatch` as a health reason without halting deletion for
+that mismatch alone. Corruption and unsafe claim-check hits do halt it. See
+[`sweep.rs`](engram-worker/src/v3/sweep.rs#L811-L939).
+
+## Device-leased sessions
+
+Session state is in the account DO, not a session DO. One device lease fences
+all its container writes by `(device, term, instance_id)` on the server clock.
+The lease lasts 60 seconds. Another live daemon instance on the same device
+gets `device_lease_other_instance`; acquisition after expiry advances the term.
+Mutations check the fence before container-specific decisions, with no await
+between the fence and synchronous transaction. Traffic opportunistically
+renews after a third of the lease duration; explicit renewal is also available.
+See [`v3/leases.rs`](engram-worker/src/v3/leases.rs#L27-L190) and
+[`device_fence`](engram-core/src/cloud/v3/decide.rs#L79-L96).
+
+### Binding, first creation and takeover
+
+- `container_bind` is the sole creation operation. An absent row needs
+  `expected_bind_gen = 0` and the empty head, and is created bound at generation
+  1 with empty set/closure. Claim and CAS cannot create it implicitly.
+- A bind retry that finds the same current term, expected head and generation
+  already advanced by one succeeds unchanged, covering a lost reply.
+- Binding an existing container from a different device returns `taken_over`.
+  `container_take` checks expected sequence/bind generation and the former
+  holder's live lease (or explicit force). `container_release` also fences
+  sequence/bind generation and increments `bind_gen`, so a delayed release
+  cannot release a newer binding.
+
+See [`container_bind`](engram-core/src/cloud/v3/decide.rs#L105-L150),
+[`leases.rs`](engram-worker/src/v3/leases.rs#L192-L288), and the daemon's
+[`device_lease.rs`](engram-module/src/session/device_lease.rs#L286-L363).
+The daemon clears cached bindings when its term/liveness changes and binds
+before admitting new local writes; restarting does not inherit an old daemon
+instance's authority. Lease acquisition/lapse appears at the participant door
+as `lease_acquiring`, not writable authority inferred from local state. The
+participant API remains the contract in `SESSION_WRITER_CONTRACT.md`.
+
+### Claims, indexes, token CAS and reads
+
+Session claims are idempotent batches keyed by container and client key, with
+a 15-minute expiry. They require an active bound writer and charge quota
+directly, without a publish reservation. Uploads use the same claim-bound edge
+PUT as publication. See
+[`claim_admission`](engram-core/src/cloud/v3/decide.rs#L196-L301) and
+[`sessions.rs`](engram-worker/src/v3/sessions.rs#L392-L457).
+
+`session_cas` advances exactly one token sequence from the expected head. It
+checks the raw-set digest and expanded-closure digest. Every id newly entering
+the closure, including the token and index descendants, needs a valid uploaded
+claim owned by that session/writer; an id kept from the old closure is a
+handover. Claim naming, quota-register transitions, container head and a new
+set version are installed atomically. The Worker also verifies the signed
+header's device, term, account generation, control head and predecessor hash.
+See [`decide.rs::session_cas`](engram-core/src/cloud/v3/decide.rs#L655-L704)
+and [`sessions.rs::cas`](engram-worker/src/v3/sessions.rs#L241-L390).
+
+Indexes are staged by declare/chunk/finalize. Finalization validates membership,
+count/digest, receipts, session ownership and the leaf/super relationship.
+Staging an index alone does not make its members reader-live; the CAS attaching
+it does. Closure expansion admits at most super -> leaf -> object, refusing
+unfinished, wrong-container or malformed graphs. See
+[`sessions.rs`](engram-worker/src/v3/sessions.rs#L459-L647),
+[`decide.rs`](engram-core/src/cloud/v3/decide.rs#L718-L815) and
+[`closure.rs`](engram-core/src/cloud/v3/closure.rs#L33-L86).
+
+`container_read` returns server time, holder/lease/bind metadata, head, set and
+closure digest, plus header interval, cumulative archive index, last-fold and
+handoff information. It does not acquire writer authority. See
+[`read_container`](engram-worker/src/v3/sessions.rs#L202-L239). The daemon's
+[`lease_driver.rs`](engram-module/src/session/lease_driver.rs#L1152-L1319)
+persists CAS intent and reads the current head back after a lost response
+instead of assuming failure or inventing a new head.
+
+### Cadence and session formats
+
+Pending data normally becomes flush-due at five minutes, with explicit flush
+and backlog overrides. The scheduler skips sessions not due for work; waking
+the daemon is not itself a network request. See
+[`main.rs`](engram-module/src/main.rs#L13215-L13237), the scheduler in
+[`main.rs`](engram-module/src/main.rs#L11114-L11145), and these expedited paths:
+
+- `session.cover` directly drives one bounded writer pass under the session
+  lane before returning; an idle-released container can return local offsets
+  without reacquiring. It is not an unbounded drain promise. See
+  [`session_door.rs`](engram-module/src/session_door.rs#L877-L898).
+- `session.handoff` drives final fold/coverage before releasing an active
+  container. See [`main.rs`](engram-module/src/main.rs#L9822-L9921).
+- `cut.seal`, checkpoint and trim persist a flush request and wake the writer;
+  they do not upload inline merely because the API returned. See
+  [`cut_ops.rs`](engram-module/src/cut_ops.rs#L211-L233) and
+  [`session_door.rs`](engram-module/src/session_door.rs#L545-L597).
+- A successful bounded pass with remaining WAL or trim work records backlog
+  and wakes another pass without another five-minute wait. Normal retry/CAS
+  spacing still applies. See
+  [`main.rs`](engram-module/src/main.rs#L8813-L8878).
+
+After 30 quiet minutes, idle release requires no pending upload, fold,
+compaction, trim or cut work, plus verified cloud coverage and a folded head.
+The daemon stops renewing when no eligible busy container remains. A released
+container needs no per-container polling traffic: the isolated idle test drives
+a day's writer/renewal ticks with zero requests. This does not stop the process
+scheduler or traffic for other busy containers. See idle release/renewal in
+[`main.rs`](engram-module/src/main.rs#L10501-L10882) and
+[`f2_tests.rs`](engram-module/src/session/f2_tests.rs#L724-L761).
+
+Session `plane_version` 2 is the ordinary fold format (`ESC1`/`ESI1`);
+`plane_version` 3 enables retention-format writes (`ESC2`/`ESI2`) for checkpoint,
+trim and compaction. These are session data formats/capabilities, not a
+selection between current and deleted cloud bookkeeping. Ordinary format-2
+folds stay valid. Retention writes refuse an insufficient capability, and an
+existing retention commit cannot be silently downgraded. See
+[`session_plane.rs`](engram-core/src/session_plane.rs),
+[`commit/session_v2.rs`](engram-core/src/commit/session_v2.rs), and the format
+selection in
+[`state/retention.rs`](engram-module/src/session/state/retention.rs#L95-L205).
+The format-2 fold / retention refusal distinction is tested in
+[`state/retention/tests.rs`](engram-module/src/session/state/retention/tests.rs#L475-L506).
+
+## PageDb capture and restore
+
+PageDb changes storage granularity, not the v3 publication protocol. A database
+item names one PageMap tip. Its complete support includes the map chain, any
+map-row chunks and all live slabs, even though those indirect objects are not
+listed as item data in the manifest. `StagedItem::closure_only`,
+`entry_closure` and `validate_page_db_closure` in
+[`staging.rs`](engram-core/src/staging.rs#L145-L211) preserve that support;
+[`publish.rs`](engram-core/src/publish.rs#L112-L275) keeps typed PageMap and
+Slab identities when building publication support.
+
+- Capture uses a SQLite read transaction over the WAL-aware pager, checks page
+  digests against the previous materialized map, reuses eligible old slab
+  slots, and seals new slabs for pages that cannot be reused. Repacking can
+  replace old slabs. See `capture_page_db_excluding_with_age` in
+  [`capture_db.rs`](engram-core/src/capture_db.rs#L2711-L3103).
+- A Base map has no predecessor and sequence 0. A Patch points to the previous
+  tip and records changed rows and tombstones; an unchanged map can reuse its
+  tip. The current map format is a length-prefixed JSON header followed by
+  56-byte binary rows containing page index, page digest, slab id and offset.
+  This **PageMap format version** is independent of both cloud-plane and
+  session-format versions. See `PageMapHeader`, `PageMapRowWire` and
+  `PageMap::encode`/`decode` in
+  [`capture_db.rs`](engram-core/src/capture_db.rs#L39-L400).
+- Materialization walks Patch-to-Base references, rejects cycles and invalid
+  chains, and requires complete page coverage. `materialize_page_map_onto`
+  can stop at a matching cached ancestor. See
+  [`capture_db.rs`](engram-core/src/capture_db.rs#L975-L1165).
+- Restore recognizes a Db item's single whole reference as a PageMap tip,
+  materializes it, fetches slabs, checks each used page's digest and bounds,
+  writes pages in order, flushes and verifies the database. See
+  `page_map_tip`, `fetch_page_map` and `restore_page_db_with_mode` in
+  [`restore.rs`](engram-core/src/restore.rs#L597-L733), and `verify_page_row`
+  in [`capture_db.rs`](engram-core/src/capture_db.rs#L909-L932).
+
+Capture's decision to reuse a slab or map is not server-side permission to
+reuse it. The publish client's reuse-aware upload plan omits those ids from
+PUTs, but commit still has to prove their membership in the retained source
+closure. See `publication_upload_plan` and the declaration construction in
+[`cloud.rs`](engram-module/src/cloud.rs#L3095-L3126) and
+[`cloud.rs`](engram-module/src/cloud.rs#L3950-L4045).
+
+The object envelope and manifest remain separate from cloud bookkeeping:
+[`envelope.rs`](engram-core/src/envelope.rs) binds typed object identity to
+the sealing context; [`commit.rs`](engram-core/src/commit.rs#L307-L365) defines
+the manifest's items and references. V3 commit pages are declarations of
+support and uploads, not a replacement manifest plaintext.
+
+## Clean start and account purge
+
+This is a destructive clean start of backup/session history, not a migration of
+that history. The deployment sequence is:
+
+1. Deploy the v3 Worker first. Its config binds only `EngramAccountDo` and has
+   the `deleted_classes = ["EngramSessionDo"]` migration. The platform deletes
+   the former session DO storage; the backup wipe does not call those DOs.
+   See [`wrangler.toml`](engram-worker/wrangler.toml#L29-L45).
+2. Install the v3 daemon on one device and run the operator-confirmed
+   `engram.backup_wipe`. It appends a signed `BackupWipe` lifecycle act; an
+   account login alone is not the destructive authority. The act and wipe
+   checkpoint are installed with the control-chain append. See
+   [`backup_wipe.rs`](engram-module/src/backup_wipe.rs#L45-L133) and
+   [`lifecycle_routes.rs`](engram-worker/src/lifecycle_routes.rs#L120-L149).
+3. Install the v3 daemon on the other device. Coordinate the end of old session
+   streams with participants; new streams begin from new session references.
+   There is no compatibility interval in which old daemons keep publishing.
+
+Pre-v3 accounts start unready: gated publish/claim/session and restore routes
+return `backup_wipe_required` until completion. New-account genesis sets
+`v3_ready` directly. While a wipe is running, the account request fence returns
+`backup_wipe_in_progress` before dispatch/schema preparation. See
+[`readiness_refusal`](engram-worker/src/v3/routes.rs#L52-L88),
+[`apply_genesis`](engram-worker/src/lifecycle_routes.rs#L184-L204), and
+[`account_do.rs`](engram-worker/src/account_do.rs#L657-L669).
+
+### What the Worker clears and preserves
+
+[`v3/wipe.rs`](engram-worker/src/v3/wipe.rs) checkpoints SQL/task/byte-total and
+R2 positions and rearms its alarm before doing a page. Retries resume the work.
+Its inventories, not a `v2_*` prefix match, decide backup-only erasure:
+
+- Clear the named legacy backup/session table inventory and all current v3
+  tables derived from production DDL. The paged helper empties existing tables;
+  it does not migrate their rows into new structures. Separately empty the
+  still-used `v2_journal`, `v2_pins` and `v2_cut_receipts`.
+- Delete obsolete and current backup/pin/session task kinds, retain usage
+  drain/seal tasks, and refuse unknown task kinds rather than guess.
+- Preserve control chain, roster/keys, enrollment, incarnation/wrappers,
+  authentication metadata, reseed confirmation state, identity logs/records,
+  streams and usage history. The `v2_` prefix on these shared tables is not a
+  retired cloud-plane implementation.
+- Delete every R2 key under `{account}/` except `wrapper/`, including data,
+  generation mirrors and `retired/` intents.
+- Recompute `stream_bytes` and `wrapper_bytes` from kept rows. Set `used_bytes`
+  to their sum, rank to 0 and v3 accounting/event/sweep registers to empty;
+  clear the wipe checkpoint and set `v3_ready = 1`. Keep quota, account
+  generation, deletion episode, purge and retention settings; do not rewrite
+  usage history.
+
+See the inventory/task classification and SQL/R2 pages in
+[`wipe.rs`](engram-worker/src/v3/wipe.rs#L13-L439), and composite-key-safe
+[`empty_page`](engram-worker/src/purge_rows.rs#L97-L124).
+
+### What the daemon clears
+
+Store migration 58 schedules a one-time local wipe at open. The same
+`wipe_backup_plane_rows` routine runs after an explicit cloud wipe completes.
+It empties published/staged generation and publication state, dedup and PageDb
+head-support state, journal cursor, session WAL/authority/lease/fold state and
+cut coordination. The generation allocator resets so the next generation is
+rank 1 and the journal restarts from its empty cursor. Enrollment/key-rotation
+intents, restore journals, verify history and other explicitly kept state are
+not erased. An unclassified non-session table refuses the wipe rather than
+silently discarding it. See the inventories, migration and open/wipe routines
+in [`engram-store/src/lib.rs`](engram-store/src/lib.rs#L205-L260),
+[`migration 58`](engram-store/src/lib.rs#L1375-L1388) and
+[`wipe_backup_plane_rows`](engram-store/src/lib.rs#L2807-L2948).
+
+The management op holds a lifecycle run guard, waits for cloud completion,
+clears this device's store/staging, then synchronizes the moved control head.
+A still-running wipe returns an in-progress reply that can be resumed without
+appending another act. See
+[`backup_wipe.rs`](engram-module/src/backup_wipe.rs#L45-L133). The next backup
+uses the normal no-source publication path and uploads its whole closure.
+
+### Full account purge is different
+
+Backup wipe preserves the account. Full purge instead freezes/seals usage,
+waits for ledger acknowledgement, and removes account state, including every
+current v3 table and wrappers. It has its own resumable late-upload follow-up;
+key ownership is checked against the new incarnation's v3 claims/generations
+and wrapper rows, not deleted object-row bookkeeping. See
+[`purge_rows.rs`](engram-worker/src/purge_rows.rs),
+[`purge_lifecycle.rs`](engram-worker/src/purge_lifecycle.rs#L175-L410) and its
+[`follow-up`](engram-worker/src/purge_lifecycle.rs#L472-L600). Neither path
+calls a session DO.
+
+## Metering and operational state
+
+The four product resources remain `stored_live_byte_hours`, `uploaded_bytes`,
+`restore_ops` and `restored_bytes`; they are not the raw R2/DO cost counters.
+The resource registry is [`metering.rs`](engram-worker/src/metering.rs#L24-L75).
+
+```text
+live_bytes = used_bytes - stream_bytes - wrapper_bytes
+             - unspent_allotment - pending_claim_bytes
+             - abandoned_kept_bytes - deleting_bytes
+live_objects = claimed_objects - pending_claim_objects
+               - abandoned_kept_objects - deleting_objects
+```
+
+These checked derivations are
+[`Registers::live_bytes`/`live_objects`](engram-core/src/cloud/v3/store.rs#L142-L180).
+Live is an accounting level, not a direct sum of currently referenced objects:
+losing the last reference does not itself remove bytes from Live; entering a
+deletion batch does. Stream/wrapper bytes count against quota but not this
+object-storage gauge. Unknown-byte/object registers are constrained to zero,
+not additional populated contributors in this build. Product storage starts
+at level zero until readiness; an invalid Live derivation appears as null in
+account state rather than a fabricated zero. See
+[`product_usage.rs`](engram-worker/src/product_usage.rs#L78-L121),
+[`rows_sql.rs`](engram-worker/src/rows_sql.rs#L1095-L1117) and the
+[`zero-unknown constraints`](engram-worker/src/rows_sql.rs#L1640-L1645).
+
+| Product input | Built source |
+| --- | --- |
+| Stored-live byte-hours | Integrate the register-derived Live-byte level over time, including the final partial interval on purge |
+| Uploaded bytes | Count claim transitions to Named once, not PUT attempts or reservation size |
+| Restore operations | Count creation of a new pin, not live-pin renewals/replays |
+| Restored bytes | Attribute successful object response body bytes to a syntactically valid, currently active pin on the authenticated account |
+
+See [`product_usage.rs`](engram-worker/src/product_usage.rs#L90-L267),
+[`SqlStore` effect application](engram-worker/src/v3/store.rs#L1139-L1182), and
+[`pin_effects`](engram-worker/src/v3/retention.rs#L783-L810).
+
+An ordinary **unpinned object GET sends no `/meter` request to the account
+DO**. A GET carrying a restore-pin header queues the edge report, and the DO
+validates the pin for product attribution. Wrapper GET reporting remains
+separate. The coalesced edge report is best-effort through `wait_until`, never
+a gate on the user's read response; report loss can undercount. Ordinary
+unpinned GET request counts must come from Cloudflare analytics, not this DO
+meter path. See [`objects.rs`](engram-worker/src/objects.rs#L232-L305),
+[`wrapper_routes.rs`](engram-worker/src/wrapper_routes.rs#L138-L182) and
+[`lib.rs`](engram-worker/src/lib.rs#L1326-L1385).
+
+`/state` exposes register-derived object counts and sweep epoch/phase, halt and
+health information; it is not a per-object reclamation listing. See
+[`state_fields`](engram-worker/src/v3/sweep.rs#L291-L340) and
+[`rows_sql.rs`](engram-worker/src/rows_sql.rs#L1095-L1117).
+
+## Implementation boundaries
+
+The built system does **not** reconstruct an account from generation mirrors,
+import containers, freeze an account for reconstruction, re-attest devices, or
+populate `v3_unknown`. C7 remains empty and `unknown_bytes` is zero. Generation
+mirrors are written on commit and removed with their generation, but orphan
+mirrors from refused commits have no daily cleanup listing yet. See
+[`live_contributors`](engram-core/src/cloud/v3/decide.rs#L865-L967),
+[`Route::ALL`](engram-worker/src/v3/routes.rs#L106-L183), and
+[`v3/retention.rs`](engram-worker/src/v3/retention.rs).
+
+There is no `container_import`, `move_fence`, legacy lease/outbox/settlement
+operation or `/reclamation` route in the served cloud-plane registry. See
+[`served_route`](engram-worker/src/v3/routes.rs#L298-L332), the current
+[`edge allowlist`](engram-worker/src/lib.rs#L1131-L1157) and
+[`account dispatch`](engram-worker/src/routes_v2.rs#L217-L307). Local pure
+lease reducers and session-format readers are still used by v3; neither is a
+session DO or a second cloud protocol. The set backend is DO-BLOB only; no R2
+SetStore, paged mark or device cross-check audit is claimed here.
