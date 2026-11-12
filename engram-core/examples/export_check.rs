@@ -3,7 +3,8 @@
 //! Opens and authenticates the manifest root with the exported keystore,
 //! loads every entry through the core loader with index pieces read from the
 //! export directory alone, derives the closure (root object, every index
-//! piece of a pieced root, and every whole/slice object referenced), and
+//! piece of a pieced root, every whole/slice object referenced, and each
+//! PageDb map chain, split map chunk and materialized slab), and
 //! compares it against the object files present in the directory. Prints the
 //! counts and the set differences so a mismatch names its members. Both body
 //! formats are read; an unpieced root has no pieces.
@@ -46,8 +47,21 @@ fn main() {
         closure.insert(hex(&row.object_id));
     }
     let mut refs = 0usize;
+    let source = ExportSource { dir, keys: &keys };
     for entry in &loaded.entries {
         for item in &entry.items {
+            if let Some(tip) = engram_core::restore::page_map_tip(item) {
+                refs += item.data.len();
+                let map = engram_core::restore::fetch_page_map(&source, tip)
+                    .expect("complete page map loads from the export directory");
+                closure.extend(map.map_objects.iter().map(|object| hex(&object.object_id)));
+                closure.extend(
+                    map.rows
+                        .values()
+                        .filter_map(|row| row.slab.as_ref().map(|slab| hex(&slab.object_id))),
+                );
+                continue;
+            }
             for data in &item.data {
                 refs += 1;
                 closure.insert(hex(&match data {
@@ -91,6 +105,43 @@ fn main() {
             "MISMATCH"
         }
     );
+}
+
+struct ExportSource<'a> {
+    dir: &'a Path,
+    keys: &'a PieceKeys,
+}
+
+impl engram_core::restore::ChunkSource for ExportSource<'_> {
+    fn fetch(
+        &self,
+        object: &engram_core::commit::ObjRef,
+        object_type: ObjectType,
+    ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
+        use engram_core::restore::RestoreError;
+        let name: String = object
+            .object_id
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let wire = std::fs::read(self.dir.join(name))?;
+        let bmk = self
+            .keys
+            .bmks
+            .get(&object.key_epoch)
+            .ok_or(RestoreError::KeyUnavailable(object.key_epoch))?;
+        let context = ObjectContext {
+            account_id: self.keys.account_id,
+            keyset_id: self.keys.keyset_id,
+            object_id: object.object_id,
+            object_type,
+            key_epoch: object.key_epoch,
+            encoding: Encoding::from_u8(object.encoding_id)
+                .ok_or(RestoreError::ObjectCorrupt(object.object_id))?,
+        };
+        engram_core::envelope::open(bmk, &context, &wire)
+            .map_err(|_| RestoreError::ObjectCorrupt(object.object_id))
+    }
 }
 
 /// Open a manifest root and authenticate it, for either body format.

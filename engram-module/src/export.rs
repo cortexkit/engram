@@ -92,6 +92,8 @@ impl CloudObjectReader for cloud::CloudTarget {
 /// accumulated in `missing`. The root and every piece must be available,
 /// because no honest closure can be reported without decoding them: a piece
 /// the loader cannot supply fails the export as `ManifestInvalid`.
+/// PageDb maps have the same requirement: every predecessor and split chunk
+/// must resolve before the slabs needed by the database can be enumerated.
 pub fn export_generation(
     store: &engram_store::EngramStore,
     keystore_file: &keystore::KeystoreFile,
@@ -266,11 +268,33 @@ pub fn export_generation(
     };
     let entries = loaded.entries;
 
-    // The payload objects the manifest references; the manifest itself is
-    // written separately below and counted in the result.
+    // The ledger retains closure counts, not object ids, and a published
+    // generation's staging journal may have been swept. Resolve PageDb support
+    // exactly as restore does: the tip alone does not name its slabs or all
+    // predecessor and split map objects.
     let mut closure = BTreeSet::new();
+    let source = ExportSource {
+        dir: &staging_dir,
+        keystore,
+        target,
+    };
     for entry in entries {
         for item in entry.items {
+            if let Some(tip) = engram_core::restore::page_map_tip(&item) {
+                let map = engram_core::restore::fetch_page_map(&source, tip).map_err(|error| {
+                    ExportError::ManifestInvalid {
+                        generation: generation_seq,
+                        detail: format!("resolving page map for {}: {error:?}", entry.entry_id),
+                    }
+                })?;
+                closure.extend(map.map_objects.iter().map(|object| object.object_id));
+                closure.extend(
+                    map.rows
+                        .values()
+                        .filter_map(|row| row.slab.as_ref().map(|slab| slab.object_id)),
+                );
+                continue;
+            }
             for data in item.data {
                 closure.insert(match data {
                     DataRef::Whole { obj } => obj.object_id,
@@ -324,6 +348,34 @@ pub fn export_generation(
             .saturating_add(manifest_wire.len() as u64),
         missing: copied.missing,
     })
+}
+
+/// Typed, authenticated reads for the same map resolver used by restore.
+struct ExportSource<'a, T> {
+    dir: &'a Path,
+    keystore: &'a keystore::Keystore,
+    target: &'a T,
+}
+
+impl<T: CloudObjectReader> engram_core::restore::ChunkSource for ExportSource<'_, T> {
+    fn fetch(
+        &self,
+        object: &engram_core::commit::ObjRef,
+        object_type: engram_core::envelope::ObjectType,
+    ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
+        let wire = match fs::read(self.dir.join(hex16(&object.object_id))) {
+            Ok(wire) => wire,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self
+                .target
+                .get_object(&object.object_id)
+                .map_err(|error| std::io::Error::other(format!("cloud read: {error:?}")))?
+                .ok_or(engram_core::restore::RestoreError::ObjectCorrupt(
+                    object.object_id,
+                ))?,
+            Err(error) => return Err(error.into()),
+        };
+        crate::open_object_wire(self.keystore, object, object_type, &wire)
+    }
 }
 
 /// How many payload objects are read and written at once. Most come from
@@ -656,8 +708,21 @@ mod transport_tests {
         let source = path.join("source");
         fs::create_dir_all(source.join("tree")).unwrap();
         fs::write(source.join("tree/data"), b"payload").unwrap();
+        let db = rusqlite::Connection::open(source.join("pages.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA page_size=512; PRAGMA journal_mode=WAL; \
+             CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);",
+        )
+        .unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        for id in 0..800 {
+            tx.execute("INSERT INTO t VALUES (?1, zeroblob(400))", [id])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         let descriptor = path.join("catalog.json");
-        fs::write(&descriptor, r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap();
+        fs::write(&descriptor, r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"},{"entry_id":"configs/pages","class":"portable","mechanism":"page-db","path":"pages.db","writer_interaction":"read-transaction-live"}]}"#).unwrap();
         state.backup_run_management(&serde_json::json!({"descriptorPath": descriptor, "sourceRoot": source, "captureOnly": true})).unwrap();
         let generation = state
             .store
@@ -740,10 +805,251 @@ mod transport_tests {
             .collect()
     }
 
+    fn seal_fixture_object(
+        ks: &keystore::Keystore,
+        dir: &Path,
+        object_id: [u8; 16],
+        object_type: engram_core::envelope::ObjectType,
+        encoding: engram_core::envelope::Encoding,
+        bytes: &[u8],
+    ) -> engram_core::commit::ObjRef {
+        let context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id,
+            object_type,
+            key_epoch: 0,
+            encoding,
+        };
+        let wire =
+            engram_core::envelope::seal(&ks.bmk_for_epoch(0).unwrap(), &context, &[0; 24], bytes)
+                .unwrap();
+        fs::write(dir.join(hex16(&object_id)), &wire).unwrap();
+        engram_core::commit::ObjRef {
+            object_id,
+            digest: *blake3::hash(bytes).as_bytes(),
+            raw_len: bytes.len() as u64,
+            encoding_id: encoding as u8,
+            key_epoch: 0,
+            wire_len: wire.len() as u64,
+            wire_b3: *blake3::hash(&wire).as_bytes(),
+        }
+    }
+
+    #[test]
+    fn export_pagedb_patch_on_split_base_restores_from_export_alone() {
+        use engram_core::capture_db::PageMap;
+        use engram_core::envelope::{Encoding, ObjectType};
+        use engram_core::restore::ChunkSource;
+
+        let (path, state, initial) = fixture();
+        let store = state.store.as_ref().unwrap();
+        let ks = state.enrollment().unwrap();
+        let staging = path.join("staging").join(hex16(&initial.pub_id));
+        let wire = fs::read(staging.join(hex16(&initial.manifest_object_id))).unwrap();
+        let root = authenticate_root(&ks, &initial, &wire);
+        let entries = crate::decode_generation_manifest(&initial, &ks, &wire, &mut |id| {
+            Ok(Some(fs::read(staging.join(hex16(&id))).unwrap()))
+        })
+        .unwrap();
+        let tip = entries
+            .iter()
+            .flat_map(|entry| &entry.items)
+            .find_map(engram_core::restore::page_map_tip)
+            .expect("fixture must contain a PageDb entry");
+        let source = ExportSource {
+            dir: &staging,
+            keystore: &ks,
+            target: &Offline,
+        };
+        let mut base = PageMap::decode(&source.fetch(tip, ObjectType::PageMap).unwrap()).unwrap();
+        let mut next = 0xAB00_u128;
+        let mut mint = || {
+            next += 1;
+            next.to_le_bytes()
+        };
+        // Force a split at a small row count to exercise the production map
+        // format without capturing a database with hundreds of thousands of pages.
+        let rows = std::mem::take(&mut base.rows);
+        for rows in rows.chunks(rows.len().div_ceil(2)) {
+            let mut leaf = base.clone();
+            leaf.header.chunks.clear();
+            leaf.rows = rows.to_vec();
+            base.header.chunks.push(seal_fixture_object(
+                &ks,
+                &staging,
+                mint(),
+                ObjectType::PageMap,
+                Encoding::Raw,
+                &leaf.encode().unwrap(),
+            ));
+        }
+        assert_eq!(base.header.chunks.len(), 2);
+        let base_tip = seal_fixture_object(
+            &ks,
+            &staging,
+            mint(),
+            ObjectType::PageMap,
+            Encoding::Raw,
+            &base.encode().unwrap(),
+        );
+        let base_map = engram_core::restore::fetch_page_map(&source, &base_tip).unwrap();
+        assert_eq!(base_map.header.seq, 0);
+        assert_eq!(base_map.map_objects.len(), 3);
+
+        let db = rusqlite::Connection::open(path.join("source/pages.db")).unwrap();
+        db.execute("UPDATE t SET v = ?1 WHERE id = 17", [vec![0x5A_u8; 400]])
+            .unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let expected = fs::read(path.join("source/pages.db")).unwrap();
+        let bmk = ks.bmk_for_epoch(0).unwrap();
+        let capture = engram_core::staging::Staging {
+            bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: 0,
+            dir: staging.clone(),
+        }
+        .capture_page_db(
+            "configs/pages",
+            &path.join("source/pages.db"),
+            &mut mint,
+            Some(&base_map),
+        )
+        .unwrap();
+        assert!(!capture.status.is_base);
+        assert_eq!(capture.status.seq, 1);
+        assert!(capture.status.slabs_reused > 0);
+        assert!(capture.status.slabs_written > 0);
+        let patch_map = engram_core::restore::fetch_page_map(&source, &capture.map_tip).unwrap();
+        assert_eq!(patch_map.header.prev.as_ref(), Some(&base_tip));
+        assert_eq!(patch_map.map_objects.len(), 4);
+
+        let journal = engram_core::staging::Journal {
+            entries: [("configs/pages".into(), capture.items)].into(),
+            ..Default::default()
+        };
+        let split = engram_core::publish::journal_to_entries(
+            &journal,
+            &engram_core::dedup::DedupMap::default(),
+            0,
+            1,
+        )
+        .unwrap();
+        let reservation = store.reserve_generation().unwrap();
+        let mut header = root.commit().header.clone();
+        header.fmt_features &= !engram_core::commit::PIECED_INDEX;
+        header.writer_device_seq = reservation.device_seq();
+        let commit = engram_core::commit::SignedCommit::build(
+            header,
+            &split.entries,
+            &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+        )
+        .unwrap();
+        let manifest = seal_fixture_object(
+            &ks,
+            &staging,
+            mint(),
+            ObjectType::Manifest,
+            Encoding::Zstd,
+            &commit.to_manifest_plaintext(&split.entries).unwrap(),
+        );
+        let pub_id = mint();
+        let seq = store
+            .record_generation_full(
+                reservation,
+                pub_id,
+                commit.commit_hash(),
+                manifest.object_id,
+                0,
+                initial.chunk_policy,
+                1,
+                0,
+                &[],
+                None,
+            )
+            .unwrap();
+        let generation = store.generation(Some(seq)).unwrap().unwrap();
+
+        struct CloudObjects(std::collections::BTreeMap<String, Vec<u8>>);
+        impl CloudObjectReader for CloudObjects {
+            fn get_object(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
+                Ok(self.0.get(&hex16(id)).cloned())
+            }
+        }
+        let cloud = CloudObjects(
+            exported_objects(&staging)
+                .into_keys()
+                .map(|name| {
+                    let bytes = fs::read(staging.join(&name)).unwrap();
+                    (name, bytes)
+                })
+                .collect(),
+        );
+        drop(db);
+        fs::remove_dir_all(path.join("staging")).unwrap();
+        fs::remove_dir_all(path.join("source")).unwrap();
+        let output = path.join("export");
+        let result = export_generation(
+            store,
+            state.keystore.as_ref().unwrap(),
+            &ks,
+            &cloud,
+            seq,
+            &output,
+        )
+        .unwrap();
+        assert!(result.missing.is_empty(), "{result:?}");
+        drop(cloud);
+
+        let exported_ks: keystore::Keystore =
+            serde_json::from_slice(&fs::read(output.join(KEYSTORE_EXPORT_NAME)).unwrap()).unwrap();
+        let manifest_wire = fs::read(output.join(hex16(&manifest.object_id))).unwrap();
+        let restored_entries = crate::decode_generation_manifest(
+            &generation,
+            &exported_ks,
+            &manifest_wire,
+            &mut |id| Ok(Some(fs::read(output.join(hex16(&id))).unwrap())),
+        )
+        .unwrap();
+        let exported_source = ExportSource {
+            dir: &output,
+            keystore: &exported_ks,
+            target: &Offline,
+        };
+        let restored = path.join("restored");
+        engram_core::restore::materialize_selected(
+            &restored_entries,
+            None,
+            &exported_source,
+            &restored,
+        )
+        .expect("PageDb restore must need only the export, not staging or cloud");
+        assert_eq!(fs::read(restored.join("configs/pages")).unwrap(), expected);
+        let expected_ids: BTreeSet<_> = split
+            .closure
+            .values()
+            .flatten()
+            .map(|r| r.object_id)
+            .collect();
+        let mut expected_names: BTreeSet<_> = expected_ids.iter().map(hex16).collect();
+        expected_names.insert(hex16(&manifest.object_id));
+        let objects = exported_objects(&output);
+        assert_eq!(
+            objects.keys().cloned().collect::<BTreeSet<_>>(),
+            expected_names
+        );
+        assert_eq!(result.objects, objects.len() as u64);
+        assert_eq!(result.bytes, objects.values().sum::<u64>());
+        drop(state);
+        fs::remove_dir_all(path).unwrap();
+    }
+
     /// An export stands alone: from the export directory and the keystore it
     /// carries, the root authenticates, every index piece loads from that
     /// directory, every entry rebuilds with a matching `state_root`, and every
-    /// payload the entries reference is present. The reported counts cover
+    /// payload the entries reference is present, including PageDb slabs. The reported counts cover
     /// exactly the object files written: the root, each piece and each
     /// payload.
     #[test]
@@ -830,10 +1136,44 @@ mod transport_tests {
             loaded.commit.header.state_root
         );
 
+        fs::remove_dir_all(path.join("staging")).unwrap();
+        let source = ExportSource {
+            dir: &output,
+            keystore: &exported_ks,
+            target: &Offline,
+        };
+        let restored = path.join("restored");
+        engram_core::restore::materialize_selected(&loaded.entries, None, &source, &restored)
+            .unwrap();
+        let file = &loaded
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == "configs/tree")
+            .unwrap()
+            .items[0];
+        assert_eq!(fs::read(restored.join(&file.path)).unwrap(), b"payload");
+        assert!(loaded.entries.iter().any(|entry| entry
+            .items
+            .iter()
+            .any(|item| engram_core::restore::page_map_tip(item).is_some())));
+        assert_eq!(
+            fs::read(restored.join("configs/pages")).unwrap(),
+            fs::read(path.join("source/pages.db")).unwrap()
+        );
+
         let objects = exported_objects(&output);
         let mut payloads = BTreeSet::new();
         for entry in &loaded.entries {
             for item in &entry.items {
+                if let Some(tip) = engram_core::restore::page_map_tip(item) {
+                    let map = engram_core::restore::fetch_page_map(&source, tip).unwrap();
+                    payloads.extend(map.map_objects.iter().map(|object| object.object_id));
+                    payloads.extend(
+                        map.rows
+                            .values()
+                            .filter_map(|row| row.slab.as_ref().map(|slab| slab.object_id)),
+                    );
+                }
                 for data in &item.data {
                     let id = match data {
                         DataRef::Whole { obj } => obj.object_id,
@@ -906,37 +1246,102 @@ mod transport_tests {
     }
     #[test]
     fn export_accumulates_payload_transport_failure_as_missing() {
+        for missing_slab in [false, true] {
+            let (path, state, generation) = fixture();
+            let staging = path.join("staging").join(hex16(&generation.pub_id));
+            let wire = fs::read(staging.join(hex16(&generation.manifest_object_id))).unwrap();
+            let ks = state.enrollment().unwrap();
+            let staging_clone = staging.clone();
+            let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
+                let name = hex16(&object_id);
+                match std::fs::read(staging_clone.join(&name)) {
+                    Ok(wire) => Ok(Some(wire)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(format!("staged read failed: {error}")),
+                }
+            };
+            let entries =
+                crate::decode_generation_manifest(&generation, &ks, &wire, &mut fetch_piece)
+                    .unwrap();
+            let id = if missing_slab {
+                let tip = entries
+                    .iter()
+                    .flat_map(|entry| &entry.items)
+                    .find_map(engram_core::restore::page_map_tip)
+                    .unwrap();
+                let source = ExportSource {
+                    dir: &staging,
+                    keystore: &ks,
+                    target: &Offline,
+                };
+                let map = engram_core::restore::fetch_page_map(&source, tip).unwrap();
+                map.rows
+                    .values()
+                    .next()
+                    .unwrap()
+                    .slab
+                    .as_ref()
+                    .unwrap()
+                    .object_id
+            } else {
+                let data = &entries
+                    .iter()
+                    .flat_map(|entry| &entry.items)
+                    .find(|item| {
+                        engram_core::restore::page_map_tip(item).is_none() && !item.data.is_empty()
+                    })
+                    .unwrap()
+                    .data[0];
+                match data {
+                    DataRef::Whole { obj } => obj.object_id,
+                    DataRef::Slice { slab, .. } => slab.object_id,
+                }
+            };
+            fs::remove_file(staging.join(hex16(&id))).unwrap();
+            let result = export_generation(
+                state.store.as_ref().unwrap(),
+                state.keystore.as_ref().unwrap(),
+                &ks,
+                &Offline,
+                generation.device_seq,
+                &path.join("export"),
+            )
+            .unwrap();
+            assert_eq!(result.missing, vec![hex16(&id)]);
+            drop(state);
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn export_with_an_unavailable_page_map_fails_manifest_invalid() {
         let (path, state, generation) = fixture();
         let staging = path.join("staging").join(hex16(&generation.pub_id));
         let wire = fs::read(staging.join(hex16(&generation.manifest_object_id))).unwrap();
         let ks = state.enrollment().unwrap();
-        let staging_clone = staging.clone();
-        let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
-            let name = hex16(&object_id);
-            match std::fs::read(staging_clone.join(&name)) {
-                Ok(wire) => Ok(Some(wire)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(format!("staged read failed: {error}")),
-            }
-        };
-        let entries =
-            crate::decode_generation_manifest(&generation, &ks, &wire, &mut fetch_piece).unwrap();
-        let data = &entries[0].items[0].data[0];
-        let id = match data {
-            DataRef::Whole { obj } => obj.object_id,
-            DataRef::Slice { slab, .. } => slab.object_id,
-        };
-        fs::remove_file(staging.join(hex16(&id))).unwrap();
+        let entries = crate::decode_generation_manifest(&generation, &ks, &wire, &mut |id| {
+            Ok(Some(fs::read(staging.join(hex16(&id))).unwrap()))
+        })
+        .unwrap();
+        let tip = entries
+            .iter()
+            .flat_map(|entry| &entry.items)
+            .find_map(engram_core::restore::page_map_tip)
+            .unwrap();
+        fs::remove_file(staging.join(hex16(&tip.object_id))).unwrap();
+        let output = path.join("export");
         let result = export_generation(
             state.store.as_ref().unwrap(),
             state.keystore.as_ref().unwrap(),
             &ks,
             &Offline,
             generation.device_seq,
-            &path.join("export"),
-        )
-        .unwrap();
-        assert_eq!(result.missing, vec![hex16(&id)]);
+            &output,
+        );
+        assert!(
+            matches!(result, Err(ExportError::ManifestInvalid { detail, .. }) if detail.contains("resolving page map"))
+        );
+        assert!(!output.exists());
         drop(state);
         fs::remove_dir_all(path).unwrap();
     }
