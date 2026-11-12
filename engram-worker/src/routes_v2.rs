@@ -343,11 +343,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         },
         None => None,
     };
-    let state_counts = match rows.read_state_counts() {
-        Ok(Some(counts)) => counts,
-        Ok(None) => return Some(Response::error("state_counts_unavailable", 500)),
-        Err(error) => return Some(crate::internal_error(&path, &error)),
-    };
     let usage = match rows_sql::usage_rows::usage_summary(rows) {
         Ok(usage) => usage,
         Err(error) => return Some(crate::internal_error(&path, &error)),
@@ -361,7 +356,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(devices) => devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
         Err(error) => return Some(crate::internal_error(&path, &error)),
     };
-    let (sweep_halted, v3) = match crate::v3::sweep::state_fields(rows) {
+    let (sweep_halted, v3, state_counts) = match crate::v3::sweep::state_fields(rows) {
         Ok(fields) => fields,
         Err(error) => return Some(crate::internal_error(&path, &error)),
     };

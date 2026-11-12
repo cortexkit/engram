@@ -192,7 +192,7 @@ fn account_state_counts_use_primary_key_aggregates_not_object_scans() {
     assert!(plan.iter().any(|row| row
         .detail
         .contains("SEARCH v2_registers USING INTEGER PRIMARY KEY")));
-    let counts = rows.read_state_counts().unwrap().unwrap();
+    let counts = rows.read_account_state().unwrap().counts();
     assert_eq!(counts["pending_deletion"], 0);
     assert_eq!(counts["object_states"]["Live"]["objects"], 0);
     assert_eq!(counts["object_states"]["Claimed"]["objects"], 0);

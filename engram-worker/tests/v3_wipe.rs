@@ -215,8 +215,13 @@ fn success(r: reqwest::blocking::Response) -> Value {
 #[test]
 fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
     let h = harness();
+    // The warm 20-read path covers enrollment/incarnation fences, state
+    // registers/roster/control/reseed, the shared state-register snapshot,
+    // and request bookkeeping plus alarm rearming. Object counts reuse the
+    // snapshot; there is no separate old object-total read. An armed sweep
+    // adds one progress row, and unrelated schema tables must add none.
     for (old_plan, sweep_armed, expected) in
-        [(true, false, 21), (false, false, 21), (false, true, 22)]
+        [(true, false, 20), (false, false, 20), (false, true, 21)]
     {
         let a = Account::with_old_plan(&h, old_plan);
         assert_eq!(
@@ -269,6 +274,7 @@ fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
 fn g1a_wipe_sql_page_latency_and_write_amplification() {
     let h = harness();
     let mut a = Account::new(&h);
+    a.fixture(json!({"action":"init"}));
     a.sql("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<60000) INSERT INTO v2_objects(object_id,object_type,state,wire_len,wire_b3,upload_seq,refcount,unreferenced_since,session_provenance,claim_expiry,session_claim_fate) SELECT randomblob(16),1,1,1000,zeroblob(32),x,1,NULL,NULL,NULL,0 FROM n");
     a.start();
     for limit in [256, 1024, 4096] {

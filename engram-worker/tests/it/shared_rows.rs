@@ -371,7 +371,7 @@ fn state_counts_use_v3_registers_without_legacy_backup_tables() {
     })])
     .unwrap();
     rows.counting().exec_direct("UPDATE v2_registers SET v3_ready=1,unspent_allotment=10,claimed_bytes=80,claimed_objects=10,pending_claim_bytes=20,pending_claim_objects=2,abandoned_kept_bytes=10,abandoned_kept_objects=1,deleting_bytes=10,deleting_objects=1", &[]).unwrap();
-    let counts = rows.read_state_counts().unwrap().unwrap();
+    let counts = rows.read_account_state().unwrap().counts();
     assert_eq!(counts["pending_deletion"], 1);
     assert_eq!(
         counts["object_states"]["Live"],
@@ -392,4 +392,24 @@ fn state_counts_use_v3_registers_without_legacy_backup_tables() {
     assert_eq!(counts["migration_pending_count"], 0);
     let removed = rows.counting().query_typed::<serde_json::Value>("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('v2_objects','v2_object_totals','v2_pending','v2_reservations','v2_reservation_holds','v2_generations','v2_generation_entries','v2_staged_settlements','v2_publication_pages','v2_session_roots','v2_session_watermarks','v2_session_hold_sets','v2_index_registrations','v2_deletes')", &[]).unwrap();
     assert!(removed.is_empty(), "removed backup tables were recreated");
+}
+
+#[test]
+fn corrupt_v3_live_counts_are_unavailable_without_hiding_other_state() {
+    let mut rows = SqlRows::new(CountingSql::new(
+        Arc::new(super::sqlite::Sqlite::new()),
+        RequestCounters::new(Arc::new(InstanceGauge::new("corrupt-v3-counts".into()))),
+    ));
+    rows.prepare_publish_schema().unwrap();
+    rows.apply(&[Effect::UpdateRegisters(Registers::default())])
+        .unwrap();
+    for sql in [
+        "UPDATE v2_registers SET v3_ready=1,deleting_bytes=1 WHERE id=1",
+        "UPDATE v2_registers SET deleting_bytes=0,deleting_objects=1 WHERE id=1",
+    ] {
+        rows.counting().exec_direct(sql, &[]).unwrap();
+        let counts = rows.read_account_state().unwrap().counts();
+        assert!(counts["object_states"]["Live"].is_null());
+        assert_eq!(counts["migration_pending_count"], 0);
+    }
 }

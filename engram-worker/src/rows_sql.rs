@@ -115,7 +115,7 @@ fn stream_range(from: u64, through: u64) -> R<()> {
 pub const SQL_BIND_PARAM_CAP: usize = 90;
 pub const MAX_SQL_INTEGER: i64 = (1_i64 << 53) - 1;
 
-pub const ACCOUNT_STATE_COUNTS_SQL: &str = "SELECT json_object('used_bytes',used_bytes,'quota_bytes',quota_bytes,'stream_bytes',stream_bytes,'wrapper_bytes',wrapper_bytes,'unspent_allotment',unspent_allotment,'claimed_bytes',claimed_bytes,'claimed_objects',claimed_objects,'pending_claim_bytes',pending_claim_bytes,'pending_claim_objects',pending_claim_objects,'abandoned_kept_bytes',abandoned_kept_bytes,'abandoned_kept_objects',abandoned_kept_objects,'deleting_bytes',deleting_bytes,'deleting_objects',deleting_objects,'uploaded_bytes',uploaded_bytes,'event_seq',event_seq,'watermark',watermark,'halted',json(CASE WHEN halted=0 THEN 'false' ELSE 'true' END)) AS payload FROM v2_registers WHERE id=1";
+pub const ACCOUNT_STATE_COUNTS_SQL: &str = "SELECT v3_ready,halted,json_object('used_bytes',used_bytes,'quota_bytes',quota_bytes,'stream_bytes',stream_bytes,'wrapper_bytes',wrapper_bytes,'unspent_allotment',unspent_allotment,'claimed_bytes',claimed_bytes,'claimed_objects',claimed_objects,'pending_claim_bytes',pending_claim_bytes,'pending_claim_objects',pending_claim_objects,'abandoned_kept_bytes',abandoned_kept_bytes,'abandoned_kept_objects',abandoned_kept_objects,'deleting_bytes',deleting_bytes,'deleting_objects',deleting_objects,'uploaded_bytes',uploaded_bytes,'event_seq',event_seq,'watermark',watermark,'halted',json(CASE WHEN halted=0 THEN 'false' ELSE 'true' END)) AS payload FROM v2_registers WHERE id=1";
 
 pub const HEADER_ROWS_READ: &str = "x-engram-rows-read";
 pub const HEADER_ROWS_WRITTEN: &str = "x-engram-rows-written";
@@ -1083,7 +1083,62 @@ pub struct SqlRows<B: SqlBackend> {
     fence_registers: Arc<Mutex<Option<(u64, V2RegistersSqlRow)>>>,
 }
 
+/// One register snapshot shared by the numeric counts and detailed v3 state.
+/// Sharing avoids a second register read just for the numeric counts.
+pub struct AccountStateRegisters {
+    pub v3_ready: bool,
+    pub halted: bool,
+    pub registers: Option<engram_core::cloud::v3::store::Registers>,
+}
+
+impl AccountStateRegisters {
+    pub fn counts(&self) -> serde_json::Value {
+        let empty = Default::default();
+        let r = if self.v3_ready {
+            self.registers.as_ref()
+        } else {
+            Some(&empty)
+        };
+        // Corrupt derived counts are unavailable, not zero. Keep the state
+        // reply readable so its v3 projection can report the register anomaly.
+        let live = r
+            .and_then(|r| r.live_bytes().ok().zip(r.live_objects().ok()))
+            .map(|(bytes, objects)| serde_json::json!({"objects": objects, "bytes": bytes}));
+        serde_json::json!({
+            "pending_deletion": r.map(|r| r.deleting_objects),
+            "object_states": {
+                "Claimed": {"objects": r.map(|r| r.pending_claim_objects), "bytes": r.map(|r| r.pending_claim_bytes)},
+                "Live": live,
+                "DeletePending": {"objects": r.map(|r| r.deleting_objects), "bytes": r.map(|r| r.deleting_bytes)},
+            },
+            "refunded_uploads": {"objects": 0, "bytes": 0},
+            "migration_pending_count": 0,
+        })
+    }
+}
+
 impl<B: SqlBackend> SqlRows<B> {
+    pub fn read_account_state(&self) -> R<AccountStateRegisters> {
+        #[derive(Deserialize)]
+        struct Row {
+            v3_ready: u64,
+            halted: u64,
+            payload: String,
+        }
+        let found = self
+            .counting
+            .query_typed::<Row>(ACCOUNT_STATE_COUNTS_SQL, &[])
+            .map_err(RowsError::Storage)?;
+        let row = found
+            .first()
+            .ok_or_else(|| RowsError::Storage("v3_registers_missing".into()))?;
+        Ok(AccountStateRegisters {
+            v3_ready: row.v3_ready != 0,
+            halted: row.halted != 0,
+            registers: serde_json::from_str(&row.payload).ok(),
+        })
+    }
+
     pub fn new(counting: CountingSql<B>) -> Self {
         let agent_sync_schema_ready = counting.backend.schema_state(SqlSchemaFamily::AgentSync);
         Self {
@@ -2260,42 +2315,6 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .map_err(RowsError::Storage)?;
         let count = rows.first().and_then(|row| row.count).unwrap_or(0);
         u32::try_from(count).map_err(|_| RowsError::InvalidInput("rate count overflow".into()))
-    }
-
-    fn read_state_counts(&self) -> R<Option<serde_json::Value>> {
-        #[derive(Deserialize)]
-        struct Payload {
-            payload: String,
-        }
-        let r: engram_core::cloud::v3::store::Registers = if self.registers()?.v3_ready {
-            let found = self
-                .counting
-                .query_typed::<Payload>(ACCOUNT_STATE_COUNTS_SQL, &[])
-                .map_err(RowsError::Storage)?;
-            let row = found
-                .first()
-                .ok_or_else(|| RowsError::Storage("v3_registers_missing".into()))?;
-            serde_json::from_str(&row.payload)
-                .map_err(|error| RowsError::Storage(error.to_string()))?
-        } else {
-            Default::default()
-        };
-        let live_bytes = r
-            .live_bytes()
-            .map_err(|error| RowsError::Storage(error.code().into()))?;
-        let live_objects = r
-            .live_objects()
-            .map_err(|error| RowsError::Storage(error.code().into()))?;
-        Ok(Some(serde_json::json!({
-            "pending_deletion": r.deleting_objects,
-            "object_states": {
-                "Claimed": {"objects": r.pending_claim_objects, "bytes": r.pending_claim_bytes},
-                "Live": {"objects": live_objects, "bytes": live_bytes},
-                "DeletePending": {"objects": r.deleting_objects, "bytes": r.deleting_bytes},
-            },
-            "refunded_uploads": {"objects": 0, "bytes": 0},
-            "migration_pending_count": 0,
-        })))
     }
 
     fn registers(&self) -> R<Registers> {

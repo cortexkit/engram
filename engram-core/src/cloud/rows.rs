@@ -548,11 +548,6 @@ pub trait AccountRows {
     }
     // Atomic effect application
     fn apply(&mut self, effects: &[Effect]) -> R<()>;
-
-    // State query methods for /state inspection
-    fn read_state_counts(&self) -> R<Option<serde_json::Value>> {
-        Ok(None)
-    }
 }
 
 /// In-memory implementation of AccountRows using BTreeMaps.
