@@ -448,7 +448,7 @@ mod session_v3_f2 {
             cloud_plane_version: 3,
             ..Default::default()
         };
-        let Some((worker, _path, state, _, params)) = session_worker_fixture(id, bindings, true)
+        let Some((worker, _path, state, _, params)) = session_worker_fixture(id, bindings)
         else {
             return;
         };

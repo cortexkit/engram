@@ -8,7 +8,6 @@ pub(crate) enum Outcome {
     Idle,
     RetrySetup,
     Refused,
-    Renewed(Duration),
     Scheduled {
         remaining: Duration,
         after: Duration,
@@ -58,13 +57,6 @@ where
                 backoff = Duration::from_millis(250);
                 after.max(Duration::from_millis(1))
             }
-            Outcome::Renewed(remaining) => {
-                margin = Some(now + remaining);
-                backoff = Duration::from_millis(250);
-                // Leave two thirds of the reported lifetime for a slow mint,
-                // renewal and signed readback, rather than half of a fixed TTL.
-                (remaining / 3).max(Duration::from_millis(1))
-            }
             Outcome::RetrySetup => {
                 // Before the first successful read there is no server deadline.
                 // Bound discovery retries to twenty seconds, not an invented
@@ -110,7 +102,10 @@ mod tests {
                 let alive = now < expiry;
                 expiry = now + Duration::from_secs(60);
                 sent.send((now.duration_since(origin), alive)).unwrap();
-                Outcome::Renewed(Duration::from_secs(60))
+                Outcome::Scheduled {
+                    remaining: Duration::from_secs(60),
+                    after: Duration::from_secs(20),
+                }
             },
             delayed_tick,
         ));
@@ -134,12 +129,15 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn renewal_timer_uses_one_third_of_reported_remaining_lifetime() {
+    async fn renewal_timer_uses_the_device_lease_schedule() {
         let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
         let origin = Instant::now();
         let job = tokio::spawn(run(move || {
             sent.send(Instant::now().duration_since(origin)).unwrap();
-            Outcome::Renewed(Duration::from_secs(9))
+            Outcome::Scheduled {
+                remaining: Duration::from_secs(9),
+                after: Duration::from_secs(3),
+            }
         }));
         assert_eq!(received.recv().await.unwrap(), Duration::ZERO);
         let next = received.recv().await.unwrap();
@@ -155,7 +153,10 @@ mod tests {
         let job = tokio::spawn(run(move || {
             sent.send(Instant::now().duration_since(origin)).unwrap();
             if std::mem::take(&mut first) {
-                Outcome::Renewed(Duration::from_secs(9))
+                Outcome::Scheduled {
+                    remaining: Duration::from_secs(9),
+                    after: Duration::from_secs(3),
+                }
             } else {
                 Outcome::RetrySetup
             }

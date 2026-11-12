@@ -751,7 +751,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                     claim_seq: self.next_claim_seq,
                     first_seq: increment.first_seq,
                     last_seq: increment.last_seq,
-                    object_id: tail_object_id(self.session_ref, self.next_claim_seq, &increment),
+                    object_id: fresh_object_id(),
                     wire_len: increment.bytes.len() as u64,
                     wire_b3: *blake3::hash(&increment.bytes).as_bytes(),
                     account_generation,
@@ -936,15 +936,14 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
     }
 }
 
-fn tail_object_id(session_ref: [u8; 16], claim_seq: u64, increment: &SealedIncrement) -> [u8; 16] {
-    let mut material = Vec::with_capacity(b"engram/v1/tail".len() + 16 + 3 * 8);
-    material.extend_from_slice(b"engram/v1/tail");
-    material.extend_from_slice(&session_ref);
-    material.extend_from_slice(&claim_seq.to_le_bytes());
-    material.extend_from_slice(&increment.first_seq.to_le_bytes());
-    material.extend_from_slice(&increment.last_seq.to_le_bytes());
-    let digest = blake3::hash(&material);
-    digest.as_bytes()[..16].try_into().unwrap()
+/// Allocate once, then persist the identity in the pending claim or fold plan.
+/// Local claim counters can restart on another device and are not a cloud
+/// object namespace; newly sealed objects need fresh ids, while retries use the
+/// persisted plan rather than allocating again.
+pub(crate) fn fresh_object_id() -> [u8; 16] {
+    let mut id = [0; 16];
+    getrandom::getrandom(&mut id).expect("OS CSPRNG");
+    id
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -965,41 +964,19 @@ pub struct BuiltToken {
     pub ancestry_header: AncestryHeader,
 }
 
-/// Build the complete encrypted token and its separately signed header. The
-/// header is signed only after the final blob bytes exist, so its binding is
-/// not a caller-supplied hint.
-pub fn build_checkpoint_token(
-    context: &TokenBuildContext,
-    body: TokenBody,
-    holder_key: &SigningKey,
-    fold_marker: Option<&FoldMarker>,
-) -> Result<BuiltToken, TokenError> {
-    build_checkpoint_token_with_digest(context, body, holder_key, fold_marker, false)
-}
-
 pub fn build_checkpoint_token_v3(
     context: &TokenBuildContext,
     body: TokenBody,
     holder_key: &SigningKey,
 ) -> Result<BuiltToken, TokenError> {
-    build_checkpoint_token_with_digest(context, body, holder_key, None, true)
+    build_fold_token_v3(context, body, holder_key, None)
 }
 
 pub fn build_fold_token_v3(
     context: &TokenBuildContext,
     body: TokenBody,
     holder_key: &SigningKey,
-    marker: Option<&FoldMarker>,
-) -> Result<BuiltToken, TokenError> {
-    build_checkpoint_token_with_digest(context, body, holder_key, marker, true)
-}
-
-fn build_checkpoint_token_with_digest(
-    context: &TokenBuildContext,
-    body: TokenBody,
-    holder_key: &SigningKey,
     fold_marker: Option<&FoldMarker>,
-    v3: bool,
 ) -> Result<BuiltToken, TokenError> {
     let signed = body.sign(holder_key)?;
     let mut object_id = [0u8; 16];
@@ -1017,7 +994,7 @@ fn build_checkpoint_token_with_digest(
     let blob = TokenBlob::seal(object_id, &context.bmk, &object_context, &nonce, &signed)?;
     let ancestry_header = AncestryHeader::sign(
         body.header_body_with_predecessor_hash(context.predecessor_header_hash)?,
-        if v3 { blob.object_b3() } else { blob.wire_b3() },
+        blob.object_b3(),
         fold_marker,
         holder_key,
     )?;
@@ -1288,7 +1265,7 @@ mod tests {
                 end_hash: upload.digest,
             },
         };
-        let token = build_checkpoint_token(
+        let token = build_checkpoint_token_v3(
             &TokenBuildContext {
                 account_id: [1; 16],
                 keyset_id: [5; 16],
@@ -1298,7 +1275,6 @@ mod tests {
             },
             body,
             &key,
-            None,
         )
         .unwrap();
         token_cas_request(1, [0; 32], token, None, vec![upload.object_id])
@@ -1589,43 +1565,6 @@ mod tests {
     }
 
     #[test]
-    fn session_writer_contract_lists_foreign_union_and_candidate_generation_fence() {
-        let contract = include_str!("../../../SESSION_WRITER_CONTRACT.md");
-        let variants = contract
-            .split("```rust")
-            .nth(1)
-            .unwrap()
-            .split("```")
-            .next()
-            .unwrap();
-        assert!(
-            variants.contains("    SessionUnionForeignObject,"),
-            "contract error set must list foreign union refusal"
-        );
-        let wire = contract
-            .split("## Status and body mapping")
-            .nth(1)
-            .unwrap()
-            .split("## Settlement refusals")
-            .next()
-            .unwrap();
-        assert!(wire.contains("| `409` | `{\"code\":\"session_union_foreign_object\",\"object_id\":<hex>}` | `SessionUnionForeignObject` |"));
-        let cancellation = contract
-            .split("Before admitting a different candidate")
-            .nth(1)
-            .unwrap()
-            .split("Claim-expiry scans")
-            .next()
-            .unwrap();
-        assert!(cancellation.contains("per-session candidate generation"));
-        assert!(
-            cancellation.contains("`cancelled_through` generation fence"),
-            "cancellation contract must name candidate-generation fence"
-        );
-        assert!(!cancellation.contains("tombstones are pruned"));
-    }
-
-    #[test]
     fn session_upload_refusals_keep_the_closed_typed_contract() {
         for (status, body, expected) in [
             (
@@ -1703,23 +1642,6 @@ mod tests {
         ));
         assert!(!UploadError::ClaimExpired.consumes_pending_claim());
         assert!(!UploadError::StorageCeiling.consumes_pending_claim());
-    }
-
-    #[test]
-    fn documented_settlement_hold_caps_match_the_token_union_limit() {
-        let contract = include_str!("../../../SESSION_WRITER_CONTRACT.md");
-        let cap = engram_core::cloud::token::MAX_PROTECTED_UNION;
-        assert_eq!(cap, 512);
-        assert!(
-            contract.contains(&format!("committed set of at most {cap} union ids")),
-            "documented hold set cap must match MAX_PROTECTED_UNION"
-        );
-        let transition = 2 * cap;
-        assert_eq!(transition, 1024);
-        assert!(
-            contract.contains("1,024 ids during an uncertain forward"),
-            "documented transition cap must be twice the 512-id union"
-        );
     }
 
     #[test]

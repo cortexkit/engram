@@ -166,6 +166,7 @@ impl<T: LeaseTransport> LeaseDriver<T> {
     pub fn state(&self) -> ClientState {
         self.state
     }
+    #[cfg(test)]
     pub fn renewal_deadline_unix_ms(&self) -> Option<u64> {
         self.renewal_deadline_unix_ms
     }
@@ -459,6 +460,7 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         self.reconcile_acquire_inner(acquire_id, TransportError::Timeout)
     }
 
+    #[cfg(test)]
     pub fn renew(&mut self, now_unix_ms: u64) -> Result<RenewReply, DriverError> {
         if self.state.lease != LeaseState::Active {
             return Err(DriverError::AdmissionRefused);
@@ -526,8 +528,8 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         let term = self.state.term;
         let deadline = self.renewal_deadline_unix_ms.unwrap_or(now_unix_ms);
 
-        // A RENEWAL ERROR IS NOT PROOF THAT THE RENEWAL FAILED. The Session
-        // DO commits the advanced expiry before constructing its response, so
+        // A RENEWAL ERROR IS NOT PROOF THAT THE RENEWAL FAILED. The account
+        // commits the advanced expiry before constructing its response, so
         // a dropped response can report failure after the mutation is durable.
         // Signed readback is the authority: an advanced expiry restores Active,
         // an unchanged expiry permits one retry, and a foreign holder or term
@@ -654,8 +656,8 @@ impl<T: LeaseTransport> LeaseDriver<T> {
     fn send_release(&mut self) -> Result<(), DriverError> {
         let holder = self.transport.holder();
         let term = self.state.term;
-        // A RELEASE ERROR IS NOT PROOF THAT THE RELEASE FAILED. The Session
-        // DO commits holder=[0] and expiry=0 before constructing its response,
+        // A RELEASE ERROR IS NOT PROOF THAT THE RELEASE FAILED. The account
+        // commits the released binding before constructing its response,
         // so a dropped response can report failure after the mutation is
         // durable. Carry the send error through the same signed readback that
         // the adjacent renewal path already uses, then surface it only if the
@@ -853,10 +855,7 @@ fn to_store_pub_ok(value: PubOk) -> engram_store::LeasePubOk {
     }
 }
 
-/// HTTP lease adapter for v2 device-token routes. Each lease mutation already
-/// returns the lease's current status, or, when its reply is lost, the status
-/// read back to learn whether it landed. So a successful mutation needs no
-/// second lease read.
+/// HTTP adapter for the device lease and its fenced container bindings.
 pub struct CloudLeaseTransport {
     pub target: CloudTarget,
     pub account_id: [u8; 16],
@@ -880,22 +879,15 @@ impl LeaseTransport for CloudLeaseTransport {
         term: u64,
         generation: Option<u64>,
     ) -> Result<(), TransportError> {
-        if self
-            .target
-            .session_is_v3(self.account_id)
+        self.target
+            .session_runtime(self.account_id)
             .map_err(cloud_transport_error)?
-        {
-            return self
-                .target
-                .session_runtime(self.account_id)
-                .map_err(cloud_transport_error)?
-                .lock()
-                .expect("device lease")
-                .release(&self.target, self.account_id, session, term, generation)
-                .map_err(cloud_transport_error);
-        }
-        self.release(session, term)
+            .lock()
+            .expect("device lease")
+            .release(&self.target, self.account_id, session, term, generation)
+            .map_err(cloud_transport_error)
     }
+
     fn holder(&self) -> [u8; 16] {
         self.holder
     }
@@ -906,160 +898,66 @@ impl LeaseTransport for CloudLeaseTransport {
         acquire_id: [u8; 16],
         force: bool,
     ) -> Result<AcquireReply, TransportError> {
-        if self
+        let runtime = self
             .target
-            .session_is_v3(self.account_id)
-            .map_err(cloud_transport_error)?
-        {
-            let runtime = self
-                .target
-                .session_runtime(self.account_id)
-                .map_err(cloud_transport_error)?;
-            let (term, remaining) = runtime
-                .lock()
-                .expect("device lease")
-                .bind(
-                    &self.target,
-                    self.account_id,
-                    self.session_ref,
-                    acquire_id,
-                    force,
-                )
-                .map_err(cloud_transport_error)?;
-            let now = wall_now_ms();
-            return Ok(AcquireReply {
-                term,
-                expiry_do_ms: now.saturating_add(remaining),
-                now_do_ms: now,
-            });
-        }
-        let status = self
-            .target
-            .session_request(
+            .session_runtime(self.account_id)
+            .map_err(cloud_transport_error)?;
+        let (term, remaining) = runtime
+            .lock()
+            .expect("device lease")
+            .bind(
+                &self.target,
                 self.account_id,
-                &serde_json::json!({
-                    "operation":"lease_acquire", "session_ref":self.session_ref,
-                    "acquire_id":acquire_id,"holder":self.holder,"force":force,
-                }),
+                self.session_ref,
+                acquire_id,
+                force,
             )
             .map_err(cloud_transport_error)?;
-        let read = parse_lease_status(&status)?;
-        if read.acquire_id != Some(acquire_id) || read.holder != self.holder || !read.unexpired {
-            return Err(TransportError::Rejected(
-                "lease acquire reply does not name this lease".into(),
-            ));
-        }
+        let now = wall_now_ms();
         Ok(AcquireReply {
-            term: read.term,
-            expiry_do_ms: read.expiry_do_ms,
-            now_do_ms: read.now_do_ms,
+            term,
+            expiry_do_ms: now.saturating_add(remaining),
+            now_do_ms: now,
         })
     }
 
     fn renew(&mut self, _: [u8; 16], term: u64) -> Result<RenewReply, TransportError> {
-        if self
+        let runtime = self
             .target
-            .session_is_v3(self.account_id)
-            .map_err(cloud_transport_error)?
-        {
-            let runtime = self
-                .target
-                .session_runtime(self.account_id)
-                .map_err(cloud_transport_error)?;
-            let remaining = runtime
-                .lock()
-                .expect("device lease")
-                .renew(&self.target, self.account_id)
-                .map_err(cloud_transport_error)?;
-            let now = wall_now_ms();
-            return Ok(RenewReply {
-                term,
-                same_holder: true,
-                unexpired: true,
-                expiry_do_ms: now.saturating_add(remaining.as_millis() as u64),
-                now_do_ms: now,
-            });
-        }
-        let status = self
-            .target
-            .session_request(
-                self.account_id,
-                &serde_json::json!({
-                    "operation":"lease_renew","session_ref":self.session_ref,
-                    "holder":self.holder,"term":term,
-                }),
-            )
+            .session_runtime(self.account_id)
             .map_err(cloud_transport_error)?;
-        let read = parse_lease_status(&status)?;
+        let remaining = runtime
+            .lock()
+            .expect("device lease")
+            .renew(&self.target, self.account_id)
+            .map_err(cloud_transport_error)?;
+        let now = wall_now_ms();
         Ok(RenewReply {
-            term: read.term,
-            same_holder: read.holder == self.holder,
-            unexpired: read.unexpired,
-            expiry_do_ms: read.expiry_do_ms,
-            now_do_ms: read.now_do_ms,
+            term,
+            same_holder: true,
+            unexpired: true,
+            expiry_do_ms: now.saturating_add(remaining.as_millis() as u64),
+            now_do_ms: now,
         })
     }
 
-    fn release(&mut self, _: [u8; 16], term: u64) -> Result<(), TransportError> {
-        if self
-            .target
-            .session_is_v3(self.account_id)
-            .map_err(cloud_transport_error)?
-        {
-            return self
-                .target
-                .session_runtime(self.account_id)
-                .map_err(cloud_transport_error)?
-                .lock()
-                .expect("device lease")
-                .release(&self.target, self.account_id, self.session_ref, term, None)
-                .map_err(cloud_transport_error);
-        }
-        let status = self
-            .target
-            .session_request(
-                self.account_id,
-                &serde_json::json!({
-                    "operation":"lease_release","session_ref":self.session_ref,
-                    "holder":self.holder,"term":term,
-                }),
-            )
-            .map_err(cloud_transport_error)?;
-        let read = parse_lease_status(&status)?;
-        if release_landed(read, self.holder, term) {
-            Ok(())
-        } else {
-            Err(TransportError::Rejected(
-                "lease release reply does not confirm release".into(),
-            ))
-        }
+    fn release(&mut self, session: [u8; 16], term: u64) -> Result<(), TransportError> {
+        self.release_bound(session, term, self.bind_generation(session))
     }
 
     fn signed_read(&mut self, _: [u8; 16]) -> Result<LeaseRead, TransportError> {
         let status = self
             .target
-            .session_request(
-                self.account_id,
-                &serde_json::json!({
-                    "operation": "lease_read",
-                    "session_ref": self.session_ref,
-                }),
-            )
+            .session_status(self.account_id, self.session_ref)
             .map_err(cloud_transport_error)?;
         let mut read = parse_lease_status(&status)?;
-        if self
+        read.acquire_id = self
             .target
-            .session_is_v3(self.account_id)
+            .session_runtime(self.account_id)
             .map_err(cloud_transport_error)?
-        {
-            read.acquire_id = self
-                .target
-                .session_runtime(self.account_id)
-                .map_err(cloud_transport_error)?
-                .lock()
-                .expect("device lease")
-                .acquire_id(self.session_ref);
-        }
+            .lock()
+            .expect("device lease")
+            .acquire_id(self.session_ref);
         Ok(read)
     }
 }
@@ -1136,9 +1034,7 @@ pub struct CloudTokenCasPublisher<'a> {
     pub account_generation: u32,
 }
 
-/// Production tail uploader. The Worker endpoint performs the account claim,
-/// R2 write, and finalize as one idempotent HTTP operation; retries therefore
-/// reuse the writer's persisted session claim sequence and object id.
+/// Seal immutable tails for the cycle's claim and upload batch.
 pub struct CloudTailUploader {
     pub target: CloudTarget,
     pub account_id: [u8; 16],
@@ -1148,20 +1044,15 @@ pub struct CloudTailUploader {
     pub bmk: [u8; 32],
 }
 
-/// V3 prepares immutable tail bindings durably before claiming the cycle's
-/// complete batch. V2 retains its per-tail upload and cursor recovery policy.
+/// Prepare immutable tail bindings durably before claiming the cycle's complete batch.
 pub struct CycleTailUploader {
     pub inner: CloudTailUploader,
-    pub batch: bool,
 }
 
 impl TailUploader for CycleTailUploader {
     fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError> {
-        if self.batch {
-            Ok(())
-        } else {
-            self.inner.put_tail(upload)
-        }
+        let _ = upload;
+        Ok(())
     }
     fn consumes_pending_claim(&self, error: &UploadError) -> bool {
         self.inner.consumes_pending_claim(error)
@@ -1178,25 +1069,6 @@ impl TailUploader for CycleTailUploader {
 }
 
 impl TailUploader for CloudTailUploader {
-    fn consumes_pending_claim(&self, error: &UploadError) -> bool {
-        if error.consumes_pending_claim() {
-            return true;
-        }
-        let UploadError::Rejected(body) = error else {
-            return false;
-        };
-        let value = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
-        matches!(
-            value["code"].as_str(),
-            Some(
-                "delete_pending_reuse"
-                    | "retired_id"
-                    | "object_id_bound_differently"
-                    | "claim_seq_conflict"
-            )
-        ) && self.target.session_is_v3(self.account_id).ok() == Some(false)
-    }
-
     fn receipt(&self, object: [u8; 16]) -> Option<engram_core::cloud::v3::session::Uploaded> {
         self.target
             .session_runtime(self.account_id)
@@ -1254,152 +1126,7 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
         &mut self,
         request: engram_core::cloud::session_gateway::TokenCasRequest,
     ) -> Result<(), UploadError> {
-        if self
-            .target
-            .session_is_v3(self.account_id)
-            .map_err(upload_cloud_error)?
-        {
-            return self.cas_v3(request);
-        }
-        let seq = request.ancestry_header.body.token_seq;
-        let object_id = request.new_blob.object_id;
-        let blob_b3 = request.new_blob.wire_b3();
-        let header_hash = request
-            .ancestry_header
-            .hash()
-            .map_err(|error| UploadError::Rejected(format!("token header: {error:?}")))?;
-        self.target
-            .put_session_tail(
-                self.account_id,
-                self.account_generation,
-                TailUpload {
-                    object_id,
-                    session_ref: self.session_ref,
-                    claim_seq: self.token_claim_seq,
-                    first_seq: 0,
-                    last_seq: 0,
-                    bytes: request.new_blob.wire.clone(),
-                },
-            )
-            .map_err(upload_cloud_error)?;
-        let outbox_payload = request
-            .encode()
-            .map_err(|error| UploadError::Rejected(format!("token request: {error:?}")))?;
-        #[cfg(test)]
-        token_cas_test_hook();
-        // The Worker checks the lease term while replacing the token head; this
-        // route does not issue a separate authorization sequence to acknowledge.
-        // Confirm the exact head, attest its protected objects and persist the
-        // existing acknowledgement before returning, so no extra loop is needed.
-        let mutation = self.target.session_request(
-            self.account_id,
-            &serde_json::json!({
-                "operation": "token_head_cas",
-                "session_ref": self.session_ref,
-                "object_id": object_id,
-                "holder": request.ancestry_header.body.holder,
-                "term": request.expected_term,
-                "expected_seq": if request.expected_blob_b3 == [0; 32] { None } else { seq.checked_sub(1) },
-                "seq": seq,
-                "blob_b3": blob_b3,
-                "header_hash": header_hash,
-                "outbox_payload": outbox_payload,
-            }),
-        );
-        let readback = self.target.session_request(
-            self.account_id,
-            &serde_json::json!({
-                "operation": "lease_read",
-                "session_ref": self.session_ref,
-            }),
-        );
-        let landed = readback.as_ref().is_ok_and(|status| {
-            status.get("tokenSeq").and_then(serde_json::Value::as_u64) == Some(seq)
-                && status
-                    .get("currentObjectId")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(crate::cloud::hex_decode_public)
-                    .as_deref()
-                    == Some(object_id.as_slice())
-                && status
-                    .get("currentBlobB3")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(crate::cloud::hex_decode_public)
-                    .as_deref()
-                    == Some(blob_b3.as_slice())
-                && status
-                    .get("currentHeaderHash")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(crate::cloud::hex_decode_public)
-                    .as_deref()
-                    == Some(header_hash.as_slice())
-        });
-        if !landed {
-            return match (mutation, readback) {
-                (Err(error), Ok(_)) => Err(upload_cloud_error(error)),
-                (Ok(_), Ok(_)) => Err(UploadError::Rejected(
-                    "token CAS was acknowledged but exact readback did not land".into(),
-                )),
-                (mutation, Err(readback)) => Err(UploadError::Rejected(format!(
-                    "token CAS outcome {mutation:?}; readback failed: {readback:?}"
-                ))),
-            };
-        }
-        crate::confirm_session_coverage(
-            self.store,
-            self.session_ref,
-            request.ancestry_header.body.last_seq,
-        )
-        .map_err(UploadError::Rejected)?;
-        // Record which objects this token protects only after its head is
-        // confirmed. When the cloud refuses an update for arriving too soon
-        // after the previous one, the retry builds a fresh token at the same
-        // sequence; a record saved for the refused token would make that
-        // retry look like a conflicting second binding and block it.
-        // The exact readback above proves this token committed just as signed
-        // ancestry does for a fold: it binds the sequence to this object, its
-        // encrypted bytes and its signed header, not merely a successful CAS
-        // response. It can therefore repair an older speculative union, but
-        // only while the store's snapshot, plan and confirmation fences hold.
-        self.store
-            .session_protected_union(self.session_ref)
-            .and_then(|stored| match stored {
-                Some(stored) if stored.token_seq >= seq && stored.token_object_id != object_id => {
-                    self.store.restore_confirmed_tail_session_protected_union(
-                        &stored,
-                        object_id,
-                        seq,
-                        &request.protected_union,
-                    )
-                }
-                _ => self.store.put_session_protected_union(
-                    self.session_ref,
-                    object_id,
-                    seq,
-                    &request.protected_union,
-                ),
-            })
-            .map_err(|error| {
-                UploadError::Rejected(format!(
-                    "protected-union intent persistence failed: {error:?}"
-                ))
-            })?;
-        // The account protects the holder's session objects from reclamation
-        // through a stored root set, which grows as uploaded tails are
-        // confirmed. After each accepted token CAS, attest (SessionRootsAttest)
-        // that the roots are exactly the objects this token references, so
-        // ids from earlier tokens and tails stop accumulating against the
-        // account's bound.
-        self.target
-            .session_request(
-                self.account_id,
-                &serde_json::json!({
-                    "operation": "session_roots_attest", "session_ref": self.session_ref,
-                    "device": request.ancestry_header.body.holder, "roots": request.protected_union, "token_seq": seq,
-                }),
-            )
-            .map_err(upload_cloud_error)?;
-        Ok(())
+        self.cas_v3(request)
     }
 }
 
@@ -1614,8 +1341,10 @@ impl CloudTokenCasPublisher<'_> {
         let mut runtime = runtime.lock().expect("device lease");
         if action == engram_store::SessionCasRetryV3::FreshClaims {
             runtime.receipts.clear();
+            runtime.clear_upload_metadata(self.session_ref);
         } else {
             runtime.receipts.remove(&request.new_blob.object_id);
+            runtime.upload_metadata.remove(&request.new_blob.object_id);
         }
         Ok(())
     }
@@ -1635,6 +1364,62 @@ impl CloudTokenCasPublisher<'_> {
         let encoded = request
             .encode()
             .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;
+        if let Some(orphan) = self
+            .store
+            .session_protected_union(self.session_ref)
+            .map_err(|e| UploadError::Rejected(e.to_string()))?
+            .filter(|row| {
+                row.token_seq >= request.ancestry_header.body.token_seq
+                    && row.token_object_id != request.new_blob.object_id
+            })
+        {
+            // A speculative local binding is not authority. Repair it only
+            // after exact cloud-head confirmation, with the existing snapshot
+            // and completing-plan fences still enforced by the store.
+            let (_, current) =
+                super::device_lease::read(&self.target, self.account_id, self.session_ref)
+                    .map_err(upload_cloud_error)?;
+            let hash = request
+                .ancestry_header
+                .hash()
+                .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;
+            if !current.is_some_and(|c| {
+                c.head.seq == request.ancestry_header.body.token_seq
+                    && c.head.token_object_id.map(|id| id.0) == Some(request.new_blob.object_id)
+                    && c.head.token_digest.map(|d| d.0) == Some(request.new_blob.object_b3())
+                    && c.head.header_hash.map(|h| h.0) == Some(hash)
+            }) {
+                return Err(UploadError::Rejected(
+                    "cannot repair an unconfirmed local union".into(),
+                ));
+            }
+            let pending = self
+                .store
+                .pending_writer_fold_plan(self.session_ref)
+                .map_err(|e| UploadError::Rejected(e.to_string()))?;
+            match pending {
+                Some(plan) if plan.token_header_hash == hash => {
+                    self.store.restore_confirmed_fold_session_protected_union(
+                        &orphan,
+                        &plan,
+                        request.new_blob.object_id,
+                        &request.protected_union,
+                    )
+                }
+                None => self.store.restore_confirmed_tail_session_protected_union(
+                    &orphan,
+                    request.new_blob.object_id,
+                    request.ancestry_header.body.token_seq,
+                    &request.protected_union,
+                ),
+                _ => {
+                    return Err(UploadError::Rejected(
+                        "a different fold plan prevents local union repair".into(),
+                    ))
+                }
+            }
+            .map_err(|e| UploadError::Rejected(e.to_string()))?;
+        }
         self.store
             .complete_session_cas_v3(
                 self.session_ref,
@@ -1644,7 +1429,21 @@ impl CloudTokenCasPublisher<'_> {
                 &request.protected_union,
                 &serde_json::to_vec(&journal).map_err(|e| UploadError::Rejected(e.to_string()))?,
             )
-            .map_err(|e| UploadError::Rejected(format!("{e:?}")))
+            .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;
+        if self
+            .store
+            .pending_writer_fold_plan(self.session_ref)
+            .map_err(|e| UploadError::Rejected(e.to_string()))?
+            .is_none()
+        {
+            self.target
+                .session_runtime(self.account_id)
+                .map_err(upload_cloud_error)?
+                .lock()
+                .expect("device lease")
+                .clear_upload_metadata(self.session_ref);
+        }
+        Ok(())
     }
 }
 
@@ -2192,69 +1991,6 @@ mod tests {
     }
 
     #[test]
-    fn token_bearing_session_reclaim_is_typed_in_mem_rows() {
-        use engram_core::cloud::reclamation::claim_delete;
-        use engram_core::cloud::rows::{
-            session_claim, AccountRows, Effect, MemRows, ObjectRow, ObjectState, Registers,
-            SessionProvenance,
-        };
-
-        let mut rows = MemRows::new();
-        rows.apply(&[Effect::UpdateRegisters(Registers {
-            account_generation: 1,
-            quota_bytes: 100,
-            ..Registers::default()
-        })])
-        .unwrap();
-        let claim = ObjectRow {
-            object_id: [7; 16],
-            object_type: engram_core::envelope::ObjectType::Token as u8,
-            state: ObjectState::Claimed,
-            wire_len: 10,
-            wire_b3: [8; 32],
-            upload_seq: 0,
-            refcount: 0,
-            unreferenced_since: Some(0),
-            session_provenance: Some(SessionProvenance {
-                session_ref: [9; 16],
-                claim_seq: 1,
-                first_seq: 0,
-                last_seq: 0,
-                account_generation: 1,
-                key_epoch: 0,
-            }),
-            claim_expiry: Some(1),
-        };
-        rows.apply(&session_claim(&rows, claim.clone(), 0).unwrap())
-            .unwrap();
-        rows.apply(&[
-            Effect::UpdateObjectState {
-                id: claim.object_id,
-                state: ObjectState::DeletePending,
-            },
-            Effect::UpdateObjectUnreferencedSince {
-                id: claim.object_id,
-                at: Some(0),
-            },
-            // The record the expiry sweep writes for a claim no head named;
-            // only such a claim may be deleted without the grace window.
-            Effect::SetSessionClaimFate {
-                id: claim.object_id,
-                fate: engram_core::cloud::rows::SessionClaimFate::Abandoned,
-            },
-        ])
-        .unwrap();
-        rows.apply(&claim_delete(&rows, claim.object_id, 200_000).unwrap())
-            .unwrap();
-        assert_eq!(
-            session_claim(&rows, claim, 0),
-            Err(engram_core::cloud::rows::RowsError::Conflict(
-                "delete_pending_reuse".into()
-            ))
-        );
-    }
-
-    #[test]
     fn acquire_resume_uses_persisted_id() {
         let (_dir, store) = store();
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -2478,7 +2214,7 @@ mod tests {
         let holder = [4; 16];
         let term = 7;
 
-        // ARM 1: the Session DO committed the release, then its response was
+        // ARM 1: the account committed the container release, then its response was
         // lost. A cleared holder proves that the release landed.
         let (_dir, store) = store();
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -2509,11 +2245,6 @@ mod tests {
              {not_landed:?}"
         );
         assert_eq!(driver.state().lease, LeaseState::Handoff);
-    }
-
-    #[test]
-    fn session_scheduler_tick_drives_leases_with_post_attestation_generation() {
-        acquire_resume_uses_persisted_id();
     }
 
     #[test]

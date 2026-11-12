@@ -1,5 +1,5 @@
 use super::*;
-use crate::cloud::fold_test_server::Server;
+use crate::cloud::object_test_server::Server;
 use crate::session::records::{encode, Record};
 use crate::session::state::tests::{body, keystore, store, NoUpload};
 use crate::session::writer::StoreWalSource;

@@ -598,7 +598,7 @@ fn trim(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
 }
 
 /// Acquire or resume `Inactive`, `LocalOnly` and `AcquireAmbiguous` leases;
-/// `Active` and `Uncertain` holders remain locally writable offline. When an
+/// `Active` and `Uncertain` holders remain writable under live device authority. When an
 /// acquired session has a cloud token, the scheduler verifies and imports its
 /// records before allowing new appends.
 pub(crate) fn writable(state: &EngramState, session_ref: [u8; 16]) -> Result<()> {
@@ -642,18 +642,13 @@ pub(crate) fn writable_using(
                 "lease_unavailable"
             })
         })?;
-    let v3 = target
-        .session_is_v3(ks.account_id)
-        .map_err(|_| refusal("unavailable"))?;
     if lease == LeaseState::TakeoverVerify {
-        if v3 {
-            state
-                .complete_takeover_verify(&target, &ks, session_ref)
-                .map_err(route_error)?;
-        }
+        state
+            .complete_takeover_verify(&target, &ks, session_ref)
+            .map_err(route_error)?;
         return Err(refusal("lease_acquiring"));
     }
-    if v3 && matches!(lease, LeaseState::Active | LeaseState::Uncertain) {
+    if matches!(lease, LeaseState::Active | LeaseState::Uncertain) {
         let mut row = store
             .get_lease_state(session_ref)
             .map_err(storage)?
@@ -662,8 +657,6 @@ pub(crate) fn writable_using(
         row.acquire_id = None;
         store.put_lease_state(&row).map_err(storage)?;
         lease = LeaseState::LocalOnly;
-    } else if !v3 && lease_admits(lease)? {
-        return Ok(());
     }
     let ks = state
         .enrollment()
@@ -712,36 +705,12 @@ pub(crate) fn writable_using(
                 .map_err(route_error)?;
             return Err(refusal("lease_held_elsewhere"));
         }
-        return Err(refusal(
-            if v3
-                || lease == LeaseState::AcquireAmbiguous
-                || matches!(acquired, Err(session::lease_driver::DriverError::Ambiguous))
-            {
-                "lease_acquiring"
-            } else {
-                "lease_unavailable"
-            },
-        ));
+        return Err(refusal("lease_acquiring"));
     }
-    let cache = read_cache(state, &ks, session_ref).map_err(route_error)?;
-    let verified =
-        match crate::read_current_session_token_cached(&target, &ks, session_ref, Some(&cache))
-            .map_err(|_| refusal("lease_unavailable"))?
-        {
-            None => state
-                .complete_takeover_verify(&target, &ks, session_ref)
-                .map_err(route_error),
-            Some(_) if v3 => state
-                .complete_takeover_verify(&target, &ks, session_ref)
-                .map_err(route_error),
-            Some(_) => Err(refusal("lease_acquiring")),
-        };
-    verified?;
-    if v3 {
-        Err(refusal("lease_acquiring"))
-    } else {
-        Ok(())
-    }
+    state
+        .complete_takeover_verify(&target, &ks, session_ref)
+        .map_err(route_error)?;
+    Err(refusal("lease_acquiring"))
 }
 
 /// Whether a session in `lease` admits records now (`true`), needs its lease
@@ -2116,7 +2085,7 @@ mod tests {
 
     /// Answer cloud probes and reads from `server`, with `body` as the head.
     fn use_cloud(
-        server: &crate::cloud::fold_test_server::Server,
+        server: &crate::cloud::object_test_server::Server,
         body: Option<engram_core::cloud::token::TokenBody>,
     ) -> CloudGuard {
         let target = server.target.clone();
@@ -2132,7 +2101,7 @@ mod tests {
         CloudGuard
     }
 
-    fn report_plane(server: &crate::cloud::fold_test_server::Server, version: u64) {
+    fn report_plane(server: &crate::cloud::object_test_server::Server, version: u64) {
         server.objects.lock().unwrap().insert(
             "/health".into(),
             serde_json::to_vec(&json!({"status":"ok","version":version})).unwrap(),
@@ -2141,7 +2110,7 @@ mod tests {
 
     /// Seal `raw` as object `n` on `server`, as the writer would upload it.
     fn put_object(
-        server: &crate::cloud::fold_test_server::Server,
+        server: &crate::cloud::object_test_server::Server,
         n: u8,
         raw: &[u8],
     ) -> engram_core::commit::ObjRef {
@@ -2179,7 +2148,7 @@ mod tests {
     /// stream `T` holding `ttuu`. Sequences 1 and 2 (S below the floor) are
     /// gone; the open slab holds sequences 3 to 5: T@0, S@8 and T@2.
     fn trimmed_head(
-        server: &crate::cloud::fold_test_server::Server,
+        server: &crate::cloud::object_test_server::Server,
         id: [u8; 16],
     ) -> engram_core::cloud::token::TokenBody {
         use engram_core::commit::{
@@ -2480,7 +2449,7 @@ mod tests {
             let error = execute(&state, S, method, call).unwrap_err();
             assert_eq!(documented_code(method, error), "unavailable", "{method}");
         }
-        let server = crate::cloud::fold_test_server::Server::new();
+        let server = crate::cloud::object_test_server::Server::new();
         let _cloud = use_cloud(&server, None);
         report_plane(&server, 2);
         for (method, call) in [(CHECKPOINT, &declare), (TRIM, &request)] {
@@ -2513,7 +2482,7 @@ mod tests {
         admit(&state, id, S, 0, b"aaaa");
         admit(&state, id, S, 4, b"bbbb");
         admit(&state, id, T, 0, b"zz");
-        let server = crate::cloud::fold_test_server::Server::new();
+        let server = crate::cloud::object_test_server::Server::new();
         let _cloud = use_cloud(&server, None);
         report_plane(&server, 3);
         let store = state.store.as_ref().unwrap();
@@ -2654,7 +2623,7 @@ mod tests {
         admit(&state, id, S, 65, &prefix[65..]);
         admit(&state, id, S, 137, suffix);
         let end = 137 + suffix.len() as u64;
-        let server = crate::cloud::fold_test_server::Server::new();
+        let server = crate::cloud::object_test_server::Server::new();
         let _cloud = use_cloud(&server, None);
         report_plane(&server, 3);
         mirror(&state, id, 3, vec![signed_stream(S, b"", end)]);
@@ -2787,7 +2756,7 @@ mod tests {
 
     #[test]
     fn cloud_read_takes_the_floor_and_midstate_from_the_signed_commit() {
-        let server = crate::cloud::fold_test_server::Server::new();
+        let server = crate::cloud::object_test_server::Server::new();
         let id = [26; 16];
         let _cloud = use_cloud(&server, Some(trimmed_head(&server, id)));
         let cut = CutBound {
@@ -2848,7 +2817,7 @@ mod tests {
         // offline.
         prune_wal_below(&state, id, 4, 5);
         admit(&state, id, T, 4, b"vv");
-        let server = crate::cloud::fold_test_server::Server::new();
+        let server = crate::cloud::object_test_server::Server::new();
         let _cloud = use_cloud(&server, Some(trimmed_head(&server, id)));
         // T's first bytes are only in the cloud. The read walks the local WAL
         // twice, once before and once after the cloud bytes; neither walk may

@@ -1,6 +1,6 @@
 use super::*;
 use engram_core::{commit::DecodedSessionCommit, session_index::RunningSha256};
-use engram_worker_harness::{HarnessBindings, V2Credential, WorkerClient, WorkerHarness};
+use engram_worker_harness::{HarnessBindings, WorkerHarness};
 use serde_json::Value;
 
 const RECORD: usize = 40;
@@ -152,35 +152,24 @@ fn finish(state: &EngramState, target: &cloud::CloudTarget, id: [u8; 16]) {
     panic!("compaction sweep must finish");
 }
 
-fn client(worker: &WorkerHarness, ks: &keystore::Keystore) -> WorkerClient {
-    let mut client = worker.client_for_account(ks.account_id).unwrap();
-    client
-        .mint_worker_token(
-            ks.account_id,
-            &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
-            ks.control_head,
-            ks.account_generation,
-        )
-        .unwrap();
-    client
-}
-
 fn cloud_rows(
-    client: &WorkerClient,
+    worker: &WorkerHarness,
+    target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
     id: [u8; 16],
     objects: &[[u8; 16]],
 ) -> Value {
-    let reply = client
-        .post_v2(
-            ks.account_id,
-            "test-session-state",
-            &json!({"session_ref":id,"device":ks.device_pseudonym,"object_ids":objects}),
-            V2Credential::WorkerToken,
+    let (db, _) =
+        engram_worker_harness::open_account_do(worker.persist_dir(), ks.account_id).unwrap();
+    let closure = stored_closure(&db, id);
+    let open: u64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM v3_claim_batches WHERE domain=1 AND owner=?1 AND state IN (0,2)",
+            [id.as_slice()],
+            |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(reply.status, 200, "test-only state route: {}", reply.text());
-    reply.json().unwrap()
+    json!({"closure":closure, "openClaims":open, "objects": objects.iter().map(|object| json!({"object_id":object,"protected":closure.contains(object),"present":target.get_object(object).unwrap().is_some()})).collect::<Vec<_>>()})
 }
 
 #[test]
@@ -201,10 +190,9 @@ fn session_trim_sweep_releases_only_superseded_cloud_roots_real_worker() {
         leaves >= 5,
         "ordinary daemon folds must close at least five record leaves, got {leaves}"
     );
-    let client = client(&worker, &ks);
-    let before = cloud_rows(&client, &ks, id, &slabs);
+    let before = cloud_rows(&worker, &target, &ks, id, &slabs);
     assert!(
-        !before["roots"].as_array().unwrap().is_empty(),
+        !before["closure"].as_array().unwrap().is_empty(),
         "cloud roots must exist before trimming"
     );
     assert!(
@@ -212,7 +200,7 @@ fn session_trim_sweep_releases_only_superseded_cloud_roots_real_worker() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|row| row["root_protected"] == true),
+            .all(|row| row["protected"] == true),
         "every history slab starts protected in the Worker"
     );
     let floor = request_trim(&state, id);
@@ -235,7 +223,7 @@ fn session_trim_sweep_releases_only_superseded_cloud_roots_real_worker() {
     settle_now(&state, &target, &ks, id, token.body.token_seq);
     drive(&state, &target, id);
     let (_, retained) = closed_slabs(&target, &ks, id);
-    let after = cloud_rows(&client, &ks, id, &slabs);
+    let after = cloud_rows(&worker, &target, &ks, id, &slabs);
     let dropped: Vec<_> = after["objects"]
         .as_array()
         .unwrap()
@@ -246,30 +234,21 @@ fn session_trim_sweep_releases_only_superseded_cloud_roots_real_worker() {
         !dropped.is_empty(),
         "sweep must supersede real slabs: {after}"
     );
-    for row in &dropped {
+    assert_eq!(
+        after["openClaims"], 0,
+        "CAS must leave no provisional claim contributor"
+    );
+    for row in dropped {
         assert_eq!(
-            row["object"]["state"], "Live",
-            "settled slabs wait for grace before DeletePending"
-        );
-        assert!(
-            row["fate"].is_null(),
-            "claim fate does not apply to settled slabs"
-        );
-        assert_eq!(
-            row["root_protected"], false,
-            "superseded slabs leave all cloud root closures"
+            row["protected"], false,
+            "superseded slabs leave the committed closure"
         );
         assert_eq!(
-            row["hold_protected"], false,
-            "no unsettled head still covers superseded slabs"
+            row["present"], true,
+            "superseded bytes remain readable before the sweep grace"
         );
-        assert_eq!(
-            row["object"]["refcount"], 0,
-            "no generation references a superseded slab"
-        );
-        assert!(row["object"]["unreferenced_since"].is_u64());
     }
-    let kept = cloud_rows(&client, &ks, id, &retained);
+    let kept = cloud_rows(&worker, &target, &ks, id, &retained);
     assert!(
         !retained.is_empty(),
         "retained history and open slab must remain"
@@ -279,7 +258,7 @@ fn session_trim_sweep_releases_only_superseded_cloud_roots_real_worker() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|row| row["root_protected"] == true && row["object"]["state"] == "Live"),
+            .all(|row| row["protected"] == true && row["present"] == true),
         "retained slabs stay protected: {kept}"
     );
     drop(state);
@@ -388,24 +367,40 @@ fn session_trim_takeover_imports_floor_and_finishes_sweep_real_worker() {
         .compaction_cursor(id)
         .unwrap()
         .is_none());
-    // An idle writer need not touch the lease. The returning device's normal
-    // renewal tick must observe the foreign holder before it can publish again.
+    // Device renewal does not renew a container. A returning process must bind
+    // before admission; clear only its ephemeral binding to model that restart
+    // and make the normal door perform the authoritative container read/bind.
     let old_ks = state.enrollment().unwrap();
     let before = read_current_session_token(&other_target, &other_ks, id)
         .unwrap()
         .unwrap()
         .1
         .body;
-    let transport = session::lease_driver::CloudLeaseTransport {
-        target: target.clone(),
-        account_id: old_ks.account_id,
-        session_ref: id,
-        holder: old_ks.device_pseudonym,
-    };
-    let mut driver =
-        session::lease_driver::LeaseDriver::load(state.store.as_ref().unwrap(), id, transport)
-            .unwrap();
-    let _ = driver.renew(session_wall_now_ms());
+    let held = state
+        .store
+        .as_ref()
+        .unwrap()
+        .session_wal_held_range(id)
+        .unwrap();
+    target
+        .session_runtime(old_ks.account_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .invalidate(id);
+    assert_eq!(
+        session_door::writable_using(&state, id, Some(target.clone())).unwrap_err()["error"],
+        "lease_held_elsewhere"
+    );
+    assert_eq!(
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .session_wal_held_range(id)
+            .unwrap(),
+        held
+    );
     assert_ne!(
         state
             .store
@@ -416,7 +411,7 @@ fn session_trim_takeover_imports_floor_and_finishes_sweep_real_worker() {
             .unwrap()
             .state,
         engram_store::LeaseState::Active,
-        "returning holder's renewal must observe the takeover"
+        "returning holder's bind must observe the takeover"
     );
     assert!(
         matches!(
@@ -425,7 +420,7 @@ fn session_trim_takeover_imports_floor_and_finishes_sweep_real_worker() {
                 .unwrap(),
             session::WriterOutcome::Deferred(session::WriterDeferral::LeaseNotActive(_))
         ),
-        "former holder refuses publication after the renewal tick"
+        "former holder refuses publication after the fenced bind"
     );
     let after = read_current_session_token(&other_target, &other_ks, id)
         .unwrap()
