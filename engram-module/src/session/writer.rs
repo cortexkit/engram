@@ -965,41 +965,19 @@ pub struct BuiltToken {
     pub ancestry_header: AncestryHeader,
 }
 
-/// Build the complete encrypted token and its separately signed header. The
-/// header is signed only after the final blob bytes exist, so its binding is
-/// not a caller-supplied hint.
-pub fn build_checkpoint_token(
-    context: &TokenBuildContext,
-    body: TokenBody,
-    holder_key: &SigningKey,
-    fold_marker: Option<&FoldMarker>,
-) -> Result<BuiltToken, TokenError> {
-    build_checkpoint_token_with_digest(context, body, holder_key, fold_marker, false)
-}
-
 pub fn build_checkpoint_token_v3(
     context: &TokenBuildContext,
     body: TokenBody,
     holder_key: &SigningKey,
 ) -> Result<BuiltToken, TokenError> {
-    build_checkpoint_token_with_digest(context, body, holder_key, None, true)
+    build_fold_token_v3(context, body, holder_key, None)
 }
 
 pub fn build_fold_token_v3(
     context: &TokenBuildContext,
     body: TokenBody,
     holder_key: &SigningKey,
-    marker: Option<&FoldMarker>,
-) -> Result<BuiltToken, TokenError> {
-    build_checkpoint_token_with_digest(context, body, holder_key, marker, true)
-}
-
-fn build_checkpoint_token_with_digest(
-    context: &TokenBuildContext,
-    body: TokenBody,
-    holder_key: &SigningKey,
     fold_marker: Option<&FoldMarker>,
-    v3: bool,
 ) -> Result<BuiltToken, TokenError> {
     let signed = body.sign(holder_key)?;
     let mut object_id = [0u8; 16];
@@ -1017,7 +995,7 @@ fn build_checkpoint_token_with_digest(
     let blob = TokenBlob::seal(object_id, &context.bmk, &object_context, &nonce, &signed)?;
     let ancestry_header = AncestryHeader::sign(
         body.header_body_with_predecessor_hash(context.predecessor_header_hash)?,
-        if v3 { blob.object_b3() } else { blob.wire_b3() },
+        blob.object_b3(),
         fold_marker,
         holder_key,
     )?;
@@ -1288,7 +1266,7 @@ mod tests {
                 end_hash: upload.digest,
             },
         };
-        let token = build_checkpoint_token(
+        let token = build_checkpoint_token_v3(
             &TokenBuildContext {
                 account_id: [1; 16],
                 keyset_id: [5; 16],
@@ -1298,7 +1276,6 @@ mod tests {
             },
             body,
             &key,
-            None,
         )
         .unwrap();
         token_cas_request(1, [0; 32], token, None, vec![upload.object_id])

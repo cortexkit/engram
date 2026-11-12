@@ -144,16 +144,11 @@ fn probe(
     ks: &keystore::Keystore,
     session: [u8; 16],
 ) -> ProbeResult<Value> {
-    // lease_read is the daemon's read-only session status operation. Supplying
-    // the device also asks for its attested roots; it does not acquire a term.
+    // Container status is read-only and does not acquire writer authority.
     let status = target
-        .session_request(
-            ks.account_id,
-            &json!({"operation": "lease_read", "session_ref": session,
-                "device": ks.device_pseudonym}),
-        )
-        .map_err(|error| format!("lease read: {error:?}"))?;
-    let mut output = json!({"session_ref": hex_bytes(&session), "lease_read": status});
+        .session_status(ks.account_id, session)
+        .map_err(|error| format!("container read: {error:?}"))?;
+    let mut output = json!({"session_ref": hex_bytes(&session), "container_read": status});
     let Some(id) = status["currentObjectId"].as_str() else {
         if status["tokenSeq"].as_u64() != Some(0) {
             return Err("nonempty session has no current token object id".into());

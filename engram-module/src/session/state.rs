@@ -34,7 +34,11 @@ fn open_object(
     kind: ObjectType,
     cache: Option<&super::read_cache::ReadCache>,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let cached = cache.map(|cache| cache.get(id)).transpose()?.flatten();
+    let cached = cache
+        .map(|cache| cache.get(id))
+        .transpose()?
+        .flatten()
+        .or_else(|| target.uploaded_session_metadata(ks.account_id, id));
     let was_cached = cached.is_some();
     let wire = match cached {
         Some(wire) => wire,
@@ -387,7 +391,6 @@ pub fn visit_records(
 #[derive(Debug)]
 pub enum FoldError {
     Invalid(String),
-    LegacyClaimConflict { watermark: u64 },
 }
 impl From<String> for FoldError {
     fn from(error: String) -> Self {
@@ -401,15 +404,6 @@ impl From<&str> for FoldError {
 }
 impl From<crate::cloud::CloudError> for FoldError {
     fn from(error: crate::cloud::CloudError) -> Self {
-        if let crate::cloud::CloudError::Rejected(409, body) = &error {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
-                if value["code"] == "claim_seq_conflict" {
-                    if let Some(watermark) = value["watermark"].as_u64() {
-                        return Self::LegacyClaimConflict { watermark };
-                    }
-                }
-            }
-        }
         Self::from(super::lease_driver::upload_cloud_error(error))
     }
 }
@@ -867,8 +861,8 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
     })
 }
 
-/// Declare the complete child sets before uploading any index, then register
-/// and finalize their membership, leaves before supers. Only after success may
+/// Upload the immutable objects, then declare and finalize their complete
+/// memberships, leaves before supers. Only after success may
 /// the caller compare-and-swap a token head that protects these indexes.
 #[cfg(test)]
 pub fn upload_fold_plan(
@@ -878,13 +872,18 @@ pub fn upload_fold_plan(
     generation: u32,
     plan: &IncrementalFoldPlan,
 ) -> Result<(), FoldError> {
-    for (reference, index) in &plan.indexes {
-        target.declare_session_index(ks, session_ref, reference.object_id, index)?;
-    }
     target.put_session_fold_batch(ks.account_id, generation, &plan.uploads)?;
     for (reference, index) in &plan.indexes {
+        target.declare_session_index(ks, session_ref, reference.object_id, index)?;
         target.finalize_session_index(ks, session_ref, reference.object_id, index)?;
     }
+    // Planner tests treat this as publication completion. Later reads must use
+    // backing storage, not metadata held for an in-flight CAS.
+    target
+        .session_runtime(ks.account_id)?
+        .lock()
+        .expect("device lease")
+        .clear_upload_metadata(session_ref);
     Ok(())
 }
 
@@ -920,7 +919,7 @@ pub fn compact<W: WalSource, U: TailUploader>(
 pub(crate) mod tests {
     use super::super::writer::{StoreWalSource, UploadError};
     use super::*;
-    use crate::cloud::fold_test_server::Server;
+    use crate::cloud::object_test_server::Server;
     use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 
     pub(crate) fn keystore() -> Keystore {
@@ -1186,10 +1185,17 @@ pub(crate) mod tests {
             assert!(!gets.iter().any(
                 |(_, path, _)| *path == object_path(&old.open_slab.as_ref().unwrap().object_id)
             ));
+            let operation = |body: &[u8]| {
+                serde_json::from_slice::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|v| v["operation"].as_str().map(str::to_owned))
+            };
             assert_eq!(
                 requests
                     .iter()
-                    .filter(|(_, path, _)| path.ends_with("/session"))
+                    .filter(
+                        |(_, _, body)| operation(body).as_deref() == Some("v3.session_claim_batch")
+                    )
                     .count(),
                 1
             );
@@ -1197,12 +1203,24 @@ pub(crate) mod tests {
                 .iter()
                 .position(|(method, _, _)| method == "PUT")
                 .unwrap();
+            let last_put = requests
+                .iter()
+                .rposition(|(method, _, _)| method == "PUT")
+                .unwrap();
             assert!(requests[..first_put]
                 .iter()
-                .any(|(_, path, _)| path.ends_with("/declare")));
-            assert!(requests
+                .any(|(_, _, body)| operation(body).as_deref() == Some("v3.session_claim_batch")));
+            let declared = requests
                 .iter()
-                .any(|(_, path, _)| path.ends_with("/finalize")));
+                .position(|(_, _, body)| operation(body).as_deref() == Some("v3.index_declare"))
+                .unwrap();
+            assert!(
+                declared > last_put,
+                "native declaration requires the index upload receipt"
+            );
+            assert!(requests[declared + 1..]
+                .iter()
+                .any(|(_, _, body)| operation(body).as_deref() == Some("v3.index_finalize")));
         }
         body.folded_commit = Some(plan.commit_ref);
         body.tails.clear();

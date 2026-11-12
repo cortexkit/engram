@@ -20,7 +20,6 @@ static INSTANCE: OnceLock<[u8; 16]> = OnceLock::new();
 static ADMISSION: OnceLock<Mutex<HashMap<Key, Admission>>> = OnceLock::new();
 
 struct Admission {
-    legacy: bool,
     expires: Option<Instant>,
     bound: Vec<[u8; 16]>,
 }
@@ -54,11 +53,26 @@ pub(crate) fn runtime(
 }
 
 #[cfg(test)]
-pub(crate) fn legacy_fixture(target: &CloudTarget, account: [u8; 16], device: [u8; 16]) {
-    // Offline v2 doubles already know their protocol and have no account-state route.
+pub(crate) fn bind_fixture(
+    target: &CloudTarget,
+    account: [u8; 16],
+    device: [u8; 16],
+    session: [u8; 16],
+) {
+    // Local door tests supply the same short-lived, container-specific authority
+    // as a successful device lease and bind, without a network transport.
     let runtime = runtime(target, account, device);
     let mut lease = runtime.lock().unwrap();
-    lease.v3 = Some(false);
+    lease.term = 1;
+    lease.expires = Some(Instant::now() + Duration::from_secs(60));
+    lease.bindings.insert(
+        session,
+        Binding {
+            generation: 1,
+            term: 1,
+            acquire_id: [0; 16],
+        },
+    );
     lease.publish();
 }
 
@@ -69,43 +83,24 @@ pub(crate) fn admits(account: [u8; 16], device: [u8; 16], session: [u8; 16]) -> 
         .expect("admission cache")
         .iter()
         .filter(|((_, a, d, i), _)| *a == account && *d == device && *i == instance_id())
-        .any(|(_, a)| {
-            a.legacy
-                || (a.expires.is_some_and(|at| Instant::now() < at) && a.bound.contains(&session))
-        })
+        .any(|(_, a)| a.expires.is_some_and(|at| Instant::now() < at) && a.bound.contains(&session))
 }
 
-pub(crate) fn is_legacy(account: [u8; 16], device: [u8; 16]) -> bool {
-    ADMISSION
-        .get_or_init(Default::default)
-        .lock()
-        .expect("admission cache")
-        .iter()
-        .any(|((_, a, d, i), admission)| {
-            *a == account && *d == device && *i == instance_id() && admission.legacy
-        })
-}
-
-pub(crate) fn observe_account(
-    target: &CloudTarget,
-    account: [u8; 16],
-    device: [u8; 16],
-    state: &serde_json::Value,
-) {
-    let runtime = runtime(target, account, device);
-    // Protocol discovery itself reads account state while holding the runtime
-    // lock, and installs that observation on return. Any other state read that
-    // sees the new-plan `v3` object also drops a cached old-plan decision at
-    // once: the account can switch plans while the daemon runs (the cloud
-    // backup wipe marks it new-plan), and stale cached bindings would keep
-    // sessions on the old protocol.
-    if let Ok(mut lease) = runtime.try_lock() {
-        if state["v3"].is_object() && lease.v3 != Some(true) {
-            lease.v3 = Some(true);
-            lease.bindings.clear();
-            lease.publish();
-        }
-    };
+#[cfg(test)]
+pub(crate) fn alias_fixture(target: &CloudTarget, account: [u8; 16], device: [u8; 16]) {
+    // Recording proxies are aliases of the same Worker in the scale fixtures.
+    // Share the real grant instead of manufacturing another local authority.
+    let mut leases = LEASES.get_or_init(Default::default).lock().unwrap();
+    let existing = leases.iter().find_map(|((_, a, d, i), lease)| {
+        (*a == account && *d == device && *i == instance_id() && lease.lock().unwrap().live())
+            .then(|| lease.clone())
+    });
+    if let Some(lease) = existing {
+        leases.insert(
+            (target.base_url.clone(), account, device, instance_id()),
+            lease,
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -118,13 +113,13 @@ struct Binding {
 #[derive(Default)]
 pub(crate) struct DeviceLease {
     key: Option<Key>,
-    pub(crate) v3: Option<bool>,
     term: u64,
     expires: Option<Instant>,
     renew_at: Option<Instant>,
     renewed_at: Option<Instant>,
     bindings: HashMap<[u8; 16], Binding>,
     pub(crate) receipts: HashMap<[u8; 16], engram_core::cloud::v3::session::Uploaded>,
+    pub(crate) upload_metadata: HashMap<[u8; 16], ([u8; 16], Vec<u8>)>,
 }
 
 fn invalid(message: &str) -> CloudError {
@@ -136,19 +131,9 @@ pub(crate) fn busy(unuploaded: u64, written_at: Option<u64>, now: u64) -> bool {
 }
 
 impl DeviceLease {
-    pub(crate) fn protocol(
-        &mut self,
-        target: &CloudTarget,
-        account: [u8; 16],
-    ) -> Result<bool, CloudError> {
-        if let Some(v3) = self.v3 {
-            return Ok(v3);
-        }
-        let state = target.get_state(&account)?;
-        let v3 = state.get("v3").is_some_and(serde_json::Value::is_object);
-        self.v3 = Some(v3);
-        self.publish();
-        Ok(v3)
+    pub(crate) fn clear_upload_metadata(&mut self, session: [u8; 16]) {
+        self.upload_metadata
+            .retain(|_, (owner, _)| *owner != session);
     }
 
     fn live(&self) -> bool {
@@ -164,7 +149,6 @@ impl DeviceLease {
                 .insert(
                     key.clone(),
                     Admission {
-                        legacy: self.v3 == Some(false),
                         expires: self.expires,
                         bound: self
                             .bindings
@@ -183,6 +167,7 @@ impl DeviceLease {
         }
         if self.term != reply.term || !self.live() {
             self.bindings.clear();
+            self.upload_metadata.clear();
         }
         self.term = reply.term;
         let lifetime = Duration::from_millis(
@@ -399,6 +384,7 @@ impl DeviceLease {
         // Evict before sending: a lost release reply cannot leave admission open.
         self.bindings.remove(&session);
         self.receipts.clear();
+        self.clear_upload_metadata(session);
         self.publish();
         send(
             target,
@@ -499,7 +485,6 @@ mod tests {
         let target = CloudTarget::new("http://bind-cache-test".into(), String::new(), None);
         let runtime = runtime(&target, [0xb1; 16], [0xb2; 16]);
         let mut driver = runtime.lock().unwrap();
-        driver.v3 = Some(true);
         driver.observe(reply(1), Instant::now()).unwrap();
         assert!(!admits([0xb1; 16], [0xb2; 16], [0xb3; 16]));
         driver.bindings.insert(
@@ -545,10 +530,7 @@ mod tests {
     #[test]
     fn f1_renew_after_third_lifetime_without_traffic() {
         let started = Instant::now();
-        let mut driver = DeviceLease {
-            v3: Some(true),
-            ..Default::default()
-        };
+        let mut driver = DeviceLease::default();
         driver.observe(reply(1), started).unwrap();
         assert_eq!(driver.renew_at, Some(started + Duration::from_secs(20)));
         driver.traffic(started + Duration::from_secs(10));

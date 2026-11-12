@@ -1929,7 +1929,7 @@ mod tests {
     fn cover_publishes_only_after_a_forced_fold_lists_the_cut() {
         let (_dir, state) = covered_cut(true);
         let store = state.store.as_ref().unwrap();
-        let server = crate::cloud::fold_test_server::Server::new();
+        let server = crate::cloud::object_test_server::Server::new();
         let forced = stub_writer();
         // The writer reports a pass, but the confirmed commit still omits the
         // cut, as when it completed a fold planned before the seal.
@@ -1969,7 +1969,7 @@ mod tests {
     fn cover_forces_a_fold_only_where_a_commit_can_carry_reservations() {
         for (plane, force) in [(2u64, false), (3, true)] {
             let (_dir, state) = covered_cut(false);
-            let server = crate::cloud::fold_test_server::Server::new();
+            let server = crate::cloud::object_test_server::Server::new();
             server.objects.lock().unwrap().insert(
                 "/health".into(),
                 serde_json::to_vec(&json!({"status":"ok","version":plane})).unwrap(),
