@@ -12,8 +12,10 @@ mark and sweep. Session containers share their account Durable Object (DO) and
 use device leases rather than a DO per session.
 
 **Terminology:** cloud plane v3 is the backup bookkeeping implementation.
-A session's `plane_version` is a separate data-format discriminator: format 2
-is used for ordinary folds; format 3 is the retention format used by
+A session's `plane_version` is a separate data-format discriminator. A fold
+packs a session's uploaded pieces into slabs plus a signed index commit, so
+later reads need few objects. Format 2 is used for ordinary folds; format 3 is
+the retention format used by
 checkpoints, trims and compaction. Format-2 folds remain valid; they are not
 compatibility with the retired cloud plane.
 
@@ -206,8 +208,10 @@ Generation-record removal is separate from object deletion: the retention
 implementation removes generation metadata, set chunks and its mirror only
 after a completed scan strictly later than entry into Removing, and after the
 watermark has consumed relevant pin events. It deletes the mirror before
-atomically deleting the set/payload and generation row, with an incarnation
-fence. See `remove_generations` in
+atomically deleting the set/payload and generation row. That transaction is
+fenced on the account incarnation, a random id per account life, so a removal
+that started before a purge and re-creation cannot delete rows of the new
+account. See `remove_generations` in
 [`retention.rs`](engram-worker/src/v3/retention.rs#L1089-L1138). Losing a
 generation reference does not directly delete each member; the sweep below
 makes that decision.
