@@ -1221,6 +1221,13 @@ pub struct RedundancyEffect {
     /// Projected closure once the rule's slabs are selected too; equal to
     /// `closure_before` when it selected none.
     pub closure_after: u64,
+    /// The smallest closure any run of candidates reached, whether or not
+    /// the rule fired; equal to `closure_before` when none shrank it.
+    pub best_closure: u64,
+    /// Objects the rule had to save to fire.
+    pub minimum_saving: u64,
+    /// Whether the rule selected its best run.
+    pub fired: bool,
 }
 
 /// A superseded page version may remain in the newest backup for 14 days.
@@ -1963,6 +1970,66 @@ fn select_two_c(model: &mut CaptureClosureModel<'_>, page_digests: Option<&[[u8;
     true
 }
 
+/// The smallest closure saving, in objects, for which the redundancy rule
+/// fires.
+///
+/// The rule optimises object count, but a capture where it fires always
+/// takes a Base, which uploads the whole page map again: about
+/// `rows × PAGE_MAP_ROW_BYTES` (56) bytes, some 160 MB for an entry of 2.86
+/// million pages. A saving of a fraction of a percent is not worth that, and
+/// could recur on later nights for further small gains. The floor is a full
+/// slab's worth of slots in objects, and the share keeps the bar
+/// proportional for entries whose closure runs to tens of thousands. Both
+/// are judgement calls: raising them trades closure headroom for upload.
+const REDUNDANCY_MIN_SAVED_OBJECTS: u64 = 256;
+/// The smallest saving as a share, in percent, of the entry's projected
+/// closure before the rule. See [`REDUNDANCY_MIN_SAVED_OBJECTS`].
+const REDUNDANCY_MIN_SAVED_PERCENT: u64 = 2;
+
+#[cfg(test)]
+thread_local! {
+    /// Replaces [`redundancy_minimum_saving`] in tests whose fixtures are
+    /// far smaller than the entries the thresholds are set for.
+    static REDUNDANCY_TEST_MIN_SAVED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The log line a capture prints when the redundancy rule had candidates:
+/// what it selected, the projected closure before and after, and, when it
+/// did not fire, why.
+fn redundancy_log_line(entry_id: &str, effect: &RedundancyEffect) -> String {
+    let mut line = format!(
+        "engram: page-db capture {entry_id} redundancy_slabs={} projected_before={} \
+         projected_after={} fired={}",
+        effect.slabs, effect.closure_before, effect.closure_after, effect.fired
+    );
+    if !effect.fired {
+        let saving = effect.closure_before - effect.best_closure;
+        if saving == 0 {
+            line.push_str(" reason=\"no run of candidates shrinks the closure\"");
+        } else {
+            line.push_str(&format!(
+                " reason=\"best run saves {saving} objects, below the minimum of {}\"",
+                effect.minimum_saving
+            ));
+        }
+    }
+    line
+}
+
+/// Objects the redundancy rule must save, against a closure of
+/// `closure_before` objects without it, before it fires.
+fn redundancy_minimum_saving(closure_before: u64) -> u64 {
+    #[cfg(test)]
+    if let Some(minimum) = REDUNDANCY_TEST_MIN_SAVED.get() {
+        return minimum;
+    }
+    REDUNDANCY_MIN_SAVED_OBJECTS.max(
+        closure_before
+            .saturating_mul(REDUNDANCY_MIN_SAVED_PERCENT)
+            .div_ceil(100),
+    )
+}
+
 /// The redundancy rule: select surviving head slabs whose slots mostly hold
 /// content the new map can find elsewhere.
 ///
@@ -1990,6 +2057,10 @@ fn select_two_c(model: &mut CaptureClosureModel<'_>, page_digests: Option<&[[u8;
 /// the model and forces the Base there too. So the rule never grows the
 /// closure, a bad candidate costs only the candidates after it, and the
 /// projection that justified the selection is the Base the capture emits.
+///
+/// The best run is kept only when it saves at least
+/// [`redundancy_minimum_saving`] objects; otherwise the rule selects nothing
+/// and the effect records what it would have saved.
 fn select_redundant_slabs(model: &mut CaptureClosureModel<'_>) -> RedundancyEffect {
     let before = model.project(false);
     let mut effect = RedundancyEffect {
@@ -1997,6 +2068,9 @@ fn select_redundant_slabs(model: &mut CaptureClosureModel<'_>) -> RedundancyEffe
         slabs: 0,
         closure_before: before.total(),
         closure_after: before.total(),
+        best_closure: before.total(),
+        minimum_saving: redundancy_minimum_saving(before.total()),
+        fired: false,
     };
     let mut holders: HashMap<[u8; 32], usize> = HashMap::new();
     for digests in model.survivor_digests.values() {
@@ -2053,13 +2127,15 @@ fn select_redundant_slabs(model: &mut CaptureClosureModel<'_>) -> RedundancyEffe
     }
 
     let (closure, keep) = best;
-    if keep == 0 {
+    effect.best_closure = closure;
+    if keep == 0 || before.total() - closure < effect.minimum_saving {
         return effect;
     }
     for slab in &order[..keep] {
         model.select(*slab);
     }
     model.force_base = true;
+    effect.fired = true;
     effect.slabs = keep;
     effect.closure_after = model.project(false).total();
     // The model is deterministic: the same selections from the same state
@@ -3276,13 +3352,7 @@ impl Staging<'_> {
                 None => RepackSelection::default(),
             };
             if repack.redundancy.candidates > 0 {
-                eprintln!(
-                    "engram: page-db capture {entry_id} redundancy_slabs={} projected_before={} \
-                     projected_after={}",
-                    repack.redundancy.slabs,
-                    repack.redundancy.closure_before,
-                    repack.redundancy.closure_after
-                );
+                eprintln!("{}", redundancy_log_line(entry_id, &repack.redundancy));
             }
             // Without a head every page goes into new slabs under a Base map,
             // one slot per distinct digest: the entry's content minimum, which
@@ -7992,6 +8062,24 @@ mod tests {
         fs::remove_dir_all(tmp).unwrap();
     }
 
+    /// Lets the redundancy rule fire on any saving while the guard lives. The
+    /// fixtures here are far smaller than the entries its thresholds are set
+    /// for, so with the real thresholds it would never fire.
+    struct AnyRedundancySaving;
+
+    impl AnyRedundancySaving {
+        fn new() -> Self {
+            REDUNDANCY_TEST_MIN_SAVED.set(Some(1));
+            AnyRedundancySaving
+        }
+    }
+
+    impl Drop for AnyRedundancySaving {
+        fn drop(&mut self) {
+            REDUNDANCY_TEST_MIN_SAVED.set(None);
+        }
+    }
+
     /// Seal a head the way the writer before slot deduplication left it:
     /// every page takes its own slot. `layout[i]` lists the pages whose bytes
     /// fill slab `i`, slot by slot, and `dead[i]` more slots follow that no
@@ -8056,6 +8144,7 @@ mod tests {
     #[test]
     fn bloated_head_shrinks_to_content_minimum_in_one_capture() {
         let tmp = tempdir("redundancy-shrink");
+        let _any_saving = AnyRedundancySaving::new();
         let db = tmp.join("live.db");
         let source = make_page_db(&db, 3_000);
         source.execute("DELETE FROM t WHERE id >= 300", []).unwrap();
@@ -8129,6 +8218,7 @@ mod tests {
     #[test]
     fn mixed_old_writer_slabs_shrink_to_the_projected_minimum() {
         let tmp = tempdir("redundancy-mixed");
+        let _any_saving = AnyRedundancySaving::new();
         let db = tmp.join("live.db");
         let source = make_page_db(&db, 2_400);
         source
@@ -8228,6 +8318,7 @@ mod tests {
     /// written, it never does.
     #[test]
     fn the_only_holder_of_a_digest_keeps_it() {
+        let _any_saving = AnyRedundancySaving::new();
         let zero = *blake3::hash(&[0u8; 4096]).as_bytes();
         let content = |page: usize| {
             let mut digest = [0xC3; 32];
@@ -8408,6 +8499,7 @@ mod tests {
     #[test]
     fn redundancy_rule_on_random_old_writer_heads() {
         let tmp = tempdir("redundancy-random");
+        let _any_saving = AnyRedundancySaving::new();
         let db = tmp.join("live.db");
         let source = make_page_db(&db, 1_600);
         source
@@ -8517,11 +8609,271 @@ mod tests {
                 &current.concat(),
                 &tmp.join(format!("case-{case}.db")),
             );
+
+            // The next night, with nothing changed, the rule finds no run
+            // of candidates that shrinks the closure further: once it has
+            // fired, one capture has converged.
+            let next = st
+                .capture_page_db(
+                    "db",
+                    &db,
+                    &mut ids,
+                    Some(&staged_map(&st, &capture.map_tip)),
+                )
+                .unwrap_or_else(|error| panic!("case {case}, next night: {error:?}"));
+            assert!(
+                !(effect.fired && next.redundancy.fired),
+                "case {case}: the next night fires again: {:?} after {effect:?}",
+                next.redundancy
+            );
         }
         assert!(
             fired > 0 && quiet > 0 && patches > 0,
             "fired {fired}, quiet {quiet}, patches {patches}"
         );
+        drop(source);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    fn numbered_slab(number: usize, slots: usize) -> Arc<SlabRef> {
+        let mut object_id = [0x77; 16];
+        object_id[..8].copy_from_slice(&(number as u64).to_le_bytes());
+        Arc::new(SlabRef {
+            object_id,
+            digest: [0x5A; 32],
+            encoding_id: 0,
+            key_epoch: 0,
+            raw_len: (slots * 4096) as u64,
+            wire_len: 1,
+            wire_b3: [0; 32],
+        })
+    }
+
+    /// A capture where the redundancy rule fires always takes a Base, which
+    /// uploads the whole page map again, so the rule fires only for a saving
+    /// of at least `max(256, 2%)` objects. One object below the bar it selects
+    /// nothing and the capture emits a Patch; at the bar it fires and emits a
+    /// Base.
+    #[test]
+    fn redundancy_rule_fires_only_for_a_saving_worth_a_base() {
+        assert_eq!(redundancy_minimum_saving(1_000), 256);
+        assert_eq!(redundancy_minimum_saving(12_800), 256);
+        assert_eq!(redundancy_minimum_saving(12_801), 257);
+        assert_eq!(redundancy_minimum_saving(100_000), 2_000);
+
+        let tmp = tempdir("redundancy-threshold");
+        let db = tmp.join("live.db");
+        let source = make_page_db(&db, 2_000);
+        source.execute("DELETE FROM t WHERE id >= 600", []).unwrap();
+        let digests: Vec<[u8; 32]> = backed_up_pages(&source, &db, &[])
+            .iter()
+            .map(|page| *blake3::hash(page).as_bytes())
+            .collect();
+        let zero = *blake3::hash(&[0u8; 4096]).as_bytes();
+        let (zeros, content): (Vec<usize>, Vec<usize>) =
+            (0..digests.len()).partition(|&page| digests[page] == zero);
+        assert!(
+            zeros.len() > 300 && content.len() > 1,
+            "{} zero pages, {} content pages",
+            zeros.len(),
+            content.len()
+        );
+        // `single` zero pages each in a slab of one slot, the other zero
+        // pages in one slab, the content pages in slabs of 256. The first
+        // content page's head digest is stale, so it changed and opens a new
+        // slab, and the capture is a Patch unless the redundancy rule fires.
+        let head_for = |single: usize| {
+            let rest = numbered_slab(1_000_000, zeros.len() - single);
+            let mut rows: Vec<PageMapRow> = zeros
+                .iter()
+                .enumerate()
+                .map(|(k, &page)| {
+                    let (slab, offset) = match k.checked_sub(single) {
+                        None => (numbered_slab(k, 1), 0),
+                        Some(offset) => (Arc::clone(&rest), offset),
+                    };
+                    PageMapRow {
+                        page_index: page as u32,
+                        page_digest: zero,
+                        slab: Some(slab),
+                        offset: offset as u16,
+                    }
+                })
+                .collect();
+            for (k, &page) in content.iter().enumerate() {
+                rows.push(PageMapRow {
+                    page_index: page as u32,
+                    page_digest: if k == 0 { [0xEE; 32] } else { digests[page] },
+                    slab: Some(numbered_slab(
+                        2_000_000 + k / 256,
+                        256.min(content.len() - k / 256 * 256),
+                    )),
+                    offset: (k % 256) as u16,
+                });
+            }
+            rows.sort_by_key(|row| row.page_index);
+            placeholder_head(rows)
+        };
+        let saving = |single: usize| {
+            let head = head_for(single);
+            let effect = plan_repack_selection(
+                &head,
+                &BTreeSet::from([content[0] as u32]),
+                Some(&digests),
+                digests.len() as u32,
+                4096,
+                256,
+                None,
+            )
+            .redundancy;
+            assert_eq!(effect.minimum_saving, 256);
+            effect.closure_before - effect.best_closure
+        };
+        // Each zero slab of one slot more is one slab more to shed.
+        let below = (1..zeros.len())
+            .find(|&single| saving(single) == 255)
+            .expect("some head saves one object less than the minimum");
+        assert_eq!(saving(below + 1), 256);
+
+        let st = staging(&[0x85; 32], &tmp.join("stage"));
+        let mut ids = seq_ids();
+        for (single, fires) in [(below, false), (below + 1, true)] {
+            let capture = st
+                .capture_page_db("db", &db, &mut ids, Some(&head_for(single)))
+                .unwrap();
+            let effect = capture.redundancy;
+            let line = redundancy_log_line("db", &effect);
+            assert!(line.contains(&format!("fired={fires}")), "{line}");
+            assert_eq!(effect.fired, fires);
+            if fires {
+                assert!(effect.slabs > 0);
+                // The `2C` rule (more slabs survive than twice the content
+                // needs) also repacks a couple of the one-slot slabs.
+                assert!(capture.status.repacked_slabs >= effect.slabs);
+                assert!(capture.status.is_base);
+                assert_eq!(capture.status.closure_objects, effect.best_closure);
+                assert_eq!(effect.closure_after, effect.best_closure);
+            } else {
+                assert!(
+                    line.contains(
+                        "reason=\"best run saves 255 objects, below the minimum of 256\""
+                    ),
+                    "{line}"
+                );
+                assert_eq!(effect.slabs, 0);
+                assert_eq!(effect.closure_after, effect.closure_before);
+                assert!(!capture.status.is_base);
+                assert_eq!(capture.status.seq, 1, "a Patch on the head");
+                assert_eq!(capture.status.closure_objects, effect.closure_before);
+            }
+        }
+        drop(source);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// A head shaped like the bloated production entries, over two nights:
+    /// slabs of one slot per zero page holding a few unique pages each, beside
+    /// slabs where unique pages fill half the slots or more. The first night
+    /// repacks the mostly-zero slabs into dense new ones. The half-full slabs
+    /// are no candidates (moving one writes a new slot for most of the slab it
+    /// frees), so they stay, and the second night finds nothing more to shed.
+    #[test]
+    fn mostly_zero_slabs_with_a_few_unique_pages_converge_in_one_night() {
+        let _any_saving = AnyRedundancySaving::new();
+        let tmp = tempdir("redundancy-two-nights");
+        let db = tmp.join("live.db");
+        let source = make_page_db(&db, 10_000);
+        source
+            .execute("DELETE FROM t WHERE (id / 40) % 4 != 0", [])
+            .unwrap();
+        let digests: Vec<[u8; 32]> = backed_up_pages(&source, &db, &[])
+            .iter()
+            .map(|page| *blake3::hash(page).as_bytes())
+            .collect();
+        let zero = *blake3::hash(&[0u8; 4096]).as_bytes();
+        let (zeros, content): (Vec<usize>, Vec<usize>) =
+            (0..digests.len()).partition(|&page| digests[page] == zero);
+        // Unique pages per slab, the rest of each slab zero pages; the
+        // fourth, seventh and tenth of every ten are half full or more.
+        let pattern = [8, 20, 4, 150, 30, 12, 180, 40, 6, 140];
+        let (mut z, mut c) = (0, 0);
+        let mut layout: Vec<Vec<usize>> = Vec::new();
+        while z < zeros.len() || c < content.len() {
+            let unique = pattern[layout.len() % pattern.len()];
+            let mut slab = Vec::new();
+            while slab.len() < unique && c < content.len() {
+                slab.push(content[c]);
+                c += 1;
+            }
+            while slab.len() < 256 && z < zeros.len() {
+                slab.push(zeros[z]);
+                z += 1;
+            }
+            while slab.len() < 256 && c < content.len() {
+                slab.push(content[c]);
+                c += 1;
+            }
+            layout.push(slab);
+        }
+        let half_full: BTreeSet<[u8; 16]> = layout
+            .iter()
+            .enumerate()
+            .filter(|(_, slab)| {
+                2 * slab.iter().filter(|&&page| digests[page] != zero).count() >= slab.len()
+            })
+            .map(|(number, slab)| numbered_slab(number, slab.len()).object_id)
+            .collect();
+        let mut rows = Vec::new();
+        for (number, slab) in layout.iter().enumerate() {
+            let slab_ref = numbered_slab(number, slab.len());
+            for (offset, &page) in slab.iter().enumerate() {
+                rows.push(PageMapRow {
+                    page_index: page as u32,
+                    page_digest: digests[page],
+                    slab: Some(Arc::clone(&slab_ref)),
+                    offset: offset as u16,
+                });
+            }
+        }
+        rows.sort_by_key(|row| row.page_index);
+        let head = placeholder_head(rows);
+        let distinct = digests.iter().collect::<HashSet<_>>().len();
+        let minimum = dedup_minimum(distinct, digests.len());
+
+        let st = staging(&[0x86; 32], &tmp.join("stage"));
+        let mut ids = seq_ids();
+        let first = st
+            .capture_page_db("db", &db, &mut ids, Some(&head))
+            .unwrap();
+        let first_map = staged_map(&st, &first.map_tip);
+        let second = st
+            .capture_page_db("db", &db, &mut ids, Some(&first_map))
+            .unwrap();
+        eprintln!(
+            "two nights: {} head slabs ({} half full or more), content minimum {minimum}; \
+             first night {:?}, closure {}; second night {:?}, closure {}",
+            layout.len(),
+            half_full.len(),
+            first.redundancy,
+            first.status.closure_objects,
+            second.redundancy,
+            second.status.closure_objects
+        );
+        assert!(first.redundancy.fired);
+        assert!(first.status.closure_objects < first.redundancy.closure_before);
+        let kept: BTreeSet<[u8; 16]> = first_map
+            .rows
+            .values()
+            .map(|row| row.slab.as_ref().unwrap().object_id)
+            .filter(|slab| half_full.contains(slab))
+            .collect();
+        assert_eq!(kept, half_full, "the half-full slabs stay");
+        assert!(!second.redundancy.fired);
+        assert_eq!(
+            second.redundancy.best_closure,
+            second.redundancy.closure_before
+        );
+        assert_eq!(second.status.closure_objects, first.status.closure_objects);
         drop(source);
         fs::remove_dir_all(tmp).unwrap();
     }
