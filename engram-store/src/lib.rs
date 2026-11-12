@@ -10030,8 +10030,8 @@ mod tests {
         Ok(rows)
     }
 
-    /// The daemon part of the backup wipe inventory, written out from the
-    /// clean-start plan rather than read from the constants the wipe uses:
+    /// The test's expected daemon backup wipe inventory is written separately
+    /// from the constants the wipe uses so it can detect incorrect deletions:
     /// enrollment and key-rotation intents, the restore journal, verify state
     /// and account markers are kept; everything else in the store is backup
     /// or session state and is emptied.
