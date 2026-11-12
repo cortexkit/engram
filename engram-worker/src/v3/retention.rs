@@ -878,7 +878,7 @@ pub(crate) fn generation_dispatch<B: SqlBackend>(
     }
     match ready(rows) {
         Ok(true) => Some(generation_response(req, rows)),
-        Ok(false) => None,
+        Ok(false) => Some(crate::typed_error(409, "backup_wipe_required")),
         Err(error) => Some(row_response(error)),
     }
 }
@@ -1002,16 +1002,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
     account: &EngramAccountDo,
 ) -> Result<Response> {
     if !ready(rows).map_err(|e| worker::Error::RustError(e.to_string()))? {
-        return if route == Route::Generations {
-            crate::account_do::routes_v2::read_routes::dispatch(req, rows)
-                .unwrap_or_else(|| Response::error("not found", 404))
-        } else {
-            Box::pin(crate::account_do::routes_v2::restore_routes::dispatch(
-                req, rows, account,
-            ))
-            .await
-            .unwrap_or_else(|| Response::error("not found", 404))
-        };
+        return crate::typed_error(409, "backup_wipe_required");
     }
     if route == Route::Generations {
         return generation_response(req, rows);

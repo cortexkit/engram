@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! The engram cloud plane (design §12): one Worker, two DO classes.
+//! The engram cloud plane: one Worker and an account Durable Object class.
 //!
-//! STANDALONE Worker project (§12.1 deployment posture): shares only
+//! Standalone Worker project: shares only
 //! the cortexkit-account identity contract (JWKS) with the rest of the
 //! fleet; independent of fed's rendezvous Worker. Zero-knowledge is
 //! structural here: this code stores ciphertext blobs, verifies
@@ -11,7 +11,7 @@
 //! there is no decryption code in the wasm binary at all (engram-core
 //! builds without the `client` feature).
 //!
-//! Route surface (v2):
+//! Route surface:
 //!   GET  /health                    — liveness (no auth)
 //!   PUT  /o/:object_id              — object upload (device token + receipt)
 //!   GET  /o/:object_id              — object read (JWT)
@@ -22,9 +22,8 @@
 //!   DELETE /a/:account_id/purge     — device-authorized, after a signed purge act
 //!   PUT/GET /wrapper/:locator      — recovery-wrapper storage
 //!
-//! The ACCOUNT DO embeds the same `engram_core::cloud::account` model
-//! the suite-4 schedules exhaustively verified, wrapped with durable
-//! storage. Session DOs own lease, token and settlement-outbox rows.
+//! The account DO stores publication sets and session containers together,
+//! so reference admission and deletion claims share one transaction boundary.
 
 use worker::*;
 
@@ -36,14 +35,16 @@ mod account_state;
 mod auth;
 mod do_rows;
 mod objects;
-mod session_do;
-mod session_sql_state;
 pub mod v3;
 mod wrapper_routes;
 
+#[cfg(test)]
+#[path = "../tests/it/sqlite.rs"]
+#[allow(dead_code)]
+mod test_sqlite;
+
 pub use account_do::rows_sql::metering;
 pub use account_do::EngramAccountDo;
-pub use session_do::EngramSessionDo;
 
 const CLOUD_PLANE_VERSION_BINDING: &str = "ENGRAM_CLOUD_PLANE_VERSION";
 
@@ -113,9 +114,6 @@ pub(crate) const MAX_PUT_BYTES: u64 = 16 * 1024 * 1024 + 64;
 /// Maximum upload duration. A claim receipt must remain valid for this full
 /// interval so it cannot expire while the edge is writing an object.
 pub(crate) const MAX_EDGE_UPLOAD_MS: u64 = 180_000;
-pub(crate) const CLAIM_RECEIPT_HEADER: &str = "x-engram-claim-receipt";
-pub(crate) const CLAIM_BATCH_HEADER: &str = "x-engram-claim-batch";
-pub(crate) const CLAIM_DOMAIN_HEADER: &str = "x-engram-claim-domain";
 
 /// JavaScript SQL bindings represent integers as doubles, so larger values
 /// cannot be persisted without changing their meaning.
@@ -185,50 +183,6 @@ pub(crate) fn receipt_key(env: &Env) -> Result<[u8; 32]> {
     })
 }
 
-/// The session object's settlement delivery to the account object.
-///
-/// Only the session Durable Object may call this route, and the account
-/// object checks that in two independent ways:
-/// - the path `/account/<id>/session-settle` is never produced by the edge.
-///   `classify_edge_route` forwards only `/a/<id>/<route>` for a fixed list
-///   of routes, so no outside request reaches it; the session object calls
-///   the account object's stub directly.
-/// - the body carries a MAC under a key derived from the deployment's
-///   `RECEIPT_KEY` secret, bound to the account id, so even a request that
-///   did reach the route cannot be forged without that secret.
-pub(crate) const SESSION_SETTLE_MAC_HEADER: &str = "x-engram-session-settle-mac";
-pub(crate) const SESSION_USAGE_HEADER: &str = "x-engram-session-usage";
-
-pub(crate) fn session_settle_url(account: &str) -> String {
-    format!("https://do/account/{account}/session-settle")
-}
-
-fn session_settle_mac_bytes(receipt_key: &[u8; 32], account: &str, body: &[u8]) -> blake3::Hash {
-    let key = blake3::derive_key("engram/v2/session-settle-mac", receipt_key);
-    let mut hasher = blake3::Hasher::new_keyed(&key);
-    hasher.update(&(account.len() as u64).to_be_bytes());
-    hasher.update(account.as_bytes());
-    hasher.update(body);
-    hasher.finalize()
-}
-
-pub(crate) fn session_settle_mac(receipt_key: &[u8; 32], account: &str, body: &[u8]) -> String {
-    session_settle_mac_bytes(receipt_key, account, body)
-        .to_hex()
-        .to_string()
-}
-
-/// Constant-time check of a settlement delivery's MAC.
-pub(crate) fn session_settle_mac_valid(
-    receipt_key: &[u8; 32],
-    account: &str,
-    body: &[u8],
-    presented: &str,
-) -> bool {
-    blake3::Hash::from_hex(presented)
-        .is_ok_and(|presented| presented == session_settle_mac_bytes(receipt_key, account, body))
-}
-
 /// Signed operations must fit within the same 16 MiB-plus-64-byte request
 /// limit as the largest object PUT. Migration payloads reserve 266 bytes of
 /// that limit for signed-request framing. The value lives in engram-core so
@@ -266,7 +220,6 @@ pub(crate) const FORWARDED_AUTHZ_HEADERS: &[&str] = &[
     auth::ATTESTATION_HEADER,
     TEST_CLOCK_HEADER,
     v3::routes::OPERATION_HEADER,
-    v3::routes::PROTOCOL_HEADER,
     "content-type",
 ];
 
@@ -360,14 +313,7 @@ fn account_route_content_length_limit(route: &str) -> Option<u64> {
     }
     matches!(
         route,
-        "publish"
-            | "lifecycle"
-            | "roster"
-            | "recovery"
-            | "restore"
-            | "session"
-            | "reclamation"
-            | "purge"
+        "publish" | "lifecycle" | "roster" | "recovery" | "restore" | "session" | "purge"
     )
     .then_some(MAX_SIGNED_OP_BYTES)
 }
@@ -377,8 +323,7 @@ mod guard_tests {
     use super::{
         account_do_url, account_route_content_length_limit, account_route_credential_denial,
         classify_edge_route, content_length_exceeds, is_unauthenticated_sync_route,
-        receipt_key_from_hex, session_settle_mac, session_settle_mac_valid, EdgeRoute,
-        MAX_PUT_BYTES, MAX_SIGNED_OP_BYTES,
+        receipt_key_from_hex, EdgeRoute, MAX_PUT_BYTES, MAX_SIGNED_OP_BYTES,
     };
     use crate::auth::CredentialProfile;
     use worker::Method;
@@ -920,12 +865,6 @@ mod guard_tests {
             Some("device_token_required"),
             "restore pins are device-scoped",
         ),
-        (
-            CredentialProfile::AccountJwt,
-            "reclamation",
-            Some("device_token_required"),
-            "reclamation deletes R2 objects",
-        ),
     ];
 
     #[test]
@@ -1075,18 +1014,6 @@ mod guard_tests {
     }
 
     #[test]
-    fn a_settlement_mac_binds_the_account_and_the_body() {
-        let key = [7u8; 32];
-        let body = br#"{"seq":1}"#;
-        let mac = session_settle_mac(&key, "aa", body);
-        assert!(session_settle_mac_valid(&key, "aa", body, &mac));
-        assert!(!session_settle_mac_valid(&key, "ab", body, &mac));
-        assert!(!session_settle_mac_valid(&key, "aa", br#"{"seq":2}"#, &mac));
-        assert!(!session_settle_mac_valid(&[8u8; 32], "aa", body, &mac));
-        assert!(!session_settle_mac_valid(&key, "aa", body, ""));
-    }
-
-    #[test]
     fn device_auth_is_a_dedicated_bearerless_route() {
         let account = "0123456789abcdef0123456789abcdef";
         assert_eq!(
@@ -1211,8 +1138,7 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
         (
             Method::Post,
             ["a", account_id, route @ ("lifecycle" | "roster" | "recovery" | "publish" | "restore" | "session"
-            | "sync" | "reclamation" | "test-retain-row" | "test-usage"
-            | "test-stream-row" | "test-session-state")],
+            | "sync" | "test-retain-row" | "test-usage" | "test-stream-row")],
         ) => EdgeRoute::AccountDo {
             account_id,
             route,
@@ -1309,37 +1235,10 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
             }
         },
         EdgeRoute::PutObject(object_id) => {
-            let has_v3 = req
-                .headers()
-                .get(engram_core::cloud::v3::claim::CLAIM_HEADER)?
-                .is_some();
-            let mut has_v2 = false;
-            for header in [
-                CLAIM_RECEIPT_HEADER,
-                CLAIM_BATCH_HEADER,
-                CLAIM_DOMAIN_HEADER,
-            ] {
-                has_v2 |= req.headers().get(header)?.is_some();
+            if let Some(response) = precheck_content_length(&req, MAX_PUT_BYTES) {
+                return response;
             }
-            match v3::routes::object_put_route(has_v3, has_v2) {
-                Ok(Some(route)) => {
-                    if let Some(response) =
-                        precheck_content_length(&req, v3_route_content_length_limit(route))
-                    {
-                        return response;
-                    }
-                    let claims = match auth::verify_request_jwt(&req, &env).await {
-                        Ok(claims) => claims,
-                        Err(response) => return response,
-                    };
-                    if let Some(code) = v3_route_credential_denial(claims.profile, route) {
-                        return typed_error(403, code);
-                    }
-                    v3::publish::put_object(req, &env, object_id).await
-                }
-                Ok(None) => objects::put_object(req, &env, object_id).await,
-                Err(code) => typed_error(400, code),
-            }
+            v3::publish::put_object(req, &env, object_id).await
         }
         EdgeRoute::GetObject(object_id) => objects::get_object(req, &env, &ctx, object_id).await,
         EdgeRoute::PutWrapper(locator) => wrapper_routes::put_wrapper(req, &env, locator).await,
@@ -1390,8 +1289,8 @@ pub(crate) fn account_route_credential_denial(
         }
         (
             auth::CredentialProfile::AccountJwt,
-            "publish" | "roster" | "restore" | "session" | "reclamation" | "generations" | "purge"
-            | "identity-log" | "record" | "session-index" | "cut",
+            "publish" | "roster" | "restore" | "session" | "generations" | "purge" | "identity-log"
+            | "record" | "session-index" | "cut",
         ) => Some("device_token_required"),
         // Device streams are namespaced by the device token's pseudonym, so an
         // account JWT has no writer to act as.
@@ -1479,40 +1378,6 @@ async fn post_edge_meter(
     if response.status_code() != 200 {
         return Err(Error::RustError(format!(
             "edge meter request returned {}",
-            response.status_code()
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) async fn record_session_meter(
-    env: &Env,
-    account: &str,
-    meter: MeterDelta,
-) -> Result<()> {
-    let body = serde_json::to_vec(&meter)?;
-    let headers = Headers::new();
-    headers.set(
-        SESSION_SETTLE_MAC_HEADER,
-        &session_settle_mac(&receipt_key(env)?, account, &body),
-    )?;
-    let mut init = RequestInit::new();
-    init.with_method(Method::Post)
-        .with_headers(headers)
-        .with_body(Some(body.into()));
-    let request = Request::new_with_init(
-        &format!("https://do/account/{account}/session-meter"),
-        &init,
-    )?;
-    let response = env
-        .durable_object("ENGRAM_ACCOUNT")?
-        .id_from_name(account)?
-        .get_stub()?
-        .fetch_with_request(request)
-        .await?;
-    if response.status_code() != 200 {
-        return Err(Error::RustError(format!(
-            "session meter request returned {}",
             response.status_code()
         )));
     }
@@ -1692,10 +1557,7 @@ async fn forward_to_account_do(
             return typed_error(403, code);
         }
     }
-    let protocol = req.headers().get(v3::routes::PROTOCOL_HEADER)?;
-    if let Some(v3_route) =
-        v3::routes::selected_route(req.method().as_ref(), &req.path(), "", protocol.as_deref())
-    {
+    if let Some(v3_route) = v3::routes::served_route(req.method().as_ref(), &req.path(), "") {
         if let Some(code) = v3_route_credential_denial(claims.profile, v3_route) {
             return typed_error(403, code);
         }
@@ -1762,7 +1624,7 @@ async fn forward_to_account_do(
                 if !json_integers_are_exact(&value) {
                     return typed_error(400, "sql_integer_precision_overflow");
                 }
-                match v3::json_route(route, &value, protocol.as_deref()) {
+                match v3::json_route(route, &value) {
                     v3::RouteProbe::InvalidRequest => return typed_error(400, "invalid_request"),
                     v3::RouteProbe::Matched(v3_route) => {
                         if let Some(code) = v3_route_credential_denial(claims.profile, v3_route) {
@@ -1784,17 +1646,6 @@ async fn forward_to_account_do(
     )?;
     forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
     forward_authz_headers(&req, &mut forwarded, env)?;
-    if route == "session" && test_hooks_enabled(env) {
-        for name in [
-            "x-engram-test-session-crash-before-arm",
-            "x-engram-test-session-crash-before-forward",
-            "x-engram-test-session-head-unavailable",
-        ] {
-            if let Some(value) = req.headers().get(name)? {
-                forwarded.headers_mut()?.set(name, &value)?;
-            }
-        }
-    }
     if let Some(worker) = claims.worker.as_ref() {
         forwarded.headers_mut()?.set(
             V3_RECEIPT_CONTEXT_HEADER,
@@ -1841,7 +1692,6 @@ mod v3_registration_tests {
     #[test]
     fn t_i1_edge_credentials_and_sizes_cover_every_v3_pair() {
         assert!(FORWARDED_AUTHZ_HEADERS.contains(&v3::routes::OPERATION_HEADER));
-        assert!(FORWARDED_AUTHZ_HEADERS.contains(&v3::routes::PROTOCOL_HEADER));
         for route in Route::ALL {
             let (endpoint, _) = route.key();
             if *route == Route::ObjectPut {
@@ -1900,17 +1750,14 @@ mod v3_registration_tests {
                 serde_json::json!({"operation":operation})
             };
             assert_eq!(v3::route_in_body(endpoint, &body), Some(*route));
-            if endpoint == "restore" {
-                assert_eq!(v3::json_route(endpoint, &body, None), v3::RouteProbe::NotV3);
-            }
             if *route == Route::CommitPage {
                 assert_eq!(
-                    v3::json_route(endpoint, &body, Some("3")),
+                    v3::json_route(endpoint, &body),
                     v3::RouteProbe::InvalidRequest
                 );
             } else {
                 assert_eq!(
-                    v3::json_route(endpoint, &body, Some("3")),
+                    v3::json_route(endpoint, &body),
                     v3::RouteProbe::Matched(*route)
                 );
             }
@@ -2108,12 +1955,6 @@ pub(crate) fn internal_error_details(
 
 pub(crate) fn internal_error(route: &str, error: &dyn std::fmt::Display) -> Result<Response> {
     Ok(Response::from_json(&internal_error_details(route, error)?)?.with_status(500))
-}
-
-pub(crate) fn internal_unavailable(route: &str, error: &dyn std::fmt::Display) -> Result<Response> {
-    let mut details = internal_error_details(route, error)?;
-    details["code"] = "unavailable".into();
-    Ok(Response::from_json(&details)?.with_status(503))
 }
 
 #[cfg(test)]

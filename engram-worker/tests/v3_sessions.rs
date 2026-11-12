@@ -1097,7 +1097,7 @@ fn d2_edge_rejects_removed_cut_keys_like_unknown_v3_operation() {
     let f = Fixture::new();
     let unknown = f.send(json!({"operation":"v3.unknown_operation"}));
     assert!(!(200..300).contains(&unknown.status));
-    let expected = (unknown.status, unknown.json().unwrap());
+    let expected = (unknown.status, unknown.body);
     for operation in [
         "v3.cut.seal",
         "v3.cut.accept",
@@ -1105,11 +1105,7 @@ fn d2_edge_rejects_removed_cut_keys_like_unknown_v3_operation() {
         "v3.cut.release",
     ] {
         let response = f.send(json!({"operation":operation}));
-        assert_eq!(
-            (response.status, response.json().unwrap()),
-            expected,
-            "{operation}"
-        );
+        assert_eq!((response.status, response.body), expected, "{operation}");
     }
 }
 

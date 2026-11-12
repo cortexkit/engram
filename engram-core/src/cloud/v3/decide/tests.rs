@@ -1,6 +1,45 @@
 use super::*;
 use crate::{cloud::v3::session::Hex, envelope::ObjectType};
 
+#[test]
+fn reserve_zero_quota_uses_the_ten_gib_default() {
+    let mut s = store();
+    s.registers.quota_bytes = 0;
+    let reservation = Reservation {
+        pub_id: id(90),
+        device: id(1),
+        expires_at: 10,
+        unspent: 10 * 1024 * 1024 * 1024,
+        sources: vec![],
+        state: ReservationState::Open,
+    };
+    let mut above = reservation.clone();
+    above.unspent += 1;
+    assert_eq!(
+        reserve(&s, above, 1),
+        Err(Refusal::PublishStorageCeilingExceeded)
+    );
+    let effects = reserve(&s, reservation, 1).unwrap();
+    s.apply(&effects).unwrap();
+    assert_eq!(s.registers.used_bytes, 10 * 1024 * 1024 * 1024);
+    assert_eq!(
+        s.registers.quota_bytes, 0,
+        "the stored sentinel stays unchanged"
+    );
+    let next = Reservation {
+        pub_id: id(91),
+        device: id(1),
+        expires_at: 10,
+        unspent: 1,
+        sources: vec![],
+        state: ReservationState::Open,
+    };
+    assert_eq!(
+        reserve(&s, next, 1),
+        Err(Refusal::PublishStorageCeilingExceeded)
+    );
+}
+
 pub(super) fn id(n: u8) -> Id {
     [n; 16]
 }

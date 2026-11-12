@@ -731,7 +731,16 @@ pub fn record_counts<B: SqlBackend>(rows: &SqlRows<B>, delta: MeterDelta, now: u
         let hour = metering::hour_start(now as i64).max(meta.open_floor);
         arm_drain(rows, (hour + HOUR_MS) as u64 + DRAIN_SLACK_MS)?;
         upsert_open_hour(rows, &meta, delta, now)
-    })
+    })?;
+    #[cfg(feature = "test-hooks")]
+    rows.counting()
+        .counters()
+        .usage
+        .prepaid_uploads
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .add_assign(delta);
+    Ok(())
 }
 
 fn upsert_open_hour<B: SqlBackend>(

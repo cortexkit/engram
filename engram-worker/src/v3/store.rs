@@ -1237,6 +1237,16 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         self.exec(&format!("DELETE FROM {table} WHERE {predicate}"), params)
     }
     fn apply_row(&self, effect: &Effect) -> Result<()> {
+        if let Effect::Registers(registers) = effect {
+            // Fold the previous gauge before changing it, inside the register
+            // transaction, so each completed storage hour has the right bytes.
+            crate::rows_sql::usage_rows::observe_gauge(
+                self.rows,
+                registers.used_bytes,
+                crate::rows_sql::AccountRows::request_time(self.rows),
+            )
+            .map_err(storage_error)?;
+        }
         match effect {
             Effect::Registers(r)=>self.exec("INSERT INTO v2_registers(id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days,stream_bytes,wrapper_bytes,event_seq,watermark,halted,unspent_allotment,claimed_bytes,claimed_objects,pending_claim_bytes,pending_claim_objects,abandoned_kept_bytes,abandoned_kept_objects,deleting_bytes,deleting_objects,uploaded_bytes,open_claim_count,in_flight_deletion_count) VALUES(1,?,?,0,0,0,0,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET used_bytes=excluded.used_bytes,quota_bytes=excluded.quota_bytes,stream_bytes=excluded.stream_bytes,wrapper_bytes=excluded.wrapper_bytes,event_seq=excluded.event_seq,watermark=excluded.watermark,halted=excluded.halted,unspent_allotment=excluded.unspent_allotment,claimed_bytes=excluded.claimed_bytes,claimed_objects=excluded.claimed_objects,pending_claim_bytes=excluded.pending_claim_bytes,pending_claim_objects=excluded.pending_claim_objects,abandoned_kept_bytes=excluded.abandoned_kept_bytes,abandoned_kept_objects=excluded.abandoned_kept_objects,deleting_bytes=excluded.deleting_bytes,deleting_objects=excluded.deleting_objects,uploaded_bytes=excluded.uploaded_bytes,open_claim_count=excluded.open_claim_count,in_flight_deletion_count=excluded.in_flight_deletion_count",&[number(r.used_bytes)?,number(r.quota_bytes)?,number(r.stream_bytes)?,number(r.wrapper_bytes)?,number(r.event_seq)?,number(r.watermark)?,SqlParam::Integer(i64::from(r.halted)),number(r.unspent_allotment)?,number(r.claimed_bytes)?,number(r.claimed_objects)?,number(r.pending_claim_bytes)?,number(r.pending_claim_objects)?,number(r.abandoned_kept_bytes)?,number(r.abandoned_kept_objects)?,number(r.deleting_bytes)?,number(r.deleting_objects)?,number(r.uploaded_bytes)?,number(r.pending_claim_objects)?,number(r.deleting_objects)?]),
             Effect::Reservation(r)=>{
@@ -1487,7 +1497,7 @@ mod snapshot_tests {
 
     #[test]
     fn deletion_and_uncharged_snapshot_matches_memstore() {
-        let (backend, _) = crate::session_sql_state::sql_fact_row_tests::sql_rows();
+        let backend = Arc::new(crate::test_sqlite::Sqlite::new());
         let rows = SqlRows::new(CountingSql::new(
             backend,
             RequestCounters::new(Arc::new(InstanceGauge::new("snapshot-parity".into()))),
@@ -1612,7 +1622,7 @@ mod snapshot_tests {
 
     #[test]
     fn claim_batch_snapshot_matches_memstore_and_refreshes() {
-        let (backend, _) = crate::session_sql_state::sql_fact_row_tests::sql_rows();
+        let backend = Arc::new(crate::test_sqlite::Sqlite::new());
         let rows = SqlRows::new(CountingSql::new(
             backend,
             RequestCounters::new(Arc::new(InstanceGauge::new("batch-snapshot-parity".into()))),
@@ -1685,7 +1695,7 @@ mod snapshot_tests {
 
     #[test]
     fn uncharged_membership_uses_bounded_keyed_pages() {
-        let (backend, _) = crate::session_sql_state::sql_fact_row_tests::sql_rows();
+        let backend = Arc::new(crate::test_sqlite::Sqlite::new());
         let rows = SqlRows::new(CountingSql::new(
             backend,
             RequestCounters::new(Arc::new(InstanceGauge::new("uncharged-pages".into()))),

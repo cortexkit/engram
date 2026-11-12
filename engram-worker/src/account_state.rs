@@ -1,6 +1,6 @@
 //! Hourly storage snapshots, sent independently of the billable usage ledger.
 
-use engram_core::cloud::rows::{effective_quota, AccountRows, ObjectState, R};
+use engram_core::cloud::rows::{effective_quota, AccountRows, RowsError, R};
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -39,27 +39,26 @@ pub(crate) const HOUR_MS: u64 = 3_600_000;
 /// Includes a possible first-use index build. Late snapshots are dropped, not cached.
 pub(crate) const READ_BUDGET_MS: u64 = 1_000;
 
-pub(crate) fn build<S: AccountRows>(rows: &S, account: String, at_ms: u64) -> R<AccountState> {
+pub(crate) fn build<S: AccountRows>(
+    rows: &S,
+    live: &engram_core::cloud::v3::store::Registers,
+    account: String,
+    at_ms: u64,
+) -> R<AccountState> {
     let registers = rows.registers()?;
-    let objects = if registers.v3_ready {
-        ObjectCounts {
-            live: registers
-                .claimed_objects
-                .checked_sub(registers.pending_claim_objects)
-                .and_then(|n| n.checked_sub(registers.abandoned_kept_objects))
-                .and_then(|n| n.checked_sub(registers.deleting_objects))
-                .ok_or_else(|| {
-                    crate::rows_sql::RowsError::Storage("invalid live object registers".into())
-                })?,
-            delete_pending: registers.deleting_objects,
-            claimed: registers.pending_claim_objects,
-        }
-    } else {
-        ObjectCounts {
-            live: rows.object_state_count(ObjectState::Live)?,
-            delete_pending: rows.object_state_count(ObjectState::DeletePending)?,
-            claimed: rows.object_state_count(ObjectState::Claimed)?,
-        }
+    if !registers.v3_ready {
+        return Err(RowsError::Conflict("backup_wipe_required".into()));
+    }
+    // Use the same checked derivations as /state and live-storage metering;
+    // corrupt registers must not look like an empty account to the dashboard.
+    live.live_bytes()
+        .map_err(|e| RowsError::Storage(e.code().into()))?;
+    let objects = ObjectCounts {
+        live: live
+            .live_objects()
+            .map_err(|e| RowsError::Storage(e.code().into()))?,
+        delete_pending: registers.deleting_objects,
+        claimed: registers.pending_claim_objects,
     };
     let newest_generation = rows.newest_published_generation()?.map(|head| Generation {
         number: head.number,
@@ -165,7 +164,16 @@ mod tests {
             ..Default::default()
         })])
         .unwrap();
-        let record = serde_json::to_value(build(&rows, "account".into(), 1).unwrap()).unwrap();
+        let counters = engram_core::cloud::v3::store::Registers {
+            used_bytes: 900,
+            claimed_objects: 12,
+            pending_claim_objects: 3,
+            abandoned_kept_objects: 2,
+            deleting_objects: 1,
+            ..Default::default()
+        };
+        let record =
+            serde_json::to_value(build(&rows, &counters, "account".into(), 1).unwrap()).unwrap();
         assert_eq!(record["used_bytes"], 900);
         assert_eq!(
             record["objects"],

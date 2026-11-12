@@ -19,7 +19,7 @@
 use super::*;
 use crate::typed_error;
 use engram_core::control::{ChainError, LifecycleAct, RecordBody, RosterState};
-use rows_sql::{AccountRows, Effect, ObjectState, RowsError};
+use rows_sql::{AccountRows, Effect, RowsError};
 use serde::Deserialize;
 use worker::{Method, Request, Response, Result};
 
@@ -38,36 +38,6 @@ enum LifecycleRequest {
     /// A device-signed lifecycle record (control-record wire form). Nothing
     /// else in the request is read: the effect comes from the record.
     SignedAct { record: Vec<u8> },
-}
-
-/// Keep legacy retention/claim fixtures on the old object ledger rather than
-/// marking them ready for generation sets. The deploy build never reads this
-/// flag; test builds also require the `TEST_ROW_COUNTERS` runtime binding.
-#[cfg(feature = "test-hooks")]
-fn old_plan_genesis_requested(body: &serde_json::Value, hooks_enabled: bool) -> bool {
-    hooks_enabled
-        && body["operation"] == "genesis_create"
-        && body["test_old_plan"].as_bool() == Some(true)
-}
-
-#[cfg(all(test, feature = "test-hooks"))]
-#[test]
-fn old_plan_genesis_requires_an_explicit_flag_and_runtime_test_gate() {
-    let body = serde_json::json!({"operation":"genesis_create", "test_old_plan":true});
-    assert!(old_plan_genesis_requested(&body, true));
-    assert!(!old_plan_genesis_requested(&body, false));
-    assert!(!old_plan_genesis_requested(
-        &serde_json::json!({"operation":"genesis_create"}),
-        true
-    ));
-    assert!(!old_plan_genesis_requested(
-        &serde_json::json!({"operation":"genesis_create", "test_old_plan":"true"}),
-        true
-    ));
-    assert!(!old_plan_genesis_requested(
-        &serde_json::json!({"operation":"quota_set", "test_old_plan":true}),
-        true
-    ));
 }
 
 /// Operations that used to run on the account JWT alone and now need a signed
@@ -132,11 +102,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     {
         return Some(typed_error(403, RECORD_REQUIRED));
     }
-    #[cfg(feature = "test-hooks")]
-    let initialize_v3 =
-        !old_plan_genesis_requested(&body, crate::test_hooks_enabled(&account_do.env));
-    #[cfg(not(feature = "test-hooks"))]
-    let initialize_v3 = true;
     let request = match serde_json::from_value::<LifecycleRequest>(body) {
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_lifecycle_request")),
@@ -204,7 +169,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Err(error) => return Some(refusal(error)),
     };
     let applied = match bindings {
-        Some(bindings) => apply_genesis(rows, account_do, effects, bindings, initialize_v3).await,
+        Some(bindings) => apply_genesis(rows, account_do, effects, bindings).await,
         None => apply_effects(rows, account_do, effects).await,
     };
     Some(match applied {
@@ -221,20 +186,17 @@ async fn apply_genesis<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
     effects: Vec<rows_sql::Effect>,
     bindings: Vec<rows_sql::RosterKeyBinding>,
-    initialize_v3: bool,
 ) -> std::result::Result<(), RowsError> {
     account_do
         .in_ownership_transaction(rows, move |write_rows| {
             write_rows.apply(&effects)?;
             write_rows.replace_roster_bindings(&bindings)?;
-            if initialize_v3 {
-                crate::v3::store::SqlStore::new(write_rows)
-                    .map_err(|e| RowsError::Storage(e.code().into()))?;
-                write_rows
-                    .counting()
-                    .exec_direct("UPDATE v2_registers SET v3_ready=1 WHERE id=1", &[])
-                    .map_err(RowsError::Storage)?;
-            }
+            crate::v3::store::SqlStore::new(write_rows)
+                .map_err(|e| RowsError::Storage(e.code().into()))?;
+            write_rows
+                .counting()
+                .exec_direct("UPDATE v2_registers SET v3_ready=1 WHERE id=1", &[])
+                .map_err(RowsError::Storage)?;
             Ok(())
         })
         .await
@@ -456,27 +418,9 @@ fn act_effects(
         LifecycleAct::RetentionPolicySet { .. } | LifecycleAct::ReleaseEntryFloors { .. } => {
             crate::v3::retention::lifecycle(rows, act)
         }
-        LifecycleAct::ReclaimUnknown { objects } => {
-            // All or nothing: one ineligible object refuses the whole batch.
-            let mut effects = Vec::with_capacity(objects.len() * 2);
-            for object_id in objects {
-                let object = rows
-                    .object(object_id)?
-                    .ok_or_else(|| RowsError::NotFound("object_not_found".into()))?;
-                if object.state != ObjectState::ProtectedUnknown || object.refcount != 0 {
-                    return refuse("object_not_unknown_candidate");
-                }
-                effects.push(Effect::UpdateObjectState {
-                    id: *object_id,
-                    state: ObjectState::DeletePending,
-                });
-                effects.push(Effect::UpdateObjectUnreferencedSince {
-                    id: *object_id,
-                    at: Some(rows.request_time()),
-                });
-            }
-            Ok(effects)
-        }
+        LifecycleAct::ReclaimUnknown { .. } => Err(RowsError::InvalidInput(
+            "lifecycle_act_not_supported".into(),
+        )),
         LifecycleAct::Reseed { account_generation } => {
             // The generation must advance by exactly one. Worker-token mint,
             // token verification and the module's sync all narrow it to u32
@@ -549,7 +493,7 @@ fn act_effects(
 
 #[cfg(test)]
 mod tests {
-    use super::rows_sql::{AccountRows, Effect, MemRows, ObjectRow, ObjectState, RowsError};
+    use super::rows_sql::{AccountRows, Effect, MemRows, RowsError};
     use super::{genesis_bindings, lifecycle_effects, signed_act_effects, LifecycleRequest};
     use ed25519_dalek::SigningKey;
     use engram_core::control::{
@@ -1046,10 +990,9 @@ mod tests {
         assert!(!fixture.rows.session_reseed_unacked().unwrap());
     }
 
-    /// Batched acts: every named floor is released and every named unknown
-    /// object is queued; one ineligible object refuses the whole batch.
+    /// A batched floor release applies every named floor.
     #[test]
-    fn batched_floor_release_and_unknown_reclaim() {
+    fn batched_floor_release() {
         let mut fixture = Fixture::new(false);
         let floors = vec![
             EntryFloor {
@@ -1078,54 +1021,6 @@ mod tests {
                     .unwrap()
                     .map(|release| release.rank),
                 Some(4)
-            );
-        }
-
-        let unknown = |id: u8, state| ObjectRow {
-            object_id: [id; 16],
-            object_type: 1,
-            state,
-            wire_len: 4,
-            wire_b3: [3; 32],
-            upload_seq: 0,
-            refcount: 0,
-            unreferenced_since: None,
-            session_provenance: None,
-            claim_expiry: None,
-        };
-        fixture
-            .rows
-            .apply(&[
-                Effect::InsertObject(unknown(2, ObjectState::ProtectedUnknown)),
-                Effect::InsertObject(unknown(3, ObjectState::ProtectedUnknown)),
-                Effect::InsertObject(unknown(4, ObjectState::Live)),
-            ])
-            .unwrap();
-        let mixed = fixture.sign(
-            &fixture.device,
-            LifecycleAct::ReclaimUnknown {
-                objects: vec![[2; 16], [4; 16]],
-            },
-        );
-        assert_eq!(
-            fixture.land(&mixed),
-            Err("object_not_unknown_candidate".into())
-        );
-        assert_eq!(
-            fixture.rows.object(&[2; 16]).unwrap().unwrap().state,
-            ObjectState::ProtectedUnknown
-        );
-        let reclaim = fixture.sign(
-            &fixture.device,
-            LifecycleAct::ReclaimUnknown {
-                objects: vec![[2; 16], [3; 16]],
-            },
-        );
-        fixture.land(&reclaim).unwrap();
-        for id in [2, 3] {
-            assert_eq!(
-                fixture.rows.object(&[id; 16]).unwrap().unwrap().state,
-                ObjectState::DeletePending
             );
         }
     }
@@ -1234,45 +1129,6 @@ mod attestation_tests {
         );
     }
 }
-/// Returns the rows that account creation (the `genesis_create` lifecycle
-/// operation) writes for a one-device account. Tests of other routes use it to
-/// create, purge and re-create the same account id through the production
-/// account-creation code.
-#[cfg(test)]
-pub(super) fn genesis_effects_for_test(
-    rows: &impl AccountRows,
-    account_id: [u8; 16],
-    device: [u8; 16],
-) -> Vec<Effect> {
-    let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
-    let record = engram_core::control::sign_record(
-        [0; 32],
-        0,
-        &key,
-        engram_core::control::RecordBody::Genesis {
-            account_id,
-            keyset_id: [4; 16],
-            device_pseudonym: device,
-            recovery_authority_pubkey: key.verifying_key().to_bytes(),
-            bmk_commitment: [6; 32],
-            wrapper_locator: [1; 32],
-            ts: 1,
-        },
-    );
-    lifecycle_effects(
-        rows,
-        account_id,
-        LifecycleRequest::GenesisCreate {
-            account_generation: 1,
-            quota_bytes: 1_000_000,
-            device,
-            control_head: engram_core::control::record_hash(&record),
-            control_record: engram_core::control::record_to_bytes(&record),
-        },
-    )
-    .unwrap()
-}
-
 #[cfg(test)]
 mod bootstrap_usage_tests {
     use super::*;

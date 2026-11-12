@@ -69,18 +69,9 @@ pub(crate) enum RouteProbe {
     InvalidRequest,
 }
 
-pub(crate) fn json_route(
-    endpoint: &str,
-    body: &serde_json::Value,
-    protocol: Option<&str>,
-) -> RouteProbe {
+pub(crate) fn json_route(endpoint: &str, body: &serde_json::Value) -> RouteProbe {
     match route_in_body(endpoint, body) {
         Some(routes::Route::CommitPage) => RouteProbe::InvalidRequest,
-        Some(routes::Route::PinSet | routes::Route::PinRenew | routes::Route::PinRelease)
-            if protocol != Some("3") =>
-        {
-            RouteProbe::NotV3
-        }
         Some(route) => RouteProbe::Matched(route),
         None => RouteProbe::NotV3,
     }
@@ -90,8 +81,7 @@ pub(crate) async fn request_route(req: &worker::Request) -> Result<RouteProbe> {
     let path = req.path();
     let parts: Vec<_> = path.trim_matches('/').split('/').collect();
     let method = req.method().to_string();
-    let protocol = req.headers().get(routes::PROTOCOL_HEADER)?;
-    if let Some(route) = routes::selected_route(&method, &path, "", protocol.as_deref()) {
+    if let Some(route) = routes::served_route(&method, &path, "") {
         return Ok(RouteProbe::Matched(route));
     }
     let ["a", _, endpoint @ ("publish" | "session" | "restore")] = parts.as_slice() else {
@@ -114,5 +104,5 @@ pub(crate) async fn request_route(req: &worker::Request) -> Result<RouteProbe> {
         Ok(body) => body,
         Err(_) => return Ok(RouteProbe::NotV3),
     };
-    Ok(json_route(endpoint, &body, protocol.as_deref()))
+    Ok(json_route(endpoint, &body))
 }

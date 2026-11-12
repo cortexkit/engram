@@ -4,7 +4,7 @@
 #[allow(dead_code)]
 mod routes;
 
-use routes::{reference_kind, selected_route, ReferenceKind, Route};
+use routes::{reference_kind, served_route, ReferenceKind, Route};
 
 const FIXTURE: &[(&str, &str, ReferenceKind)] = &[
     ("o", "", ReferenceKind::BindingOnly),
@@ -67,24 +67,14 @@ fn t_i1_enum_matches_served_paths_and_reference_kinds() {
         } else {
             "POST"
         };
-        let route = selected_route(method, &path, operation, Some("3"))
-            .expect("fixture route must be served");
+        let route = served_route(method, &path, operation).expect("fixture route must be served");
         assert!(!seen.contains(&route), "duplicate registration: {route:?}");
         seen.push(route);
         assert_eq!(fixture_reference(endpoint, operation).unwrap(), expected);
         assert_eq!(route.key(), (endpoint, operation));
-        assert!(selected_route("DELETE", &path, operation, Some("3")).is_none());
+        assert!(served_route("DELETE", &path, operation).is_none());
     }
     assert!(Route::ALL.iter().all(|route| seen.contains(route)));
-}
-
-#[test]
-fn t_i1_object_put_selects_only_one_claim_family() {
-    use routes::object_put_route;
-    assert_eq!(object_put_route(true, false), Ok(Some(Route::ObjectPut)));
-    assert_eq!(object_put_route(true, true), Err("invalid_request"));
-    assert_eq!(object_put_route(false, true), Ok(None));
-    assert_eq!(object_put_route(false, false), Ok(None));
 }
 
 #[test]
@@ -137,8 +127,7 @@ fn t_i1_no_reconstruction_or_v2_session_routes() {
         ("finalize", Route::IndexFinalize),
     ] {
         let path = format!("/a/01010101010101010101010101010101/session-index/02020202020202020202020202020202/03030303030303030303030303030303/{suffix}");
-        assert_eq!(selected_route("POST", &path, "", Some("3")), Some(expected));
-        assert_eq!(selected_route("POST", &path, "", None), None);
+        assert_eq!(served_route("POST", &path, ""), Some(expected));
     }
 }
 
@@ -186,7 +175,7 @@ fn t_i1_commit_page_has_exactly_one_binary_carrier() {
 }
 
 #[test]
-fn t_i1_shared_paths_require_the_temporary_v3_selector() {
+fn t_i1_shared_paths_are_v3_without_a_protocol_selector() {
     for (method, endpoint, operation, route) in [
         ("GET", "generations", "", Route::Generations),
         ("POST", "restore", "pin_set", Route::PinSet),
@@ -194,20 +183,21 @@ fn t_i1_shared_paths_require_the_temporary_v3_selector() {
         ("POST", "restore", "pin_release", Route::PinRelease),
     ] {
         let path = format!("/a/01010101010101010101010101010101/{endpoint}");
-        assert_eq!(selected_route(method, &path, operation, None), None);
-        assert_eq!(selected_route(method, &path, operation, Some("2")), None);
-        assert_eq!(
-            selected_route(method, &path, operation, Some("3")),
-            Some(route)
-        );
+        assert_eq!(served_route(method, &path, operation), Some(route));
     }
-    assert_eq!(
-        selected_route(
-            "POST",
-            "/a/01010101010101010101010101010101/session",
-            "v3.session_cas",
-            None
-        ),
-        Some(Route::SessionCas)
-    );
+}
+
+#[test]
+fn wrangler_deletes_session_class_without_a_binding() {
+    let config = include_str!("../wrangler.toml");
+    let bindings = config
+        .split("[durable_objects]")
+        .nth(1)
+        .unwrap()
+        .split("[[migrations]]")
+        .next()
+        .unwrap();
+    assert!(!bindings.contains("ENGRAM_SESSION"));
+    assert!(!bindings.contains("EngramSessionDo"));
+    assert!(config.contains("deleted_classes = [\"EngramSessionDo\"]"));
 }

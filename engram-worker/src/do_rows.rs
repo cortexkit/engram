@@ -173,18 +173,13 @@ pub(crate) fn capture_logs<T>(work: impl FnOnce() -> T) -> (T, Vec<String>) {
 
 pub(crate) fn fetch_route(path: &str) -> &'static str {
     // The account prefix contains an identity; only return known literals.
-    let family = path
-        .split('/')
-        .nth(if path.starts_with("/session/") { 4 } else { 3 });
+    let family = path.split('/').nth(3);
     match family.unwrap_or_default() {
         "session" => "session",
         "session-index" => "session-index",
-        "session-settle" => "session-settle",
-        "rows-op" => "rows-op",
         "state" => "state",
         "publish" => "publish",
         "restore" => "restore",
-        "reclamation" => "reclamation",
         "lifecycle" => "lifecycle",
         "wrapper-bind" => "wrapper-bind",
         "purge" => "purge",
@@ -247,11 +242,6 @@ impl Storage {
     pub(crate) async fn delete_alarm(&self) -> worker::Result<()> {
         kv();
         self.0.delete_alarm().await
-    }
-
-    pub(crate) async fn delete_all(&self) -> worker::Result<()> {
-        kv();
-        self.0.delete_all().await
     }
 
     pub(crate) async fn transaction<F, Fut>(&self, work: F) -> worker::Result<()>
@@ -486,7 +476,7 @@ mod tests {
         assert_eq!(fetch_route("/a/private-account/private-token"), "other");
         assert_eq!(
             fetch_route("/session/private-account/private-session/purge"),
-            "purge"
+            "other"
         );
     }
 
