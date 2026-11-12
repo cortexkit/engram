@@ -280,8 +280,7 @@ pub fn heads<S: AccountRows>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloud::reclamation::{assert_quota_invariant, quota_observation};
-    use crate::cloud::rows::{AgentRecordRow, IdSet, MemRows, Registers, RosterState};
+    use crate::cloud::rows::{AgentRecordRow, MemRows, Registers, RosterState};
     use crate::device_stream::{
         seal_stream, CommonHeader, KeyId, StreamFence, StreamHead, StreamHeader, StreamStableKeys,
     };
@@ -374,6 +373,16 @@ mod tests {
         rows.apply(&decision.effects).unwrap();
     }
 
+    fn assert_stream_quota(rows: &MemRows) {
+        let wire_bytes: u64 = rows
+            .stream_entries
+            .values()
+            .map(|row| row.wire.len() as u64)
+            .sum();
+        assert_eq!(rows.reg.stream_bytes, wire_bytes);
+        assert_eq!(rows.reg.used_bytes, wire_bytes);
+    }
+
     fn refused<T: std::fmt::Debug>(decision: StreamDecision<T>, expected: StreamRefusal) {
         assert_eq!(decision.result.unwrap_err(), expected);
         assert!(
@@ -418,9 +427,8 @@ mod tests {
                 StreamEnvelope::decode(wire).unwrap().header.entry_digest
             );
         }
-        assert_quota_invariant(&rows, &IdSet::new(vec![]).unwrap()).unwrap();
-        let observation = quota_observation(&rows, &IdSet::new(vec![]).unwrap()).unwrap();
-        assert_eq!(observation.invariant_bytes, bytes);
+        assert_stream_quota(&rows);
+        assert_eq!(rows.reg.stream_bytes, bytes);
     }
 
     #[test]
@@ -488,7 +496,7 @@ mod tests {
         let decision = decide(&rows, &req);
         assert_eq!(decision.result.unwrap().seq_end, 1);
         assert!(decision.effects.is_empty());
-        assert_quota_invariant(&rows, &IdSet::new(vec![]).unwrap()).unwrap();
+        assert_stream_quota(&rows);
     }
 
     #[test]
@@ -903,6 +911,6 @@ mod tests {
         rows.apply(&decision.effects).unwrap();
         assert!(rows.apply(&decision.effects).is_err());
         assert_eq!(rows.stream_entries.len(), 1);
-        assert_quota_invariant(&rows, &IdSet::new(vec![]).unwrap()).unwrap();
+        assert_stream_quota(&rows);
     }
 }

@@ -142,38 +142,6 @@ fn test_response_fields_absent_without_binding() {
 }
 
 #[test]
-fn test_with_binding_absent_retain_route_returns_404_and_retained_count_unchanged() {
-    let binding_active = false;
-    let gauge = Arc::new(InstanceGauge::new("test-nonce-404".to_string()));
-    let counters = RequestCounters::new(gauge);
-    let mut retained_rows: Vec<Tracked<Vec<u8>>> = Vec::new();
-
-    let path = "/test-retain-row";
-    let is_query_retain = false;
-
-    // Handler logic as gated in account_do.rs:
-    let (status_code, handled) =
-        if binding_active && (path.ends_with("/test-retain-row") || is_query_retain) {
-            let token = counters.create_token();
-            retained_rows.push(Tracked::new(vec![0xAA], token));
-            (200, true)
-        } else {
-            // No enabled v2 route handles this request, so the unmatched-route response is 404.
-            (404, false)
-        };
-
-    assert_eq!(status_code, 404);
-    assert!(!handled);
-    assert_eq!(
-        retained_rows.len(),
-        0,
-        "retained_count must never increment when binding is absent"
-    );
-}
-
-// --- 4. Four Unit Tests Pinning Counter Definitions ---
-
-#[test]
 fn test_peak_materialised_two_collections_simultaneous_reports_2k() {
     let k: usize = 12;
     let gauge = Arc::new(InstanceGauge::new("nonce-simultaneous".to_string()));
@@ -294,30 +262,6 @@ fn missing_row_read_increment_fails() {
 }
 
 #[test]
-fn state_counts_use_the_v2_spelling_and_explicit_migration_zero() {
-    use engram_core::cloud::rows::{AccountRows, Effect, MemRows, ObjectRow, ObjectState};
-
-    let mut rows = MemRows::new();
-    rows.apply(&[Effect::InsertObject(ObjectRow {
-        object_id: [1; 16],
-        object_type: engram_core::envelope::ObjectType::Chunk as u8,
-        state: ObjectState::DeletePending,
-        wire_len: 1,
-        wire_b3: [2; 32],
-        upload_seq: 0,
-        refcount: 0,
-        unreferenced_since: Some(1),
-        session_provenance: None,
-        claim_expiry: None,
-    })])
-    .unwrap();
-    let counts = rows.read_state_counts().unwrap().unwrap();
-    assert_eq!(counts["pending_deletion"], 1);
-    assert_eq!(counts["migration_pending_count"], 0);
-    assert!(counts.get("pendingDeletion").is_none());
-}
-
-#[test]
 fn lazy_cursor_billing_counts_rows_after_materialization() {
     let read = std::cell::Cell::new(0);
     let (rows, billed) = consume_metered_cursor(
@@ -380,81 +324,6 @@ fn unsafe_sql_integer_is_rejected_before_register_write() {
 }
 
 #[test]
-fn pending_bindings_and_support_are_chunked_not_per_id() {
-    let backend = Arc::new(super::sqlite::Sqlite::new());
-    let rows = SqlRows::new(CountingSql::new(
-        backend,
-        RequestCounters::new(Arc::new(InstanceGauge::new("chunked".into()))),
-    ));
-    rows.prepare_publish_schema().unwrap();
-    let ids = IdSet::new(
-        (0..256)
-            .map(|n| {
-                let mut id = [0; 16];
-                id[..4].copy_from_slice(&(n as u32).to_be_bytes());
-                id
-            })
-            .collect(),
-    )
-    .unwrap();
-    let count = &rows.counting().counters().phases.sql_statements;
-    let before = count.load(Ordering::SeqCst);
-    assert_eq!(rows.pending_bindings(&ids).unwrap().len(), 256);
-    assert_eq!(count.load(Ordering::SeqCst) - before, 3);
-    let before = count.load(Ordering::SeqCst);
-    assert!(rows.support(&[0; 16], 1, &ids).unwrap().is_empty());
-    assert_eq!(count.load(Ordering::SeqCst) - before, 3);
-}
-
-#[test]
-fn ambiguous_publication_task_clear_is_refused_without_deleting_either_task() {
-    let backend = Arc::new(super::sqlite::Sqlite::new());
-    let mut rows = SqlRows::new(CountingSql::new(
-        backend,
-        RequestCounters::new(Arc::new(InstanceGauge::new("task-clear".into()))),
-    ));
-    for id in [[1; 16], [2; 16]] {
-        rows.apply(&[Effect::SetTask(TaskRow {
-            kind: TaskKind::PublicationMaterialize,
-            cursor: Some(object_cursor(&id)),
-            deadline: 1,
-        })])
-        .unwrap();
-    }
-    let result = rows.apply(&[
-        Effect::ClearPublicationReplay([1; 16]),
-        Effect::ClearPublicationReplay([2; 16]),
-        Effect::ClearTask(TaskKind::PublicationMaterialize),
-    ]);
-    assert_eq!(
-        result,
-        Err(RowsError::InvalidInput(
-            "publication_task_clear_ambiguous".into()
-        ))
-    );
-    assert_eq!(
-        rows.counting()
-            .query_typed::<serde_json::Value>("SELECT task_key FROM v2_tasks WHERE kind=12", &[])
-            .unwrap()
-            .len(),
-        2
-    );
-}
-
-#[test]
-fn quarantine_without_timestamp_is_storage_corruption() {
-    let rows = SqlRows::new(CountingSql::new(
-        Arc::new(super::sqlite::Sqlite::new()),
-        RequestCounters::new(Arc::new(InstanceGauge::new("quarantine".into()))),
-    ));
-    rows.prepare_publish_schema().unwrap();
-    rows.counting().exec_direct("INSERT INTO v2_generation_entries(device,rank,entry_pseudonym,disposition,object_count,entry_state) VALUES(?,1,?,0,0,1)",&[SqlParam::Blob(vec![1;16]),SqlParam::Blob(vec![2;16])]).unwrap();
-    assert!(
-        matches!(rows.generation_entry(&[1;16],1,&[2;16]),Err(RowsError::Storage(code)) if code == "quarantine_timestamp_missing")
-    );
-}
-
-#[test]
 fn session_executor_records_physical_materialization_peak() {
     let counting = CountingSql::new(
         Arc::new(super::sqlite::Sqlite::new()),
@@ -487,34 +356,40 @@ fn oversized_receipt_deadline_cannot_wrap_to_a_negative_timestamp() {
 }
 
 #[test]
-fn unchanged_task_cell_is_not_rewritten_and_last_batch_replacement_wins() {
+fn state_counts_use_v3_registers_without_legacy_backup_tables() {
     let mut rows = SqlRows::new(CountingSql::new(
         Arc::new(super::sqlite::Sqlite::new()),
-        RequestCounters::new(Arc::new(InstanceGauge::new("task-idempotence".into()))),
+        RequestCounters::new(Arc::new(InstanceGauge::new("v3-counts".into()))),
     ));
-    let task = TaskRow {
-        kind: TaskKind::Demotion,
-        cursor: None,
-        deadline: 1,
-    };
-    rows.apply(&[Effect::SetTask(task.clone())]).unwrap();
-    let before = rows.counting().counters().snapshot().rows_written;
-    rows.apply(&[Effect::SetTask(task.clone())]).unwrap();
-    assert_eq!(
-        rows.counting().counters().snapshot().rows_written,
-        before,
-        "an unchanged task must not rewrite its indexes"
-    );
-    rows.apply(&[
-        Effect::SetTask(TaskRow {
-            deadline: 2,
-            ..task.clone()
-        }),
-        Effect::SetTask(TaskRow {
-            deadline: 3,
-            ..task
-        }),
-    ])
+    rows.prepare_publish_schema().unwrap();
+    rows.apply(&[Effect::UpdateRegisters(Registers {
+        used_bytes: 100,
+        stream_bytes: 5,
+        wrapper_bytes: 5,
+        quota_bytes: 1000,
+        ..Default::default()
+    })])
     .unwrap();
-    assert_eq!(rows.task(TaskKind::Demotion).unwrap().unwrap().deadline, 3);
+    rows.counting().exec_direct("UPDATE v2_registers SET v3_ready=1,unspent_allotment=10,claimed_bytes=80,claimed_objects=10,pending_claim_bytes=20,pending_claim_objects=2,abandoned_kept_bytes=10,abandoned_kept_objects=1,deleting_bytes=10,deleting_objects=1", &[]).unwrap();
+    let counts = rows.read_state_counts().unwrap().unwrap();
+    assert_eq!(counts["pending_deletion"], 1);
+    assert_eq!(
+        counts["object_states"]["Live"],
+        serde_json::json!({"objects":6,"bytes":40})
+    );
+    assert_eq!(
+        counts["object_states"]["Claimed"],
+        serde_json::json!({"objects":2,"bytes":20})
+    );
+    assert_eq!(
+        counts["object_states"]["DeletePending"],
+        serde_json::json!({"objects":1,"bytes":10})
+    );
+    assert_eq!(
+        counts["refunded_uploads"],
+        serde_json::json!({"objects":0,"bytes":0})
+    );
+    assert_eq!(counts["migration_pending_count"], 0);
+    let removed = rows.counting().query_typed::<serde_json::Value>("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('v2_objects','v2_object_totals','v2_pending','v2_reservations','v2_reservation_holds','v2_generations','v2_generation_entries','v2_staged_settlements','v2_publication_pages','v2_session_roots','v2_session_watermarks','v2_session_hold_sets','v2_index_registrations','v2_deletes')", &[]).unwrap();
+    assert!(removed.is_empty(), "removed backup tables were recreated");
 }

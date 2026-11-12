@@ -198,9 +198,9 @@ impl TokenCasRequest {
         Self::decode_fields(&body[1..])
     }
 
-    /// Decode a TokenHeadCas token-CAS body with or without its signer
-    /// acknowledgement trailer: the form the session object keeps in its
-    /// settlement outbox.
+    /// Decode a local token-CAS journal with or without its signer
+    /// acknowledgement trailer. The native writer converts the decoded fields
+    /// into a v3 CAS request rather than sending these journal bytes.
     pub fn decode_with_optional_ack(body: &[u8]) -> Result<Self, SessionError> {
         Self::decode_with_indexes_and_optional_ack(body).map(|(request, _)| request)
     }

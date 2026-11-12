@@ -1051,9 +1051,9 @@ fn genesis_does_not_prepare_unused_receipt_or_session_bookkeeping() {
         "genesis must not prepare receipt/session storage it does not use"
     );
     rows.record_receipt_deadline(T0 + H).unwrap();
-    rows.record_session_object(&[0x19; 16]).unwrap();
     let present = rows.counting().query_typed::<serde_json::Value>("SELECT name FROM sqlite_master WHERE name IN ('v2_receipt_deadline','v2_session_objects')", &[]).unwrap();
-    assert_eq!(present.len(), 2);
+    assert_eq!(present.len(), 1);
+    assert_eq!(present[0]["name"], "v2_receipt_deadline");
 }
 
 #[test]
@@ -1078,18 +1078,24 @@ fn corrupt_usage_counter_is_refused_without_deleting_open_hour() {
     );
 }
 
-fn product_object(marker: u8, state: ObjectState, bytes: u64) -> Effect {
-    Effect::InsertObject(ObjectRow {
-        object_id: [marker; 16],
-        object_type: 0,
-        state,
-        wire_len: bytes,
-        wire_b3: [marker; 32],
-        upload_seq: 1,
-        refcount: 0,
-        unreferenced_since: None,
-        session_provenance: None,
-        claim_expiry: None,
+fn product_transition(
+    rows: &SqlRows<Sqlite>,
+    live: u64,
+    pending: u64,
+    abandoned: u64,
+    deleting: u64,
+    uploaded: u64,
+) -> R<()> {
+    rows.atomic(|| {
+        #[derive(serde::Deserialize)]
+        struct Uploaded { uploaded_bytes: u64 }
+        let before = rows.counting().query_typed::<Uploaded>("SELECT uploaded_bytes FROM v2_registers WHERE id=1", &[]).map_err(RowsError::Storage)?.first().map_or(0, |r| r.uploaded_bytes);
+        let mut page = rows.fork();
+        let mut registers = page.registers()?;
+        registers.used_bytes = live + pending + abandoned + deleting;
+        page.apply(&[Effect::UpdateRegisters(registers)])?;
+        rows.counting().exec_direct("UPDATE v2_registers SET v3_ready=1,claimed_bytes=?,pending_claim_bytes=?,abandoned_kept_bytes=?,deleting_bytes=?,uploaded_bytes=? WHERE id=1", &[SqlParam::Integer((live + pending + abandoned + deleting) as i64),SqlParam::Integer(pending as i64),SqlParam::Integer(abandoned as i64),SqlParam::Integer(deleting as i64),SqlParam::Integer(uploaded as i64)]).map_err(RowsError::Storage)?;
+        usage::product::v3_changed(rows, before)
     })
 }
 
@@ -1103,60 +1109,8 @@ fn product_fact(rows: &SqlRows<Sqlite>, resource: &str, hour: u64) -> Option<Str
 #[test]
 fn product_live_integral_activation_boundary_idle_and_mid_hour_change_are_exact() {
     let mut rows = account_rows(T0);
-    // The account already holds 100 Live bytes when product meters activate,
-    // so the integral must start at that level from the activation instant
-    // (read from the maintained Live total), not at zero or from the hour's
-    // start.
-    rows.apply(&[product_object(1, ObjectState::Live, 100)])
-        .unwrap();
-    rows = rows
-        .with_product_meters(true, true)
-        .with_request_time(T0 + H / 4);
-    rows.atomic(|| usage::product::activate(&rows, T0 + H / 4))
-        .unwrap();
-    rows.set_request_time(T0 + H / 2);
-    rows.apply(&[product_object(2, ObjectState::Live, 200)])
-        .unwrap();
-    usage::seal_and_fold(&mut rows, T0 + 2 * H).unwrap();
-    // Quarter hour at 100, half hour at 300, then idle full hour at 300.
-    assert_eq!(
-        product_fact(&rows, "stored_live_byte_hours", T0),
-        Some("175".into())
-    );
-    assert_eq!(
-        product_fact(&rows, "stored_live_byte_hours", T0 + H),
-        Some("300".into())
-    );
-    let starts = usage::product::starts_to_send(&rows).unwrap();
-    assert_eq!(starts.len(), 4);
-    assert!(starts
-        .values()
-        .all(|start| *start == metering::iso_timestamp((T0 + H / 4) as i64)));
-    assert_eq!(
-        rows.usage_meta().unwrap().watermark,
-        T0 as i64,
-        "product fact holds completeness"
-    );
-    // Removing Live bytes integrates the old level before changing it.
-    rows.set_request_time(T0 + 2 * H + H / 2);
-    rows.apply(&[Effect::UpdateObjectState {
-        id: [2; 16],
-        state: ObjectState::DeletePending,
-    }])
-    .unwrap();
-    usage::seal_and_fold(&mut rows, T0 + 3 * H).unwrap();
-    assert_eq!(
-        product_fact(&rows, "stored_live_byte_hours", T0 + 2 * H),
-        Some("200".into())
-    );
-}
-
-#[test]
-fn product_live_integral_new_plan_registers_match_the_legacy_byte_history() {
-    let mut rows = account_rows(T0);
-    // A different legacy total makes using the old plan's source observable.
-    rows.apply(&[product_object(9, ObjectState::Live, 999)])
-        .unwrap();
+    // Pending, abandoned and deleting claims, streams, wrappers and unspent
+    // allotments must all be excluded from the live-byte integral.
     let mut registers = rows.registers().unwrap();
     registers.used_bytes = 212;
     registers.stream_bytes = 11;
@@ -1188,6 +1142,16 @@ fn product_live_integral_new_plan_registers_match_the_legacy_byte_history() {
         product_fact(&rows, "stored_live_byte_hours", T0 + H),
         Some("300".into())
     );
+    let starts = usage::product::starts_to_send(&rows).unwrap();
+    assert_eq!(starts.len(), 4);
+    assert!(starts
+        .values()
+        .all(|start| *start == metering::iso_timestamp((T0 + H / 4) as i64)));
+    assert_eq!(
+        rows.usage_meta().unwrap().watermark,
+        T0 as i64,
+        "product fact holds completeness"
+    );
 
     rows.set_request_time(T0 + 2 * H + H / 2);
     rows.atomic(|| {
@@ -1210,8 +1174,7 @@ fn product_live_integral_new_plan_registers_match_the_legacy_byte_history() {
 #[test]
 fn product_live_storage_does_not_discard_a_long_idle_gap() {
     let mut rows = account_rows(T0).with_product_meters(true, true);
-    rows.apply(&[product_object(1, ObjectState::Live, 7)])
-        .unwrap();
+    product_transition(&rows, 7, 0, 0, 0, 7).unwrap();
     usage::seal_and_fold(&mut rows, T0 + 722 * H).unwrap();
     assert_eq!(
         product_fact(&rows, "stored_live_byte_hours", T0),
@@ -1233,41 +1196,18 @@ fn product_live_storage_does_not_discard_a_long_idle_gap() {
 #[test]
 fn product_uploads_count_physical_materialization_once_not_reuse_or_expiry() {
     let mut rows = account_rows(T0).with_product_meters(true, true);
-    rows.apply(&[
-        product_object(1, ObjectState::Claimed, 17),
-        product_object(2, ObjectState::Claimed, 23),
-    ])
-    .unwrap();
+    product_transition(&rows, 31, 40, 0, 0, 0).unwrap();
     // A reservation/claim is not an uploaded-byte product event.
     assert_eq!(
         usage::product::summary(&rows).unwrap()["uploaded_bytes"]["quantity"],
         serde_json::Value::Null
     );
     rows.set_request_time(T0 + H + 10);
-    rows.apply(&[Effect::UpdateObjectState {
-        id: [1; 16],
-        state: ObjectState::Live,
-    }])
-    .unwrap();
-    rows.apply(&[Effect::UpdateObjectState {
-        id: [1; 16],
-        state: ObjectState::Live,
-    }])
-    .unwrap();
-    rows.apply(&[Effect::UpdateObjectState {
-        id: [2; 16],
-        state: ObjectState::DeletePending,
-    }])
-    .unwrap();
-    // Reuse may return DeletePending to Live; that is not an upload.
-    rows.apply(&[
-        product_object(3, ObjectState::DeletePending, 31),
-        Effect::UpdateObjectState {
-            id: [3; 16],
-            state: ObjectState::Live,
-        },
-    ])
-    .unwrap();
+    product_transition(&rows, 48, 23, 0, 0, 17).unwrap();
+    product_transition(&rows, 48, 23, 0, 0, 17).unwrap();
+    product_transition(&rows, 48, 0, 23, 0, 17).unwrap();
+    // Reusing an already-live source leaves the upload register unchanged.
+    product_transition(&rows, 48, 0, 23, 0, 17).unwrap();
     usage::seal_and_fold(&mut rows, T0 + 2 * H).unwrap();
     assert_eq!(product_fact(&rows, "uploaded_bytes", T0), None);
     assert_eq!(
@@ -1279,14 +1219,9 @@ fn product_uploads_count_physical_materialization_once_not_reuse_or_expiry() {
 #[test]
 fn product_effect_rollback_leaves_no_uploaded_bytes_or_live_level_change() {
     let rows = account_rows(T0).with_product_meters(true, true);
-    let mut page = rows.fork();
-    page.apply(&[product_object(1, ObjectState::Claimed, 17)])
-        .unwrap();
+    product_transition(&rows, 0, 17, 0, 0, 0).unwrap();
     let result: R<()> = rows.atomic(|| {
-        page.apply(&[Effect::UpdateObjectState {
-            id: [1; 16],
-            state: ObjectState::Live,
-        }])?;
+        product_transition(&rows, 17, 0, 0, 0, 17)?;
         Err(RowsError::Conflict("roll back counting transaction".into()))
     });
     assert!(result.is_err());
@@ -1298,14 +1233,7 @@ fn product_effect_rollback_leaves_no_uploaded_bytes_or_live_level_change() {
 #[test]
 fn product_gate_off_has_no_rows_state_facts_or_coverage_map() {
     let mut rows = account_rows(T0);
-    rows.apply(&[
-        product_object(1, ObjectState::Claimed, 17),
-        Effect::UpdateObjectState {
-            id: [1; 16],
-            state: ObjectState::Live,
-        },
-    ])
-    .unwrap();
+    product_transition(&rows, 17, 0, 0, 0, 17).unwrap();
     usage::seal_and_fold(&mut rows, T0 + H).unwrap();
     assert!(usage::product::starts_to_send(&rows).unwrap().is_empty());
     assert!(fact_keys(&rows)

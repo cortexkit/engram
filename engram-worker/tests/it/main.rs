@@ -7,5 +7,5 @@ mod do_rows;
 pub mod rows_sql;
 mod sqlite;
 
-mod rows_v2;
+mod shared_rows;
 mod usage_metering;

@@ -1,6 +1,6 @@
 use super::routes::Route;
 use crate::account_do::{
-    rows_sql::{AccountRows, Effect, RowsError, SqlBackend, SqlParam, SqlRows, TaskKind, R},
+    rows_sql::{AccountRows, Effect, RowsError, SqlBackend, SqlParam, SqlRows, R},
     EngramAccountDo,
 };
 use engram_core::cloud::v3::{
@@ -338,19 +338,22 @@ fn release_floor<B: SqlBackend>(rows: &SqlRows<B>, device: Id, entry: Id, rank: 
     arm(rows, rows.request_time())
 }
 
-/// Bridge legacy lifecycle effects only after v3 has been enabled for the account.
+/// Signed retention changes use v3 floors and the v3 scheduler, never legacy rows.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn lifecycle_effect<B: SqlBackend>(rows: &SqlRows<B>, effect: &Effect) -> R<bool> {
     if !matches!(
         effect,
-        Effect::SetFloorRelease { .. }
-            | Effect::SetTask(crate::account_do::rows_sql::TaskRow {
-                kind: TaskKind::Demotion,
-                ..
-            })
-    ) || !ready(rows)?
-    {
+        Effect::SetFloorRelease { .. } | Effect::RetentionWake(_)
+    ) {
         return Ok(false);
+    }
+    if !ready(rows)? {
+        return match effect {
+            Effect::SetFloorRelease { .. } => Err(RowsError::Conflict("floor_rank_stale".into())),
+            // The wipe keeps the policy, but no backup data exists to demote yet.
+            Effect::RetentionWake(_) => Ok(true),
+            _ => unreachable!(),
+        };
     }
     match effect {
         Effect::SetFloorRelease {
@@ -361,7 +364,7 @@ pub(crate) fn lifecycle_effect<B: SqlBackend>(rows: &SqlRows<B>, effect: &Effect
             super::store::SqlStore::new(rows).map_err(core_error)?;
             release_floor(rows, *dev, *entry, release.rank)?;
         }
-        Effect::SetTask(task) => arm(rows, task.deadline)?,
+        Effect::RetentionWake(deadline) => arm(rows, *deadline)?,
         _ => unreachable!(),
     }
     Ok(true)
@@ -1614,7 +1617,7 @@ pub(crate) fn lifecycle(
     rows: &impl crate::account_do::rows_sql::AccountRows,
     act: &engram_core::control::LifecycleAct,
 ) -> crate::account_do::rows_sql::R<Vec<crate::account_do::rows_sql::Effect>> {
-    use crate::account_do::rows_sql::{Effect, FloorRelease, RowsError, TaskKind, TaskRow};
+    use crate::account_do::rows_sql::{Effect, FloorRelease, RowsError};
     use engram_core::control::LifecycleAct;
     match act {
         LifecycleAct::RetentionPolicySet {
@@ -1632,11 +1635,7 @@ pub(crate) fn lifecycle(
             registers.retention_keep_days = *keep_days;
             Ok(vec![
                 Effect::UpdateRegisters(registers),
-                Effect::SetTask(TaskRow {
-                    kind: TaskKind::Demotion,
-                    cursor: None,
-                    deadline: rows.request_time(),
-                }),
+                Effect::RetentionWake(rows.request_time()),
             ])
         }
         LifecycleAct::ReleaseEntryFloors { floors } => Ok(floors

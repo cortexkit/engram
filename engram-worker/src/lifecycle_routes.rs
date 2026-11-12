@@ -868,6 +868,44 @@ mod tests {
         assert_eq!(fixture.rows.registers().unwrap().quota_bytes, 80);
     }
 
+    #[test]
+    fn reseed_advances_to_u32_max_but_cannot_wrap() {
+        let mut fixture = Fixture::new(false);
+        let mut registers = fixture.rows.registers().unwrap();
+        registers.account_generation = u64::from(u32::MAX) - 1;
+        fixture
+            .rows
+            .apply(&[Effect::UpdateRegisters(registers)])
+            .unwrap();
+        let wire = fixture.sign(
+            &fixture.device,
+            LifecycleAct::Reseed {
+                account_generation: u32::MAX,
+            },
+        );
+        fixture.land(&wire).unwrap();
+        assert_eq!(
+            fixture.rows.registers().unwrap().account_generation,
+            u64::from(u32::MAX)
+        );
+        for generation in [0, 1, u32::MAX] {
+            let wire = fixture.sign(
+                &fixture.device,
+                LifecycleAct::Reseed {
+                    account_generation: generation,
+                },
+            );
+            assert_eq!(
+                fixture.land(&wire),
+                Err("account_generation_must_advance_by_one".into())
+            );
+            assert_eq!(
+                fixture.rows.registers().unwrap().account_generation,
+                u64::from(u32::MAX)
+            );
+        }
+    }
+
     /// Reseed advances the generation by exactly one; the device that signed
     /// it is confirmed, every other roster device must confirm itself for the
     /// current generation, and only the recovery authority may confirm a
@@ -1017,8 +1055,8 @@ mod tests {
             assert_eq!(
                 fixture
                     .rows
-                    .floor_release(&floor.device, &floor.entry)
-                    .unwrap()
+                    .floor_releases
+                    .get(&(floor.device, floor.entry))
                     .map(|release| release.rank),
                 Some(4)
             );

@@ -190,3 +190,23 @@ fn challenge_is_bound_to_the_intended_device_key() {
         Err(SyncError::ChallengeInvalid)
     );
 }
+
+#[test]
+fn sync_challenge_expires_at_its_deadline() {
+    use engram_core::cloud::sync::*;
+    let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+    let challenge = issue_challenge(
+        &[2; 32],
+        [3; 16],
+        key.verifying_key().to_bytes(),
+        1,
+        [4; 16],
+    );
+    let now = challenge.expires_at_ms;
+    let request = sign_request(&key, challenge, now, [5; 32]);
+    let enrolled = [device_pseudonym(&key.verifying_key().to_bytes())].into();
+    assert_eq!(
+        verify_request(&[2; 32], &enrolled, &request, now),
+        Err(SyncError::ChallengeExpired)
+    );
+}

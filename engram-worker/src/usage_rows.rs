@@ -19,9 +19,8 @@ use super::*;
 #[path = "product_usage.rs"]
 pub mod product;
 
-/// `v2_tasks.kind` of the usage drain. It is not a `TaskKind`: that enum is
-/// the shared reclamation-and-publish schedule in `engram-core`, and the drain
-/// is a Worker-only concern. The code sits above every `TaskKind` code.
+/// Kept usage-drain obligation, separate from backup and session tasks. The
+/// backup wipe retains metering work even when it removes backup data.
 pub const USAGE_DRAIN_TASK: i64 = 20;
 /// Hourly sealing remains separate from the daily inactive-ledger recheck.
 pub const HELD_SEAL_TASK: i64 = 22;

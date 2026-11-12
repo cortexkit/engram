@@ -3090,55 +3090,6 @@ impl WorkerClient {
         self.send_with_v2_credential(request, credential)
     }
 
-    pub fn put_object(
-        &self,
-        object_id: &str,
-        wire: &[u8],
-        authority: Option<(
-            &engram_core::client_ops::ClaimReceipt,
-            &[engram_core::client_ops::PublishClaim],
-        )>,
-    ) -> Result<HttpResponse, String> {
-        let domain = authority.map(|(receipt, _)| match receipt.domain {
-            engram_core::client_ops::ReceiptDomain::Publish => "publish",
-            engram_core::client_ops::ReceiptDomain::Session => "session",
-        });
-        self.put_object_with_domain(object_id, wire, authority, domain)
-    }
-
-    pub fn put_object_with_domain(
-        &self,
-        object_id: &str,
-        wire: &[u8],
-        authority: Option<(
-            &engram_core::client_ops::ClaimReceipt,
-            &[engram_core::client_ops::PublishClaim],
-        )>,
-        domain: Option<&str>,
-    ) -> Result<HttpResponse, String> {
-        let mut request = self.authorized(
-            self.http.put(format!("{}/o/{object_id}", self.base_url)),
-            false,
-        );
-        if let Some(domain) = domain {
-            request = request.header("x-engram-claim-domain", domain);
-        }
-        if let Some((receipt, claims)) = authority {
-            let receipt = serde_json::to_vec(receipt).map_err(|error| error.to_string())?;
-            let claims = serde_json::to_vec(claims).map_err(|error| error.to_string())?;
-            request = request
-                .header(
-                    "x-engram-claim-receipt",
-                    engram_core::jwt::b64url_encode(&receipt),
-                )
-                .header(
-                    "x-engram-claim-batch",
-                    engram_core::jwt::b64url_encode(&claims),
-                );
-        }
-        self.send(request.body(wire.to_vec()))
-    }
-
     pub fn get_object(&self, object_id: &str) -> Result<HttpResponse, String> {
         self.send(self.authorized(
             self.http.get(format!("{}/o/{object_id}", self.base_url)),

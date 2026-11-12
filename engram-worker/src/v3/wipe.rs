@@ -1,7 +1,7 @@
 //! Backup-only erasure. The checkpoint and each SQL page commit together;
 //! an R2 page is safe to repeat before advancing its durable cursor.
 use crate::account_do::{
-    rows_sql::{AccountRows, Effect, RowsError, SqlBackend, SqlParam, SqlRows, TaskKind, R},
+    rows_sql::{AccountRows, Effect, RowsError, SqlBackend, SqlParam, SqlRows, R},
     EngramAccountDo,
 };
 use serde::{Deserialize, Serialize};
@@ -143,46 +143,67 @@ pub(crate) fn lifecycle(
     Ok(Vec::new())
 }
 
-fn delete_legacy_task(kind: TaskKind) -> bool {
+// Persisted task codes remain part of the wipe inventory after their executors
+// are removed. Keep the inventory local so no active backup path can schedule one.
+#[derive(Clone, Copy)]
+enum LegacyTaskKind {
+    Reconstruction,
+    Freeze,
+    Rescue,
+    Retirement,
+    ExpirySweep,
+    Demotion,
+    DeleteClaim,
+    DeleteExecute,
+    IntentRevoke,
+    GenerationGc,
+    ReattestAbort,
+    HeadCas,
+    PublicationMaterialize,
+    Reattest,
+    ReservationSweep,
+}
+
+fn delete_legacy_task(kind: LegacyTaskKind) -> bool {
     match kind {
-        TaskKind::Reconstruction
-        | TaskKind::Freeze
-        | TaskKind::Rescue
-        | TaskKind::Retirement
-        | TaskKind::ExpirySweep
-        | TaskKind::Demotion
-        | TaskKind::DeleteClaim
-        | TaskKind::DeleteExecute
-        | TaskKind::IntentRevoke
-        | TaskKind::GenerationGc
-        | TaskKind::ReattestAbort
-        | TaskKind::HeadCas
-        | TaskKind::PublicationMaterialize
-        | TaskKind::Reattest
-        | TaskKind::ReservationSweep => true,
+        LegacyTaskKind::Reconstruction
+        | LegacyTaskKind::Freeze
+        | LegacyTaskKind::Rescue
+        | LegacyTaskKind::Retirement
+        | LegacyTaskKind::ExpirySweep
+        | LegacyTaskKind::Demotion
+        | LegacyTaskKind::DeleteClaim
+        | LegacyTaskKind::DeleteExecute
+        | LegacyTaskKind::IntentRevoke
+        | LegacyTaskKind::GenerationGc
+        | LegacyTaskKind::ReattestAbort
+        | LegacyTaskKind::HeadCas
+        | LegacyTaskKind::PublicationMaterialize
+        | LegacyTaskKind::Reattest
+        | LegacyTaskKind::ReservationSweep => true,
     }
 }
 fn delete_raw_task(kind: i64) -> R<bool> {
     use super::{retention, sessions, settlement};
     match kind {
-        0 => Ok(delete_legacy_task(TaskKind::Reconstruction)),
-        1 => Ok(delete_legacy_task(TaskKind::Freeze)),
-        2 => Ok(delete_legacy_task(TaskKind::Rescue)),
-        3 => Ok(delete_legacy_task(TaskKind::Retirement)),
-        4 => Ok(delete_legacy_task(TaskKind::ExpirySweep)),
-        5 => Ok(delete_legacy_task(TaskKind::Demotion)),
-        6 => Ok(delete_legacy_task(TaskKind::DeleteClaim)),
-        7 => Ok(delete_legacy_task(TaskKind::DeleteExecute)),
-        8 => Ok(delete_legacy_task(TaskKind::IntentRevoke)),
-        9 => Ok(delete_legacy_task(TaskKind::GenerationGc)),
-        10 => Ok(delete_legacy_task(TaskKind::ReattestAbort)),
-        11 => Ok(delete_legacy_task(TaskKind::HeadCas)),
-        12 => Ok(delete_legacy_task(TaskKind::PublicationMaterialize)),
-        13 => Ok(delete_legacy_task(TaskKind::Reattest)),
-        14 => Ok(delete_legacy_task(TaskKind::ReservationSweep)),
+        0 => Ok(delete_legacy_task(LegacyTaskKind::Reconstruction)),
+        1 => Ok(delete_legacy_task(LegacyTaskKind::Freeze)),
+        2 => Ok(delete_legacy_task(LegacyTaskKind::Rescue)),
+        3 => Ok(delete_legacy_task(LegacyTaskKind::Retirement)),
+        4 => Ok(delete_legacy_task(LegacyTaskKind::ExpirySweep)),
+        5 => Ok(delete_legacy_task(LegacyTaskKind::Demotion)),
+        6 => Ok(delete_legacy_task(LegacyTaskKind::DeleteClaim)),
+        7 => Ok(delete_legacy_task(LegacyTaskKind::DeleteExecute)),
+        8 => Ok(delete_legacy_task(LegacyTaskKind::IntentRevoke)),
+        9 => Ok(delete_legacy_task(LegacyTaskKind::GenerationGc)),
+        10 => Ok(delete_legacy_task(LegacyTaskKind::ReattestAbort)),
+        11 => Ok(delete_legacy_task(LegacyTaskKind::HeadCas)),
+        12 => Ok(delete_legacy_task(LegacyTaskKind::PublicationMaterialize)),
+        13 => Ok(delete_legacy_task(LegacyTaskKind::Reattest)),
+        14 => Ok(delete_legacy_task(LegacyTaskKind::ReservationSweep)),
         crate::rows_sql::usage_rows::USAGE_DRAIN_TASK
         | crate::rows_sql::usage_rows::HELD_SEAL_TASK => Ok(false),
-        21 | crate::rows_sql::UNFINISHED_INDEX_SWEEP_TASK => Ok(true),
+        21 | 23 => Ok(true),
         retention::TASK
         | retention::SWEEP_TASK
         | settlement::EXPIRY_TASK
@@ -518,8 +539,14 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
             )
         }
         Some("init") => {
-            // Use the original DDL for legacy families that no current route
-            // creates. Fixtures insert raw rows, not retired v2 operations.
+            // Old-account cleanup must be tested against the real retired
+            // columns even though no production route creates those tables.
+            for ddl in include_str!("../../tests/support/legacy_schema.sql")
+                .lines()
+                .filter(|line| line.starts_with("CREATE "))
+            {
+                exec(rows, ddl, &[]).map_err(failed)?;
+            }
             for source in [
                 include_str!("../rows_sql.rs"),
                 include_str!("../usage_rows.rs"),
@@ -568,6 +595,23 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn g3c_legacy_fixture_covers_the_retired_backup_inventory() {
+        let actual: std::collections::BTreeSet<_> =
+            include_str!("../../tests/support/legacy_schema.sql")
+                .lines()
+                .filter_map(|line| line.strip_prefix("CREATE TABLE IF NOT EXISTS "))
+                .map(|ddl| {
+                    ddl.split(|c: char| c.is_ascii_whitespace() || c == '(')
+                        .next()
+                        .unwrap()
+                })
+                .collect();
+        let expected = BACKUP_TABLES.iter().copied().collect();
+        assert_eq!(actual, expected);
+    }
+
     #[test]
     fn g1a_inventory_covers_every_v3_schema_and_raw_task_kind() {
         let mut actual = std::collections::BTreeSet::new();

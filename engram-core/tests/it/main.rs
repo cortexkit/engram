@@ -1,25 +1,17 @@
 mod agent_sync_vectors;
 mod cap_escalation;
 mod ckcred_contract;
-mod cloud_row_invariants;
-mod cloud_rows_regressions;
 mod device_lifecycle_e2e;
 mod filetree_packing;
 mod golden_vectors;
-mod index_metadata;
 mod local_loop_e2e;
 mod mem_rows;
 mod pagemap;
 mod pagemap_wire;
 mod pieced_index;
-mod publish_v2;
-mod reclamation_v2;
-mod session_v2;
+mod publication_planning;
 mod stage2_core;
 mod staging_pipeline;
-mod suite4_gc;
-mod suite4_reseed_ancestry;
-mod suite4_schedules;
 mod sync_v2;
 #[path = "../../src/test_support.rs"]
 mod test_support;

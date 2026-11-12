@@ -1,8 +1,8 @@
-//! Pure client lease machine (design §16.2).
+//! Local lease-state reducer used by the daemon's device-lease and container driver.
 //!
-//! Lease possession and publication permission are separate axes.  The
-//! transition function has no clock, network, or storage side effects; its
-//! effects tell the caller what must be persisted before a network action.
+//! Lease possession and publication permission are separate axes. The reducer
+//! owns no cloud storage or wire format and has no clock or network side effects.
+//! Its effects describe what the driver must persist before a network action.
 
 /// Maximum server-issued session lease lifetime.
 pub const LEASE_TTL_MS: u64 = 60_000;
@@ -606,6 +606,29 @@ pub fn classify_turn(state: ClientState) -> TurnAdmission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acquiring_new_term_requests_persistence() {
+        let result = transition(
+            ClientState {
+                lease: LeaseState::TakeoverVerify,
+                ..ClientState::default()
+            },
+            LeaseEvent::AcquireSucceeded { term: 2 },
+        );
+        assert!(result.effects.contains(&LeaseEffect::Persist));
+    }
+
+    #[test]
+    fn superseded_acquire_is_not_evidence_of_a_fork() {
+        let state = ClientState {
+            lease: LeaseState::AcquireAmbiguous,
+            ..ClientState::default()
+        };
+        let transition = transition(state, LeaseEvent::AcquireSuperseded);
+        assert_ne!(transition.state.lease, LeaseState::Forked);
+        assert!(!transition.effects.contains(&LeaseEffect::SurfaceFork));
+    }
 
     #[test]
     fn acquire_reconciliation_has_four_total_outcomes() {

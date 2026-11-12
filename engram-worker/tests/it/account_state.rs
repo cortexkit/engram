@@ -112,9 +112,15 @@ fn account_state_v3_empty_counts_and_generation_heads() {
     ])
     .unwrap();
     assert_eq!(rows.fork().account_state_attempt_hour().unwrap(), Some(10));
-    // Object payload rows are not a source for the v3 snapshot.
-    exec(&rows, "DROP TABLE v2_objects", &[]);
-    exec(&rows, "DROP TABLE v2_object_totals", &[]);
+    // Snapshots must work without either obsolete object table.
+    let removed = rows
+        .counting()
+        .query_typed::<serde_json::Value>(
+            "SELECT name FROM sqlite_master WHERE name IN ('v2_objects','v2_object_totals')",
+            &[],
+        )
+        .unwrap();
+    assert!(removed.is_empty());
     assert_eq!(snapshot(&rows), populated);
 }
 
@@ -179,18 +185,15 @@ fn account_state_counts_use_primary_key_aggregates_not_object_scans() {
     let plan = rows
         .counting()
         .query_typed::<Plan>(
-            &format!("EXPLAIN QUERY PLAN {ACCOUNT_STATE_COUNT_SQL}"),
-            &[SqlParam::Integer(1)],
+            &format!("EXPLAIN QUERY PLAN {ACCOUNT_STATE_COUNTS_SQL}"),
+            &[],
         )
         .unwrap();
     assert!(plan.iter().any(|row| row
         .detail
-        .contains("SEARCH v2_object_totals USING INTEGER PRIMARY KEY")));
-    for state in [
-        ObjectState::Live,
-        ObjectState::DeletePending,
-        ObjectState::Claimed,
-    ] {
-        assert_eq!(rows.object_state_count(state).unwrap(), 0);
-    }
+        .contains("SEARCH v2_registers USING INTEGER PRIMARY KEY")));
+    let counts = rows.read_state_counts().unwrap().unwrap();
+    assert_eq!(counts["pending_deletion"], 0);
+    assert_eq!(counts["object_states"]["Live"]["objects"], 0);
+    assert_eq!(counts["object_states"]["Claimed"]["objects"], 0);
 }

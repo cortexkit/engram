@@ -6,8 +6,13 @@ use engram_core::commit::{SessionStream, SESSION_CUT_RESERVATIONS, SESSION_STREA
 use engram_core::session_index::RunningSha256;
 use std::collections::BTreeSet;
 
-pub(crate) fn legacy_plane_version() -> u64 {
-    2
+pub(crate) fn read_fold_plane<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u64, D::Error> {
+    let version = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+    engram_core::session_plane::require_session_retention_plane(version)
+        .map_err(serde::de::Error::custom)?;
+    Ok(version)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -408,9 +413,7 @@ pub(crate) fn cancel_unplanned_floors(
 }
 
 pub(crate) fn validate_plan(plan: &WriterFoldPlan) -> Result<(), EngramStoreError> {
-    if plan.confirmed_state.is_some() || plan.kind == WriterFoldKind::Compaction {
-        plane(plan.plane_version)?;
-    }
+    plane(plan.plane_version)?;
     if let Some(state) = &plan.confirmed_state {
         validate_state(state)?;
         if state.last_seq < plan.last_seq {

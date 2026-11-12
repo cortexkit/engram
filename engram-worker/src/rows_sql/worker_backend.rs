@@ -9,7 +9,6 @@ use worker::{
 pub struct WorkerSqlBackend {
     pub(super) sql: SqlStorage,
     pub(super) agent_schema_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub(super) index_schema_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     storage: worker::send::SendWrapper<JsValue>,
 }
 
@@ -22,7 +21,6 @@ impl WorkerSqlBackend {
             sql: state.storage().sql(),
             storage: worker::send::SendWrapper::new(storage.into()),
             agent_schema_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            index_schema_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         (state, backend)
     }

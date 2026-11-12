@@ -2643,7 +2643,7 @@ pub struct WriterFoldMembership {
 pub struct WriterFoldPlan {
     #[serde(default)]
     pub kind: WriterFoldKind,
-    #[serde(default = "retention::legacy_plane_version")]
+    #[serde(deserialize_with = "retention::read_fold_plane")]
     pub plane_version: u64,
     #[serde(default)]
     pub confirmed_state: Option<SessionConfirmedState>,
@@ -11795,7 +11795,7 @@ mod tests {
     fn sample_fold_plan() -> WriterFoldPlan {
         WriterFoldPlan {
             kind: WriterFoldKind::Fold,
-            plane_version: 2,
+            plane_version: 3,
             confirmed_state: None,
             dropped_entries: Vec::new(),
             written_summaries: Vec::new(),
@@ -11870,6 +11870,59 @@ mod tests {
         assert_eq!(restored.wire_len, tail.wire_len);
         assert_eq!(restored.wire_b3, tail.wire_b3);
         assert_eq!(restored, tail);
+    }
+
+    #[test]
+    fn old_plane_fold_plans_are_refused_on_write_and_reopen() {
+        let (dir, store) = store();
+        let session = [0x7e; 16];
+        let mut plan = sample_fold_plan();
+        plan.plane_version = 2;
+        assert!(store
+            .put_writer_fold_plan(session, &plan, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("plane_version_unsupported"));
+
+        let mut wire = serde_json::to_value(StoredWriterFold::Plan(plan)).unwrap();
+        for version in [Some(serde_json::json!(2)), None] {
+            match version {
+                Some(version) => {
+                    wire["Plan"]["plane_version"] = version;
+                }
+                None => {
+                    wire["Plan"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("plane_version");
+                }
+            }
+            let bytes = serde_json::to_vec(&wire).unwrap();
+            store.inner.with_conn_fenced(|conn| {
+                conn.execute("INSERT INTO writer_fold_state(session_ref,pending_fold) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET pending_fold=excluded.pending_fold", params![session,bytes])?;
+                Ok(())
+            }).unwrap();
+            assert!(store
+                .pending_writer_fold_plan(session)
+                .unwrap_err()
+                .to_string()
+                .contains("plane_version"));
+        }
+        drop(store);
+        let descriptor = StorageDescriptor {
+            module_id: "engram-test".into(),
+            storage_namespace: "engram".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().into(),
+            },
+        };
+        let reopened = EngramStore::open(&descriptor).unwrap();
+        assert!(reopened
+            .pending_writer_fold_plan(session)
+            .unwrap_err()
+            .to_string()
+            .contains("plane_version"));
     }
 
     #[test]

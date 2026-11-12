@@ -76,10 +76,10 @@ fn save_live<B: SqlBackend>(rows: &SqlRows<B>, fold: &StorageFoldState) -> R<()>
 }
 
 fn live_total<B: SqlBackend>(rows: &SqlRows<B>) -> R<u64> {
-    // Each account selects its live-byte source with v3_ready. Until that
-    // flag is set, its legacy plan still maintains the Live object total.
+    // Pre-wipe accounts cannot publish; only v3 quota registers describe the
+    // active backup plane. Existing metering folds survive the wipe unchanged.
     rows.usage_scalar(
-        "SELECT CASE WHEN r.v3_ready=1 THEN r.used_bytes-r.stream_bytes-r.wrapper_bytes-r.unspent_allotment-r.pending_claim_bytes-r.abandoned_kept_bytes-r.deleting_bytes ELSE COALESCE((SELECT bytes FROM v2_object_totals WHERE state=1),0) END AS scalar FROM (SELECT 1) LEFT JOIN v2_registers r ON r.id=1",
+        "SELECT CASE WHEN r.v3_ready=1 THEN r.used_bytes-r.stream_bytes-r.wrapper_bytes-r.unspent_allotment-r.pending_claim_bytes-r.abandoned_kept_bytes-r.deleting_bytes ELSE 0 END AS scalar FROM (SELECT 1) LEFT JOIN v2_registers r ON r.id=1",
         &[],
     )?
     .map(count)
@@ -94,9 +94,8 @@ fn live_total<B: SqlBackend>(rows: &SqlRows<B>) -> R<u64> {
 /// one immutable start (`metered_since`) per resource at `now`, so coverage
 /// begins at activation even on a quiet account that never uploads or
 /// restores. The `stored_live_byte_hours` level starts from the
-/// account's live total: the legacy Live total while v3_ready is unset and
-/// the quota registers afterwards. Both sources are keyed reads, never an
-/// object scan; `live_total` owns the account-plan selection.
+/// account's live total from the v3 quota registers, using a keyed read rather
+/// than an object scan.
 pub fn activate<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
     if !rows.product_meters || now == 0 || live(rows)?.is_some() {
         return Ok(());
@@ -124,60 +123,6 @@ pub fn activate<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
         rows,
         (metering::hour_start(since) + HOUR_MS) as u64 + DRAIN_SLACK_MS,
     )
-}
-
-#[derive(Deserialize)]
-pub struct PhysicalObject {
-    state: i64,
-    wire_len: i64,
-}
-
-pub fn raw_object<B: SqlBackend>(rows: &SqlRows<B>, id: &ObjectId) -> R<Option<PhysicalObject>> {
-    if !rows.product_meters {
-        return Ok(None);
-    }
-    Ok(rows
-        .usage_query::<PhysicalObject>(
-            "SELECT state,wire_len FROM v2_objects WHERE object_id=?",
-            &[SqlParam::Blob(id.to_vec())],
-        )?
-        .into_iter()
-        .next()
-        .map(Tracked::into_inner))
-}
-
-pub fn object_changed<B: SqlBackend>(
-    rows: &SqlRows<B>,
-    old: Option<&PhysicalObject>,
-    id: &ObjectId,
-    now: u64,
-) -> R<()> {
-    if !rows.product_meters || now == 0 {
-        return Ok(());
-    }
-    let new = raw_object(rows, id)?;
-    let old_live = old.filter(|o| o.state == 1).map_or(0, |o| o.wire_len);
-    let new_live = new
-        .as_ref()
-        .filter(|o| o.state == 1)
-        .map_or(0, |o| o.wire_len);
-    if old_live != new_live {
-        let mut meta = rows.usage_meta_at(now)?;
-        integrate(rows, &mut meta, live_total(rows)?, now, false)?;
-        rows.save_usage_meta(&meta)?;
-    }
-    if old.is_some_and(|o| o.state == 0) && new.as_ref().is_some_and(|o| o.state == 1) {
-        // Object ids cannot be reused after retirement. Count the physical
-        // transition, not a Live -> Live replay or the reader's effective Live
-        // projection, so no per-object upload history needs to survive reclamation.
-        record(
-            rows,
-            UsageResource::UploadedBytes,
-            count(new.as_ref().unwrap().wire_len)?,
-            now,
-        )?;
-    }
-    Ok(())
 }
 
 /// Fold at the transition's timestamp, using the level before that transition
