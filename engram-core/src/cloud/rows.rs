@@ -229,7 +229,11 @@ pub struct IndexChild {
 
 pub const INDEX_ROWS_PER_CHUNK: usize = 30;
 
-/// Stable local fold-journal bytes, used to reproduce a pending native fold.
+/// Encodes up to `INDEX_ROWS_PER_CHUNK` children of a session index as fixed
+/// 17-byte rows (16-byte object id, then a kind byte). The daemon stores
+/// these rows with each pending fold, the step that packs a session's uploads
+/// into slabs and indexes, so that a fold retried after a crash declares
+/// exactly the same index membership to the cloud.
 pub fn encode_index_chunk(children: &[IndexChild]) -> R<Vec<u8>> {
     if children.len() > INDEX_ROWS_PER_CHUNK {
         return Err(RowsError::InvalidInput("index_chunk_too_large".into()));
