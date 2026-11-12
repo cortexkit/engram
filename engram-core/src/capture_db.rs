@@ -16,7 +16,8 @@
 //! The masked image is itself a valid database file, so a restore needs no
 //! extra step.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -746,6 +747,9 @@ pub struct PageDbCapture {
     pub slabs_sealed: Vec<SlabRef>,
     /// What table exclusion did, when the entry declares `exclude_tables`.
     pub exclusion: Option<PageDbExclusionStatus>,
+    /// What the redundancy repack rule found and selected (all zero without a
+    /// head). In memory only: never written to the journal.
+    pub redundancy: RedundancyEffect,
 }
 
 fn sqlite_read_only_uri(path: &Path) -> Result<String, DbCaptureError> {
@@ -1183,8 +1187,9 @@ pub struct RepackSelection {
     /// selection: every slab the new map names plus every page-map object on
     /// its chain, counted the way the generation closure gate counts them.
     pub projected_closure: u64,
-    /// The same projection for the selection the ordinary repack rule alone
-    /// makes (the `2C` rule followed by the page-version age rule).
+    /// The same projection for the selection the ordinary repack rules alone
+    /// make (the `2C` rule, the page-version age rule and the redundancy
+    /// rule, in that order).
     pub unescalated_closure: u64,
     /// Whether the selection was extended past the `2C` rule to meet a
     /// closure target (cap escalation).
@@ -1197,6 +1202,25 @@ pub struct RepackSelection {
     pub escalation_pages: usize,
     /// Whether the capture must emit a Base map rather than a Patch.
     pub is_base: bool,
+    /// What the redundancy rule found and selected.
+    pub redundancy: RedundancyEffect,
+}
+
+/// The redundancy rule's effect on one capture's plan (see
+/// [`plan_repack_selection_with_age`]). Kept in memory and logged only; it is
+/// not part of the journal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RedundancyEffect {
+    /// Surviving head slabs whose live slots mostly hold content that
+    /// another surviving slab also holds, or that repeats inside the slab.
+    pub candidates: usize,
+    /// Candidates the rule selected.
+    pub slabs: usize,
+    /// Projected closure with the slabs the `2C` and age rules selected.
+    pub closure_before: u64,
+    /// Projected closure once the rule's slabs are selected too; equal to
+    /// `closure_before` when it selected none.
+    pub closure_after: u64,
 }
 
 /// A superseded page version may remain in the newest backup for 14 days.
@@ -1403,6 +1427,7 @@ fn head_slot_holders(
 /// other than their own head slot (changed pages, and pages moved out of a
 /// selected slab), and the head slabs that hold that digest, best first (see
 /// [`head_slot_holders`]).
+#[derive(Clone)]
 struct DigestGroup {
     pages: usize,
     candidates: Vec<[u8; 16]>,
@@ -1425,6 +1450,11 @@ struct DigestGroup {
 /// Pages are accounted once per digest group: adding pages to a group adds
 /// them to its current choice, and a group is re-chosen only when the slab it
 /// chose is selected. New slots are counted per group, not per page.
+///
+/// Selecting a slab cannot be undone, so a rule that wants to try a selection
+/// before committing to it runs it on a clone: the model is deterministic, so
+/// replaying the same selections on the original reaches the same state.
+#[derive(Clone)]
 struct CaptureClosureModel<'a> {
     head: &'a MaterializedPageMap,
     slab_pages: usize,
@@ -1432,6 +1462,10 @@ struct CaptureClosureModel<'a> {
     page_bytes_changed: bool,
     /// Surviving rows per slab (rows, not slots).
     live_after: BTreeMap<[u8; 16], usize>,
+    /// Distinct offsets the surviving rows of each slab name: the slab's live
+    /// slots. Many rows can share one slot, so this is what a slab's
+    /// occupancy is measured in.
+    live_slots: HashMap<[u8; 16], usize>,
     /// The surviving rows of each slab grouped by digest, so selecting a slab
     /// moves its pages without rescanning the head.
     survivor_digests: HashMap<[u8; 16], Vec<([u8; 32], usize)>>,
@@ -1455,6 +1489,9 @@ struct CaptureClosureModel<'a> {
     /// Rows that leave their head slot without changing: the surviving rows
     /// of selected slabs, plus any unchanged page the head names no slab for.
     moved: usize,
+    /// Set when the redundancy rule selected slabs: the capture then emits a
+    /// Base whatever the other Base conditions say.
+    force_base: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1492,6 +1529,8 @@ impl<'a> CaptureClosureModel<'a> {
             })
             .collect();
         let mut survivor_counts: HashMap<([u8; 16], [u8; 32]), usize> = HashMap::new();
+        // One bit per offset of each slab named by a surviving row.
+        let mut slot_bits: HashMap<[u8; 16], Vec<u64>> = HashMap::new();
         let mut orphans: Vec<[u8; 32]> = Vec::new();
         let mut tombstones = 0;
         for (&idx, row) in &head.rows {
@@ -1509,6 +1548,12 @@ impl<'a> CaptureClosureModel<'a> {
                     *survivor_counts
                         .entry((slab.object_id, row.page_digest))
                         .or_insert(0) += 1;
+                    let bits = slot_bits.entry(slab.object_id).or_default();
+                    let word = usize::from(row.offset) / 64;
+                    if bits.len() <= word {
+                        bits.resize(word + 1, 0);
+                    }
+                    bits[word] |= 1 << (row.offset % 64);
                 }
                 // An unchanged page the head names no slab for cannot stay
                 // where it is; the capture resolves it like a moved page.
@@ -1529,6 +1574,13 @@ impl<'a> CaptureClosureModel<'a> {
             page_bytes_changed: head.header.page_bytes != page_bytes,
             survivors: live_after.len(),
             live_after,
+            live_slots: slot_bits
+                .into_iter()
+                .map(|(slab, bits)| {
+                    let slots = bits.iter().map(|word| word.count_ones() as usize).sum();
+                    (slab, slots)
+                })
+                .collect(),
             survivor_digests,
             holders,
             dirty: dirty_indices.len(),
@@ -1542,6 +1594,7 @@ impl<'a> CaptureClosureModel<'a> {
             revived: 0,
             selected: BTreeSet::new(),
             moved: 0,
+            force_base: false,
         };
         for digest in orphans {
             model.moved += 1;
@@ -1650,16 +1703,21 @@ impl<'a> CaptureClosureModel<'a> {
     }
 
     /// The capture's own Base rule (`CLOUD_PLANE_V2_PAGEMAP.md` §2), which
-    /// counts dirty pages only. An escalated capture also takes a Base when
-    /// its changed rows (dirty plus moved) reach half the file, the rule as the
-    /// spec states it: a Patch that rewrites most rows costs as many map
-    /// objects as a Base and keeps the whole predecessor chain in the closure
-    /// as well, which is what escalation is trying to shed.
+    /// counts dirty pages only. A capture that repacks (any rule selected a
+    /// slab, or escalation fired) also takes a Base when its changed rows
+    /// (dirty plus moved) reach half the file, the rule as the spec states it:
+    /// a Patch that rewrites most rows costs as many map objects as a Base and
+    /// keeps the whole predecessor chain in the closure as well. This matters
+    /// for any rule, because one slot can carry millions of rows: repacking
+    /// the slab that holds it moves them all. A capture whose redundancy rule
+    /// fired always takes a Base (`force_base`).
     fn is_base(&self, escalated: bool) -> bool {
         self.head.header.seq >= 30
             || self.dirty >= self.new_page_count / 2
             || self.page_bytes_changed
-            || (escalated && self.changed_rows() >= self.new_page_count / 2)
+            || self.force_base
+            || ((escalated || !self.selected.is_empty())
+                && self.changed_rows() >= self.new_page_count / 2)
     }
 
     fn project(&self, escalated: bool) -> ClosureProjection {
@@ -1684,9 +1742,17 @@ impl<'a> CaptureClosureModel<'a> {
 }
 /// Choose the slabs one capture repacks (`CLOUD_PLANE_V2_PAGEMAP.md` §4).
 ///
-/// First the `2C` rule: while more than `2C` slabs would stay live, select
-/// under-half slabs, emptiest first, until kills exceed the slabs the stream
-/// adds, or every under-half slab is selected.
+/// First the `2C` rule, then the page-version age rule, then the redundancy
+/// rule (see [`plan_repack_selection_with_age`] for the last two).
+///
+/// The `2C` rule counts slots, not rows, because one slot can carry many
+/// rows. `C` is the fewest slabs the capture's content needs (one slot per
+/// distinct page digest), and a slab is under half when its surviving rows
+/// name fewer than half a full slab of distinct slots. While more than `2C`
+/// slabs survive, under-half slabs are tried emptiest first, and the rule
+/// keeps the shortest run of them after which the projection names fewer
+/// slabs than survive now and a closure no larger than with no selection.
+/// When no run does both, it selects nothing.
 ///
 /// Then cap escalation, only when `closure_target` is given and the
 /// projected closure exceeds it: keep selecting surviving slabs, fewest pages
@@ -1699,7 +1765,7 @@ impl<'a> CaptureClosureModel<'a> {
 /// them the projection is exact, because it resolves every changed and moved
 /// page the way the capture will (own slot, head holder, then one new slot per
 /// distinct digest). Without them each dirty page is counted as its own new
-/// slot.
+/// slot, and `C` counts one slot per page.
 pub fn plan_repack_selection(
     head_map: &MaterializedPageMap,
     dirty_indices: &BTreeSet<u32>,
@@ -1724,9 +1790,16 @@ pub fn plan_repack_selection(
     )
 }
 
-/// The ordinary repack planner plus a deterministic page-version age rule.
-/// Missing death times never trigger age repacking; the store starts their
-/// observation window when it records the capture's new head.
+/// The ordinary repack planner plus a deterministic page-version age rule and
+/// the redundancy rule. Missing death times never trigger age repacking; the
+/// store starts their observation window when it records the capture's new
+/// head.
+///
+/// The redundancy rule sheds head slabs whose slots mostly hold content kept
+/// elsewhere. A writer that gave every page its own slot left slabs full of
+/// copies of one page (the zero page above all); every slot is referenced, so
+/// neither the `2C` rule nor the age rule ever frees them. See
+/// [`select_redundant_slabs`].
 #[allow(clippy::too_many_arguments)]
 pub fn plan_repack_selection_with_age(
     head_map: &MaterializedPageMap,
@@ -1747,35 +1820,7 @@ pub fn plan_repack_selection_with_age(
         slab_pages,
     );
 
-    let l = model.live_after.len();
-    let c = (new_page_count as usize).div_ceil(slab_pages);
-    let h = slab_pages / 2;
-    let d = dirty_indices.len();
-
-    let mut under_half_slabs: Vec<([u8; 16], usize)> = model
-        .live_after
-        .iter()
-        .filter(|(_, &live)| live < h)
-        .map(|(&slab_id, &live)| (slab_id, live))
-        .collect();
-    under_half_slabs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-
-    let mut predicate_reached = false;
-    if l > 2 * c {
-        for (slab_id, _) in &under_half_slabs {
-            model.select(*slab_id);
-            let k = model.selected.len();
-            // Kills must exceed the new slabs the stream adds. This counts
-            // the stream in rows (every dirty and moved page), the unit the
-            // rule's progress argument uses; pages that share a slot make the
-            // real stream smaller, so this is an estimate from above.
-            let required = (d + model.moved).div_ceil(slab_pages) + 1;
-            if k >= required {
-                predicate_reached = true;
-                break;
-            }
-        }
-    }
+    let predicate_reached = select_two_c(&mut model, page_digests);
 
     // Reuse can only reference slots already live in the head, so a dead
     // head slot cannot revive during this capture. Exclude every expired
@@ -1795,6 +1840,8 @@ pub fn plan_repack_selection_with_age(
         }
     }
     let age_rule_slabs = model.selected.len() - before_age;
+
+    let redundancy = select_redundant_slabs(&mut model);
 
     let unescalated = model.project(false);
     let rule_slabs = model.selected.len();
@@ -1853,7 +1900,172 @@ pub fn plan_repack_selection_with_age(
         unescalated_closure: unescalated.total(),
         escalated,
         is_base: projection.is_base,
+        redundancy,
     }
+}
+
+/// The `2C` rule, counted in slots. Returns whether it fired.
+///
+/// Progress proof. Let `l` be the slabs that survive before any selection.
+/// The rule tries the under-half slabs in one fixed order on a clone of the
+/// model and keeps the shortest run whose exact projection names fewer than
+/// `l` slabs (survivors, revived slabs and new slabs together) and a closure
+/// no larger than the projection with nothing selected; when no run does
+/// both, it keeps none. Therefore:
+/// - it terminates: each under-half slab is tried at most once;
+/// - it never grows the closure: a kept run is no larger by construction,
+///   and the projection is exactly what the capture emits;
+/// - it makes progress: when it fires, the capture names at most `l - 1`
+///   slabs, and those are what the next capture finds surviving. Without new
+///   fragmentation the rule can fire only until at most `2C` slabs survive
+///   or no run of under-half slabs can shrink the count.
+fn select_two_c(model: &mut CaptureClosureModel<'_>, page_digests: Option<&[[u8; 32]]>) -> bool {
+    let slab_pages = model.slab_pages;
+    let l = model.live_after.len();
+    // `C` is at most one slot per page, so the distinct count is needed only
+    // when that bound does not already decide.
+    let fires = l > 2 * model.new_page_count.div_ceil(slab_pages)
+        || page_digests.is_some_and(|digests| {
+            let distinct = digests.iter().collect::<HashSet<_>>().len();
+            l > 2 * distinct.div_ceil(slab_pages)
+        });
+    if !fires {
+        return false;
+    }
+    let half = slab_pages / 2;
+    let mut under_half: Vec<(usize, [u8; 16])> = model
+        .live_slots
+        .iter()
+        .filter(|(_, &slots)| slots < half)
+        .map(|(&slab, &slots)| (slots, slab))
+        .collect();
+    if under_half.is_empty() {
+        return false;
+    }
+    under_half.sort_unstable();
+    let unselected = model.project(false).total();
+    let mut probe = model.clone();
+    let mut keep = None;
+    for (tried, (_, slab)) in under_half.iter().enumerate() {
+        probe.select(*slab);
+        let projection = probe.project(false);
+        if projection.slabs < l && projection.total() <= unselected {
+            keep = Some(tried + 1);
+            break;
+        }
+    }
+    let Some(keep) = keep else {
+        return false;
+    };
+    for (_, slab) in &under_half[..keep] {
+        model.select(*slab);
+    }
+    true
+}
+
+/// The redundancy rule: select surviving head slabs whose slots mostly hold
+/// content the new map can find elsewhere.
+///
+/// For each surviving, unselected slab, a digest its surviving rows carry is
+/// "unique" when no other surviving, unselected slab carries it. Holders are
+/// counted per distinct (digest, slab): a slab holding 256 copies of the zero
+/// page is one holder. Selecting a slab frees it whole and costs at most one
+/// new slot per unique digest (pages with other digests move to another
+/// holder), so a slab is a candidate when its unique digests are fewer than
+/// half its live slots. A slab of copies held elsewhere has none; a slab of
+/// mostly zero pages and a few pages of its own has a few.
+///
+/// Candidates are taken fewest unique digests first (ties by slab id). Each
+/// selection lowers the holder counts of its digests, so a slab's unique
+/// count is recomputed when it comes up; a slab whose count rose is queued
+/// again or, once it is no longer a candidate, dropped. The last holder of a
+/// digest is selected only while that digest counts as unique for it, so its
+/// pages take a new slot (or a slot of a head slab with no survivors, which
+/// the model counts as revived); a page is never left without a slot.
+///
+/// The selections are tried on a clone of the model that emits a Base, and
+/// the exact projection is recorded after each. The rule keeps the run with
+/// the smallest closure among those that name fewer slabs than before it and
+/// a smaller closure (ties keep the shorter run), then replays that run on
+/// the model and forces the Base there too. So the rule never grows the
+/// closure, a bad candidate costs only the candidates after it, and the
+/// projection that justified the selection is the Base the capture emits.
+fn select_redundant_slabs(model: &mut CaptureClosureModel<'_>) -> RedundancyEffect {
+    let before = model.project(false);
+    let mut effect = RedundancyEffect {
+        candidates: 0,
+        slabs: 0,
+        closure_before: before.total(),
+        closure_after: before.total(),
+    };
+    let mut holders: HashMap<[u8; 32], usize> = HashMap::new();
+    for digests in model.survivor_digests.values() {
+        for (digest, _) in digests {
+            *holders.entry(*digest).or_insert(0) += 1;
+        }
+    }
+    let survivor_digests = &model.survivor_digests;
+    let live_slots = &model.live_slots;
+    let unique = |slab: &[u8; 16], holders: &HashMap<[u8; 32], usize>| {
+        survivor_digests[slab]
+            .iter()
+            .filter(|(digest, _)| holders[digest] == 1)
+            .count()
+    };
+    let is_candidate = |slab: &[u8; 16], unique: usize| 2 * unique < live_slots[slab];
+    let mut queue: BinaryHeap<Reverse<(usize, [u8; 16])>> = survivor_digests
+        .keys()
+        .filter_map(|slab| {
+            let unique = unique(slab, &holders);
+            is_candidate(slab, unique).then_some(Reverse((unique, *slab)))
+        })
+        .collect();
+    effect.candidates = queue.len();
+    if queue.is_empty() {
+        return effect;
+    }
+
+    let mut probe = model.clone();
+    probe.force_base = true;
+    let mut order: Vec<[u8; 16]> = Vec::new();
+    let mut best = (before.total(), 0);
+    while let Some(Reverse((queued, slab))) = queue.pop() {
+        // Unique counts only rise as other slabs are selected, so a slab
+        // whose count still matches its queue key is the true next one.
+        let now = unique(&slab, &holders);
+        if now != queued {
+            if is_candidate(&slab, now) {
+                queue.push(Reverse((now, slab)));
+            }
+            continue;
+        }
+        for (digest, _) in &survivor_digests[&slab] {
+            *holders
+                .get_mut(digest)
+                .expect("every surviving digest has its holders counted") -= 1;
+        }
+        probe.select(slab);
+        order.push(slab);
+        let projection = probe.project(false);
+        if projection.slabs < before.slabs && projection.total() < best.0 {
+            best = (projection.total(), order.len());
+        }
+    }
+
+    let (closure, keep) = best;
+    if keep == 0 {
+        return effect;
+    }
+    for slab in &order[..keep] {
+        model.select(*slab);
+    }
+    model.force_base = true;
+    effect.slabs = keep;
+    effect.closure_after = model.project(false).total();
+    // The model is deterministic: the same selections from the same state
+    // project the same closure.
+    debug_assert_eq!(effect.closure_after, closure);
+    effect
 }
 
 pub fn audit_map_closure(
@@ -3063,6 +3275,15 @@ impl Staging<'_> {
                 ),
                 None => RepackSelection::default(),
             };
+            if repack.redundancy.candidates > 0 {
+                eprintln!(
+                    "engram: page-db capture {entry_id} redundancy_slabs={} projected_before={} \
+                     projected_after={}",
+                    repack.redundancy.slabs,
+                    repack.redundancy.closure_before,
+                    repack.redundancy.closure_after
+                );
+            }
             // Without a head every page goes into new slabs under a Base map,
             // one slot per distinct digest: the entry's content minimum, which
             // no selection can change.
@@ -3569,6 +3790,7 @@ impl Staging<'_> {
                 map_tip,
                 slabs_sealed: sealed_slabs,
                 exclusion,
+                redundancy: repack.redundancy,
             })
         })();
 
