@@ -5,10 +5,40 @@ use std::{fs, path::PathBuf, sync::Mutex};
 static LANE: Mutex<()> = Mutex::new(());
 pub const BYTE_CAP: u64 = 64 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct ReadCache {
     root: PathBuf,
     prefix: String,
     cap: u64,
+}
+
+thread_local! {
+    static WRITER_CACHE: std::cell::RefCell<Option<ReadCache>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct WriterCacheScope {
+    previous: Option<ReadCache>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// A synchronous writer pass shares authenticated object reads with its nested
+/// planner, closure calculation and confirmation. The existing disk cache keeps
+/// the bytes bounded; the guard restores the previous scope even after a panic.
+pub(crate) fn writer_scope(cache: ReadCache) -> WriterCacheScope {
+    WriterCacheScope {
+        previous: WRITER_CACHE.with(|slot| slot.replace(Some(cache))),
+        _thread: Default::default(),
+    }
+}
+
+pub(crate) fn writer_cache() -> Option<ReadCache> {
+    WRITER_CACHE.with(|slot| slot.borrow().clone())
+}
+
+impl Drop for WriterCacheScope {
+    fn drop(&mut self) {
+        WRITER_CACHE.with(|slot| slot.replace(self.previous.take()));
+    }
 }
 
 impl ReadCache {
@@ -124,6 +154,24 @@ pub fn remove_all(root: &std::path::Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writer_cache_scope_restores_nested_container_context_after_unwind() {
+        let a = ReadCache::new(PathBuf::from("a"), [1; 16], [2; 16]);
+        let b = ReadCache::new(PathBuf::from("b"), [1; 16], [3; 16]);
+        assert!(writer_cache().is_none());
+        {
+            let _scope = writer_scope(a.clone());
+            let inner = std::panic::catch_unwind(|| {
+                let _scope = writer_scope(b.clone());
+                assert_eq!(writer_cache().unwrap().prefix, b.prefix);
+                panic!("interrupt a nested writer pass");
+            });
+            assert!(inner.is_err());
+            assert_eq!(writer_cache().unwrap().prefix, a.prefix);
+        }
+        assert!(writer_cache().is_none());
+    }
     #[test]
     fn disk_cache_is_bounded_lru_and_container_scoped() {
         let mut random = [0; 16];

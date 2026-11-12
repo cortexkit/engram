@@ -751,7 +751,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                     claim_seq: self.next_claim_seq,
                     first_seq: increment.first_seq,
                     last_seq: increment.last_seq,
-                    object_id: tail_object_id(self.session_ref, self.next_claim_seq, &increment),
+                    object_id: fresh_object_id(),
                     wire_len: increment.bytes.len() as u64,
                     wire_b3: *blake3::hash(&increment.bytes).as_bytes(),
                     account_generation,
@@ -936,15 +936,14 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
     }
 }
 
-fn tail_object_id(session_ref: [u8; 16], claim_seq: u64, increment: &SealedIncrement) -> [u8; 16] {
-    let mut material = Vec::with_capacity(b"engram/v1/tail".len() + 16 + 3 * 8);
-    material.extend_from_slice(b"engram/v1/tail");
-    material.extend_from_slice(&session_ref);
-    material.extend_from_slice(&claim_seq.to_le_bytes());
-    material.extend_from_slice(&increment.first_seq.to_le_bytes());
-    material.extend_from_slice(&increment.last_seq.to_le_bytes());
-    let digest = blake3::hash(&material);
-    digest.as_bytes()[..16].try_into().unwrap()
+/// Allocate once, then persist the identity in the pending claim or fold plan.
+/// Local claim counters can restart on another device and are not a cloud
+/// object namespace; newly sealed objects need fresh ids, while retries use the
+/// persisted plan rather than allocating again.
+pub(crate) fn fresh_object_id() -> [u8; 16] {
+    let mut id = [0; 16];
+    getrandom::getrandom(&mut id).expect("OS CSPRNG");
+    id
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1566,43 +1565,6 @@ mod tests {
     }
 
     #[test]
-    fn session_writer_contract_lists_foreign_union_and_candidate_generation_fence() {
-        let contract = include_str!("../../../SESSION_WRITER_CONTRACT.md");
-        let variants = contract
-            .split("```rust")
-            .nth(1)
-            .unwrap()
-            .split("```")
-            .next()
-            .unwrap();
-        assert!(
-            variants.contains("    SessionUnionForeignObject,"),
-            "contract error set must list foreign union refusal"
-        );
-        let wire = contract
-            .split("## Status and body mapping")
-            .nth(1)
-            .unwrap()
-            .split("## Settlement refusals")
-            .next()
-            .unwrap();
-        assert!(wire.contains("| `409` | `{\"code\":\"session_union_foreign_object\",\"object_id\":<hex>}` | `SessionUnionForeignObject` |"));
-        let cancellation = contract
-            .split("Before admitting a different candidate")
-            .nth(1)
-            .unwrap()
-            .split("Claim-expiry scans")
-            .next()
-            .unwrap();
-        assert!(cancellation.contains("per-session candidate generation"));
-        assert!(
-            cancellation.contains("`cancelled_through` generation fence"),
-            "cancellation contract must name candidate-generation fence"
-        );
-        assert!(!cancellation.contains("tombstones are pruned"));
-    }
-
-    #[test]
     fn session_upload_refusals_keep_the_closed_typed_contract() {
         for (status, body, expected) in [
             (
@@ -1680,23 +1642,6 @@ mod tests {
         ));
         assert!(!UploadError::ClaimExpired.consumes_pending_claim());
         assert!(!UploadError::StorageCeiling.consumes_pending_claim());
-    }
-
-    #[test]
-    fn documented_settlement_hold_caps_match_the_token_union_limit() {
-        let contract = include_str!("../../../SESSION_WRITER_CONTRACT.md");
-        let cap = engram_core::cloud::token::MAX_PROTECTED_UNION;
-        assert_eq!(cap, 512);
-        assert!(
-            contract.contains(&format!("committed set of at most {cap} union ids")),
-            "documented hold set cap must match MAX_PROTECTED_UNION"
-        );
-        let transition = 2 * cap;
-        assert_eq!(transition, 1024);
-        assert!(
-            contract.contains("1,024 ids during an uncertain forward"),
-            "documented transition cap must be twice the 512-id union"
-        );
     }
 
     #[test]

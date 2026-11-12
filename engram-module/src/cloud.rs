@@ -3482,7 +3482,7 @@ impl CloudTarget {
         drop(runtime);
         let mut members: Vec<_> = index.entries.iter().map(|e| e.obj.object_id).collect();
         members.sort_unstable();
-        return self.session_index_v3(
+        self.session_index_v3(
             ks.account_id,
             session_ref,
             Request::IndexDeclare {
@@ -3497,7 +3497,7 @@ impl CloudTarget {
                     .map_err(|_| CloudError::Http("index too large".into()))?,
                 digest: engram_core::cloud::v3::session::Hex(idset::content_digest(&members)),
             },
-        );
+        )
     }
 
     pub fn finalize_session_index(
@@ -3541,13 +3541,13 @@ impl CloudTarget {
                 },
             )?;
         }
-        return self.session_index_v3(
+        self.session_index_v3(
             ks.account_id,
             session_ref,
             Request::IndexFinalize {
                 index_id: Hex(index_id),
             },
-        );
+        )
     }
 
     fn session_index_v3(

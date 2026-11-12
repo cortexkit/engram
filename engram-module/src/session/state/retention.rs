@@ -518,7 +518,7 @@ fn plan_step<W: WalSource, U: TailUploader>(
         let mut material = body.session_ref.to_vec();
         material.extend_from_slice(&claim.to_le_bytes());
         material.extend_from_slice(domain);
-        let id = blake3::hash(&material).as_bytes()[..16].try_into().unwrap();
+        let id = super::super::writer::fresh_object_id();
         let context = ObjectContext {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,

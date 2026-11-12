@@ -8637,6 +8637,13 @@ impl EngramState {
                     .map_err(|e| ("writer_fold_failed".into(), e))?;
                 match if due {
                     self.drive_session_writer(&target, &ks, session_ref, false)
+                } else if let Some(reason) =
+                    session::WriterDeferral::for_row(&engram_store::LeaseRow {
+                        pub_ok,
+                        ..row.clone()
+                    })
+                {
+                    Ok(session::WriterOutcome::Deferred(reason))
                 } else {
                     Ok(session::WriterOutcome::Uploaded(0))
                 } {
@@ -8792,6 +8799,15 @@ impl EngramState {
         }
         let recover = attempt;
         let mut result = recover();
+        let fresh_plan = match result.as_ref().err().map(|(code, _)| code.as_str()) {
+            Some("object_replan_fold") => Some(true),
+            Some("object_replan_compaction") => Some(false),
+            _ => None,
+        };
+        if let Some(force_fold) = fresh_plan {
+            result =
+                self.drive_session_writer_once_in_store(target, ks, session_ref, force_fold, store);
+        }
         if result
             .as_ref()
             .is_err_and(|(code, _)| code == "batch_floor")
@@ -8995,6 +9011,8 @@ impl EngramState {
         force_fold: bool,
         store: &engram_store::EngramStore,
     ) -> Result<session::WriterOutcome, (String, String)> {
+        let cache = session_door::read_cache(self, ks, session_ref)?;
+        let _cache = session::read_cache::writer_scope(cache);
         // Final folds must finish before handoff; ordinary admission and timer
         // uploads can defer until the independent renewal job resolves doubt.
         let row =
@@ -10615,7 +10633,7 @@ impl EngramState {
                 }
             }
             let after = runtime.lock().expect("device lease").next_renewal();
-            return Outcome::Scheduled { remaining, after };
+            Outcome::Scheduled { remaining, after }
         }
     }
 
@@ -13027,15 +13045,6 @@ fn read_session_header_interval(
         .collect()
 }
 
-fn header_archive_object_id(session_ref: [u8; 16], claim_seq: u64, archive: &[u8]) -> [u8; 16] {
-    let mut material = Vec::with_capacity(16 + 8 + 32 + 24);
-    material.extend_from_slice(b"engram/v1/header-archive");
-    material.extend_from_slice(&session_ref);
-    material.extend_from_slice(&claim_seq.to_le_bytes());
-    material.extend_from_slice(blake3::hash(archive).as_bytes());
-    blake3::hash(&material).as_bytes()[..16].try_into().unwrap()
-}
-
 fn prepare_header_archive_upload(
     account_id: [u8; 16],
     keyset_id: [u8; 16],
@@ -13051,7 +13060,7 @@ fn prepare_header_archive_upload(
     ),
     String,
 > {
-    let object_id = header_archive_object_id(session_ref, claim_seq, archive);
+    let object_id = session::writer::fresh_object_id();
     let context = engram_core::envelope::ObjectContext {
         account_id,
         keyset_id,
@@ -13827,6 +13836,83 @@ fn recover_expired_fold_v3(
     Ok(true)
 }
 
+fn retire_unsent_fold_for_fresh_ids(
+    store: &engram_store::EngramStore,
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session: [u8; 16],
+    plan: &engram_store::WriterFoldPlan,
+) -> Result<bool, (String, String)> {
+    if store.writer_fold_cas_sent(session).map_err(store_error)?
+        || store
+            .session_cas_intent_v3(session)
+            .map_err(store_error)?
+            .is_some()
+    {
+        return Ok(false);
+    }
+    let failed = |e| ("writer_fold_failed".into(), e);
+    let mut journal = read_fold_journal(store, session).map_err(failed)?;
+    let publication = journal
+        .publications
+        .iter()
+        .find(|p| p.plan == *plan)
+        .ok_or_else(|| failed("fold publication missing".into()))?;
+    let request = engram_core::cloud::session_gateway::TokenCasRequest::decode_with_optional_ack(
+        &publication.cas_payload,
+    )
+    .map_err(|e| failed(format!("saved CAS: {e:?}")))?;
+    let (_, current) =
+        session::device_lease::read(target, ks.account_id, session).map_err(cloud_route_error)?;
+    let Some(current) = current else {
+        return Ok(false);
+    };
+    if current.holder_device.0 != ks.device_pseudonym
+        || current.holder_term != plan.lease_term
+        || !current.holder_lease_unexpired
+        || current.head.seq.checked_add(1) != Some(plan.token_seq)
+        || current.head.token_digest.map_or([0; 32], |d| d.0) != request.expected_blob_b3
+    {
+        return Ok(false);
+    }
+    let _guard = FOLD_RECOVERY_LANE
+        .lock()
+        .map_err(|e| failed(e.to_string()))?;
+    // No CAS was sent. ObjectExists or ObjectBeingDeleted from a claim or PUT
+    // therefore permits retiring the candidate without racing a publication.
+    // The atomic replan operation keeps all retained WAL
+    // while removing its old receipts and proposed publication bindings.
+    if store.writer_fold_cas_sent(session).map_err(store_error)? {
+        return Ok(false);
+    };
+    journal
+        .publications
+        .retain(|p| p.plan.token_header_hash != plan.token_header_hash);
+    journal
+        .expiries
+        .retain(|(id, _)| !plan.objects.iter().any(|o| o.object_id == *id));
+    journal.flush_requested = true;
+    journal.flush_backlog = false;
+    journal.replan_pending = true;
+    store
+        .replan_expired_session_fold_v3(
+            session,
+            plan,
+            &serde_json::to_vec(&journal).map_err(|e| failed(e.to_string()))?,
+            0,
+        )
+        .map_err(store_error)?;
+    let runtime = target
+        .session_runtime(ks.account_id)
+        .map_err(cloud_route_error)?;
+    let mut runtime = runtime.lock().expect("device lease");
+    for object in &plan.objects {
+        runtime.receipts.remove(&object.object_id);
+        runtime.upload_metadata.remove(&object.object_id);
+    }
+    Ok(true)
+}
+
 fn resume_writer_fold(
     store: &engram_store::EngramStore,
     target: &cloud::CloudTarget,
@@ -13867,6 +13953,22 @@ fn resume_writer_fold(
         },
     ) {
         let expired = session::lease_driver::upload_cloud_error(error);
+        if matches!(
+            expired,
+            session::writer::UploadError::ObjectExists
+                | session::writer::UploadError::ObjectBeingDeleted
+        ) && retire_unsent_fold_for_fresh_ids(store, target, ks, session, plan)?
+        {
+            let code = if plan.kind == engram_store::WriterFoldKind::Compaction {
+                "object_replan_compaction"
+            } else {
+                "object_replan_fold"
+            };
+            return Err((
+                code.into(),
+                "refused immutable identities retired; replanning from retained input".into(),
+            ));
+        }
         if expired == session::writer::UploadError::ClaimExpired
             && recover_expired_fold_v3(store, target, ks, session, plan, true)?
         {
@@ -14172,8 +14274,8 @@ fn writer_compaction_step<W: session::writer::WalSource, U: session::writer::Tai
     let header_interval = read_session_header_interval(target, ks.account_id, session_ref)
         .map_err(failed)?
         .len();
-    // The Session DO refuses a marker-less CAS once the interval reaches the
-    // limit; only an ordinary fold's marker can archive it.
+    // At the interval limit a CAS needs an ordinary fold marker naming the
+    // uploaded header archive; that marker lets the account reset its interval.
     if header_interval >= engram_core::cloud::token::HEADER_INTERVAL_LIMIT {
         return Ok(());
     }
@@ -14261,7 +14363,7 @@ fn writer_compaction_step<W: session::writer::WalSource, U: session::writer::Tai
         token_claim_seq,
     )
     .map_err(failed)?;
-    // Every top-level index of the new commit is listed, so the Session DO
+    // Every top-level index of the new commit is listed, so the account
     // requires each one to be registered and finalized.
     let payload = request
         .encode_with_index_ids(&step.index_ids)
@@ -14582,6 +14684,8 @@ fn read_current_session_token_cached(
     )>,
     String,
 > {
+    let writer_cache = session::read_cache::writer_cache();
+    let cache = cache.or(writer_cache.as_ref());
     let (blob, was_cached) = if let Some(cache) = cache {
         let value = target
             .session_status(ks.account_id, session_ref)
@@ -14591,13 +14695,14 @@ fn read_current_session_token_cached(
         };
         let cached = cache.get(object_id)?;
         let was_cached = cached.is_some();
-        let wire = match cached {
-            Some(wire) => wire,
-            None => target
-                .get_object(&object_id)
-                .map_err(|error| format!("session token read failed: {error:?}"))?
-                .ok_or("session token head object is absent")?,
-        };
+        let wire =
+            match cached.or_else(|| target.uploaded_session_metadata(ks.account_id, object_id)) {
+                Some(wire) => wire,
+                None => target
+                    .get_object(&object_id)
+                    .map_err(|error| format!("session token read failed: {error:?}"))?
+                    .ok_or("session token head object is absent")?,
+            };
         (
             engram_core::cloud::token::TokenBlob::from_wire(object_id, wire)
                 .map_err(|error| format!("current token is malformed: {error:?}"))?,
@@ -39500,10 +39605,16 @@ mod tests {
                     "Active session changed: {field}"
                 );
             }
+            // A device lease lapse invalidates every bind on that device. The
+            // other container's WAL and journal stay intact, but its former
+            // per-container grant is no longer permission to append.
+            let held = store.session_wal_held_range(active).unwrap();
             assert_eq!(
-                door_admit(&state, active, 4, b"zz").unwrap()["durableOffset"],
-                6
+                door_admit(&state, active, 4, b"zz").unwrap_err()["error"],
+                "lease_unavailable"
             );
+            assert_eq!(store.session_wal_held_range(active).unwrap(), held);
+            assert_eq!(door_offsets(&state, active).unwrap()["durableOffset"], 4);
         }
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
@@ -40089,6 +40200,24 @@ mod tests {
             .unwrap()
             .require_upload()
             .unwrap();
+        // Admission clears a transient entitlement block before projecting the
+        // writer status, including when cadence prevents an upload attempt.
+        session_fix_pub(&state, marker, engram_store::LeasePubOk::EntitlementBlocked);
+        let mut poll = params.clone();
+        poll.as_object_mut().unwrap().remove("walBytes");
+        let cleared = state.session_admit(&poll).unwrap();
+        assert!(cleared["writerUpload"]["deferred"].is_null(), "{cleared}");
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .get_lease_state(marker)
+                .unwrap()
+                .unwrap()
+                .pub_ok,
+            engram_store::LeasePubOk::Ok
+        );
         session_fix_pub(&state, marker, engram_store::LeasePubOk::QuotaBlocked);
         params["walBytes"] = "bbcc".into();
         assert_eq!(
@@ -40574,7 +40703,6 @@ mod tests {
             ks: &keystore::Keystore,
             id: [u8; 16],
         ) {
-            let _ = (state, id);
             target.ensure_worker_token(ks).unwrap();
             session::device_lease::alias_fixture(target, ks.account_id, ks.device_pseudonym);
             target
@@ -40584,6 +40712,17 @@ mod tests {
                 .unwrap()
                 .renew(target, ks.account_id)
                 .unwrap();
+            // Algorithm fixtures may explicitly drive the next cycle, but must
+            // still wait out the native 250-ms minimum before preparing tails.
+            if let Some((retry_at, _)) = state.store.as_ref().unwrap().writer_schedule(id).unwrap()
+            {
+                let wait = retry_at.saturating_sub(session_wall_now_ms());
+                assert!(
+                    wait <= 5_000,
+                    "unexpected non-spacing retry in a scale fixture: {wait}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(wait + 1));
+            }
         }
 
         fn append(
@@ -41622,6 +41761,15 @@ mod tests {
             let full = fold(&state, &target, &ks, id, limits, &proxy, &mut slabs);
             assert_eq!(full.indexes.len(), 1);
             assert_eq!(full.indexes[0].1.entries.len(), limits.fanout);
+            // The next synthetic layout replaces all commit children. Use a
+            // fresh bound container rather than deleting the first layout's
+            // archived ancestry while keeping its signed predecessor chain.
+            let id = *b"fold-worst-next!";
+            let params = json!({"sessionRef":hex16(&id),"workerUrl":target.base_url,"accountJwt":target.jwt});
+            state.session_register(&params).unwrap();
+            session_fix_acquire(&state, &target, id);
+            session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+            state.drive_session_writer(&target, &ks, id, true).unwrap();
             let overhead = session::records::encode(&session::records::Record {
                 stream: "host".into(),
                 offset: 0,
@@ -41768,15 +41916,19 @@ mod tests {
                 .and_then(|(_, t)| t.body.folded_commit)
                 .map(|r| session::state::read_commit(target, ks, &r).unwrap());
             proxy.take_requests();
+            WRITER_FOLD_CRASH.with(|point| point.set(Some("after_plan")));
+            let error = state
+                .drive_session_writer(target, ks, id, true)
+                .err()
+                .expect("native fold plan must be persisted before sending");
+            WRITER_FOLD_CRASH.with(|point| point.set(None));
+            assert!(error.1.contains("after_plan"), "{error:?}");
+            // Native CAS completion immediately retires the journal. Capture
+            // the persisted immutable plan before sending, then measure its
+            // normal restart path through confirmation.
+            let saved = store.pending_writer_fold_plan(id).unwrap().unwrap();
             state.drive_session_writer(target, ks, id, true).unwrap();
             let requests = proxy.take_requests();
-            let saved = read_fold_journal(state.store.as_ref().unwrap(), id)
-                .unwrap()
-                .publications
-                .last()
-                .unwrap()
-                .plan
-                .clone();
             let (_, token) = read_current_session_token(target, ks, id).unwrap().unwrap();
             let commit_ref = token.body.folded_commit.unwrap();
             let plan = IncrementalFoldPlan {
@@ -41858,6 +42010,7 @@ mod tests {
             let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
             let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
             target.ensure_worker_token(&ks).unwrap();
+            session::device_lease::alias_fixture(&target, ks.account_id, ks.device_pseudonym);
             let overhead = session::records::encode(&session::records::Record {
                 stream: "host".into(),
                 offset: 0,
@@ -41899,6 +42052,7 @@ mod tests {
             let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
             let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
             target.ensure_worker_token(&ks).unwrap();
+            session::device_lease::alias_fixture(&target, ks.account_id, ks.device_pseudonym);
             let mut expected = Vec::new();
             // Two records make retention_floor < last_seq nontrivial while
             // still fitting in one open slab across the crash and restart.
@@ -41915,13 +42069,13 @@ mod tests {
                     .is_ok(),
                 "tail upload must retain the WAL"
             );
-            WRITER_FOLD_CRASH.with(|p| p.set(Some("after_cas")));
+            WRITER_FOLD_CRASH.with(|p| p.set(Some("after_v3_cas")));
             let error = state
                 .drive_session_writer(&target, &ks, id, true)
                 .err()
                 .expect("injected crash must be reached");
             WRITER_FOLD_CRASH.with(|p| p.set(None));
-            assert!(error.1.contains("after_cas"), "{error:?}");
+            assert!(error.1.contains("after_v3_cas"), "{error:?}");
             let pending = state
                 .store
                 .as_ref()
@@ -41971,6 +42125,7 @@ mod tests {
             let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
             let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
             target.ensure_worker_token(&ks).unwrap();
+            session::device_lease::alias_fixture(&target, ks.account_id, ks.device_pseudonym);
             let mut expected = Vec::new();
             // Keep multiple retained tails so a restarted cursor must skip
             // both old uploads before publishing the one-record suffix.

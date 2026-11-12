@@ -34,13 +34,11 @@ fn open_object(
     kind: ObjectType,
     cache: Option<&super::read_cache::ReadCache>,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let cached = cache
-        .map(|cache| cache.get(id))
-        .transpose()?
-        .flatten()
-        .or_else(|| target.uploaded_session_metadata(ks.account_id, id));
+    let writer_cache = super::read_cache::writer_cache();
+    let cache = cache.or(writer_cache.as_ref());
+    let cached = cache.map(|cache| cache.get(id)).transpose()?.flatten();
     let was_cached = cached.is_some();
-    let wire = match cached {
+    let wire = match cached.or_else(|| target.uploaded_session_metadata(ks.account_id, id)) {
         Some(wire) => wire,
         None => target
             .get_object(&id)
@@ -736,7 +734,7 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
         let mut material = body.session_ref.to_vec();
         material.extend_from_slice(&seq.to_le_bytes());
         material.extend_from_slice(domain);
-        let id = blake3::hash(&material).as_bytes()[..16].try_into().unwrap();
+        let id = super::writer::fresh_object_id();
         let context = ObjectContext {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,

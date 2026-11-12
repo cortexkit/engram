@@ -164,7 +164,7 @@ fn cloud_rows(
     let closure = stored_closure(&db, id);
     let open: u64 = db
         .query_row(
-            "SELECT COUNT(*) FROM v3_claim_batches WHERE domain=1 AND owner=?1 AND state IN (0,1)",
+            "SELECT COUNT(*) FROM v3_claim_batches WHERE domain=1 AND owner=?1 AND state IN (0,2)",
             [id.as_slice()],
             |r| r.get(0),
         )
@@ -367,24 +367,40 @@ fn session_trim_takeover_imports_floor_and_finishes_sweep_real_worker() {
         .compaction_cursor(id)
         .unwrap()
         .is_none());
-    // An idle writer need not touch the lease. The returning device's normal
-    // renewal tick must observe the foreign holder before it can publish again.
+    // Device renewal does not renew a container. A returning process must bind
+    // before admission; clear only its ephemeral binding to model that restart
+    // and make the normal door perform the authoritative container read/bind.
     let old_ks = state.enrollment().unwrap();
     let before = read_current_session_token(&other_target, &other_ks, id)
         .unwrap()
         .unwrap()
         .1
         .body;
-    let transport = session::lease_driver::CloudLeaseTransport {
-        target: target.clone(),
-        account_id: old_ks.account_id,
-        session_ref: id,
-        holder: old_ks.device_pseudonym,
-    };
-    let mut driver =
-        session::lease_driver::LeaseDriver::load(state.store.as_ref().unwrap(), id, transport)
-            .unwrap();
-    let _ = driver.renew(session_wall_now_ms());
+    let held = state
+        .store
+        .as_ref()
+        .unwrap()
+        .session_wal_held_range(id)
+        .unwrap();
+    target
+        .session_runtime(old_ks.account_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .invalidate(id);
+    assert_eq!(
+        session_door::writable_using(&state, id, Some(target.clone())).unwrap_err()["error"],
+        "lease_held_elsewhere"
+    );
+    assert_eq!(
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .session_wal_held_range(id)
+            .unwrap(),
+        held
+    );
     assert_ne!(
         state
             .store
@@ -395,7 +411,7 @@ fn session_trim_takeover_imports_floor_and_finishes_sweep_real_worker() {
             .unwrap()
             .state,
         engram_store::LeaseState::Active,
-        "returning holder's renewal must observe the takeover"
+        "returning holder's bind must observe the takeover"
     );
     assert!(
         matches!(
@@ -404,7 +420,7 @@ fn session_trim_takeover_imports_floor_and_finishes_sweep_real_worker() {
                 .unwrap(),
             session::WriterOutcome::Deferred(session::WriterDeferral::LeaseNotActive(_))
         ),
-        "former holder refuses publication after the renewal tick"
+        "former holder refuses publication after the fenced bind"
     );
     let after = read_current_session_token(&other_target, &other_ks, id)
         .unwrap()

@@ -2556,7 +2556,18 @@ fn session_trim_prunes_local_wal_and_index_only_below_floor_real_worker() {
         let status = tokio::task::block_in_place(|| client.post_v2(account,"session",&json!({"operation":"v3.container_read","session_ref":hex(&SESSION)}),V2Credential::WorkerToken).unwrap().json().unwrap());
         let completed: u64 = db.query_row("SELECT completed_token_seq FROM writer_fold_watermarks WHERE session_ref=?1", rusqlite::params![SESSION.as_slice()], |r| r.get(0)).unwrap();
         assert!(status["container"]["head"]["seq"].as_u64().unwrap() >= completed, "pruning follows an accepted native head");
-        assert_eq!(status["container"]["last_cas_was_fold"],true,"pruning follows a folded head");
+        // Compaction publishes a folded ESC2 commit without an ordinary-fold
+        // marker. The native unit regression
+        // g3b_native_compaction_sent_uncertainty_unsent_discard_and_restart_fences_real_worker
+        // pins that distinction, so last_cas_was_fold is not a pruning fence.
+        let token = tokio::task::block_in_place(|| {
+            let id = fixed_hex(status["container"]["head"]["token_object_id"].as_str().unwrap());
+            let signed = SignedToken::decode_plaintext(&session_fixture_open(&client, &device.keys, id)).unwrap();
+            let key = SigningKey::from_bytes(&bytes::<32>(&device.keys,"device_seed"));
+            assert!(signed.verify(&key.verifying_key()),"the accepted token must authenticate its folded commit");
+            signed.body
+        });
+        assert!(token.folded_commit.is_some(),"pruning follows an authenticated folded head");
     });
 }
 
@@ -2992,4 +3003,78 @@ async fn assert_archives(stream: &mut tokio::net::TcpStream, route: (u16, u32), 
         indexed.iter().any(|id| !direct.contains(id)),
         "older archives remain indexed: {status}"
     );
+}
+
+#[test]
+#[ignore = "scale proof: delta-bounded transfer after cumulative 64 MiB and 256 MiB WAL histories"]
+fn session_full_wal_64_and_256_mib_fold_transfer_is_delta_bounded_real_worker() {
+    session_full_wal_fold_transfer(&[64, 256]);
+}
+
+#[test]
+fn session_claim_entry_maximum_fields_fit_the_512_byte_allowance() {
+    let claim = engram_core::client_ops::PublishClaim {
+        object_id: [255; 16],
+        object_type: u8::MAX,
+        wire_len: u64::MAX,
+        wire_b3: [255; 32],
+    };
+    let encoded = serde_json::to_vec(&claim).unwrap();
+    assert!(
+        encoded.len() <= 512,
+        "maximum native claim entry is {} bytes",
+        encoded.len()
+    );
+}
+
+#[test]
+fn session_trim_plane_two_refuses_without_cloud_changes_real_worker() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf = support::kdf();
+    let _serial = serial();
+    let Some(worker) = retention_worker(2) else {
+        return;
+    };
+    let account = [0xf3; 16];
+    let jwt = worker
+        .client_for_account(account)
+        .unwrap()
+        .account_jwt()
+        .to_owned();
+    tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
+        let mut device=RetentionDevice::enroll(&worker,&jwt).await;
+        device.admit(0,&[0x71;128]).await;
+        device.cover(128).await;
+        let params=json!({"sessionRef":hex(&SESSION),"workerUrl":device._session_proxy.as_ref().unwrap().url(),"accountJwt":jwt});
+        let handed=rpc(&mut device._operator,device._operator_route,200,"session.handoff",params.clone()).await;
+        assert_eq!(handed["result"]["leaseState"],"inactive");
+        let mut take=params;take["confirm"]=true.into();
+        assert_eq!(rpc(&mut device._operator,device._operator_route,201,"session.force_take",take).await["result"]["leaseState"],"active");
+        let client=tokio::task::block_in_place(||device.client(&worker,account));
+        let snapshot=|| {
+            let response=reqwest::blocking::Client::builder().pool_max_idle_per_host(0).build().unwrap()
+                .get(format!("{}/a/{}/state",worker.base_url(),hex(&account)))
+                .bearer_auth(client.worker_token().unwrap()).send().unwrap();
+            assert_eq!(response.status(),200);
+            let state:Value=serde_json::from_slice(&response.bytes().unwrap()).unwrap();
+            let status=client.post_v2(account,"session",&json!({"operation":"v3.container_read","session_ref":hex(&SESSION)}),V2Credential::WorkerToken).unwrap().json().unwrap();
+            json!({"used":state["used_bytes"],"pending":state["pending_deletion"],"registers":state["v3"]["registers"],"head":status["container"]["head"],"set":status["container"]["set"],"closure":status["container"]["closure_digest"]})
+        };
+        let before=tokio::task::block_in_place(snapshot);
+        for (method,params) in [
+            ("session.checkpoint",json!({"sessionRef":hex(&SESSION),"start":64,"end":128})),
+            ("session.trim",json!({"sessionRef":hex(&SESSION),"floor":64})),
+        ] {
+            let error=rpc_error(&mut device.stream,device.stream_route,110,method,params).await;
+            assert_eq!(error["code"],"plane_version_unsupported","plane two must refuse {method} before changing retention state");
+        }
+        assert_eq!(tokio::task::block_in_place(snapshot),before,"plane refusals must not change the cloud");
+        let db=rusqlite::Connection::open(device.daemon.temp_dir.join("data/cortexkit/engram/store.db")).unwrap();
+        for table in ["session_checkpoints","session_trim_requests"] {
+            let n:u64=db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get(0)).unwrap();
+            assert_eq!(n,0,"plane refusals must not write {table}");
+        }
+    });
 }

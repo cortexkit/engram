@@ -298,7 +298,9 @@ impl DeviceLease {
             .map(|c| c.head.clone())
             .unwrap_or_else(empty_head);
         let generation = container.as_ref().map_or(0, |c| c.bind_gen);
-        let request = if force {
+        // Taking requires an existing row. Even an operator-confirmed first
+        // acquisition creates the container with the sole creation operation.
+        let request = if force && container.is_some() {
             SessionRequest::ContainerTake {
                 session_ref: Hex(session),
                 term: self.term,

@@ -3,7 +3,7 @@ mod session_v3_g3b {
     use engram_worker_harness::proxy::RecordingProxy;
     use std::collections::BTreeMap;
 
-    fn records(state: &EngramState, id: [u8; 16]) -> Vec<session::records::Record> {
+    pub(super) fn records(state: &EngramState, id: [u8; 16]) -> Vec<session::records::Record> {
         (0..6)
             .map(|n| {
                 let record = session::records::Record {
@@ -819,6 +819,389 @@ mod session_v3_g3b_header_limit {
             store.session_trim_status(id, "s").unwrap().committed_floor,
             floor
         );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+mod session_v3_g3b_rejected_fold {
+    use super::*;
+    use engram_worker_harness::proxy::RecordingProxy;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn g3b_native_fold_object_exists_replans_fresh_ids_without_losing_wal_real_worker() {
+        run(false);
+    }
+    #[test]
+    fn g3b_native_fold_object_being_deleted_replans_fresh_ids_without_losing_wal_real_worker() {
+        run(true);
+    }
+
+    fn run(deleting: bool) {
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = [if deleting { 0x62 } else { 0x61 }; 16];
+        let Some((worker, path, state, _, mut params)) = session_v3_worker(id) else {
+            return;
+        };
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        params["workerUrl"] = proxy.url().into();
+        let target = cloud::CloudTarget::new(
+            proxy.url(),
+            params["accountJwt"].as_str().unwrap().into(),
+            None,
+        );
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        let expected = session_v3_g3b::records(&state, id);
+        let ks = state.enrollment().unwrap();
+        let client = worker.client_for_account(ks.account_id).unwrap();
+        let rejected = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let observed = rejected.clone();
+        let mut injected = false;
+        proxy.set_fault(Some(Box::new(move |r| {
+            if let Some(body)=r.json_body.as_ref().filter(|b|b["operation"]=="v3.session_claim_batch") {
+                if observed.lock().unwrap().is_none() {
+                    let claim:engram_core::client_ops::PublishClaim=serde_json::from_value(body["claims"][0].clone()).unwrap();
+                    *observed.lock().unwrap()=Some(claim.object_id);
+                }
+            }
+            if let Some(object)=*observed.lock().unwrap() {
+                let claim=r.json_body.as_ref().is_some_and(|b|b["operation"]=="v3.session_claim_batch");
+                if !injected && ((deleting && claim) || (!deleting && r.method=="PUT" && r.path.ends_with(&hex16(&object)))) {
+                    injected=true;
+                    let data=if deleting {json!({"action":"deleted","id":object,"deleted_at":0,"state":0})}
+                        else {json!({"action":"object","key":format!("{}/{}",hex16(&ks.account_id),hex16(&object)),"bytes":[1,2,3]})};
+                    let reply=client.post_v2(ks.account_id,"test-v3",&json!({"operation":"sweep_fixture","data":data}),engram_worker_harness::V2Credential::AccountJwt).unwrap();
+                    assert_eq!(reply.status,200,"{}",reply.text());
+                }
+            }
+            None
+        })));
+        proxy.take_requests();
+        let result = state.drive_session_writer(&target, &ks, id, true);
+        assert!(
+            result.is_ok(),
+            "a refused fresh fold must replan, not strand WAL: {:?}",
+            result.err()
+        );
+        let rejected = rejected.lock().unwrap().unwrap();
+        let requests = proxy.take_requests();
+        let batches: Vec<_> = requests
+            .iter()
+            .filter_map(|r| r.json_body.as_ref())
+            .filter(|b| b["operation"] == "v3.session_claim_batch")
+            .collect();
+        assert_eq!(batches.len(), 2, "one bounded fresh-plan retry");
+        let ids = |body: &serde_json::Value| {
+            body["claims"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["object_id"].as_str().unwrap().to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        assert!(
+            ids(batches[0]).is_disjoint(&ids(batches[1])),
+            "a refused plan's identities must never be retried"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method == "PUT" && r.path.ends_with(&hex16(&rejected)))
+                .count(),
+            usize::from(!deleting)
+        );
+        proxy.set_fault(None);
+        state.session_handoff(&params).unwrap();
+        let (_, token) = read_current_session_token(&target, &ks, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            session::state::read_records(&target, &ks, &token.body)
+                .unwrap()
+                .0,
+            expected
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+mod session_v3_g3b_ancestry {
+    use super::*;
+    use engram_worker_harness::proxy::RecordingProxy;
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            cloud::SESSION_TEST_NOW_MS.with(|p| p.set(None));
+            WRITER_FOLD_CRASH.with(|p| p.set(None));
+        }
+    }
+
+    #[test]
+    fn g3b_native_delayed_reconciliation_uses_archived_header_not_new_head_real_worker() {
+        delayed(true);
+    }
+    #[test]
+    fn g3b_native_unpublished_fold_loses_term_without_losing_retained_bindings_real_worker() {
+        delayed(false);
+    }
+
+    fn delayed(landed: bool) {
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = Reset;
+        let id = [if landed { 0x65 } else { 0x66 }; 16];
+        let Some((worker, path, producer, _, mut params)) = session_v3_worker(id) else {
+            return;
+        };
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        params["workerUrl"] = proxy.url().into();
+        let target = cloud::CloudTarget::new(
+            proxy.url(),
+            params["accountJwt"].as_str().unwrap().into(),
+            None,
+        );
+        session_fix_acquire(&producer, &target, id);
+        session_fix_pub(&producer, id, engram_store::LeasePubOk::Ok);
+        session_v3_g3b::records(&producer, id);
+        let ks = producer.enrollment().unwrap();
+        let store = producer.store.as_ref().unwrap();
+        producer
+            .drive_session_writer_once(&target, &ks, id, true)
+            .unwrap();
+        for n in 0..2u64 {
+            store
+                .append_session_record(id, "host", Some(5_400_000 + n * 65_536), 65_536, |offset| {
+                    session::records::encode(&session::records::Record {
+                        stream: "host".into(),
+                        offset,
+                        bytes: vec![0xa0 + n as u8; 65_536],
+                    })
+                })
+                .unwrap();
+        }
+        let point = if landed {
+            "after_v3_cas"
+        } else {
+            "after_v3_uploads"
+        };
+        WRITER_FOLD_CRASH.with(|p| p.set(Some(point)));
+        let stopped = producer
+            .drive_session_writer_once(&target, &ks, id, true)
+            .err()
+            .expect("interrupt the second fold");
+        WRITER_FOLD_CRASH.with(|p| p.set(None));
+        assert!(stopped.1.contains(point), "{stopped:?}");
+        let plan = store.pending_writer_fold_plan(id).unwrap().unwrap();
+        let held = store.session_wal_held_range(id).unwrap();
+        let bindings = |store: &engram_store::EngramStore| {
+            store
+                .completed_tail_uploads(id)
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    (
+                        r.claim.object_id,
+                        r.claim.first_seq,
+                        r.claim.last_seq,
+                        r.wire_len,
+                        r.wire_b3,
+                        r.claim.claim_seq,
+                        r.claim.account_generation,
+                        r.claim.key_epoch,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let retained_bindings = bindings(store);
+        if !landed {
+            assert!(
+                !retained_bindings.is_empty(),
+                "the uncommitted publication must retain its prepared tail bindings"
+            );
+        }
+        let snapshot = path.join("delayed-journal.db");
+        {
+            let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+            let busy: u64 = db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(busy, 0);
+            std::fs::copy(path.join("store.db"), &snapshot).unwrap();
+        }
+        if landed {
+            reconcile_pending_fold(store, &target, &ks, id).unwrap();
+        } else {
+            assert!(!store.writer_fold_cas_sent(id).unwrap());
+            store
+                .discard_writer_fold_plan(id, plan.token_header_hash)
+                .unwrap();
+            let mut journal = read_fold_journal(store, id).unwrap();
+            journal.publications.clear();
+            journal.expiries.clear();
+            write_fold_journal(store, id, &journal).unwrap();
+            cloud::SESSION_TEST_NOW_MS.with(|p| p.set(Some(session_wall_now_ms() + 120_000)));
+            target
+                .session_runtime(ks.account_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .expire_for_test();
+            let mut row = store.get_lease_state(id).unwrap().unwrap();
+            row.state = engram_store::LeaseState::LocalOnly;
+            store.put_lease_state(&row).unwrap();
+            store
+                .put_lease_loss_cause(id, Some(engram_store::LeaseLossCause::Expired))
+                .unwrap();
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target: target.clone(),
+                account_id: ks.account_id,
+                session_ref: id,
+                holder: ks.device_pseudonym,
+            };
+            session::lease_driver::LeaseDriver::load(store, id, transport)
+                .unwrap()
+                .recover_expired()
+                .unwrap();
+            producer.complete_takeover_verify(&target, &ks, id).unwrap();
+            session_fix_pub(&producer, id, engram_store::LeasePubOk::Ok);
+        }
+        producer
+            .drive_session_writer_once(&target, &ks, id, true)
+            .unwrap();
+        let current = session::device_lease::read(&target, ks.account_id, id)
+            .unwrap()
+            .1
+            .unwrap();
+        assert_ne!(current.head.header_hash.unwrap().0, plan.token_header_hash);
+        if landed {
+            assert!(current
+                .header_interval
+                .iter()
+                .all(|h| h.0.hash().unwrap() != plan.token_header_hash));
+            assert!(!current.cumulative_archive_index.is_empty());
+            assert!(current.head.seq > plan.token_seq);
+        } else {
+            assert!(current.holder_term > plan.lease_term);
+        }
+        drop(producer);
+        // Keep the running Worker but rewind only the local journal. This
+        // models confirmation delayed past another publication, not an account
+        // rollback or a second writer sharing an unexpired device grant.
+        for suffix in ["-wal", "-shm"] {
+            let file = path.join(format!("store.db{suffix}"));
+            if file.exists() {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+        std::fs::copy(&snapshot, path.join("store.db")).unwrap();
+        target
+            .session_runtime(ks.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .invalidate(id);
+        let (_, delayed) = ceremony_test_state_at(path.clone());
+        let store = delayed.store.as_ref().unwrap();
+        proxy.take_requests();
+        reconcile_pending_fold(store, &target, &ks, id).unwrap();
+        let requests = proxy.take_requests();
+        assert!(
+            requests.iter().all(|r| r.method != "PUT"
+                && !r.json_body.as_ref().is_some_and(|b| matches!(
+                    b["operation"].as_str(),
+                    Some("v3.session_cas" | "v3.session_claim_batch")
+                ))),
+            "reconciliation is read-only: {requests:?}"
+        );
+        assert!(store.pending_writer_fold_plan(id).unwrap().is_none());
+        if landed {
+            assert_eq!(
+                store
+                    .writer_fold_watermarks(id)
+                    .unwrap()
+                    .unwrap()
+                    .completed_token_seq,
+                plan.token_seq,
+                "archived ancestry completes the saved fold, not the newer head"
+            );
+        } else {
+            assert_eq!(store.session_wal_held_range(id).unwrap(), held);
+            assert_eq!(
+                bindings(store),
+                retained_bindings,
+                "a fenced unpublished fold must not discard retained input bindings"
+            );
+        }
+        assert_eq!(
+            session::device_lease::read(&target, ks.account_id, id)
+                .unwrap()
+                .1
+                .unwrap()
+                .head,
+            current.head
+        );
+        drop(delayed);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+mod session_v3_g3b_first_force {
+    use super::*;
+    use engram_worker_harness::proxy::RecordingProxy;
+
+    #[test]
+    fn g3b_native_force_take_creates_an_absent_container_only_by_bind_real_worker() {
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = [0x68; 16];
+        let Some((worker, path, state, _, mut params)) = session_v3_worker(id) else {
+            return;
+        };
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        params["workerUrl"] = proxy.url().into();
+        params["confirm"] = true.into();
+        let ks = state.enrollment().unwrap();
+        let target = cloud::CloudTarget::new(
+            proxy.url(),
+            params["accountJwt"].as_str().unwrap().into(),
+            None,
+        );
+        target.ensure_worker_token(&ks).unwrap();
+        assert!(session::device_lease::read(&target, ks.account_id, id)
+            .unwrap()
+            .1
+            .is_none());
+        proxy.take_requests();
+        let acquired = state.session_force_take(&params);
+        assert!(
+            acquired.is_ok(),
+            "a first force-take must bind the absent row: {acquired:?}"
+        );
+        assert_eq!(acquired.unwrap()["leaseState"], "active");
+        let requests = proxy.take_requests();
+        let operations: Vec<_> = requests
+            .iter()
+            .filter_map(|r| r.json_body.as_ref())
+            .filter_map(|b| b["operation"].as_str())
+            .collect();
+        assert!(operations.contains(&"v3.container_bind"));
+        assert!(
+            !operations.contains(&"v3.container_take"),
+            "take cannot create a container: {operations:?}"
+        );
+        assert!(session::device_lease::admits(
+            ks.account_id,
+            ks.device_pseudonym,
+            id
+        ));
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }

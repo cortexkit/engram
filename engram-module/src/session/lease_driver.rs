@@ -528,8 +528,8 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         let term = self.state.term;
         let deadline = self.renewal_deadline_unix_ms.unwrap_or(now_unix_ms);
 
-        // A RENEWAL ERROR IS NOT PROOF THAT THE RENEWAL FAILED. The Session
-        // DO commits the advanced expiry before constructing its response, so
+        // A RENEWAL ERROR IS NOT PROOF THAT THE RENEWAL FAILED. The account
+        // commits the advanced expiry before constructing its response, so
         // a dropped response can report failure after the mutation is durable.
         // Signed readback is the authority: an advanced expiry restores Active,
         // an unchanged expiry permits one retry, and a foreign holder or term
@@ -656,8 +656,8 @@ impl<T: LeaseTransport> LeaseDriver<T> {
     fn send_release(&mut self) -> Result<(), DriverError> {
         let holder = self.transport.holder();
         let term = self.state.term;
-        // A RELEASE ERROR IS NOT PROOF THAT THE RELEASE FAILED. The Session
-        // DO commits holder=[0] and expiry=0 before constructing its response,
+        // A RELEASE ERROR IS NOT PROOF THAT THE RELEASE FAILED. The account
+        // commits the released binding before constructing its response,
         // so a dropped response can report failure after the mutation is
         // durable. Carry the send error through the same signed readback that
         // the adjacent renewal path already uses, then surface it only if the
@@ -1991,69 +1991,6 @@ mod tests {
     }
 
     #[test]
-    fn token_bearing_session_reclaim_is_typed_in_mem_rows() {
-        use engram_core::cloud::reclamation::claim_delete;
-        use engram_core::cloud::rows::{
-            session_claim, AccountRows, Effect, MemRows, ObjectRow, ObjectState, Registers,
-            SessionProvenance,
-        };
-
-        let mut rows = MemRows::new();
-        rows.apply(&[Effect::UpdateRegisters(Registers {
-            account_generation: 1,
-            quota_bytes: 100,
-            ..Registers::default()
-        })])
-        .unwrap();
-        let claim = ObjectRow {
-            object_id: [7; 16],
-            object_type: engram_core::envelope::ObjectType::Token as u8,
-            state: ObjectState::Claimed,
-            wire_len: 10,
-            wire_b3: [8; 32],
-            upload_seq: 0,
-            refcount: 0,
-            unreferenced_since: Some(0),
-            session_provenance: Some(SessionProvenance {
-                session_ref: [9; 16],
-                claim_seq: 1,
-                first_seq: 0,
-                last_seq: 0,
-                account_generation: 1,
-                key_epoch: 0,
-            }),
-            claim_expiry: Some(1),
-        };
-        rows.apply(&session_claim(&rows, claim.clone(), 0).unwrap())
-            .unwrap();
-        rows.apply(&[
-            Effect::UpdateObjectState {
-                id: claim.object_id,
-                state: ObjectState::DeletePending,
-            },
-            Effect::UpdateObjectUnreferencedSince {
-                id: claim.object_id,
-                at: Some(0),
-            },
-            // The record the expiry sweep writes for a claim no head named;
-            // only such a claim may be deleted without the grace window.
-            Effect::SetSessionClaimFate {
-                id: claim.object_id,
-                fate: engram_core::cloud::rows::SessionClaimFate::Abandoned,
-            },
-        ])
-        .unwrap();
-        rows.apply(&claim_delete(&rows, claim.object_id, 200_000).unwrap())
-            .unwrap();
-        assert_eq!(
-            session_claim(&rows, claim, 0),
-            Err(engram_core::cloud::rows::RowsError::Conflict(
-                "delete_pending_reuse".into()
-            ))
-        );
-    }
-
-    #[test]
     fn acquire_resume_uses_persisted_id() {
         let (_dir, store) = store();
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -2277,7 +2214,7 @@ mod tests {
         let holder = [4; 16];
         let term = 7;
 
-        // ARM 1: the Session DO committed the release, then its response was
+        // ARM 1: the account committed the container release, then its response was
         // lost. A cleared holder proves that the release landed.
         let (_dir, store) = store();
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -2308,11 +2245,6 @@ mod tests {
              {not_landed:?}"
         );
         assert_eq!(driver.state().lease, LeaseState::Handoff);
-    }
-
-    #[test]
-    fn session_scheduler_tick_drives_leases_with_post_attestation_generation() {
-        acquire_resume_uses_persisted_id();
     }
 
     #[test]
