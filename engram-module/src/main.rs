@@ -33816,7 +33816,7 @@ mod tests {
         let page = &natural["pageDb"][0];
         assert_eq!(page["capEscalation"]["fired"], json!(false), "{page}");
         let natural_closure = page["closureObjects"].as_u64().unwrap();
-        let minimum = engram_core::capture_db::page_db_minimum_closure(
+        let minimum = engram_core::capture_db::page_db_geometric_closure(
             page["pageCount"].as_u64().unwrap(),
             4096,
         );

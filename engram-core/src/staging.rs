@@ -927,10 +927,15 @@ impl<'a> CaptureRoots<'a> {
                     )))
                 })?;
             let slab_pages = crate::capture_db::slab_pages_for(page_bytes as usize) as u64;
+            // The reserve stays the geometric closure (one slot per page), not
+            // the content minimum, which is known only after the capture reads
+            // every page. A capture writes one slot per distinct digest, so it
+            // never needs more than this to consolidate fully: an upper bound is
+            // the safe reserve for an entry not yet captured.
             needs.insert(
                 entry.entry_id.clone(),
                 PageDbClosureNeed {
-                    minimum: crate::capture_db::page_db_minimum_closure(pages, page_bytes),
+                    minimum: crate::capture_db::page_db_geometric_closure(pages, page_bytes),
                     weight: pages.div_ceil(slab_pages),
                 },
             );
