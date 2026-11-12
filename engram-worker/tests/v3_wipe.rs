@@ -69,7 +69,7 @@ impl Account {
         );
         let head = control::record_hash(&genesis);
         let mut client = h.client_for_account(id).unwrap();
-        expect(&client.post_v2(id,"lifecycle",&json!({"operation":"genesis_create","account_generation":1,"quota_bytes":1000000,"control_head":head,"control_record":control::record_to_bytes(&genesis),"device":device,"test_old_plan":old_plan}),V2Credential::AccountJwt).unwrap(),200);
+        expect(&client.post_v2(id,"lifecycle",&json!({"operation":"genesis_create","account_generation":1,"quota_bytes":1000000,"control_head":head,"control_record":control::record_to_bytes(&genesis),"device":device}),V2Credential::AccountJwt).unwrap(),200);
         client.mint_worker_token(id, &key, head, 1).unwrap();
         let a = Self {
             client,
@@ -81,6 +81,11 @@ impl Account {
             base: h.base_url(),
         };
         a.fixture(json!({"action":"manual","on":true}));
+        if old_plan {
+            // Legacy readiness is raw fixture state; no production path can
+            // create a new account on the retired backup protocol.
+            a.sql("UPDATE v2_registers SET v3_ready=0 WHERE id=1");
+        }
         a
     }
     fn hook(&self, body: Value) -> HttpResponse {
@@ -210,7 +215,7 @@ fn success(r: reqwest::blocking::Response) -> Value {
 fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
     let h = harness();
     for (old_plan, sweep_armed, expected) in
-        [(true, false, 28), (false, false, 28), (false, true, 29)]
+        [(true, false, 21), (false, false, 21), (false, true, 22)]
     {
         let a = Account::with_old_plan(&h, old_plan);
         assert_eq!(

@@ -29,7 +29,6 @@ enabled = true
 [durable_objects]
 bindings = [
   { name = "ENGRAM_ACCOUNT", class_name = "EngramAccountDo" },
-  { name = "ENGRAM_SESSION", class_name = "EngramSessionDo" },
 ]
 
 [[migrations]]
@@ -39,6 +38,10 @@ new_sqlite_classes = ["EngramAccountDo"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["EngramSessionDo"]
+
+[[migrations]]
+tag = "v3"
+deleted_classes = ["EngramSessionDo"]
 
 [[r2_buckets]]
 binding = "ENGRAM_OBJECTS"

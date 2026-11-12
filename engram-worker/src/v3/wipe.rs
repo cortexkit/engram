@@ -182,8 +182,7 @@ fn delete_raw_task(kind: i64) -> R<bool> {
         14 => Ok(delete_legacy_task(TaskKind::ReservationSweep)),
         crate::rows_sql::usage_rows::USAGE_DRAIN_TASK
         | crate::rows_sql::usage_rows::HELD_SEAL_TASK => Ok(false),
-        crate::rows_sql::reclamation_tasks::PIN_SWEEP_TASK
-        | crate::rows_sql::UNFINISHED_INDEX_SWEEP_TASK => Ok(true),
+        21 | crate::rows_sql::UNFINISHED_INDEX_SWEEP_TASK => Ok(true),
         retention::TASK
         | retention::SWEEP_TASK
         | settlement::EXPIRY_TASK

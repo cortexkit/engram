@@ -3,10 +3,8 @@
 //! database. The ingest is simulated by building its outcome vector.
 
 use super::rows_sql;
-use super::sqlite::process_publish;
 use super::sqlite::Sqlite;
 
-use engram_core::client_ops::PublishClaim;
 use rows_sql::metering::{self, IngestOutcome, IngestResponse, MeterDelta, HOUR_MS};
 use rows_sql::usage_rows as usage;
 use rows_sql::*;
@@ -42,93 +40,6 @@ fn fact_keys(rows: &SqlRows<Sqlite>) -> Vec<(String, String, i64)> {
         .iter()
         .map(|row| (row.fact_key.clone(), row.quantity.clone(), row.state))
         .collect()
-}
-
-fn claim(marker: u8, wire_len: u64) -> PublishClaim {
-    PublishClaim {
-        object_id: [marker; 16],
-        object_type: engram_core::envelope::ObjectType::Chunk as u8,
-        wire_len,
-        wire_b3: [marker; 32],
-    }
-}
-
-fn claimed_uploads(reply: PublishReply) -> u64 {
-    match reply {
-        PublishReply::Claimed { uploads, .. } => uploads,
-        other => panic!("expected a claim reply, got {other:?}"),
-    }
-}
-
-#[test]
-fn class_a_counts_the_upload_claims_of_a_claim_batch_not_its_total_claims() {
-    let mut rows = account_rows(T0);
-    rows.apply(&[Effect::UpdateRegisters(Registers {
-        quota_bytes: 1_000_000,
-        account_generation: 1,
-        ..Registers::default()
-    })])
-    .unwrap();
-    // An object already Live: claiming it again is a reuse, not an upload.
-    let live = claim(0x10, 5);
-    rows.apply(&[Effect::InsertObject(ObjectRow {
-        object_id: live.object_id,
-        object_type: live.object_type,
-        state: ObjectState::Live,
-        wire_len: live.wire_len,
-        wire_b3: live.wire_b3,
-        upload_seq: 1,
-        refcount: 1,
-        unreferenced_since: None,
-        session_provenance: None,
-        claim_expiry: None,
-    })])
-    .unwrap();
-    let pub_id = [0x77; 16];
-    process_publish(
-        &mut rows,
-        PublishRequest::Reserve {
-            pub_id,
-            bytes: 100,
-            expires_at: T0 + 600_000,
-        },
-        T0,
-    )
-    .unwrap();
-    let batch = vec![live.clone(), claim(0x11, 7), claim(0x12, 9)];
-    let reply = process_publish(
-        &mut rows,
-        PublishRequest::ClaimBatch {
-            batch_seq: 0,
-            pub_id,
-            claims: batch.clone(),
-        },
-        T0,
-    )
-    .unwrap();
-    let PublishReply::Claimed {
-        classifications,
-        uploads,
-    } = reply
-    else {
-        panic!("expected a claim reply");
-    };
-    assert_eq!(classifications.len(), 3);
-    assert_eq!(uploads, 2, "two new upload claims, one reuse");
-
-    // The retried batch reports the same classifications (uploads may be
-    // resent) but admits no new upload, so nothing is counted twice.
-    let retried = process_publish(
-        &mut rows,
-        PublishRequest::ClaimBatch {
-            batch_seq: 0,
-            pub_id,
-            claims: batch,
-        },
-        T0,
-    )
-    .unwrap();
-    assert_eq!(claimed_uploads(retried), 0);
 }
 
 #[test]
@@ -1461,48 +1372,4 @@ fn product_coverage_is_immutable_resends_until_matching_ack_and_flags_refusals()
         summary["stored_live_byte_hours"]["ledger_metered_since"]["outcome"],
         "absent"
     );
-}
-
-#[test]
-fn product_materialization_retry_counts_the_committed_upload_once() {
-    let mut rows = account_rows(T0).with_product_meters(true, true);
-    let pub_id = [9; 16];
-    rows.apply(&[
-        product_object(1, ObjectState::Claimed, 17),
-        Effect::InsertPending(PendingRow {
-            pub_id,
-            object_id: [1; 16],
-            object_type: 0,
-            wire_len: 17,
-            wire_b3: [1; 32],
-            state: ObjectState::Claimed,
-            in_closure: true,
-        }),
-        Effect::InsertReservation(ReservationRow {
-            pub_id,
-            state: ReservationState::Committed,
-            bytes: 17,
-            unspent_allotment: 0,
-            created_at: T0,
-            expires_at: T0 + H,
-        }),
-    ])
-    .unwrap();
-    // The public reader already regards the committed binding as Live. Product
-    // uploads count its physical transition, not that effective-state projection.
-    assert_eq!(
-        rows.object(&[1; 16]).unwrap().unwrap().state,
-        ObjectState::Live
-    );
-    materialize_publication_page(&mut rows, pub_id, None, T0 + 10).unwrap();
-    materialize_publication_page(&mut rows, pub_id, None, T0 + 20).unwrap();
-    // Replaying an already-applied materialization effect writes Live -> Live,
-    // not another upload. Its original physical transition is the dedup guard.
-    rows.apply(&[Effect::UpdateObjectState {
-        id: [1; 16],
-        state: ObjectState::Live,
-    }])
-    .unwrap();
-    usage::seal_and_fold(&mut rows, T0 + H).unwrap();
-    assert_eq!(product_fact(&rows, "uploaded_bytes", T0), Some("17".into()));
 }

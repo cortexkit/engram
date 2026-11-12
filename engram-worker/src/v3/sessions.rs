@@ -408,7 +408,8 @@ fn mutate<B: SqlBackend>(
             };
             let mut batch_id = [0; 16];
             getrandom::getrandom(&mut batch_id).map_err(storage_error)?;
-            store.apply(&decide::claim_admission(
+            let upload_count = claims.len() as u64;
+            let effects = decide::claim_admission(
                 store,
                 decide::ClaimRequest {
                     key,
@@ -418,7 +419,18 @@ fn mutate<B: SqlBackend>(
                     writer: Some(writer),
                 },
                 now,
-            )?)?;
+            )?;
+            store.apply(&effects)?;
+            // Exact claim replays return no effects; charge admitted uploads
+            // once, in the transaction that creates their claim batch.
+            if !effects.is_empty() {
+                crate::rows_sql::usage_rows::record_counts(
+                    rows,
+                    crate::metering::MeterDelta::for_uploads(upload_count),
+                    now,
+                )
+                .map_err(storage_error)?;
+            }
             let b = store.batch(key)?.ok_or(Refusal::SetCorrupt)?;
             if b.state == BatchState::Open {
                 schedule(
@@ -952,7 +964,7 @@ mod tests {
     use crate::rows_sql::{CountingSql, InstanceGauge, RequestCounters};
     use engram_core::client_ops::PublishClaim;
     use std::sync::Arc;
-    type Sqlite = crate::session_sql_state::sql_fact_row_tests::Sqlite;
+    type Sqlite = crate::test_sqlite::Sqlite;
     const OWNER: Id = [1; 16];
     const DEVICE: Id = [2; 16];
     const INDEX: Id = [3; 16];
@@ -1057,7 +1069,7 @@ mod tests {
         }
     }
     fn rows() -> SqlRows<Sqlite> {
-        let (backend, _) = crate::session_sql_state::sql_fact_row_tests::sql_rows();
+        let backend = Arc::new(crate::test_sqlite::Sqlite::new());
         let counters = RequestCounters::new(Arc::new(InstanceGauge::new("d2-sessions".into())));
         let rows = SqlRows::new(CountingSql::new(backend, counters)).with_request_time(1);
         let s = SqlStore::new(&rows).unwrap();

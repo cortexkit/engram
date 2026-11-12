@@ -301,11 +301,20 @@ fn measure(acct: &Acct, name: &str, call: impl FnOnce() -> Response) -> Cell {
     let rows_read = header_u64(&response, "x-engram-rows-read").unwrap_or(0);
     let rows_written = header_u64(&response, "x-engram-rows-written").unwrap_or(0);
     let trace_id = header_u64(&response, "x-engram-v3-trace-id");
-    let attempted = response
-        .headers()
-        .get("x-engram-test-r2-put")
-        .and_then(|value| value.to_str().ok())
-        == Some("attempted");
+    let edge = header_u64(&response, "x-engram-test-edge-worker-requests").map(|requests| {
+        (
+            requests as i64,
+            header_u64(&response, "x-engram-test-edge-r2-class-a").expect("physical edge PUT count")
+                as i64,
+            header_u64(&response, "x-engram-test-edge-r2-class-b")
+                .expect("physical edge HEAD/GET count") as i64,
+        )
+    });
+    let prepaid = (
+        header_u64(&response, "x-engram-test-prepaid-worker-requests").unwrap_or(0) as i64,
+        header_u64(&response, "x-engram-test-prepaid-r2-class-a").unwrap_or(0) as i64,
+        header_u64(&response, "x-engram-test-prepaid-r2-class-b").unwrap_or(0) as i64,
+    );
     let body = response.text().unwrap_or_default();
     if status != 200 {
         panic!("{name}: HTTP {status}: {body}");
@@ -354,11 +363,16 @@ fn measure(acct: &Acct, name: &str, call: impl FnOnce() -> Response) -> Cell {
         read_present,
         write_present,
         // usage before, then trace-clear, the operation, trace-take, and usage
-        // after. The three probes are not part of the operation.
+        // after. The three probes are not part of the operation. A DO cell
+        // excludes upload costs prepaid by claim admission; the edge cell
+        // counts the PUT and every HEAD/GET at their actual call sites instead.
+        // The separate usage-ledger test proves the prepaid billing facts.
         do_requests: after.0 - before.0 - 3,
-        worker_requests: after.1 - before.1 - 3 + i64::from(attempted),
-        class_a: after.2 - before.2 + i64::from(attempted),
-        class_b: after.3 - before.3,
+        worker_requests: edge
+            .map(|e| e.0)
+            .unwrap_or(after.1 - before.1 - 3 - prepaid.0),
+        class_a: edge.map(|e| e.1).unwrap_or(after.2 - before.2 - prepaid.1),
+        class_b: edge.map(|e| e.2).unwrap_or(after.3 - before.3 - prepaid.2),
         trace,
         body,
     };
@@ -734,8 +748,12 @@ fn one_put(acct: &Acct) -> Upload {
             .send()
             .unwrap()
     });
-    // Edge-only request: no DO row or request, one R2 PUT.
+    // Edge-only request: no DO row or request, one R2 PUT and one HEAD.
     cell.gate("object put", 0, Some(0), Some(1), Some(1), None);
+    assert_eq!(
+        cell.class_b, 1,
+        "a fresh edge PUT must count its physical existence HEAD"
+    );
     let body: Value = serde_json::from_str(&cell.body).unwrap();
     Upload {
         claim,

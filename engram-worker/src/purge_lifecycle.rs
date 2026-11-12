@@ -205,9 +205,6 @@ impl EngramAccountDo {
         // migration deletes the old session stores; purge never contacts them.
         // Keep the durable ownership fence through usage sealing and every page.
         self.arm_purge_fence(account).await?;
-        // Drain already-admitted legacy forwarders before freezing their final
-        // usage reports. This local gate makes no session Durable Object call.
-        drop(self.session_purge_gate.purge().await);
         let frozen_at = match crate::do_rows::storage(&self.state)
             .get::<u64>("purge_usage_frozen_at")
             .await?
@@ -388,7 +385,6 @@ impl EngramAccountDo {
         if complete {
             rows.invalidate_schema_state();
             self.alarm_tasks_ready.set(false);
-            self.reclamation_deadlines_ready.set(false);
             // Cleanup dropped a schema trigger. Prepare again on this instance
             // only after the wipe has finished, never between deletion pages.
             self.publish_schema_ready

@@ -27,9 +27,6 @@ impl Sqlite {
             query_fullscan_steps: AtomicU64::new(0),
         }
     }
-    pub fn fail_on(&self, needle: &str) {
-        *self.fail_matching.lock().unwrap() = Some(needle.into());
-    }
 }
 fn sql_value(value: &SqlParam) -> rusqlite::types::Value {
     match value {
@@ -124,12 +121,4 @@ impl SqlBackend for Sqlite {
             count,
         ))
     }
-}
-
-pub fn process_publish<S: super::rows_sql::AccountRows>(
-    rows: &mut S,
-    request: engram_core::client_ops::PublishRequest,
-    now: u64,
-) -> super::rows_sql::R<super::rows_sql::PublishReply> {
-    super::rows_sql::process_publish_outcome(rows, request, now)?
 }

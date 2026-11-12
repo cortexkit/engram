@@ -5,14 +5,11 @@ use engram_worker_harness as real_worker;
 #[allow(dead_code, unused_imports)]
 mod metering;
 
-#[path = "support/session_deletion_safety.rs"]
-mod session_deletion_safety;
+#[path = "support/v3_fixture.rs"]
+mod v3_fixture;
 
 use ed25519_dalek::SigningKey;
-use engram_core::client_ops::{
-    ClaimReceipt, PublicationDeclaration, PublicationDisposition, PublicationEntry,
-    PublicationSupport, PublishClaim, PublishRequest, PublishRouteReply,
-};
+use engram_core::client_ops::{PublicationDisposition, PublishClaim};
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 use libtest_mimic::{Arguments, Failed, Trial};
 use real_worker::{
@@ -27,9 +24,14 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
-        "v2_publish_and_session_renewal_survive_v3_dispatch",
-        v2_publish_and_session_renewal_survive_v3_dispatch,
-        &["publish", "session", "generations"],
+        "account_state_skips_unready_and_inconsistent_v3_counters",
+        account_state_skips_unready_and_inconsistent_v3_counters,
+        &[],
+    ),
+    (
+        "t_i1_no_v2_routes_are_served",
+        t_i1_no_v2_routes_are_served,
+        &["session", "publish", "generations"],
     ),
     (
         "account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered",
@@ -39,99 +41,14 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &[],
     ),
     (
-        "shorter_grace_reconciles_the_cold_account_alarm_before_selecting_work",
-        shorter_grace_reconciles_the_cold_account_alarm_before_selecting_work,
-        &["reclamation"],
-    ),
-    (
         "stale_purge_followup_cannot_fence_reenrolled_account",
         stale_purge_followup_cannot_fence_reenrolled_account,
         &["purge"],
     ),
     (
-        "session_foreign_union_refused_before_hold_or_forward",
-        session_deletion_safety::foreign_union_refused,
-        &["session", "publish"],
-    ),
-    (
-        "session_attestation_deleted_root_normalizes_to_rebuild",
-        session_deletion_safety::attest_deleted_root,
-        &["session", "reclamation"],
-    ),
-    (
-        "session_attestation_head_delete_race_normalizes_to_rebuild",
-        session_deletion_safety::attest_head_delete_race,
-        &["session", "reclamation"],
-    ),
-    (
-        "session_unforwarded_candidate_cancel_converges",
-        session_deletion_safety::cancel_unforwarded,
-        &["session"],
-    ),
-    (
-        "session_batch_floor_fresh_same_seq_converges",
-        session_deletion_safety::batch_floor_fresh,
-        &["session"],
-    ),
-    (
-        "session_returning_holder_resolves_superseded_hold",
-        session_deletion_safety::returning_holder,
-        &["session"],
-    ),
-    (
-        "session_hold_commits_recheck_purge_checkpoint",
-        session_deletion_safety::hold_purge_fence,
-        &["session", "purge"],
-    ),
-    (
-        "session_forwards_overlap_across_sessions_and_serialize_within_one",
-        session_deletion_safety::forward_locks,
-        &["session"],
-    ),
-    (
-        "session_purge_finishes_with_forwards_in_flight_for_two_sessions",
-        session_deletion_safety::purge_with_forwards_in_flight,
-        &["session", "purge"],
-    ),
-    (
-        "session_forwards_admitted_before_purge_cannot_reach_reenrolled_account",
-        session_deletion_safety::admitted_forwards_across_purge,
-        &["session", "purge"],
-    ),
-    (
-        "session_reused_live_index_becomes_a_root",
-        session_deletion_safety::reused_live_index,
-        &["session"],
-    ),
-    (
-        "session_crash_before_arm_replay_repairs_delivery",
-        session_deletion_safety::crash_replay,
-        &["session"],
-    ),
-    (
-        "session_unsettled_head_survives_claim_expiry",
-        session_deletion_safety::delayed_settlement,
-        &["session", "reclamation"],
-    ),
-    (
-        "session_claim_a_superseded_head_named_waits_out_grace",
-        session_deletion_safety::superseded_head_claim,
-        &["session", "reclamation", "object", "state"],
-    ),
-    (
-        "session_lost_forward_keeps_both_heads_until_resolved",
-        session_deletion_safety::lost_forward,
-        &["session"],
-    ),
-    (
         "product_meters_runtime_counts_pins_uploads_and_coverage",
         product_meters_runtime_counts_pins_uploads_and_coverage,
         &["publish", "object", "restore", "session", "state"],
-    ),
-    (
-        "abandoned_index_alarm_removes_old_pages_and_preserves_finalized",
-        abandoned_index_alarm_removes_old_pages_and_preserves_finalized,
-        &["session"],
     ),
     (
         "edge_sync_junk_does_not_strand_enrolled_devices",
@@ -142,11 +59,6 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         "edge_sync_unverified_source_is_limited",
         edge_sync_unverified_source_is_limited,
         &["sync"],
-    ),
-    (
-        "edge_reclamation_storage_failure_is_retryable",
-        edge_reclamation_storage_failure_is_retryable,
-        &["reclamation"],
     ),
     (
         "edge_bootstrap_wrappers_are_charged_at_genesis",
@@ -184,26 +96,6 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["recovery"],
     ),
     (
-        "edge_index_chunk_requires_declared_owner",
-        edge_index_chunk_requires_declared_owner,
-        &["session"],
-    ),
-    (
-        "edge_index_finalize_requires_declared_owner",
-        edge_index_finalize_requires_declared_owner,
-        &["session"],
-    ),
-    (
-        "edge_session_storage_failure_is_retryable",
-        edge_session_storage_failure_is_retryable,
-        &["session"],
-    ),
-    (
-        "edge_receipt_failure_rolls_back_claims",
-        edge_receipt_failure_rolls_back_claims,
-        &["session", "publish"],
-    ),
-    (
         "edge_chunked_wrapper_is_bounded",
         edge_chunked_wrapper_is_bounded,
         &["wrapper"],
@@ -226,7 +118,7 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
         "edge_revoked_device_mutations_are_refused",
         edge_revoked_device_mutations_are_refused,
-        &["roster", "restore", "session", "reclamation", "publish"],
+        &["roster", "restore", "session", "publish"],
     ),
     (
         "edge_unauthenticated_sync_is_unbilled",
@@ -241,7 +133,7 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
         "edge_test_controls_require_binding",
         edge_test_controls_require_binding,
-        &["reclamation"],
+        &[],
     ),
     (
         "edge_device_auth_length_is_checked",
@@ -282,11 +174,6 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         "sql_transaction_sync_rolls_back_nested_errors_and_panics",
         sql_transaction_sync_rolls_back_nested_errors_and_panics,
         &[],
-    ),
-    (
-        "session_claim_refresh_batch_cap_is_bounded",
-        session_claim_refresh_batch_cap_is_bounded,
-        &["session"],
     ),
     (
         "nonexistent_accounts_leave_no_rows_or_alarm",
@@ -379,19 +266,9 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["purge"],
     ),
     (
-        "session_and_reconstruction_usage_is_billed",
-        session_and_reconstruction_usage_is_billed,
-        &["session", "reclamation"],
-    ),
-    (
         "alarm_retries_an_early_failure",
         alarm_retries_an_early_failure,
         &["state"],
-    ),
-    (
-        "publication_page_rolls_back_mid_page_failure",
-        publication_page_rolls_back_mid_page_failure,
-        &["publish", "state"],
     ),
     (
         "purge_followup_refuses_reenrollment_until_sweep_finishes",
@@ -429,11 +306,6 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["session"],
     ),
     (
-        "session_receipts_are_server_bounded_and_expired_puts_are_refused",
-        session_receipts_are_server_bounded_and_expired_puts_are_refused,
-        &["session", "object"],
-    ),
-    (
         "chunked_session_requests_are_bounded_at_the_edge",
         chunked_session_requests_are_bounded_at_the_edge,
         &["session"],
@@ -442,31 +314,6 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         "noncanonical_accounts_are_refused_before_sync_or_auth",
         noncanonical_accounts_are_refused_before_sync_or_auth,
         &["sync", "auth"],
-    ),
-    (
-        "device_tokens_cannot_publish_as_another_device",
-        device_tokens_cannot_publish_as_another_device,
-        &["publish", "roster"],
-    ),
-    (
-        "device_tokens_cannot_mutate_sessions_as_another_device",
-        device_tokens_cannot_mutate_sessions_as_another_device,
-        &["session", "roster"],
-    ),
-    (
-        "publish_page_heads_are_concurrent_and_counted",
-        publish_page_heads_are_concurrent_and_counted,
-        &["publish"],
-    ),
-    (
-        "publish_page_missing_upload_is_refused_and_all_heads_counted",
-        publish_page_missing_upload_is_refused_and_all_heads_counted,
-        &["publish"],
-    ),
-    (
-        "reserve_abandon_alarm_refunds_without_head_cas",
-        reserve_abandon_alarm_refunds_without_head_cas,
-        &["publish", "state"],
     ),
     (
         "lifecycle_write_is_observed_by_state_and_has_bidirectional_fences",
@@ -524,16 +371,6 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["sync"],
     ),
     (
-        "reclamation_write_is_observed_by_delete_claim",
-        reclamation_write_is_observed_by_delete_claim,
-        &["reclamation"],
-    ),
-    (
-        "a1_grading_at_scale_and_size_invariance",
-        a1_grading_at_scale_and_size_invariance,
-        &["publish", "session", "generations"],
-    ),
-    (
         "write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry",
         write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry,
         &["object", "publish"],
@@ -542,16 +379,6 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         "canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes",
         canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes,
         &["object"],
-    ),
-    (
-        "expired_unfinalized_reservation_removes_bytes_and_refuses_late_put",
-        expired_unfinalized_reservation_removes_bytes_and_refuses_late_put,
-        &["publish", "object"],
-    ),
-    (
-        "concurrent_abandoned_publications_all_release_quota",
-        concurrent_abandoned_publications_all_release_quota,
-        &["publish", "object"],
     ),
     (
         "edge_forwards_the_enable_attestation_header_to_the_account_do",
@@ -584,36 +411,6 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["auth"],
     ),
     (
-        "production_sized_declaration_pages_and_an_abort_persists_and_rolls_back",
-        production_sized_declaration_pages_and_an_abort_persists_and_rolls_back,
-        &["publish"],
-    ),
-    (
-        "retention_scheduler_retires_generations_and_deletes_unshared_objects",
-        retention_scheduler_retires_generations_and_deletes_unshared_objects,
-        &["publish", "lifecycle", "state", "object"],
-    ),
-    (
-        "abandoned_publication_uploads_are_deleted_and_not_charged",
-        abandoned_publication_uploads_are_deleted_and_not_charged,
-        &["publish", "object", "state"],
-    ),
-    (
-        "abandoned_session_tail_is_deleted_without_waiting_for_grace",
-        abandoned_session_tail_is_deleted_without_waiting_for_grace,
-        &["session", "publish", "lifecycle", "object", "state"],
-    ),
-    (
-        "pinned_generation_and_last_entry_copy_survive_retention",
-        pinned_generation_and_last_entry_copy_survive_retention,
-        &["publish", "restore", "lifecycle", "object"],
-    ),
-    (
-        "lapsed_restore_pin_is_swept_by_the_alarm_and_frees_its_object",
-        lapsed_restore_pin_is_swept_by_the_alarm_and_frees_its_object,
-        &["publish", "restore", "lifecycle", "object", "state"],
-    ),
-    (
         "destructive_lifecycle_acts_need_a_device_signature",
         destructive_lifecycle_acts_need_a_device_signature,
         &["lifecycle", "chain", "state"],
@@ -634,11 +431,6 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["roster", "chain"],
     ),
     (
-        "publish_commit_rechecks_the_control_head_inside_its_transaction",
-        publish_commit_rechecks_the_control_head_inside_its_transaction,
-        &["publish", "state"],
-    ),
-    (
         "usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact",
         usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact,
         &["publish", "object", "state"],
@@ -657,11 +449,6 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         "object_get_is_served_when_the_meter_post_fails",
         object_get_is_served_when_the_meter_post_fails,
         &["publish", "object"],
-    ),
-    (
-        "state_capture_for_the_module_gc_status_matches_its_fixture",
-        state_capture_for_the_module_gc_status_matches_its_fixture,
-        &["publish", "lifecycle", "restore", "object", "state"],
     ),
 ];
 
@@ -757,13 +544,6 @@ fn main() -> ExitCode {
             .iter()
             .map(|(name, scenario, _)| trial(name, Arc::clone(&fixture), *scenario)),
     );
-    if std::env::var("ENGRAM_ROW_COST_MEASURE").as_deref() == Ok("1") {
-        trials.push(trial(
-            "do_row_cost_measurement",
-            Arc::clone(&fixture),
-            session_deletion_safety::row_cost::measure,
-        ));
-    }
     libtest_mimic::run(&arguments, trials).exit_code()
 }
 
@@ -772,7 +552,8 @@ fn main() -> ExitCode {
 fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
     use engram_worker_harness::RuntimeAccess::{Exclusive, Shared};
     match name {
-        "do_row_cost_measurement"
+        "account_state_skips_unready_and_inconsistent_v3_counters"
+        | "do_row_cost_measurement"
         | "product_meters_runtime_counts_pins_uploads_and_coverage"
         | "account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered"
         | "shorter_grace_reconciles_the_cold_account_alarm_before_selecting_work"
@@ -851,15 +632,15 @@ fn run_scenario(harness: &ScenarioMutex<WorkerHarness>, scenario: Scenario) -> R
     })
 }
 
-struct V2Account {
+struct Account {
     id: [u8; 16],
     device: SigningKey,
     pseudonym: [u8; 16],
     control_head: [u8; 32],
-    client: real_worker::WorkerClient,
+    client: v3_fixture::TestClient,
 }
 
-impl V2Account {
+impl Account {
     fn create(harness: &WorkerHarness, marker: u8, quota_bytes: u64) -> Result<Self, String> {
         Self::create_with_recovery(
             harness,
@@ -878,7 +659,22 @@ impl V2Account {
         quota_bytes: u64,
         recovery_authority_pubkey: [u8; 32],
     ) -> Result<Self, String> {
-        let id = [marker; 16];
+        Self::create_with_id(
+            harness,
+            marker,
+            quota_bytes,
+            recovery_authority_pubkey,
+            [marker; 16],
+        )
+    }
+
+    fn create_with_id(
+        harness: &WorkerHarness,
+        marker: u8,
+        quota_bytes: u64,
+        recovery_authority_pubkey: [u8; 32],
+        id: [u8; 16],
+    ) -> Result<Self, String> {
         let device = SigningKey::from_bytes(&[marker.wrapping_add(1); 32]);
         let pseudonym =
             engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
@@ -911,9 +707,6 @@ impl V2Account {
                 "control_head": control_head,
                 "control_record": record,
                 "device": pseudonym,
-                // These scenarios use the legacy object ledger and retention
-                // walker, not generation sets. Both test-hook gates are required.
-                "test_old_plan": true,
             }),
             V2Credential::AccountJwt,
             std::time::Duration::from_secs(60),
@@ -938,7 +731,7 @@ impl V2Account {
             device,
             pseudonym,
             control_head,
-            client,
+            client: v3_fixture::TestClient::new(client, &harness.base_url()),
         })
     }
 
@@ -955,263 +748,6 @@ impl V2Account {
             self.control_head = record_head(&wire)?;
         }
         Ok(response)
-    }
-
-    fn publish(&mut self, request: &PublishRequest) -> Result<real_worker::HttpResponse, String> {
-        let wire = serde_json::to_vec(&engram_core::client_ops::PublishEnvelope {
-            control_head: self.control_head,
-            request: request.clone(),
-        })
-        .map_err(|error| error.to_string())?;
-        self.client
-            .post_v2_bytes(self.id, "publish", wire, V2Credential::WorkerToken)
-    }
-
-    fn publish_skipped_generation(
-        &mut self,
-        rank: u64,
-        expected_manifest_id: Option<[u8; 16]>,
-    ) -> Result<[u8; 16], String> {
-        self.publish_skipped_batch(rank, expected_manifest_id, 1)
-    }
-
-    fn publish_skipped_batch(
-        &mut self,
-        rank: u64,
-        expected_manifest_id: Option<[u8; 16]>,
-        entry_count: usize,
-    ) -> Result<[u8; 16], String> {
-        if entry_count == 0 || entry_count > 4_096 {
-            return Err("scale publication batch is outside the roster bound".into());
-        }
-        let marker = u8::try_from(rank).map_err(|_| "rank fixture overflow".to_string())?;
-        let pub_id = [marker.wrapping_add(0x90); 16];
-        let manifest_id = [marker.wrapping_add(0xa0); 16];
-        let manifest = object_wire(
-            self.id,
-            manifest_id,
-            marker.wrapping_add(0xb0),
-            ObjectType::Manifest,
-        );
-        let claims = vec![claim_for(manifest_id, ObjectType::Manifest, &manifest)];
-        let receipt =
-            self.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
-        let stored = self.client.put_object(
-            &real_worker::hex(&manifest_id),
-            &manifest,
-            Some((&receipt, &claims)),
-        )?;
-        assert_response(&stored, 200, "generation manifest PUT")?;
-        let mut declaration = PublicationDeclaration {
-            entries: (0..entry_count)
-                .map(|index| {
-                    let mut entry_pseudonym = [0u8; 16];
-                    entry_pseudonym[..8].copy_from_slice(&rank.to_le_bytes());
-                    entry_pseudonym[8..].copy_from_slice(&(index as u64).to_le_bytes());
-                    PublicationEntry {
-                        entry_pseudonym,
-                        disposition: PublicationDisposition::Skipped("scale fixture".into()),
-                        object_count: 0,
-                    }
-                })
-                .collect(),
-            closure: Vec::new(),
-            support: Vec::new(),
-        };
-        // Pages must carry records in canonical order, as the module sends them.
-        declaration.normalize();
-        let head_hash = [marker.wrapping_add(0xd0); 32];
-        let begun = self.publish(
-            &PublishRequest::head_cas_begin(
-                &declaration,
-                pub_id,
-                self.pseudonym,
-                rank,
-                manifest_id,
-                expected_manifest_id,
-                head_hash,
-            )
-            .unwrap(),
-        )?;
-        assert_response(&begun, 200, "generation begin")?;
-        let mut cursor = 0u64;
-        while cursor < declaration.len() as u64 {
-            let records = declaration.page(cursor).map_err(str::to_owned)?;
-            let page_len = records.len() as u64;
-            let paged = self.publish(&PublishRequest::HeadCasPage {
-                pub_id,
-                cursor,
-                records,
-            })?;
-            assert_response(&paged, 200, "generation declaration page")?;
-            cursor = cursor.saturating_add(page_len);
-        }
-        let committed = self.publish(&PublishRequest::HeadCasCommit {
-            pub_id,
-            device: self.pseudonym,
-            rank,
-            manifest_id,
-            head_hash,
-        })?;
-        assert_response(&committed, 200, "generation commit")?;
-        Ok(manifest_id)
-    }
-
-    fn publish_captured_generation(
-        &mut self,
-        rank: u64,
-        expected_manifest_id: Option<[u8; 16]>,
-        marker: u8,
-    ) -> Result<([u8; 16], [u8; 16]), String> {
-        let pub_id = [marker; 16];
-        let manifest_id = [marker.wrapping_add(1); 16];
-        let object_id = [marker.wrapping_add(2); 16];
-        let entry = [marker.wrapping_add(3); 16];
-        let manifest = object_wire(
-            self.id,
-            manifest_id,
-            marker.wrapping_add(4),
-            ObjectType::Manifest,
-        );
-        let object = object_wire(
-            self.id,
-            object_id,
-            marker.wrapping_add(5),
-            ObjectType::Chunk,
-        );
-        let claims = vec![
-            claim_for(manifest_id, ObjectType::Manifest, &manifest),
-            claim_for(object_id, ObjectType::Chunk, &object),
-        ];
-        let receipt =
-            self.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
-        for (id, wire) in [(manifest_id, &manifest), (object_id, &object)] {
-            let stored =
-                self.client
-                    .put_object(&real_worker::hex(&id), wire, Some((&receipt, &claims)))?;
-            assert_response(&stored, 200, "captured generation object PUT")?;
-        }
-        let mut declaration = PublicationDeclaration {
-            entries: vec![PublicationEntry {
-                entry_pseudonym: entry,
-                disposition: PublicationDisposition::Captured,
-                object_count: 1,
-            }],
-            closure: vec![claim_for(object_id, ObjectType::Chunk, &object)],
-            support: vec![PublicationSupport {
-                entry_pseudonym: entry,
-                object_id,
-            }],
-        };
-        // Pages must carry records in canonical order, as the module sends them.
-        declaration.normalize();
-        let head_hash = [marker.wrapping_add(6); 32];
-        assert_response(
-            &self.publish(
-                &PublishRequest::head_cas_begin(
-                    &declaration,
-                    pub_id,
-                    self.pseudonym,
-                    rank,
-                    manifest_id,
-                    expected_manifest_id,
-                    head_hash,
-                )
-                .unwrap(),
-            )?,
-            200,
-            "captured generation begin",
-        )?;
-        assert_response(
-            &self.publish(&PublishRequest::HeadCasPage {
-                pub_id,
-                cursor: 0,
-                records: declaration.page(0).map_err(str::to_owned)?,
-            })?,
-            200,
-            "captured generation page",
-        )?;
-        assert_response(
-            &self.publish(&PublishRequest::HeadCasCommit {
-                pub_id,
-                device: self.pseudonym,
-                rank,
-                manifest_id,
-                head_hash,
-            })?,
-            200,
-            "captured generation commit",
-        )?;
-        Ok((entry, object_id))
-    }
-
-    fn begin_empty_publication(
-        &mut self,
-        pub_id: [u8; 16],
-        rank: u64,
-        marker: u8,
-        expires_at: u64,
-    ) -> Result<usize, String> {
-        let manifest_id = [marker; 16];
-        let manifest = object_wire(
-            self.id,
-            manifest_id,
-            marker.wrapping_add(1),
-            ObjectType::Manifest,
-        );
-        let claims = vec![claim_for(manifest_id, ObjectType::Manifest, &manifest)];
-        let receipt = self.reserve_and_claim(pub_id, expires_at, claims.clone())?;
-        let stored = self.client.put_object(
-            &real_worker::hex(&manifest_id),
-            &manifest,
-            Some((&receipt, &claims)),
-        )?;
-        assert_response(&stored, 200, "abandoned publication manifest PUT")?;
-        let begun = self.publish(
-            &PublishRequest::head_cas_begin(
-                &PublicationDeclaration {
-                    entries: Vec::new(),
-                    closure: Vec::new(),
-                    support: Vec::new(),
-                },
-                pub_id,
-                self.pseudonym,
-                rank,
-                manifest_id,
-                None,
-                [marker.wrapping_add(2); 32],
-            )
-            .unwrap(),
-        )?;
-        assert_response(&begun, 200, "abandoned publication head CAS begin")?;
-        Ok(manifest.len())
-    }
-
-    fn reserve_and_claim(
-        &mut self,
-        pub_id: [u8; 16],
-        expires_at: u64,
-        claims: Vec<PublishClaim>,
-    ) -> Result<ClaimReceipt, String> {
-        let bytes = claims.iter().map(|claim| claim.wire_len).sum();
-        let reserve = self.publish(&PublishRequest::Reserve {
-            pub_id,
-            bytes,
-            expires_at,
-        })?;
-        assert_response(&reserve, 200, "v2 reserve")?;
-        let claim = self.publish(&PublishRequest::ClaimBatch {
-            batch_seq: 0,
-            pub_id,
-            claims,
-        })?;
-        assert_response(&claim, 200, "v2 claim batch")?;
-        match serde_json::from_slice::<PublishRouteReply>(&claim.body)
-            .map_err(|error| format!("decode v2 claim reply: {error}"))?
-        {
-            PublishRouteReply::Claimed { claim_receipt, .. } => Ok(claim_receipt),
-            other => Err(format!("unexpected v2 claim reply: {other:?}")),
-        }
     }
 }
 
@@ -1682,7 +1218,7 @@ fn a_panic_inside_the_account_object_reaches_the_log(
     const MESSAGE: &str = "deliberate test panic inside the account object";
     let harness = harness.lock()?;
     // Every trial shares one runtime, so the account seed must be unique.
-    let account = V2Account::create(&harness, 0x7c, 1_000_000)?;
+    let account = Account::create(&harness, 0x7c, 1_000_000)?;
     if harness.logs().contains(MESSAGE) {
         return Err("precondition: the log already holds the deliberate panic".into());
     }
@@ -1722,7 +1258,7 @@ fn negative_trial_retaining_row_fails_residual_assertion(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0x51, 1_000_000)?;
+    let account = Account::create(&harness, 0x51, 1_000_000)?;
     let retained = account.client.post_v2(
         account.id,
         "test-retain-row",
@@ -1744,7 +1280,7 @@ fn negative_trial_forced_restart_fails_with_nonce_mismatch(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0x52, 1_000_000)?;
+    let account = Account::create(&harness, 0x52, 1_000_000)?;
     let graded = account.client.state(account.id)?;
     let before = graded
         .row_counters()
@@ -1764,7 +1300,7 @@ fn write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x53, 1_000_000)?;
+    let mut account = Account::create(&harness, 0x53, 1_000_000)?;
     let object_id = [0x21; 16];
     let pub_id = [0x31; 16];
     let original = object_wire(account.id, object_id, 0x41, ObjectType::Chunk);
@@ -1808,7 +1344,7 @@ fn canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x54, 1_000_000)?;
+    let mut account = Account::create(&harness, 0x54, 1_000_000)?;
     let object_id = [0xAB; 16];
     let pub_id = [0x32; 16];
     let wire = object_wire(account.id, object_id, 0x51, ObjectType::Chunk);
@@ -1840,148 +1376,6 @@ fn canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes(
     let read = account.client.get_object(&lowercase)?;
     assert_response(&read, 200, "lowercase object GET")?;
     assert_equal(read.body, wire, "lowercase exact-byte round trip")
-}
-
-fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x55, 1_000_000)?;
-    let pub_id = [0x71; 16];
-    let object_id = [0x72; 16];
-    let manifest_id = [0x73; 16];
-    let object = object_wire(account.id, object_id, 0x74, ObjectType::Chunk);
-    let manifest = object_wire(account.id, manifest_id, 0x75, ObjectType::Manifest);
-    let claims = vec![
-        claim_for(object_id, ObjectType::Chunk, &object),
-        claim_for(manifest_id, ObjectType::Manifest, &manifest),
-    ];
-    let receipt =
-        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
-    for (id, wire) in [(object_id, &object), (manifest_id, &manifest)] {
-        let stored =
-            account
-                .client
-                .put_object(&real_worker::hex(&id), wire, Some((&receipt, &claims)))?;
-        assert_response(&stored, 200, "expiry fixture PUT")?;
-    }
-    let mut declaration = PublicationDeclaration {
-        entries: vec![PublicationEntry {
-            entry_pseudonym: [0x76; 16],
-            disposition: PublicationDisposition::Captured,
-            object_count: 1,
-        }],
-        closure: vec![claim_for(object_id, ObjectType::Chunk, &object)],
-        support: vec![PublicationSupport {
-            entry_pseudonym: [0x76; 16],
-            object_id,
-        }],
-    };
-    // Pages must carry records in canonical order, as the module sends them.
-    declaration.normalize();
-    let begun = account.publish(
-        &PublishRequest::head_cas_begin(
-            &declaration,
-            pub_id,
-            account.pseudonym,
-            1,
-            manifest_id,
-            None,
-            [0x77; 32],
-        )
-        .unwrap(),
-    )?;
-    assert_response(&begun, 200, "staged publication before expiry")?;
-
-    let key = format!(
-        "{}/{}",
-        real_worker::hex(&account.id),
-        real_worker::hex(&object_id)
-    );
-    harness.land_claimed_bytes_and_expire_reservation(account.id, &key, &object, pub_id, 0)?;
-    let mut observed_zero = false;
-    for _ in 0..40 {
-        let state = account.client.state(account.id)?;
-        if state.json()?["used_bytes"].as_u64() == Some(0) {
-            observed_zero = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    if !observed_zero {
-        return Err("expired v2 reservation did not release charged bytes".into());
-    }
-    Ok(())
-}
-
-fn concurrent_abandoned_publications_all_release_quota(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x6f, 1_000_000)?;
-    let deadline = now_ms().saturating_add(600_000);
-    let mut charged = 0usize;
-    let publications = [[0xa1; 16], [0xa2; 16], [0xa3; 16]];
-    for (index, pub_id) in publications.into_iter().enumerate() {
-        charged += account.begin_empty_publication(
-            pub_id,
-            index as u64 + 1,
-            0xb1 + index as u8 * 3,
-            deadline,
-        )?;
-    }
-    let before_expiry = account.client.state(account.id)?.json()?;
-    assert_equal(
-        before_expiry["used_bytes"].as_u64(),
-        Some(charged as u64),
-        "all abandoned publications charge quota before expiry",
-    )?;
-
-    harness.with_worker_stopped(|persist_dir| {
-        let (connection, file) = real_worker::open_account_do(persist_dir, account.id)?;
-        let mut updated = 0;
-        for pub_id in publications {
-            updated += connection
-                .execute(
-                    "UPDATE v2_reservations SET expires_at=0 WHERE pub_id=?1",
-                    rusqlite::params![pub_id.to_vec()],
-                )
-                .map_err(|error| {
-                    format!(
-                        "expire concurrent reservation in {}: {error}",
-                        file.display()
-                    )
-                })?;
-        }
-        if updated != 3 {
-            return Err(format!(
-                "expected three concurrent reservations, updated {updated}"
-            ));
-        }
-        connection
-            .execute("UPDATE v2_tasks SET deadline=0 WHERE kind=11", [])
-            .map_err(|error| {
-                format!(
-                    "make concurrent publication tasks due in {}: {error}",
-                    file.display()
-                )
-            })?;
-        Ok(())
-    })?;
-
-    for _ in 0..80 {
-        let used = account.client.state(account.id)?.json()?["used_bytes"].as_u64();
-        if used == Some(0) {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let remaining = account.client.state(account.id)?.json()?["used_bytes"]
-        .as_u64()
-        .unwrap_or_default();
-    Err(format!(
-        "three abandoned publications did not all release quota: {remaining} bytes remain; the single-row task table leaves two reservations unreclaimed"
-    ))
 }
 
 fn edge_forwards_the_enable_attestation_header_to_the_account_do(
@@ -2032,7 +1426,7 @@ fn edge_forwards_the_enable_attestation_header_to_the_account_do(
 }
 
 fn device_auth_request(
-    account: &mut V2Account,
+    account: &mut Account,
     device: &SigningKey,
     control_head: [u8; 32],
     marker: u8,
@@ -2058,7 +1452,7 @@ fn auth_nonce_write_is_observed_by_replay_and_bearers_are_refused(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x58, 1_000_000)?;
+    let mut account = Account::create(&harness, 0x58, 1_000_000)?;
     let device = account.device.clone();
     let control_head = account.control_head;
     let request = device_auth_request(&mut account, &device, control_head, 0x59);
@@ -2081,7 +1475,7 @@ fn stale_roster_projection_rebuilds_before_rekeyed_device_auth(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x59, 1_000_000)?;
+    let mut account = Account::create(&harness, 0x59, 1_000_000)?;
     let rotated = SigningKey::from_bytes(&[0x6a; 32]);
     let rotated_pseudonym =
         engram_core::cloud::sync::device_pseudonym(&rotated.verifying_key().to_bytes());
@@ -2163,7 +1557,7 @@ fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x5a, 1_000_000)?;
+    let mut account = Account::create(&harness, 0x5a, 1_000_000)?;
     let pub_id = [0x81; 16];
     let object_id = [0x82; 16];
     let wire = object_wire(account.id, object_id, 0x83, ObjectType::Chunk);
@@ -2272,7 +1666,7 @@ fn sync_status(
 
 /// Land `record` through the roster CAS with the client's worker token.
 fn roster_append(
-    account: &V2Account,
+    account: &Account,
     record: &engram_core::control::ControlRecord,
     devices: &[[u8; 16]],
 ) -> Result<real_worker::HttpResponse, String> {
@@ -2385,10 +1779,15 @@ fn destructive_lifecycle_acts_need_a_device_signature(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     use engram_core::control::{EntryFloor, LifecycleAct};
-    let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0xE1, 1_000_000)?;
-    let unknown_object = [0xE9; 16];
-    harness.seed_v2_protected_unknown_object(account.id, unknown_object)?;
+    let harness = harness.lock()?;
+    let mut account = Account::create(&harness, 0xE1, 1_000_000)?;
+    let chunk = gen_object(account.id, 0xe9, 1);
+    account.publish_roster_generation(
+        1,
+        None,
+        0xe9,
+        &[([7; 16], PublicationDisposition::Captured, vec![&chunk])],
+    )?;
     let outsider = SigningKey::from_bytes(&[0xEF; 32]);
     let genesis_head = account.control_head;
     // Reads state on the account JWT: the reseed below retires the
@@ -2413,13 +1812,6 @@ fn destructive_lifecycle_acts_need_a_device_signature(
                     entry: [7; 16],
                     rank: 1,
                 }],
-            },
-        ),
-        (
-            "unknown reclaim",
-            serde_json::json!({"operation": "reclaim_unknown", "object_id": unknown_object}),
-            LifecycleAct::ReclaimUnknown {
-                objects: vec![unknown_object],
             },
         ),
         (
@@ -2506,8 +1898,6 @@ fn destructive_lifecycle_acts_need_a_device_signature(
             &format!("{label}: the record is the new head"),
         )?;
         match on_chain {
-            // BackupWipe will clear backup and session data while keeping the account, roster and agent data. The Worker cannot do that yet, so it refuses the act.
-            LifecycleAct::BackupWipe => return Err("control_record_invalid".into()),
             LifecycleAct::RetentionPolicySet {
                 keep_generations,
                 keep_days,
@@ -2552,10 +1942,6 @@ fn destructive_lifecycle_acts_need_a_device_signature(
             }
             _ => {}
         }
-        if label == "unknown reclaim" {
-            let state = harness.v2_object_state(account.id, unknown_object)?;
-            assert_equal(state, Some(2), "reclaimed object is delete-pending")?;
-        }
         // The same record sent again is refused: its parent is no longer the
         // head, so a captured record cannot be replayed.
         let replayed = send_signed_act(&account.client, account.id, &wire, None)?;
@@ -2576,7 +1962,7 @@ fn signed_retention_applies_the_record_not_the_request(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xE2, 1_000_000)?;
+    let account = Account::create(&harness, 0xE2, 1_000_000)?;
     let wire = signed_lifecycle(
         &account.client,
         account.id,
@@ -2648,7 +2034,7 @@ fn reseed_needs_every_other_device_or_the_recovery_authority(
     use engram_core::control::{LifecycleAct, RecordBody};
     let harness = harness.lock()?;
     let recovery = SigningKey::from_bytes(&[0xE7; 32]);
-    let mut account = V2Account::create_with_recovery(
+    let mut account = Account::create_with_recovery(
         &harness,
         0xE3,
         1_000_000,
@@ -2893,7 +2279,7 @@ fn roster_cas_refuses_a_lifecycle_record(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xE6, 1_000_000)?;
+    let account = Account::create(&harness, 0xE6, 1_000_000)?;
     let record = engram_core::control::sign_record(
         account.control_head,
         1,
@@ -2920,69 +2306,6 @@ fn roster_cas_refuses_a_lifecycle_record(
         read_chain(&account.client, account.id)?.len(),
         1,
         "chain unchanged",
-    )
-}
-
-/// A control-head move that lands after the publish commit's pre-check (the
-/// test binding injects it at the point where the commit awaits R2) refuses
-/// the commit with the typed `control_head_mismatch`, not a commit against
-/// the stale head.
-fn publish_commit_rechecks_the_control_head_inside_its_transaction(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0xE8, 1_000_000)?;
-    let pub_id = [0xEA; 16];
-    let manifest_id = [0xEB; 16];
-    let manifest = object_wire(account.id, manifest_id, 0xEC, ObjectType::Manifest);
-    let claims = vec![claim_for(manifest_id, ObjectType::Manifest, &manifest)];
-    let receipt =
-        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
-    let stored = account.client.put_object(
-        &real_worker::hex(&manifest_id),
-        &manifest,
-        Some((&receipt, &claims)),
-    )?;
-    assert_response(&stored, 200, "manifest PUT")?;
-    let moved_head = [0xED; 32];
-    let wire = serde_json::to_vec(&engram_core::client_ops::PublishEnvelope {
-        control_head: account.control_head,
-        request: PublishRequest::head_cas_begin(
-            &PublicationDeclaration {
-                entries: Vec::new(),
-                closure: Vec::new(),
-                support: Vec::new(),
-            },
-            pub_id,
-            account.pseudonym,
-            1,
-            manifest_id,
-            None,
-            [0xEE; 32],
-        )
-        .unwrap(),
-    })
-    .map_err(|error| error.to_string())?;
-    let begun = account.client.post_v2_bytes(
-        account.id,
-        &format!(
-            "publish?test_move_control_head={}",
-            real_worker::hex(&moved_head)
-        ),
-        wire,
-        V2Credential::WorkerToken,
-    )?;
-    if begun.status != 409 || !begun.text().contains("control_head_mismatch") {
-        return Err(format!(
-            "a head move after the pre-check must refuse the commit typed; got {} {}",
-            begun.status,
-            begun.text()
-        ));
-    }
-    assert_equal(
-        account.client.state(account.id)?.json()?["control_head"].clone(),
-        serde_json::json!(real_worker::hex(&moved_head)),
-        "the injected head landed between the pre-check and the commit",
     )
 }
 
@@ -3191,9 +2514,9 @@ fn chain_bound_identity_governs_mint_and_sync_across_add_and_rekey(
 ) -> Result<(), String> {
     use engram_core::control::{record_hash, sign_record, RecordBody};
     let harness = harness.lock()?;
-    // V2Account::create uses the marker for the account and marker+1..=5 for
+    // Account::create uses the marker for the account and marker+1..=5 for
     // its own fixtures, so these keys start past that range.
-    let mut account = V2Account::create(&harness, 0xC0, 1_000_000)?;
+    let mut account = Account::create(&harness, 0xC0, 1_000_000)?;
     let bound = SigningKey::from_bytes(&[0xD1; 32]);
     let squatter = SigningKey::from_bytes(&[0xD2; 32]);
     let squatted = engram_core::cloud::sync::device_pseudonym(&squatter.verifying_key().to_bytes());
@@ -3282,7 +2605,7 @@ fn roster_key_bindings_backfill_from_the_stored_chain(
 ) -> Result<(), String> {
     use engram_core::control::{record_hash, sign_record, RecordBody};
     let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0xD5, 1_000_000)?;
+    let mut account = Account::create(&harness, 0xD5, 1_000_000)?;
     let added = SigningKey::from_bytes(&[0xE1; 32]);
     let added_pseudonym = [0xE2; 16];
     let add = sign_record(
@@ -3347,7 +2670,7 @@ fn restore_write_is_observed_by_renew_and_has_bidirectional_fences(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x5b, 1_000_000)?;
+    let mut account = Account::create(&harness, 0x5b, 1_000_000)?;
     account.publish_skipped_generation(1, None)?;
     let pin_id = [0x91; 16];
     let set = serde_json::json!({
@@ -3389,7 +2712,7 @@ fn oversize_object_gets_typed_edge_buffer_refusal_and_ordinary_objects_stay_whol
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x70, 32 * 1024 * 1024)?;
+    let mut account = Account::create(&harness, 0x70, 32 * 1024 * 1024)?;
     let safe_ciphertext_bytes = 5 * 1024 * 1024 / 4;
 
     for (marker, object_type) in [(0x71, ObjectType::Chunk), (0x72, ObjectType::Slab)] {
@@ -3477,7 +2800,7 @@ fn resent_stored_object_is_answered_without_writing_r2_again(
     // runtime does not reproduce that transport failure, so the test asserts
     // the property that removes it: a re-send never reaches the R2 write.
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x75, 32 * 1024 * 1024)?;
+    let mut account = Account::create(&harness, 0x75, 32 * 1024 * 1024)?;
     let marker = 0x76;
     let object_id = [marker; 16];
     // The size class that failed in production, not a toy body.
@@ -3528,14 +2851,15 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x5c, 1_000_000)?;
+    let mut account = Account::create(&harness, 0x5c, 1_000_000)?;
     let pub_id = [0x92; 16];
     let object_id = [0x93; 16];
     let wire = object_wire(account.id, object_id, 0x94, ObjectType::Chunk);
     let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
     let receipt =
         account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
-    let account_client = harness.client_for_account(account.id)?;
+    let account_client =
+        v3_fixture::TestClient::new(harness.client_for_account(account.id)?, &harness.base_url());
     let denied = account_client.put_object(
         &real_worker::hex(&object_id),
         &wire,
@@ -3544,7 +2868,7 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
     assert_response(&denied, 403, "account JWT object PUT denial")?;
 
     let mut forged = receipt.clone();
-    forged.mac[0] ^= 1;
+    forged.corrupt();
     let refused = account.client.put_object(
         &real_worker::hex(&object_id),
         &wire,
@@ -3553,20 +2877,19 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
     assert_response(&refused, 403, "forged claim receipt")?;
     assert_equal(
         refused.json()?["code"].as_str(),
-        Some("claim_receipt_invalid"),
+        Some("receipt_invalid"),
         "forged receipt status code",
     )?;
-    let cross_domain = account.client.put_object_with_domain(
-        &real_worker::hex(&object_id),
-        &wire,
-        Some((&receipt, &claims)),
-        Some("session"),
-    )?;
-    assert_response(&cross_domain, 403, "cross-domain receipt forgery")?;
-    assert_equal(
-        cross_domain.json()?["code"].as_str(),
-        Some("claim_receipt_domain_mismatch"),
-        "cross-domain receipt status code",
+    let foreign = Account::create(&harness, 0xfc, 1_000_000)?;
+    let cross_account =
+        foreign
+            .client
+            .put_object(&hex(&object_id), &wire, Some((&receipt, &claims)))?;
+    assert_refusal(
+        &cross_account,
+        403,
+        "receipt_invalid",
+        "receipt bound to another account",
     )?;
 
     let expiring_id = [0x95; 16];
@@ -3590,7 +2913,7 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
     assert_response(&expired, 409, "expired claim receipt")?;
     assert_equal(
         expired.json()?["code"].as_str(),
-        Some("claim_receipt_expired"),
+        Some("claim_expired"),
         "expired receipt status code",
     )?;
 
@@ -3618,7 +2941,7 @@ fn purge_write_is_observed_by_object_absence_and_has_bidirectional_fences(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x5d, 1_000_000)?;
+    let mut account = Account::create(&harness, 0x5d, 1_000_000)?;
     let pub_id = [0x95; 16];
     let object_id = [0x96; 16];
     let wire = object_wire(account.id, object_id, 0x97, ObjectType::Chunk);
@@ -3662,8 +2985,8 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x6e, 4_000_000)?;
-    populate_v2_entries(&mut account, 26)?;
+    let mut account = Account::create(&harness, 0x6e, 4_000_000)?;
+    populate_history(&mut account, 26)?;
     let object_id = [0x6f; 16];
     let pub_id = [0x70; 16];
     let wire = object_wire(account.id, object_id, 0x71, ObjectType::Chunk);
@@ -3720,7 +3043,7 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
         }
     }
     finish_followup(&account, receipt.expires_at)?;
-    let reenrolled = V2Account::create(&harness, 0x6e, 4_000_000)?;
+    let reenrolled = Account::create(&harness, 0x6e, 4_000_000)?;
     let state = reenrolled.client.state(reenrolled.id)?;
     assert_response(&state, 200, "state read after re-enrolment")?;
     Ok(())
@@ -3730,7 +3053,7 @@ fn wrapper_write_is_observed_by_get_and_has_bidirectional_fences(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0x5e, 1_000_000)?;
+    let account = Account::create(&harness, 0x5e, 1_000_000)?;
     let locator = [0x98; 32];
     let mut wire = vec![0x99; 96];
     wire[..4].copy_from_slice(b"ENGW");
@@ -3749,7 +3072,7 @@ fn wrapper_write_is_observed_by_get_and_has_bidirectional_fences(
     assert_equal(observed.body, wire, "wrapper GET exact bytes")
 }
 
-fn perform_sync(account: &mut V2Account) -> Result<real_worker::HttpResponse, String> {
+fn perform_sync(account: &mut Account) -> Result<real_worker::HttpResponse, String> {
     let device_public = account.device.verifying_key().to_bytes();
     let challenge_response = account.client.get_v2_with_header(
         account.id,
@@ -3775,90 +3098,11 @@ fn sync_write_is_observed_by_challenge_replay(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x63, 1_000_000)?;
+    let mut account = Account::create(&harness, 0x63, 1_000_000)?;
     let first = perform_sync(&mut account)?;
     assert_response(&first, 200, "signed sync")?;
     let replay = perform_sync(&mut account)?;
     assert_response(&replay, 200, "fresh sync after nonce write")
-}
-
-fn reclamation_write_is_observed_by_delete_claim(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x64, 1_000_000)?;
-    let (entry, object_id) = account.publish_captured_generation(1, None, 0xa6)?;
-    let now = now_ms().saturating_add(400_000);
-    let demote = serde_json::json!({
-        "operation": "demote",
-        "device": account.pseudonym,
-        "rank": 1,
-        "entry": entry,
-        "now_ms": now,
-    });
-    let denied =
-        account
-            .client
-            .post_v2(account.id, "reclamation", &demote, V2Credential::AccountJwt)?;
-    assert_response(&denied, 403, "account JWT reclamation denial")?;
-    let claim = serde_json::json!({
-        "operation": "delete_claim",
-        "object_id": object_id,
-        "now_ms": now.saturating_add(400_000),
-    });
-    let claim_code = |response: &real_worker::HttpResponse| {
-        response
-            .json()
-            .ok()
-            .and_then(|body| body["code"].as_str().map(str::to_owned))
-    };
-    let before =
-        account
-            .client
-            .post_v2(account.id, "reclamation", &claim, V2Credential::WorkerToken)?;
-    assert_response(&before, 409, "delete claim before demotion")?;
-    assert_equal(
-        claim_code(&before),
-        Some("object_not_delete_candidate".to_owned()),
-        "a referenced object is not a delete candidate",
-    )?;
-    let demoted = account.client.post_v2(
-        account.id,
-        "reclamation",
-        &demote,
-        V2Credential::WorkerToken,
-    )?;
-    assert_response(&demoted, 200, "entry demotion")?;
-    // The claim observes the demotion: refcount is now zero, so the refusal
-    // moves on to the next rule. The entry is Quarantined, which is still in
-    // the protective set (CLOUD_PLANE_V2_RECLAMATION.md §7.3), so the claim is
-    // refused for that reason until the scheduler retires the entry.
-    let after =
-        account
-            .client
-            .post_v2(account.id, "reclamation", &claim, V2Credential::WorkerToken)?;
-    assert_response(&after, 409, "delete claim after demotion")?;
-    assert_equal(
-        claim_code(&after),
-        Some("object_protectively_referenced".to_owned()),
-        "delete claim observes the demotion and the quarantine",
-    )
-}
-
-fn populate_v2_entries(account: &mut V2Account, total: usize) -> Result<(), String> {
-    const GENERATIONS: usize = 13;
-    if !(GENERATIONS..=GENERATIONS * 4_096).contains(&total) {
-        return Err("scale fixture is outside the thirteen-generation envelope".into());
-    }
-    let base = total / GENERATIONS;
-    let remainder = total % GENERATIONS;
-    let mut expected = None;
-    for generation in 0..GENERATIONS {
-        let batch = base + usize::from(generation < remainder);
-        let rank = generation as u64 + 1;
-        expected = Some(account.publish_skipped_batch(rank, expected, batch)?);
-    }
-    Ok(())
 }
 
 fn require_counters(
@@ -3870,232 +3114,11 @@ fn require_counters(
         .ok_or_else(|| format!("{label}: missing row counters"))
 }
 
-fn grade_row_families(
-    account: &mut V2Account,
-) -> Result<BTreeMap<&'static str, real_worker::ResponseRowCounters>, String> {
-    let mut graded = BTreeMap::new();
-    let state = account.client.state(account.id)?;
-    graded.insert("state", require_counters(&state, "state")?);
-
-    let lifecycle = account.client.post_v2(
-        account.id,
-        "lifecycle",
-        &serde_json::json!({"operation": "quota_set", "quota_bytes": 2_000_000}),
-        V2Credential::AccountJwt,
-    )?;
-    assert_response(&lifecycle, 200, "graded lifecycle")?;
-    graded.insert("lifecycle", require_counters(&lifecycle, "lifecycle")?);
-
-    let pin_id = [0xeeu8; 16];
-    let pin = account.client.post_v2(
-        account.id,
-        "restore",
-        &serde_json::json!({
-            "operation": "pin_set",
-            "pin_id": pin_id,
-            "device": account.pseudonym,
-            "rank": 1,
-            "expires_at": now_ms().saturating_add(600_000),
-        }),
-        V2Credential::WorkerToken,
-    )?;
-    assert_response(&pin, 200, "graded restore")?;
-    graded.insert("restore", require_counters(&pin, "restore")?);
-
-    let second = SigningKey::from_bytes(&[account.id[0].wrapping_add(3); 32]);
-    let second_pseudonym =
-        engram_core::cloud::sync::device_pseudonym(&second.verifying_key().to_bytes());
-    let record = engram_core::control::sign_record(
-        account.control_head,
-        1,
-        &account.device,
-        engram_core::control::RecordBody::RosterAdd {
-            new_pubkey: second.verifying_key().to_bytes(),
-            device_pseudonym: second_pseudonym,
-            ts: 2,
-        },
-    );
-    let new_head = engram_core::control::record_hash(&record);
-    let record = engram_core::control::record_to_bytes(&record);
-    let roster = account.client.post_v2(
-        account.id,
-        "roster",
-        &serde_json::json!({
-            "operation": "control_head_cas",
-            "expected_head": account.control_head,
-            "new_head": new_head,
-            "seq": 1,
-            "record": record,
-            "devices": [account.pseudonym, second_pseudonym],
-        }),
-        V2Credential::WorkerToken,
-    )?;
-    assert_response(&roster, 200, "graded roster")?;
-    graded.insert("roster", require_counters(&roster, "roster")?);
-    account.control_head = new_head;
-
-    let chain = account
-        .client
-        .get_v2(account.id, "chain?from=0", V2Credential::WorkerToken)?;
-    assert_response(&chain, 200, "graded chain")?;
-    graded.insert("chain", require_counters(&chain, "chain")?);
-    let generations =
-        account
-            .client
-            .get_v2(account.id, "generations", V2Credential::WorkerToken)?;
-    assert_response(&generations, 200, "graded generations")?;
-    graded.insert(
-        "generations",
-        require_counters(&generations, "generations")?,
-    );
-
-    let device = account.device.clone();
-    let request = device_auth_request(account, &device, new_head, 0xe1);
-    let auth = account.client.post_device_auth(account.id, request)?;
-    assert_response(&auth, 200, "graded auth")?;
-    graded.insert("auth", require_counters(&auth, "auth")?);
-
-    let object_id = [account.id[0].wrapping_add(1); 16];
-    let wire_b3 = [account.id[0].wrapping_add(2); 32];
-    let session_ref = [account.id[0].wrapping_add(3); 16];
-    let session = account.client.post_v2(
-        account.id,
-        "session",
-        &session_claim_request(
-            serde_json::json!({ "operation": "session_claim_batch", "claim": {
-            "object_id": object_id,
-            "object_type": ObjectType::Token as u8,
-            "state": "Claimed",
-            "wire_len": 1,
-            "wire_b3": wire_b3,
-            "upload_seq": 0,
-            "refcount": 0,
-            "unreferenced_since": null,
-            "session_provenance": {
-                "session_ref": session_ref,
-                "claim_seq": 1,
-                "first_seq": 0,
-                "last_seq": 0,
-                "account_generation": 1,
-                "key_epoch": 0
-            },
-            "claim_expiry": now_ms().saturating_add(600_000)
-        } }),
-        ),
-        V2Credential::WorkerToken,
-    )?;
-    assert_response(&session, 200, "graded session")?;
-    graded.insert("session", require_counters(&session, "session")?);
-
-    let sync = perform_sync(account)?;
-    assert_response(&sync, 200, "graded sync")?;
-    graded.insert("sync", require_counters(&sync, "sync")?);
-
-    let reclamation = account.client.post_v2(
-        account.id,
-        "reclamation",
-        &serde_json::json!({"operation": "reconstruction_unfreeze"}),
-        V2Credential::WorkerToken,
-    )?;
-    assert_response(
-        &reclamation,
-        200,
-        &format!("graded reclamation: {}", reclamation.text()),
-    )?;
-    graded.insert(
-        "reclamation",
-        require_counters(&reclamation, "reclamation")?,
-    );
-
-    let publish = account.publish(&PublishRequest::Reserve {
-        pub_id: [0xf0; 16],
-        bytes: 0,
-        expires_at: now_ms().saturating_add(600_000),
-    })?;
-    assert_response(&publish, 200, "graded publish")?;
-    graded.insert("publish", require_counters(&publish, "publish")?);
-
-    let object_id = [0xf1; 16];
-    let pub_id = [0xf2; 16];
-    let object = object_wire(account.id, object_id, 0xf3, ObjectType::Chunk);
-    let claims = vec![claim_for(object_id, ObjectType::Chunk, &object)];
-    let receipt =
-        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
-    let put = account.client.put_object(
-        &real_worker::hex(&object_id),
-        &object,
-        Some((&receipt, &claims)),
-    )?;
-    assert_response(&put, 200, "graded object PUT")?;
-    graded.insert("object", require_counters(&put, "object")?);
-
-    let locator = [0xf4; 32];
-    let mut wrapper = vec![0xf5; 96];
-    wrapper[..4].copy_from_slice(b"ENGW");
-    let wrapper_put = account
-        .client
-        .put_wrapper(&locator, &wrapper, V2Credential::AccountJwt)?;
-    assert_response(&wrapper_put, 200, "graded wrapper")?;
-    graded.insert("wrapper", require_counters(&wrapper_put, "wrapper")?);
-
-    let purge_request = account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?;
-    assert_response(&purge_request, 200, "graded purge request")?;
-    let purge = account
-        .client
-        .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
-    assert_response(&purge, 200, "graded purge execution")?;
-    // Grade one bounded slice, not the sum of all slices needed to erase an
-    // account. Larger accounts need more slices, not more work in each slice.
-    assert_bounded(purge.row_counters(), 2048, 512, "graded purge slice")?;
-    graded.insert("purge slice", require_counters(&purge, "purge slice")?);
-    Ok(graded)
-}
-
-fn a1_grading_at_scale_and_size_invariance(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let harness = harness.lock()?;
-    let mut small = V2Account::create(&harness, 0x60, 2_000_000)?;
-    let mut large = V2Account::create(&harness, 0x61, 2_000_000)?;
-    // Every generation exceeds the 256-row page/wipe budget. One-page-plus-one
-    // versus two-pages-plus-one keeps both purge slices saturated while any
-    // unbounded entry scan still changes the observed SQL counters.
-    populate_v2_entries(&mut small, 13 * 257)?;
-    populate_v2_entries(&mut large, 13 * 513)?;
-    let small_grades = grade_row_families(&mut small)?;
-    let large_grades = grade_row_families(&mut large)?;
-    for (family, small_counter) in &small_grades {
-        let large_counter = large_grades
-            .get(family)
-            .ok_or_else(|| format!("missing large-account grade for {family}"))?;
-        assert_equal(
-            large_counter.rows_read,
-            small_counter.rows_read,
-            &format!("{family} rows-read size invariance"),
-        )?;
-        assert_equal(
-            large_counter.rows_written,
-            small_counter.rows_written,
-            &format!("{family} rows-written size invariance"),
-        )?;
-        let diff = large_counter
-            .peak_rows_materialised
-            .abs_diff(small_counter.peak_rows_materialised);
-        let allowed = 2u64.max(small_counter.peak_rows_materialised / 10);
-        if diff > allowed {
-            return Err(format!(
-                "{family} materialisation peak differs by {diff}, allowed {allowed}"
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn invocation_row_log_includes_consumed_sql_and_kv(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0x8e, 2_000_000)?;
+    let account = Account::create(&harness, 0x8e, 2_000_000)?;
     let before = harness.logs().len();
     let mut response_reads = Vec::new();
     for _ in 0..2 {
@@ -4103,25 +3126,6 @@ fn invocation_row_log_includes_consumed_sql_and_kv(
         assert_response(&response, 200, "invocation row log state")?;
         response_reads.push(require_counters(&response, "invocation row log state")?.rows_read);
     }
-    let session = [0x8e; 16];
-    assert_response(
-        &account.client.post_v2(
-            account.id,
-            "session",
-            &serde_json::json!({"operation":"lease_read","session_ref":session}),
-            V2Credential::WorkerToken,
-        )?,
-        200,
-        "invocation row log session read",
-    )?;
-    test_usage(
-        &account,
-        serde_json::json!({"op":"session_alarm","session":hex(&session),"arm":true}),
-    )?;
-    test_usage(
-        &account,
-        serde_json::json!({"op":"session_alarm","session":hex(&session),"run":true}),
-    )?;
     test_usage(&account, serde_json::json!({"op":"account_alarm"}))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
@@ -4142,11 +3146,7 @@ fn invocation_row_log_includes_consumed_sql_and_kv(
                     && record["route"] == "state"
             })
             .collect();
-        let other_boundaries = [
-            ("account", "alarm", None),
-            ("session", "alarm", Some("outbox")),
-            ("session", "fetch", Some("lease-read")),
-        ];
+        let other_boundaries = [("account", "alarm", None::<&str>)];
         let other_records: Vec<_> = other_boundaries
             .iter()
             .filter_map(|(class, kind, route)| {
@@ -4195,7 +3195,7 @@ fn invocation_row_log_includes_consumed_sql_and_kv(
         }
         if states.len() > 2 || std::time::Instant::now() >= deadline {
             return Err(format!(
-                "expected two state logs and all four invocation boundaries, got {} state logs and {} other boundaries: {}",
+                "expected two state logs and account invocation boundaries, got {} state logs and {} other boundaries: {}",
                 states.len(), other_records.len(),
                 &logs[before..]
             ));
@@ -4206,10 +3206,10 @@ fn invocation_row_log_includes_consumed_sql_and_kv(
 
 fn a2a_local_row_proxy_gate_at_scale(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x62, 2_000_000)?;
+    let mut account = Account::create(&harness, 0x62, 2_000_000)?;
     // A full scan of 257 entries must exceed the 256-read ceiling; 256 entries
     // could let that regression pass. Keep the independent nonce/residual probe.
-    populate_v2_entries(&mut account, 257)?;
+    populate_history(&mut account, 257)?;
     let response = account.client.state(account.id)?;
     assert_response(&response, 200, "A2a over-page state")?;
     let counters = require_counters(&response, "A2a over-page state")?;
@@ -4229,46 +3229,6 @@ fn a2a_local_row_proxy_gate_at_scale(harness: &ScenarioMutex<WorkerHarness>) -> 
     assert_equal(sampled.residual_live_rows, 0, "A2a residual rows")
 }
 
-fn v2_publish_and_session_renewal_survive_v3_dispatch(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0xf9, 1_000_000)?;
-    let session = [0xf9; 16];
-    let acquired = account.client.post_v2(
-        account.id,
-        "session",
-        &serde_json::json!({
-            "operation":"lease_acquire", "session_ref":session, "acquire_id":session,
-            "holder":account.pseudonym, "expires_at":now_ms()+60_000, "force":false,
-        }),
-        V2Credential::WorkerToken,
-    )?;
-    assert_response(&acquired, 200, "legacy session acquire")?;
-    let term = acquired.json()?["term"]
-        .as_u64()
-        .ok_or("lease term missing")?;
-    let renewed = account.client.post_v2(
-        account.id,
-        "session",
-        &serde_json::json!({
-            "operation":"lease_renew", "session_ref":session,
-            "holder":account.pseudonym, "term":term, "expires_at":now_ms()+60_000,
-        }),
-        V2Credential::WorkerToken,
-    )?;
-    assert_response(&renewed, 200, "legacy session renewal")?;
-
-    // Use the unchanged legacy client: its JSON reserve envelope is sent as
-    // application/octet-stream, so Content-Type cannot select the v3 route.
-    account.publish_skipped_generation(1, None)?;
-    let generations =
-        account
-            .client
-            .get_v2(account.id, "generations", V2Credential::WorkerToken)?;
-    assert_response(&generations, 200, "legacy published generations")
-}
-
 fn enumerated_op_coverage_check(_harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let expected = BTreeSet::from([
         "lifecycle",
@@ -4284,7 +3244,6 @@ fn enumerated_op_coverage_check(_harness: &ScenarioMutex<WorkerHarness>) -> Resu
         "purge",
         "wrapper",
         "sync",
-        "reclamation",
         "recovery",
         "identity-log",
         "claim",
@@ -4295,7 +3254,7 @@ fn enumerated_op_coverage_check(_harness: &ScenarioMutex<WorkerHarness>) -> Resu
         .iter()
         .flat_map(|(_, _, families)| families.iter().copied())
         .collect::<BTreeSet<_>>();
-    assert_equal(covered, expected, "v2 route-family trial coverage")?;
+    assert_equal(covered, expected, "account route-family trial coverage")?;
     let names = ROUTE_TRIALS
         .iter()
         .map(|(name, _, _)| *name)
@@ -4323,205 +3282,6 @@ fn assert_bounded(
     Ok(())
 }
 
-/// Require a status and, for a refusal, the reason the route named in its body.
-fn assert_reply(
-    response: &real_worker::HttpResponse,
-    status: u16,
-    body_contains: &str,
-    label: &str,
-) -> Result<(), String> {
-    let body = response.text();
-    if response.status != status || !body.contains(body_contains) {
-        return Err(format!(
-            "{label}: expected HTTP {status} naming {body_contains:?}, got {} {body:?}",
-            response.status
-        ));
-    }
-    Ok(())
-}
-
-/// A declaration crossing the production 256-record page cap for entries,
-/// closure members and support edges travels in pages checked against the
-/// counts and commitment Begin carried; nothing stores it whole.
-///
-/// Each entry page lands once, and a retry of it that differs from what
-/// landed is refused as a mismatch without harming the publication. Then a
-/// page that is not the fixed slice at its cursor is refused structurally,
-/// which aborts the publication: the abort must be committed although the
-/// request was refused (the next page is refused for the expired
-/// reservation, not re-checked), and the account alarm must then roll the
-/// staged generation back and refund the reservation with no client
-/// involved.
-fn production_sized_declaration_pages_and_an_abort_persists_and_rolls_back(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    // Each record family crosses a 256-record page boundary. 513 entries stage
-    // two full entry pages before the abort. With only one page staged, the
-    // request after the abort finds no begun publication at all, so it can't
-    // show the expired reservation this test checks. Long skipped reasons
-    // exercise variable-length framing.
-    const MEMBERS: u32 = 257;
-    const CAPTURED_ENTRIES: u32 = 256;
-    const SKIPPED_ENTRIES: u32 = 257;
-    let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x7a, 1_000_000)?;
-    let pub_id = [0x7b; 16];
-    let manifest_id = [0x7c; 16];
-    let manifest = object_wire(account.id, manifest_id, 0x7d, ObjectType::Manifest);
-    let claims = vec![claim_for(manifest_id, ObjectType::Manifest, &manifest)];
-    let receipt =
-        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
-    let stored = account.client.put_object(
-        &real_worker::hex(&manifest_id),
-        &manifest,
-        Some((&receipt, &claims)),
-    )?;
-    assert_response(&stored, 200, "production-sized manifest PUT")?;
-    let charged = account.client.state(account.id)?.json()?["used_bytes"].as_u64();
-    if charged.unwrap_or(0) == 0 {
-        return Err(format!(
-            "the reservation must charge quota, used_bytes={charged:?}"
-        ));
-    }
-
-    let id_with = |tag: u8, index: u32| {
-        let mut id = [tag; 16];
-        id[..4].copy_from_slice(&index.to_be_bytes());
-        id
-    };
-    let skipped = (0..SKIPPED_ENTRIES).map(|index| PublicationEntry {
-        entry_pseudonym: id_with(0x5e, index),
-        disposition: PublicationDisposition::Skipped(format!("{index:04} {}", "s".repeat(700))),
-        object_count: 0,
-    });
-    let captured = (0..CAPTURED_ENTRIES).map(|index| PublicationEntry {
-        entry_pseudonym: id_with(0xce, index),
-        disposition: PublicationDisposition::Captured,
-        object_count: u64::from(MEMBERS / CAPTURED_ENTRIES)
-            + u64::from(index < MEMBERS % CAPTURED_ENTRIES),
-    });
-    let mut declaration = PublicationDeclaration {
-        entries: skipped.chain(captured).collect(),
-        closure: (0..MEMBERS)
-            .map(|index| PublishClaim {
-                object_id: id_with(0x0b, index),
-                object_type: ObjectType::Chunk as u8,
-                wire_len: 4_096 + u64::from(index),
-                wire_b3: *blake3::hash(&index.to_be_bytes()).as_bytes(),
-            })
-            .collect(),
-        support: (0..MEMBERS)
-            .map(|index| PublicationSupport {
-                entry_pseudonym: id_with(0xce, index % CAPTURED_ENTRIES),
-                object_id: id_with(0x0b, index),
-            })
-            .collect(),
-    };
-    declaration.normalize();
-    declaration.validate().map_err(str::to_owned)?;
-
-    let head_hash = [0x7e; 32];
-    let begun = account.publish(
-        &PublishRequest::head_cas_begin(
-            &declaration,
-            pub_id,
-            account.pseudonym,
-            1,
-            manifest_id,
-            None,
-            head_hash,
-        )
-        .map_err(str::to_owned)?,
-    )?;
-    assert_reply(&begun, 200, "", "production-sized head CAS begin")?;
-
-    // Entry pages only: object pages would need every named object uploaded.
-    let mut cursor = 0u64;
-    while cursor + 256 <= declaration.entries.len() as u64 {
-        let genuine = declaration.page(cursor).map_err(str::to_owned)?;
-        let page_len = genuine.len() as u64;
-        let mut altered = genuine.clone();
-        match altered.last_mut() {
-            Some(engram_core::client_ops::PublicationRecord::Entry(entry)) => {
-                entry.object_count += 1
-            }
-            other => return Err(format!("expected an entry record, got {other:?}")),
-        }
-        let paged = account.publish(&PublishRequest::HeadCasPage {
-            pub_id,
-            cursor,
-            records: genuine,
-        })?;
-        assert_reply(
-            &paged,
-            200,
-            "",
-            &format!("genuine entry page at cursor {cursor}"),
-        )?;
-        let refused = account.publish(&PublishRequest::HeadCasPage {
-            pub_id,
-            cursor,
-            records: altered,
-        })?;
-        assert_reply(
-            &refused,
-            409,
-            "publication_page_mismatch",
-            &format!("altered retry of the entry page at cursor {cursor}"),
-        )?;
-        cursor += page_len;
-    }
-
-    // Commit sees staging stopped short, and leaves the publication resumable.
-    let commit = account.publish(&PublishRequest::HeadCasCommit {
-        pub_id,
-        device: account.pseudonym,
-        rank: 1,
-        manifest_id,
-        head_hash,
-    })?;
-    assert_reply(
-        &commit,
-        409,
-        "publication_incomplete",
-        "commit of a partially staged declaration",
-    )?;
-
-    // A page one record short of its fixed slice is structural: refused, and
-    // the publication aborted in the same committed transaction.
-    let mut short = declaration.page(cursor).map_err(str::to_owned)?;
-    short.pop();
-    let refused = account.publish(&PublishRequest::HeadCasPage {
-        pub_id,
-        cursor,
-        records: short,
-    })?;
-    assert_reply(
-        &refused,
-        400,
-        "publication_page_framing",
-        "a page that is not the fixed slice",
-    )?;
-    let after_abort = account.publish(&PublishRequest::HeadCasPage {
-        pub_id,
-        cursor,
-        records: declaration.page(cursor).map_err(str::to_owned)?,
-    })?;
-    assert_reply(
-        &after_abort,
-        409,
-        "reservation_expired",
-        "the genuine page after the abort (the abort must have been committed)",
-    )?;
-    for _ in 0..200 {
-        if account.client.state(account.id)?.json()?["used_bytes"].as_u64() == Some(0) {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    Err("the aborted publication was not rolled back and refunded by the alarm".into())
-}
-
 fn assert_status(actual: u16, expected: u16, label: &str) -> Result<(), String> {
     if actual == expected {
         Ok(())
@@ -4542,56 +3302,6 @@ fn assert_equal<T: std::fmt::Debug + PartialEq>(
     }
 }
 
-fn reserve_abandon_alarm_refunds_without_head_cas(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x48, 1_000_000)?;
-    for backfill in [false, true] {
-        let pub_id = [if backfill { 0x49 } else { 0x4a }; 16];
-        let response = account.publish(&PublishRequest::Reserve {
-            pub_id,
-            bytes: 1234,
-            expires_at: now_ms() + if backfill { 600_000 } else { 3000 },
-        })?;
-        assert_response(&response, 200, "reserve without HeadCas")?;
-        assert_equal(
-            account.client.state(account.id)?.json()?["used_bytes"].as_u64(),
-            Some(1234),
-            "reservation charges quota",
-        )?;
-        if backfill {
-            harness.with_worker_stopped(|persist_dir| {
-                let (connection, _) = real_worker::open_account_do(persist_dir, account.id)?;
-                connection
-                    .execute("DELETE FROM v2_tasks WHERE kind=14", [])
-                    .map_err(|e| e.to_string())?;
-                connection
-                    .execute(
-                        "UPDATE v2_reservations SET expires_at=0 WHERE pub_id=?",
-                        rusqlite::params![pub_id.to_vec()],
-                    )
-                    .map_err(|e| e.to_string())?;
-                Ok(())
-            })?;
-        }
-        let mut refunded = false;
-        for _ in 0..120 {
-            if account.client.state(account.id)?.json()?["used_bytes"].as_u64() == Some(0) {
-                refunded = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        if !refunded {
-            return Err(format!(
-                "abandoned reservation remains charged (backfill={backfill})"
-            ));
-        }
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Reclamation scheduler trials (CLOUD_PLANE_V2_RECLAMATION.md §7.3-7.4).
 //
@@ -4602,90 +3312,6 @@ fn reserve_abandon_alarm_refunds_without_head_cas(
 // cannot fake, so the trials advance the
 // account's stored clock with `age_account_clock` and then let the real alarm
 // run.
-
-/// One grace window plus a day: after `age_account_clock` moves the account's
-/// clock forward by this much, every grace window opened before the move has
-/// closed.
-const PAST_GRACE_MS: u64 =
-    engram_core::cloud::reclamation::RECLAMATION_GRACE_MS + 24 * 60 * 60 * 1000;
-
-fn shorter_grace_reconciles_the_cold_account_alarm_before_selecting_work(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0x92, 10_000_000)?;
-    let object = [0x92u8; 16];
-    let day = 24 * HOUR_MS;
-    let new_due = now_ms() + 60_000;
-    let since = new_due - 7 * day;
-    harness.with_worker_stopped(|persist| {
-        let (db, _) = real_worker::open_account_do(persist, account.id)?;
-        db.execute(
-            "INSERT INTO v2_objects(object_id,object_type,state,wire_len,wire_b3,upload_seq,refcount,unreferenced_since) VALUES (?1,1,1,1,zeroblob(32),0,0,?2)",
-            rusqlite::params![object.to_vec(), since],
-        ).map_err(|e| e.to_string())?;
-        db.execute("INSERT OR REPLACE INTO v2_tasks(kind,task_key,cursor,deadline) VALUES (6,'',NULL,?1)", [since + 21 * day]).map_err(|e| e.to_string())?;
-        // Existing accounts acquire the narrower deadline index lazily, too.
-        db.execute("DROP INDEX IF EXISTS v2_objects_reclamation_due", []).map_err(|e| e.to_string())?;
-        Ok(())
-    })?;
-    // A request may prepare compatibility alarms before the first alarm runs.
-    assert_response(
-        &account.client.state(account.id)?,
-        200,
-        "request before first alarm",
-    )?;
-    let alarm = test_usage(&account, serde_json::json!({"op":"account_alarm"}))?;
-    assert_equal(
-        alarm["armed"].as_bool(),
-        Some(true),
-        "cold alarm remains armed",
-    )?;
-    if alarm["deadline"]
-        .as_u64()
-        .is_none_or(|deadline| deadline > new_due + 1000)
-    {
-        return Err(format!(
-            "account alarm was not pulled to the new earliest deadline: {alarm}"
-        ));
-    }
-    let rows = harness.account_rows(account.id, &format!("SELECT deadline,(SELECT state FROM v2_objects WHERE object_id=x'{}') FROM v2_tasks WHERE kind=6 AND task_key=''", hex(&object)))?;
-    assert_equal(
-        rows,
-        vec![vec![Some(new_due.to_string()), Some("1".into())]],
-        "cold alarm must pull the task to the current grace without claiming early",
-    )?;
-
-    // Model the first alarm after deployment arriving at the shorter grace
-    // end, while the stored schedule still belongs to the 21-day deployment.
-    let due_since = now_ms() - 7 * day - 1;
-    harness.with_worker_stopped(|persist| {
-        let (db, _) = real_worker::open_account_do(persist, account.id)?;
-        db.execute(
-            "UPDATE v2_objects SET unreferenced_since=?1 WHERE object_id=?2",
-            rusqlite::params![due_since, object.to_vec()],
-        )
-        .map_err(|e| e.to_string())?;
-        db.execute(
-            "UPDATE v2_tasks SET deadline=?1 WHERE kind=6 AND task_key=''",
-            [due_since + 21 * day],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    })?;
-    test_usage(&account, serde_json::json!({"op":"account_alarm"}))?;
-    let rows = harness.account_rows(
-        account.id,
-        &format!(
-            "SELECT state FROM v2_objects WHERE object_id=x'{}'",
-            hex(&object)
-        ),
-    )?;
-    if rows != vec![vec![Some("2".into())]] && rows != vec![vec![Some("4".into())]] {
-        return Err(format!("one cold alarm must claim an object due under the current grace, before the old deadline: {rows:?}"));
-    }
-    Ok(())
-}
 
 struct GenObject {
     id: [u8; 16],
@@ -4704,171 +3330,17 @@ fn gen_object(account: [u8; 16], marker: u8, index: u8) -> GenObject {
 
 type RosterEntry<'a> = ([u8; 16], PublicationDisposition, Vec<&'a GenObject>);
 
-impl V2Account {
-    /// Publish and commit one generation whose roster is `entries`. A chunk
-    /// the account already holds Live is claimed as a reuse and not uploaded
-    /// again, exactly as the module does for unchanged content.
-    fn publish_roster_generation(
-        &mut self,
-        rank: u64,
-        expected_manifest_id: Option<[u8; 16]>,
-        marker: u8,
-        entries: &[RosterEntry<'_>],
-    ) -> Result<GenObject, String> {
-        let mut pub_id = [marker; 16];
-        pub_id[1] = 0xbb;
-        let mut manifest_id = [marker; 16];
-        manifest_id[1] = 0xaa;
-        let manifest = GenObject {
-            id: manifest_id,
-            wire: object_wire(self.id, manifest_id, marker, ObjectType::Manifest),
-        };
-        let mut closure: Vec<&GenObject> = Vec::new();
-        for (_, _, objects) in entries {
-            for object in objects {
-                if !closure.iter().any(|known| known.id == object.id) {
-                    closure.push(object);
-                }
-            }
-        }
-        let mut claims = vec![claim_for(manifest.id, ObjectType::Manifest, &manifest.wire)];
-        claims.extend(
-            closure
-                .iter()
-                .map(|object| claim_for(object.id, ObjectType::Chunk, &object.wire)),
-        );
-        let reserve = self.publish(&PublishRequest::Reserve {
-            pub_id,
-            bytes: claims.iter().map(|claim| claim.wire_len).sum(),
-            expires_at: now_ms().saturating_add(600_000),
-        })?;
-        assert_response(&reserve, 200, "roster generation reserve")?;
-        let claimed = self.publish(&PublishRequest::ClaimBatch {
-            batch_seq: 0,
-            pub_id,
-            claims: claims.clone(),
-        })?;
-        assert_response(&claimed, 200, "roster generation claim")?;
-        let (classifications, receipt) =
-            match serde_json::from_slice::<PublishRouteReply>(&claimed.body)
-                .map_err(|error| format!("decode roster claim reply: {error}"))?
-            {
-                PublishRouteReply::Claimed {
-                    classifications,
-                    claim_receipt,
-                } => (classifications, claim_receipt),
-                other => return Err(format!("unexpected roster claim reply: {other:?}")),
-            };
-        let mut wires: Vec<(&[u8; 16], &[u8])> = vec![(&manifest.id, &manifest.wire)];
-        wires.extend(
-            closure
-                .iter()
-                .map(|object| (&object.id, object.wire.as_slice())),
-        );
-        for classification in classifications.iter().filter(|item| item.upload) {
-            let (id, wire) = wires
-                .iter()
-                .find(|(id, _)| **id == classification.object_id)
-                .ok_or("claim reply named an object that was not claimed")?;
-            let stored =
-                self.client
-                    .put_object(&real_worker::hex(*id), wire, Some((&receipt, &claims)))?;
-            assert_response(&stored, 200, "roster generation PUT")?;
-        }
-        let mut declaration = PublicationDeclaration {
-            entries: entries
-                .iter()
-                .map(|(entry, disposition, objects)| PublicationEntry {
-                    entry_pseudonym: *entry,
-                    disposition: disposition.clone(),
-                    object_count: objects.len() as u64,
-                })
-                .collect(),
-            closure: closure
-                .iter()
-                .map(|object| claim_for(object.id, ObjectType::Chunk, &object.wire))
-                .collect(),
-            support: entries
-                .iter()
-                .flat_map(|(entry, _, objects)| {
-                    objects.iter().map(move |object| PublicationSupport {
-                        entry_pseudonym: *entry,
-                        object_id: object.id,
-                    })
-                })
-                .collect(),
-        };
-        // Pages must carry records in canonical order, as the module sends them.
-        declaration.normalize();
-        let head_hash = [marker.wrapping_add(0x40); 32];
-        let begun = self.publish(
-            &PublishRequest::head_cas_begin(
-                &declaration,
-                pub_id,
-                self.pseudonym,
-                rank,
-                manifest_id,
-                expected_manifest_id,
-                head_hash,
-            )
-            .unwrap(),
-        )?;
-        assert_response(&begun, 200, "roster generation begin")?;
-        let mut cursor = 0u64;
-        while cursor < declaration.len() as u64 {
-            let records = declaration.page(cursor).map_err(str::to_owned)?;
-            let page_len = records.len() as u64;
-            let paged = self.publish(&PublishRequest::HeadCasPage {
-                pub_id,
-                cursor,
-                records,
-            })?;
-            assert_response(&paged, 200, "roster generation page")?;
-            cursor = cursor.saturating_add(page_len);
-        }
-        let committed = self.publish(&PublishRequest::HeadCasCommit {
-            pub_id,
-            device: self.pseudonym,
-            rank,
-            manifest_id,
-            head_hash,
-        })?;
-        assert_response(&committed, 200, "roster generation commit")?;
-        Ok(manifest)
-    }
-
-    fn set_retention(&mut self, keep_generations: u64) -> Result<(), String> {
-        let set = self.lifecycle_act(engram_core::control::LifecycleAct::RetentionPolicySet {
-            keep_generations,
-            keep_days: None,
-        })?;
-        assert_response(
-            &set,
-            200,
-            "device-signed retention policy set under the account JWT",
-        )
-    }
-
+impl Account {
     fn used_bytes(&self) -> Result<u64, String> {
         self.client.state(self.id)?.json()?["used_bytes"]
             .as_u64()
             .ok_or_else(|| "state carries no used_bytes".to_string())
     }
-
-    /// `Some(bytes)` when R2 still holds the object, `None` when it is gone.
-    fn r2_object(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
-        let response = self.client.get_object(&real_worker::hex(id))?;
-        match response.status {
-            200 => Ok(Some(response.body)),
-            404 => Ok(None),
-            other => Err(format!("object GET returned HTTP {other}")),
-        }
-    }
 }
 
 fn pinned_object_get(
     harness: &WorkerHarness,
-    account: &V2Account,
+    account: &Account,
     object_id: &[u8; 16],
     pin: &[u8; 16],
 ) -> Result<real_worker::HttpResponse, String> {
@@ -4885,9 +3357,9 @@ fn pinned_object_get(
 /// Poll until `done` holds. Account alarms do the work; these requests only
 /// observe it. An edge-only object GET does not wake the account's alarms.
 fn wait_for(
-    account: &V2Account,
+    account: &Account,
     label: &str,
-    mut done: impl FnMut(&V2Account) -> Result<bool, String>,
+    mut done: impl FnMut(&Account) -> Result<bool, String>,
 ) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     while std::time::Instant::now() < deadline {
@@ -4900,739 +3372,7 @@ fn wait_for(
     Err(format!("timed out waiting for {label}; state: {state}"))
 }
 
-/// The demotion walk the retention policy armed has finished: its task is
-/// parked a period ahead with no cursor.
-fn demotion_walk_finished(account: &V2Account) -> Result<bool, String> {
-    let state = account.client.state(account.id)?.json()?;
-    let task = &state["reclamation_tasks"]["Demotion"];
-    Ok(task["cursor"].is_null()
-        && task["deadline"]
-            .as_u64()
-            .is_some_and(|deadline| deadline > now_ms().saturating_add(60 * 60 * 1000)))
-}
-
-fn retention_scheduler_retires_generations_and_deletes_unshared_objects(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x81, 10_000_000)?;
-    let entry = [0x81; 16];
-    let shared = gen_object(account.id, 0x81, 1);
-    let only_first = gen_object(account.id, 0x81, 2);
-    let only_second = gen_object(account.id, 0x81, 3);
-    let only_third = gen_object(account.id, 0x81, 4);
-    let captured = PublicationDisposition::Captured;
-    let first = account.publish_roster_generation(
-        1,
-        None,
-        0x91,
-        &[(entry, captured.clone(), vec![&shared, &only_first])],
-    )?;
-    let second = account.publish_roster_generation(
-        2,
-        Some(first.id),
-        0x92,
-        &[(entry, captured.clone(), vec![&shared, &only_second])],
-    )?;
-    let third = account.publish_roster_generation(
-        3,
-        Some(second.id),
-        0x93,
-        &[(entry, captured, vec![&shared, &only_third])],
-    )?;
-    let before = account.used_bytes()?;
-    let reclaimed = [&only_first, &only_second, &first, &second]
-        .iter()
-        .map(|object| object.wire.len() as u64)
-        .sum::<u64>();
-
-    account.set_retention(1)?;
-    wait_for(&account, "the demotion walk", demotion_walk_finished)?;
-    // Demotion only quarantines: nothing may be deleted inside the grace window.
-    for object in [&only_first, &only_second, &first, &second] {
-        if account.r2_object(&object.id)?.is_none() {
-            return Err("an object was deleted inside the grace window".into());
-        }
-    }
-    assert_equal(account.used_bytes()?, before, "used_bytes during grace")?;
-
-    // Past grace: entries retire, their unshared chunks are claimed and deleted,
-    // then the two generations are deleted and hand their manifests over.
-    harness.age_account_clock_and_wake(account.id, PAST_GRACE_MS)?;
-    wait_for(&account, "the retired chunks to leave R2", |account| {
-        Ok(account.r2_object(&only_first.id)?.is_none()
-            && account.r2_object(&only_second.id)?.is_none())
-    })?;
-    wait_for(
-        &account,
-        "the retired generations to be deleted",
-        |account| {
-            let state = account.client.state(account.id)?.json()?;
-            // Two confirmed chunk deletes, and exactly the two manifests pending.
-            Ok(
-                state["object_states"]["Deleted"]["objects"].as_u64() == Some(2)
-                    && state["object_states"]["DeletePending"]["objects"].as_u64() == Some(2),
-            )
-        },
-    )?;
-    // The manifests are unreferenced from generation deletion on: one more
-    // grace window and they go too.
-    harness.age_account_clock_and_wake(account.id, PAST_GRACE_MS)?;
-    wait_for(&account, "the retired manifests to leave R2", |account| {
-        Ok(account.r2_object(&first.id)?.is_none() && account.r2_object(&second.id)?.is_none())
-    })?;
-    wait_for(
-        &account,
-        "the manifest deletes to be confirmed",
-        |account| {
-            let state = account.client.state(account.id)?.json()?;
-            Ok(state["object_states"]["Deleted"]["objects"].as_u64() == Some(4))
-        },
-    )?;
-
-    assert_equal(
-        account.used_bytes()?,
-        before - reclaimed,
-        "used_bytes drops by exactly the deleted bytes",
-    )?;
-    // The newest generation reads back byte-identical, shared chunk included.
-    for object in [&shared, &only_third, &third] {
-        assert_equal(
-            account.r2_object(&object.id)?,
-            Some(object.wire.clone()),
-            "newest generation object bytes",
-        )?;
-    }
-    // One read of the rows (each read stops and restarts the runtime).
-    let rows = harness.account_rows(
-        account.id,
-        "SELECT (SELECT group_concat(lower(hex(object_id)) || ':' || state) FROM v2_objects), \
-                (SELECT group_concat(rank) FROM v2_generations), \
-                (SELECT COUNT(*) FROM v2_support WHERE rank<3) + (SELECT COUNT(*) FROM v2_entry_support WHERE rank<3) \
-                  + (SELECT COUNT(*) FROM v2_generation_entries WHERE rank<3) + (SELECT COUNT(*) FROM v2_deletes), \
-                (SELECT COUNT(*) FROM v2_retired)",
-    )?;
-    let row = rows.first().ok_or("row summary query returned nothing")?;
-    let column = |index: usize| row.get(index).cloned().flatten().unwrap_or_default();
-    let states = column(0)
-        .split(',')
-        .filter_map(|pair| pair.split_once(':'))
-        .map(|(id, state)| (id.to_owned(), state.to_owned()))
-        .collect::<BTreeMap<_, _>>();
-    for (object, expected) in [
-        (&only_first, "4"),
-        (&only_second, "4"),
-        (&first, "4"),
-        (&second, "4"),
-        (&shared, "1"),
-        (&only_third, "1"),
-        (&third, "1"),
-    ] {
-        assert_equal(
-            states
-                .get(&real_worker::hex(&object.id))
-                .map(String::as_str),
-            Some(expected),
-            "object row state (1 Live, 4 Deleted)",
-        )?;
-    }
-    assert_equal(
-        column(1),
-        "3".to_string(),
-        "only the newest generation row remains",
-    )?;
-    assert_equal(
-        column(2),
-        "0".to_string(),
-        "support, membership, entry and delete-claim rows of the old generations",
-    )?;
-    assert_equal(
-        column(3),
-        "4".to_string(),
-        "retired-id evidence for every deleted object",
-    )
-}
-
-fn abandoned_publication_uploads_are_deleted_and_not_charged(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x82, 1_000_000)?;
-    let upload = gen_object(account.id, 0x82, 1);
-    let claims = vec![claim_for(upload.id, ObjectType::Chunk, &upload.wire)];
-    // The edge refuses a PUT that could still be writing when the claim
-    // expires (edge upload window, 180 s), so the reservation outlives it.
-    let receipt =
-        account.reserve_and_claim([0x82; 16], now_ms().saturating_add(600_000), claims.clone())?;
-    let stored = account.client.put_object(
-        &real_worker::hex(&upload.id),
-        &upload.wire,
-        Some((&receipt, &claims)),
-    )?;
-    assert_response(&stored, 200, "abandoned upload PUT")?;
-    assert_equal(
-        account.used_bytes()?,
-        upload.wire.len() as u64,
-        "reservation charge",
-    )?;
-    // Let the reservation lapse unfinished; the existing reservation sweep
-    // refunds the abandoned upload at expiry.
-    harness.age_account_clock_and_wake(account.id, 700_000)?;
-    wait_for(&account, "the reservation refund", |account| {
-        let state = account.client.state(account.id)?.json()?;
-        Ok(state["used_bytes"].as_u64() == Some(0)
-            && state["refunded_uploads"]["objects"].as_u64() == Some(1))
-    })?;
-    if account.r2_object(&upload.id)?.is_none() {
-        return Err("the upload left R2 before its grace window closed".into());
-    }
-    // A device cannot skip the grace window by sending its own clock: the
-    // route decides on the Durable Object's time.
-    let early = account.client.post_v2(
-        account.id,
-        "reclamation",
-        &serde_json::json!({
-            "operation": "delete_claim",
-            "object_id": upload.id,
-            "now_ms": now_ms().saturating_add(2 * PAST_GRACE_MS),
-        }),
-        V2Credential::WorkerToken,
-    )?;
-    assert_response(&early, 409, "delete claim inside grace")?;
-    assert_equal(
-        early.json()?["code"].as_str().map(str::to_owned),
-        Some("delete_grace_not_elapsed".to_owned()),
-        "a caller-supplied clock does not open the grace window",
-    )?;
-
-    harness.age_account_clock_and_wake(account.id, PAST_GRACE_MS)?;
-    wait_for(&account, "the abandoned upload to leave R2", |account| {
-        Ok(account.r2_object(&upload.id)?.is_none())
-    })?;
-    wait_for(&account, "the delete to be confirmed", |account| {
-        let state = account.client.state(account.id)?.json()?;
-        Ok(state["object_states"]["Deleted"]["objects"].as_u64() == Some(1))
-    })?;
-    let state = account.client.state(account.id)?.json()?;
-    assert_equal(
-        state["used_bytes"].as_u64(),
-        Some(0),
-        "a refunded upload is not subtracted a second time",
-    )?;
-    assert_equal(
-        state["refunded_uploads"]["objects"].as_u64(),
-        Some(0),
-        "refund marker cleared at delete-confirm",
-    )
-}
-
-/// A session tail that was claimed and uploaded but never named by a token
-/// head lapses with its claim: the account alarm's expiry sweep makes it
-/// `DeletePending`, and the alarms that follow delete it from R2 and charge
-/// its bytes off with no further clock advance, because core `claim_delete`
-/// waives the grace window for an abandoned session claim. A `Live` object
-/// that lost its last reference inside the same window still waits out its
-/// full grace.
-fn abandoned_session_tail_is_deleted_without_waiting_for_grace(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x87, 10_000_000)?;
-    // The Live object inside grace: generation 1 supports it alone, and
-    // retention keeping one generation demotes generation 1, which drops its
-    // last reference and stamps `unreferenced_since`.
-    let entry = [0x87; 16];
-    let in_grace = gen_object(account.id, 0x87, 1);
-    let kept = gen_object(account.id, 0x87, 2);
-    let captured = PublicationDisposition::Captured;
-    let first = account.publish_roster_generation(
-        1,
-        None,
-        0x97,
-        &[(entry, captured.clone(), vec![&in_grace])],
-    )?;
-    account.publish_roster_generation(
-        2,
-        Some(first.id),
-        0x98,
-        &[(entry, captured, vec![&kept])],
-    )?;
-    account.set_retention(1)?;
-    wait_for(&account, "the demotion walk", demotion_walk_finished)?;
-
-    // The session tail: claimed for ten minutes, as the module's writer
-    // does, and uploaded under the receipt, but never named by a head.
-    let before_tail = account.used_bytes()?;
-    let tail_id = [0x8a; 16];
-    let wire = object_wire(account.id, tail_id, 0x8a, ObjectType::Slab);
-    let tail = claim_for(tail_id, ObjectType::Slab, &wire);
-    let claimed = account.client.post_v2(account.id, "session", &session_claim_request(serde_json::json!({ "operation": "session_claim_batch", "claim": {
-        "object_id": tail_id, "object_type": tail.object_type, "state": "Claimed",
-        "wire_len": tail.wire_len, "wire_b3": tail.wire_b3, "upload_seq": 1, "refcount": 0,
-        "unreferenced_since": null, "claim_expiry": now_ms() + 10 * 60 * 1000,
-        "session_provenance": {"session_ref": ([0x8b; 16]), "claim_seq": 1, "first_seq": 1, "last_seq": 1, "account_generation": 1, "key_epoch": 0}
-    } })), V2Credential::WorkerToken)?;
-    assert_response(&claimed, 200, "session tail claim")?;
-    let receipt: ClaimReceipt = serde_json::from_value(claimed.json()?["claim_receipt"].clone())
-        .map_err(|error| error.to_string())?;
-    assert_response(
-        &account.client.put_object_with_domain(
-            &real_worker::hex(&tail_id),
-            &wire,
-            Some((&receipt, std::slice::from_ref(&tail))),
-            Some("session"),
-        )?,
-        200,
-        "session tail PUT",
-    )?;
-    assert_equal(
-        account.used_bytes()?,
-        before_tail + tail.wire_len,
-        "the claim charges the tail",
-    )?;
-
-    // Past the claim expiry and the edge upload window behind it, but nowhere
-    // near the seven-day grace.
-    harness.age_account_clock_and_wake(account.id, 20 * 60 * 1000)?;
-    wait_for(&account, "the lapsed tail to leave R2", |account| {
-        Ok(account.r2_object(&tail_id)?.is_none())
-    })?;
-    wait_for(&account, "the tail delete to be confirmed", |account| {
-        Ok(account.used_bytes()? == before_tail)
-    })?;
-    assert_equal(
-        account.r2_object(&in_grace.id)?,
-        Some(in_grace.wire.clone()),
-        "an object inside its grace window stays in R2",
-    )?;
-    let rows = harness.account_rows(
-        account.id,
-        &format!(
-            "SELECT o.state,o.refcount,o.unreferenced_since IS NOT NULL,(SELECT COUNT(*) FROM v2_deletes d WHERE d.object_id=o.object_id) FROM v2_objects o WHERE o.object_id IN (x'{}',x'{}') ORDER BY o.object_id",
-            hex(&in_grace.id),
-            hex(&tail_id)
-        ),
-    )?;
-    let row = |cells: [&str; 4]| cells.map(|cell| Some(cell.to_owned())).to_vec();
-    assert_equal(
-        rows,
-        vec![row(["1", "0", "1", "0"]), row(["4", "0", "1", "0"])],
-        "the in-grace object is Live, unreferenced and unclaimed; the tail is Deleted",
-    )
-}
-
-fn pinned_generation_and_last_entry_copy_survive_retention(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x83, 10_000_000)?;
-    let stopped_entry = [0x83; 16];
-    let mut kept_entry = [0x83; 16];
-    kept_entry[1] = 0x01;
-    let last_copy = gen_object(account.id, 0x83, 1);
-    let first_kept = gen_object(account.id, 0x83, 2);
-    let second_kept = gen_object(account.id, 0x83, 3);
-    let third_kept = gen_object(account.id, 0x83, 4);
-    let captured = PublicationDisposition::Captured;
-    let stopped = PublicationDisposition::Excluded("module removed".into());
-    let first = account.publish_roster_generation(
-        1,
-        None,
-        0xa1,
-        &[
-            (stopped_entry, captured.clone(), vec![&last_copy]),
-            (kept_entry, captured.clone(), vec![&first_kept]),
-        ],
-    )?;
-    let second = account.publish_roster_generation(
-        2,
-        Some(first.id),
-        0xa2,
-        &[
-            (stopped_entry, stopped.clone(), vec![]),
-            (kept_entry, captured.clone(), vec![&second_kept]),
-        ],
-    )?;
-    account.publish_roster_generation(
-        3,
-        Some(second.id),
-        0xa3,
-        &[
-            (stopped_entry, stopped, vec![]),
-            (kept_entry, captured, vec![&third_kept]),
-        ],
-    )?;
-    let pin_id = [0x83u8; 16];
-    let pinned = account.client.post_v2(
-        account.id,
-        "restore",
-        &serde_json::json!({
-            "operation": "pin_set",
-            "pin_id": pin_id,
-            "device": account.pseudonym,
-            "rank": 2,
-            "expires_at": now_ms().saturating_add(23 * HOUR_MS),
-        }),
-        V2Credential::WorkerToken,
-    )?;
-    assert_response(&pinned, 200, "restore pin on generation 2")?;
-
-    account.set_retention(1)?;
-    wait_for(&account, "the demotion walk", demotion_walk_finished)?;
-    age_reclamation_grace(&mut harness, &account, None)?;
-    wait_for(
-        &account,
-        "generation 1's unfloored chunk to leave R2",
-        |account| Ok(account.r2_object(&first_kept.id)?.is_none()),
-    )?;
-    // Let the rest of the chain (generation deletion) have its turn.
-    wait_for(&account, "the scheduler to go idle", |account| {
-        let state = account.client.state(account.id)?.json()?;
-        let tasks = &state["reclamation_tasks"];
-        Ok(["DeleteClaim", "DeleteExecute", "GenerationGc"]
-            .iter()
-            .all(|kind| {
-                tasks[*kind]["deadline"]
-                    .as_u64()
-                    .is_none_or(|deadline| deadline > now_ms())
-            }))
-    })?;
-    // The last copy of the entry the device stopped capturing is kept, so
-    // generation 1 itself (and its manifest) survives too.
-    for (object, label) in [
-        (&last_copy, "the last copy of a stopped entry"),
-        (&first, "generation 1's manifest, held by that floor"),
-        (&second_kept, "a pinned generation's chunk"),
-        (&second, "a pinned generation's manifest"),
-    ] {
-        if account.r2_object(&object.id)?.is_none() {
-            return Err(format!("{label} was deleted"));
-        }
-    }
-    // Releasing the pin lets retention take generation 2 on later walks. The
-    // release changes no entry state, so the rows read in the same runtime
-    // stop as the next clock advance still show what the pin and floor kept.
-    let released = account.client.post_v2(
-        account.id,
-        "restore",
-        &serde_json::json!({"operation": "pin_release", "pin_id": pin_id}),
-        V2Credential::WorkerToken,
-    )?;
-    assert_response(&released, 200, "restore pin release")?;
-    let entry_states = harness.read_then_age_account_clock(
-        account.id,
-        "SELECT rank, lower(hex(entry_pseudonym)), entry_state FROM v2_generation_entries ORDER BY rank, entry_pseudonym",
-        PAST_GRACE_MS,
-    )?;
-    let stopped_hex = real_worker::hex(&stopped_entry);
-    let kept_hex = real_worker::hex(&kept_entry);
-    let expect = |rank: &str, entry: &str, state: &str| {
-        vec![
-            Some(rank.to_string()),
-            Some(entry.to_string()),
-            Some(state.to_string()),
-        ]
-    };
-    assert_equal(
-        entry_states,
-        vec![
-            expect("1", &kept_hex, "4"),
-            expect("1", &stopped_hex, "0"),
-            expect("2", &kept_hex, "0"),
-            expect("2", &stopped_hex, "0"),
-            expect("3", &kept_hex, "0"),
-            expect("3", &stopped_hex, "0"),
-        ],
-        "entry states (0 Retained, 4 Retired): floor and pin hold",
-    )?;
-    wait_for(
-        &account,
-        "the demotion walk after the release",
-        demotion_walk_finished,
-    )?;
-    harness.age_account_clock_and_wake(account.id, PAST_GRACE_MS)?;
-    wait_for(
-        &account,
-        "the formerly pinned chunk to leave R2",
-        |account| Ok(account.r2_object(&second_kept.id)?.is_none()),
-    )?;
-    if account.r2_object(&last_copy.id)?.is_none() {
-        return Err("the last copy of the stopped entry was deleted".into());
-    }
-    if account.r2_object(&third_kept.id)?.is_none() {
-        return Err("the newest generation's chunk was deleted".into());
-    }
-    Ok(())
-}
-
-/// A restore pin nobody releases (its machine went away) must not keep its
-/// generation's objects forever: once it lapses the alarm removes it, and the
-/// object it alone protected is reclaimed under the usual grace rules. Live
-/// pins, and a pin renewed before it lapsed, are left alone.
-fn lapsed_restore_pin_is_swept_by_the_alarm_and_frees_its_object(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x86, 10_000_000)?;
-    let entry = [0x86; 16];
-    let victim = gen_object(account.id, 0x86, 1);
-    let newest = gen_object(account.id, 0x86, 2);
-    let captured = PublicationDisposition::Captured;
-    let first = account.publish_roster_generation(
-        1,
-        None,
-        0xb1,
-        &[(entry, captured.clone(), vec![&victim])],
-    )?;
-    account.publish_roster_generation(
-        2,
-        Some(first.id),
-        0xb2,
-        &[(entry, captured, vec![&newest])],
-    )?;
-    // Generation 1 leaves retention now, so `victim` is unreferenced from here.
-    account.set_retention(1)?;
-    wait_for(&account, "the demotion walk", demotion_walk_finished)?;
-
-    let restore = |account: &V2Account, body: serde_json::Value| {
-        account
-            .client
-            .post_v2(account.id, "restore", &body, V2Credential::WorkerToken)
-    };
-    let start = now_ms();
-    let lapsing = [0xa1u8; 16];
-    let live = [0xa2u8; 16];
-    let renewed = [0xa3u8; 16];
-    let lapsing_expiry = start + 60 * 60 * 1000;
-    let renewed_expiry = start + 20 * HOUR_MS;
-    let live_expiry = start + 23 * HOUR_MS;
-    // The lapsing pin covers generation 1, the machine that set it never
-    // comes back; the other two cover generation 2 and must survive.
-    for (pin_id, rank, expires_at) in [
-        (lapsing, 1, lapsing_expiry),
-        (live, 2, live_expiry),
-        (renewed, 2, lapsing_expiry),
-    ] {
-        let set = restore(
-            &account,
-            serde_json::json!({
-                "operation": "pin_set",
-                "pin_id": pin_id,
-                "device": account.pseudonym,
-                "rank": rank,
-                "expires_at": expires_at,
-            }),
-        )?;
-        assert_response(&set, 200, "restore pin set")?;
-    }
-    let renew = restore(
-        &account,
-        serde_json::json!({"operation": "pin_renew", "pin_id": renewed, "expires_at": renewed_expiry}),
-    )?;
-    assert_response(&renew, 200, "renewing a live pin")?;
-    let state = account.client.state(account.id)?.json()?;
-    let sweep = &state["reclamation_tasks"]["PinSweep"];
-    assert_equal(
-        sweep["deadline"].as_u64(),
-        Some(lapsing_expiry),
-        "setting a pin arms the sweep for its expiry",
-    )?;
-    assert_equal(
-        sweep["expired_unswept"].as_u64(),
-        Some(0),
-        "no pin has lapsed yet",
-    )?;
-    // Before the lapse nothing is swept and nothing is reclaimed.
-    let pins = harness.account_rows(
-        account.id,
-        "SELECT lower(hex(pin_id)) FROM v2_pins ORDER BY pin_id",
-    )?;
-    assert_equal(pins.len(), 3, "every pin stands before its expiry")?;
-    if account.r2_object(&victim.id)?.is_none() {
-        return Err("the pinned object was deleted before its pin lapsed".into());
-    }
-
-    // Age the reclamation grace and expire only the abandoned pin. Ongoing
-    // restores keep their independently renewed, bounded deadlines.
-    age_reclamation_grace(&mut harness, &account, Some(lapsing))?;
-    // Whether or not the sweep has reached it yet, a lapsed pin cannot be
-    // renewed back to life: refused as expired, or gone.
-    let late = restore(
-        &account,
-        serde_json::json!({"operation": "pin_renew", "pin_id": lapsing, "expires_at": now_ms() + 60 * 60 * 1000}),
-    )?;
-    let code = late.json()?["code"].as_str().map(str::to_owned);
-    match (late.status, code.as_deref()) {
-        (409, Some("pin_expired_renew_refused")) | (404, Some("pin")) => {}
-        other => return Err(format!("renewing a lapsed pin answered {other:?}")),
-    }
-    wait_for(&account, "the lapsed pin's object to leave R2", |account| {
-        Ok(account.r2_object(&victim.id)?.is_none())
-    })?;
-    wait_for(
-        &account,
-        "the sweep to re-arm for the next pin",
-        |account| {
-            let state = account.client.state(account.id)?.json()?;
-            let sweep = &state["reclamation_tasks"]["PinSweep"];
-            Ok(sweep["expired_unswept"].as_u64() == Some(0)
-                && sweep["deadline"].as_u64() == Some(renewed_expiry))
-        },
-    )?;
-    let pins = harness.account_rows(
-        account.id,
-        "SELECT lower(hex(pin_id)) FROM v2_pins ORDER BY pin_id",
-    )?;
-    assert_equal(
-        pins,
-        vec![
-            vec![Some(real_worker::hex(&live))],
-            vec![Some(real_worker::hex(&renewed))],
-        ],
-        "only the lapsed pin was swept",
-    )?;
-    if account.r2_object(&newest.id)?.is_none() {
-        return Err("the newest generation's chunk was deleted".into());
-    }
-    Ok(())
-}
-
 // ------------------------------------------------------------ usage metering
-
-fn publish_page_heads_are_concurrent_and_counted(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    publish_twenty_uploads(harness, false)
-}
-
-fn publish_page_missing_upload_is_refused_and_all_heads_counted(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    publish_twenty_uploads(harness, true)
-}
-
-fn publish_twenty_uploads(
-    harness: &ScenarioMutex<WorkerHarness>,
-    missing_upload: bool,
-) -> Result<(), String> {
-    let harness = harness.lock()?;
-    let mut account = V2Account::create(
-        &harness,
-        if missing_upload { 0xBA } else { 0xB9 },
-        1_000_000,
-    )?;
-    let pub_id = [0x20; 16];
-    let manifest_id = [0x21; 16];
-    let manifest = object_wire(account.id, manifest_id, 0x22, ObjectType::Manifest);
-    let mut claims = vec![claim_for(manifest_id, ObjectType::Manifest, &manifest)];
-    let mut uploads = vec![(manifest_id, manifest)];
-    for index in 0..20u8 {
-        let id = [0x40 + index; 16];
-        let wire = object_wire(account.id, id, index, ObjectType::Chunk);
-        claims.push(claim_for(id, ObjectType::Chunk, &wire));
-        uploads.push((id, wire));
-    }
-    let receipt = account.reserve_and_claim(pub_id, now_ms() + 600_000, claims.clone())?;
-    for (index, (id, wire)) in uploads.iter().enumerate() {
-        // Leave the first closure object absent so verification must still
-        // finish and meter the other HEADs after observing a mismatch.
-        if missing_upload && index == 1 {
-            continue;
-        }
-        let stored =
-            account
-                .client
-                .put_object(&real_worker::hex(id), wire, Some((&receipt, &claims)))?;
-        assert_response(&stored, 200, "concurrent page PUT")?;
-    }
-    let mut declaration = PublicationDeclaration {
-        entries: vec![PublicationEntry {
-            entry_pseudonym: account.pseudonym,
-            disposition: PublicationDisposition::Captured,
-            object_count: 20,
-        }],
-        closure: claims[1..].to_vec(),
-        support: claims[1..]
-            .iter()
-            .map(|claim| PublicationSupport {
-                entry_pseudonym: account.pseudonym,
-                object_id: claim.object_id,
-            })
-            .collect(),
-    };
-    declaration.normalize();
-    let head_hash = [0x23; 32];
-    let begin = account.publish(
-        &PublishRequest::head_cas_begin(
-            &declaration,
-            pub_id,
-            account.pseudonym,
-            1,
-            manifest_id,
-            None,
-            head_hash,
-        )
-        .unwrap(),
-    )?;
-    assert_response(&begin, 200, "concurrent page begin")?;
-    assert_equal(
-        begin.json()?["timing"]["r2_calls"].as_u64(),
-        Some(1),
-        "manifest HEAD count",
-    )?;
-    let page = account.publish(&PublishRequest::HeadCasPage {
-        pub_id,
-        cursor: 0,
-        records: declaration.page(0).map_err(str::to_owned)?,
-    })?;
-    if missing_upload {
-        assert_response(&page, 409, "missing page upload")?;
-        assert_equal(
-            page.text(),
-            "upload_unverified".to_owned(),
-            "missing upload refusal",
-        )?;
-        let state = account.client.state(account.id)?.json()?;
-        assert_equal(
-            state["current_rank"].as_u64(),
-            Some(0),
-            "refused page does not publish",
-        )?;
-    } else {
-        assert_response(&page, 200, "concurrent page")?;
-        let body = page.json()?;
-        assert_equal(
-            body["timing"]["r2_calls"].as_u64(),
-            Some(20),
-            "page HEAD count",
-        )?;
-        assert_equal(
-            body["timing"]["r2_max_in_flight"].as_u64(),
-            Some(6),
-            "page HEAD peak concurrency (must reach and not exceed six)",
-        )?;
-        let elapsed = body["timing"]["r2_ms"]
-            .as_u64()
-            .ok_or("missing R2 phase timing")?;
-        eprintln!("twenty delayed HEADs reported {elapsed} ms");
-        let committed = account.publish(&PublishRequest::HeadCasCommit {
-            pub_id,
-            device: account.pseudonym,
-            rank: 1,
-            manifest_id,
-            head_hash,
-        })?;
-        assert_response(&committed, 200, "concurrent page commit")?;
-    }
-    drain_usage(&account, hour_of(now_ms()) + 2 * HOUR_MS + 60_000)?;
-    // Claim admission meters one existence HEAD per upload, and publication
-    // verification meters another: 21 claims plus manifest and 20 page HEADs.
-    assert_equal(
-        total(&received_events(&account)?, "r2_class_b_ops")?,
-        42,
-        "all HEADs metered",
-    )
-}
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
 
@@ -5641,7 +3381,7 @@ fn hour_of(ms: u64) -> u64 {
 }
 
 /// Drive the usage test route (`EngramAccountDo::test_usage_route`).
-fn test_usage(account: &V2Account, body: serde_json::Value) -> Result<serde_json::Value, String> {
+fn test_usage(account: &Account, body: serde_json::Value) -> Result<serde_json::Value, String> {
     let response =
         account
             .client
@@ -5655,15 +3395,11 @@ fn test_usage(account: &V2Account, body: serde_json::Value) -> Result<serde_json
 }
 
 /// Run the account's usage drain, exactly as its alarm does, at `now`.
-fn drain_usage(account: &V2Account, now: u64) -> Result<serde_json::Value, String> {
+fn drain_usage(account: &Account, now: u64) -> Result<serde_json::Value, String> {
     Ok(test_usage(account, serde_json::json!({"op": "drain", "now": now}))?["report"].clone())
 }
 
-fn stub(
-    account: &V2Account,
-    op: &str,
-    body: serde_json::Value,
-) -> Result<serde_json::Value, String> {
+fn stub(account: &Account, op: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
     // The stand-in ledger scopes every rule and record to the account named
     // here, so a scenario's scripted refusal cannot reach another scenario.
     let mut body = body;
@@ -5680,7 +3416,7 @@ fn stub(
 }
 
 /// Every event the stand-in ingest has received for this account, in order.
-fn received_events(account: &V2Account) -> Result<Vec<serde_json::Value>, String> {
+fn received_events(account: &Account) -> Result<Vec<serde_json::Value>, String> {
     let ulid = engram_core::ulid::encode(account.id);
     let received = stub(account, "received", serde_json::json!({}))?;
     Ok(received["batches"]
@@ -5717,7 +3453,7 @@ fn iso_hour(ms: u64) -> String {
     metering::iso_hour(ms as i64)
 }
 
-fn usage_state(account: &V2Account) -> Result<serde_json::Value, String> {
+fn usage_state(account: &Account) -> Result<serde_json::Value, String> {
     Ok(account.client.state(account.id)?.json()?["usage"].clone())
 }
 
@@ -5730,7 +3466,7 @@ fn usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0xa7, 1_000_000)?;
+    let mut account = Account::create(&harness, 0xa7, 1_000_000)?;
     stub(&account, "reset", serde_json::json!({}))?;
     stub(
         &account,
@@ -5739,7 +3475,8 @@ fn usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact(
     )?;
 
     let marker = 0xd0;
-    let manifest_id = [marker + 1; 16];
+    let mut manifest_id = [marker; 16];
+    manifest_id[1] = 0xaa;
     let (_, object_id) = account.publish_captured_generation(1, None, marker)?;
     let pin = [0xa7; 16];
     assert_response(
@@ -5795,12 +3532,18 @@ fn usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact(
             "deterministic factId",
         )?;
     }
-    // Two objects were uploaded: one PUT (class A) and one existence HEAD
-    // (class B) each, counted from the claim batch's two upload claims.
-    assert_equal(total(&events, "r2_class_a_ops")?, 2, "class A = uploads")?;
-    // Class B: those two HEADs, the two HEADs the publish route makes to
-    // verify each upload before committing, and the two restore GETs.
-    assert_equal(total(&events, "r2_class_b_ops")?, 6, "class B ops")?;
+    // Two admitted uploads account for two PUTs and two existence HEADs;
+    // v3 additionally writes one generation mirror and serves two pinned GETs.
+    assert_equal(
+        total(&events, "r2_class_a_ops")?,
+        3,
+        "class A = uploads plus mirror",
+    )?;
+    assert_equal(
+        total(&events, "r2_class_b_ops")?,
+        4,
+        "class B = upload HEADs plus pinned GETs",
+    )?;
     assert_equal(
         total(&events, "egress_bytes")?,
         restored_bytes,
@@ -5939,7 +3682,7 @@ fn quiet_zero_storage_advances_the_ledger_and_old_empty_batches_back_off(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xc7, 1_000_000)?;
+    let account = Account::create(&harness, 0xc7, 1_000_000)?;
     stub(&account, "reset", serde_json::json!({}))?;
     let first = hour_of(now_ms()) + HOUR_MS + 60_000;
     quiet_drain(&account, first)?;
@@ -5980,7 +3723,7 @@ fn quiet_zero_storage_advances_the_ledger_and_old_empty_batches_back_off(
         "last acknowledged hour",
     )?;
 
-    let old = V2Account::create(&harness, 0xc8, 1_000_000)?;
+    let old = Account::create(&harness, 0xc8, 1_000_000)?;
     stub(&old, "rules", serde_json::json!({"emptyBatch": "reject"}))?;
     let first = hour_of(now_ms()) + HOUR_MS + 60_000;
     quiet_drain(&old, first)?;
@@ -6006,7 +3749,7 @@ fn quiet_zero_storage_advances_the_ledger_and_old_empty_batches_back_off(
 }
 
 /// Every batch the stand-in ingest has received for this account, in order.
-fn received_batches(account: &V2Account) -> Result<Vec<serde_json::Value>, String> {
+fn received_batches(account: &Account) -> Result<Vec<serde_json::Value>, String> {
     let ulid = engram_core::ulid::encode(account.id);
     let received = stub(account, "received", serde_json::json!({}))?;
     Ok(received["batches"]
@@ -6020,7 +3763,7 @@ fn received_batches(account: &V2Account) -> Result<Vec<serde_json::Value>, Strin
 
 /// Invoke the alarm test route without counting the test invocation as a
 /// request; otherwise a synthetic future drain creates its own open hour.
-fn quiet_drain(account: &V2Account, now: u64) -> Result<serde_json::Value, String> {
+fn quiet_drain(account: &Account, now: u64) -> Result<serde_json::Value, String> {
     let response = account.client.post_v2(
         account.id,
         "test-usage?quiet=1",
@@ -6035,7 +3778,7 @@ fn quiet_drain(account: &V2Account, now: u64) -> Result<serde_json::Value, Strin
 /// the drain at `drain_at` seals and sends it. Returns the drain report and
 /// the `/state` usage view read afterwards.
 fn drain_an_hour(
-    account: &V2Account,
+    account: &Account,
     drain_at: u64,
 ) -> Result<(serde_json::Value, serde_json::Value), String> {
     usage_state(account)?;
@@ -6057,7 +3800,7 @@ fn usage_batches_carry_metered_since_and_surface_the_ledger_acknowledgements(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xab, 1_000_000)?;
+    let account = Account::create(&harness, 0xab, 1_000_000)?;
     stub(&account, "reset", serde_json::json!({}))?;
     let usage = usage_state(&account)?;
     let since = usage["metered_since"]
@@ -6230,268 +3973,6 @@ fn usage_batches_carry_metered_since_and_surface_the_ledger_acknowledgements(
 
 // ------------------------------------------- /state fixture for the module
 
-/// The `/state` responses the module's `backup.status.gc` tests render. They
-/// are captured from this Worker by the trial below, never typed by hand, so
-/// the module is tested against the field names, nesting and units the
-/// Worker actually sends.
-const STATE_FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../engram-module/tests/fixtures/state_reclamation_capture.json"
-);
-
-/// Set to `1` to rewrite [`STATE_FIXTURE`] from a fresh capture instead of
-/// checking it.
-const STATE_FIXTURE_WRITE_ENV: &str = "ENGRAM_WRITE_STATE_FIXTURE";
-
-/// Objects the module reads by field name. The keys of these must be the same
-/// in the fixture and in a live capture, so a renamed or dropped Worker field
-/// fails here instead of leaving the module tested against a stale shape.
-/// Maps keyed by state or task kind (`object_states`, `reclamation_tasks`)
-/// only have their shared members compared: which states hold objects
-/// depends on timing, the fields of each member do not.
-fn compare_state_shape(
-    path: &str,
-    live: &serde_json::Value,
-    fixture: &serde_json::Value,
-) -> Result<(), String> {
-    let (Some(live), Some(fixture)) = (live.as_object(), fixture.as_object()) else {
-        return Ok(());
-    };
-    let keyed_by_value = path.ends_with("/object_states") || path.ends_with("/reclamation_tasks");
-    if !keyed_by_value {
-        let live_keys = live.keys().collect::<BTreeSet<_>>();
-        let fixture_keys = fixture.keys().collect::<BTreeSet<_>>();
-        if live_keys != fixture_keys {
-            return Err(format!(
-                "{path}: live /state keys {live_keys:?} differ from the fixture's {fixture_keys:?}; \
-                 rerun this trial with {STATE_FIXTURE_WRITE_ENV}=1 and update the module"
-            ));
-        }
-    }
-    for (key, value) in live {
-        if let Some(expected) = fixture.get(key) {
-            compare_state_shape(&format!("{path}/{key}"), value, expected)?;
-        }
-    }
-    Ok(())
-}
-
-/// Drive one account through every reclamation state `/state` reports --
-/// usage drained with ledger acknowledgements and a flagged fact, generations
-/// retired past grace (Deleted and DeletePending objects), a retention policy
-/// with both limits, a refunded abandoned upload and an armed pin sweep --
-/// and capture `/state` before the policy is set and at the end. The capture
-/// is the module's test double; this trial checks the committed copy still
-/// has the live shape, or rewrites it when [`STATE_FIXTURE_WRITE_ENV`] is set.
-fn state_capture_for_the_module_gc_status_matches_its_fixture(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x8c, 10_000_000)?;
-    // No retention policy yet: how `/state` spells an absent policy.
-    let unset_policy = account.client.state(account.id)?.json()?;
-
-    // Usage: two clean drains, then a third in which the ledger refuses the
-    // batch's `meteredSince`, reports a watermark ahead of engram's, and
-    // rejects one fact (which stays flagged).
-    stub(&account, "reset", serde_json::json!({}))?;
-    let first = hour_of(now_ms()) + HOUR_MS + 60_000;
-    drain_an_hour(&account, first)?;
-    drain_an_hour(&account, first + HOUR_MS)?;
-    stub(
-        &account,
-        "rules",
-        serde_json::json!({
-            "do_requests": "rejected",
-            "meteredSince": "refused",
-            "watermark": "ahead",
-        }),
-    )?;
-    drain_an_hour(&account, first + 2 * HOUR_MS)?;
-
-    // Retention: three generations, keep one, and let the first grace window
-    // pass so the two unshared chunks are Deleted and the two old manifests
-    // are DeletePending.
-    let entry = [0x8c; 16];
-    let shared = gen_object(account.id, 0x8c, 1);
-    let only_first = gen_object(account.id, 0x8c, 2);
-    let only_second = gen_object(account.id, 0x8c, 3);
-    let only_third = gen_object(account.id, 0x8c, 4);
-    let captured = PublicationDisposition::Captured;
-    let first_generation = account.publish_roster_generation(
-        1,
-        None,
-        0xc1,
-        &[(entry, captured.clone(), vec![&shared, &only_first])],
-    )?;
-    let second_generation = account.publish_roster_generation(
-        2,
-        Some(first_generation.id),
-        0xc2,
-        &[(entry, captured.clone(), vec![&shared, &only_second])],
-    )?;
-    account.publish_roster_generation(
-        3,
-        Some(second_generation.id),
-        0xc3,
-        &[(entry, captured, vec![&shared, &only_third])],
-    )?;
-    account.set_retention(1)?;
-    wait_for(&account, "the demotion walk", demotion_walk_finished)?;
-    harness.age_account_clock(account.id, PAST_GRACE_MS)?;
-    wait_for(
-        &account,
-        "retired objects to reach Deleted and DeletePending",
-        |account| {
-            let state = account.client.state(account.id)?.json()?;
-            Ok(
-                state["object_states"]["Deleted"]["objects"].as_u64() == Some(2)
-                    && state["object_states"]["DeletePending"]["objects"].as_u64() == Some(2),
-            )
-        },
-    )?;
-    // Both policy limits set, so neither is absent in the capture.
-    let policy = account.lifecycle_act(engram_core::control::LifecycleAct::RetentionPolicySet {
-        keep_generations: 1,
-        keep_days: Some(30),
-    })?;
-    assert_response(&policy, 200, "retention policy with keep_days")?;
-
-    // An upload whose reservation lapsed: refunded, awaiting deletion.
-    let upload = gen_object(account.id, 0x8c, 5);
-    let claims = vec![claim_for(upload.id, ObjectType::Chunk, &upload.wire)];
-    let receipt =
-        account.reserve_and_claim([0x8d; 16], now_ms().saturating_add(600_000), claims.clone())?;
-    let stored = account.client.put_object(
-        &real_worker::hex(&upload.id),
-        &upload.wire,
-        Some((&receipt, &claims)),
-    )?;
-    assert_response(&stored, 200, "abandoned upload PUT")?;
-    harness.age_account_clock(account.id, 700_000)?;
-    wait_for(&account, "the reservation refund", |account| {
-        let state = account.client.state(account.id)?.json()?;
-        Ok(state["refunded_uploads"]["objects"].as_u64() == Some(1))
-    })?;
-
-    // A live restore pin arms the pin sweep.
-    let pin_id = [0x8cu8; 16];
-    let pinned = account.client.post_v2(
-        account.id,
-        "restore",
-        &serde_json::json!({
-            "operation": "pin_set",
-            "pin_id": pin_id,
-            "device": account.pseudonym,
-            "rank": 3,
-            "expires_at": now_ms().saturating_add(23 * HOUR_MS),
-        }),
-        V2Credential::WorkerToken,
-    )?;
-    assert_response(&pinned, 200, "restore pin on generation 3")?;
-
-    let populated = account.client.state(account.id)?.json()?;
-    stub(&account, "reset", serde_json::json!({}))?;
-
-    // Every value the module renders is present in the capture.
-    let usage = &populated["usage"];
-    for (label, present) in [
-        (
-            "keep_generations",
-            populated["retention_keep_generations"]
-                .as_u64()
-                .is_some_and(|value| value > 0),
-        ),
-        (
-            "keep_days",
-            populated["retention_keep_days"].as_u64().is_some(),
-        ),
-        (
-            "refunded objects",
-            populated["refunded_uploads"]["objects"].as_u64() == Some(1),
-        ),
-        (
-            "refunded bytes",
-            populated["refunded_uploads"]["bytes"]
-                .as_u64()
-                .is_some_and(|value| value > 0),
-        ),
-        (
-            "Live objects",
-            populated["object_states"]["Live"]["bytes"]
-                .as_u64()
-                .is_some_and(|value| value > 0),
-        ),
-        (
-            "pin sweep deadline",
-            populated["reclamation_tasks"]["PinSweep"]["deadline"]
-                .as_u64()
-                .is_some(),
-        ),
-        (
-            "expired_unswept",
-            populated["reclamation_tasks"]["PinSweep"]["expired_unswept"]
-                .as_u64()
-                .is_some(),
-        ),
-        ("metered_since", usage["metered_since"].as_u64().is_some()),
-        (
-            "watermark hour",
-            usage["emitted_watermark_hour"].as_str().is_some(),
-        ),
-        (
-            "flagged facts",
-            usage["flagged_facts"]
-                .as_u64()
-                .is_some_and(|value| value > 0),
-        ),
-        (
-            "ledger metered_since outcome",
-            usage["ledger_metered_since"]["outcome"].as_str().is_some(),
-        ),
-        (
-            "ledger metered_since at",
-            usage["ledger_metered_since"]["at"].as_u64().is_some(),
-        ),
-        (
-            "ledger watermark outcome",
-            usage["ledger_watermark"]["outcome"].as_str().is_some(),
-        ),
-        (
-            "ledger watermark at",
-            usage["ledger_watermark"]["at"].as_u64().is_some(),
-        ),
-        (
-            "unset keep_generations",
-            unset_policy["retention_keep_generations"].as_u64() == Some(0),
-        ),
-        (
-            "unset keep_days",
-            unset_policy["retention_keep_days"].is_null(),
-        ),
-    ] {
-        if !present {
-            return Err(format!("the capture lacks {label}: {populated}"));
-        }
-    }
-    let capture = serde_json::json!({
-        "unset_policy": unset_policy,
-        "populated": populated,
-    });
-    if std::env::var(STATE_FIXTURE_WRITE_ENV).is_ok_and(|value| value == "1") {
-        let mut text = serde_json::to_string_pretty(&capture).map_err(|error| error.to_string())?;
-        text.push('\n');
-        return std::fs::write(STATE_FIXTURE, text)
-            .map_err(|error| format!("write {STATE_FIXTURE}: {error}"));
-    }
-    let fixture: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(STATE_FIXTURE)
-            .map_err(|error| format!("read {STATE_FIXTURE}: {error}"))?,
-    )
-    .map_err(|error| format!("parse {STATE_FIXTURE}: {error}"))?;
-    compare_state_shape("", &capture, &fixture)
-}
-
 /// The edge's meter post is fail-open: when the account object refuses it,
 /// the pinned object GET is still served, whole, and the refused GET is simply
 /// not counted. Unpinned GETs send no account meter request at all.
@@ -6499,7 +3980,7 @@ fn object_get_is_served_when_the_meter_post_fails(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0xa9, 1_000_000)?;
+    let mut account = Account::create(&harness, 0xa9, 1_000_000)?;
     let (_, object_id) = account.publish_captured_generation(1, None, 0xd8)?;
     let pin = [0xa9; 16];
     assert_response(
@@ -6551,10 +4032,10 @@ fn object_get_is_served_when_the_meter_post_fails(
 fn two_device_account(
     harness: &ScenarioMutex<WorkerHarness>,
     marker: u8,
-) -> Result<(V2Account, [u8; 16]), String> {
+) -> Result<(Account, [u8; 16]), String> {
     use engram_core::control::{record_hash, sign_record, RecordBody};
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, marker, 1_000_000)?;
+    let mut account = Account::create(&harness, marker, 1_000_000)?;
     let other = SigningKey::from_bytes(&[0xC1; 32]);
     let other_id = engram_core::cloud::sync::device_pseudonym(&other.verifying_key().to_bytes());
     let add = sign_record(
@@ -6580,80 +4061,6 @@ fn two_device_account(
         .client
         .mint_worker_token(account.id, &account.device, account.control_head, 1)?;
     Ok((account, other_id))
-}
-
-fn device_tokens_cannot_publish_as_another_device(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    // Account markers must be unique across the suite: tests share one Worker
-    // and run concurrently, so a reused marker means a shared account.
-    let (mut account, other_id) = two_device_account(harness, 0xE4)?;
-    for request in [
-        PublishRequest::JournalAppend {
-            device: other_id,
-            seq: 1,
-            object_id: [7; 16],
-            kind: 1,
-            body_hash: [8; 32],
-        },
-        PublishRequest::HeadCasCommit {
-            pub_id: [7; 16],
-            device: other_id,
-            rank: 1,
-            manifest_id: [8; 16],
-            head_hash: [9; 32],
-        },
-        PublishRequest::HeadCasBegin {
-            entry_count: 0,
-            object_count: 0,
-            support_count: 0,
-            commitment: [0; 32],
-            pub_id: [7; 16],
-            device: other_id,
-            rank: 1,
-            manifest_id: [8; 16],
-            expected_manifest_id: None,
-            head_hash: [9; 32],
-        },
-    ] {
-        assert_refusal(
-            &account.publish(&request)?,
-            403,
-            "publish_device_mismatch",
-            "another enrolled device's publication",
-        )?;
-    }
-    Ok(())
-}
-
-fn device_tokens_cannot_mutate_sessions_as_another_device(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let (account, other_id) = two_device_account(harness, 0xBC)?;
-    for body in [
-        serde_json::json!({"operation":"lease_acquire", "session_ref":([7;16]), "acquire_id":([8;16]), "holder":other_id, "expires_at":now_ms()+60_000, "force":true}),
-        serde_json::json!({"operation":"lease_renew", "session_ref":([7;16]), "holder":other_id, "term":1, "expires_at":now_ms()+60_000}),
-        serde_json::json!({"operation":"lease_release", "session_ref":([7;16]), "holder":other_id, "term":1}),
-        serde_json::json!({"operation":"session_roots_attest", "token_seq":0, "session_ref":([7;16]), "device":other_id, "roots":([[8;16]])}),
-        serde_json::json!({"operation":"token_head_cas", "session_ref":([7;16]), "holder":other_id, "term":1, "object_id":([8;16]), "expected_seq":null, "seq":1, "blob_b3":([0;32]), "header_hash":([0;32]), "outbox_payload":[]}),
-    ] {
-        assert_refusal(
-            &account
-                .client
-                .post_v2(account.id, "session", &body, V2Credential::WorkerToken)?,
-            403,
-            "session_device_mismatch",
-            "another enrolled device's session mutation",
-        )?;
-    }
-    let own = serde_json::json!({"operation":"lease_acquire", "session_ref":([7;16]), "acquire_id":([8;16]), "holder":account.pseudonym, "expires_at":now_ms()+60_000, "force":false});
-    assert_response(
-        &account
-            .client
-            .post_v2(account.id, "session", &own, V2Credential::WorkerToken)?,
-        200,
-        "own lease remains available",
-    )
 }
 
 fn nonexistent_accounts_leave_no_rows_or_alarm(
@@ -6834,7 +4241,7 @@ fn chunked_session_requests_are_bounded_at_the_edge(
     use std::time::Duration;
 
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xB8, 1_000_000)?;
+    let account = Account::create(&harness, 0xB8, 1_000_000)?;
     let address = harness
         .base_url()
         .strip_prefix("http://")
@@ -6916,169 +4323,32 @@ fn chunked_session_requests_are_bounded_at_the_edge(
     Ok(())
 }
 
-fn session_claim_refresh_batch_cap_is_bounded(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    use engram_core::cloud::{
-        rows::{SessionClaimProvenanceWire, SessionClaimWire},
-        token::MAX_SESSION_CLAIM_BATCH,
-    };
-    let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xDA, 1_000_000)?;
-    let expiry = now_ms() + 600_000;
-    let claims: Vec<_> = (0..=MAX_SESSION_CLAIM_BATCH)
-        .map(|i| SessionClaimWire {
-            object_id: (i as u128 + 1).to_le_bytes(),
-            object_type: ObjectType::Slab as u8,
-            wire_len: 100,
-            wire_b3: [7; 32],
-            claim_expiry: expiry,
-            session_provenance: SessionClaimProvenanceWire {
-                session_ref: [0xA7; 16],
-                claim_seq: i as u64 + 1,
-                first_seq: i as u64 + 1,
-                last_seq: i as u64 + 1,
-                account_generation: 1,
-                key_epoch: 0,
-            },
-        })
-        .collect();
-    let body = serde_json::json!({"operation":"session_claim_batch", "claims": &claims[..MAX_SESSION_CLAIM_BATCH]});
-    if serde_json::to_vec(&body).map_err(|e| e.to_string())?.len()
-        > MAX_SESSION_CLAIM_BATCH * 512 + 64
-    {
-        return Err("claim body exceeds entry bound".into());
-    }
-    let accepted =
-        account
-            .client
-            .post_v2(account.id, "session", &body, V2Credential::WorkerToken)?;
-    assert_response(&accepted, 200, "exact refresh batch cap")?;
-    let counters = require_counters(&accepted, "maximum refresh claims")?;
-    eprintln!(
-        "maximum refresh claims: {} entries, rows_read={}, rows_written={}",
-        MAX_SESSION_CLAIM_BATCH, counters.rows_read, counters.rows_written
-    );
-    assert_bounded(
-        Some(counters),
-        // Each claim uses keyed lookups and a keyed insert. The row counter
-        // includes the object's secondary-index maintenance (eight writes).
-        MAX_SESSION_CLAIM_BATCH as u64 * 4 + 128,
-        MAX_SESSION_CLAIM_BATCH as u64 * 8 + 128,
-        "maximum refresh claims",
-    )?;
-    let refused = account.client.post_v2(
-        account.id,
-        "session",
-        &serde_json::json!({"operation":"session_claim_batch", "claims": claims}),
-        V2Credential::WorkerToken,
-    )?;
-    assert_reply(
-        &refused,
-        400,
-        "session_claim_batch_size_invalid",
-        "cap plus one",
-    )?;
-    let read = account.client.post_v2(account.id, "session", &serde_json::json!({"operation":"session_claim_watermark", "session_ref":([0xA7;16]), "account_generation":1}), V2Credential::WorkerToken)?;
-    assert_response(&read, 200, "authoritative account claim watermark")?;
-    if read.json()?["claim_seq"] != MAX_SESSION_CLAIM_BATCH as u64 {
-        return Err(format!("wrong claim watermark: {}", read.text()));
-    }
-    assert_bounded(
-        Some(require_counters(&read, "keyed watermark read")?),
-        32,
-        8,
-        "keyed watermark read",
-    )?;
-    Ok(())
-}
-
-fn session_receipts_are_server_bounded_and_expired_puts_are_refused(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xB6, 1_000_000)?;
-    for (seq, lifetime) in [(1u64, 600_000u64), (2, 1500)] {
-        let object_id = [seq as u8; 16];
-        let wire = object_wire(account.id, object_id, seq as u8, ObjectType::Slab);
-        let claim = PublishClaim {
-            object_id,
-            object_type: ObjectType::Slab as u8,
-            wire_len: wire.len() as u64,
-            wire_b3: *blake3::hash(&wire).as_bytes(),
-        };
-        let before = now_ms();
-        let expiry = before + lifetime;
-        let response = account.client.post_v2(account.id, "session", &session_claim_request(serde_json::json!({ "operation": "session_claim_batch", "claim": {
-            "object_id": object_id, "object_type": claim.object_type, "state":"Claimed",
-            "wire_len":claim.wire_len, "wire_b3":claim.wire_b3, "upload_seq":seq, "refcount":0,
-            "unreferenced_since":null, "claim_expiry":expiry,
-            "session_provenance":{"session_ref":([0xB6;16]), "claim_seq":seq, "first_seq":seq, "last_seq":seq, "account_generation":1, "key_epoch":0}
-        } })), V2Credential::WorkerToken)?;
-        assert_response(&response, 200, "session claim")?;
-        let receipt: ClaimReceipt =
-            serde_json::from_value(response.json()?["claim_receipt"].clone())
-                .map_err(|error| error.to_string())?;
-        if lifetime > 180_000 {
-            if receipt.expires_at < before + 180_000 || receipt.expires_at > now_ms() + 180_000 {
-                return Err(format!(
-                    "receipt not server-bounded: {}",
-                    receipt.expires_at
-                ));
-            }
-            assert_response(
-                &account.client.put_object_with_domain(
-                    &object_id
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>(),
-                    &wire,
-                    Some((&receipt, &[claim])),
-                    Some("session"),
-                )?,
-                200,
-                "bounded receipt permits immediate PUT",
-            )?;
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(
-                expiry.saturating_sub(now_ms()) + 50,
-            ));
-            assert_refusal(
-                &account.client.put_object_with_domain(
-                    &object_id
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>(),
-                    &wire,
-                    Some((&receipt, &[claim])),
-                    Some("session"),
-                )?,
-                409,
-                "claim_receipt_expired",
-                "expired receipt cannot upload",
-            )?;
-        }
-    }
-    Ok(())
-}
-
 fn test_clock_reaches_the_do_and_is_refused_without_its_binding(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xB4, 1_000_000)?;
+    let account = Account::create(&harness, 0xB4, 1_000_000)?;
     let clock = now_ms() + 2500;
-    let response = account.client.post_v2_with_header(account.id, "session", &session_claim_request(serde_json::json!({ "operation": "session_claim_batch", "claim": {
-        "object_id": ([1;16]), "object_type":ObjectType::Slab as u8, "state":"Claimed", "wire_len":100, "wire_b3":([2;32]),
-        "upload_seq":1, "refcount":0, "unreferenced_since":null, "claim_expiry":clock+600_000,
-        "session_provenance":{"session_ref":([3;16]), "claim_seq":1, "first_seq":1, "last_seq":1, "account_generation":1, "key_epoch":0}
-    } })), V2Credential::WorkerToken, "x-engram-test-now-ms", &clock.to_string())?;
-    assert_response(&response, 200, "claim at test clock")?;
-    let receipt: ClaimReceipt = serde_json::from_value(response.json()?["claim_receipt"].clone())
-        .map_err(|error| error.to_string())?;
-    if receipt.expires_at != clock + 180_000 {
-        return Err("test clock did not reach the account object".into());
-    }
+    let response = account.client.post_v2_with_header(
+        account.id,
+        "session",
+        &serde_json::json!({"operation":"v3.device_lease","instance_id":hex(&[3;16])}),
+        V2Credential::WorkerToken,
+        "x-engram-test-now-ms",
+        &clock.to_string(),
+    )?;
+    assert_response(&response, 200, "device lease at test clock")?;
+    assert_equal(
+        Some(
+            serde_json::from_value::<engram_core::cloud::v3::lease_wire::DeviceLeaseReply>(
+                response.json()?,
+            )
+            .map_err(|e| e.to_string())?
+            .expires_at,
+        ),
+        Some(clock + 60_000),
+        "test clock reached the account object",
+    )?;
     let RuntimeAvailability::Available(wrangler) = runtime_availability() else {
         return Err("required runtime unavailable".into());
     };
@@ -7106,7 +4376,7 @@ fn test_clock_reaches_the_do_and_is_refused_without_its_binding(
 
 fn alarm_retries_an_early_failure(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xa4, 1_000_000)?;
+    let account = Account::create(&harness, 0xa4, 1_000_000)?;
     test_usage(&account, serde_json::json!({"op":"alarm_fail_once"}))?;
     // The runtime's alarm retry backoff is not ours to time, so poll for the
     // second attempt rather than sleeping a fixed interval that load can exceed.
@@ -7126,49 +4396,12 @@ fn alarm_retries_an_early_failure(harness: &ScenarioMutex<WorkerHarness>) -> Res
     )
 }
 
-fn publication_page_rolls_back_mid_page_failure(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0xc2, 1_000_000)?;
-    let response = account.publish(&PublishRequest::Reserve {
-        pub_id: [0xc2; 16],
-        bytes: 1234,
-        expires_at: now_ms() + 1500,
-    })?;
-    assert_response(&response, 200, "reserve atomicity fixture")?;
-    test_usage(
-        &account,
-        serde_json::json!({"op":"publication_failure","on":true}),
-    )?;
-    std::thread::sleep(std::time::Duration::from_millis(3500));
-    assert_equal(
-        account.client.state(account.id)?.json()?["used_bytes"].as_u64(),
-        Some(1234),
-        "failed expiry page rolls back its earlier quota refund",
-    )?;
-    test_usage(
-        &account,
-        serde_json::json!({"op":"publication_failure","on":false}),
-    )?;
-    wait_for(&account, "one eventual refund", |account| {
-        Ok(account.client.state(account.id)?.json()?["used_bytes"].as_u64() == Some(0))
-    })?;
-    std::thread::sleep(std::time::Duration::from_millis(1200));
-    assert_equal(
-        account.client.state(account.id)?.json()?["used_bytes"].as_u64(),
-        Some(0),
-        "expiry retry refunds exactly once",
-    )
-}
-
 fn purge_drains_partial_hour_and_keeps_refused_facts(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
     for refused in [false, true] {
-        let mut account =
-            V2Account::create(&harness, if refused { 0xc4 } else { 0xc3 }, 1_000_000)?;
+        let mut account = Account::create(&harness, if refused { 0xc4 } else { 0xc3 }, 1_000_000)?;
         stub(&account, "reset", serde_json::json!({}))?;
         if refused {
             stub(
@@ -7228,7 +4461,7 @@ fn purge_drains_partial_hour_and_keeps_refused_facts(
     Ok(())
 }
 
-fn purge_with_followup(account: &mut V2Account) -> Result<u64, String> {
+fn purge_with_followup(account: &mut Account) -> Result<u64, String> {
     let expiry = now_ms() + 600_000;
     let object = [0x72; 16];
     let wire = object_wire(account.id, object, 0x72, ObjectType::Chunk);
@@ -7254,7 +4487,7 @@ fn purge_with_followup(account: &mut V2Account) -> Result<u64, String> {
     Ok(expiry)
 }
 
-fn finish_followup(account: &V2Account, expiry: u64) -> Result<(), String> {
+fn finish_followup(account: &Account, expiry: u64) -> Result<(), String> {
     for _ in 0..32 {
         let swept = account.client.post_v2_with_header(
             account.id,
@@ -7276,7 +4509,7 @@ fn purge_followup_refuses_reenrollment_until_sweep_finishes(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x33, 1_000_000)?;
+    let mut account = Account::create(&harness, 0x33, 1_000_000)?;
     let expiry = purge_with_followup(&mut account)?;
     // Restart the runtime first: the refusal below must come from the purge
     // follow-up checkpoint in durable storage, not from in-memory state that
@@ -7338,7 +4571,7 @@ fn purge_followup_refuses_reenrollment_until_sweep_finishes(
         200,
         "wrapper bind after sweep",
     )?;
-    V2Account::create(&harness, 0x33, 1_000_000)?;
+    Account::create(&harness, 0x33, 1_000_000)?;
     let read = account
         .client
         .get_wrapper(&locator, V2Credential::AccountJwt)?;
@@ -7350,7 +4583,7 @@ fn purge_followup_preserves_pre_genesis_ownership(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x34, 1_000_000)?;
+    let mut account = Account::create(&harness, 0x34, 1_000_000)?;
     let expiry = purge_with_followup(&mut account)?;
     let locator = [0xa7; 32];
     let mut wire = vec![0xa8; 96];
@@ -7388,7 +4621,7 @@ fn purge_followup_preserves_pre_genesis_ownership(
     assert_equal(read.body, wire, "owned pre-genesis wrapper bytes")
 }
 
-fn purge_pause(account: &V2Account, stage: &str, armed: Option<bool>) -> Result<bool, String> {
+fn purge_pause(account: &Account, stage: &str, armed: Option<bool>) -> Result<bool, String> {
     let response = test_usage(
         account,
         serde_json::json!({"op":"purge_pause", "stage":stage, "armed":armed}),
@@ -7401,7 +4634,7 @@ fn purge_fences_suspended_request_bookkeeping(
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
     for (marker, reenroll) in [(0x4b, false), (0x4c, true)] {
-        let mut old = V2Account::create(&harness, marker, 1_000_000)?;
+        let mut old = Account::create(&harness, marker, 1_000_000)?;
         let old_origin = usage_state(&old)?["metered_since"].clone();
         purge_pause(&old, "request_dispatch", Some(true))?;
         let client = harness.client_for_account(old.id)?;
@@ -7421,7 +4654,7 @@ fn purge_fences_suspended_request_bookkeeping(
             let expiry = purge_with_followup(&mut old)?;
             finish_followup(&old, expiry)?;
             if reenroll {
-                let new = V2Account::create(&harness, marker, 1_000_000)?;
+                let new = Account::create(&harness, marker, 1_000_000)?;
                 let origin = usage_state(&new)?["metered_since"].clone();
                 assert_ne!(
                     origin, old_origin,
@@ -7489,7 +4722,7 @@ fn purge_fences_suspended_request_bookkeeping(
                 Some("0"),
                 "stale request must not recreate usage or identity after purge"
             );
-            let new = V2Account::create(&harness, marker, 1_000_000)?;
+            let new = Account::create(&harness, marker, 1_000_000)?;
             assert_ne!(
                 usage_state(&new)?["metered_since"],
                 old_origin,
@@ -7504,7 +4737,7 @@ fn purge_followup_refuses_inflight_wrapper_commit(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x35, 1_000_000)?;
+    let mut account = Account::create(&harness, 0x35, 1_000_000)?;
     let locator = [0xaa; 32];
     let mut wire = vec![0xab; 96];
     wire[..4].copy_from_slice(b"ENGW");
@@ -7560,7 +4793,7 @@ fn purge_followup_reclaims_wrapper_after_failed_rollback(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x36, 1_000_000)?;
+    let mut account = Account::create(&harness, 0x36, 1_000_000)?;
     let locator = [0xac; 32];
     let mut wire = vec![0xad; 96];
     wire[..4].copy_from_slice(b"ENGW");
@@ -7636,7 +4869,7 @@ fn get_does_not_wait_for_a_failing_meter(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xa8, 1_000_000)?;
+    let account = Account::create(&harness, 0xa8, 1_000_000)?;
     let id = [0xa8; 16];
     let bytes = vec![0x57; 1024 * 1024];
     let key = format!(
@@ -7683,99 +4916,12 @@ fn get_does_not_wait_for_a_failing_meter(
     }
 }
 
-fn session_and_reconstruction_usage_is_billed(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xc9, 1_000_000)?;
-    let session = [0xc9; 16];
-    let object_id = [0xca; 16];
-    let wire = object_wire(account.id, object_id, 0xc9, ObjectType::Slab);
-    let claim = claim_for(object_id, ObjectType::Slab, &wire);
-    let response = account.client.post_v2(account.id, "session", &session_claim_request(serde_json::json!({ "operation": "session_claim_batch", "claim": {
-        "object_id":object_id, "object_type":claim.object_type, "state":"Claimed", "wire_len":claim.wire_len, "wire_b3":claim.wire_b3, "upload_seq":1, "refcount":0, "unreferenced_since":null,
-        "claim_expiry":now_ms()+600_000, "session_provenance":{"session_ref":session,"claim_seq":1,"first_seq":1,"last_seq":1,"account_generation":1,"key_epoch":0}
-    } })), V2Credential::WorkerToken)?;
-    assert_response(&response, 200, "billing session claim")?;
-    let receipt: ClaimReceipt = serde_json::from_value(response.json()?["claim_receipt"].clone())
-        .map_err(|e| e.to_string())?;
-    assert_response(
-        &account.client.put_object_with_domain(
-            &real_worker::hex(&object_id),
-            &wire,
-            Some((&receipt, &[claim])),
-            Some("session"),
-        )?,
-        200,
-        "billing session PUT",
-    )?;
-    let before = quiet_integrity_usage_totals(&account)?;
-    let response = account.client.post_v2(account.id, "session", &serde_json::json!({"operation":"session_roots_attest", "token_seq":0, "session_ref":session, "device":account.pseudonym, "roots":[object_id]}), V2Credential::WorkerToken)?;
-    assert_response(&response, 200, "billing roots HEAD and session-object work")?;
-    let after = quiet_integrity_usage_totals(&account)?;
-    assert_equal(
-        after[0] - before[0],
-        1,
-        "session attestation bills every HEAD",
-    )?;
-    assert_equal(
-        quiet_usage_counts(&account)?["session_do_requests"].as_u64(),
-        Some(1),
-        "session contributes exactly one request to the billable counter",
-    )?;
-    // Account alarms may interleave with the request and are billable too.
-    if after[1] - before[1] < 2 {
-        return Err("account and session requests were not both billed".into());
-    }
-    if after[2] <= before[2] || after[3] <= before[3] {
-        return Err(format!(
-            "session SQL was not metered: before={before:?} after={after:?}"
-        ));
-    }
-    let missing = [0xcb; 16];
-    let intent = serde_json::json!({"object_id":missing,"wire_b3":([0;32]),"episode_seq":77});
-    harness.put_r2_fixture(
-        &format!("{}/retired/1/77", real_worker::hex(&account.id)),
-        &serde_json::to_vec(&intent).unwrap(),
-    )?;
-    let before = integrity_usage_totals(&mut harness, account.id)?;
-    let response = account.client.post_v2(account.id, "reclamation", &serde_json::json!({"operation":"reconstruction_begin","account_generation":1,"episode_seq":77,"payload":{"object_id":missing,"object_type":ObjectType::Chunk as u8,"wire_len":1,"wire_b3":([0;32])}}), V2Credential::WorkerToken)?;
-    assert_refusal(
-        &response,
-        409,
-        "inventory_payload_missing",
-        "reconstruction miss",
-    )?;
-    let after = integrity_usage_totals(&mut harness, account.id)?;
-    assert_equal(
-        after[0] - before[0],
-        2,
-        "reconstruction bills both the intent GET and the payload miss",
-    )
-}
-
-fn integrity_usage_totals(
-    harness: &mut WorkerHarness,
-    account: [u8; 16],
-) -> Result<[u64; 4], String> {
-    let rows = harness.account_rows(account, "SELECT COALESCE(SUM(r2_class_b_ops),0), COALESCE(SUM(do_requests),0), COALESCE(SUM(do_sql_rows_read),0), COALESCE(SUM(do_sql_rows_written),0) FROM v2_usage_open")?;
-    let mut totals = [0; 4];
-    for (index, value) in rows[0].iter().enumerate() {
-        totals[index] = value
-            .as_deref()
-            .unwrap_or("0")
-            .parse::<u64>()
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(totals)
-}
-
 fn purge_wipe_resumes_after_restart_with_bounded_slices(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0xd9, 1_000_000)?;
-    populate_v2_entries(&mut account, 700)?;
+    let mut account = Account::create(&harness, 0xd9, 1_000_000)?;
+    populate_history(&mut account, 700)?;
     test_usage(&account, serde_json::json!({"op":"seed_purge_kv"}))?;
     let object = [0xdb; 16];
     let wire = object_wire(account.id, object, 0xdb, ObjectType::Chunk);
@@ -7875,7 +5021,7 @@ fn purge_wipe_resumes_after_restart_with_bounded_slices(
 
 // These clients seal real plaintext; the Worker receives only the signed binary envelope.
 struct AgentClient {
-    account: V2Account,
+    account: Account,
     seq: u64,
     http: reqwest::blocking::Client,
     base: String,
@@ -7886,7 +5032,7 @@ impl AgentClient {
     }
     fn with_quota(harness: &WorkerHarness, marker: u8, quota_bytes: u64) -> Result<Self, String> {
         Ok(Self {
-            account: V2Account::create(harness, marker, quota_bytes)?,
+            account: Account::create(harness, marker, quota_bytes)?,
             seq: 0,
             http: engram_worker_harness::local_http_client()
                 .no_proxy()
@@ -8038,12 +5184,12 @@ impl AgentClient {
         let mut client = harness.client_for_account(self.account.id)?;
         client.mint_worker_token(self.account.id, &device, head, 1)?;
         Ok(Self {
-            account: V2Account {
+            account: Account {
                 id: self.account.id,
                 device,
                 pseudonym,
                 control_head: head,
-                client,
+                client: v3_fixture::TestClient::new(client, &harness.base_url()),
             },
             seq: self.seq,
             http: self.http.clone(),
@@ -8471,7 +5617,7 @@ fn worker_500_response_keeps_route_and_body(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xfe, 100_000)?;
+    let account = Account::create(&harness, 0xfe, 100_000)?;
     harness.with_worker_stopped(|persist| {
         let (db, _) = real_worker::open_account_do(persist, account.id)?;
         db.execute(
@@ -8536,18 +5682,6 @@ fn send_http(
     })
 }
 
-fn session_claim_request(mut request: serde_json::Value) -> serde_json::Value {
-    let row: engram_core::cloud::rows::ObjectRow =
-        serde_json::from_value(request.as_object_mut().unwrap().remove("claim").unwrap()).unwrap();
-    request["claims"] =
-        serde_json::to_value(vec![engram_core::cloud::rows::SessionClaimWire::try_from(
-            row,
-        )
-        .unwrap()])
-        .unwrap();
-    request
-}
-
 fn edge_chunked_wrapper_is_bounded(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let harness = harness.lock()?;
     let client = harness.client_for_account([0xF0; 16])?;
@@ -8571,7 +5705,7 @@ fn edge_wrapper_quota_and_bootstrap_cap(
     let harness = harness.lock()?;
     let mut wire = vec![7; 96];
     wire[..4].copy_from_slice(b"ENGW");
-    let account = V2Account::create(&harness, 0xF1, 100)?;
+    let account = Account::create(&harness, 0xF1, 100)?;
     assert_response(
         &account
             .client
@@ -8636,7 +5770,7 @@ fn edge_restore_deadline_and_count_bounds(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0xF3, 1_000_000)?;
+    let mut account = Account::create(&harness, 0xF3, 1_000_000)?;
     account.publish_skipped_generation(1, None)?;
     let set = |id: u8, expiry| serde_json::json!({"operation":"pin_set","pin_id":([id;16]),"device":account.pseudonym,"rank":1,"expires_at":expiry});
     assert_refusal(
@@ -8692,7 +5826,7 @@ fn edge_restore_deadline_and_count_bounds(
 
 fn edge_integer_precision_bounds(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0xF4, 1000)?;
+    let account = Account::create(&harness, 0xF4, 1000)?;
     let response = account.client.post_v2(
         account.id,
         "lifecycle",
@@ -8706,11 +5840,7 @@ fn edge_integer_precision_bounds(harness: &ScenarioMutex<WorkerHarness>) -> Resu
         "quota integer bound",
     )?;
     assert_refusal(
-        &account.publish(&PublishRequest::Reserve {
-            pub_id: [1; 16],
-            bytes: 1,
-            expires_at: u64::MAX,
-        })?,
+        &account.client.post_v2(account.id,"publish",&serde_json::json!({"control_head":hex(&account.control_head),"request":{"op":"v3.reserve","pub_id":hex(&[1;16]),"bytes":1,"expires_at":u64::MAX,"sources":[]}}),V2Credential::WorkerToken)?,
         400,
         "sql_integer_precision_overflow",
         "reservation deadline bound",
@@ -8734,7 +5864,7 @@ fn edge_integer_precision_bounds(harness: &ScenarioMutex<WorkerHarness>) -> Resu
         "sql_integer_precision_overflow",
         "binary control sequence bound",
     )?;
-    assert_refusal(&account.client.post_v2(account.id,"session",&serde_json::json!({"operation":"lease_renew","session_ref":([1;16]),"holder":account.pseudonym,"term":u64::MAX,"expires_at":now_ms()+1000}),V2Credential::WorkerToken)?,400,"sql_integer_precision_overflow","session term bound")
+    assert_refusal(&account.client.post_v2(account.id,"session",&serde_json::json!({"operation":"v3.device_lease_renew","session_ref":([1;16]),"holder":account.pseudonym,"term":u64::MAX,"expires_at":now_ms()+1000}),V2Credential::WorkerToken)?,400,"sql_integer_precision_overflow","session term bound")
 }
 
 fn edge_revoked_device_mutations_are_refused(
@@ -8766,11 +5896,7 @@ fn edge_revoked_device_mutations_are_refused(
         ),
         (
             "session",
-            serde_json::json!({"operation":"lease_acquire","session_ref":([1;16]),"acquire_id":([2;16]),"holder":account.pseudonym,"expires_at":now_ms()+1000,"force":false}),
-        ),
-        (
-            "reclamation",
-            serde_json::json!({"operation":"reconstruction_unfreeze"}),
+            serde_json::json!({"operation":"v3.device_lease","session_ref":([1;16]),"acquire_id":([2;16]),"holder":account.pseudonym,"expires_at":now_ms()+1000,"force":false}),
         ),
     ] {
         assert_refusal(
@@ -8783,10 +5909,11 @@ fn edge_revoked_device_mutations_are_refused(
         )?;
     }
     assert_refusal(
-        &account.publish(&PublishRequest::Reserve {
-            pub_id: [3; 16],
+        &account.publish_v3(engram_core::cloud::v3::publish_wire::Request::Reserve {
+            pub_id: engram_core::cloud::v3::session::Hex([3; 16]),
             bytes: 1,
             expires_at: now_ms() + 1000,
+            sources: vec![],
         })?,
         403,
         "device_not_enrolled",
@@ -8798,7 +5925,7 @@ fn edge_unauthenticated_sync_is_unbilled(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xF6, 1000)?;
+    let account = Account::create(&harness, 0xF6, 1000)?;
     // Read the billable buffer itself while stopped. Response row counters
     // intentionally exclude usage bookkeeping and cannot witness billing.
     let billed_counts = |persist: &std::path::Path| {
@@ -8964,7 +6091,7 @@ fn edge_test_controls_require_binding(_: &ScenarioMutex<WorkerHarness>) -> Resul
         test_row_counters: false,
         ..Default::default()
     })?;
-    let account = V2Account::create(&harness, 0xF8, 1000)?;
+    let account = Account::create(&harness, 0xF8, 1000)?;
     for operation in ["test-usage", "test-retain-row", "test-session-state"] {
         assert_response(
             &account.client.post_v2(
@@ -9002,13 +6129,12 @@ fn edge_test_controls_require_binding(_: &ScenarioMutex<WorkerHarness>) -> Resul
         serde_json::json!({"operation":"reconstruction_unfreeze"}),
         serde_json::json!({"operation":"reconstruction_reclaim","object_id":([1;16])}),
     ] {
-        assert_refusal(
+        assert_response(
             &account
                 .client
                 .post_v2(account.id, "reclamation", &body, V2Credential::WorkerToken)?,
-            403,
-            "reclamation_owned_by_scheduler",
-            "test control disabled",
+            404,
+            "retired reclamation route has no control handler",
         )?;
     }
     Ok(())
@@ -9038,127 +6164,6 @@ fn edge_device_auth_length_is_checked(
     )
 }
 
-fn sqlite_files(path: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path.is_dir() {
-            files.extend(sqlite_files(&path)?);
-        } else if path
-            .extension()
-            .is_some_and(|extension| extension == "sqlite")
-        {
-            files.push(path);
-        }
-    }
-    Ok(files)
-}
-
-fn index_owner_trial(
-    harness: &ScenarioMutex<WorkerHarness>,
-    marker: u8,
-    finalize: bool,
-) -> Result<(), String> {
-    use ed25519_dalek::Signer;
-    use engram_core::cloud::rows::{
-        encode_index_chunk, encode_index_finalize, IndexChild, IndexChildKind, IndexLevel,
-        IndexRegistration, SignedIndexDeclaration,
-    };
-    let (mut account, _) = two_device_account(harness, marker)?;
-    let session = [marker; 16];
-    let index = [marker + 1; 16];
-    let child = IndexChild {
-        child_id: [marker + 2; 16],
-        kind: IndexChildKind::Slab,
-    };
-    let mut declaration = SignedIndexDeclaration {
-        registration: IndexRegistration {
-            declared_at: 0,
-            declared_by: [0; 16],
-            index_id: index,
-            level: IndexLevel::Leaf,
-            child_count: 1,
-            set_digest: *blake3::hash(&child.child_id).as_bytes(),
-            finalized: false,
-        },
-        signer_pubkey: account.device.verifying_key().to_bytes(),
-        signature: [0; 64],
-    };
-    declaration.signature = account
-        .device
-        .sign(&declaration.signing_bytes(&account.id, &session))
-        .to_bytes();
-    let route = format!("session-index/{}/{}", hex(&session), hex(&index));
-    assert_response(
-        &account.client.post_v2_bytes(
-            account.id,
-            &format!("{route}/declare"),
-            declaration.encode(),
-            V2Credential::WorkerToken,
-        )?,
-        200,
-        "declare index as owner",
-    )?;
-    if finalize {
-        assert_response(
-            &account.client.post_v2_bytes(
-                account.id,
-                &format!("{route}/chunk"),
-                encode_index_chunk(std::slice::from_ref(&child)).map_err(|e| e.to_string())?,
-                V2Credential::WorkerToken,
-            )?,
-            200,
-            "owner fills index",
-        )?;
-    }
-    account.client.mint_worker_token(
-        account.id,
-        &SigningKey::from_bytes(&[0xC1; 32]),
-        account.control_head,
-        1,
-    )?;
-    let operation = if finalize { "finalize" } else { "chunk" };
-    let bytes = if finalize {
-        encode_index_finalize()
-    } else {
-        encode_index_chunk(std::slice::from_ref(&child)).map_err(|e| e.to_string())?
-    };
-    assert_refusal(
-        &account.client.post_v2_bytes(
-            account.id,
-            &format!("{route}/{operation}"),
-            bytes.clone(),
-            V2Credential::WorkerToken,
-        )?,
-        403,
-        "index_signer_mismatch",
-        "different enrolled device cannot complete index",
-    )?;
-    account
-        .client
-        .mint_worker_token(account.id, &account.device, account.control_head, 1)?;
-    assert_response(
-        &account.client.post_v2_bytes(
-            account.id,
-            &format!("{route}/{operation}"),
-            bytes,
-            V2Credential::WorkerToken,
-        )?,
-        200,
-        "declared owner completes index",
-    )
-}
-fn edge_index_chunk_requires_declared_owner(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    index_owner_trial(harness, 0x18, false)
-}
-fn edge_index_finalize_requires_declared_owner(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    index_owner_trial(harness, 0x19, true)
-}
-
 fn weak_public_key() -> [u8; 32] {
     let mut key = [0; 32];
     key[0] = 1;
@@ -9167,7 +6172,7 @@ fn weak_public_key() -> [u8; 32] {
 
 fn edge_wrapper_purge_is_fenced(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x1D, 1000)?;
+    let mut account = Account::create(&harness, 0x1D, 1000)?;
     let mut wire = vec![7; 96];
     wire[..4].copy_from_slice(b"ENGW");
     assert_response(
@@ -9195,7 +6200,7 @@ fn edge_wrapper_failed_write_leaves_no_binding(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0x1E, 1000)?;
+    let account = Account::create(&harness, 0x1E, 1000)?;
     let mut wire = vec![7; 96];
     wire[..4].copy_from_slice(b"ENGW");
     let http = engram_worker_harness::local_http_client()
@@ -9266,7 +6271,7 @@ fn edge_genesis_new_key_is_validated(harness: &ScenarioMutex<WorkerHarness>) -> 
 }
 fn edge_roster_new_key_is_validated(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0x1B, 1000)?;
+    let account = Account::create(&harness, 0x1B, 1000)?;
     let record = engram_core::control::sign_record(
         account.control_head,
         1,
@@ -9295,7 +6300,7 @@ fn edge_recovery_new_key_is_validated(
     let harness = harness.lock()?;
     let recovery = SigningKey::from_bytes(&[12; 32]);
     let account =
-        V2Account::create_with_recovery(&harness, 0x1C, 1000, recovery.verifying_key().to_bytes())?;
+        Account::create_with_recovery(&harness, 0x1C, 1000, recovery.verifying_key().to_bytes())?;
     let record = engram_core::control::sign_record(
         account.control_head,
         1,
@@ -9324,148 +6329,6 @@ fn edge_recovery_new_key_is_validated(
         account.client.state(account.id)?.json()?["control_head"].as_str(),
         Some(hex(&account.control_head).as_str()),
         "refused recovery leaves head intact",
-    )
-}
-
-fn edge_session_storage_failure_is_retryable(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xFA, 1000)?;
-    let session = [0xFA; 16];
-    assert_response(
-        &account.client.post_v2(
-            account.id,
-            "session",
-            &serde_json::json!({"operation":"lease_read","session_ref":session}),
-            V2Credential::WorkerToken,
-        )?,
-        200,
-        "initialize session schema",
-    )?;
-    harness.stop_worker();
-    let mut injected = 0;
-    for file in sqlite_files(harness.persist_dir())? {
-        let db = rusqlite::Connection::open(file).map_err(|e| e.to_string())?;
-        let exists: bool = db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='v2_session_facts')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        let name: Option<String> = db
-            .query_row("SELECT name FROM __miniflare_do_name WHERE id=1", [], |r| {
-                r.get(0)
-            })
-            .ok();
-        if exists
-            && name.as_deref() == Some(format!("{}:{}", hex(&account.id), hex(&session)).as_str())
-        {
-            db.execute_batch("CREATE TRIGGER edge_storage_failure BEFORE INSERT ON v2_session_facts BEGIN SELECT RAISE(ABORT,'private session SQL failure'); END").map_err(|e|e.to_string())?;
-            injected += 1;
-        }
-    }
-    if injected == 0 {
-        return Err("session failure injection missed its table".into());
-    }
-    harness.restart()?;
-    let response=account.client.post_v2(account.id,"session",&serde_json::json!({"operation":"lease_acquire","session_ref":session,"acquire_id":([1;16]),"holder":account.pseudonym,"expires_at":now_ms()+1000,"force":false}),V2Credential::WorkerToken)?;
-    assert_refusal(
-        &response,
-        500,
-        "internal_error",
-        "SQL failures are retryable",
-    )?;
-    if response.text().contains("private session SQL") {
-        return Err("storage detail leaked".into());
-    }
-    Ok(())
-}
-
-fn edge_receipt_failure_rolls_back_claims(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0xFB, 1000)?;
-    assert_response(
-        &account.publish(&PublishRequest::Reserve {
-            pub_id: [0xFB; 16],
-            bytes: 100,
-            expires_at: now_ms() + 600_000,
-        })?,
-        200,
-        "reserve before deadline failure",
-    )?;
-    let before = account.client.state(account.id)?.json()?["used_bytes"].clone();
-    harness.stop_worker();
-    let mut injected = 0;
-    for file in sqlite_files(harness.persist_dir())? {
-        let db = rusqlite::Connection::open(file).map_err(|e| e.to_string())?;
-        let head: Option<Vec<u8>> = db
-            .query_row(
-                "SELECT control_head FROM v2_control_meta WHERE id=1",
-                [],
-                |r| r.get(0),
-            )
-            .ok();
-        if head.as_deref() == Some(account.control_head.as_slice()) {
-            db.execute_batch("CREATE TABLE IF NOT EXISTS v2_receipt_deadline(id INTEGER PRIMARY KEY,expires_at INTEGER NOT NULL); CREATE TRIGGER edge_deadline_failure BEFORE INSERT ON v2_receipt_deadline BEGIN SELECT RAISE(ABORT,'private receipt failure'); END").map_err(|e|e.to_string())?;
-            injected += 1;
-        }
-    }
-    assert_equal(injected, 1, "receipt trigger targets exactly one account")?;
-    harness.restart()?;
-    let claims = vec![PublishClaim {
-        object_id: [0xFB; 16],
-        object_type: ObjectType::Chunk as u8,
-        wire_len: 100,
-        wire_b3: [1; 32],
-    }];
-    assert_response(
-        &account.publish(&PublishRequest::ClaimBatch {
-            pub_id: [0xFB; 16],
-            batch_seq: 0,
-            claims: claims.clone(),
-        })?,
-        500,
-        "publish receipt write fails",
-    )?;
-    let session_claim = engram_core::cloud::rows::SessionClaimWire {
-        object_id: [0xFC; 16],
-        object_type: ObjectType::Slab as u8,
-        wire_len: 100,
-        wire_b3: [1; 32],
-        claim_expiry: now_ms() + 600_000,
-        session_provenance: engram_core::cloud::rows::SessionClaimProvenanceWire {
-            session_ref: [0xFB; 16],
-            claim_seq: 1,
-            first_seq: 1,
-            last_seq: 1,
-            account_generation: 1,
-            key_epoch: 0,
-        },
-    };
-    assert_response(
-        &account.client.post_v2(
-            account.id,
-            "session",
-            &serde_json::json!({"operation":"session_claim_batch","claims":[session_claim]}),
-            V2Credential::WorkerToken,
-        )?,
-        500,
-        "session receipt write fails",
-    )?;
-    assert_equal(
-        account.client.state(account.id)?.json()?["used_bytes"].clone(),
-        before,
-        "receipt failure rolls back quota and claims",
-    )?;
-    let watermark=account.client.post_v2(account.id,"session",&serde_json::json!({"operation":"session_claim_watermark","session_ref":([0xFB;16]),"account_generation":1}),V2Credential::WorkerToken)?;
-    assert_equal(
-        watermark.json()?["claim_seq"].as_u64(),
-        Some(0),
-        "receipt failure rolls back watermark",
     )
 }
 
@@ -9528,7 +6391,7 @@ fn edge_enrolled_wrapper_cap_and_concurrent_quota(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let capped = V2Account::create(&harness, 0x11, 100_000)?;
+    let capped = Account::create(&harness, 0x11, 100_000)?;
     let mut wire = vec![7; 96];
     wire[..4].copy_from_slice(b"ENGW");
     for locator in 1..=64 {
@@ -9548,7 +6411,7 @@ fn edge_enrolled_wrapper_cap_and_concurrent_quota(
         "wrapper_count_limit",
         "enrolled wrapper cap",
     )?;
-    let quota = V2Account::create(&harness, 0x12, 100)?;
+    let quota = Account::create(&harness, 0x12, 100)?;
     let replies = std::thread::scope(|scope| {
         let one = scope.spawn(|| {
             quota
@@ -9585,79 +6448,9 @@ fn edge_enrolled_wrapper_cap_and_concurrent_quota(
     )
 }
 
-fn edge_reclamation_storage_failure_is_retryable(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0x13, 1000)?;
-    harness.with_worker_stopped(|persist| {
-        let (db, _) = real_worker::open_account_do(persist, account.id)?;
-        db.execute(
-            "ALTER TABLE v2_deletes RENAME COLUMN token TO private_missing_token",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    })?;
-    let response = account.client.post_v2(
-        account.id,
-        "reclamation",
-        &serde_json::json!({
-            "operation":"delete_execute", "token": {
-                "object_id":([1;16]), "wire_b3":([2;32]), "account_generation":1, "episode_seq":1,
-            },
-        }),
-        V2Credential::WorkerToken,
-    );
-    harness.with_worker_stopped(|persist| {
-        let (db, _) = real_worker::open_account_do(persist, account.id)?;
-        db.execute(
-            "ALTER TABLE v2_deletes RENAME COLUMN private_missing_token TO token",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    })?;
-    let response = response?;
-    assert_refusal(
-        &response,
-        500,
-        "internal_error",
-        "reclamation storage errors are retryable",
-    )?;
-    if response.text().contains("SQLITE") || response.text().contains("token") {
-        return Err("reclamation storage detail leaked".into());
-    }
-    Ok(())
-}
-
-/// Advance only reclamation eligibility, leaving independently renewed pins
-/// on the request clock. A whole-account time jump would expire every legal
-/// restore pin, because its lifetime is shorter than reclamation's grace.
-fn age_reclamation_grace(
-    harness: &mut WorkerHarness,
-    account: &V2Account,
-    abandoned_pin: Option<[u8; 16]>,
-) -> Result<(), String> {
-    harness.with_worker_stopped(|persist| {
-        let (db, _) = real_worker::open_account_do(persist, account.id)?;
-        db.execute("UPDATE v2_objects SET unreferenced_since=unreferenced_since-?1 WHERE unreferenced_since IS NOT NULL", [PAST_GRACE_MS]).map_err(|e|e.to_string())?;
-        db.execute("UPDATE v2_objects SET claim_expiry=claim_expiry-?1 WHERE claim_expiry IS NOT NULL", [PAST_GRACE_MS]).map_err(|e|e.to_string())?;
-        db.execute("UPDATE v2_generation_entries SET state_at=state_at-?1 WHERE state_at IS NOT NULL", [PAST_GRACE_MS]).map_err(|e|e.to_string())?;
-        if let Some(pin) = abandoned_pin {
-            let changed = db.execute("UPDATE v2_pins SET expires_at=?1 WHERE pin_id=?2", rusqlite::params![now_ms()-1, pin.to_vec()]).map_err(|e|e.to_string())?;
-            assert_equal(changed, 1, "only the abandoned pin expires")?;
-        }
-        db.execute("UPDATE v2_tasks SET deadline=MIN(deadline,?1)", [now_ms()]).map_err(|e|e.to_string())?;
-        Ok(())
-    })?;
-    test_usage(account, serde_json::json!({"op":"account_alarm"}))?;
-    Ok(())
-}
-
 /// Observe billable totals without adding a probe request to those totals or
 /// restarting the runtime and introducing alarm deliveries into the interval.
-fn quiet_usage_counts(account: &V2Account) -> Result<serde_json::Value, String> {
+fn quiet_usage_counts(account: &Account) -> Result<serde_json::Value, String> {
     let response = account.client.post_v2(
         account.id,
         "test-usage?quiet=1",
@@ -9666,22 +6459,6 @@ fn quiet_usage_counts(account: &V2Account) -> Result<serde_json::Value, String> 
     )?;
     assert_response(&response, 200, "quiet billable-count observation")?;
     response.json()
-}
-
-fn quiet_integrity_usage_totals(account: &V2Account) -> Result<[u64; 4], String> {
-    let counts = quiet_usage_counts(account)?;
-    let mut totals = [0; 4];
-    for (slot, field) in totals.iter_mut().zip([
-        "r2_class_b_ops",
-        "do_requests",
-        "do_sql_rows_read",
-        "do_sql_rows_written",
-    ]) {
-        *slot = counts[field]
-            .as_u64()
-            .ok_or_else(|| format!("missing billable count {field}"))?;
-    }
-    Ok(totals)
 }
 
 fn edge_sync_junk_does_not_strand_enrolled_devices(
@@ -9694,7 +6471,7 @@ fn edge_sync_junk_does_not_strand_enrolled_devices(
         record_hash, record_to_bytes, sign_record, LifecycleAct, RecordBody,
     };
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0x14, 1000)?;
+    let account = Account::create(&harness, 0x14, 1000)?;
     let http = engram_worker_harness::local_http_client()
         .no_proxy()
         .build()
@@ -9807,7 +6584,7 @@ fn edge_sync_unverified_source_is_limited(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0x15, 1000)?;
+    let account = Account::create(&harness, 0x15, 1000)?;
     let http = engram_worker_harness::local_http_client()
         .no_proxy()
         .build()
@@ -9861,7 +6638,7 @@ fn sql_transaction_sync_rolls_back_nested_errors_and_panics(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xec, 1_000_000)?;
+    let account = Account::create(&harness, 0xec, 1_000_000)?;
     let result = test_usage(&account, serde_json::json!({"op":"atomicity_probe"}))?;
     assert_equal(
         result["ids"].clone(),
@@ -9902,7 +6679,7 @@ fn alarm_rearming_has_one_statement_and_no_schema_writes(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xed, 1_000_000)?;
+    let account = Account::create(&harness, 0xed, 1_000_000)?;
     for _ in 0..2 {
         let measured = test_usage(
             &account,
@@ -9926,8 +6703,8 @@ fn account_request_row_reads_are_invariant_across_restart(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x02, 2_000_000)?;
-    populate_v2_entries(&mut account, 5_000)?;
+    let mut account = Account::create(&harness, 0x02, 2_000_000)?;
+    populate_history(&mut account, 5_000)?;
     let warm = account.client.state(account.id)?;
     assert_response(&warm, 200, "warm account state")?;
     let warm = require_counters(&warm, "warm account state")?;
@@ -9954,8 +6731,8 @@ fn purge_wipe_finishes_on_alarms_without_more_client_deletes(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0xee, 1_000_000)?;
-    populate_v2_entries(&mut account, 700)?;
+    let mut account = Account::create(&harness, 0xee, 1_000_000)?;
+    populate_history(&mut account, 700)?;
     test_usage(&account, serde_json::json!({"op":"seed_purge_kv"}))?;
     let object = [0xf5; 16];
     let wire = object_wire(account.id, object, 0xf5, ObjectType::Chunk);
@@ -10009,7 +6786,7 @@ fn alarm_retry_uses_runtime_exponential_backoff(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xef, 1_000_000)?;
+    let account = Account::create(&harness, 0xef, 1_000_000)?;
     test_usage(&account, serde_json::json!({"op":"alarm_fail_once"}))?;
     wait_for(&account, "runtime alarm retry", |account| {
         let result = test_usage(account, serde_json::json!({"op":"alarm_attempts"}))?;
@@ -10034,10 +6811,10 @@ fn alarm_retry_uses_runtime_exponential_backoff(
     Ok(())
 }
 
-fn ledger_usage(account: &V2Account) -> Result<serde_json::Value, String> {
+fn ledger_usage(account: &Account) -> Result<serde_json::Value, String> {
     Ok(account.client.state(account.id)?.json()?["usage"].clone())
 }
-fn ledger_batch_count(account: &V2Account) -> Result<usize, String> {
+fn ledger_batch_count(account: &Account) -> Result<usize, String> {
     let received = stub(account, "received", serde_json::json!({}))?;
     let id = engram_core::ulid::encode(account.id);
     Ok(received["batches"]
@@ -10051,7 +6828,7 @@ fn inactive_ledger_holds_facts_rechecks_daily_and_recovers(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0x25, 1_000_000)?;
+    let account = Account::create(&harness, 0x25, 1_000_000)?;
     stub(&account, "reset", serde_json::json!({}))?;
     stub(
         &account,
@@ -10160,7 +6937,7 @@ fn other_ledger_refusals_keep_fifteen_minute_retry(
         (0x26, 409, "ledger_contended"),
         (0x27, 503, "account_not_active"),
     ] {
-        let account = V2Account::create(&harness, marker, 1_000_000)?;
+        let account = Account::create(&harness, marker, 1_000_000)?;
         stub(&account, "reset", serde_json::json!({}))?;
         stub(
             &account,
@@ -10187,218 +6964,6 @@ fn other_ledger_refusals_keep_fifteen_minute_retry(
     Ok(())
 }
 
-fn abandoned_index_alarm_removes_old_pages_and_preserves_finalized(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    use ed25519_dalek::Signer;
-    use engram_core::cloud::rows::{
-        encode_index_chunk, encode_index_finalize, IndexChild, IndexChildKind, IndexLevel,
-        IndexRegistration, SignedIndexDeclaration, PAGE_CAP, UNFINISHED_INDEX_TTL_MS,
-    };
-    let mut harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0x24, 1_000_000)?;
-    let session = [0x24; 16];
-    let old = [0xfa; 16];
-    let finalized = [0xfb; 16];
-    let fresh = [0xfc; 16];
-    let child = IndexChild {
-        child_id: [0xfd; 16],
-        kind: IndexChildKind::Slab,
-    };
-    for id in [old, finalized, fresh] {
-        let mut declaration = SignedIndexDeclaration {
-            registration: IndexRegistration {
-                declared_at: 0,
-                declared_by: [0; 16],
-                index_id: id,
-                level: IndexLevel::Leaf,
-                child_count: 1,
-                set_digest: *blake3::hash(&child.child_id).as_bytes(),
-                finalized: false,
-            },
-            signer_pubkey: account.device.verifying_key().to_bytes(),
-            signature: [0; 64],
-        };
-        declaration.signature = account
-            .device
-            .sign(&declaration.signing_bytes(&account.id, &session))
-            .to_bytes();
-        let route = format!("session-index/{}/{}", hex(&session), hex(&id));
-        assert_response(
-            &account.client.post_v2_bytes(
-                account.id,
-                &format!("{route}/declare"),
-                declaration.encode(),
-                V2Credential::WorkerToken,
-            )?,
-            200,
-            "declare index before cleanup",
-        )?;
-        assert_response(
-            &account.client.post_v2_bytes(
-                account.id,
-                &format!("{route}/chunk"),
-                encode_index_chunk(std::slice::from_ref(&child)).map_err(|e| e.to_string())?,
-                V2Credential::WorkerToken,
-            )?,
-            200,
-            "store index children before cleanup",
-        )?;
-        if id == finalized {
-            assert_response(
-                &account.client.post_v2_bytes(
-                    account.id,
-                    &format!("{route}/finalize"),
-                    encode_index_finalize(),
-                    V2Credential::WorkerToken,
-                )?,
-                200,
-                "finalize protected registration",
-            )?;
-        }
-    }
-    harness.with_worker_stopped(|persist| {
-        let (db, _) = real_worker::open_account_do(persist, account.id)?;
-        let deadline: u64 = db
-            .query_row("SELECT deadline FROM v2_tasks WHERE kind=23", [], |row| {
-                row.get(0)
-            })
-            .map_err(|e| e.to_string())?;
-        if deadline <= now_ms() || deadline > now_ms() + UNFINISHED_INDEX_TTL_MS {
-            return Err(format!("declaration did not arm its age bound: {deadline}"));
-        }
-        let mut registration: IndexRegistration = serde_json::from_str(
-            &db.query_row::<String, _, _>(
-                "SELECT wire FROM v2_index_registrations WHERE index_id=?",
-                [old.to_vec()],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        let aged = now_ms() - UNFINISHED_INDEX_TTL_MS - 1000;
-        registration.declared_at = aged;
-        db.execute(
-            "UPDATE v2_index_declaration_times SET declared_at=? WHERE index_id=?",
-            rusqlite::params![aged, old.to_vec()],
-        )
-        .map_err(|e| e.to_string())?;
-        // More than one page forces automatic continuation; the real declared
-        // index sorts after this first page and cannot disappear in its sweep.
-        for value in 0..PAGE_CAP {
-            registration.index_id = (value as u128).to_be_bytes();
-            db.execute(
-                "INSERT INTO v2_index_registrations(index_id,wire,finalized,level) VALUES(?,?,0,0)",
-                rusqlite::params![
-                    registration.index_id.to_vec(),
-                    serde_json::to_string(&registration).unwrap()
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-            db.execute(
-                "INSERT INTO v2_index_declaration_times VALUES(?,?)",
-                rusqlite::params![registration.index_id.to_vec(), aged],
-            )
-            .map_err(|e| e.to_string())?;
-            db.execute(
-                "INSERT INTO v2_index_members VALUES(?,?,?)",
-                rusqlite::params![
-                    registration.index_id.to_vec(),
-                    child.child_id.to_vec(),
-                    serde_json::to_string(&child.kind).unwrap()
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        // A finalized row with equally old metadata must still be ineligible.
-        db.execute(
-            "INSERT INTO v2_index_declaration_times VALUES(?,?)",
-            rusqlite::params![finalized.to_vec(), aged],
-        )
-        .map_err(|e| e.to_string())?;
-        db.execute(
-            "UPDATE v2_tasks SET deadline=? WHERE kind=23",
-            [now_ms() - 1],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    })?;
-    // One delivery starts the walk; remaining pages must be re-armed by the
-    // worker, not by repeatedly invoking the test alarm control.
-    test_usage(&account, serde_json::json!({"op":"account_alarm"}))?;
-    let route = format!("session-index/{}/{}", hex(&session), hex(&old));
-    let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        let response = account.client.post_v2_bytes(
-            account.id,
-            &format!("{route}/chunk"),
-            encode_index_chunk(std::slice::from_ref(&child)).map_err(|e| e.to_string())?,
-            V2Credential::WorkerToken,
-        )?;
-        if response.status == 404 {
-            assert_refusal(
-                &response,
-                404,
-                "index_registration_missing",
-                "alarm removes unfinished registration",
-            )?;
-            break;
-        }
-        assert_response(&response, 200, "registration awaiting bounded cleanup")?;
-        if std::time::Instant::now() >= limit {
-            return Err("unfinished registration survived its alarm".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    harness.with_worker_stopped(|persist| {
-        let (db, _) = real_worker::open_account_do(persist, account.id)?;
-        for table in ["v2_index_registrations", "v2_index_members"] {
-            let count: u64 = db
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .map_err(|e| e.to_string())?;
-            assert_equal(count, 2, "only finalized and fresh index rows survive")?;
-        }
-        for id in [finalized, fresh] {
-            let stored: String = db
-                .query_row(
-                    "SELECT wire FROM v2_index_registrations WHERE index_id=?",
-                    [id.to_vec()],
-                    |row| row.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            let registration: IndexRegistration =
-                serde_json::from_str(&stored).map_err(|e| e.to_string())?;
-            assert_equal(
-                registration.finalized,
-                id == finalized,
-                "surviving registrations retain finalization",
-            )?;
-            let count: u64 = db
-                .query_row(
-                    "SELECT COUNT(*) FROM v2_index_members WHERE index_id=? AND child_id=?",
-                    rusqlite::params![id.to_vec(), child.child_id.to_vec()],
-                    |row| row.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            assert_equal(count, 1, "surviving index retains its child")?;
-        }
-        let deadline: u64 = db
-            .query_row("SELECT deadline FROM v2_tasks WHERE kind=23", [], |row| {
-                row.get(0)
-            })
-            .map_err(|e| e.to_string())?;
-        if deadline <= now_ms() {
-            return Err(
-                "completed cleanup left a past alarm instead of the fresh declaration's deadline"
-                    .into(),
-            );
-        }
-        Ok(())
-    })
-}
-
 /// Runs the real edge Worker and account Durable Object with product meters
 /// off, then restarts them with `ENGRAM_PRODUCT_METERS` on, and checks
 /// activation on an existing account, delivery and acknowledgement of the
@@ -10409,7 +6974,7 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0x04, 1_000_000)?;
+    let mut account = Account::create(&harness, 0x04, 1_000_000)?;
     let chunk = gen_object(account.id, 0x04, 1);
     let _first = account.publish_roster_generation(
         1,
@@ -10417,10 +6982,6 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
         0x04,
         &[([0x04; 16], PublicationDisposition::Captured, vec![&chunk])],
     )?;
-    wait_for(&account, "first publication materialization", |account| {
-        let state = account.client.state(account.id)?.json()?;
-        Ok(state["object_states"]["Claimed"]["objects"].as_u64() == Some(0))
-    })?;
     // With the switch off, a drain sends no product facts and no
     // `meteredSinceByResource` map, and the account reports no product start
     // (`metered_since` is null), i.e. no product state was created.
@@ -10448,7 +7009,7 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
     }
     // Keep the activation account at the real clock; the off-gate probe above
     // used a synthetic future drain solely to observe its emitted batches.
-    let mut account = V2Account::create(&harness, 0x0d, 1_000_000)?;
+    let mut account = Account::create(&harness, 0x0d, 1_000_000)?;
     let chunk = gen_object(account.id, 0x0d, 1);
     let first = account.publish_roster_generation(
         1,
@@ -10552,7 +7113,7 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
 
         // A new account has no counts from its open reservation; only committed
         // uploads count. The second generation reuses the chunk, adding one manifest.
-        let mut uploads = V2Account::create(&harness, 0x05, 1_000_000)?;
+        let mut uploads = Account::create(&harness, 0x05, 1_000_000)?;
         let chunk = gen_object(uploads.id, 0x05, 1);
         let first = uploads.publish_roster_generation(
             1,
@@ -10567,33 +7128,28 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
             &[([0x05; 16], PublicationDisposition::Captured, vec![&chunk])],
         )?;
         let uploaded = first.wire.len() as u64 + second.wire.len() as u64 + chunk.wire.len() as u64;
+        assert_equal(
+            test_usage(&uploads, serde_json::json!({"op":"counts"}))?["r2_class_a_ops"].as_u64(),
+            Some(5),
+            "three new uploads and two mirrors, not reused objects or repeated claims",
+        )?;
         wait_for(&uploads, "uploaded-byte materialization", |account| {
             Ok(
                 usage_state(account)?["product"]["uploaded_bytes"]["quantity"].as_str()
                     == Some(uploaded.to_string().as_str()),
             )
         })?;
-        // A client retry of the second generation's head commit, after it has
-        // already committed and materialized, is refused. The uploaded_bytes
-        // check after the expired upload below confirms the manifest was not
-        // counted a second time.
-        let retry = uploads.publish(&PublishRequest::HeadCasCommit {
-            pub_id: {
-                let mut id = [0x06; 16];
-                id[1] = 0xbb;
-                id
-            },
-            device: uploads.pseudonym,
+        // A committed publication replays without charging its uploads twice.
+        let mut pub_id = [0x06; 16];
+        pub_id[1] = 0xbb;
+        let retry = uploads.publish_v3(engram_core::cloud::v3::publish_wire::Request::Commit {
+            pub_id: engram_core::cloud::v3::session::Hex(pub_id),
+            device: engram_core::cloud::v3::session::Hex(uploads.pseudonym),
             rank: 2,
-            manifest_id: second.id,
-            head_hash: [0x46; 32],
+            manifest_id: engram_core::cloud::v3::session::Hex(second.id),
+            head_hash: engram_core::cloud::v3::session::Hex([0x46; 32]),
         })?;
-        assert_refusal(
-            &retry,
-            409,
-            "head_cas_not_begun",
-            "settled materialization retry",
-        )?;
+        assert_response(&retry, 200, "committed publication retry")?;
         let expired_wire = object_wire(uploads.id, [0x07; 16], 0x07, ObjectType::Chunk);
         let expired_claim = claim_for([0x07; 16], ObjectType::Chunk, &expired_wire);
         let receipt =
@@ -10607,12 +7163,8 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
             200,
             "uncommitted expired upload PUT",
         )?;
-        wait_for(&uploads, "uncommitted upload expiration", |account| {
-            Ok(
-                account.client.state(account.id)?.json()?["object_states"]["Claimed"]["objects"]
-                    .as_u64()
-                    == Some(0),
-            )
+        wait_for(&uploads, "uncommitted upload receipt expiry", |_| {
+            Ok(now_ms() > receipt.expires_at)
         })?;
         assert_equal(
             usage_state(&uploads)?["product"]["uploaded_bytes"]["quantity"].as_str(),
@@ -10620,37 +7172,13 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
             "expired upload does not count",
         )?;
 
-        // A session's uploaded tail becomes Live when the session roots are
-        // attested, which runs the same settlement the session outbox runs.
-        // Attesting twice must count the tail's bytes in uploaded_bytes once.
-        let session = [0x08; 16];
-        let tail = [0x08; 16];
-        let wire = object_wire(uploads.id, tail, 0x08, ObjectType::Slab);
-        let claim = claim_for(tail, ObjectType::Slab, &wire);
-        let claimed=uploads.client.post_v2(uploads.id,"session",&session_claim_request(serde_json::json!({"operation":"session_claim_batch","claim":{
-            "object_id":tail,"object_type":claim.object_type,"state":"Claimed","wire_len":claim.wire_len,"wire_b3":claim.wire_b3,"upload_seq":1,"refcount":0,"unreferenced_since":null,"claim_expiry":now_ms()+600_000,"session_provenance":{"session_ref":session,"claim_seq":1,"first_seq":1,"last_seq":1,"account_generation":1,"key_epoch":0}
-        }})),V2Credential::WorkerToken)?;
-        assert_response(&claimed, 200, "product session claim")?;
-        let receipt: ClaimReceipt =
-            serde_json::from_value(claimed.json()?["claim_receipt"].clone())
-                .map_err(|e| e.to_string())?;
-        assert_response(
-            &uploads.client.put_object_with_domain(
-                &hex(&tail),
-                &wire,
-                Some((&receipt, &[claim])),
-                Some("session"),
-            )?,
-            200,
-            "product tail PUT",
-        )?;
-        for _ in 0..2 {
-            assert_response(&uploads.client.post_v2(uploads.id,"session",&serde_json::json!({"operation":"session_roots_attest", "token_seq":0,"session_ref":session,"device":uploads.pseudonym,"roots":[tail]}),V2Credential::WorkerToken)?,200,"tail settlement retry")?;
-        }
+        // The session compare-and-swap settles its token and tail together.
+        // A retry refused as a stale head must not count either upload again.
+        let session_bytes = uploads.settle_session_tail(0x08)?;
         assert_equal(
             usage_state(&uploads)?["product"]["uploaded_bytes"]["quantity"].as_str(),
-            Some((uploaded + wire.len() as u64).to_string().as_str()),
-            "session tail counts once",
+            Some((uploaded + session_bytes as u64).to_string().as_str()),
+            "session token and tail count once",
         )?;
 
         // restore_ops counts only newly created pins: setting the same pin
@@ -10663,7 +7191,7 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
         let pin = [0x09; 16];
         let expired_pin = [0x0a; 16];
         let foreign_pin = [0x0b; 16];
-        let set = |account: &V2Account, id: [u8; 16], deadline: u64| {
+        let set = |account: &Account, id: [u8; 16], deadline: u64| {
             account.client.post_v2(account.id,"restore",&serde_json::json!({"operation":"pin_set","pin_id":id,"device":account.pseudonym,"rank":1,"expires_at":deadline}),V2Credential::WorkerToken)
         };
         assert_response(
@@ -10736,7 +7264,7 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
 
         // Closed registry refusal must not partially record an otherwise valid
         // cost fact or either type of start, and the drain retains every fact.
-        let retained = V2Account::create(&harness, 0x0c, 1_000_000)?;
+        let retained = Account::create(&harness, 0x0c, 1_000_000)?;
         stub(
             &retained,
             "rules",
@@ -10785,7 +7313,7 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
     outcome.and(cleanup)
 }
 
-fn product_stub_coverage_contract(account: &V2Account) -> Result<(), String> {
+fn product_stub_coverage_contract(account: &Account) -> Result<(), String> {
     // Send explicit batches through the binding, independently of DO coverage.
     stub(account, "reset", serde_json::json!({}))?;
     let service = metering::iso_timestamp((now_ms() - 120_000) as i64);
@@ -10847,7 +7375,7 @@ fn stale_purge_followup_cannot_fence_reenrolled_account(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let mut old = V2Account::create(&harness, 0x4a, 1_000_000)?;
+    let mut old = Account::create(&harness, 0x4a, 1_000_000)?;
     let expiry = purge_with_followup(&mut old)?;
     purge_pause(&old, "followup_capture", Some(true))?;
     let stale_client = harness.client_for_account(old.id)?;
@@ -10867,7 +7395,7 @@ fn stale_purge_followup_cannot_fence_reenrolled_account(
             purge_pause(account, "followup_capture", None)
         })?;
         finish_followup(&old, expiry)?;
-        let new = V2Account::create(&harness, 0x4a, 1_000_000)?;
+        let new = Account::create(&harness, 0x4a, 1_000_000)?;
         let locator = [0xae; 32];
         let mut wire = vec![0xaf; 96];
         wire[..4].copy_from_slice(b"ENGW");
@@ -12073,7 +8601,7 @@ fn stream_pages_are_byte_bounded_and_resume_without_gaps(
     Ok(())
 }
 
-fn stream_tables(account: &V2Account) -> Result<serde_json::Value, String> {
+fn stream_tables(account: &Account) -> Result<serde_json::Value, String> {
     let reply = account.client.post_v2(
         account.id,
         "test-stream-row",
@@ -12204,7 +8732,7 @@ fn account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let mut account = V2Account::create(&harness, 0xe7, 0)?;
+    let mut account = Account::create(&harness, 0xe7, 0)?;
     let chunk = gen_object(account.id, 0xe7, 1);
     let manifest = account.publish_roster_generation(
         1,
@@ -12212,13 +8740,21 @@ fn account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered(
         0xe7,
         &[([0xe7; 16], PublicationDisposition::Captured, vec![&chunk])],
     )?;
-    wait_for(&account, "account state publication", |account| {
-        Ok(
-            account.client.state(account.id)?.json()?["object_states"]["Claimed"]["objects"]
-                .as_u64()
-                == Some(0),
-        )
-    })?;
+    let published = account.client.state(account.id)?.json()?;
+    assert_equal(
+        published["v3"]["registers"]["live_objects"].as_str(),
+        Some("2"),
+        "v3 snapshot fixture holds two uploaded objects",
+    )?;
+    assert_equal(
+        published["v3"]["registers"]["live_bytes"].as_str(),
+        Some(
+            (manifest.wire.len() + chunk.wire.len())
+                .to_string()
+                .as_str(),
+        ),
+        "v3 fixture reports the bytes it actually uploaded",
+    )?;
     let hour = hour_of(now_ms());
     quiet_drain(&account, hour + HOUR_MS + 1)?;
     assert_equal(
@@ -12229,9 +8765,9 @@ fn account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered(
     let flag = harness.persist_dir().join("account-state-enabled");
     let published_at = harness.with_worker_stopped(|persist| {
         let (db, _) = real_worker::open_account_do(persist, account.id)?;
-        let tables: u64 = db.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('v2_account_state','v2_generations_published_at')", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+        let tables: u64 = db.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('v2_account_state','v3_generations_published_at')", [], |row| row.get(0)).map_err(|e| e.to_string())?;
         assert_equal(tables, 0, "switch off computes no snapshot metadata or index")?;
-        let at: u64 = db.query_row("SELECT published_at FROM v2_generations WHERE device=? AND rank=1", [account.pseudonym.to_vec()], |row| row.get(0)).map_err(|e| e.to_string())?;
+        let at: u64 = db.query_row("SELECT published_at FROM v3_generations WHERE device=? AND rank=1", [account.pseudonym.to_vec()], |row| row.get(0)).map_err(|e| e.to_string())?;
         std::fs::write(&flag, b"1").map_err(|e| e.to_string())?;
         Ok(at)
     })?;
@@ -12378,4 +8914,169 @@ fn account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered(
     let reset =
         harness.with_worker_stopped(|_| std::fs::remove_file(&flag).map_err(|e| e.to_string()));
     result.and(reset)
+}
+
+fn t_i1_no_v2_routes_are_served(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = Account::create(&harness, 0xf9, 1_000_000)?;
+    assert_response(
+        &account
+            .client
+            .get_v2(account.id, "generations", V2Credential::WorkerToken)?,
+        200,
+        "v3 generation route",
+    )?;
+    for operation in [
+        "lease_acquire",
+        "lease_read",
+        "lease_renew",
+        "lease_release",
+        "token_head_cas",
+        "outbox_read",
+        "outbox_ack",
+        "session_settle",
+        "session_roots_attest",
+        "session_claim_batch",
+        "session_claim_watermark",
+        "container_import",
+        "move_fence",
+    ] {
+        let response = account.client.post_v2(account.id,"session",&serde_json::json!({"operation":operation,"session_ref":([0x22;16]),"acquire_id":([0x23;16]),"holder":account.pseudonym,"expires_at":now_ms()+60_000,"force":false}),V2Credential::WorkerToken)?;
+        assert_response(
+            &response,
+            404,
+            &format!("retired session operation {operation}"),
+        )?;
+    }
+    for operation in [
+        "reserve",
+        "claim_batch",
+        "head_cas_begin",
+        "head_cas_page",
+        "head_cas_commit",
+        "journal_append",
+    ] {
+        let response = account.client.post_v2(
+            account.id,
+            "publish",
+            &serde_json::json!({"control_head":account.control_head,"request":{"op":operation}}),
+            V2Credential::WorkerToken,
+        )?;
+        assert_response(
+            &response,
+            404,
+            &format!("retired publish operation {operation}"),
+        )?;
+    }
+    for endpoint in [
+        "reclamation",
+        "session-settle",
+        "session-meter",
+        "session/roots",
+        "session/outbox",
+        "session/settle",
+    ] {
+        assert_response(
+            &account.client.post_v2(
+                account.id,
+                endpoint,
+                &serde_json::json!({}),
+                V2Credential::WorkerToken,
+            )?,
+            404,
+            endpoint,
+        )?;
+    }
+    let wire = object_wire(account.id, [0xfa; 16], 0xfa, ObjectType::Chunk);
+    assert_response(
+        &account.client.put_object(&hex(&[0xfa; 16]), &wire, None)?,
+        403,
+        "object upload without v3 receipt",
+    )?;
+    Ok(())
+}
+
+fn populate_history(account: &mut Account, total: usize) -> Result<(), String> {
+    let mut expected = None;
+    for (index, count) in (0..total)
+        .step_by(128)
+        .map(|start| (total - start).min(128))
+        .enumerate()
+    {
+        let entries = (0..count)
+            .map(|n| {
+                let mut entry = [0; 16];
+                entry[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                (
+                    entry,
+                    PublicationDisposition::Skipped("history fixture".into()),
+                    vec![],
+                )
+            })
+            .collect::<Vec<_>>();
+        expected = Some(
+            account
+                .publish_roster_generation(index as u64 + 1, expected, index as u8 + 1, &entries)?
+                .id,
+        );
+    }
+    Ok(())
+}
+
+fn account_state_skips_unready_and_inconsistent_v3_counters(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut id = [0xfd; 16];
+    id[15] = 0x42;
+    let account = Account::create_with_id(
+        &harness,
+        0xfd,
+        1000,
+        SigningKey::from_bytes(&[0xa3; 32])
+            .verifying_key()
+            .to_bytes(),
+        id,
+    )?;
+    let flag = harness.persist_dir().join("account-state-enabled");
+    harness.with_worker_stopped(|_| std::fs::write(&flag, b"1").map_err(|e| e.to_string()))?;
+    let result = (|| {
+        for (index, sql) in [
+            "UPDATE v2_registers SET v3_ready=0 WHERE id=1",
+            "UPDATE v2_registers SET v3_ready=1,deleting_bytes=1 WHERE id=1",
+            "UPDATE v2_registers SET deleting_bytes=0,deleting_objects=1 WHERE id=1",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            harness.with_worker_stopped(|persist| {
+                let (db, _) = real_worker::open_account_do(persist, account.id)?;
+                db.execute(sql, []).map_err(|e| e.to_string())?;
+                Ok(())
+            })?;
+            quiet_drain(
+                &account,
+                hour_of(now_ms()) + (index as u64 + 1) * HOUR_MS + 1,
+            )?;
+            assert_equal(
+                stub(&account, "received", serde_json::json!({}))?["accountStates"].clone(),
+                serde_json::json!([]),
+                "unsafe snapshot must not look empty",
+            )?;
+            let logs = harness.logs();
+            if !logs.contains("account_state_snapshot_error")
+                || !logs.contains(if index == 0 {
+                    "backup_wipe_required"
+                } else {
+                    "set_corrupt"
+                })
+            {
+                return Err(format!("missing snapshot skip reason after {sql}: {logs}"));
+            }
+        }
+        Ok(())
+    })();
+    let cleanup =
+        harness.with_worker_stopped(|_| std::fs::remove_file(&flag).map_err(|e| e.to_string()));
+    result.and(cleanup)
 }

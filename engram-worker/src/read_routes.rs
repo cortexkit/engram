@@ -1,21 +1,10 @@
 use super::*;
-use rows_sql::{AccountRows, EntryState, GenerationState, RowsError};
+use rows_sql::{AccountRows, RowsError};
 
-/// Reads are paged independently so a generation with many entries cannot
-/// multiply the size of a generation-list response.
+/// Control-chain reads are paged so account history cannot grow one response
+/// without bound.
 enum ReadRequest {
-    Chain {
-        from: u64,
-        cursor: Option<String>,
-    },
-    Generations {
-        after: Option<String>,
-    },
-    Entries {
-        device: [u8; 16],
-        rank: u64,
-        after: Option<String>,
-    },
+    Chain { from: u64, cursor: Option<String> },
 }
 
 pub fn dispatch<B: rows_sql::SqlBackend + 'static>(
@@ -91,35 +80,7 @@ fn serve<B: rows_sql::SqlBackend + 'static>(
             cursor: params.remove("cursor"),
         }
     } else {
-        if params
-            .keys()
-            .any(|key| !matches!(key.as_str(), "device" | "rank" | "after"))
-        {
-            return Response::error("invalid_generations_query", 400);
-        }
-        match (params.remove("device"), params.remove("rank")) {
-            (None, None) => ReadRequest::Generations {
-                after: params.remove("after"),
-            },
-            (Some(device), Some(rank)) => {
-                let Some(device) = hex_to_array::<16>(&device) else {
-                    return Response::error("invalid_device", 400);
-                };
-                let rank = match rank.parse::<u64>() {
-                    Ok(rank) => rank,
-                    _ => return Response::error("invalid_rank", 400),
-                };
-                if let Err(code) = crate::bounded_sql_integer(rank) {
-                    return crate::typed_error(400, code);
-                }
-                ReadRequest::Entries {
-                    device,
-                    rank,
-                    after: params.remove("after"),
-                }
-            }
-            _ => return Response::error("device_and_rank_required", 400),
-        }
+        return Response::error("not found", 404);
     };
     match request {
         ReadRequest::Chain { from, cursor } => {
@@ -142,64 +103,6 @@ fn serve<B: rows_sql::SqlBackend + 'static>(
                     .set("x-engram-next-cursor", &cursor)?;
             }
             Ok(response)
-        }
-        ReadRequest::Generations { after } => {
-            let page = match rows.generations_page(after) {
-                Ok(page) => page,
-                Err(error) => return row_error(error),
-            };
-            let values: Vec<_> = page
-                .rows
-                .into_iter()
-                .map(|row| {
-                    serde_json::json!({
-                        "device": hex(&row.device), "rank": row.rank,
-                        "manifest_id": hex(&row.manifest_id),
-                        "commit_hash": hex(&row.commit_hash),
-                        "state": match row.state {
-                            GenerationState::Staged => "staged",
-                            GenerationState::Retained => "retained",
-                            GenerationState::Deleting(_) => "deleting",
-                        },
-                        "captured_at": row.published_at,
-                    })
-                })
-                .collect();
-            Response::from_json(&serde_json::json!({"rows": values, "next": page.next}))
-        }
-        ReadRequest::Entries {
-            device,
-            rank,
-            after,
-        } => {
-            match rows.generation(&device, rank) {
-                Ok(Some(row)) if row.state != GenerationState::Staged => {}
-                Ok(_) => return Response::error("generation_not_found", 404),
-                Err(error) => return row_error(error),
-            }
-            let page = match rows.generation_entries(&device, rank, after) {
-                Ok(page) => page,
-                Err(error) => return row_error(error),
-            };
-            let values: Vec<_> = page
-                .rows
-                .into_iter()
-                .map(|row| {
-                    serde_json::json!({
-                        "entry_pseudonym": hex(&row.entry_pseudonym),
-                        "disposition": row.disposition,
-                        "state": match row.entry_state {
-                            EntryState::Retained => "retained",
-                            EntryState::Quarantined(_) => "quarantined",
-                            EntryState::Retiring(_) => "retiring",
-                            EntryState::Rescuing(_) => "rescuing",
-                            EntryState::Retired => "retired",
-                            EntryState::Lost => "lost",
-                        },
-                    })
-                })
-                .collect();
-            Response::from_json(&serde_json::json!({"rows": values, "next": page.next}))
         }
     }
 }

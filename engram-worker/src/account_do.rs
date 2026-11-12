@@ -1,4 +1,4 @@
-//! Row-backed ACCOUNT Durable Object for the Cloud Plane v2 route surface.
+//! Account Durable Object for cloud publication, sessions and preserved account services.
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,8 +11,6 @@ mod purge_lifecycle;
 pub(crate) mod routes_v2;
 #[path = "rows_sql.rs"]
 pub mod rows_sql;
-#[path = "session_forward_locks.rs"]
-mod session_forward_locks;
 
 use rows_sql::AccountRows;
 
@@ -152,33 +150,19 @@ pub struct EngramAccountDo {
     /// the real-Worker suite can show a GET survives a failed meter post.
     test_refuse_meter: Cell<bool>,
     test_meter_refusals: Cell<u64>,
-    test_session_do_requests: Cell<u64>,
     test_meter_delay_ms: Cell<u64>,
     test_wrapper_commit_pause: TestPause,
     test_wrapper_put_pause: TestPause,
     test_followup_delete_pause: TestPause,
     test_followup_capture_pause: TestPause,
-    test_session_hold_prepare_pause: TestPause,
-    test_session_hold_promote_pause: TestPause,
-    /// Holds a forward to an armed session after it has passed the purge
-    /// gate and been admitted, before it reaches the session object.
-    test_session_forward_pause: SessionPause,
-    /// Holds a forward to an armed session after the request was admitted,
-    /// before it asks the purge gate.
-    test_session_admitted_pause: SessionPause,
-    test_session_attest_head_pause: TestPause,
-    test_purge_sessions_pause: TestPause,
     test_followup_drain_pause: TestPause,
     test_request_dispatch_pause: TestPause,
     test_wrapper_rollback_failure: Cell<bool>,
     test_wrapper_rollback_failures: Cell<u64>,
     alarm_tasks_ready: Cell<bool>,
-    reclamation_deadlines_ready: Cell<bool>,
     purge_cache_epoch: Cell<u64>,
     purge_state_cache: RefCell<Option<(Option<purge_lifecycle::Followup>, bool)>>,
     pub(super) wrapper_writer: futures_util::lock::Mutex<()>,
-    pub(super) session_forward_locks: session_forward_locks::SessionForwardLocks,
-    pub(super) session_purge_gate: session_forward_locks::SessionPurgeGate,
     pub(super) purge_finish_writer: futures_util::lock::Mutex<()>,
     pub(super) sync_window: Cell<(u64, u32, u32)>,
     verified_fold: std::rc::Rc<routes_v2::VerifiedFoldCache>,
@@ -190,24 +174,6 @@ pub struct EngramAccountDo {
 struct TestPause {
     armed: Cell<bool>,
     entered: Cell<bool>,
-}
-
-/// Where in `forward_session` a test can hold a forward.
-#[derive(Clone, Copy)]
-pub(super) enum SessionPauseStage {
-    /// Before the forward asks the purge gate.
-    Admitted,
-    /// After the forward passed the gate and its admission transaction.
-    Forward,
-}
-
-/// A test pause for forwards to some sessions: the sessions it holds, and
-/// how many forwards to them have reached it since it was armed.
-#[derive(Default)]
-struct SessionPause {
-    pause: TestPause,
-    sessions: RefCell<Vec<[u8; 16]>>,
-    entrants: Cell<u64>,
 }
 
 impl TestPause {
@@ -229,44 +195,6 @@ impl TestPause {
 }
 
 impl EngramAccountDo {
-    pub(super) async fn session_hold_test_pause(&self, promote: bool) -> Result<()> {
-        if crate::test_hooks_enabled(&self.env) {
-            if promote {
-                self.test_session_hold_promote_pause.wait().await?;
-            } else {
-                self.test_session_hold_prepare_pause.wait().await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Test-only: hold a forward to an armed session at `stage`, counting
-    /// each one.
-    ///
-    /// Without the test controls (`crate::test_hooks_enabled`) this returns
-    /// `Ok` at once, before reading any state: a deploy build lacks the
-    /// `test-hooks` feature, and production config (`wrangler.toml` `[vars]`,
-    /// and the secrets) never sets `TEST_ROW_COUNTERS`. The pause can only be
-    /// armed through `/test-usage`, which is refused under the same gate, so
-    /// even with it open an unarmed pause returns `Ok` without waiting.
-    pub(super) async fn session_forward_test_pause(
-        &self,
-        stage: SessionPauseStage,
-        session_ref: [u8; 16],
-    ) -> Result<()> {
-        if !crate::test_hooks_enabled(&self.env) {
-            return Ok(());
-        }
-        let pause = match stage {
-            SessionPauseStage::Admitted => &self.test_session_admitted_pause,
-            SessionPauseStage::Forward => &self.test_session_forward_pause,
-        };
-        if pause.sessions.borrow().contains(&session_ref) {
-            pause.entrants.set(pause.entrants.get() + 1);
-            pause.pause.wait().await?;
-        }
-        Ok(())
-    }
     /// Stage the operator's `metered_since` override (and fold re-seat, if
     /// opted into) for this account. Does nothing when the vars are unset.
     /// A malformed value is logged and not staged, never guessed at.
@@ -399,17 +327,12 @@ impl EngramAccountDo {
     fn prepare_alarm_tasks<B: rows_sql::SqlBackend>(
         &self,
         rows: &rows_sql::SqlRows<B>,
-        now: u64,
+        _now: u64,
     ) -> rows_sql::R<()> {
         if self.alarm_tasks_ready.get() {
             return Ok(());
         }
         rows.prepare_publish_schema()?;
-        rows.atomic(|| {
-            rows.backfill_reservation_alarm()?;
-            rows.refresh_unfinished_index_alarm()?;
-            rows_sql::reclamation_tasks::backfill_reclamation_tasks(rows, now)
-        })?;
         self.alarm_tasks_ready.set(true);
         Ok(())
     }
@@ -443,29 +366,19 @@ impl DurableObject for EngramAccountDo {
             test_retained_rows: RefCell::new(Vec::new()),
             test_refuse_meter: Cell::new(false),
             test_meter_refusals: Cell::new(0),
-            test_session_do_requests: Cell::new(0),
             test_meter_delay_ms: Cell::new(0),
             test_wrapper_commit_pause: TestPause::default(),
             test_wrapper_put_pause: TestPause::default(),
             test_followup_delete_pause: TestPause::default(),
             test_followup_capture_pause: TestPause::default(),
-            test_session_hold_prepare_pause: TestPause::default(),
-            test_session_hold_promote_pause: TestPause::default(),
-            test_session_forward_pause: SessionPause::default(),
-            test_session_admitted_pause: SessionPause::default(),
-            test_session_attest_head_pause: TestPause::default(),
-            test_purge_sessions_pause: TestPause::default(),
             test_followup_drain_pause: TestPause::default(),
             test_request_dispatch_pause: TestPause::default(),
             test_wrapper_rollback_failure: Cell::new(false),
             test_wrapper_rollback_failures: Cell::new(0),
             alarm_tasks_ready: Cell::new(false),
-            reclamation_deadlines_ready: Cell::new(false),
             purge_cache_epoch: Cell::new(0),
             purge_state_cache: RefCell::new(None),
             wrapper_writer: futures_util::lock::Mutex::new(()),
-            session_forward_locks: Default::default(),
-            session_purge_gate: Default::default(),
             purge_finish_writer: futures_util::lock::Mutex::new(()),
             sync_window: Cell::new((0, 0, 0)),
             verified_fold: std::rc::Rc::new(routes_v2::VerifiedFoldCache::default()),
@@ -600,10 +513,7 @@ impl EngramAccountDo {
                 })
                 .await;
             let result = outcome.borrow_mut().take();
-            rows_sql::reclamation_tasks::transaction_outcome(
-                transaction.map_err(|error| error.to_string()),
-                result,
-            )
+            rows_sql::transaction_outcome(transaction.map_err(|error| error.to_string()), result)
         };
         #[cfg(not(target_arch = "wasm32"))]
         let result = rows.atomic(work);
@@ -679,8 +589,6 @@ impl EngramAccountDo {
                 || req.path().ends_with("/lifecycle")
                 || req.path().ends_with("/publish")
                 || req.path().ends_with("/session")
-                || req.path().ends_with("/session-settle")
-                || req.path().ends_with("/reclamation")
                 || req.path().ends_with("/restore")
                 || req.path().contains("/session-index/"));
         if ownership_request {
@@ -711,7 +619,7 @@ impl EngramAccountDo {
             if crate::is_agent_sync_path(&req.path()) {
                 return crate::agent_sync_unavailable();
             }
-            return if req.path().ends_with("/meter") || req.path().ends_with("/session-meter") {
+            return if req.path().ends_with("/meter") {
                 Response::ok("purging")
             } else {
                 Response::error("account purge awaits usage acknowledgement", 409)
@@ -768,7 +676,7 @@ impl EngramAccountDo {
                 .await
                 .unwrap_or_else(|| Response::error("not found", 404));
         }
-        if (req.path().ends_with("/meter") || req.path().ends_with("/session-meter"))
+        if (req.path().ends_with("/meter"))
             && followup.is_some()
             && rows
                 .registers()
@@ -838,9 +746,6 @@ impl EngramAccountDo {
             }
             if path.ends_with("/test-stream-row") {
                 test_response = Some(test_stream_row_route(&mut req, &rows).await);
-            }
-            if path.ends_with("/test-session-state") {
-                test_response = Some(test_session_state_route(&mut req, &rows).await);
             }
             let query = req
                 .url()
@@ -914,7 +819,6 @@ impl EngramAccountDo {
             }
         }
         let response = self.attach_purge_cleanup_deadline(response?).await?;
-        let response = attach_publish_timing(response, &counters, request_now)?;
         self.attach_test_counters(response, &counters)
     }
 
@@ -939,54 +843,12 @@ impl EngramAccountDo {
         }
         let body = req.json::<serde_json::Value>().await?;
         match body["op"].as_str() {
-            Some("session_forward_pause") => {
-                // `stage` is "admitted" (before the purge gate) or, by
-                // default, "forward" (after it). `session` arms one session,
-                // `sessions` several.
-                let pause = match body["stage"].as_str() {
-                    Some("admitted") => &self.test_session_admitted_pause,
-                    _ => &self.test_session_forward_pause,
-                };
-                if let Some(armed) = body["armed"].as_bool() {
-                    if armed {
-                        let sessions: Vec<[u8; 16]> = if body["sessions"].is_array() {
-                            serde_json::from_value(body["sessions"].clone())?
-                        } else {
-                            vec![serde_json::from_value(body["session"].clone())?]
-                        };
-                        *pause.sessions.borrow_mut() = sessions;
-                        pause.entrants.set(0);
-                        pause.pause.entered.set(false);
-                    } else {
-                        pause.sessions.borrow_mut().clear();
-                    }
-                    pause.pause.armed.set(armed);
-                }
-                Response::from_json(&serde_json::json!({
-                    "entrants": pause.entrants.get(),
-                    "armed": pause.pause.armed.get(),
-                }))
-            }
-            Some("session_forward_state") => {
-                // What the purge gate and the per-session forward locks hold
-                // right now, so a test can tell where requests are waiting.
-                let (in_flight, purge_holds_gate) = self.session_purge_gate.state();
-                Response::from_json(&serde_json::json!({
-                    "in_flight": in_flight,
-                    "purge_holds_gate": purge_holds_gate,
-                    "locked_sessions": self.session_forward_locks.tracked(),
-                }))
-            }
             Some("purge_pause") => {
                 let pause = match body["stage"].as_str() {
                     Some("wrapper_commit") => &self.test_wrapper_commit_pause,
                     Some("wrapper_put") => &self.test_wrapper_put_pause,
                     Some("followup_delete") => &self.test_followup_delete_pause,
                     Some("followup_capture") => &self.test_followup_capture_pause,
-                    Some("session_hold_prepare") => &self.test_session_hold_prepare_pause,
-                    Some("session_hold_promote") => &self.test_session_hold_promote_pause,
-                    Some("session_attest_head") => &self.test_session_attest_head_pause,
-                    Some("purge_sessions") => &self.test_purge_sessions_pause,
                     Some("followup_drain") => &self.test_followup_drain_pause,
                     Some("request_dispatch") => &self.test_request_dispatch_pause,
                     _ => return Response::error("unknown purge pause", 400),
@@ -1030,110 +892,16 @@ impl EngramAccountDo {
                 .map_err(|e| Error::RustError(e.to_string()))?;
                 Response::from_json(&serde_json::json!({"seeded":true}))
             }
-            Some("seed_purge_session") => {
-                let session: [u8; 16] = serde_json::from_value(body["session"].clone())?;
-                if body["read"].as_bool() != Some(true) {
-                    rows.record_session_object(&session)
-                        .map_err(|e| Error::RustError(e.to_string()))?;
-                }
-                let account = req.path().split('/').nth(2).unwrap_or_default().to_owned();
-                let stub = self
-                    .env
-                    .durable_object("ENGRAM_SESSION")?
-                    .id_from_name(&format!("{account}:{}", hex(&session)))?
-                    .get_stub()?;
-                let headers = Headers::new();
-                headers.set("content-type", "application/json")?;
-                let request = if body["read"].as_bool() == Some(true) {
-                    crate::session_sql_state::SessionRequest::LeaseRead { device: None }
-                } else {
-                    crate::session_sql_state::SessionRequest::LeaseAcquire {
-                        acquire_id: session,
-                        holder: session,
-                        expires_at: Date::now().as_millis() + 60_000,
-                        force: false,
-                    }
-                };
-                let mut response = stub
-                    .fetch_with_request(Request::new_with_init(
-                        &format!("https://do/session/{account}/{}/rows-op", hex(&session)),
-                        &RequestInit {
-                            method: Method::Post,
-                            headers,
-                            body: Some(serde_json::to_string(&request)?.into()),
-                            ..Default::default()
-                        },
-                    )?)
-                    .await?;
-                let status = response.status_code();
-                Response::from_bytes(response.bytes().await?)
-                    .map(|response| response.with_status(status))
-            }
-            Some("session_hold_fence") => {
-                if body["enabled"].as_bool() == Some(true) {
-                    let account = req.path().split('/').nth(2).unwrap_or_default().to_owned();
-                    crate::do_rows::storage(&self.state)
-                        .put(
-                            "purge_followup",
-                            purge_lifecycle::Followup {
-                                account,
-                                deadline: Date::now().as_millis() + 600_000,
-                                cursor: None,
-                                ready: true,
-                                wipe: None,
-                                candidates: Vec::new(),
-                                wrappers_only: false,
-                            },
-                        )
-                        .await?;
-                } else {
-                    crate::do_rows::storage(&self.state)
-                        .delete("purge_followup")
-                        .await?;
-                }
-                self.purge_cache_epoch
-                    .set(self.purge_cache_epoch.get().saturating_add(1));
-                self.purge_state_cache.borrow_mut().take();
-                Response::from_json(&serde_json::json!({"fenced":body["enabled"]}))
-            }
             Some("counts") => {
                 // Runtime tests wait for asynchronous edge meters before
                 // advancing the drain clock, rather than guessing a delay.
                 let counts = rows.counting().query_typed::<serde_json::Value>(
-                    "SELECT COALESCE(SUM(r2_class_b_ops),0) AS r2_class_b_ops,COALESCE(SUM(egress_bytes),0) AS egress_bytes,COALESCE(SUM(do_requests),0) AS do_requests,COALESCE(SUM(do_sql_rows_read),0) AS do_sql_rows_read,COALESCE(SUM(do_sql_rows_written),0) AS do_sql_rows_written FROM v2_usage_open",
+                    "SELECT COALESCE(SUM(r2_class_a_ops),0) AS r2_class_a_ops,COALESCE(SUM(r2_class_b_ops),0) AS r2_class_b_ops,COALESCE(SUM(egress_bytes),0) AS egress_bytes,COALESCE(SUM(do_requests),0) AS do_requests,COALESCE(SUM(do_sql_rows_read),0) AS do_sql_rows_read,COALESCE(SUM(do_sql_rows_written),0) AS do_sql_rows_written FROM v2_usage_open",
                     &[],
                 ).map_err(Error::RustError)?;
                 let mut counts = (*counts[0]).clone();
                 counts["meter_refusals"] = self.test_meter_refusals.get().into();
-                counts["session_do_requests"] = self.test_session_do_requests.get().into();
                 Response::from_json(&counts)
-            }
-            Some("session_foreign_fixture") => {
-                // Model a writer contract violation without teaching the normal
-                // writer to produce a union containing another owner's object.
-                rows.counting().exec_direct("UPDATE v2_objects SET session_provenance=NULL WHERE state=0 AND session_provenance IS NOT NULL", &[]).map_err(Error::RustError)?;
-                Response::from_json(&serde_json::json!({"rewritten":true}))
-            }
-            Some("session_expire_and_delete") => {
-                // Advance only this reclamation invocation; the concurrent
-                // attestation keeps its own clock and must observe row deletion.
-                let now = rows.request_time().saturating_add(24 * 60 * 60 * 1000);
-                let mut page = rows.fork().with_request_time(now);
-                page.record_account_identity(req.path().split('/').nth(2).unwrap_or_default())
-                    .map_err(|e| Error::RustError(e.to_string()))?;
-                let effects = rows_sql::sweep_expired_session_claims(&page, now)
-                    .map_err(|e| Error::RustError(e.to_string()))?
-                    .unwrap_or_default();
-                page.apply(&effects)
-                    .map_err(|e| Error::RustError(e.to_string()))?;
-                let delete_now =
-                    now.saturating_add(rows_sql::reclamation_tasks::RECLAMATION_GRACE_MS + 1);
-                rows_sql::reclamation_tasks::delete_claim_page(&mut page, delete_now)
-                    .map_err(|e| Error::RustError(e.to_string()))?;
-                self.delete_execute_page(&mut page, delete_now)
-                    .await
-                    .map_err(|e| Error::RustError(e.to_string()))?;
-                Response::from_json(&serde_json::json!({"executed":true}))
             }
             Some("account_alarm") => {
                 self.alarm().await?;
@@ -1149,36 +917,6 @@ impl EngramAccountDo {
                         .await?;
                 }
                 Response::from_json(&serde_json::json!({"seeded":150}))
-            }
-            Some("session_alarm") => {
-                let account = req.path().split('/').nth(2).unwrap_or_default().to_owned();
-                let session = body["session"].as_str().unwrap_or_default();
-                let stub = self
-                    .env
-                    .durable_object("ENGRAM_SESSION")?
-                    .id_from_name(&format!("{account}:{session}"))?
-                    .get_stub()?;
-                let mut response = stub
-                    .fetch_with_request(Request::new(
-                        &format!(
-                            "https://do/session/{account}/{session}/{}",
-                            if body["run"].as_bool() == Some(true) {
-                                "test-alarm-release"
-                            } else {
-                                "test-alarm"
-                            }
-                        ),
-                        if body["arm"].as_bool() == Some(true)
-                            || body["run"].as_bool() == Some(true)
-                        {
-                            Method::Post
-                        } else {
-                            Method::Get
-                        },
-                    )?)
-                    .await?;
-                let status = response.status_code();
-                Ok(Response::from_bytes(response.bytes().await?)?.with_status(status))
             }
             Some("followup") => {
                 let Some(followup) = crate::do_rows::storage(&self.state)
@@ -1225,17 +963,6 @@ impl EngramAccountDo {
             Some("alarm_attempts") => Response::from_json(
                 &serde_json::json!({"attempts": crate::do_rows::storage(&self.state).get::<u64>("test_alarm_attempts").await?.unwrap_or(0),"retry_delay_ms":crate::do_rows::storage(&self.state).get::<u64>("test_alarm_retry_delay").await?}),
             ),
-            Some("publication_failure") => {
-                let sql = if body["on"].as_bool() == Some(true) {
-                    "CREATE TRIGGER test_refuse_expiry BEFORE UPDATE ON v2_reservations BEGIN SELECT RAISE(ABORT, 'injected mid-page expiry failure'); END"
-                } else {
-                    "DROP TRIGGER test_refuse_expiry"
-                };
-                rows.counting()
-                    .exec_direct(sql, &[])
-                    .map_err(Error::RustError)?;
-                Response::from_json(&serde_json::json!({"status":"set"}))
-            }
             Some("drain") => {
                 let now = body["now"]
                     .as_u64()
@@ -1378,30 +1105,6 @@ impl EngramAccountDo {
         Response::from_json(&serde_json::json!({"ids":values}))
     }
 
-    /// Delete only one server-age-bounded page; its remaining obligation is
-    /// committed with the deletions so a restart cannot strand another page.
-    async fn run_abandoned_index_registration_page<B: rows_sql::SqlBackend + 'static>(
-        &self,
-        rows: &rows_sql::SqlRows<B>,
-        now: u64,
-    ) -> Result<Option<String>> {
-        self.in_row_transaction(rows, move |page| {
-            if !page.unfinished_index_alarm_due(now)? {
-                return Ok(None);
-            }
-            crate::do_rows::route("unfinished-indexes");
-            let (effects, next) = rows_sql::sweep_unfinished_indexes(&*page, now, None)?;
-            page.apply(&effects)?;
-            crate::do_rows::page(next.is_none());
-            if effects.is_empty() {
-                page.refresh_unfinished_index_alarm()?;
-            }
-            Ok(Some(format!("unfinished indexes swept: {}", effects.len())))
-        })
-        .await
-        .map_err(|error| Error::RustError(error.to_string()))
-    }
-
     #[cfg(feature = "test-hooks")]
     pub(crate) async fn test_backup_wipe_alarm(&self) -> Result<Response> {
         self.alarm_inner().await
@@ -1529,50 +1232,10 @@ impl EngramAccountDo {
             return Response::ok("terminal purge usage retry");
         }
 
-        // Reconcile the deployed grace before the first alarm selects work,
-        // even if requests already prepared the instance's other alarms.
-        self.prepare_alarm_tasks(&rows, now)
-            .map_err(|error| Error::RustError(error.to_string()))?;
-        if !self.reclamation_deadlines_ready.get() {
-            rows.atomic(|| rows_sql::reclamation_tasks::ensure_reclamation_tasks(&rows, now))
-                .map_err(|error| Error::RustError(error.to_string()))?;
-            self.reclamation_deadlines_ready.set(true);
-        }
-        let due = rows_sql::reclamation_tasks::due_reclamation_task(&rows, now)
-            .map_err(|error| Error::RustError(error.to_string()))?;
-        // §7.4 priority: `retire` runs before the `expiry_sweep` slot (the
-        // publish machinery below), which runs before every other reclamation
-        // kind. One page per alarm; the re-arm sets the next wake.
         let drain_due = rows_sql::usage_rows::drain_due(&rows, now)
             .map_err(|error| Error::RustError(error.to_string()))?;
-        let pin_sweep_due = rows_sql::reclamation_tasks::pin_sweep_due(&rows, now)
-            .map_err(|error| Error::RustError(error.to_string()))?;
-        let mut drained = false;
-        let message = if due == Some(rows_sql::TaskKind::Retirement) {
-            self.run_reclamation_page(&mut rows, rows_sql::TaskKind::Retirement, now)
-                .await?
-        } else if let Some(message) = self
-            .in_row_transaction(&rows, move |page| {
-                Self::publish_page(page, now)
-                    .map_err(|error| rows_sql::RowsError::Storage(error.to_string()))
-            })
-            .await
-            .map_err(|error| Error::RustError(error.to_string()))?
-        {
-            message.to_owned()
-        } else if pin_sweep_due {
-            // Ahead of the claim walk, so a claim that runs next already sees
-            // the lapsed pins gone.
-            crate::do_rows::route("pin-sweep");
-            self.pin_sweep_page(&mut rows, now).await?
-        } else if let Some(kind) = due {
-            self.run_reclamation_page(&mut rows, kind, now).await?
-        } else if let Some(message) = self
-            .run_abandoned_index_registration_page(&rows, now)
-            .await?
-        {
-            message
-        } else if drain_due {
+        let drained;
+        let message = if drain_due {
             // Lowest priority: late facts are legal, so the drain yields to
             // every storage obligation.
             drained = true;
@@ -1702,7 +1365,11 @@ impl EngramAccountDo {
             // retry inside an hour. Missed hours are never backfilled.
             rows.apply(&[rows_sql::Effect::AccountStateAttempt(hour)])?;
             let started = rows_sql::wall_clock_ms();
-            let record = crate::account_state::build(rows, account.clone(), now)?;
+            use engram_core::cloud::v3::store::Store;
+            let counters = crate::v3::store::SqlStore::existing(rows)
+                .registers()
+                .map_err(|e| rows_sql::RowsError::Storage(e.code().into()))?;
+            let record = crate::account_state::build(rows, &counters, account.clone(), now)?;
             if rows_sql::wall_clock_ms().saturating_sub(started)
                 > crate::account_state::READ_BUDGET_MS
             {
@@ -1933,179 +1600,6 @@ impl EngramAccountDo {
         Ok(UsageBatchReply::Rejected { status, body: text })
     }
 
-    /// One page of the publish machinery, which owns the `expiry_sweep` slot
-    /// of the §7.4 order: staged-publication rollback, HeadCas expiry,
-    /// publication materialization, then the reservation sweep.
-    fn publish_page<B: rows_sql::SqlBackend>(
-        rows: &mut rows_sql::SqlRows<B>,
-        now: u64,
-    ) -> Result<Option<&'static str>> {
-        if let Some(task) = rows
-            .task(rows_sql::TaskKind::ExpirySweep)
-            .map_err(|error| Error::RustError(error.to_string()))?
-        {
-            if let Some(cursor) = task.cursor {
-                let (publication, phase) = cursor
-                    .split_once('|')
-                    .ok_or_else(|| Error::RustError("invalid expiry task".into()))?;
-                let pub_id = hex_to_array::<16>(publication)
-                    .ok_or_else(|| Error::RustError("invalid expiry publication".into()))?;
-                crate::do_rows::route("expiry-sweep");
-                let next = rows_sql::expire_staged_publication_page(
-                    rows,
-                    pub_id,
-                    Some(phase.to_owned()),
-                    now,
-                )
-                .map_err(|error| Error::RustError(error.to_string()))?;
-                crate::do_rows::page(next.is_none());
-                return Ok(Some("publication expiry advanced"));
-            }
-        }
-        if let Some(task) = rows
-            .task(rows_sql::TaskKind::HeadCas)
-            .map_err(|error| Error::RustError(error.to_string()))?
-        {
-            if task.deadline <= now {
-                let cursor = task
-                    .cursor
-                    .ok_or_else(|| Error::RustError("head CAS task has no publication".into()))?;
-                let (publication, _) = cursor
-                    .split_once('|')
-                    .ok_or_else(|| Error::RustError("invalid head CAS task".into()))?;
-                let pub_id = hex_to_array::<16>(publication)
-                    .ok_or_else(|| Error::RustError("invalid head CAS publication".into()))?;
-                crate::do_rows::route("head-cas-expiry");
-                let next = rows_sql::expire_staged_publication_page(rows, pub_id, None, now)
-                    .map_err(|error| Error::RustError(error.to_string()))?;
-                crate::do_rows::page(next.is_none());
-                return Ok(Some("publication expiry started"));
-            }
-        }
-        if let Some(task) = rows
-            .task(rows_sql::TaskKind::PublicationMaterialize)
-            .map_err(|error| Error::RustError(error.to_string()))?
-        {
-            if let Some(cursor) = task.cursor {
-                let (publication, after) = cursor.split_once(':').unwrap_or((&cursor, ""));
-                let pub_id = hex_to_array::<16>(publication)
-                    .ok_or_else(|| Error::RustError("invalid materialization task".into()))?;
-                crate::do_rows::route("publication-materialize");
-                let next = rows_sql::materialize_publication_page(
-                    rows,
-                    pub_id,
-                    (!after.is_empty()).then(|| after.to_owned()),
-                    now,
-                )
-                .map_err(|error| Error::RustError(error.to_string()))?;
-                crate::do_rows::page(next.is_none());
-                return Ok(Some("publication materialization advanced"));
-            }
-        }
-        let advanced = rows_sql::sweep_reservations_page(rows, now)
-            .map_err(|error| Error::RustError(error.to_string()))?;
-        Ok(advanced.then_some("reservation expiry advanced"))
-    }
-
-    /// Run one page of a reclamation task. A failing page is logged and its
-    /// task pushed out by one period, so one poisoned task cannot starve the
-    /// tasks below it; its rows were rolled back with the page transaction.
-    async fn run_reclamation_page<B: rows_sql::SqlBackend + 'static>(
-        &self,
-        rows: &mut rows_sql::SqlRows<B>,
-        kind: rows_sql::TaskKind,
-        now: u64,
-    ) -> Result<String> {
-        use rows_sql::reclamation_tasks as tasks;
-        crate::do_rows::route(match kind {
-            rows_sql::TaskKind::Retirement => "retirement",
-            rows_sql::TaskKind::Demotion => "demotion",
-            rows_sql::TaskKind::DeleteClaim => "delete-claim",
-            rows_sql::TaskKind::GenerationGc => "generation-gc",
-            rows_sql::TaskKind::DeleteExecute => "delete-execute",
-            rows_sql::TaskKind::IntentRevoke => "intent-revoke",
-            _ => "other-reclamation",
-        });
-        let outcome = match kind {
-            rows_sql::TaskKind::Retirement => {
-                self.in_row_transaction(rows, move |page| tasks::retirement_page(page, now))
-                    .await
-            }
-            rows_sql::TaskKind::Demotion => {
-                self.in_row_transaction(rows, move |page| tasks::demotion_page(page, now))
-                    .await
-            }
-            rows_sql::TaskKind::DeleteClaim => {
-                self.in_row_transaction(rows, move |page| tasks::delete_claim_page(page, now))
-                    .await
-            }
-            rows_sql::TaskKind::GenerationGc => {
-                self.in_row_transaction(rows, move |page| tasks::generation_gc_page(page, now))
-                    .await
-            }
-            rows_sql::TaskKind::DeleteExecute => self.delete_execute_page(rows, now).await,
-            rows_sql::TaskKind::IntentRevoke => self.intent_revoke_page(rows, now).await,
-            _ => {
-                return Ok(format!(
-                    "{kind:?} is not driven by the reclamation scheduler"
-                ))
-            }
-        };
-        match outcome {
-            Ok(report) => {
-                crate::do_rows::page(report.complete);
-                console_log!(
-                    "reclamation {kind:?}: examined {} changed {} complete {}",
-                    report.examined,
-                    report.changed,
-                    report.complete
-                );
-                Ok(format!(
-                    "{kind:?} page: examined {} changed {}",
-                    report.examined, report.changed
-                ))
-            }
-            Err(error) => {
-                crate::do_rows::outcome("retry");
-                console_error!("reclamation {kind:?} page failed: {error}");
-                tasks::defer_failed_task(rows, kind, now)
-                    .map_err(|error| Error::RustError(error.to_string()))?;
-                Ok(format!("{kind:?} page deferred: {error}"))
-            }
-        }
-    }
-
-    /// One page of the expired-pin sweep in one storage transaction. A failing
-    /// page is logged and pushed out by one period, like a reclamation page.
-    async fn pin_sweep_page<B: rows_sql::SqlBackend + 'static>(
-        &self,
-        rows: &mut rows_sql::SqlRows<B>,
-        now: u64,
-    ) -> Result<String> {
-        use rows_sql::reclamation_tasks as tasks;
-        match self
-            .in_row_transaction(rows, move |page| tasks::pin_sweep_page(page, now))
-            .await
-        {
-            Ok(report) => {
-                crate::do_rows::page(report.complete);
-                console_log!(
-                    "pin sweep: removed {} complete {}",
-                    report.changed,
-                    report.complete
-                );
-                Ok(format!("PinSweep page: removed {}", report.changed))
-            }
-            Err(error) => {
-                crate::do_rows::outcome("retry");
-                console_error!("pin sweep page failed: {error}");
-                tasks::defer_pin_sweep(rows, now)
-                    .map_err(|error| Error::RustError(error.to_string()))?;
-                Ok(format!("PinSweep page deferred: {error}"))
-            }
-        }
-    }
-
     /// Run synchronous row work inside one storage transaction, so a page
     /// that applies several effect batches commits all of them or none.
     async fn in_row_transaction<B, T, F>(
@@ -2171,17 +1665,14 @@ impl EngramAccountDo {
                     let refused = result.is_err();
                     *captured.borrow_mut() = Some(result);
                     if refused {
-                        Err(Error::RustError("reclamation page refused".into()))
+                        Err(Error::RustError("row transaction refused".into()))
                     } else {
                         Ok(())
                     }
                 })
                 .await;
             let result = outcome.borrow_mut().take();
-            rows_sql::reclamation_tasks::transaction_outcome(
-                transaction.map_err(|error| error.to_string()),
-                result,
-            )
+            rows_sql::transaction_outcome(transaction.map_err(|error| error.to_string()), result)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2190,103 +1681,6 @@ impl EngramAccountDo {
             write_rows.with_backup_wipe_fence(work)
         }
     }
-
-    /// One `delete_execute` page: the shared executor
-    /// (`reclamation_tasks::execute_delete_page`) over this object's bucket.
-    async fn delete_execute_page<B: rows_sql::SqlBackend + 'static>(
-        &self,
-        rows: &mut rows_sql::SqlRows<B>,
-        now: u64,
-    ) -> rows_sql::R<rows_sql::reclamation_tasks::PageReport> {
-        use rows_sql::reclamation_tasks::{self as tasks, TokenOutcome};
-        let Some(account) = rows.account_identity()? else {
-            // No request has named this account yet, so its R2 prefix is
-            // unknown; wait for one rather than guess.
-            tasks::defer_failed_task(rows, rows_sql::TaskKind::DeleteExecute, now)?;
-            return Ok(tasks::PageReport::default());
-        };
-        let io = DoDeleteIo::new(self, rows.counting().counters().clone())?;
-        let (report, outcomes) = tasks::execute_delete_page(&io, rows, &account, now).await?;
-        for outcome in outcomes {
-            match outcome {
-                TokenOutcome::Voided(reason) => console_log!("delete token voided: {reason}"),
-                TokenOutcome::ConfirmRefused(reason) => {
-                    console_error!("delete confirm refused after the R2 delete: {reason}")
-                }
-                _ => {}
-            }
-        }
-        Ok(report)
-    }
-    /// One `intent_revoke` page (§7.3): R2-delete queued intent keys, each
-    /// idempotent by key, then drop them from `pending_revokes`.
-    async fn intent_revoke_page<B: rows_sql::SqlBackend + 'static>(
-        &self,
-        rows: &mut rows_sql::SqlRows<B>,
-        now: u64,
-    ) -> rows_sql::R<rows_sql::reclamation_tasks::PageReport> {
-        use rows_sql::reclamation_tasks as tasks;
-        let keys = tasks::intent_revoke_candidates(rows)?;
-        let bucket = self
-            .env
-            .bucket("ENGRAM_OBJECTS")
-            .map_err(|error| rows_sql::RowsError::Storage(format!("R2: {error}")))?;
-        for key in &keys {
-            bucket
-                .delete(key)
-                .await
-                .map_err(|error| rows_sql::RowsError::Storage(format!("R2: {error}")))?;
-        }
-        let report = tasks::PageReport {
-            examined: keys.len(),
-            changed: keys.len(),
-            complete: keys.len() < tasks::REVOKE_PAGE_ROWS,
-        };
-        self.in_row_transaction(rows, move |page| {
-            tasks::intent_revoke_done(page, &keys, now)
-        })
-        .await?;
-        Ok(report)
-    }
-}
-
-/// Give a HeadCas reply its `timing` member (`PublishTiming`), completed now
-/// that the bookkeeping after the route (usage record, alarm re-arm) has run.
-/// The publish route leaves its reply and measured phases in the request's
-/// `PhaseTally` only when it answered a HeadCas step successfully; this
-/// rebuilds that same reply with the timing beside it. Any other response
-/// passes through untouched.
-fn attach_publish_timing(
-    response: Response,
-    counters: &rows_sql::RequestCounters,
-    request_started: u64,
-) -> Result<Response> {
-    let Some(pending) = counters.phases.take_publish() else {
-        return Ok(response);
-    };
-    if response.status_code() != 200 {
-        return Ok(response);
-    }
-    let now = rows_sql::wall_clock_ms();
-    let mut timing = pending.timing;
-    timing.after_ms = now.saturating_sub(pending.answered_at_ms);
-    timing.total_ms = now.saturating_sub(request_started);
-    timing.other_ms = timing.total_ms.saturating_sub(
-        timing
-            .decode_ms
-            .saturating_add(timing.sql_read_ms)
-            .saturating_add(timing.r2_ms)
-            .saturating_add(timing.transaction_ms)
-            .saturating_add(timing.after_ms),
-    );
-    timing.sql_statements = counters.phases.sql_statements.load(Ordering::SeqCst);
-    let rows = counters.snapshot();
-    timing.rows_read = rows.rows_read;
-    timing.rows_written = rows.rows_written;
-    let body = timing
-        .reply_body(&pending.reply)
-        .map_err(|error| Error::RustError(error.to_string()))?;
-    Response::from_json(&body)
 }
 
 impl EngramAccountDo {
@@ -2324,6 +1718,26 @@ impl EngramAccountDo {
         if crate::test_hooks_enabled(&self.env) {
             let snapshot = counters.snapshot();
             let headers = response.headers_mut();
+            #[cfg(feature = "test-hooks")]
+            {
+                let prepaid = *counters
+                    .usage
+                    .prepaid_uploads
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                headers.set(
+                    "x-engram-test-prepaid-worker-requests",
+                    &prepaid.worker_requests.to_string(),
+                )?;
+                headers.set(
+                    "x-engram-test-prepaid-r2-class-a",
+                    &prepaid.r2_class_a_ops.to_string(),
+                )?;
+                headers.set(
+                    "x-engram-test-prepaid-r2-class-b",
+                    &prepaid.r2_class_b_ops.to_string(),
+                )?;
+            }
             headers.set(rows_sql::HEADER_ROWS_READ, &snapshot.rows_read.to_string())?;
             headers.set(
                 rows_sql::HEADER_ROWS_WRITTEN,
@@ -2353,72 +1767,6 @@ impl EngramAccountDo {
             }
         }
         Ok(response)
-    }
-}
-
-/// The delete executor's R2 and transaction side for this Durable Object.
-pub(crate) struct DoDeleteIo<'a> {
-    account_do: &'a EngramAccountDo,
-    bucket: Bucket,
-    /// The request's counters, for the R2 operations this performs.
-    counters: rows_sql::RequestCounters,
-}
-
-impl<'a> DoDeleteIo<'a> {
-    pub(crate) fn new(
-        account_do: &'a EngramAccountDo,
-        counters: rows_sql::RequestCounters,
-    ) -> rows_sql::R<Self> {
-        Ok(Self {
-            account_do,
-            bucket: account_do
-                .env
-                .bucket("ENGRAM_OBJECTS")
-                .map_err(|error| rows_sql::RowsError::Storage(format!("R2: {error}")))?,
-            counters,
-        })
-    }
-}
-
-fn r2_error(error: Error) -> rows_sql::RowsError {
-    rows_sql::RowsError::Storage(format!("R2: {error}"))
-}
-
-impl<B: rows_sql::SqlBackend + 'static> rows_sql::reclamation_tasks::DeleteExecutorIo<B>
-    for DoDeleteIo<'_>
-{
-    async fn put(&self, key: &str, body: Vec<u8>) -> rows_sql::R<()> {
-        self.counters.add_usage(rows_sql::metering::MeterDelta {
-            r2_class_a_ops: 1,
-            ..Default::default()
-        });
-        self.bucket
-            .put(key, body)
-            .execute()
-            .await
-            .map(|_| ())
-            .map_err(r2_error)
-    }
-
-    // DeleteObject is a free R2 operation: not counted.
-    async fn delete(&self, key: &str) -> rows_sql::R<()> {
-        self.bucket.delete(key).await.map_err(r2_error)
-    }
-
-    async fn exists(&self, key: &str) -> rows_sql::R<bool> {
-        self.counters.add_usage(rows_sql::metering::MeterDelta {
-            r2_class_b_ops: 1,
-            ..Default::default()
-        });
-        Ok(self.bucket.head(key).await.map_err(r2_error)?.is_some())
-    }
-
-    async fn transact<T, F>(&self, rows: &rows_sql::SqlRows<B>, work: F) -> rows_sql::R<T>
-    where
-        T: 'static,
-        F: FnOnce(&mut rows_sql::SqlRows<B>) -> rows_sql::R<T> + 'static,
-    {
-        self.account_do.in_row_transaction(rows, work).await
     }
 }
 
@@ -2466,47 +1814,6 @@ fn refuses_test_route(path: &str, test_binding: bool) -> bool {
             || path.ends_with("/test-retain-row")
             || path.ends_with("/test-session-state")
             || path.ends_with("/test-stream-row"))
-}
-
-/// Read stored session roots and object deletion state without exposing them
-/// on the production state surface. Only the test binding enables this route.
-async fn test_session_state_route<B: rows_sql::SqlBackend + 'static>(
-    req: &mut Request,
-    rows: &rows_sql::SqlRows<B>,
-) -> Result<Response> {
-    use rows_sql::AccountRows;
-    #[derive(serde::Deserialize)]
-    struct Query {
-        session_ref: [u8; 16],
-        device: [u8; 16],
-        object_ids: Vec<[u8; 16]>,
-    }
-    let query = req.json::<Query>().await?;
-    if query.object_ids.len() > 256 {
-        return Response::error("too many objects", 400);
-    }
-    let storage = |error: rows_sql::RowsError| Error::RustError(error.to_string());
-    let roots = rows
-        .session_roots(&query.session_ref, &query.device)
-        .map_err(storage)?
-        .map_or_else(Vec::new, |row| row.roots);
-    let mut objects = Vec::new();
-    for id in query.object_ids {
-        let object = rows.object(&id).map_err(storage)?;
-        let fate = rows.session_claim_fate(&id).map_err(storage)?;
-        let root_protected = rows.session_root_protected(&id).map_err(storage)?;
-        let hold_protected = rows.session_hold_protected(&id).map_err(storage)?;
-        let delete = rows.delete_claim(&id).map_err(storage)?;
-        objects.push(serde_json::json!({
-            "object_id": id,
-            "object": object,
-            "fate": fate,
-            "root_protected": root_protected,
-            "hold_protected": hold_protected,
-            "scheduled_at": delete.map(|row| row.scheduled_at),
-        }));
-    }
-    Response::from_json(&serde_json::json!({"roots":roots,"objects":objects}))
 }
 
 /// Test-only access to stored device-stream rows, so runtime tests can store
@@ -2701,13 +2008,13 @@ mod stream_row_seam_tests {
     use rows_sql::{AccountRows, Effect, Registers, SqlRows, StreamEntryRow};
     use serde_json::{json, Value};
 
-    type Sqlite = crate::session_sql_state::sql_fact_row_tests::Sqlite;
+    type Sqlite = crate::test_sqlite::Sqlite;
 
     const WRITER: [u8; 16] = [2; 16];
     const TAG: [u8; 32] = [4; 32];
 
     fn rows() -> SqlRows<Sqlite> {
-        let (backend, _) = crate::session_sql_state::sql_fact_row_tests::sql_rows();
+        let backend = std::sync::Arc::new(crate::test_sqlite::Sqlite::new());
         let counters = rows_sql::RequestCounters::new(std::sync::Arc::new(
             rows_sql::InstanceGauge::new("stream-row-seam".into()),
         ));

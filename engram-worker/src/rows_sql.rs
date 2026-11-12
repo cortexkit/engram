@@ -13,8 +13,6 @@ use std::sync::{Arc, Mutex};
 
 #[path = "metering.rs"]
 pub mod metering;
-#[path = "reclamation_tasks.rs"]
-pub mod reclamation_tasks;
 #[path = "usage_rows.rs"]
 pub mod usage_rows;
 
@@ -253,6 +251,10 @@ impl<T: Clone> Clone for Tracked<T> {
 #[derive(Debug, Default)]
 pub struct UsageTally {
     pub counted: Mutex<metering::MeterDelta>,
+    /// Upload costs attributed at admission, not operations performed by this
+    /// invocation. Runtime cost tests separate them from physical calls.
+    #[cfg(feature = "test-hooks")]
+    pub prepaid_uploads: Mutex<metering::MeterDelta>,
     pub restore_reads: Mutex<std::collections::BTreeMap<String, u64>>,
     /// Rows read by write statements (`INSERT ... SELECT`, `UPDATE ...
     /// WHERE`). SQLite bills them; the route counters count only rows
@@ -284,19 +286,6 @@ pub fn wall_clock_ms() -> u64 {
     }
 }
 
-/// A HeadCas reply the publish route built. The account object sends it only
-/// after its own bookkeeping that runs once the route has answered (usage
-/// record, alarm re-arm), so the reply's timing can include that work too.
-#[derive(Debug, Clone)]
-pub struct PendingPublishTiming {
-    pub reply: engram_core::client_ops::PublishRouteReply,
-    /// Every phase the route measured; `after_ms`, `other_ms`, `total_ms`
-    /// and the request-wide counts are filled in when the reply leaves.
-    pub timing: engram_core::client_ops::PublishTiming,
-    /// When the route finished, so the bookkeeping after it can be timed.
-    pub answered_at_ms: u64,
-}
-
 /// Per-request timing inputs collected below the route: the statement count
 /// and effect-application time come from inside `SqlRows`, where the route
 /// cannot see them separately.
@@ -304,26 +293,29 @@ pub struct PendingPublishTiming {
 pub struct PhaseTally {
     pub sql_statements: AtomicU64,
     pub apply_ms: AtomicU64,
-    pub publish: Mutex<Option<PendingPublishTiming>>,
 }
 
 impl PhaseTally {
     fn count_statement(&self) {
         self.sql_statements.fetch_add(1, Ordering::SeqCst);
     }
+}
 
-    pub fn stash_publish(&self, pending: PendingPublishTiming) {
-        *self
-            .publish
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(pending);
-    }
-
-    pub fn take_publish(&self) -> Option<PendingPublishTiming> {
-        self.publish
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take()
+/// Captured work is successful only after its transaction commits. Preserve a
+/// typed refusal from the work even when the runtime reports the rollback.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg(any(test, target_arch = "wasm32"))]
+pub fn transaction_outcome<T>(committed: Result<(), String>, captured: Option<R<T>>) -> R<T> {
+    match (committed, captured) {
+        (_, Some(Err(error))) => Err(error),
+        (Ok(()), Some(Ok(value))) => Ok(value),
+        (Err(error), Some(Ok(_))) => Err(RowsError::Storage(format!(
+            "row transaction failed to commit: {error}"
+        ))),
+        (Err(error), None) => Err(RowsError::Storage(error)),
+        (Ok(()), None) => Err(RowsError::Storage(
+            "row transaction produced no outcome".into(),
+        )),
     }
 }
 
@@ -912,65 +904,6 @@ impl<B: SqlBackend> SqlBackend for CountingSql<B> {
 #[path = "purge_rows.rs"]
 pub mod purge_rows;
 
-pub const PUBLISH_BATCH_CAP: usize = 256;
-
-pub use engram_core::client_ops::{
-    PublicationDisposition, PublicationRecord, PublishEnvelope, PublishRequest,
-};
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClaimClassification {
-    pub object_id: ObjectId,
-    pub upload: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "ok", rename_all = "snake_case")]
-pub enum PublishReply {
-    Reserved,
-    Claimed {
-        classifications: Vec<ClaimClassification>,
-        /// Uploads this batch newly admitted; see `upload_claim_count`.
-        #[serde(default)]
-        uploads: u64,
-    },
-    HeadCasBegun,
-    HeadCasPageReady {
-        next_cursor: u64,
-    },
-    HeadCasCommitted,
-    JournalAppended,
-}
-
-/// The object PUTs a claim batch admits: its NEW `Upload` claims.
-///
-/// Object PUTs run at the edge without any Durable Object call (the edge
-/// checks the claim receipt instead), so the account object meters them
-/// here, one PUT per upload claim it creates. A reused object is not an
-/// upload, and neither is a claim that repeats one this reservation already
-/// holds: the classification reports it as `upload: true` again so the
-/// client may resend it, but it was counted when first claimed.
-///
-/// That makes the count a known undercount, never an overcount: a PUT the
-/// client retries after a lost response, or resends because a batch was
-/// retried, is a real R2 operation this does not see. Only the edge sees
-/// every PUT, and giving it a meter call per PUT is the Durable Object round
-/// trip the upload path is designed to avoid.
-pub fn upload_claim_count(effects: &[Effect]) -> u64 {
-    effects
-        .iter()
-        .filter(|effect| {
-            matches!(
-                effect,
-                Effect::InsertReservationHold(ReservationHoldRow {
-                    kind: ReservationHoldKind::Upload,
-                    ..
-                })
-            )
-        })
-        .count() as u64
-}
-
 /// A device key and the roster pseudonym the control chain binds it to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RosterKeyBinding {
@@ -1021,14 +954,6 @@ pub fn stored_control_chain<S: AccountRows>(
     }
 }
 
-fn publish_conflict(message: impl Into<String>) -> RowsError {
-    RowsError::Conflict(message.into())
-}
-
-fn publish_invalid(message: impl Into<String>) -> RowsError {
-    RowsError::InvalidInput(message.into())
-}
-
 /// The operator log line for a write refused at the account's storage safety
 /// ceiling. It names every number the check compared, so an operator can see
 /// it was this fixed `quota_bytes` ceiling that refused, and by how much.
@@ -1051,839 +976,6 @@ pub fn log_storage_ceiling(account: &str, quota_bytes: u64, used_bytes: u64, req
     worker::console_warn!("{line}");
     #[cfg(not(target_arch = "wasm32"))]
     eprintln!("{line}");
-}
-
-/// Log `error` when it is the storage safety ceiling refusal, reading the
-/// numbers the refusing check compared from `rows`. Call it inside the
-/// refused transaction, before anything else is applied, so the registers
-/// still hold the values the check saw. Returns `error` unchanged.
-pub fn note_storage_ceiling<S: AccountRows + ?Sized>(
-    rows: &S,
-    account: &str,
-    requested_bytes: u64,
-    error: RowsError,
-) -> RowsError {
-    if matches!(&error, RowsError::Conflict(code) if code == STORAGE_CEILING_EXCEEDED) {
-        match rows.registers() {
-            Ok(registers) => log_storage_ceiling(
-                account,
-                effective_quota(registers.quota_bytes),
-                registers.used_bytes,
-                requested_bytes,
-            ),
-            Err(read) => log_storage_ceiling_unread(account, requested_bytes, &read),
-        }
-    }
-    error
-}
-
-fn log_storage_ceiling_unread(account: &str, requested_bytes: u64, read: &RowsError) {
-    let line = format!(
-        "{STORAGE_CEILING_EXCEEDED}: account={account} requested_bytes={requested_bytes} \
-         (registers unreadable: {read})"
-    );
-    #[cfg(target_arch = "wasm32")]
-    worker::console_warn!("{line}");
-    #[cfg(not(target_arch = "wasm32"))]
-    eprintln!("{line}");
-}
-
-fn backup_object_admission(object: &ObjectRow) -> R<()> {
-    // Session reclamation owns these objects; a backup must never extend or
-    // depend on their lifetime, even when their sealed bytes match exactly.
-    if object.session_provenance.is_some() {
-        return Err(publish_conflict("publication_session_object"));
-    }
-    Ok(())
-}
-
-/// Settle one publish request. The outer `Err` is a refusal or failure that
-/// wrote nothing, so the caller rolls its transaction back. `Ok(Err(_))` is a
-/// refusal that aborted a staged publication (see
-/// [`abort_staged_publication`]): its abort batch has been applied and the
-/// caller must COMMIT it and then answer with the refusal, or the aborted
-/// publication stays wedged until its reservation expires.
-pub fn process_publish_outcome<S: AccountRows>(
-    rows: &mut S,
-    request: PublishRequest,
-    now: u64,
-) -> R<Result<PublishReply, RowsError>> {
-    rows.set_request_time(now);
-    match request {
-        PublishRequest::Reserve {
-            pub_id,
-            bytes,
-            expires_at,
-        } => {
-            if expires_at <= now {
-                return Err(publish_invalid("reservation_expired"));
-            }
-            if let Some(existing) = rows.reservation(&pub_id)? {
-                return if existing.bytes == bytes && existing.expires_at == expires_at {
-                    Ok(Ok(PublishReply::Reserved))
-                } else {
-                    Err(publish_conflict("pub_id_bound_differently"))
-                };
-            }
-            let mut registers = rows.registers()?;
-            registers.quota_bytes =
-                engram_core::cloud::rows::effective_quota(registers.quota_bytes);
-            let projected = registers
-                .used_bytes
-                .checked_add(bytes)
-                .ok_or_else(|| publish_invalid("quota accounting overflow"))?;
-            if projected > registers.quota_bytes {
-                return Err(publish_conflict(STORAGE_CEILING_EXCEEDED));
-            }
-            registers.used_bytes = projected;
-            let deadline = rows
-                .task(TaskKind::ReservationSweep)?
-                .map_or(expires_at, |task| task.deadline.min(expires_at));
-            rows.apply(&[
-                Effect::InsertReservation(ReservationRow {
-                    pub_id,
-                    state: ReservationState::Open,
-                    bytes,
-                    unspent_allotment: bytes,
-                    created_at: now,
-                    expires_at,
-                }),
-                Effect::UpdateRegisters(registers),
-                Effect::SetTask(TaskRow {
-                    kind: TaskKind::ReservationSweep,
-                    cursor: None,
-                    deadline,
-                }),
-            ])?;
-            Ok(Ok(PublishReply::Reserved))
-        }
-        PublishRequest::ClaimBatch { pub_id, claims, .. } => {
-            if claims.is_empty() || claims.len() > PUBLISH_BATCH_CAP {
-                return Err(publish_invalid("claim batch must contain 1..=256 objects"));
-            }
-            let mut reservation = rows
-                .reservation(&pub_id)?
-                .ok_or_else(|| publish_conflict("reservation_missing"))?;
-            if reservation.state != ReservationState::Open || reservation.expires_at <= now {
-                return Err(publish_conflict("reservation_expired"));
-            }
-            let ids = IdSet::<PUBLISH_BATCH_CAP>::new(
-                claims.iter().map(|claim| claim.object_id).collect(),
-            )?;
-            let objects = rows.objects(&ids)?;
-            let pending = rows.pending_bindings(&ids)?;
-            let retired = rows.retired_batch(&ids)?;
-            let mut effects = Vec::new();
-            let mut classifications = Vec::with_capacity(claims.len());
-            let mut claimed_bytes = 0u64;
-            for (((claim, object), existing_pending), retired) in
-                claims.iter().zip(objects).zip(pending).zip(retired)
-            {
-                if !engram_core::cloud::gateway::is_publication_object_type(claim.object_type) {
-                    return Err(publish_invalid("not a publication object type"));
-                }
-                if retired.is_some() {
-                    return Err(publish_conflict(format!(
-                        "retired_id:{}",
-                        engram_core::cloud::rows::object_cursor(&claim.object_id)
-                    )));
-                }
-                if let Some(object) = &object {
-                    backup_object_admission(object)?;
-                }
-                let exact_live = object.as_ref().is_some_and(|row| {
-                    row.state == ObjectState::Live
-                        && row.object_type == claim.object_type
-                        && row.wire_len == claim.wire_len
-                        && row.wire_b3 == claim.wire_b3
-                });
-                if exact_live {
-                    effects.push(Effect::InsertReservationHold(ReservationHoldRow {
-                        pub_id,
-                        object_id: claim.object_id,
-                        kind: ReservationHoldKind::Reuse,
-                    }));
-                    classifications.push(ClaimClassification {
-                        object_id: claim.object_id,
-                        upload: false,
-                    });
-                    continue;
-                }
-                if object.as_ref().is_some_and(|row| {
-                    matches!(row.state, ObjectState::DeletePending | ObjectState::Deleted)
-                }) {
-                    return Err(publish_conflict(format!(
-                        "delete_pending_reuse:{}",
-                        engram_core::cloud::rows::object_cursor(&claim.object_id)
-                    )));
-                }
-                if object
-                    .as_ref()
-                    .is_some_and(|row| row.state == ObjectState::Claimed)
-                    && existing_pending
-                        .as_ref()
-                        .is_some_and(|binding| binding.pub_id != pub_id)
-                {
-                    return Err(publish_conflict(format!(
-                        "upload_not_yet_live:{}",
-                        engram_core::cloud::rows::object_cursor(&claim.object_id)
-                    )));
-                }
-                let exact_retry = object.as_ref().is_some_and(|row| {
-                    row.state == ObjectState::Claimed
-                        && row.object_type == claim.object_type
-                        && row.wire_len == claim.wire_len
-                        && row.wire_b3 == claim.wire_b3
-                }) && existing_pending
-                    .as_ref()
-                    .is_some_and(|binding| binding.pub_id == pub_id);
-                if exact_retry {
-                    classifications.push(ClaimClassification {
-                        object_id: claim.object_id,
-                        upload: true,
-                    });
-                    continue;
-                }
-                if object.is_some() || existing_pending.is_some() {
-                    return Err(publish_conflict("object_id_bound_differently"));
-                }
-                claimed_bytes = claimed_bytes
-                    .checked_add(claim.wire_len)
-                    .ok_or_else(|| publish_invalid("claim byte total overflow"))?;
-                let pending_row = PendingRow {
-                    in_closure: false,
-                    pub_id,
-                    object_id: claim.object_id,
-                    object_type: claim.object_type,
-                    wire_len: claim.wire_len,
-                    wire_b3: claim.wire_b3,
-                    state: ObjectState::Claimed,
-                };
-                effects.push(Effect::InsertObject(ObjectRow {
-                    object_id: claim.object_id,
-                    object_type: claim.object_type,
-                    state: ObjectState::Claimed,
-                    wire_len: claim.wire_len,
-                    wire_b3: claim.wire_b3,
-                    upload_seq: 0,
-                    refcount: 0,
-                    unreferenced_since: None,
-                    session_provenance: None,
-                    claim_expiry: Some(reservation.expires_at),
-                }));
-                effects.push(Effect::InsertPending(pending_row));
-                effects.push(Effect::InsertReservationHold(ReservationHoldRow {
-                    pub_id,
-                    object_id: claim.object_id,
-                    kind: ReservationHoldKind::Upload,
-                }));
-                classifications.push(ClaimClassification {
-                    object_id: claim.object_id,
-                    upload: true,
-                });
-            }
-            if claimed_bytes > reservation.unspent_allotment {
-                return Err(publish_conflict(
-                    "publication uploads exceed reserved bytes",
-                ));
-            }
-            reservation.unspent_allotment -= claimed_bytes;
-            effects.push(Effect::UpdateReservation {
-                pub_id,
-                state: ReservationState::Open,
-                unspent: reservation.unspent_allotment,
-            });
-            let uploads = upload_claim_count(&effects);
-            rows.apply(&effects)?;
-            Ok(Ok(PublishReply::Claimed {
-                classifications,
-                uploads,
-            }))
-        }
-        PublishRequest::HeadCasBegin {
-            entry_count,
-            object_count,
-            support_count,
-            commitment,
-            pub_id,
-            device,
-            rank,
-            manifest_id,
-            expected_manifest_id,
-            head_hash,
-        } => {
-            let reservation = rows
-                .reservation(&pub_id)?
-                .ok_or_else(|| publish_conflict("reservation_missing"))?;
-            if reservation.state != ReservationState::Open || reservation.expires_at <= now {
-                return Err(publish_conflict("reservation_expired"));
-            }
-            if rows.head(&device)?.map(|head| head.manifest_id) != expected_manifest_id {
-                return Err(publish_conflict("head_cas_mismatch"));
-            }
-            let counts = engram_core::client_ops::PublicationCounts {
-                entries: entry_count,
-                objects: object_count,
-                support: support_count,
-            };
-            counts.validate().map_err(publish_invalid)?;
-            if let Some(staged) = rows.staged_settlement(&pub_id)? {
-                // A begin whose reply was lost has already installed its
-                // generation and staged row, so the client's retry arrives
-                // here. Refusing it wedged a fully uploaded publication in
-                // production: the first begin committed as the Durable Object
-                // went away, and every retry was then refused until the
-                // reservation expired and the whole upload was discarded. The
-                // retry is the same request, so answer it the same way, but
-                // only when everything the first begin fixed matches exactly.
-                // Any difference is a different publication reusing the id,
-                // and stays refused.
-                let replay = staged.device == device
-                    && staged.rank == rank
-                    && staged.manifest_id == manifest_id
-                    && staged.head_hash == head_hash
-                    && staged.parent_manifest_id == expected_manifest_id
-                    && staged.counts == counts
-                    && staged.commitment == commitment;
-                if replay {
-                    return Ok(Ok(PublishReply::HeadCasBegun));
-                }
-                return Err(publish_conflict("publication_declaration_exists"));
-            }
-            if rows.generation(&device, rank)?.is_some() {
-                return Err(publish_conflict("generation_already_exists"));
-            }
-            let manifest = rows
-                .object(&manifest_id)?
-                .ok_or_else(|| publish_conflict("upload_unverified"))?;
-            if manifest.object_type != engram_core::envelope::ObjectType::Manifest as u8
-                || !matches!(manifest.state, ObjectState::Claimed | ObjectState::Live)
-            {
-                return Err(publish_conflict("manifest_unverified"));
-            }
-            let manifest_binding = rows
-                .pending_bindings(&IdSet::new(vec![manifest_id])?)?
-                .pop()
-                .flatten();
-            let mut effects = Vec::new();
-            if manifest.state == ObjectState::Claimed {
-                let mut binding = manifest_binding
-                    .filter(|binding| binding.pub_id == pub_id)
-                    .ok_or_else(|| publish_conflict("upload_unverified"))?;
-                binding.in_closure = true;
-                effects.push(Effect::InsertPending(binding));
-            }
-            effects.extend([
-                Effect::InsertGeneration(GenerationRow {
-                    device,
-                    rank,
-                    manifest_id,
-                    commit_hash: head_hash,
-                    parent_manifest_id: expected_manifest_id,
-                    published_at: now,
-                    key_epoch: 0,
-                    state: GenerationState::Staged,
-                    retire_after: None,
-                }),
-                Effect::SetStagedSettlement(StagedRow::begun(
-                    pub_id,
-                    device,
-                    rank,
-                    manifest_id,
-                    head_hash,
-                    expected_manifest_id,
-                    now,
-                    counts,
-                    commitment,
-                )),
-                Effect::SetTask(TaskRow {
-                    kind: TaskKind::HeadCas,
-                    cursor: Some(format!(
-                        "{}|0",
-                        engram_core::cloud::rows::object_cursor(&pub_id)
-                    )),
-                    deadline: reservation.expires_at,
-                }),
-            ]);
-            rows.apply(&effects)?;
-            Ok(Ok(PublishReply::HeadCasBegun))
-        }
-        PublishRequest::HeadCasPage {
-            pub_id,
-            cursor,
-            records,
-        } => head_cas_page(rows, pub_id, cursor, records, now),
-        PublishRequest::HeadCasCommit {
-            pub_id,
-            device,
-            rank,
-            manifest_id,
-            head_hash,
-        } => {
-            let staged = rows
-                .staged_settlement(&pub_id)?
-                .ok_or_else(|| publish_conflict("head_cas_not_begun"))?;
-            if staged.device != device
-                || staged.rank != rank
-                || staged.manifest_id != manifest_id
-                || staged.head_hash != head_hash
-            {
-                return Err(publish_conflict("head_cas_staging_mismatch"));
-            }
-            let reservation = rows
-                .reservation(&pub_id)?
-                .ok_or_else(|| publish_conflict("reservation_missing"))?;
-            if reservation.state != ReservationState::Open || reservation.expires_at <= now {
-                return Err(publish_conflict("reservation_expired"));
-            }
-            let total = staged
-                .counts
-                .total()
-                .ok_or_else(|| publish_invalid("publication_counts_overflow"))?;
-            // Pages still to come are not a fault in the publication: the
-            // client can send them and commit again.
-            if staged.cursor != total {
-                return Err(publish_conflict("publication_incomplete"));
-            }
-            // Every page arrived, so what they delivered is final. A stream
-            // that does not match its commitment, or whose membership counts
-            // disagree with what the pages installed, can never commit.
-            // Abort it so its rollback runs now instead of at expiry.
-            let refusal = if staged.running_hash != staged.commitment {
-                Some("publication_commitment_mismatch")
-            } else if staged.objects_supported != staged.counts.objects {
-                Some("publication_object_without_support")
-            } else if rows.entry_edge_count_mismatch(&staged.device, staged.rank)? {
-                Some("publication_entry_count_mismatch")
-            } else {
-                None
-            };
-            if let Some(refusal) = refusal {
-                return abort_staged_publication(
-                    rows,
-                    &staged,
-                    &reservation,
-                    now,
-                    publish_invalid(refusal),
-                );
-            }
-            let mut registers = rows.registers()?;
-            registers.used_bytes = registers
-                .used_bytes
-                .checked_sub(reservation.unspent_allotment)
-                .ok_or_else(|| publish_invalid("quota accounting underflow"))?;
-            registers.current_rank = registers.current_rank.max(rank);
-            rows.apply(&[
-                Effect::UpdateReservation {
-                    pub_id,
-                    state: ReservationState::Committed,
-                    unspent: 0,
-                },
-                Effect::UpdateGenerationState {
-                    dev: device,
-                    rank,
-                    state: GenerationState::Retained,
-                },
-                Effect::UpsertHead(HeadRow {
-                    device,
-                    rank,
-                    manifest_id,
-                    head_hash,
-                }),
-                Effect::RemoveReservationHolds(pub_id),
-                Effect::ClearStagedSettlement(pub_id),
-                Effect::ClearTask(TaskKind::HeadCas),
-                Effect::ClearPublicationReplay(pub_id),
-                Effect::SetTask(TaskRow {
-                    kind: TaskKind::PublicationMaterialize,
-                    cursor: Some(engram_core::cloud::rows::object_cursor(&pub_id)),
-                    deadline: now,
-                }),
-                Effect::UpdateRegisters(registers),
-            ])?;
-            Ok(Ok(PublishReply::HeadCasCommitted))
-        }
-        PublishRequest::JournalAppend {
-            device,
-            seq,
-            object_id,
-            kind,
-            body_hash,
-        } => {
-            if let Some(existing) = rows.journal_record(&device, seq)? {
-                return if existing.object_id == object_id
-                    && existing.kind == kind
-                    && existing.body_hash == body_hash
-                {
-                    Ok(Ok(PublishReply::JournalAppended))
-                } else {
-                    Err(publish_conflict("journal_sequence_bound_differently"))
-                };
-            }
-            let expected = rows.journal_tail(&device)?.map_or(0, |tail| tail.seq + 1);
-            if seq != expected {
-                return Err(publish_conflict("journal_sequence_gap"));
-            }
-            rows.apply(&[Effect::InsertJournal(JournalRow {
-                seq,
-                device,
-                object_id,
-                kind,
-                body_hash,
-            })])?;
-            Ok(Ok(PublishReply::JournalAppended))
-        }
-    }
-}
-
-/// Install one fixed page of a staged publication's declaration.
-///
-/// The declaration is never stored whole: each page is checked against what
-/// the staged row carries forward (the section counts, the last record's
-/// order key, the commitment chain) and against rows earlier pages
-/// installed, and `HeadCasCommit` checks the totals. A retry of an
-/// installed page and a page at the wrong cursor are refused without
-/// touching the publication, before any structural check, so a client can
-/// resume. Every other refusal is structural (the page can never be right),
-/// and aborts the publication (see [`abort_staged_publication`]).
-fn head_cas_page<S: AccountRows>(
-    rows: &mut S,
-    pub_id: PubId,
-    cursor: u64,
-    records: Vec<PublicationRecord>,
-    now: u64,
-) -> R<Result<PublishReply, RowsError>> {
-    let staged = rows
-        .staged_settlement(&pub_id)?
-        .ok_or_else(|| publish_conflict("head_cas_not_begun"))?;
-    let open_reservation = |rows: &S| -> R<ReservationRow> {
-        let reservation = rows
-            .reservation(&pub_id)?
-            .ok_or_else(|| publish_conflict("reservation_missing"))?;
-        if reservation.state != ReservationState::Open || reservation.expires_at <= now {
-            return Err(publish_conflict("reservation_expired"));
-        }
-        Ok(reservation)
-    };
-    let page_len = records.len() as u64;
-    let replayed_end = cursor.saturating_add(page_len);
-    if replayed_end <= staged.cursor {
-        // A page already installed, retried because its reply was lost (or
-        // because a replayed begin restarted the client at zero). This also
-        // covers a partial final page, whose end is the stream's end rather
-        // than a page boundary. Answer it as it was answered the first time,
-        // installing nothing, but only if it is exactly the page that was
-        // installed at that position.
-        open_reservation(rows)?;
-        let page_index = cursor / PUBLISH_BATCH_CAP as u64;
-        let same = staged.counts.page_len(cursor) == Some(page_len)
-            && match engram_core::client_ops::fold_publication_page(&[0; 32], page_index, &records)
-            {
-                Ok(fold) => rows.publication_page_digest(&pub_id, page_index)? == Some(fold.digest),
-                Err(_) => false,
-            };
-        if !same {
-            return Err(publish_conflict("publication_page_mismatch"));
-        }
-        return Ok(Ok(PublishReply::HeadCasPageReady {
-            next_cursor: replayed_end,
-        }));
-    }
-    if staged.cursor != cursor {
-        return Err(publish_conflict("publication_cursor_mismatch"));
-    }
-    let reservation = open_reservation(rows)?;
-    match page_effects(rows, &staged, &records)? {
-        Ok((mut effects, next)) => {
-            effects.push(Effect::SetTask(TaskRow {
-                kind: TaskKind::HeadCas,
-                cursor: Some(format!(
-                    "{}|{}",
-                    engram_core::cloud::rows::object_cursor(&pub_id),
-                    next.cursor
-                )),
-                deadline: reservation.expires_at,
-            }));
-            let next_cursor = next.cursor;
-            effects.push(Effect::SetStagedSettlement(next));
-            rows.apply(&effects)?;
-            Ok(Ok(PublishReply::HeadCasPageReady { next_cursor }))
-        }
-        Err(refusal) => abort_staged_publication(rows, &staged, &reservation, now, refusal),
-    }
-}
-
-/// Check one page at the staged cursor and build its row effects and the
-/// staged row after it. The outer `Err` is a storage failure; the inner one
-/// a structural refusal.
-fn page_effects<S: AccountRows>(
-    rows: &S,
-    staged: &StagedRow,
-    records: &[PublicationRecord],
-) -> R<Result<(Vec<Effect>, StagedRow), RowsError>> {
-    use std::collections::{BTreeMap, BTreeSet};
-
-    // Fixed framing: page k is records [256k, min(256(k+1), total)). Both
-    // sides fold the commitment over exactly these pages.
-    if staged.counts.page_len(staged.cursor) != Some(records.len() as u64) {
-        return Ok(Err(publish_invalid("publication_page_framing")));
-    }
-    let page_index = staged.cursor / PUBLISH_BATCH_CAP as u64;
-    let fold = match engram_core::client_ops::fold_publication_page(
-        &staged.running_hash,
-        page_index,
-        records,
-    ) {
-        Ok(fold) => fold,
-        Err(refusal) => return Ok(Err(publish_invalid(refusal))),
-    };
-
-    // Position and order, before any read. Strictly increasing keys within a
-    // section rule out duplicates, across pages too (the staged row carries
-    // the last key forward), without looking anything up.
-    let mut last_key = staged.last_key.clone();
-    for (offset, record) in records.iter().enumerate() {
-        let index = staged.cursor + offset as u64;
-        if staged.counts.section_at(index) != Some(record.section()) {
-            return Ok(Err(publish_invalid("publication_record_out_of_position")));
-        }
-        let key = record.order_key();
-        if !staged.counts.starts_section(index) && key <= last_key {
-            return Ok(Err(publish_invalid("publication_record_out_of_order")));
-        }
-        last_key = key;
-    }
-
-    // Closure members: every one must be an object this publication claimed
-    // (or an exact live one it reuses), and never the manifest.
-    let claims = records
-        .iter()
-        .filter_map(|record| match record {
-            PublicationRecord::Object(claim) => Some(claim),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let ids =
-        IdSet::<PUBLISH_BATCH_CAP>::new(claims.iter().map(|claim| claim.object_id).collect())?;
-    let objects = rows.objects(&ids)?;
-    let pending = rows.pending_bindings(&ids)?;
-    let mut bindings = BTreeMap::new();
-    for ((claim, object), binding) in claims.iter().zip(objects).zip(pending) {
-        if claim.object_id == staged.manifest_id {
-            return Ok(Err(publish_invalid("publication_manifest_in_closure")));
-        }
-        let Some(object) = object else {
-            return Ok(Err(publish_conflict("upload_unverified")));
-        };
-        if let Err(refusal) = backup_object_admission(&object) {
-            return Ok(Err(refusal));
-        }
-        if !engram_core::cloud::gateway::is_closure_member_type(object.object_type) {
-            return Ok(Err(publish_invalid("not a closure-member type")));
-        }
-        if object.object_type != claim.object_type
-            || object.wire_len != claim.wire_len
-            || object.wire_b3 != claim.wire_b3
-            || !matches!(object.state, ObjectState::Claimed | ObjectState::Live)
-        {
-            return Ok(Err(publish_conflict("upload_unverified")));
-        }
-        if object.state == ObjectState::Claimed
-            && binding
-                .as_ref()
-                .is_none_or(|binding| binding.pub_id != staged.pub_id)
-        {
-            return Ok(Err(publish_conflict("upload_unverified")));
-        }
-        if let Some(binding) = binding {
-            bindings.insert(claim.object_id, binding);
-        }
-    }
-
-    // Storage reads cannot see rows this page introduces until the batch is
-    // applied, so the page keeps its own view of them: entries it declares
-    // (with whether each is Captured), objects it declares, and, per object
-    // an edge touches, its support count before the page and the edges this
-    // page adds.
-    let mut page_entries = BTreeMap::<EntryPseudonym, bool>::new();
-    let entry_ids = IdSet::new(
-        records
-            .iter()
-            .filter_map(|record| match record {
-                PublicationRecord::Support(edge) => Some(edge.entry_pseudonym),
-                _ => None,
-            })
-            .collect(),
-    )?;
-    let stored_entries = entry_ids
-        .iter()
-        .copied()
-        .zip(rows.generation_entries_by_ids(&staged.device, staged.rank, &entry_ids)?)
-        .map(|(id, row)| (id, row.map(|entry| entry.disposition == 0)))
-        .collect::<BTreeMap<_, _>>();
-    let support_ids = IdSet::new(
-        records
-            .iter()
-            .filter_map(|record| match record {
-                PublicationRecord::Support(edge) => Some(edge.object_id),
-                _ => None,
-            })
-            .collect(),
-    )?;
-    let stored_support = rows
-        .support(&staged.device, staged.rank, &support_ids)?
-        .into_iter()
-        .map(|row| (row.object_id, row.active_entries))
-        .collect::<BTreeMap<_, _>>();
-    let mut page_objects = BTreeSet::<ObjectId>::new();
-    let mut edge_counts = BTreeMap::<ObjectId, (u64, u64)>::new();
-    let mut effects = Vec::new();
-    for record in records {
-        match record {
-            PublicationRecord::Entry(entry) => {
-                let disposition = match entry.disposition {
-                    PublicationDisposition::Captured => 0,
-                    PublicationDisposition::Skipped(_) => 1,
-                    PublicationDisposition::Excluded(_) => 2,
-                };
-                page_entries.insert(entry.entry_pseudonym, disposition == 0);
-                effects.push(Effect::InsertGenerationEntry(GenerationEntryRow {
-                    device: staged.device,
-                    rank: staged.rank,
-                    entry_pseudonym: entry.entry_pseudonym,
-                    disposition,
-                    object_count: entry.object_count,
-                    entry_state: EntryState::Retained,
-                }));
-            }
-            PublicationRecord::Object(claim) => {
-                page_objects.insert(claim.object_id);
-                if let Some(mut binding) = bindings.remove(&claim.object_id) {
-                    binding.in_closure = true;
-                    effects.push(Effect::InsertPending(binding));
-                }
-                effects.push(Effect::InsertSupport(SupportRow {
-                    device: staged.device,
-                    rank: staged.rank,
-                    object_id: claim.object_id,
-                    active_entries: 0,
-                }));
-                effects.push(Effect::UpdateObjectRefcount {
-                    id: claim.object_id,
-                    delta: 1,
-                });
-                effects.push(Effect::UpdateObjectUnreferencedSince {
-                    id: claim.object_id,
-                    at: None,
-                });
-            }
-            PublicationRecord::Support(edge) => {
-                let captured = match page_entries.get(&edge.entry_pseudonym) {
-                    Some(captured) => Some(*captured),
-                    None => stored_entries.get(&edge.entry_pseudonym).copied().flatten(),
-                };
-                match captured {
-                    None => return Ok(Err(publish_invalid("publication_support_entry_missing"))),
-                    Some(false) => {
-                        return Ok(Err(publish_invalid("publication_support_not_captured")))
-                    }
-                    Some(true) => {}
-                }
-                let counted = match edge_counts.get_mut(&edge.object_id) {
-                    Some(counted) => counted,
-                    None => {
-                        let before = if page_objects.contains(&edge.object_id) {
-                            0
-                        } else {
-                            match stored_support.get(&edge.object_id) {
-                                Some(count) => *count,
-                                None => {
-                                    return Ok(Err(publish_invalid(
-                                        "publication_support_object_missing",
-                                    )))
-                                }
-                            }
-                        };
-                        edge_counts.entry(edge.object_id).or_insert((before, 0))
-                    }
-                };
-                counted.1 += 1;
-                effects.push(Effect::InsertEntrySupport {
-                    dev: staged.device,
-                    rank: staged.rank,
-                    entry: edge.entry_pseudonym,
-                    id: edge.object_id,
-                });
-                effects.push(Effect::UpdateSupportActiveEntries {
-                    dev: staged.device,
-                    rank: staged.rank,
-                    id: edge.object_id,
-                    delta: 1,
-                });
-                effects.push(Effect::UpdateEntryEdgesSeen {
-                    dev: staged.device,
-                    rank: staged.rank,
-                    entry: edge.entry_pseudonym,
-                    delta: 1,
-                });
-            }
-        }
-    }
-    // An object counts as supported once, when its first edge arrives: two
-    // edges to one object in one page must not stand in for another object
-    // that has none.
-    let newly_supported = edge_counts
-        .values()
-        .filter(|(before, added)| *before == 0 && *added > 0)
-        .count() as u64;
-    effects.push(Effect::InsertPublicationPage {
-        pub_id: staged.pub_id,
-        page_index,
-        digest: fold.digest,
-    });
-    let mut next = staged.clone();
-    next.cursor = staged.cursor + records.len() as u64;
-    next.running_hash = fold.running;
-    next.last_key = last_key;
-    next.objects_supported = staged.objects_supported.saturating_add(newly_supported);
-    Ok(Ok((effects, next)))
-}
-
-/// Abort a staged publication after a structural refusal.
-///
-/// Without this, a refusal after `HeadCasBegin` would leave the staged
-/// generation holding its (device, rank) until the reservation expires, 12
-/// to 48 hours later. One atomic batch marks the reservation Expired and
-/// makes the `HeadCas` task due now at the same cursor, so the next alarm
-/// runs the staged rollback (`expire_staged_publication_page`), which
-/// unwinds the generation and refunds the reservation. Both writes are
-/// needed: the rollback refuses a reservation whose stored state is not
-/// Expired, and the alarm is armed immediately only for a due task. The
-/// caller must commit this batch and still answer with `refusal`.
-fn abort_staged_publication<S: AccountRows>(
-    rows: &mut S,
-    staged: &StagedRow,
-    reservation: &ReservationRow,
-    now: u64,
-    refusal: RowsError,
-) -> R<Result<PublishReply, RowsError>> {
-    rows.apply(&[
-        Effect::UpdateReservation {
-            pub_id: staged.pub_id,
-            state: ReservationState::Expired,
-            unspent: reservation.unspent_allotment,
-        },
-        Effect::SetTask(TaskRow {
-            kind: TaskKind::HeadCas,
-            cursor: Some(format!(
-                "{}|{}",
-                engram_core::cloud::rows::object_cursor(&staged.pub_id),
-                staged.cursor
-            )),
-            deadline: now,
-        }),
-    ])?;
-    Ok(Err(refusal))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2575,6 +1667,43 @@ impl<B: SqlBackend> SqlRows<B> {
 
     /// Create this family's tables only when it is used, so unrelated account
     /// routes do not pay its schema-write cost.
+    /// Record the account id the first time a request names it. The alarm has
+    /// no request path, and R2 keys are prefixed with the account.
+    pub fn record_account_identity(&self, account_hex: &str) -> R<()> {
+        self.counting
+            .exec_direct(
+                "CREATE TABLE IF NOT EXISTS v2_account_identity (id INTEGER PRIMARY KEY CHECK(id = 1), account TEXT NOT NULL)",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        self.counting
+            .exec_direct(
+                "INSERT OR IGNORE INTO v2_account_identity(id,account) VALUES (1,?)",
+                &[SqlParam::Text(account_hex.to_ascii_lowercase())],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(())
+    }
+
+    pub fn account_identity(&self) -> R<Option<String>> {
+        #[derive(Deserialize)]
+        struct Row {
+            account: String,
+        }
+        self.counting
+            .exec_direct(
+                "CREATE TABLE IF NOT EXISTS v2_account_identity (id INTEGER PRIMARY KEY CHECK(id = 1), account TEXT NOT NULL)",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(self
+            .counting
+            .query_typed::<Row>("SELECT account FROM v2_account_identity WHERE id=1", &[])
+            .map_err(RowsError::Storage)?
+            .first()
+            .map(|row| row.account.clone()))
+    }
+
     pub fn prepare_agent_sync_schema(&self) -> R<()> {
         if self.agent_sync_schema_ready.load(Ordering::SeqCst) {
             return Ok(());
@@ -3396,8 +2525,7 @@ impl<B: SqlBackend> SqlRows<B> {
         // grace once the claim has expired. Its own index keeps that lane a
         // bounded in-order read instead of a walk past every object still
         // inside grace; `claim_expiry` rides along so the expiry test needs
-        // no row lookup. The predicate is `abandoned_session_lane!` in
-        // reclamation_tasks.rs.
+        // no row lookup.
         self.counting
             .exec_direct(
                 "CREATE INDEX IF NOT EXISTS v2_objects_session_abandoned ON v2_objects(unreferenced_since, object_id, claim_expiry) WHERE state=2 AND session_claim_fate=2 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND unreferenced_since IS NOT NULL AND refcount=0",
@@ -4104,44 +3232,60 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
 
     fn published_device_heads(&self) -> R<Vec<PublishedDeviceHead>> {
         #[derive(Deserialize)]
-        struct Head {
+        struct Device {
             #[serde(with = "serde_bytes")]
             device: Vec<u8>,
-            rank: Option<u64>,
-            published_at: Option<u64>,
-            state: Option<i64>,
+            #[serde(default, with = "serde_bytes")]
+            head: Vec<u8>,
         }
-        let rows = self.counting.query_typed::<Head>(
-            "SELECT r.device,h.rank,g.published_at,g.state FROM v2_roster r LEFT JOIN v2_heads h ON h.device=r.device LEFT JOIN v2_generations g ON g.device=h.device AND g.rank=h.rank ORDER BY r.device LIMIT 65", &[]
+        #[derive(Deserialize)]
+        struct Head {
+            rank: u64,
+            published_at: u64,
+            state: u64,
+            #[serde(with = "serde_bytes")]
+            manifest_id: Vec<u8>,
+        }
+        // Roster membership is bounded before resolving each head through the
+        // generation primary key. No object or generation payload is hydrated.
+        let devices = self.counting.query_typed::<Device>(
+            "SELECT r.device,COALESCE(f.head,x'') AS head FROM v2_roster r LEFT JOIN v3_floors f ON f.device=r.device ORDER BY r.device LIMIT 65", &[]
         ).map_err(RowsError::Storage)?;
-        if rows.len() > 64 {
+        if devices.len() > 64 {
             return Err(RowsError::InvalidInput(
                 "account state roster exceeds 64 devices".into(),
             ));
         }
-        rows.into_iter()
-            .filter(|row| row.rank.is_some())
-            .map(|row| {
-                let row = row.into_inner();
-                if row.state != Some(1) {
-                    return Err(RowsError::Storage(
-                        "published head generation missing or not retained".into(),
-                    ));
-                }
-                Ok(PublishedDeviceHead {
-                    device: fixed(row.device, "device")?,
-                    number: row.rank.unwrap(),
-                    at_ms: row.published_at.ok_or_else(|| {
-                        RowsError::Storage("published head timestamp missing".into())
-                    })?,
-                })
-            })
-            .collect()
+        let mut heads = Vec::new();
+        for row in devices {
+            if row.head.is_empty() {
+                continue;
+            }
+            let device = fixed(row.device.clone(), "device")?;
+            let generation = self.counting.query_typed::<Head>(
+                "SELECT rank,published_at,state,manifest_id FROM v3_generations WHERE device=? ORDER BY rank DESC LIMIT 1",
+                &[SqlParam::Blob(device.to_vec())],
+            ).map_err(RowsError::Storage)?;
+            let generation = generation
+                .first()
+                .ok_or_else(|| RowsError::Storage("published head generation missing".into()))?;
+            if generation.state != 0 || generation.manifest_id != row.head {
+                return Err(RowsError::Storage(
+                    "published head generation missing or not retained".into(),
+                ));
+            }
+            heads.push(PublishedDeviceHead {
+                device,
+                number: generation.rank,
+                at_ms: generation.published_at,
+            });
+        }
+        Ok(heads)
     }
 
     fn newest_published_generation(&self) -> R<Option<PublishedDeviceHead>> {
-        // This index contains generation metadata only, never object rows.
-        self.counting.exec_direct("CREATE INDEX IF NOT EXISTS v2_generations_published_at ON v2_generations(published_at,device,rank) WHERE state<>0", &[]).map_err(RowsError::Storage)?;
+        // Build a metadata-only index lazily, only while snapshots are enabled.
+        self.counting.exec_direct("CREATE INDEX IF NOT EXISTS v3_generations_published_at ON v3_generations(published_at,device,rank)", &[]).map_err(RowsError::Storage)?;
         #[derive(Deserialize)]
         struct Published {
             #[serde(with = "serde_bytes")]
@@ -4150,10 +3294,10 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             published_at: u64,
         }
         self.counting.query_typed::<Published>(
-            "SELECT device,rank,published_at FROM v2_generations INDEXED BY v2_generations_published_at WHERE state<>0 ORDER BY published_at DESC,device DESC,rank DESC LIMIT 1", &[]
+            "SELECT device,rank,published_at FROM v3_generations INDEXED BY v3_generations_published_at ORDER BY published_at DESC,device DESC,rank DESC LIMIT 1", &[]
         ).map_err(RowsError::Storage)?.into_iter().next().map(|row| {
-            let row = row.into_inner();
-            Ok(PublishedDeviceHead { device: fixed(row.device, "device")?, number: row.rank, at_ms: row.published_at })
+            let row=row.into_inner();
+            Ok(PublishedDeviceHead { device:fixed(row.device,"device")?,number:row.rank,at_ms:row.published_at })
         }).transpose()
     }
 
@@ -5944,316 +5088,6 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 }
 
-/// A staged head commit may still own an expired reservation. Delay retrying
-/// its refund instead of repeatedly firing an alarm for the same past expiry.
-const RESERVATION_SWEEP_STAGED_RETRY_MS: u64 = 15 * 60 * 1_000;
-
-/// Drain one claim page from one expired, unstaged reservation. Removing each
-/// binding in the same transaction as its refund makes retries harmless.
-/// Committed reservations are excluded; only expired open allotments refund.
-pub fn sweep_reservations_page<S: AccountRows>(rows: &mut S, now: u64) -> R<bool> {
-    rows.set_request_time(now);
-    if !rows
-        .task(TaskKind::ReservationSweep)?
-        .is_some_and(|task| task.deadline <= now)
-    {
-        return Ok(false);
-    }
-    crate::do_rows::route("reservation-sweep");
-    let page = rows.expired_reservations(now, None)?;
-    for reservation in page.rows {
-        if rows.staged_settlement(&reservation.pub_id)?.is_some() {
-            continue;
-        }
-        let claims = rows.reservation_claims(&reservation.pub_id, None)?;
-        let mut refund = reservation.unspent_allotment;
-        let mut effects = Vec::new();
-        for claim in claims.rows {
-            // Stored open reservations are expired in this sweep, so their
-            // pending bindings expose DeletePending, never committed Live.
-            refund = refund
-                .checked_add(claim.wire_len)
-                .ok_or_else(|| publish_invalid("reservation refund overflow"))?;
-            effects.push(Effect::UpdateObjectState {
-                id: claim.object_id,
-                state: ObjectState::DeletePending,
-            });
-            effects.push(Effect::UpdateObjectUnreferencedSince {
-                id: claim.object_id,
-                at: Some(now),
-            });
-            effects.push(Effect::SetObjectRefunded {
-                id: claim.object_id,
-                refunded: true,
-            });
-            effects.push(Effect::RemovePending(claim.object_id));
-        }
-        let mut registers = rows.registers()?;
-        registers.used_bytes = registers
-            .used_bytes
-            .checked_sub(refund)
-            .ok_or_else(|| publish_invalid("quota accounting underflow"))?;
-        effects.push(Effect::UpdateRegisters(registers));
-        effects.push(Effect::UpdateReservation {
-            pub_id: reservation.pub_id,
-            state: if claims.next.is_some() {
-                ReservationState::Open
-            } else {
-                ReservationState::Expired
-            },
-            unspent: 0,
-        });
-        if claims.next.is_none() {
-            effects.push(Effect::RemoveReservationHolds(reservation.pub_id));
-            effects.push(Effect::ClearPublicationReplay(reservation.pub_id));
-        }
-        rows.apply(&effects)?;
-        crate::do_rows::page(false);
-        return Ok(true);
-    }
-    // Session claims that were never settled leave through the same task:
-    // one page per alarm, like a reservation above.
-    let swept = if let Some(mut effects) =
-        engram_core::cloud::rows::sweep_expired_session_claims(&*rows, now)?
-    {
-        // A claim the sweep expires is `DeletePending`, and one no head ever
-        // named is claimable at once: core `claim_delete` waives the grace
-        // window for it. The delete-claim task may already be armed for a
-        // grace end days away, and arming it only when absent would leave it
-        // there, so pull it forward to now.
-        if effects.iter().any(|effect| {
-            matches!(
-                effect,
-                Effect::UpdateObjectState {
-                    state: ObjectState::DeletePending,
-                    ..
-                }
-            )
-        }) {
-            let wake_now = reclamation_tasks::arm_effect(&*rows, TaskKind::DeleteClaim, now)?;
-            effects.extend(wake_now);
-        }
-        rows.apply(&effects)?;
-        true
-    } else {
-        false
-    };
-    let reservation = rows.earliest_open_reservation_expiry()?.map(|deadline| {
-        if deadline <= now {
-            now.saturating_add(RESERVATION_SWEEP_STAGED_RETRY_MS)
-        } else {
-            deadline
-        }
-    });
-    let earliest = reservation
-        .into_iter()
-        .chain(rows.earliest_session_claim_expiry()?)
-        .min();
-    let effect = match earliest {
-        // The session deadline is the persisted page continuation or recheck;
-        // only skipped staged reservations are delayed above.
-        Some(deadline) => Effect::SetTask(TaskRow {
-            kind: TaskKind::ReservationSweep,
-            cursor: None,
-            deadline,
-        }),
-        None => Effect::ClearTask(TaskKind::ReservationSweep),
-    };
-    rows.apply(&[effect])?;
-    crate::do_rows::page(earliest.is_none_or(|deadline| deadline > now.saturating_add(1)));
-    Ok(swept)
-}
-
-/// Materialize at most one page for the publication claim. The page is derived
-/// data: visibility is determined by the committed reservation and pending
-/// binding, so this task cannot change whether readers see the publication.
-pub fn materialize_publication_page<S: AccountRows>(
-    rows: &mut S,
-    pub_id: PubId,
-    after: Option<Cursor>,
-    now: u64,
-) -> R<Option<Cursor>> {
-    rows.set_request_time(now);
-    let reservation = rows
-        .reservation(&pub_id)?
-        .ok_or_else(|| publish_conflict("reservation_missing"))?;
-    if !matches!(
-        reservation.state,
-        ReservationState::Committed | ReservationState::Expired
-    ) {
-        return Err(publish_conflict("publication_not_settled"));
-    }
-    let page = rows.reservation_claims(&pub_id, after)?;
-    let mut effects = Vec::with_capacity(page.rows.len() * 3 + 1);
-    for claim in page.rows {
-        effects.push(Effect::UpdateObjectState {
-            id: claim.object_id,
-            state: if reservation.state == ReservationState::Committed && claim.in_closure {
-                ObjectState::Live
-            } else {
-                ObjectState::DeletePending
-            },
-        });
-        if reservation.state == ReservationState::Expired || !claim.in_closure {
-            effects.push(Effect::UpdateObjectUnreferencedSince {
-                id: claim.object_id,
-                at: Some(now),
-            });
-        }
-        if reservation.state == ReservationState::Expired {
-            // An expired staged publication refunded its whole reservation,
-            // these uploads' bytes included, when it rolled back.
-            effects.push(Effect::SetObjectRefunded {
-                id: claim.object_id,
-                refunded: true,
-            });
-        }
-        effects.push(Effect::RemovePending(claim.object_id));
-    }
-    match &page.next {
-        Some(cursor) => effects.push(Effect::SetTask(TaskRow {
-            kind: TaskKind::PublicationMaterialize,
-            cursor: Some(format!(
-                "{}:{cursor}",
-                engram_core::cloud::rows::object_cursor(&pub_id)
-            )),
-            deadline: now,
-        })),
-        None => effects.extend([
-            Effect::ClearPublicationReplay(pub_id),
-            Effect::ClearTask(TaskKind::PublicationMaterialize),
-        ]),
-    }
-    rows.apply(&effects)?;
-    Ok(page.next)
-}
-
-/// Roll back one bounded slice of an abandoned staged publication. Support is
-/// removed before entry membership and the generation row is removed last, so
-/// the open reservation holds every claimed object until rollback completes.
-pub fn expire_staged_publication_page<S: AccountRows>(
-    rows: &mut S,
-    pub_id: PubId,
-    phase_cursor: Option<Cursor>,
-    now: u64,
-) -> R<Option<Cursor>> {
-    rows.set_request_time(now);
-    let reservation = rows
-        .reservation(&pub_id)?
-        .ok_or_else(|| publish_conflict("reservation_missing"))?;
-    if reservation.state != ReservationState::Expired {
-        return Err(publish_conflict("reservation_not_expired"));
-    }
-    let staged = rows
-        .staged_settlement(&pub_id)?
-        .ok_or_else(|| publish_conflict("head_cas_not_begun"))?;
-    let (phase, after) = match phase_cursor.as_deref() {
-        None | Some("support:") => ("support", None),
-        Some(cursor) if cursor.starts_with("support:") => {
-            ("support", Some(cursor["support:".len()..].to_owned()))
-        }
-        Some("entries:") => ("entries", None),
-        Some(cursor) if cursor.starts_with("entries:") => {
-            ("entries", Some(cursor["entries:".len()..].to_owned()))
-        }
-        Some(_) => return Err(publish_invalid("invalid_expiry_cursor")),
-    };
-    let task_cursor = |cursor: &str| {
-        format!(
-            "{}|{cursor}",
-            engram_core::cloud::rows::object_cursor(&pub_id)
-        )
-    };
-
-    if phase == "support" {
-        let page = rows.closure_page(&staged.device, staged.rank, after)?;
-        let objects = rows.objects(&IdSet::new(page.rows.clone())?)?;
-        let mut effects = Vec::with_capacity(page.rows.len() * 3 + 1);
-        for (id, object) in page.rows.into_iter().zip(objects) {
-            effects.push(Effect::UpdateObjectRefcount { id, delta: -1 });
-            // Installing the object's closure record (`HeadCasPage`) cleared
-            // its `unreferenced_since`.
-            // When this was its last reference, stamp it again exactly as
-            // `reclamation::demote_entry` does for a refcount reaching zero:
-            // otherwise a reused object nothing else references is never
-            // claimed for deletion, because the delete-claim walk only visits
-            // stamped objects.
-            if object.is_none_or(|object| object.refcount <= 1) {
-                effects.push(Effect::UpdateObjectUnreferencedSince { id, at: Some(now) });
-            }
-            effects.push(Effect::DeleteSupport {
-                dev: staged.device,
-                rank: staged.rank,
-                id,
-            });
-        }
-        let next = page
-            .next
-            .map(|cursor| format!("support:{cursor}"))
-            .unwrap_or_else(|| "entries:".into());
-        effects.push(Effect::SetTask(TaskRow {
-            kind: TaskKind::ExpirySweep,
-            cursor: Some(task_cursor(&next)),
-            deadline: now,
-        }));
-        rows.apply(&effects)?;
-        return Ok(Some(next));
-    }
-
-    let page = rows.generation_entries(&staged.device, staged.rank, after)?;
-    let mut effects = page
-        .rows
-        .into_iter()
-        .map(|entry| Effect::DeleteGenerationEntry {
-            dev: staged.device,
-            rank: staged.rank,
-            entry: entry.entry_pseudonym,
-        })
-        .collect::<Vec<_>>();
-    if let Some(cursor) = page.next {
-        let next = format!("entries:{cursor}");
-        effects.push(Effect::SetTask(TaskRow {
-            kind: TaskKind::ExpirySweep,
-            cursor: Some(task_cursor(&next)),
-            deadline: now,
-        }));
-        rows.apply(&effects)?;
-        return Ok(Some(next));
-    }
-
-    let mut registers = rows.registers()?;
-    // A staged publication has not committed: none of its new claims are Live.
-    // Reused Live objects have separate charges and never consume the reservation's allotment.
-    registers.used_bytes = registers
-        .used_bytes
-        .checked_sub(reservation.bytes)
-        .ok_or_else(|| publish_invalid("quota accounting underflow"))?;
-    effects.extend([
-        Effect::DeleteGeneration {
-            dev: staged.device,
-            rank: staged.rank,
-        },
-        Effect::UpdateReservation {
-            pub_id,
-            state: ReservationState::Expired,
-            unspent: 0,
-        },
-        Effect::RemoveReservationHolds(pub_id),
-        Effect::ClearStagedSettlement(pub_id),
-        Effect::ClearPublicationReplay(pub_id),
-        Effect::ClearTask(TaskKind::HeadCas),
-        Effect::ClearTask(TaskKind::ExpirySweep),
-        Effect::SetTask(TaskRow {
-            kind: TaskKind::PublicationMaterialize,
-            cursor: Some(engram_core::cloud::rows::object_cursor(&pub_id)),
-            deadline: now,
-        }),
-        Effect::UpdateRegisters(registers),
-    ]);
-    rows.apply(&effects)?;
-    Ok(None)
-}
-
 impl<B: SqlBackend> SqlRows<B> {
     /// Refuse to issue an upload receipt once a purge has started. A purge
     /// lists and deletes the account's objects; a receipt issued during it
@@ -7010,347 +5844,6 @@ mod index_membership_tests {
         }
     }
 
-    const ROOT_SESSION: SessionRef = [0x51; 16];
-    const FORMER_HOLDER: Pseudonym = [1; 16];
-    const CURRENT_HOLDER: Pseudonym = [2; 16];
-
-    fn roots_object(id: u8) -> ObjectRow {
-        ObjectRow {
-            object_id: [id; 16],
-            object_type: engram_core::envelope::ObjectType::Slab as u8,
-            session_provenance: Some(SessionProvenance {
-                session_ref: ROOT_SESSION,
-                claim_seq: 1,
-                first_seq: 1,
-                last_seq: 1,
-                account_generation: 0,
-                key_epoch: 0,
-            }),
-            ..regression_object()
-        }
-    }
-
-    fn install_roots_history<S: AccountRows>(rows: &mut S) {
-        let mut effects: Vec<_> = [3, 4, 8, 9, 10]
-            .into_iter()
-            .map(|id| Effect::InsertObject(roots_object(id)))
-            .collect();
-        for (index, level, children) in [
-            (8, IndexLevel::Super, vec![(9, IndexChildKind::LeafIndex)]),
-            (
-                9,
-                IndexLevel::Leaf,
-                vec![(3, IndexChildKind::Slab), (4, IndexChildKind::Slab)],
-            ),
-            (10, IndexLevel::Leaf, vec![(4, IndexChildKind::Slab)]),
-        ] {
-            effects.push(Effect::UpsertIndexRegistration(IndexRegistration {
-                index_id: [index; 16],
-                level,
-                child_count: children.len() as u64,
-                set_digest: [0; 32],
-                finalized: true,
-                declared_at: 0,
-                declared_by: FORMER_HOLDER,
-            }));
-            for (child, kind) in children {
-                effects.push(Effect::InsertIndexChild {
-                    index_id: [index; 16],
-                    child: IndexChild {
-                        child_id: [child; 16],
-                        kind,
-                    },
-                });
-            }
-        }
-        rows.apply(&effects).unwrap();
-        attest_roots(rows, FORMER_HOLDER, &[8], 1);
-        // Handoff prepares a successor's hold without releasing the source's
-        // roots. Only the successor's settled-head attestation may release them.
-        rows.apply(&[Effect::SetSessionSettleHold(SessionSettleHold {
-            session_ref: ROOT_SESSION,
-            holder: CURRENT_HOLDER,
-            committed: None,
-            provisional: Some(SessionHoldToken {
-                candidate_generation: 0,
-                seq: 2,
-                blob_b3: [2; 32],
-                roots: vec![[10; 16]],
-            }),
-        })])
-        .unwrap();
-    }
-
-    fn attest_roots<S: AccountRows>(rows: &mut S, device: Pseudonym, ids: &[u8], seq: u64) {
-        let roots: Vec<_> = ids.iter().map(|id| [*id; 16]).collect();
-        let effects = reclamation_tasks::session_roots_attest_effects(
-            rows,
-            &ROOT_SESSION,
-            &device,
-            &roots,
-            seq,
-        )
-        .unwrap();
-        rows.apply(&effects).unwrap();
-    }
-
-    fn settle_roots_hold<S: AccountRows>(rows: &mut S, device: Pseudonym, seq: u64) {
-        rows.apply(&[Effect::SetSessionSettleHold(SessionSettleHold {
-            session_ref: ROOT_SESSION,
-            holder: device,
-            committed: Some(SessionHoldToken {
-                candidate_generation: 0,
-                seq,
-                blob_b3: [seq as u8; 32],
-                roots: vec![],
-            }),
-            provisional: None,
-        })])
-        .unwrap();
-        let effects =
-            clear_settled_session_hold(rows, &ROOT_SESSION, &device, (seq, [seq as u8; 32]))
-                .unwrap();
-        rows.apply(&effects).unwrap();
-    }
-
-    fn check_released_roots<S: AccountRows>(rows: &mut S) {
-        install_roots_history(rows);
-        assert!(rows.session_root_protected(&[3; 16]).unwrap());
-        assert_eq!(
-            rows.session_roots(&ROOT_SESSION, &FORMER_HOLDER)
-                .unwrap()
-                .unwrap()
-                .roots,
-            vec![[8; 16]]
-        );
-        let effects =
-            clear_settled_session_hold(rows, &ROOT_SESSION, &CURRENT_HOLDER, (2, [2; 32])).unwrap();
-        rows.apply(&effects).unwrap();
-        assert!(
-            rows.session_root_protected(&[3; 16]).unwrap(),
-            "settlement alone must retain former roots"
-        );
-        attest_roots(rows, CURRENT_HOLDER, &[10], 2);
-        assert_eq!(
-            rows.object(&[3; 16]).unwrap().unwrap().unreferenced_since,
-            Some(rows.request_time()),
-            "former-only slab must start grace at supersession"
-        );
-        assert!(rows
-            .session_roots(&ROOT_SESSION, &FORMER_HOLDER)
-            .unwrap()
-            .is_none());
-        for id in [8, 9, 3] {
-            assert!(!rows.session_root_protected(&[id; 16]).unwrap());
-            assert_eq!(
-                rows.object(&[id; 16]).unwrap().unwrap().unreferenced_since,
-                Some(rows.request_time())
-            );
-        }
-        assert!(rows.session_root_protected(&[4; 16]).unwrap());
-        assert_eq!(
-            rows.object(&[4; 16]).unwrap().unwrap().unreferenced_since,
-            Some(1),
-            "shared slab must not restart grace while the new root protects it"
-        );
-        assert_eq!(
-            rows.session_roots(&ROOT_SESSION, &CURRENT_HOLDER)
-                .unwrap()
-                .unwrap()
-                .roots,
-            vec![[10; 16]]
-        );
-    }
-
-    #[test]
-    fn settled_head_attestation_releases_only_superseded_roots() {
-        let mut sql = regression_rows();
-        sql.set_request_time(100);
-        check_released_roots(&mut sql);
-        let mut mem = MemRows::new();
-        mem.set_request_time(100);
-        check_released_roots(&mut mem);
-    }
-
-    fn check_late_attestation<S: AccountRows>(rows: &mut S) {
-        install_roots_history(rows);
-        settle_roots_hold(rows, CURRENT_HOLDER, 2);
-        attest_roots(rows, CURRENT_HOLDER, &[10], 2);
-        assert_eq!(
-            rows.session_attested_seq(&ROOT_SESSION, &FORMER_HOLDER)
-                .unwrap(),
-            Some(2),
-            "superseded holder must inherit the newer attestation fence"
-        );
-        assert!(matches!(reclamation_tasks::session_roots_attest_effects(
-            rows, &ROOT_SESSION, &FORMER_HOLDER, &[[8; 16]], 1,
-        ), Err(RowsError::Conflict(code)) if code == "session_attestation_stale"));
-        assert!(rows
-            .session_roots(&ROOT_SESSION, &FORMER_HOLDER)
-            .unwrap()
-            .is_none());
-        assert!(rows.session_root_protected(&[4; 16]).unwrap());
-    }
-
-    #[test]
-    fn superseded_holder_cannot_restore_roots_with_late_attestation() {
-        check_late_attestation(&mut regression_rows());
-        check_late_attestation(&mut MemRows::new());
-    }
-
-    fn check_off_register_attestation<S: AccountRows>(rows: &mut S) {
-        install_roots_history(rows);
-        // Drop the uncommitted successor hold as a cancelled candidate, not a
-        // settlement: it must not advance the settled-head register.
-        rows.apply(&[Effect::SetSessionSettleHold(SessionSettleHold {
-            session_ref: ROOT_SESSION,
-            holder: CURRENT_HOLDER,
-            committed: None,
-            provisional: None,
-        })])
-        .unwrap();
-        assert_eq!(rows.session_max_settled_seq(&ROOT_SESSION).unwrap(), None);
-        attest_roots(rows, CURRENT_HOLDER, &[10], 1);
-        assert!(rows.session_root_protected(&[3; 16]).unwrap());
-        settle_roots_hold(rows, [3; 16], 3);
-        // Below and above the settled register are both insufficient evidence
-        // to release another holder, even when they exceed its attested seq.
-        for seq in [2, 4] {
-            attest_roots(rows, CURRENT_HOLDER, &[10], seq);
-            assert_eq!(
-                rows.session_roots(&ROOT_SESSION, &FORMER_HOLDER)
-                    .unwrap()
-                    .map(|row| row.roots),
-                Some(vec![[8; 16]]),
-                "off-register attestation must retain former roots"
-            );
-            assert_eq!(
-                rows.session_attested_seq(&ROOT_SESSION, &FORMER_HOLDER)
-                    .unwrap(),
-                Some(1)
-            );
-            assert_eq!(
-                rows.object(&[3; 16]).unwrap().unwrap().unreferenced_since,
-                Some(1)
-            );
-        }
-    }
-
-    #[test]
-    fn attestation_off_settled_sequence_preserves_other_devices_roots() {
-        check_off_register_attestation(&mut regression_rows());
-        check_off_register_attestation(&mut MemRows::new());
-    }
-
-    fn check_settled_register<S: AccountRows>(rows: &mut S) {
-        assert_eq!(rows.session_max_settled_seq(&ROOT_SESSION).unwrap(), None);
-        settle_roots_hold(rows, FORMER_HOLDER, 10);
-        settle_roots_hold(rows, CURRENT_HOLDER, 8);
-        assert_eq!(
-            rows.session_max_settled_seq(&ROOT_SESSION).unwrap(),
-            Some(10),
-            "late settlement must not lower the settled register"
-        );
-        assert_eq!(rows.session_max_settled_seq(&[0xff; 16]).unwrap(), None);
-        assert!(rows
-            .apply(&[
-                Effect::SetSessionMaxSettledSeq {
-                    session_ref: ROOT_SESSION,
-                    seq: 11
-                },
-                Effect::SetSessionMaxSettledSeq {
-                    session_ref: ROOT_SESSION,
-                    seq: u64::MAX
-                },
-            ])
-            .is_err());
-        assert_eq!(
-            rows.session_max_settled_seq(&ROOT_SESSION).unwrap(),
-            Some(10),
-            "failed settlement must roll back its register write"
-        );
-    }
-
-    #[test]
-    fn settled_sequence_register_is_monotonic_transactional_and_session_scoped() {
-        check_settled_register(&mut regression_rows());
-        check_settled_register(&mut MemRows::new());
-    }
-
-    fn check_root_device_pages<S: AccountRows>(rows: &mut S) {
-        let device = |n: u16| {
-            let mut id = [0; 16];
-            id[..2].copy_from_slice(&n.to_be_bytes());
-            id
-        };
-        let mut effects = vec![Effect::InsertObject(roots_object(10))];
-        for n in 0..259 {
-            for id in [3, 8] {
-                effects.push(Effect::InsertSessionRoot {
-                    session_ref: ROOT_SESSION,
-                    device: device(n),
-                    object_id: [id; 16],
-                });
-            }
-            effects.push(Effect::SetSessionAttestedSeq {
-                session_ref: ROOT_SESSION,
-                device: device(n),
-                seq: if n == 257 {
-                    5
-                } else if n == 258 {
-                    6
-                } else {
-                    1
-                },
-            });
-        }
-        effects.push(Effect::InsertSessionRoot {
-            session_ref: [0xff; 16],
-            device: FORMER_HOLDER,
-            object_id: [3; 16],
-        });
-        effects.push(Effect::SetSessionMaxSettledSeq {
-            session_ref: ROOT_SESSION,
-            seq: 5,
-        });
-        rows.apply(&effects).unwrap();
-        let first = rows.session_root_devices(&ROOT_SESSION, None).unwrap();
-        assert_eq!(first, (0..256).map(device).collect::<Vec<_>>());
-        let second = rows
-            .session_root_devices(&ROOT_SESSION, first.last().copied())
-            .unwrap();
-        assert_eq!(second, vec![device(256), device(257), device(258)]);
-        assert!(rows
-            .session_root_devices(&ROOT_SESSION, second.last().copied())
-            .unwrap()
-            .is_empty());
-        attest_roots(rows, CURRENT_HOLDER, &[10], 5);
-        assert!(
-            rows.session_roots(&ROOT_SESSION, &device(256))
-                .unwrap()
-                .is_none(),
-            "supersession must reach the second device page"
-        );
-        assert_eq!(
-            rows.session_attested_seq(&ROOT_SESSION, &device(256))
-                .unwrap(),
-            Some(5)
-        );
-        assert_eq!(
-            rows.session_root_devices(&ROOT_SESSION, None).unwrap(),
-            vec![device(257), device(258), CURRENT_HOLDER]
-        );
-        assert!(rows
-            .session_roots(&[0xff; 16], &FORMER_HOLDER)
-            .unwrap()
-            .is_some());
-    }
-
-    #[test]
-    fn session_root_devices_are_keyset_paged_across_all_holders() {
-        check_root_device_pages(&mut regression_rows());
-        check_root_device_pages(&mut MemRows::new());
-    }
     #[test]
     fn sql_earliest_session_claim_expiry_skips_null_rows() {
         let mut rows = regression_rows();
@@ -7509,7 +6002,7 @@ mod index_membership_tests {
         ])
         .unwrap();
         // The release instant is an arbitrary time past one grace window.
-        let released_at = reclamation_tasks::RECLAMATION_GRACE_MS + 5;
+        let released_at = engram_core::cloud::reclamation::RECLAMATION_GRACE_MS + 5;
         rows.set_request_time(released_at);
         rows.apply(&[Effect::RemoveSessionRoot {
             session_ref: [5; 16],

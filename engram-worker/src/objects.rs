@@ -1,44 +1,8 @@
 //! R2 ciphertext object plane. Publication PUTs authenticate a server-issued
 //! claim receipt at the edge and never enter the account Durable Object.
 
-use engram_core::cloud::gateway::retired_object_tombstone_token;
-
 use crate::auth;
-use std::cell::Cell;
-use std::rc::Rc;
 use worker::*;
-
-// Workers allow six simultaneous outbound operations, including R2 binding
-// head() calls, while waiting for response headers. Use the same bound in the
-// account Durable Object: https://developers.cloudflare.com/workers/platform/limits/#simultaneous-open-connections
-pub(crate) const R2_HEAD_CONCURRENCY: usize = 6;
-
-#[derive(Clone, Default)]
-pub(crate) struct TestHeadConcurrency {
-    in_flight: Rc<Cell<usize>>,
-    maximum: Rc<Cell<usize>>,
-}
-
-impl TestHeadConcurrency {
-    pub(crate) fn maximum(&self) -> usize {
-        self.maximum.get()
-    }
-
-    fn start(&self) -> TestHeadInFlight {
-        let current = self.in_flight.get() + 1;
-        self.in_flight.set(current);
-        self.maximum.set(self.maximum.get().max(current));
-        TestHeadInFlight(self.clone())
-    }
-}
-
-struct TestHeadInFlight(TestHeadConcurrency);
-
-impl Drop for TestHeadInFlight {
-    fn drop(&mut self) {
-        self.0.in_flight.set(self.0.in_flight.get() - 1);
-    }
-}
 
 fn bucket(env: &Env) -> Result<Bucket> {
     env.bucket("ENGRAM_OBJECTS")
@@ -70,86 +34,30 @@ fn bytes_match_binding(body: &[u8], object_type: u8, bytes: u64, wire_b3: &[u8; 
         && blake3::hash(body).as_bytes() == wire_b3
 }
 
-async fn exact_r2_binding(
-    bucket: &Bucket,
-    key: &str,
-    bytes: u64,
-    wire_b3: &[u8; 32],
-    reservation_digest: &[u8; 32],
-) -> Result<bool> {
-    Ok(
-        existing_r2_binding(bucket, key, bytes, wire_b3, reservation_digest)
-            .await?
-            .unwrap_or(false),
-    )
-}
-
-/// `None` when no object is stored under `key`; otherwise whether the stored
-/// object's size and metadata match this binding exactly.
-async fn existing_r2_binding(
-    bucket: &Bucket,
-    key: &str,
-    bytes: u64,
-    wire_b3: &[u8; 32],
-    reservation_digest: &[u8; 32],
-) -> Result<Option<bool>> {
-    let Some(object) = bucket.head(key).await? else {
-        return Ok(None);
-    };
-    let metadata = object.custom_metadata()?;
-    Ok(Some(
-        object.size() == bytes
-            && metadata
-                .get("len")
-                .is_some_and(|value| value == &bytes.to_string())
-            && metadata
-                .get("b3")
-                .is_some_and(|value| value == &hex(wire_b3))
-            && metadata
-                .get("res")
-                .is_some_and(|value| value == &hex(reservation_digest)),
-    ))
-}
-
-/// Test-only response header naming whether the edge attempted the R2 write
-/// (`attempted`) or answered from the object already stored (`skipped`). Set
-/// only when the row-counter test binding is present.
 const HEADER_TEST_R2_PUT: &str = "x-engram-test-r2-put";
-
-/// Whether R2 holds `object_id` with exactly this size and `b3` digest
-/// metadata, read with one HEAD so the object body never enters the Durable
-/// Object. The edge writes `b3` at PUT after hashing the body, so a match
-/// means the claimed bytes landed. This is the one check before anything
-/// becomes `Live`: publish admission, session settlement and session roots
-/// attestation all call it.
-pub(crate) async fn r2_object_matches_binding(
-    env: &Env,
-    account: &str,
-    object_id: &[u8; 16],
-    bytes: u64,
-    wire_b3: &[u8; 32],
-    test_concurrency: TestHeadConcurrency,
-) -> Result<bool> {
-    // Test counters measure actual concurrent HEADs without adding latency.
-    let _test_in_flight = if crate::test_hooks_enabled(env) {
-        let tracker = test_concurrency.start();
-        Some(tracker)
-    } else {
-        None
-    };
-    let key = object_key(account, object_id);
-    let Some(object) = bucket(env)?.head(key).await? else {
-        return Ok(false);
-    };
-    let metadata = object.custom_metadata()?;
-    Ok(object.size() == bytes
-        && metadata
-            .get("b3")
-            .is_some_and(|value| value == &hex(wire_b3)))
-}
 
 fn typed_upload_error(status: u16, code: &str) -> Result<Response> {
     Ok(Response::from_json(&serde_json::json!({ "code": code }))?.with_status(status))
+}
+
+fn attach_edge_operations(
+    response: &mut Response,
+    env: &Env,
+    operations: crate::metering::MeterDelta,
+) -> Result<()> {
+    if crate::test_hooks_enabled(env) {
+        for (name, value) in [
+            (
+                "x-engram-test-edge-worker-requests",
+                operations.worker_requests,
+            ),
+            ("x-engram-test-edge-r2-class-a", operations.r2_class_a_ops),
+            ("x-engram-test-edge-r2-class-b", operations.r2_class_b_ops),
+        ] {
+            response.headers_mut().set(name, &value.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 // Authenticated production uploads succeed at 1,310,763 bytes and disconnect
@@ -160,252 +68,6 @@ const MAX_BUFFERED_OBJECT_WIRE_BYTES: u64 = engram_core::envelope::EDGE_OBJECT_W
 
 fn exceeds_edge_buffer_limit(bytes: u64) -> bool {
     bytes > MAX_BUFFERED_OBJECT_WIRE_BYTES
-}
-
-pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<Response> {
-    use engram_core::client_ops::{
-        publish_claims_digest, ClaimReceipt, PublishClaim, ReceiptDomain,
-    };
-    use futures_util::StreamExt;
-
-    let credentials = match auth::verify_request_jwt(&req, env).await {
-        Ok(credentials) => credentials,
-        Err(response) => return response,
-    };
-    if !credentials.is_worker_token() {
-        return typed_upload_error(403, "device_token_required");
-    }
-    let account_hex = match auth::account_hex_from_sub(&credentials.sub) {
-        Some(hex) => hex,
-        None => return typed_upload_error(401, "malformed_account_identity"),
-    };
-    let account_id = match parse_hex::<16>(&account_hex) {
-        Ok(account_id) => account_id,
-        Err(_) => return typed_upload_error(401, "malformed_account_identity"),
-    };
-    let Some(object_path) = canonical_object_path(&account_hex, object_id) else {
-        return typed_upload_error(400, "malformed_object_id");
-    };
-    let declared_length = match req
-        .headers()
-        .get("content-length")?
-        .and_then(|value| value.parse::<u64>().ok())
-    {
-        Some(length) => length,
-        None => return typed_upload_error(411, "content_length_required"),
-    };
-    if exceeds_edge_buffer_limit(declared_length) {
-        return typed_upload_error(413, "object_exceeds_edge_buffer_limit");
-    }
-
-    let expected_domain = match req.headers().get(crate::CLAIM_DOMAIN_HEADER)?.as_deref() {
-        Some("publish") => ReceiptDomain::Publish,
-        Some("session") => ReceiptDomain::Session,
-        Some(_) => return typed_upload_error(400, "claim_domain_invalid"),
-        None => return typed_upload_error(400, "claim_domain_required"),
-    };
-    let receipt = match req.headers().get(crate::CLAIM_RECEIPT_HEADER)? {
-        Some(value) => match decode_publish_header::<ClaimReceipt>(&value) {
-            Ok(receipt) => receipt,
-            Err(code) => return typed_upload_error(400, code),
-        },
-        None => None,
-    };
-    let Some(receipt) = receipt else {
-        return typed_upload_error(403, "claim_receipt_required");
-    };
-    let claim_batch = match req.headers().get(crate::CLAIM_BATCH_HEADER)? {
-        Some(value) => match decode_publish_header::<Vec<PublishClaim>>(&value) {
-            Ok(batch) => batch,
-            Err(code) => return typed_upload_error(400, code),
-        },
-        None => None,
-    };
-    let Some(claim_batch) = claim_batch else {
-        return typed_upload_error(400, "claim_batch_required");
-    };
-    let batch_cap = match expected_domain {
-        ReceiptDomain::Publish => crate::account_do::rows_sql::PUBLISH_BATCH_CAP,
-        ReceiptDomain::Session => engram_core::cloud::token::MAX_SESSION_CLAIM_BATCH,
-    };
-    if claim_batch.is_empty() || claim_batch.len() > batch_cap {
-        return typed_upload_error(400, "claim_batch_size_invalid");
-    }
-
-    let receipt_key = crate::receipt_key(env)?;
-    if receipt.domain != expected_domain {
-        return typed_upload_error(403, "claim_receipt_domain_mismatch");
-    }
-    if !receipt.verify(&receipt_key)
-        || receipt.account_id != account_id
-        || receipt.claims_b3 != publish_claims_digest(&claim_batch)
-    {
-        return typed_upload_error(403, "claim_receipt_invalid");
-    }
-    let now = crate::request_now(&req, env)?;
-    let clock_override = req.headers().get(crate::TEST_CLOCK_HEADER)?.is_some();
-    if receipt_deadline_elapsed(receipt.expires_at, now) {
-        return typed_upload_error(409, "claim_receipt_expired");
-    }
-
-    let mut matching = claim_batch
-        .iter()
-        .filter(|claim| claim.object_id == object_path.object_id);
-    let Some(claim) = matching.next() else {
-        return typed_upload_error(403, "object_not_in_claim_batch");
-    };
-    if matching.next().is_some() {
-        return typed_upload_error(400, "duplicate_object_claim");
-    }
-    let admitted_type = match expected_domain {
-        ReceiptDomain::Publish => {
-            engram_core::cloud::gateway::is_publication_object_type(claim.object_type)
-        }
-        ReceiptDomain::Session => matches!(
-            engram_core::envelope::ObjectType::from_u8(claim.object_type),
-            Some(
-                engram_core::envelope::ObjectType::Slab
-                    | engram_core::envelope::ObjectType::Token
-                    | engram_core::envelope::ObjectType::TokenHeaderArchive
-            )
-        ),
-    };
-    if !admitted_type {
-        return typed_upload_error(400, "object_type_not_admitted_for_receipt_domain");
-    }
-
-    if declared_length != claim.wire_len {
-        return typed_upload_error(400, "content_length_mismatch");
-    }
-    let cap = crate::wire_cap_for_type(claim.object_type)
-        .ok_or_else(|| Error::RustError("claim carried an unknown object type".into()))?;
-    if claim.wire_len > cap {
-        return typed_upload_error(413, "object_exceeds_type_cap");
-    }
-
-    let body_capacity = usize::try_from(claim.wire_len)
-        .map_err(|_| Error::RustError("object length does not fit this runtime".into()))?;
-    let mut body = Vec::with_capacity(body_capacity);
-    let mut stream = req.stream()?;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if body.len().saturating_add(chunk.len()) > body_capacity {
-            return typed_upload_error(400, "content_length_mismatch");
-        }
-        body.extend_from_slice(&chunk);
-        if receipt_deadline_elapsed(
-            receipt.expires_at,
-            if clock_override {
-                now
-            } else {
-                Date::now().as_millis()
-            },
-        ) {
-            return typed_upload_error(409, "claim_receipt_expired");
-        }
-    }
-    if body.len() != body_capacity {
-        return typed_upload_error(400, "content_length_mismatch");
-    }
-    if !bytes_match_binding(&body, claim.object_type, claim.wire_len, &claim.wire_b3) {
-        return typed_upload_error(409, "object_binding_mismatch");
-    }
-
-    let reservation_digest = receipt.reservation_token_digest;
-    let key = object_path.r2_key;
-    let metadata: std::collections::HashMap<String, String> = [
-        ("b3".to_string(), hex(&claim.wire_b3)),
-        ("len".to_string(), claim.wire_len.to_string()),
-        ("res".to_string(), hex(&reservation_digest)),
-    ]
-    .into();
-    // Answer a re-sent object from what R2 already holds instead of writing it
-    // again. A conditional put against an existing key does not fail cleanly
-    // for larger bodies: measured in production, re-sending an object already
-    // stored at 1,835,051 bytes threw "Network connection lost" on every
-    // attempt, while the same object's first put and re-sends of 1,310,763-byte
-    // objects succeeded. A resumed publish re-sends objects routinely, so one
-    // such object blocked the whole publication. The body above was already
-    // verified against the claim, so a matching stored binding is the same
-    // object; the conditional put below still guards a key that appears
-    // between this check and the write.
-    let objects = bucket(env)?;
-    let put_attempted = match existing_r2_binding(
-        &objects,
-        &key,
-        claim.wire_len,
-        &claim.wire_b3,
-        &reservation_digest,
-    )
-    .await?
-    {
-        Some(true) => false,
-        Some(false) => return typed_upload_error(409, "object_id_bound_differently"),
-        None => {
-            // A write may start only before the signed deadline. Deletion waits
-            // an additional upload window for an already-started R2 PUT to land.
-            if receipt_deadline_elapsed(
-                receipt.expires_at,
-                if clock_override {
-                    now
-                } else {
-                    Date::now().as_millis()
-                },
-            ) {
-                return typed_upload_error(409, "claim_receipt_expired");
-            }
-            // Object PUTs stay edge-only during purge: the row wipe removes
-            // their claims and reservations, so late bytes cannot be committed
-            // into a live account. The deferred sweep reclaims those bytes.
-            let written = objects
-                .put(&key, body)
-                .only_if(Conditional {
-                    etag_does_not_match: Some("*".to_string()),
-                    ..Default::default()
-                })
-                .custom_metadata(metadata)
-                .execute()
-                .await?;
-            if written.is_none()
-                && !exact_r2_binding(
-                    &objects,
-                    &key,
-                    claim.wire_len,
-                    &claim.wire_b3,
-                    &reservation_digest,
-                )
-                .await?
-            {
-                return typed_upload_error(409, "object_id_bound_differently");
-            }
-            true
-        }
-    };
-
-    let mut response = Response::ok("stored")?;
-    if crate::test_hooks_enabled(env) {
-        for (name, value) in [
-            (crate::account_do::rows_sql::HEADER_ROWS_READ, "0"),
-            (crate::account_do::rows_sql::HEADER_ROWS_WRITTEN, "0"),
-            (crate::account_do::rows_sql::HEADER_PEAK_ROWS, "0"),
-            (crate::account_do::rows_sql::HEADER_RESIDUAL_ROWS, "0"),
-            (
-                crate::account_do::rows_sql::HEADER_INSTANCE_NONCE,
-                "edge-only",
-            ),
-        ] {
-            response.headers_mut().set(name, value)?;
-        }
-        response.headers_mut().set(
-            HEADER_TEST_R2_PUT,
-            if put_attempted {
-                "attempted"
-            } else {
-                "skipped"
-            },
-        )?;
-    }
-    Ok(response)
 }
 
 /// Authenticate the single-object claim before reading any ciphertext. A bind
@@ -436,6 +98,17 @@ pub(crate) async fn put_object_v3(
     let Some(path) = canonical_object_path(&account, object_id) else {
         return typed_upload_error(400, "malformed_object_id");
     };
+    let length = match req
+        .headers()
+        .get("content-length")?
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        Some(length) => length,
+        None => return typed_upload_error(411, "content_length_required"),
+    };
+    if exceeds_edge_buffer_limit(length) {
+        return typed_upload_error(413, "object_exceeds_edge_buffer_limit");
+    }
     let header = match req
         .headers()
         .get(CLAIM_HEADER)?
@@ -463,21 +136,13 @@ pub(crate) async fn put_object_v3(
     if expired() {
         return typed_upload_error(409, "claim_expired");
     }
-    let length = match req
-        .headers()
-        .get("content-length")?
-        .and_then(|s| s.parse::<u64>().ok())
-    {
-        Some(length) => length,
-        None => return typed_upload_error(411, "content_length_required"),
-    };
     if length != header.wire_len {
         return typed_upload_error(400, "content_length_mismatch");
     }
     let Some(cap) = crate::wire_cap_for_type(header.object_type) else {
         return typed_upload_error(400, "invalid_request");
     };
-    if length > cap || exceeds_edge_buffer_limit(length) {
+    if length > cap {
         return typed_upload_error(413, "object_exceeds_type_cap");
     }
     let mut body = Vec::with_capacity(length as usize);
@@ -502,10 +167,15 @@ pub(crate) async fn put_object_v3(
     ]
     .into();
     let objects = bucket(env)?;
+    let mut operations = crate::metering::MeterDelta {
+        worker_requests: 1,
+        ..Default::default()
+    };
     let matching = |object: &Object| -> Result<bool> {
         let stored = object.custom_metadata()?;
         Ok(object.size() == length && metadata.iter().all(|(k, v)| stored.get(k) == Some(v)))
     };
+    operations.r2_class_b_ops += 1;
     let attempted = match objects.head(&path.r2_key).await? {
         Some(object) if matching(&object)? => false,
         Some(_) => return typed_upload_error(409, "object_exists"),
@@ -513,6 +183,7 @@ pub(crate) async fn put_object_v3(
             if expired() {
                 return typed_upload_error(409, "claim_expired");
             }
+            operations.r2_class_a_ops += 1;
             let written = objects
                 .put(&path.r2_key, body)
                 .only_if(Conditional {
@@ -523,6 +194,7 @@ pub(crate) async fn put_object_v3(
                 .execute()
                 .await?;
             if written.is_none() {
+                operations.r2_class_b_ops += 1;
                 match objects.head(&path.r2_key).await? {
                     Some(object) if matching(&object)? => {}
                     _ => return typed_upload_error(409, "object_exists"),
@@ -539,11 +211,21 @@ pub(crate) async fn put_object_v3(
         )),
     })?;
     if crate::test_hooks_enabled(env) {
+        for (name, value) in [
+            (crate::rows_sql::HEADER_ROWS_READ, "0"),
+            (crate::rows_sql::HEADER_ROWS_WRITTEN, "0"),
+            (crate::rows_sql::HEADER_PEAK_ROWS, "0"),
+            (crate::rows_sql::HEADER_RESIDUAL_ROWS, "0"),
+            (crate::rows_sql::HEADER_INSTANCE_NONCE, "edge-only"),
+        ] {
+            response.headers_mut().set(name, value)?;
+        }
         response.headers_mut().set(
             HEADER_TEST_R2_PUT,
             if attempted { "attempted" } else { "skipped" },
         )?;
     }
+    attach_edge_operations(&mut response, env, operations)?;
     Ok(response)
 }
 
@@ -564,6 +246,11 @@ pub async fn get_object(
     let Some(object_path) = canonical_object_path(&account_hex, object_id) else {
         return Response::error("object id must be 32 lowercase hex chars", 400);
     };
+    let operations = crate::metering::MeterDelta {
+        worker_requests: 1,
+        r2_class_b_ops: 1,
+        ..Default::default()
+    };
     let object = bucket(env)?.get(&object_path.r2_key).execute().await?;
     let mut egress_bytes = 0;
     let mut response = match object {
@@ -572,22 +259,8 @@ pub async fn get_object(
             let body = object
                 .body()
                 .ok_or_else(|| Error::RustError("R2 object has no body".into()))?;
-            // Only the fixed-size retirement fence needs inspection. Ordinary
-            // encrypted objects are handed directly to the runtime's stream.
-            let tombstone_size =
-                engram_core::cloud::gateway::retired_object_tombstone([0; 16]).len() as u64;
-            if size == tombstone_size {
-                let bytes = body.bytes().await?;
-                if retired_object_tombstone_token(&bytes).is_some() {
-                    Response::error("not found", 404)?
-                } else {
-                    egress_bytes = size;
-                    Response::from_bytes(bytes)?
-                }
-            } else {
-                egress_bytes = size;
-                Response::from_body(body.response_body()?)?
-            }
+            egress_bytes = size;
+            Response::from_body(body.response_body()?)?
         }
         None => Response::error("not found", 404)?,
     };
@@ -627,26 +300,8 @@ pub async fn get_object(
                 .set("x-engram-test-meter-scheduled", "1")?;
         }
     }
+    attach_edge_operations(&mut response, env, operations)?;
     Ok(response)
-}
-
-/// Decode a base64url JSON publish header. `Ok(None)` for a value that is not
-/// a publish header at all (the caller's existing "required" refusal), and
-/// `Err` naming the retired number-array byte encoding when a client still
-/// sends it, so version skew is refused by name.
-fn decode_publish_header<T: serde::de::DeserializeOwned>(
-    value: &str,
-) -> std::result::Result<Option<T>, &'static str> {
-    let Some(wire) = engram_core::jwt::b64url_decode(value) else {
-        return Ok(None);
-    };
-    match serde_json::from_slice::<T>(&wire) {
-        Ok(decoded) => Ok(Some(decoded)),
-        Err(error) if engram_core::wire_hex::is_legacy_encoding_error(&error.to_string()) => {
-            Err(engram_core::wire_hex::LEGACY_ENCODING)
-        }
-        Err(_) => Ok(None),
-    }
 }
 
 use crate::hex;
@@ -661,20 +316,6 @@ fn parse_hex<const N: usize>(value: &str) -> Result<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engram_core::cloud::gateway::retired_object_tombstone;
-
-    #[test]
-    fn canonical_retirement_fence_cannot_match_an_object_binding() {
-        let body = retired_object_tombstone([0xA5; 16]);
-        let digest = *blake3::hash(&body).as_bytes();
-        assert!(!bytes_match_binding(
-            &body,
-            engram_core::envelope::ObjectType::Chunk as u8,
-            body.len() as u64,
-            &digest,
-        ));
-        assert_eq!(retired_object_tombstone_token(&body), Some([0xA5; 16]));
-    }
 
     #[test]
     fn uppercase_put_is_refused_before_lowercase_get_can_miss_its_bytes() {

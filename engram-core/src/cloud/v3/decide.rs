@@ -50,7 +50,7 @@ fn union(streams: impl IntoIterator<Item = Vec<Id>>) -> Result<Vec<Id>> {
 }
 fn charge(r: &mut Registers, bytes: u64) -> Result<()> {
     r.used_bytes = add(r.used_bytes, bytes)?;
-    if r.used_bytes > r.quota_bytes {
+    if r.used_bytes > crate::cloud::rows::effective_quota(r.quota_bytes) {
         return Err(Refusal::PublishStorageCeilingExceeded);
     }
     Ok(())

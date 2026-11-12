@@ -250,23 +250,6 @@ impl Route {
 
 pub const OPERATION_HEADER: &str = "x-engram-operation";
 
-/// Temporary selector for paths whose v2 and v3 request bodies are identical.
-/// Remove this header when v2 is deleted; every request on those paths is then
-/// v3, without a selector.
-pub const PROTOCOL_HEADER: &str = "x-engram-protocol";
-
-/// Mixed receipt families are ambiguous and must not reach either upload path.
-pub fn object_put_route(
-    has_v3_claim: bool,
-    has_v2_claim: bool,
-) -> Result<Option<Route>, &'static str> {
-    match (has_v3_claim, has_v2_claim) {
-        (true, true) => Err("invalid_request"),
-        (true, false) => Ok(Some(Route::ObjectPut)),
-        (false, _) => Ok(None),
-    }
-}
-
 /// Only commit pages use a binary carrier. Reject ambiguous carriers before
 /// reading a body, rather than guessing which decoder should consume it.
 pub fn header_route(
@@ -345,26 +328,6 @@ pub fn served_route(method: &str, path: &str, operation: &str) -> Option<Route> 
             }
         }
         _ => None,
-    }
-}
-
-/// Shared path aliases need an explicit selector until their v2 handlers are
-/// removed. Operation codes starting with v3. already identify their protocol.
-pub fn selected_route(
-    method: &str,
-    path: &str,
-    operation: &str,
-    protocol: Option<&str>,
-) -> Option<Route> {
-    let route = served_route(method, path, operation)?;
-    let shared = matches!(
-        route,
-        Route::Generations | Route::PinSet | Route::PinRenew | Route::PinRelease
-    ) || path.trim_matches('/').split('/').nth(2) == Some("session-index");
-    if shared && protocol != Some("3") {
-        None
-    } else {
-        Some(route)
     }
 }
 
