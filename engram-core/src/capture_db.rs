@@ -7991,4 +7991,538 @@ mod tests {
         drop(source);
         fs::remove_dir_all(tmp).unwrap();
     }
+
+    /// Seal a head the way the writer before slot deduplication left it:
+    /// every page takes its own slot. `layout[i]` lists the pages whose bytes
+    /// fill slab `i`, slot by slot, and `dead[i]` more slots follow that no
+    /// row names. The head is a sealed Base, so a capture can patch it and the
+    /// result restores like one over a published head.
+    fn seal_old_writer_head(
+        st: &Staging<'_>,
+        ids: &mut dyn FnMut() -> [u8; 16],
+        pages: &[Vec<u8>],
+        layout: &[Vec<usize>],
+        dead: &[usize],
+    ) -> MaterializedPageMap {
+        fs::create_dir_all(&st.dir).unwrap();
+        let mut rows = Vec::with_capacity(pages.len());
+        for (slab, members) in layout.iter().enumerate() {
+            let mut bytes: Vec<u8> = members
+                .iter()
+                .flat_map(|&page| pages[page].iter().copied())
+                .collect();
+            for slot in 0..dead.get(slab).copied().unwrap_or(0) {
+                let mut unnamed = vec![0xA5u8; 4096];
+                unnamed[..4].copy_from_slice(&(slab as u16).to_le_bytes().repeat(2));
+                unnamed[4] = slot as u8;
+                bytes.extend_from_slice(&unnamed);
+            }
+            let slab_ref = Arc::new(SlabRef::from(st.seal_slab(&bytes, &mut *ids).unwrap()));
+            for (offset, &page) in members.iter().enumerate() {
+                rows.push(PageMapRow {
+                    page_index: page as u32,
+                    page_digest: *blake3::hash(&pages[page]).as_bytes(),
+                    slab: Some(Arc::clone(&slab_ref)),
+                    offset: offset as u16,
+                });
+            }
+        }
+        rows.sort_by_key(|row| row.page_index);
+        assert_eq!(rows.len(), pages.len(), "the layout names every page once");
+        let map = PageMap {
+            header: PageMapHeader {
+                format_version: PAGE_MAP_FORMAT_VERSION,
+                kind: PageMapKind::Base,
+                entry_id: "db".into(),
+                page_bytes: 4096,
+                page_count: pages.len() as u32,
+                seq: 0,
+                prev: None,
+                chunks: Vec::new(),
+                slabs: collect_page_map_slab_refs(&rows).unwrap(),
+            },
+            rows,
+        };
+        let root = split_page_map(map, |chunk| Ok(st.seal_pagemap(chunk, &mut *ids)?)).unwrap();
+        let tip = st.seal_pagemap(&root.encode().unwrap(), &mut *ids).unwrap();
+        staged_map(st, &tip)
+    }
+
+    /// A head from the writer that gave every page its own slot holds slabs
+    /// of nothing but zero pages. One capture repacks every slab whose zero
+    /// slots another slab also holds, takes a Base, and lands on the entry's
+    /// content minimum (one slot per distinct page); it restores byte for
+    /// byte, and the next capture finds nothing left to repack.
+    #[test]
+    fn bloated_head_shrinks_to_content_minimum_in_one_capture() {
+        let tmp = tempdir("redundancy-shrink");
+        let db = tmp.join("live.db");
+        let source = make_page_db(&db, 3_000);
+        source.execute("DELETE FROM t WHERE id >= 300", []).unwrap();
+        let pages = backed_up_pages(&source, &db, &[]);
+        let zero = vec![0u8; 4096];
+        let (zeros, content): (Vec<usize>, Vec<usize>) =
+            (0..pages.len()).partition(|&page| pages[page] == zero);
+        let distinct = distinct_pages(&pages);
+        assert_eq!(
+            distinct,
+            content.len() + 1,
+            "every non-zero page is distinct"
+        );
+
+        // Content slabs in page order, the last one filled up with zero
+        // pages, then slabs of zero pages only, one slot per page.
+        let mut layout: Vec<Vec<usize>> = content.chunks(256).map(<[usize]>::to_vec).collect();
+        let padded = content.len() % 256 != 0;
+        let mut zeros = zeros.into_iter();
+        let tail = layout.last_mut().unwrap();
+        while tail.len() < 256 {
+            let Some(page) = zeros.next() else { break };
+            tail.push(page);
+        }
+        let zeros: Vec<usize> = zeros.collect();
+        let zero_slabs = zeros.len().div_ceil(256);
+        layout.extend(zeros.chunks(256).map(<[usize]>::to_vec));
+        assert!(zero_slabs >= 2, "{zero_slabs} slabs of zero pages only");
+
+        let st = staging(&[0x81; 32], &tmp.join("stage"));
+        let mut ids = seq_ids();
+        let head = seal_old_writer_head(&st, &mut ids, &pages, &layout, &[]);
+        let minimum = dedup_minimum(distinct, pages.len());
+        assert!(layout.len() as u64 + 1 > minimum);
+
+        let shrunk = st
+            .capture_page_db("db", &db, &mut ids, Some(&head))
+            .unwrap();
+        assert!(shrunk.status.is_base);
+        // When the last content slab holds zero pages, every zero-only slab
+        // goes; otherwise one of them keeps the zero page.
+        assert_eq!(
+            shrunk.status.repacked_slabs,
+            if padded { zero_slabs } else { zero_slabs - 1 }
+        );
+        assert_eq!(shrunk.status.slabs_written, 0);
+        assert_eq!(shrunk.status.closure_objects, minimum);
+        assert_restored_image(
+            &st,
+            &shrunk.map_tip,
+            &pages.concat(),
+            &tmp.join("shrunk.db"),
+        );
+
+        let next = st
+            .capture_page_db("db", &db, &mut ids, Some(&staged_map(&st, &shrunk.map_tip)))
+            .unwrap();
+        assert_eq!(next.status.repacked_slabs, 0);
+        assert_eq!(next.status.slabs_written, 0);
+        assert_eq!(next.status.closure_objects, minimum);
+        drop(source);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// The old writer's slabs in page order, where free pages sit between
+    /// content pages: every slab mixes zero pages with content of its own.
+    /// Each such slab is a candidate (its own content fills fewer than half
+    /// its slots), so the rule can try them all. It keeps the selection with
+    /// the smallest exact projection, which here is the content minimum, and
+    /// the capture emits exactly that projection.
+    #[test]
+    fn mixed_old_writer_slabs_shrink_to_the_projected_minimum() {
+        let tmp = tempdir("redundancy-mixed");
+        let db = tmp.join("live.db");
+        let source = make_page_db(&db, 2_400);
+        source
+            .execute("DELETE FROM t WHERE (id / 48) % 3 != 0", [])
+            .unwrap();
+        let pages = backed_up_pages(&source, &db, &[]);
+        let zero = vec![0u8; 4096];
+        let distinct = distinct_pages(&pages);
+        let slabs = pages.len().div_ceil(256);
+        let order: Vec<usize> = (0..pages.len()).collect();
+        let layout: Vec<Vec<usize>> = order
+            .chunks(pages.len().div_ceil(slabs))
+            .map(<[usize]>::to_vec)
+            .collect();
+        for slab in &layout {
+            let own = slab.iter().filter(|&&page| pages[page] != zero).count();
+            assert!(
+                own > 0 && 2 * (own + 1) < slab.len(),
+                "each slab mixes zero pages with fewer than half its slots of content: \
+                 {own} of {}",
+                slab.len()
+            );
+        }
+        let st = staging(&[0x82; 32], &tmp.join("stage"));
+        let mut ids = seq_ids();
+        let head = seal_old_writer_head(&st, &mut ids, &pages, &layout, &[]);
+
+        let shrunk = st
+            .capture_page_db("db", &db, &mut ids, Some(&head))
+            .unwrap();
+        let effect = shrunk.redundancy;
+        assert_eq!(effect.candidates, layout.len());
+        assert_eq!(effect.closure_before, layout.len() as u64 + 1);
+        assert!(shrunk.status.is_base);
+        assert_eq!(shrunk.status.repacked_slabs, effect.slabs);
+        assert_eq!(shrunk.status.closure_objects, effect.closure_after);
+        assert_eq!(
+            shrunk.status.closure_objects,
+            dedup_minimum(distinct, pages.len())
+        );
+        let item = &shrunk.items[0];
+        let staged: HashSet<[u8; 16]> = item
+            .chunks
+            .iter()
+            .chain(&item.closure_only)
+            .map(|chunk| chunk.object_id)
+            .collect();
+        assert_eq!(staged.len() as u64, shrunk.status.closure_objects);
+        assert_restored_image(
+            &st,
+            &shrunk.map_tip,
+            &pages.concat(),
+            &tmp.join("shrunk.db"),
+        );
+        drop(source);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    fn placeholder_slab(id: u8, slots: usize) -> Arc<SlabRef> {
+        Arc::new(SlabRef {
+            object_id: [id; 16],
+            digest: [0x5A; 32],
+            encoding_id: 0,
+            key_epoch: 0,
+            raw_len: (slots * 4096) as u64,
+            wire_len: 1,
+            wire_b3: [0; 32],
+        })
+    }
+
+    /// A Base head naming `rows`, with a placeholder tip: enough to plan and
+    /// capture against, not to restore.
+    fn placeholder_head(rows: Vec<PageMapRow>) -> MaterializedPageMap {
+        let tip = shape_map(1).rows[0].slab.as_ref().unwrap().to_obj_ref();
+        MaterializedPageMap {
+            header: PageMapHeader {
+                format_version: PAGE_MAP_FORMAT_VERSION,
+                kind: PageMapKind::Base,
+                entry_id: "db".into(),
+                page_bytes: 4096,
+                page_count: rows.len() as u32,
+                seq: 0,
+                prev: None,
+                chunks: Vec::new(),
+                slabs: collect_page_map_slab_refs(&rows).unwrap(),
+            },
+            rows: rows.into_iter().map(|row| (row.page_index, row)).collect(),
+            tip_ref: tip.clone(),
+            map_objects: vec![tip],
+            map_object_count: 1,
+        }
+    }
+
+    /// Holders are counted per slab, so a slab of 256 copies of the zero page
+    /// is one holder, never its own spare. The rule keeps a digest's last
+    /// holder unless moving it shrinks the closure: with no new slab being
+    /// written, it never does.
+    #[test]
+    fn the_only_holder_of_a_digest_keeps_it() {
+        let zero = *blake3::hash(&[0u8; 4096]).as_bytes();
+        let content = |page: usize| {
+            let mut digest = [0xC3; 32];
+            digest[..8].copy_from_slice(&(page as u64).to_le_bytes());
+            digest
+        };
+        // Slabs in page order, each slot named by one page.
+        let head_of = |slabs: &[(u8, Vec<[u8; 32]>)]| {
+            let mut rows = Vec::new();
+            for (id, slots) in slabs {
+                let slab = placeholder_slab(*id, slots.len());
+                for (offset, digest) in slots.iter().enumerate() {
+                    rows.push(PageMapRow {
+                        page_index: rows.len() as u32,
+                        page_digest: *digest,
+                        slab: Some(Arc::clone(&slab)),
+                        offset: offset as u16,
+                    });
+                }
+            }
+            placeholder_head(rows)
+        };
+        let plan = |head: &MaterializedPageMap| {
+            let digests: Vec<[u8; 32]> = head.rows.values().map(|row| row.page_digest).collect();
+            plan_repack_selection(
+                head,
+                &BTreeSet::new(),
+                Some(&digests),
+                digests.len() as u32,
+                4096,
+                256,
+                None,
+            )
+        };
+
+        // One slab of zero pages, the only holder of the zero page: moving it
+        // would cost a new slab for the one it frees.
+        let alone = head_of(&[
+            (0xA, vec![zero; 256]),
+            (0xC1, (0..256).map(content).collect()),
+            (0xC2, (256..512).map(content).collect()),
+        ]);
+        let selection = plan(&alone);
+        assert_eq!(selection.redundancy.candidates, 1);
+        assert_eq!(selection.redundancy.slabs, 0);
+        assert!(selection.selected_slabs.is_empty());
+        assert!(!selection.is_base);
+        assert_eq!(selection.projected_closure, 3 + 1);
+
+        // Two holders of the zero page. B holds nothing else and goes; then A
+        // is the last holder of the zero page and the only one of its first
+        // page, and moving both would again cost a new slab, so A stays.
+        let mut mixed = vec![content(1_000)];
+        mixed.extend([zero; 255]);
+        let shared = head_of(&[
+            (0xA, mixed),
+            (0xB, vec![zero; 256]),
+            (0xC1, (0..256).map(content).collect()),
+        ]);
+        let selection = plan(&shared);
+        assert_eq!(selection.redundancy.candidates, 2);
+        assert_eq!(selection.selected_slabs, BTreeSet::from([[0xB; 16]]));
+        assert!(selection.is_base);
+        assert_eq!(selection.l_after_projected, 2);
+        assert_eq!(selection.redundancy.closure_before, 3 + 1);
+        assert_eq!(selection.projected_closure, 2 + 1);
+        assert_eq!(selection.redundancy.closure_after, 2 + 1);
+    }
+
+    /// One slot can carry most of a file's rows, like the zero page of a
+    /// deduplicated head. When the age rule or the `2C` rule repacks the slab
+    /// holding it, all those rows move, and the capture takes a Base rather
+    /// than a Patch rewriting most of the map.
+    #[test]
+    fn age_and_two_c_rules_repacking_a_shared_slot_take_a_base() {
+        let tmp = tempdir("redundancy-shared-base");
+        let db = tmp.join("live.db");
+        let source = make_page_db(&db, 2_000);
+        source.execute("DELETE FROM t WHERE id >= 400", []).unwrap();
+        let digests: Vec<[u8; 32]> = backed_up_pages(&source, &db, &[])
+            .iter()
+            .map(|page| *blake3::hash(page).as_bytes())
+            .collect();
+        let zero = *blake3::hash(&[0u8; 4096]).as_bytes();
+        let (zeros, content): (Vec<usize>, Vec<usize>) =
+            (0..digests.len()).partition(|&page| digests[page] == zero);
+        assert!(2 * zeros.len() >= digests.len() && content.len() > 40);
+        // Slab 0x01 holds the zero page in slot 0, named by every zero page,
+        // and ten content pages; the other content pages fill `rest`.
+        let rows_for = |shared: &Arc<SlabRef>, rest: &[Arc<SlabRef>], per_slab: usize| {
+            let mut rows: Vec<PageMapRow> = zeros
+                .iter()
+                .map(|&page| PageMapRow {
+                    page_index: page as u32,
+                    page_digest: zero,
+                    slab: Some(Arc::clone(shared)),
+                    offset: 0,
+                })
+                .collect();
+            for (k, &page) in content.iter().enumerate() {
+                let (slab, offset) = match k.checked_sub(10) {
+                    None => (Arc::clone(shared), k + 1),
+                    Some(k) => (Arc::clone(&rest[k / per_slab]), k % per_slab),
+                };
+                rows.push(PageMapRow {
+                    page_index: page as u32,
+                    page_digest: digests[page],
+                    slab: Some(slab),
+                    offset: offset as u16,
+                });
+            }
+            rows.sort_by_key(|row| row.page_index);
+            rows
+        };
+        let names_shared = |capture: &PageDbCapture, st: &Staging<'_>| {
+            staged_map(st, &capture.map_tip)
+                .rows
+                .values()
+                .any(|row| row.slab.as_ref().unwrap().object_id == [0x01; 16])
+        };
+        let st = staging(&[0x83; 32], &tmp.join("stage"));
+        let mut ids = seq_ids();
+        let rest_len = content.len() - 10;
+
+        // The age rule: the shared slab has one slot dead for 14 days. The
+        // rest of the content is one slab, so with two slabs against one
+        // needed the `2C` rule stays out.
+        let head = placeholder_head(rows_for(
+            &placeholder_slab(0x01, 12),
+            &[placeholder_slab(0x02, rest_len)],
+            rest_len,
+        ));
+        let aged = st
+            .capture_page_db_excluding_with_age(
+                "db",
+                &db,
+                &mut ids,
+                Some(&head),
+                None,
+                &[],
+                PageVersionAge {
+                    death_times: &BTreeMap::from([([0x01; 16], 0)]),
+                    capture_time_ms: PAGE_VERSION_MAX_AGE_MS,
+                },
+            )
+            .unwrap();
+        assert_eq!(aged.status.age_repacked_slabs, 1);
+        assert_eq!(aged.status.repacked_slabs, 1);
+        assert!(aged.status.is_base);
+        assert!(!names_shared(&aged, &st));
+
+        // The `2C` rule: no dead slot, but the rest of the content spread
+        // over slabs of 30 slots, more than twice the one slab it needs. The
+        // shared slab has fewer live slots than half a slab, however many
+        // rows name them.
+        let rest: Vec<Arc<SlabRef>> = (0..rest_len.div_ceil(30))
+            .map(|k| placeholder_slab(0x10 + k as u8, 30.min(rest_len - 30 * k)))
+            .collect();
+        let head = placeholder_head(rows_for(&placeholder_slab(0x01, 11), &rest, 30));
+        let packed = st
+            .capture_page_db("db", &db, &mut ids, Some(&head))
+            .unwrap();
+        assert_eq!(packed.status.age_repacked_slabs, 0);
+        assert!(packed.status.repacked_slabs >= 1);
+        assert!(packed.status.is_base);
+        assert!(!names_shared(&packed, &st));
+        drop(source);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// Random heads from the writer that gave every page its own slot: slabs
+    /// in page order, zero pages apart from content, or shuffled; full or
+    /// shorter slabs; slots dead long enough for the age rule; pages changed
+    /// since; captures with and without a cap. The capture refuses a model
+    /// that differs from what it emits, and the staged closure is recounted
+    /// here. The redundancy rule never grows the closure and takes a Base
+    /// whenever it selects, and every capture restores byte for byte.
+    #[test]
+    fn redundancy_rule_on_random_old_writer_heads() {
+        let tmp = tempdir("redundancy-random");
+        let db = tmp.join("live.db");
+        let source = make_page_db(&db, 1_600);
+        source
+            .execute("DELETE FROM t WHERE id BETWEEN 300 AND 1100", [])
+            .unwrap();
+        let before = backed_up_pages(&source, &db, &[]);
+        source
+            .execute_batch(
+                "UPDATE t SET v = randomblob(960) WHERE id % 9 = 0;
+                 DELETE FROM t WHERE id BETWEEN 1300 AND 1400;",
+            )
+            .unwrap();
+        let current = backed_up_pages(&source, &db, &[]);
+        let minimum = dedup_minimum(distinct_pages(&current), current.len());
+        let zero = vec![0u8; 4096];
+        let st = staging(&[0x84; 32], &tmp.join("stage"));
+        let mut ids = seq_ids();
+        let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15);
+        let (mut fired, mut quiet, mut patches) = (0, 0, 0);
+        for case in 0..24 {
+            let keep = [100, 90, 60][rng.below(3)];
+            let pages: Vec<Vec<u8>> = (0..before.len())
+                .map(|page| match current.get(page) {
+                    Some(now) if rng.below(100) < keep => now.clone(),
+                    _ => before[page].clone(),
+                })
+                .collect();
+            let mut order: Vec<usize> = (0..pages.len()).collect();
+            match rng.below(3) {
+                0 => {}
+                1 => order.sort_by_key(|&page| pages[page] == zero),
+                _ => {
+                    for i in (1..order.len()).rev() {
+                        order.swap(i, rng.below(i + 1));
+                    }
+                }
+            }
+            let slab_len = [256, 256, 128, 64][rng.below(4)];
+            let layout: Vec<Vec<usize>> = order.chunks(slab_len).map(<[usize]>::to_vec).collect();
+            let dead: Vec<usize> = layout
+                .iter()
+                .map(|_| [0, 0, 0, 1, 2][rng.below(5)])
+                .collect();
+            let head = seal_old_writer_head(&st, &mut ids, &pages, &layout, &dead);
+            let deaths: BTreeMap<[u8; 16], u64> = head
+                .rows
+                .values()
+                .map(|row| row.slab.as_ref().unwrap().object_id)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|_| rng.below(3) == 0)
+                .map(|slab| (slab, 0))
+                .collect();
+            let cap = match rng.below(3) {
+                0 => Some(PageDbClosureCap {
+                    target: 1 + rng.below(20) as u64,
+                    limit: u64::MAX,
+                }),
+                _ => None,
+            };
+            let capture = st
+                .capture_page_db_excluding_with_age(
+                    "db",
+                    &db,
+                    &mut ids,
+                    Some(&head),
+                    cap,
+                    &[],
+                    PageVersionAge {
+                        death_times: &deaths,
+                        capture_time_ms: PAGE_VERSION_MAX_AGE_MS,
+                    },
+                )
+                .unwrap_or_else(|error| panic!("case {case}: {error:?}"));
+            let status = &capture.status;
+            let item = &capture.items[0];
+            let staged: HashSet<[u8; 16]> = item
+                .chunks
+                .iter()
+                .chain(&item.closure_only)
+                .map(|chunk| chunk.object_id)
+                .collect();
+            assert_eq!(staged.len() as u64, status.closure_objects, "case {case}");
+            let effect = capture.redundancy;
+            assert!(
+                effect.closure_after <= effect.closure_before,
+                "case {case}: {effect:?}"
+            );
+            if effect.slabs > 0 {
+                assert!(effect.closure_after < effect.closure_before, "case {case}");
+                assert!(status.is_base, "case {case}");
+                fired += 1;
+            } else {
+                quiet += 1;
+            }
+            if !status
+                .cap_escalation
+                .is_some_and(|escalation| escalation.fired)
+            {
+                assert_eq!(status.closure_objects, effect.closure_after, "case {case}");
+            }
+            assert!(status.closure_objects >= minimum, "case {case}");
+            patches += usize::from(!status.is_base);
+            assert_restored_image(
+                &st,
+                &capture.map_tip,
+                &current.concat(),
+                &tmp.join(format!("case-{case}.db")),
+            );
+        }
+        assert!(
+            fired > 0 && quiet > 0 && patches > 0,
+            "fired {fired}, quiet {quiet}, patches {patches}"
+        );
+        drop(source);
+        fs::remove_dir_all(tmp).unwrap();
+    }
 }
