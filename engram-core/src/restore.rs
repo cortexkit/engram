@@ -4327,6 +4327,51 @@ mod tests {
         assert_eq!(cache.slabs.len(), 4);
     }
 
+    /// Many page-map rows may name one slot (a database's zeroed pages can
+    /// share a single slot). The cache hashes such a slot once, yet a row
+    /// naming it with another digest is still checked and refused.
+    #[cfg(feature = "capture-db")]
+    #[test]
+    fn page_slab_cache_checks_a_shared_slot_once_per_digest() {
+        let mut slab = vec![0u8; 2 * 4096];
+        slab[4096..].fill(1);
+        let (item, object) = item_for("slab", &slab, [7; 16]);
+        let DataRef::Whole { obj } = &item.data[0] else {
+            unreachable!()
+        };
+        let source = MemSource(HashMap::from([object]));
+        let zeros = *blake3::hash(&slab[..4096]).as_bytes();
+        let ones = *blake3::hash(&slab[4096..]).as_bytes();
+        let row = |page_index, offset, page_digest| crate::capture_db::PageMapRow {
+            page_index,
+            page_digest,
+            slab: None,
+            offset,
+        };
+        let mut cache = SlabCache::default();
+        for page in 0..3 {
+            let (bytes, range) = cache
+                .page(&source, obj, 4096, &row(page, 0, zeros))
+                .unwrap();
+            assert_eq!(&bytes[range], &slab[..4096]);
+        }
+        assert_eq!(
+            cache.slabs[0].verified_pages,
+            BTreeMap::from([(0, zeros)]),
+            "three rows on one slot record one check"
+        );
+        assert!(matches!(
+            cache.page(&source, obj, 4096, &row(3, 0, ones)),
+            Err(RestoreError::PageMap(_))
+        ));
+        let (bytes, range) = cache.page(&source, obj, 4096, &row(4, 1, ones)).unwrap();
+        assert_eq!(&bytes[range], &slab[4096..]);
+        assert!(matches!(
+            cache.page(&source, obj, 4096, &row(5, 2, zeros)),
+            Err(RestoreError::PageMap(_))
+        ));
+    }
+
     #[test]
     fn full_restore_commits_and_drops_undo() {
         let (work, live, source, entries) = run_setup("commit");

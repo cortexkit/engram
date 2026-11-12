@@ -7072,4 +7072,697 @@ mod tests {
         drop(source);
         fs::remove_dir_all(tmp).unwrap();
     }
+
+    /// Add two kept tables of `uniq_rows` and `dup_rows` rows, inserted in
+    /// turn so their pages interleave through the file. Every `uniq` row is
+    /// 900 distinct bytes, so its pages are distinct. Every `dup` row holds the
+    /// same 6,000-byte blob: SQLite keeps 1,911 bytes of it in the leaf cell and
+    /// spills the other 4,092 into exactly one overflow page whose next-page
+    /// pointer is zero, so each `dup` row adds one more copy of the same
+    /// non-zero page.
+    fn add_duplicate_pages(connection: &Connection, uniq_rows: u32, dup_rows: u32) {
+        connection
+            .execute_batch(
+                "CREATE TABLE uniq(id INTEGER PRIMARY KEY, body BLOB NOT NULL);
+                 CREATE TABLE dup(id INTEGER PRIMARY KEY, body BLOB NOT NULL);",
+            )
+            .unwrap();
+        let shared: Vec<u8> = (0..6_000u32).map(|i| (i % 251) as u8 | 1).collect();
+        let transaction = connection.unchecked_transaction().unwrap();
+        for id in 0..uniq_rows.max(dup_rows) {
+            if id < uniq_rows {
+                let mut body = vec![0u8; 900];
+                blake3::Hasher::new()
+                    .update(&id.to_le_bytes())
+                    .finalize_xof()
+                    .fill(&mut body);
+                transaction
+                    .execute("INSERT INTO uniq(id, body) VALUES (?1, ?2)", (id, body))
+                    .unwrap();
+            }
+            if id < dup_rows {
+                transaction
+                    .execute("INSERT INTO dup(id, body) VALUES (?1, ?2)", (id, &shared))
+                    .unwrap();
+            }
+        }
+        transaction.commit().unwrap();
+    }
+
+    /// The pages a PageDb capture of `path` backs up, worked out without the
+    /// capture: the snapshot's pages with every free leaf zeroed or, under
+    /// `exclude_tables`, with the masked image's pages in place.
+    fn backed_up_pages(
+        connection: &Connection,
+        path: &Path,
+        exclude_tables: &[String],
+    ) -> Vec<Vec<u8>> {
+        let mut pages = dbpage_pages(connection);
+        let page_size = pages[0].len();
+        if exclude_tables.is_empty() {
+            for leaf in walk_free_leaves(connection).unwrap() {
+                pages[leaf as usize] = vec![0; page_size];
+            }
+        } else {
+            let (_, image) = check_page_db_exclusion(path, exclude_tables).unwrap();
+            for (number, page) in image.pages {
+                pages[number as usize - 1] = match page {
+                    crate::page_exclude::MaskedPage::Zero => vec![0; page_size],
+                    crate::page_exclude::MaskedPage::Bytes(bytes) => bytes,
+                };
+            }
+        }
+        pages
+    }
+
+    fn distinct_pages(pages: &[Vec<u8>]) -> usize {
+        pages
+            .iter()
+            .map(|page| *blake3::hash(page).as_bytes())
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    /// The closure of a capture that writes one slot per distinct page of
+    /// 4 KiB into full slabs and a short tail, named by a Base map.
+    fn dedup_minimum(distinct: usize, page_count: usize) -> u64 {
+        (distinct as u64).div_ceil(slab_pages_for(4096) as u64)
+            + 1
+            + page_map_split_objects(page_count as u64)
+    }
+
+    /// The closure when every page of 4 KiB takes its own slot.
+    fn one_slot_per_page(page_count: usize) -> u64 {
+        (page_count as u64).div_ceil(slab_pages_for(4096) as u64)
+            + 1
+            + page_map_split_objects(page_count as u64)
+    }
+
+    /// Check the rows of `map` that name a slab in `sealed` (the capture's new
+    /// slabs of 4 KiB pages): every offset lies inside its slab, each slot
+    /// holds one digest, all such rows of one digest name the same slot, and
+    /// every slot is named. Returns the number of new slots.
+    fn assert_one_slot_per_digest(map: &MaterializedPageMap, sealed: &[SlabRef]) -> usize {
+        let slots: HashMap<[u8; 16], u64> = sealed
+            .iter()
+            .map(|slab| (slab.object_id, slab.raw_len / 4096))
+            .collect();
+        let mut digest_slot: HashMap<[u8; 32], ([u8; 16], u16)> = HashMap::new();
+        let mut slot_digest: HashMap<([u8; 16], u16), [u8; 32]> = HashMap::new();
+        for row in map.rows.values() {
+            let Some(slab) = &row.slab else { continue };
+            let Some(&count) = slots.get(&slab.object_id) else {
+                continue;
+            };
+            assert!(
+                u64::from(row.offset) < count,
+                "page {} names slot {} of a new slab of {count} slots",
+                row.page_index,
+                row.offset
+            );
+            let slot = (slab.object_id, row.offset);
+            assert_eq!(
+                *digest_slot.entry(row.page_digest).or_insert(slot),
+                slot,
+                "page {} repeats a digest in a second new slot",
+                row.page_index
+            );
+            assert_eq!(
+                *slot_digest.entry(slot).or_insert(row.page_digest),
+                row.page_digest,
+                "page {} names a new slot holding another digest",
+                row.page_index
+            );
+        }
+        assert_eq!(
+            slot_digest.len() as u64,
+            slots.values().sum::<u64>(),
+            "every slot of a new slab is named"
+        );
+        slot_digest.len()
+    }
+
+    fn staged_map(st: &Staging<'_>, tip: &ObjRef) -> MaterializedPageMap {
+        materialize_page_map(tip, &|obj| fetch_staged_map(st, obj)).unwrap()
+    }
+
+    /// A capture with no head writes one slot per distinct page: the zero
+    /// pages of excluded tables and free leaves share one slot, the repeated
+    /// overflow pages share another, inside the slab being filled and from
+    /// slabs already sealed. It restores byte for byte, and an ordinary
+    /// capture after it reads the deduplicated head and patches it.
+    #[test]
+    fn no_head_capture_dedups_zero_and_duplicate_pages_and_restores_byte_identically() {
+        let tmp = tempdir("dedup-no-head");
+        let db = tmp.join("live.db");
+        let source = make_exclusion_db(&db);
+        add_duplicate_pages(&source, 600, 600);
+        source
+            .execute("DELETE FROM uniq WHERE id % 5 = 0", [])
+            .unwrap();
+        let expected = backed_up_pages(&source, &db, &excluded_tables());
+        let page_count = expected.len();
+        let distinct = distinct_pages(&expected);
+        let zero = vec![0u8; 4096];
+        let zeros = expected.iter().filter(|page| **page == zero).count();
+        let repeated = page_count - zeros - (distinct - 1);
+        assert!(
+            zeros > 300 && repeated >= 500 && distinct > 256,
+            "the fixture needs many zero pages, many repeated non-zero pages and more than \
+             one slab of content: {zeros} zero, {repeated} repeated, {distinct} distinct of \
+             {page_count}"
+        );
+        assert!(dedup_minimum(distinct, page_count) < one_slot_per_page(page_count));
+
+        let st = staging(&[0x7a; 32], &tmp.join("stage"));
+        let mut ids = seq_ids();
+        let first = st
+            .capture_page_db_excluding("db", &db, &mut ids, None, None, &excluded_tables())
+            .unwrap();
+        assert!(first.status.is_base);
+        assert_eq!(first.status.slabs_written, distinct.div_ceil(256));
+        assert_eq!(
+            first.status.closure_objects,
+            dedup_minimum(distinct, page_count)
+        );
+        let map = staged_map(&st, &first.map_tip);
+        assert_eq!(
+            assert_one_slot_per_digest(&map, &first.slabs_sealed),
+            distinct
+        );
+        assert!(
+            dead_page_slabs(&map).is_empty(),
+            "slots shared by many rows leave no slot of a new slab dead"
+        );
+        // Some page after the start of the second slab names a slot of the
+        // first: a duplicate found in a slab sealed before it was met.
+        let slab_rows = |slab: [u8; 16]| {
+            map.rows
+                .values()
+                .filter(move |row| row.slab.as_ref().unwrap().object_id == slab)
+        };
+        let second_starts = slab_rows(first.slabs_sealed[1].object_id)
+            .map(|row| row.page_index)
+            .min()
+            .unwrap();
+        assert!(
+            slab_rows(first.slabs_sealed[0].object_id).any(|row| row.page_index > second_starts)
+        );
+        // And inside the slab being filled, several rows share one slot.
+        assert!(slab_rows(first.slabs_sealed[0].object_id).count() > 256);
+
+        let restored = tmp.join("first.db");
+        assert_restored_image(&st, &first.map_tip, &expected.concat(), &restored);
+        assert_masked_restore(&restored, &state_rows(&source));
+
+        // An ordinary capture over the deduplicated head: some shared rows
+        // get content of their own, and some distinct rows take the shared
+        // blob, whose page the head already holds once.
+        let mut counts: HashMap<[u8; 32], usize> = HashMap::new();
+        for page in expected.iter().filter(|page| **page != zero) {
+            *counts.entry(*blake3::hash(page).as_bytes()).or_insert(0) += 1;
+        }
+        let shared = counts.into_iter().max_by_key(|(_, n)| *n).unwrap().0;
+        let shared_slot = map
+            .rows
+            .values()
+            .find(|row| row.page_digest == shared)
+            .map(|row| (row.slab.as_ref().unwrap().object_id, row.offset))
+            .unwrap();
+        source
+            .execute_batch(
+                "UPDATE dup SET body = randomblob(6000) WHERE id % 50 = 1;
+                 UPDATE uniq SET body = (SELECT body FROM dup WHERE id = 2) WHERE id % 97 = 3;",
+            )
+            .unwrap();
+        let before = expected;
+        let expected = backed_up_pages(&source, &db, &excluded_tables());
+        let holds_shared = |pages: &[Vec<u8>], index: usize| {
+            pages
+                .get(index)
+                .is_some_and(|page| *blake3::hash(page).as_bytes() == shared)
+        };
+        let shared_pages = (0..expected.len())
+            .filter(|&index| holds_shared(&expected, index))
+            .count();
+        assert!(
+            (0..expected.len())
+                .any(|index| holds_shared(&expected, index) && !holds_shared(&before, index)),
+            "some page must newly take the shared content"
+        );
+        let second = st
+            .capture_page_db_excluding("db", &db, &mut ids, Some(&map), None, &excluded_tables())
+            .unwrap();
+        assert!(!second.status.is_base);
+        let patched = staged_map(&st, &second.map_tip);
+        assert_one_slot_per_digest(&patched, &second.slabs_sealed);
+        let shared_rows: Vec<_> = patched
+            .rows
+            .values()
+            .filter(|row| row.page_digest == shared)
+            .collect();
+        assert_eq!(shared_rows.len(), shared_pages);
+        assert!(shared_rows
+            .iter()
+            .all(|row| (row.slab.as_ref().unwrap().object_id, row.offset) == shared_slot));
+        assert_restored_image(
+            &st,
+            &second.map_tip,
+            &expected.concat(),
+            &tmp.join("second.db"),
+        );
+        drop(source);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// A small WAL database of fewer pages than one slab holds, most of them
+    /// copies of one overflow page.
+    fn make_small_duplicate_db(path: &Path) -> Connection {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA page_size=4096;
+                 PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;",
+            )
+            .unwrap();
+        add_duplicate_pages(&connection, 0, 60);
+        connection
+    }
+
+    #[test]
+    fn duplicates_inside_the_unsealed_slab_share_one_slot() {
+        let tmp = tempdir("dedup-unsealed");
+        let db = tmp.join("live.db");
+        let source = make_small_duplicate_db(&db);
+        let expected = backed_up_pages(&source, &db, &[]);
+        let distinct = distinct_pages(&expected);
+        assert!(expected.len() < 256 && distinct + 50 < expected.len());
+        let st = staging(&[0x7b; 32], &tmp.join("stage"));
+        let capture = st.capture_page_db("db", &db, &mut seq_ids(), None).unwrap();
+        assert_eq!(capture.slabs_sealed.len(), 1, "one short slab");
+        assert_eq!(capture.slabs_sealed[0].raw_len, distinct as u64 * 4096);
+        let map = staged_map(&st, &capture.map_tip);
+        assert_eq!(
+            assert_one_slot_per_digest(&map, &capture.slabs_sealed),
+            distinct
+        );
+        assert_restored_image(
+            &st,
+            &capture.map_tip,
+            &expected.concat(),
+            &tmp.join("restored.db"),
+        );
+        drop(source);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// A capture under a cap only a full repack can meet selects every head
+    /// slab, and the pages it moves out of them share slots with each other
+    /// and with the changed pages: the closure is the content minimum.
+    #[test]
+    fn pressured_full_repack_dedups_moved_and_dirty_pages() {
+        let tmp = tempdir("dedup-repack");
+        let db = tmp.join("live.db");
+        let source = make_page_db(&db, 2_000);
+        add_duplicate_pages(&source, 0, 80);
+        source
+            .execute("DELETE FROM t WHERE id BETWEEN 400 AND 900", [])
+            .unwrap();
+        let st = staging(&[0x7c; 32], &tmp.join("stage"));
+        let mut ids = seq_ids();
+        let first = st.capture_page_db("db", &db, &mut ids, None).unwrap();
+        let head = staged_map(&st, &first.map_tip);
+        let head_slabs: BTreeSet<_> = head
+            .rows
+            .values()
+            .map(|row| row.slab.as_ref().unwrap().object_id)
+            .collect();
+
+        // More free pages (copies of the head's zero slot) and scattered
+        // changes of distinct content.
+        source
+            .execute_batch(
+                "DELETE FROM t WHERE id BETWEEN 1200 AND 1500;
+                 UPDATE t SET v = randomblob(960) WHERE id % 25 = 0;",
+            )
+            .unwrap();
+        let expected = backed_up_pages(&source, &db, &[]);
+        let page_count = expected.len();
+        let distinct = distinct_pages(&expected);
+        let minimum = dedup_minimum(distinct, page_count);
+        assert!(
+            minimum < one_slot_per_page(page_count),
+            "{distinct} distinct of {page_count}"
+        );
+
+        let second = st
+            .capture_page_db_within(
+                "db",
+                &db,
+                &mut ids,
+                Some(&head),
+                Some(PageDbClosureCap {
+                    target: 1,
+                    limit: minimum,
+                }),
+            )
+            .unwrap();
+        assert!(second.status.is_base);
+        assert_eq!(second.status.repacked_slabs, head_slabs.len());
+        assert_eq!(second.status.closure_objects, minimum);
+        assert_eq!(second.status.slabs_written, distinct.div_ceil(256));
+        let escalation = second.status.cap_escalation.unwrap();
+        assert!(escalation.fired);
+        assert_eq!(escalation.projected_closure, minimum);
+        let map = staged_map(&st, &second.map_tip);
+        assert_eq!(
+            assert_one_slot_per_digest(&map, &second.slabs_sealed),
+            distinct
+        );
+        assert_restored_image(
+            &st,
+            &second.map_tip,
+            &expected.concat(),
+            &tmp.join("restored.db"),
+        );
+        drop(source);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// Pages backed up as overrides (free leaves, the pages of a masked
+    /// image) are never written to the spool: sealing takes their bytes from
+    /// the overrides. `selected_pages` still counts every page the capture
+    /// selected.
+    #[test]
+    fn override_pages_are_not_spooled() {
+        let tmp = tempdir("dedup-spool");
+        let db = tmp.join("live.db");
+        let source = make_exclusion_db(&db);
+        let (_, image) = check_page_db_exclusion(&db, &excluded_tables()).unwrap();
+        let overrides = image.pages.len();
+        let page_count = dbpage_pages(&source).len();
+        assert!(overrides > 300, "{overrides} masked pages");
+        let st = staging(&[0x7e; 32], &tmp.join("stage"));
+        SPOOL_WORK.set((0, 0, 0, 0));
+        let capture = st
+            .capture_page_db_excluding("db", &db, &mut seq_ids(), None, None, &excluded_tables())
+            .unwrap();
+        let (_, selected, _, spooled) = SPOOL_WORK.get();
+        assert_eq!(selected, page_count);
+        assert_eq!(spooled, page_count - overrides);
+        assert_eq!(capture.status.selected_pages as usize, page_count);
+
+        // Without exclusion the overrides are the free leaves.
+        let free = tmp.join("free.db");
+        let freed = make_deleted_marker_db(&free, true);
+        let leaves = walk_free_leaves(&freed).unwrap().len();
+        assert!(leaves > 100, "{leaves} free leaves");
+        let pages = dbpage_pages(&freed).len();
+        SPOOL_WORK.set((0, 0, 0, 0));
+        st.capture_page_db("free", &free, &mut seq_ids(), None)
+            .unwrap();
+        let (_, selected, _, spooled) = SPOOL_WORK.get();
+        assert_eq!((selected, spooled), (pages, pages - leaves));
+        drop(source);
+        drop(freed);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// Verifying a deduplicated entry checks every row, hashing a shared
+    /// slot once, and still refuses a row that names the shared slot with
+    /// another digest, or a slab whose bytes were damaged.
+    #[test]
+    fn verify_of_a_deduped_entry_passes_and_fails_on_a_corrupted_shared_slot() {
+        let tmp = tempdir("dedup-verify");
+        let db = tmp.join("live.db");
+        let source = make_small_duplicate_db(&db);
+        let st = staging(&[0x7f; 32], &tmp.join("stage"));
+        let capture = st.capture_page_db("db", &db, &mut seq_ids(), None).unwrap();
+        let entries = publication_split(&capture).entries;
+        let staged = StagedPageSource(&st);
+        let mut plan = crate::restore::plan_entry_verification(&entries[0], &staged);
+        assert!(plan.failures.is_empty(), "{:?}", plan.failures);
+        assert_eq!(plan.objects.len(), 1);
+        crate::restore::verify_object(&staged, &plan.objects[0]).unwrap();
+
+        let crate::restore::VerifyObject::PageSlab { rows, slab, .. } = &mut plan.objects[0] else {
+            panic!("a page-db entry plans page slabs");
+        };
+        let slab = Arc::clone(slab);
+        let mut per_slot: HashMap<u16, usize> = HashMap::new();
+        for row in rows.iter() {
+            *per_slot.entry(row.offset).or_insert(0) += 1;
+        }
+        let (&shared, &named) = per_slot.iter().max_by_key(|(_, n)| **n).unwrap();
+        assert!(named >= 60, "{named} rows on the shared slot");
+        let last = rows.iter().rposition(|row| row.offset == shared).unwrap();
+        rows[last].page_digest = [0xEE; 32];
+        let refused = crate::restore::verify_object(&staged, &plan.objects[0]).unwrap_err();
+        assert!(
+            refused.problem.contains("digest mismatch"),
+            "{}",
+            refused.problem
+        );
+
+        // A damaged slab fails verification and restore.
+        let plan = crate::restore::plan_entry_verification(&entries[0], &staged);
+        let path = st.dir.join(hex(&slab.object_id));
+        let mut wire = fs::read(&path).unwrap();
+        let middle = wire.len() / 2;
+        wire[middle] ^= 0x40;
+        fs::write(&path, wire).unwrap();
+        assert!(crate::restore::verify_object(&staged, &plan.objects[0]).is_err());
+        assert!(crate::restore::restore_page_db(
+            &staged,
+            &capture.map_tip,
+            &tmp.join("restored.db")
+        )
+        .is_err());
+        drop(source);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// A small deterministic generator for the randomised heads below.
+    struct Xorshift(u64);
+
+    impl Xorshift {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % bound as u64) as usize
+        }
+    }
+
+    /// The closure model projects exactly what the capture emits, over random
+    /// heads (changed, unchanged, orphaned and past-the-end rows, slots shared
+    /// by several rows, dead slots, map chains of several objects), and
+    /// random selections (the `2C` rule, the age rule and cap escalation).
+    /// The capture itself refuses a projection that differs from emission;
+    /// the test also recounts the staged closure independently.
+    #[test]
+    fn model_matches_emission_on_random_heads() {
+        let tmp = tempdir("dedup-model");
+        let db = tmp.join("live.db");
+        let source = make_page_db(&db, 1_200);
+        add_duplicate_pages(&source, 0, 60);
+        source
+            .execute("DELETE FROM t WHERE id BETWEEN 300 AND 500", [])
+            .unwrap();
+        let current: Vec<[u8; 32]> = backed_up_pages(&source, &db, &[])
+            .iter()
+            .map(|page| *blake3::hash(page).as_bytes())
+            .collect();
+        let n = current.len();
+        let st = staging(&[0x80; 32], &tmp.join("stage"));
+        let mut ids = seq_ids();
+
+        // A capture with nothing changed and nothing selected names the head
+        // map itself: no new root, the head's chain and slabs only.
+        let first = st.capture_page_db("db", &db, &mut ids, None).unwrap();
+        let head = staged_map(&st, &first.map_tip);
+        let unchanged = st
+            .capture_page_db_within(
+                "db",
+                &db,
+                &mut ids,
+                Some(&head),
+                Some(PageDbClosureCap {
+                    target: u64::MAX,
+                    limit: u64::MAX,
+                }),
+            )
+            .unwrap();
+        assert_eq!(unchanged.map_tip.object_id, first.map_tip.object_id);
+        assert_eq!(unchanged.status.slabs_written, 0);
+        assert_eq!(
+            unchanged.status.closure_objects,
+            first.status.closure_objects
+        );
+        assert_eq!(
+            unchanged.status.cap_escalation.unwrap().projected_closure,
+            unchanged.status.closure_objects
+        );
+
+        let tip = shape_map(1).rows[0].slab.as_ref().unwrap().to_obj_ref();
+        let mut rng = Xorshift(0x243F_6A88_85A3_08D3);
+        let (mut escalated, mut aged, mut bases, mut patches, mut written) = (0, 0, 0, 0, 0);
+        for case in 0..64u8 {
+            let head_pages = (n + rng.below(17)).saturating_sub(8).max(1);
+            let slab_count = (2 + rng.below(10)).max(head_pages.div_ceil(256) + 1);
+            let fresh: Vec<[u8; 32]> = (0..4u8)
+                .map(|k| {
+                    let mut digest = [0xC0; 32];
+                    digest[0] = case;
+                    digest[1] = k;
+                    digest
+                })
+                .collect();
+            let keep = [100, 97, 70, 30][rng.below(4)];
+            let orphans = [0, 2][rng.below(2)];
+            let mut slots: Vec<Vec<[u8; 32]>> = vec![Vec::new(); slab_count];
+            let mut placed: Vec<(u32, [u8; 32], Option<(usize, u16)>)> = Vec::new();
+            for index in 0..head_pages {
+                let digest = if index < n && rng.below(100) < keep {
+                    current[index]
+                } else if rng.below(2) == 0 {
+                    current[rng.below(n)]
+                } else {
+                    fresh[rng.below(fresh.len())]
+                };
+                let slot = if rng.below(100) < orphans {
+                    None
+                } else {
+                    let mut slab = rng.below(slab_count);
+                    let existing = slots[slab].iter().position(|held| *held == digest);
+                    let offset = match existing {
+                        Some(offset) if rng.below(2) == 0 => offset,
+                        _ => {
+                            while slots[slab].len() >= 256 {
+                                slab = (slab + 1) % slab_count;
+                            }
+                            slots[slab].push(digest);
+                            slots[slab].len() - 1
+                        }
+                    };
+                    Some((slab, offset as u16))
+                };
+                placed.push((index as u32, digest, slot));
+            }
+            let refs: Vec<Arc<SlabRef>> = (0..slab_count)
+                .map(|slab| {
+                    let mut object_id = [0xEE; 16];
+                    object_id[0] = slab as u8;
+                    object_id[1] = case;
+                    let dead = rng.below(3);
+                    Arc::new(SlabRef {
+                        object_id,
+                        digest: [0x5A; 32],
+                        encoding_id: 0,
+                        key_epoch: 0,
+                        raw_len: ((slots[slab].len() + dead).max(1) * 4096) as u64,
+                        wire_len: 1,
+                        wire_b3: [0; 32],
+                    })
+                })
+                .collect();
+            let rows: Vec<PageMapRow> = placed
+                .into_iter()
+                .map(|(page_index, page_digest, slot)| PageMapRow {
+                    page_index,
+                    page_digest,
+                    slab: slot.map(|(slab, _)| Arc::clone(&refs[slab])),
+                    offset: slot.map_or(0, |(_, offset)| offset),
+                })
+                .collect();
+            let seq = [0, 1, 7, 29, 30][rng.below(5)];
+            let map_object_count = 1 + rng.below(5) as u64;
+            let map_objects = std::iter::once(tip.clone())
+                .chain((1..map_object_count).map(|k| {
+                    let mut chained = tip.clone();
+                    chained.object_id = [0xDD; 16];
+                    chained.object_id[0] = case;
+                    chained.object_id[1] = k as u8;
+                    chained
+                }))
+                .collect();
+            let head = MaterializedPageMap {
+                header: PageMapHeader {
+                    format_version: PAGE_MAP_FORMAT_VERSION,
+                    kind: if seq == 0 {
+                        PageMapKind::Base
+                    } else {
+                        PageMapKind::Patch
+                    },
+                    entry_id: "db".into(),
+                    page_bytes: 4096,
+                    page_count: head_pages as u32,
+                    seq,
+                    prev: None,
+                    chunks: Vec::new(),
+                    slabs: collect_page_map_slab_refs(&rows).unwrap(),
+                },
+                rows: rows.into_iter().map(|row| (row.page_index, row)).collect(),
+                tip_ref: tip.clone(),
+                map_objects,
+                map_object_count,
+            };
+            let deaths: BTreeMap<[u8; 16], u64> = refs
+                .iter()
+                .filter(|_| rng.below(3) == 0)
+                .map(|slab| (slab.object_id, 0))
+                .collect();
+            let cap = match rng.below(3) {
+                0 => None,
+                _ => Some(PageDbClosureCap {
+                    target: 1 + rng.below(30) as u64,
+                    limit: u64::MAX,
+                }),
+            };
+            let capture = st
+                .capture_page_db_excluding_with_age(
+                    "db",
+                    &db,
+                    &mut ids,
+                    Some(&head),
+                    cap,
+                    &[],
+                    PageVersionAge {
+                        death_times: &deaths,
+                        capture_time_ms: PAGE_VERSION_MAX_AGE_MS,
+                    },
+                )
+                .unwrap_or_else(|error| panic!("case {case}: {error:?}"));
+            let status = &capture.status;
+            if let Some(escalation) = &status.cap_escalation {
+                assert_eq!(
+                    escalation.projected_closure, status.closure_objects,
+                    "case {case}"
+                );
+                escalated += usize::from(escalation.fired);
+            }
+            let item = &capture.items[0];
+            let staged: HashSet<[u8; 16]> = item
+                .chunks
+                .iter()
+                .chain(&item.closure_only)
+                .map(|chunk| chunk.object_id)
+                .collect();
+            assert_eq!(staged.len() as u64, status.closure_objects, "case {case}");
+            aged += usize::from(status.age_repacked_slabs > 0);
+            bases += usize::from(status.is_base);
+            patches += usize::from(!status.is_base && capture.map_tip != head.tip_ref);
+            written += usize::from(status.slabs_written > 0);
+        }
+        // The cases must reach every branch of the model (the unchanged
+        // capture above covers the reused map).
+        assert!(
+            escalated > 0 && aged > 0 && bases > 0 && patches > 0 && written > 0,
+            "escalated {escalated}, aged {aged}, bases {bases}, patches {patches}, slabs \
+             written {written}"
+        );
+        drop(source);
+        fs::remove_dir_all(tmp).unwrap();
+    }
 }
