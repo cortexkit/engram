@@ -249,8 +249,8 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "plane_version_unsupported",
         methods: &[CHECKPOINT, TRIM, RELEASE],
-        meaning: "The cloud plane version is below the one that enables retention; the \
-                  operator has not switched it on.",
+        meaning: "The session data-format capability is below 3, which enables \
+                  retention; the operator has not switched it on.",
         next: RefusalNext::NoOp,
     },
     RetentionRefusal {
