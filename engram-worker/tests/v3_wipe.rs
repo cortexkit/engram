@@ -82,8 +82,9 @@ impl Account {
         };
         a.fixture(json!({"action":"manual","on":true}));
         if old_plan {
-            // Legacy readiness is raw fixture state; no production path can
-            // create a new account on the retired backup protocol.
+            // An account not yet ready for v3 can only be set up here, by
+            // writing `v3_ready=0` directly: production account creation
+            // always creates accounts that are already ready.
             a.sql("UPDATE v2_registers SET v3_ready=0 WHERE id=1");
         }
         a
