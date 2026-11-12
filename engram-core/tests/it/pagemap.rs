@@ -1588,11 +1588,15 @@ fn test_pagemap_repack_cap_escalation() {
     let mut rows = BTreeMap::new();
     for p in 0..page_count {
         let slab_id = ((p / 50) as u128 + 1).to_le_bytes();
+        // Every page holds distinct content, so each moved page needs its
+        // own new slot and the slab counts below are the page counts.
+        let mut page_digest = [0u8; 32];
+        page_digest[..4].copy_from_slice(&p.to_le_bytes());
         rows.insert(
             p,
             PageMapRow {
                 page_index: p,
-                page_digest: [p as u8; 32],
+                page_digest,
                 slab: Some(std::sync::Arc::new(SlabRef {
                     object_id: slab_id,
                     digest: [0; 32],
@@ -1673,8 +1677,9 @@ fn test_pagemap_repack_cap_escalation() {
     assert_eq!(repack.l_after_projected, 6 + 3);
     assert_eq!(repack.projected_closure, 10);
 
-    // An unreachable target consolidates fully: C slabs and a Base root, the
-    // entry's minimum closure, and no less.
+    // An unreachable target consolidates fully: one slot per distinct page in
+    // C slabs and a Base root, the entry's content minimum, and no less. With
+    // every page distinct that equals the geometric closure.
     let floor = plan_repack_selection(
         &map,
         &dirty,
@@ -1687,7 +1692,15 @@ fn test_pagemap_repack_cap_escalation() {
     assert_eq!(floor.selected_slabs.len(), 20);
     assert_eq!(
         floor.projected_closure,
-        engram_core::capture_db::page_db_minimum_closure(page_count as u64, 4096)
+        engram_core::capture_db::page_db_content_minimum(
+            page_count as u64,
+            page_count as u64,
+            4096
+        )
+    );
+    assert_eq!(
+        floor.projected_closure,
+        engram_core::capture_db::page_db_geometric_closure(page_count as u64, 4096)
     );
     assert_eq!(floor.projected_closure, 4 + 1);
 }

@@ -509,11 +509,12 @@ fn project_page_map_closure(
     };
     let budget = PAGE_MAP_CHUNK_PLAINTEXT_BUDGET;
     // A new Base map can discard every old slab and map. Before reading pages,
-    // reject only if that fully rewritten database cannot fit the object limit;
-    // the later planner decides which old objects can actually be retained.
+    // reject only if no capture of this entry could fit the object limit: a
+    // Base map plus at least one slab. How many slabs the content needs is
+    // known only after the sweep, which checks the exact projection.
     check_page_map_closure(&BTreeMap::from([(
         entry_id.to_string(),
-        page_db_minimum_closure(pages, page_bytes),
+        page_db_closure_floor(pages),
     )]))?;
 
     // Distinct slabs and oversized entry ids can exceed the plaintext budget.
@@ -1169,8 +1170,10 @@ pub struct RepackSelection {
     pub selected_slabs: BTreeSet<[u8; 16]>,
     /// Slabs added by the page-version age rule, after the `2C` selection.
     pub age_rule_slabs: usize,
-    /// Live pages of selected slabs that are copied into new slabs (dirty
-    /// pages are not counted: they are written whatever the selection).
+    /// Live pages (rows) of selected slabs that leave their slot (dirty
+    /// pages are not counted: they are written whatever the selection). A
+    /// moved page lands in another head slot holding its digest when one
+    /// survives, otherwise in its digest's slot in a new slab.
     pub moved_pages: usize,
     pub predicate_reached: bool,
     /// Slabs the new map names: survivors, slabs kept alive by a reused
@@ -1188,9 +1191,9 @@ pub struct RepackSelection {
     pub escalated: bool,
     /// Slabs selected only because of cap escalation.
     pub escalation_slabs: usize,
-    /// Pages written into new slabs only because of cap escalation: live
+    /// Pages (rows) that name a new slab only because of cap escalation: live
     /// pages moved out of escalated slabs, plus changed pages that could have
-    /// been reused from one of them and are written afresh instead.
+    /// been reused from one of them. Pages that share one new slot each count.
     pub escalation_pages: usize,
     /// Whether the capture must emit a Base map rather than a Patch.
     pub is_base: bool,
@@ -1232,6 +1235,61 @@ fn dead_slabs_from_rows<'a>(
         .collect()
 }
 
+/// Check the rows that name a slab this capture sealed, which no head row can
+/// vouch for: every offset lies inside its slab, each slot carries one
+/// digest, and every slot is named (a new slab is written only with slots
+/// some page needs). A stale or misassigned stream slot would otherwise
+/// surface only at restore.
+fn check_new_slab_rows(
+    rows: &[PageMapRow],
+    sealed_slabs: &[SlabRef],
+    page_size: usize,
+) -> Result<(), DbCaptureError> {
+    let slots: HashMap<[u8; 16], u64> = sealed_slabs
+        .iter()
+        .map(|slab| (slab.object_id, slab.raw_len / page_size as u64))
+        .collect();
+    let mut slot_digests: HashMap<([u8; 16], u16), [u8; 32]> = HashMap::new();
+    for row in rows {
+        let Some(slab) = &row.slab else { continue };
+        let Some(&slab_slots) = slots.get(&slab.object_id) else {
+            continue;
+        };
+        if u64::from(row.offset) >= slab_slots {
+            return Err(DbCaptureError::InvariantViolation(format!(
+                "page {} names slot {} of new slab {} with {slab_slots} slots",
+                row.page_index,
+                row.offset,
+                hex(&slab.object_id)
+            )));
+        }
+        let digest = slot_digests
+            .entry((slab.object_id, row.offset))
+            .or_insert(row.page_digest);
+        if *digest != row.page_digest {
+            return Err(DbCaptureError::InvariantViolation(format!(
+                "slot {} of new slab {} is named with two digests",
+                row.offset,
+                hex(&slab.object_id)
+            )));
+        }
+    }
+    let mut named: HashMap<[u8; 16], u64> = HashMap::new();
+    for (slab, _) in slot_digests.keys() {
+        *named.entry(*slab).or_insert(0) += 1;
+    }
+    for (slab, slab_slots) in slots {
+        let named = named.get(&slab).copied().unwrap_or(0);
+        if named != slab_slots {
+            return Err(DbCaptureError::InvariantViolation(format!(
+                "new slab {} names {named} of its {slab_slots} slots",
+                hex(&slab)
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Objects `split_page_map` seals for a map of `rows` rows besides the root
 /// the capture seals last: none when the rows fit one object, otherwise one
 /// leaf per `PAGE_MAP_LEAF_ROWS` rows plus the index levels above them.
@@ -1252,54 +1310,150 @@ pub fn page_map_split_objects(rows: u64) -> u64 {
     objects
 }
 
-/// The smallest closure a PageDb entry of `page_count` pages can have: every
-/// page packed into `C = ceil(page_count / SLAB_PAGES)` new slabs and named by
-/// a Base map (a root plus its split objects), with no predecessor chain.
-/// Cap escalation reaches exactly this when it selects every slab.
-pub fn page_db_minimum_closure(page_count: u64, page_bytes: u32) -> u64 {
+/// The closure of a PageDb entry of `page_count` pages when every page takes
+/// its own slot: `C = ceil(page_count / SLAB_PAGES)` new slabs named by a Base
+/// map (a root plus its split objects), with no predecessor chain.
+///
+/// A capture writes one slot per distinct page digest, so this is an upper
+/// bound of the smallest closure the entry can have
+/// ([`page_db_content_minimum`]); the two are equal only when no two pages
+/// share content. It remains in use where an upper bound is the safe answer
+/// before any page has been read, such as the closure reserves of entries not
+/// yet captured.
+pub fn page_db_geometric_closure(page_count: u64, page_bytes: u32) -> u64 {
     page_count.div_ceil(slab_pages_for(page_bytes as usize) as u64)
         + 1
         + page_map_split_objects(page_count)
 }
 
-/// One distinct new digest among a capture's dirty pages, and the head slabs
-/// holding a page with that digest, in the order the capture's digest index
-/// meets them (head rows by page index; the first unselected one wins).
-struct ReuseGroup {
+/// The smallest closure a PageDb entry can have once its pages are known:
+/// one slot per distinct page digest (`distinct_pages`), packed into full
+/// slabs and one short tail, named by a Base map of `page_count` rows with no
+/// predecessor chain. A capture without a head emits exactly this, and cap
+/// escalation reaches exactly this when it selects every slab.
+pub fn page_db_content_minimum(distinct_pages: u64, page_count: u64, page_bytes: u32) -> u64 {
+    distinct_pages.div_ceil(slab_pages_for(page_bytes as usize) as u64)
+        + 1
+        + page_map_split_objects(page_count)
+}
+
+/// A floor of [`page_db_content_minimum`] that needs no page read: a Base map
+/// and, when the entry has any page, at least one slab.
+fn page_db_closure_floor(page_count: u64) -> u64 {
+    u64::from(page_count > 0) + 1 + page_map_split_objects(page_count)
+}
+
+/// Rows of the head that stay in their own slab when no slab is selected:
+/// pages below `new_page_count` whose digest did not change, counted per slab.
+/// The capture and its closure model both derive head reuse from this, so the
+/// two always rank head slabs the same way.
+fn surviving_head_rows(
+    head: &MaterializedPageMap,
+    dirty_indices: &BTreeSet<u32>,
+    new_page_count: u32,
+) -> BTreeMap<[u8; 16], usize> {
+    let mut live_after: BTreeMap<[u8; 16], usize> = BTreeMap::new();
+    for (&idx, row) in head.rows.range(..new_page_count) {
+        if dirty_indices.contains(&idx) {
+            continue;
+        }
+        if let Some(slab) = &row.slab {
+            *live_after.entry(slab.object_id).or_insert(0) += 1;
+        }
+    }
+    live_after
+}
+
+/// Every head slot holding each digest, one per slab, best first.
+///
+/// A page whose own slot is not kept (it changed, or its slab is repacked)
+/// takes the first holder whose slab is not selected. Slabs that keep pages
+/// of their own come first, the densest (most surviving rows) first, so the
+/// page lands in a slab the new map names anyway rather than reviving a slab
+/// whose own pages are all gone. Ties keep head page order, and within a slab
+/// the first row in page order supplies the offset.
+fn head_slot_holders(
+    head: &MaterializedPageMap,
+    live_after: &BTreeMap<[u8; 16], usize>,
+) -> HashMap<[u8; 32], Vec<(Arc<SlabRef>, u16)>> {
+    let mut holders: HashMap<[u8; 32], Vec<(Arc<SlabRef>, u16)>> = HashMap::new();
+    let mut seen: HashSet<([u8; 32], [u8; 16])> = HashSet::new();
+    for row in head.rows.values() {
+        if let Some(slab) = &row.slab {
+            if seen.insert((row.page_digest, slab.object_id)) {
+                holders
+                    .entry(row.page_digest)
+                    .or_default()
+                    .push((Arc::clone(slab), row.offset));
+            }
+        }
+    }
+    for slabs in holders.values_mut() {
+        if slabs.len() > 1 {
+            // A stable sort keeps head page order among equally dense slabs.
+            slabs.sort_by_key(|(slab, _)| {
+                std::cmp::Reverse(live_after.get(&slab.object_id).copied().unwrap_or(0))
+            });
+        }
+    }
+    holders
+}
+
+/// The pages of a capture that share one digest and are written somewhere
+/// other than their own head slot (changed pages, and pages moved out of a
+/// selected slab), and the head slabs that hold that digest, best first (see
+/// [`head_slot_holders`]).
+struct DigestGroup {
     pages: usize,
     candidates: Vec<[u8; 16]>,
     /// Index of the candidate currently chosen; `candidates.len()` when every
-    /// candidate is selected and the pages go into new slabs.
+    /// candidate is selected and the digest takes one slot in a new slab.
     chosen: usize,
 }
 
 /// Exact count of what one PageDb capture adds to the generation closure,
 /// maintained while slabs are added to the repack selection.
 ///
-/// It mirrors the capture step for step: a non-dirty page stays in its slab
-/// unless the slab is selected; a dirty page reuses the first head slab
-/// holding its digest that is not selected (the digest index excludes
-/// selected slabs), otherwise it joins the append stream with the moved
-/// pages; the stream is cut into full slabs plus one short tail. A slab whose
-/// every old page changed can still be named again through a reused page, so
-/// it is counted ("revived") while any dirty page chooses it.
+/// It mirrors the capture step for step. A non-dirty page stays in its slab
+/// unless the slab is selected. Every other page (dirty, or moved out of a
+/// selected slab) takes the first unselected head slab holding its digest,
+/// otherwise its digest's one slot in the new slabs; the new slots are cut
+/// into full slabs plus one short tail. A slab whose every old page changed
+/// can still be named again through a reused page, so it is counted
+/// ("revived") while any page chooses it.
+///
+/// Pages are accounted once per digest group: adding pages to a group adds
+/// them to its current choice, and a group is re-chosen only when the slab it
+/// chose is selected. New slots are counted per group, not per page.
 struct CaptureClosureModel<'a> {
     head: &'a MaterializedPageMap,
     slab_pages: usize,
     new_page_count: usize,
     page_bytes_changed: bool,
+    /// Surviving rows per slab (rows, not slots).
     live_after: BTreeMap<[u8; 16], usize>,
+    /// The surviving rows of each slab grouped by digest, so selecting a slab
+    /// moves its pages without rescanning the head.
+    survivor_digests: HashMap<[u8; 16], Vec<([u8; 32], usize)>>,
+    /// Head slabs holding each digest, in the order the capture prefers them.
+    holders: HashMap<[u8; 32], Vec<[u8; 16]>>,
     dirty: usize,
     tombstones: usize,
-    groups: Vec<ReuseGroup>,
+    groups: Vec<DigestGroup>,
+    group_of: HashMap<[u8; 32], usize>,
     choosers: HashMap<[u8; 16], Vec<usize>>,
     chosen_pages: HashMap<[u8; 16], usize>,
-    /// Dirty pages that will be written into new slabs.
-    dirty_stream: usize,
+    /// Slots the new slabs hold: one per digest group with no unselected
+    /// head holder (plus, without swept digests, one per dirty page).
+    stream_slots: usize,
+    /// Pages (rows) that name a slot in a new slab.
+    stream_pages: usize,
     /// Chosen slabs with no surviving page of their own.
     revived: usize,
     selected: BTreeSet<[u8; 16]>,
     survivors: usize,
+    /// Rows that leave their head slot without changing: the surviving rows
+    /// of selected slabs, plus any unchanged page the head names no slab for.
     moved: usize,
 }
 
@@ -1307,6 +1461,7 @@ struct CaptureClosureModel<'a> {
 struct ClosureProjection {
     slabs: usize,
     map_objects: u64,
+    /// Pages (rows) that name a slot in a new slab.
     stream_pages: usize,
     is_base: bool,
 }
@@ -1326,19 +1481,46 @@ impl<'a> CaptureClosureModel<'a> {
         page_bytes: u32,
         slab_pages: usize,
     ) -> Self {
-        let mut live_after: BTreeMap<[u8; 16], usize> = BTreeMap::new();
+        let live_after = surviving_head_rows(head, dirty_indices, new_page_count);
+        let holders = head_slot_holders(head, &live_after)
+            .into_iter()
+            .map(|(digest, slabs)| {
+                (
+                    digest,
+                    slabs.into_iter().map(|(slab, _)| slab.object_id).collect(),
+                )
+            })
+            .collect();
+        let mut survivor_counts: HashMap<([u8; 16], [u8; 32]), usize> = HashMap::new();
+        let mut orphans: Vec<[u8; 32]> = Vec::new();
         let mut tombstones = 0;
         for (&idx, row) in &head.rows {
             if idx >= new_page_count {
-                tombstones += 1;
+                // The emitted Patch carries a tombstone only for a row that
+                // names a slab.
+                tombstones += usize::from(row.slab.is_some());
                 continue;
             }
             if dirty_indices.contains(&idx) {
                 continue;
             }
-            if let Some(slab) = &row.slab {
-                *live_after.entry(slab.object_id).or_insert(0) += 1;
+            match &row.slab {
+                Some(slab) => {
+                    *survivor_counts
+                        .entry((slab.object_id, row.page_digest))
+                        .or_insert(0) += 1;
+                }
+                // An unchanged page the head names no slab for cannot stay
+                // where it is; the capture resolves it like a moved page.
+                None => orphans.push(row.page_digest),
             }
+        }
+        let mut survivor_digests: HashMap<[u8; 16], Vec<([u8; 32], usize)>> = HashMap::new();
+        for ((slab, digest), rows) in survivor_counts {
+            survivor_digests
+                .entry(slab)
+                .or_default()
+                .push((digest, rows));
         }
         let mut model = CaptureClosureModel {
             head,
@@ -1347,52 +1529,75 @@ impl<'a> CaptureClosureModel<'a> {
             page_bytes_changed: head.header.page_bytes != page_bytes,
             survivors: live_after.len(),
             live_after,
+            survivor_digests,
+            holders,
             dirty: dirty_indices.len(),
             tombstones,
             groups: Vec::new(),
+            group_of: HashMap::new(),
             choosers: HashMap::new(),
             chosen_pages: HashMap::new(),
-            dirty_stream: 0,
+            stream_slots: 0,
+            stream_pages: 0,
             revived: 0,
             selected: BTreeSet::new(),
             moved: 0,
         };
-        // Without the swept digests no reuse can be predicted, and every
-        // dirty page is counted into new slabs (an upper bound).
-        let Some(page_digests) = page_digests else {
-            model.dirty_stream = model.dirty;
-            return model;
-        };
-        let mut by_digest: HashMap<[u8; 32], usize> = HashMap::new();
-        for &idx in dirty_indices {
-            let digest = page_digests[idx as usize];
-            let group = *by_digest.entry(digest).or_insert_with(|| {
-                model.groups.push(ReuseGroup {
-                    pages: 0,
-                    candidates: Vec::new(),
-                    chosen: 0,
-                });
-                model.groups.len() - 1
-            });
-            model.groups[group].pages += 1;
+        for digest in orphans {
+            model.moved += 1;
+            model.add_pages(digest, 1);
         }
-        for row in head.rows.values() {
-            let (Some(slab), Some(&group)) = (&row.slab, by_digest.get(&row.page_digest)) else {
-                continue;
-            };
-            let candidates = &mut model.groups[group].candidates;
-            if candidates.last() != Some(&slab.object_id) {
-                candidates.push(slab.object_id);
+        match page_digests {
+            Some(page_digests) => {
+                for &idx in dirty_indices {
+                    model.add_pages(page_digests[idx as usize], 1);
+                }
             }
-        }
-        for group in 0..model.groups.len() {
-            model.choose(group);
+            // Without the swept digests no reuse among dirty pages can be
+            // predicted, so each dirty page is counted as its own new slot
+            // (an estimate from above for slots; a reuse that would revive a
+            // head slab is not foreseen). Moved pages are still grouped:
+            // their digests are the head's.
+            None => {
+                model.stream_slots += model.dirty;
+                model.stream_pages += model.dirty;
+            }
         }
         model
     }
 
-    /// Point `group` at its first unselected candidate, or send its pages to
-    /// the append stream when there is none.
+    /// Add `pages` pages with `digest` to its group: onto the group's current
+    /// choice when the group exists, otherwise into a new group, which then
+    /// makes its first choice.
+    fn add_pages(&mut self, digest: [u8; 32], pages: usize) {
+        if let Some(&group) = self.group_of.get(&digest) {
+            let entry = &mut self.groups[group];
+            entry.pages += pages;
+            match entry.candidates.get(entry.chosen) {
+                Some(slab) => {
+                    *self
+                        .chosen_pages
+                        .get_mut(slab)
+                        .expect("a group's chosen slab has its pages counted") += pages;
+                }
+                None => self.stream_pages += pages,
+            }
+            return;
+        }
+        let group = self.groups.len();
+        self.groups.push(DigestGroup {
+            pages,
+            candidates: self.holders.get(&digest).cloned().unwrap_or_default(),
+            chosen: 0,
+        });
+        self.group_of.insert(digest, group);
+        self.choose(group);
+    }
+
+    /// Point `group` at its first unselected candidate, or give its digest a
+    /// slot in the new slabs when there is none. Called once when the group
+    /// is created and again only after the slab it chose is selected, so each
+    /// group is counted in exactly one place.
     fn choose(&mut self, group: usize) {
         let entry = &mut self.groups[group];
         while entry.chosen < entry.candidates.len()
@@ -1402,7 +1607,8 @@ impl<'a> CaptureClosureModel<'a> {
         }
         let pages = entry.pages;
         let Some(&slab) = entry.candidates.get(entry.chosen) else {
-            self.dirty_stream += pages;
+            self.stream_slots += 1;
+            self.stream_pages += pages;
             return;
         };
         let chosen = self.chosen_pages.entry(slab).or_insert(0);
@@ -1424,13 +1630,21 @@ impl<'a> CaptureClosureModel<'a> {
         if self.chosen_pages.remove(&slab).is_some() && !self.live_after.contains_key(&slab) {
             self.revived -= 1;
         }
+        // Re-choose the groups that chose this slab before adding the moved
+        // pages, so a moved page whose digest group chose this slab follows
+        // the group to its next choice.
         for group in self.choosers.remove(&slab).unwrap_or_default() {
             self.choose(group);
+        }
+        for (digest, rows) in self.survivor_digests.remove(&slab).unwrap_or_default() {
+            self.add_pages(digest, rows);
         }
     }
 
     /// Rows the new map carries: every page for a Base; for a Patch, every
     /// dirty page, every moved page, and a tombstone per page past the end.
+    /// These are rows, not slots: pages that share one slot still each carry
+    /// a row.
     fn changed_rows(&self) -> usize {
         self.dirty + self.moved + self.tombstones
     }
@@ -1449,17 +1663,21 @@ impl<'a> CaptureClosureModel<'a> {
     }
 
     fn project(&self, escalated: bool) -> ClosureProjection {
-        let stream_pages = self.dirty_stream + self.moved;
         let is_base = self.is_base(escalated);
+        let changed_rows = self.changed_rows();
         let map_objects = if is_base {
             1 + page_map_split_objects(self.new_page_count as u64)
+        } else if changed_rows == 0 {
+            // A Patch with no row would repeat the head, so the capture names
+            // the head map itself and adds no root.
+            self.head.map_object_count
         } else {
-            1 + self.head.map_object_count + page_map_split_objects(self.changed_rows() as u64)
+            1 + self.head.map_object_count + page_map_split_objects(changed_rows as u64)
         };
         ClosureProjection {
-            slabs: self.survivors + self.revived + stream_pages.div_ceil(self.slab_pages),
+            slabs: self.survivors + self.revived + self.stream_slots.div_ceil(self.slab_pages),
             map_objects,
-            stream_pages,
+            stream_pages: self.stream_pages,
             is_base,
         }
     }
@@ -1474,12 +1692,14 @@ impl<'a> CaptureClosureModel<'a> {
 /// projected closure exceeds it: keep selecting surviving slabs, fewest pages
 /// to move first, and then slabs kept alive only by reused pages, until the
 /// projection fits or nothing is left to select. With everything selected the
-/// projection is [`page_db_minimum_closure`]; the caller checks a projection
+/// projection is [`page_db_content_minimum`]; the caller checks a projection
 /// still over target against its hard limit and refuses the capture above it.
 ///
 /// `page_digests` are the swept digests of the capture, indexed by page; with
-/// them the projection is exact, because it resolves every dirty page's reuse
-/// the way the capture's digest index will.
+/// them the projection is exact, because it resolves every changed and moved
+/// page the way the capture will (own slot, head holder, then one new slot per
+/// distinct digest). Without them each dirty page is counted as its own new
+/// slot.
 pub fn plan_repack_selection(
     head_map: &MaterializedPageMap,
     dirty_indices: &BTreeSet<u32>,
@@ -1545,6 +1765,10 @@ pub fn plan_repack_selection_with_age(
         for (slab_id, _) in &under_half_slabs {
             model.select(*slab_id);
             let k = model.selected.len();
+            // Kills must exceed the new slabs the stream adds. This counts
+            // the stream in rows (every dirty and moved page), the unit the
+            // rule's progress argument uses; pages that share a slot make the
+            // real stream smaller, so this is an estimate from above.
             let required = (d + model.moved).div_ceil(slab_pages) + 1;
             if k >= required {
                 predicate_reached = true;
@@ -1619,6 +1843,7 @@ pub fn plan_repack_selection_with_age(
     RepackSelection {
         age_rule_slabs,
         escalation_slabs: model.selected.len() - rule_slabs,
+        // Rows, not slots: the pages escalation sent to new slabs.
         escalation_pages: projection.stream_pages - unescalated.stream_pages,
         selected_slabs: model.selected,
         moved_pages: model.moved,
@@ -2505,9 +2730,12 @@ fn sweep_page_digests(
     Ok((digests, dirty))
 }
 
+// What the last spool on this thread did: SQLite VM steps of the copy
+// statement, pages selected, their contiguous ranges, and pages written to
+// the spool file.
 #[cfg(test)]
 thread_local! {
-    static SPOOL_WORK: std::cell::Cell<(i32, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+    static SPOOL_WORK: std::cell::Cell<(i32, usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
 }
 
 /// Number of runs of consecutive page indices in `pages`; zero when empty.
@@ -2520,10 +2748,14 @@ fn contiguous_ranges(pages: &BTreeSet<u32>) -> usize {
             .count()
 }
 
-/// Copy only selected pages while the same read transaction is held. Sparse
-/// logical offsets let sealing read by page index without a second offset map.
-/// A selected page in `overrides` is written as its override (zeros for a
-/// free leaf) without being read.
+/// Copy the selected pages that are read from the snapshot while the same
+/// read transaction is held. Sparse logical offsets let sealing read by page
+/// index without a second offset map.
+///
+/// A selected page in `overrides` (a free leaf, or a page of a masked image)
+/// is neither read nor spooled: sealing takes its bytes from `overrides`,
+/// which outlives the transaction. A database whose excluded tables or free
+/// pages are most of the file therefore spools only the pages it reads.
 fn spool_page_ranges(
     transaction: &rusqlite::Transaction<'_>,
     path: &Path,
@@ -2538,19 +2770,8 @@ fn spool_page_ranges(
         .open(path)?;
     let mut file = std::io::BufWriter::with_capacity(1024 * 1024, file);
     let mut next_offset = 0;
-    // Overridden pages are backed up as their override, so the snapshot's
-    // bytes for them are never read.
-    for &index in selected {
-        let Some((bytes, _)) = overrides.get(index) else {
-            continue;
-        };
-        let offset = u64::from(index) * page_size as u64;
-        if offset != next_offset {
-            file.seek(SeekFrom::Start(offset))?;
-        }
-        file.write_all(bytes)?;
-        next_offset = offset + page_size as u64;
-    }
+    #[cfg(test)]
+    let mut spooled = 0usize;
     // sqlite_dbpage seeks only for pgno equality. A BETWEEN query scans the
     // entire database, so repeating it for dirty ranges costs ranges × pages.
     let mut statement = transaction
@@ -2577,6 +2798,10 @@ fn spool_page_ranges(
             }
             file.write_all(page)?;
             next_offset = offset + page_size as u64;
+            #[cfg(test)]
+            {
+                spooled += 1;
+            }
         }
     }
     #[cfg(test)]
@@ -2584,6 +2809,7 @@ fn spool_page_ranges(
         statement.get_status(rusqlite::StatementStatus::VmStep),
         selected.len(),
         contiguous_ranges(selected),
+        spooled,
     ));
     file.flush()?;
     Ok(std::io::BufReader::with_capacity(
@@ -2592,30 +2818,77 @@ fn spool_page_ranges(
     ))
 }
 
+/// A slot this capture already wrote for a digest: in a sealed slab, or at an
+/// offset of the slab still being filled.
+enum StreamSlot {
+    Sealed(Arc<SlabRef>, u16),
+    Pending(u16),
+}
+
 // Publication fences belong to the authenticated Expected-Head CAS, not a
 // local page-map cache. A local prev comparison cannot fence another publisher.
 impl Staging<'_> {
+    /// Seal the slab being filled and name it in `final_rows` for every row
+    /// waiting on one of its slots. Each digest those rows carry turns from a
+    /// pending slot into a sealed one in `stream_index`, so a later page with
+    /// the same digest names this slab directly. A slab is sealed only when it
+    /// holds a slot; rows without bytes, or bytes without rows, are a writer
+    /// defect.
+    #[allow(clippy::too_many_arguments)]
     fn flush_page_slab(
         &self,
         bytes: &mut Vec<u8>,
         rows: &mut Vec<(u32, u16, [u8; 32])>,
+        stream_index: &mut HashMap<[u8; 32], StreamSlot>,
+        page_size: usize,
         final_rows: &mut Vec<PageMapRow>,
         sealed_slabs: &mut Vec<SlabRef>,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
     ) -> Result<(), DbCaptureError> {
-        if rows.is_empty() {
+        if rows.is_empty() && bytes.is_empty() {
             return Ok(());
         }
+        if rows.is_empty() || bytes.is_empty() || !bytes.len().is_multiple_of(page_size) {
+            return Err(DbCaptureError::InvariantViolation(format!(
+                "page slab flush with {} rows and {} bytes",
+                rows.len(),
+                bytes.len()
+            )));
+        }
+        let slots = bytes.len() / page_size;
         let slab = Arc::new(SlabRef::from(self.seal_slab(bytes, mint_object_id)?));
-        final_rows.extend(
-            rows.drain(..)
-                .map(|(page_index, offset, page_digest)| PageMapRow {
-                    page_index,
-                    page_digest,
-                    slab: Some(slab.clone()),
-                    offset,
-                }),
-        );
+        final_rows.reserve(rows.len());
+        for (page_index, offset, page_digest) in rows.drain(..) {
+            let sealed = match stream_index.get_mut(&page_digest) {
+                Some(entry) => match entry {
+                    StreamSlot::Pending(pending) => {
+                        let held = *pending == offset && usize::from(offset) < slots;
+                        if held {
+                            *entry = StreamSlot::Sealed(Arc::clone(&slab), offset);
+                        }
+                        held
+                    }
+                    // A digest the slab's rows carry more than once was
+                    // rewritten by its first row.
+                    StreamSlot::Sealed(sealed, sealed_offset) => {
+                        Arc::ptr_eq(sealed, &slab) && *sealed_offset == offset
+                    }
+                },
+                None => false,
+            };
+            if !sealed {
+                return Err(DbCaptureError::InvariantViolation(format!(
+                    "page {page_index} waits on slot {offset} of a slab of {slots} slots that \
+                     does not hold its digest"
+                )));
+            }
+            final_rows.push(PageMapRow {
+                page_index,
+                page_digest,
+                slab: Some(slab.clone()),
+                offset,
+            });
+        }
         sealed_slabs.push(SlabRef::clone(&slab));
         bytes.clear();
         Ok(())
@@ -2791,10 +3064,14 @@ impl Staging<'_> {
                 None => RepackSelection::default(),
             };
             // Without a head every page goes into new slabs under a Base map,
-            // which is the minimum closure; no selection can change it.
+            // one slot per distinct digest: the entry's content minimum, which
+            // no selection can change.
             let projected_closure = match head_map {
                 Some(_) => repack.projected_closure,
-                None => page_db_minimum_closure(page_count as u64, page_size as u32),
+                None => {
+                    let distinct = page_digests.iter().collect::<HashSet<_>>().len();
+                    page_db_content_minimum(distinct as u64, page_count as u64, page_size as u32)
+                }
             };
             let unescalated_closure = match head_map {
                 Some(_) => repack.unescalated_closure,
@@ -2827,13 +3104,15 @@ impl Staging<'_> {
                 pages_to_copy.insert(idx);
             }
             if let Some(head) = head_map {
-                for (&idx, row) in &head.rows {
-                    if idx < page_count as u32 {
-                        if let Some(slab) = &row.slab {
-                            if repack.selected_slabs.contains(&slab.object_id) {
-                                pages_to_copy.insert(idx);
-                            }
-                        }
+                for (&idx, row) in head.rows.range(..page_count as u32) {
+                    // Pages leaving a selected slab, and any unchanged page the
+                    // head names no slab for, may need their bytes written.
+                    let leaves_slot = row
+                        .slab
+                        .as_ref()
+                        .is_none_or(|slab| repack.selected_slabs.contains(&slab.object_id));
+                    if leaves_slot {
+                        pages_to_copy.insert(idx);
                     }
                 }
             }
@@ -2847,6 +3126,10 @@ impl Staging<'_> {
                 page_size,
                 &overrides,
             )?;
+            let spooled_pages = pages_to_copy
+                .iter()
+                .filter(|&&idx| !overrides.contains(idx))
+                .count();
 
             transaction.commit().map_err(|error| {
                 DbCaptureError::PageSweep(format!("COMMIT read transaction: {error}"))
@@ -2854,31 +3137,40 @@ impl Staging<'_> {
             let read_transaction_hold = hold_started.elapsed();
             let read_ended = SystemTime::now();
 
-            let mut digest_index: HashMap<[u8; 32], (Arc<SlabRef>, u16)> = HashMap::new();
+            // Every page whose own head slot is not kept resolves, in order, to
+            // the first unselected head slab holding its digest (`head_index`,
+            // ranked as the closure model ranks it), then to a slot this
+            // capture already wrote for the digest (`stream_index`), and only
+            // then to a new slot. A digest with an unselected head holder
+            // never reaches the stream, so the two indexes never disagree.
+            let mut head_index: HashMap<[u8; 32], (Arc<SlabRef>, u16)> = HashMap::new();
             if let Some(head) = head_map {
-                for row in head.rows.values() {
-                    if let Some(slab) = &row.slab {
-                        if !repack.selected_slabs.contains(&slab.object_id) {
-                            digest_index
-                                .entry(row.page_digest)
-                                .or_insert_with(|| (slab.clone(), row.offset));
-                        }
+                let live_after = surviving_head_rows(head, &dirty_indices, page_count as u32);
+                for (digest, holders) in head_slot_holders(head, &live_after) {
+                    if let Some(holder) = holders
+                        .into_iter()
+                        .find(|(slab, _)| !repack.selected_slabs.contains(&slab.object_id))
+                    {
+                        head_index.insert(digest, holder);
                     }
                 }
             }
+            let mut stream_index: HashMap<[u8; 32], StreamSlot> = HashMap::new();
 
             let mut final_rows: Vec<PageMapRow> = Vec::with_capacity(page_count);
             let mut sealed_slabs: Vec<SlabRef> = Vec::new();
 
             let mut current_slab_bytes: Vec<u8> = Vec::new();
+            // Rows waiting on a slot of the slab being filled. Rows that name
+            // a slot of an already sealed slab go straight to `final_rows`.
             let mut current_slab_rows: Vec<(u32, u16, [u8; 32])> = Vec::new();
 
             let mut reused_slabs_set = BTreeSet::new();
             let mut next_read_offset = u64::MAX;
             for idx in 0..page_count as u32 {
                 let digest = page_digests[idx as usize];
-                let reusable = if dirty_indices.contains(&idx) {
-                    digest_index.get(&digest).cloned()
+                let own_slot = if dirty_indices.contains(&idx) {
+                    None
                 } else {
                     head_map
                         .and_then(|head| head.rows.get(&idx))
@@ -2889,7 +3181,8 @@ impl Staging<'_> {
                                 .map(|slab| (slab.clone(), row.offset))
                         })
                 };
-                if let Some((slab, offset)) = reusable {
+                if let Some((slab, offset)) = own_slot.or_else(|| head_index.get(&digest).cloned())
+                {
                     reused_slabs_set.insert(slab.object_id);
                     final_rows.push(PageMapRow {
                         page_index: idx,
@@ -2899,22 +3192,61 @@ impl Staging<'_> {
                     });
                     continue;
                 }
-                let file_offset = idx as u64 * page_size as u64;
-                if file_offset != next_read_offset {
-                    copied_pages.seek(SeekFrom::Start(file_offset))?;
+                match stream_index.get(&digest) {
+                    Some(StreamSlot::Sealed(slab, offset)) => {
+                        final_rows.push(PageMapRow {
+                            page_index: idx,
+                            page_digest: digest,
+                            slab: Some(Arc::clone(slab)),
+                            offset: *offset,
+                        });
+                        continue;
+                    }
+                    Some(StreamSlot::Pending(offset)) => {
+                        current_slab_rows.push((idx, *offset, digest));
+                        continue;
+                    }
+                    None => {}
                 }
+                // A new slot: its offset is the slot count before the append,
+                // and the slab is sealed once its slot count reaches
+                // `slab_pages`, so every offset is below `slab_pages` (at most
+                // 256) whatever number of rows shares a slot.
                 let start = current_slab_bytes.len();
-                current_slab_bytes.resize(start + page_size, 0);
-                copied_pages.read_exact(&mut current_slab_bytes[start..])?;
-                next_read_offset = file_offset + page_size as u64;
-                if *blake3::hash(&current_slab_bytes[start..]).as_bytes() != digest {
+                let slot = u16::try_from(start / page_size)
+                    .ok()
+                    .filter(|&slot| usize::from(slot) < slab_pages)
+                    .ok_or_else(|| {
+                        DbCaptureError::InvariantViolation(format!(
+                            "page slab already holds {} slots of {slab_pages}",
+                            start / page_size
+                        ))
+                    })?;
+                match overrides.get(idx) {
+                    Some((bytes, _)) => current_slab_bytes.extend_from_slice(bytes),
+                    None => {
+                        let file_offset = idx as u64 * page_size as u64;
+                        if file_offset != next_read_offset {
+                            copied_pages.seek(SeekFrom::Start(file_offset))?;
+                        }
+                        current_slab_bytes.resize(start + page_size, 0);
+                        copied_pages.read_exact(&mut current_slab_bytes[start..])?;
+                        next_read_offset = file_offset + page_size as u64;
+                    }
+                }
+                if current_slab_bytes.len() != start + page_size
+                    || *blake3::hash(&current_slab_bytes[start..]).as_bytes() != digest
+                {
                     return Err(PageMapError::DigestMismatch(format!("spooled page {idx}")).into());
                 }
-                current_slab_rows.push((idx, current_slab_rows.len() as u16, digest));
-                if current_slab_rows.len() == slab_pages {
+                current_slab_rows.push((idx, slot, digest));
+                stream_index.insert(digest, StreamSlot::Pending(slot));
+                if current_slab_bytes.len() / page_size == slab_pages {
                     self.flush_page_slab(
                         &mut current_slab_bytes,
                         &mut current_slab_rows,
+                        &mut stream_index,
+                        page_size,
                         &mut final_rows,
                         &mut sealed_slabs,
                         mint_object_id,
@@ -2924,12 +3256,15 @@ impl Staging<'_> {
             self.flush_page_slab(
                 &mut current_slab_bytes,
                 &mut current_slab_rows,
+                &mut stream_index,
+                page_size,
                 &mut final_rows,
                 &mut sealed_slabs,
                 mint_object_id,
             )?;
 
             final_rows.sort_by_key(|r| r.page_index);
+            check_new_slab_rows(&final_rows, &sealed_slabs, page_size)?;
 
             if let Some(head) = head_map {
                 let head_positions: HashMap<_, _> = head
@@ -3101,6 +3436,16 @@ impl Staging<'_> {
                     }
             };
             let closure_objects = total_slabs_count + total_map_objects;
+            // The planner chose the selection, and the caller granted its share,
+            // against the projection. Both directions of a difference are a
+            // defect: an under-projection could exceed the share unseen, and an
+            // over-projection could have refused or escalated a capture that fit.
+            if closure_objects != projected_closure {
+                return Err(DbCaptureError::InvariantViolation(format!(
+                    "page-db entry {entry_id} projected {projected_closure} closure objects \
+                     but its map names {closure_objects}"
+                )));
+            }
             let mut entries_counts = BTreeMap::new();
             entries_counts.insert(entry_id.to_string(), closure_objects);
             check_page_map_closure(&entries_counts)?;
@@ -3173,7 +3518,7 @@ impl Staging<'_> {
 
             let capture_cost = CaptureCost::from_staged_items(
                 std::slice::from_ref(&staged_item),
-                pages_to_copy.len() as u64 * page_size as u64,
+                spooled_pages as u64 * page_size as u64,
             );
 
             let status = PageDbStatus {
@@ -3575,13 +3920,13 @@ mod tests {
             .unwrap();
         // Leave the updates in the WAL: the capture must copy the reader's
         // committed view, not just bytes in the last checkpointed database file.
-        SPOOL_WORK.set((0, 0, 0));
+        SPOOL_WORK.set((0, 0, 0, 0));
         let started = Instant::now();
         let patch = st
             .capture_page_db("db", &db, &mut ids, Some(&head))
             .unwrap();
         let elapsed = started.elapsed();
-        let (steps, selected, ranges) = SPOOL_WORK.get();
+        let (steps, selected, ranges, _) = SPOOL_WORK.get();
         eprintln!(
             "SQLite {}: {} pages, {} bytes, {selected} selected in {ranges} ranges, \
              {steps} copy VM steps, capture {elapsed:?}, read transaction {:?}",
@@ -4525,7 +4870,7 @@ mod tests {
                 .len(),
             65_000
         );
-        assert_eq!(page_db_minimum_closure(126_000, 4096), 556);
+        assert_eq!(page_db_geometric_closure(126_000, 4096), 556);
         project_page_map_closure("db", 126_000, 4096).unwrap();
         let selection = plan_repack_selection(
             &head,

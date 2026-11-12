@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::Connection;
 
-use engram_core::capture_db::{page_db_minimum_closure, MaterializedPageMap, PageMapError};
+use engram_core::capture_db::{
+    page_db_content_minimum, page_db_geometric_closure, MaterializedPageMap, PageMapError,
+};
 use engram_core::catalog::{
     CaptureMechanism, CapturePlan, CursorAuthority, EntryRoot, PlannedEntry, WriterInteraction,
 };
@@ -577,7 +579,20 @@ fn a_page_db_whose_own_consolidated_closure_cannot_fit_is_refused_typed_with_not
     let pages: u64 = conn
         .query_row("PRAGMA page_count", [], |row| row.get(0))
         .unwrap();
-    let minimum = page_db_minimum_closure(pages, 4096);
+    // Full consolidation writes one slot per distinct page. The fleet's freed
+    // pages are zero-filled (`secure_delete`), so they share one slot and the
+    // minimum is below the one-slot-per-page geometric closure.
+    let image = source_image(path);
+    let distinct = image
+        .chunks(4096)
+        .map(|page| *blake3::hash(page).as_bytes())
+        .collect::<HashSet<_>>()
+        .len() as u64;
+    let minimum = page_db_content_minimum(distinct, pages, 4096);
+    assert!(
+        minimum < page_db_geometric_closure(pages, 4096),
+        "the fixture must hold pages that share content: {distinct} distinct of {pages}"
+    );
     let listing = || {
         let mut names: Vec<_> = fs::read_dir(&fleet.stage)
             .unwrap()
@@ -654,7 +669,7 @@ fn measure_escalation_cost_on_a_fragmented_database() {
     }
     let head = head.unwrap();
     let pages = head.header.page_count as u64;
-    let minimum = page_db_minimum_closure(pages, 4096);
+    let minimum = page_db_geometric_closure(pages, 4096);
     let unescalated = st
         .capture_page_db_within(entry_id, &path, &mut mint, Some(&head), None)
         .unwrap();
