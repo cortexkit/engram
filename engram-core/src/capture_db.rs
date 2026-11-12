@@ -7558,7 +7558,9 @@ mod tests {
     /// The closure model projects exactly what the capture emits, over random
     /// heads (changed, unchanged, orphaned and past-the-end rows, slots shared
     /// by several rows, dead slots, map chains of several objects), and
-    /// random selections (the `2C` rule, the age rule and cap escalation).
+    /// random selections: the `2C` rule (repacking under-half slabs while more
+    /// than twice the needed slabs stay live), the age rule (repacking slabs
+    /// with a slot dead for 14 days) and cap escalation.
     /// The capture itself refuses a projection that differs from emission;
     /// the test also recounts the staged closure independently.
     #[test]
@@ -7622,7 +7624,9 @@ mod tests {
             let keep = [100, 97, 70, 30][rng.below(4)];
             let orphans = [0, 2][rng.below(2)];
             let mut slots: Vec<Vec<[u8; 32]>> = vec![Vec::new(); slab_count];
-            let mut placed: Vec<(u32, [u8; 32], Option<(usize, u16)>)> = Vec::new();
+            // Each head row: page index, digest, and (slab, offset) or none.
+            type PlacedRow = (u32, [u8; 32], Option<(usize, u16)>);
+            let mut placed: Vec<PlacedRow> = Vec::new();
             for index in 0..head_pages {
                 let digest = if index < n && rng.below(100) < keep {
                     current[index]
