@@ -705,6 +705,11 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         Err(_) => return response::<Reply>(Err(Refusal::InvalidInput)),
     };
     account.test_v3_body_pause().await?;
+    // No await follows until this request's transactions commit, so this
+    // check is as current as one inside them; see `admission_refusal`.
+    if let Some(refused) = super::admission_refusal(rows)? {
+        return Ok(refused);
+    }
     let Some(device) = req
         .headers()
         .get(crate::DEVICE_PSEUDONYM_HEADER)?
@@ -763,7 +768,6 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
             return response::<Reply>(Err(e));
         }
         return response(store.transaction(|| {
-            super::admission_fence(rows)?;
             cas(
                 rows,
                 &store,
@@ -801,7 +805,6 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         return response::<Reply>(Err(e));
     }
     response(store.transaction(|| {
-        super::admission_fence(rows)?;
         mutate(
             rows,
             &store,

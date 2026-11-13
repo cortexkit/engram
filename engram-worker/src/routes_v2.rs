@@ -521,23 +521,14 @@ async fn dispatch_v3<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
 ) -> Result<Response> {
     use crate::v3::{self, routes::Route};
-    let ready = match v3::retention::ready(rows) {
-        Ok(ready) => ready,
-        Err(error) => return crate::internal_error("v3 readiness", &error),
-    };
-    if let Some(code) = v3::routes::readiness_refusal(route, ready) {
-        // After a repeat wipe the account waits for pre-wipe upload receipts
-        // to expire before it is ready again; say when, so the daemon can
-        // report it instead of treating the refusal as a failure.
-        return match v3::wipe::draining(rows) {
-            Ok(Some(ready_at_ms)) => Response::from_json(&serde_json::json!({
-                "code": "backup_wipe_draining",
-                "ready_at_ms": ready_at_ms,
-            }))
-            .map(|response| response.with_status(409)),
-            Ok(None) => crate::typed_error(409, code),
-            Err(error) => crate::internal_error("v3 readiness", &error),
+    if !v3::readiness_deferred(route) {
+        let ready = match v3::retention::ready(rows) {
+            Ok(ready) => ready,
+            Err(error) => return crate::internal_error("v3 readiness", &error),
         };
+        if let Some(code) = v3::routes::readiness_refusal(route, ready) {
+            return v3::not_ready_reply(rows, code);
+        }
     }
     match route {
         Route::ObjectPut => v3::publish::handle(route, req, rows, account_do).await,

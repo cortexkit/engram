@@ -140,3 +140,64 @@ pub(crate) fn admission_fence<B: crate::rows_sql::SqlBackend>(
         Some(_) => Ok(()),
     }
 }
+
+/// The refusal for a v3 request on an account that is not ready. After a
+/// repeat backup wipe the account waits for pre-wipe upload receipts to
+/// expire; the reply then says when, so the daemon can report it instead of
+/// treating the refusal as a failure.
+pub(crate) fn not_ready_reply<B: crate::rows_sql::SqlBackend>(
+    rows: &crate::rows_sql::SqlRows<B>,
+    code: &str,
+) -> worker::Result<worker::Response> {
+    match wipe::draining(rows) {
+        Ok(Some(ready_at_ms)) => worker::Response::from_json(&serde_json::json!({
+            "code": "backup_wipe_draining",
+            "ready_at_ms": ready_at_ms,
+        }))
+        .map(|response| response.with_status(409)),
+        Ok(None) => crate::typed_error(409, code),
+        Err(error) => crate::internal_error("v3 readiness", &error),
+    }
+}
+
+/// `admission_fence` for session and lease requests, which defer the entry
+/// readiness check until after their body await. These handlers run no await
+/// between this check and their commits, and a Durable Object runs one
+/// request at a time between awaits, so nothing can commit in between: the
+/// check is as current as one inside their transactions, and replaces the
+/// entry read rather than adding a second register read per request.
+pub(crate) fn admission_refusal<B: crate::rows_sql::SqlBackend>(
+    rows: &crate::rows_sql::SqlRows<B>,
+) -> worker::Result<Option<worker::Response>> {
+    use engram_core::cloud::v3::refusal::Refusal;
+    match admission_fence(rows) {
+        Ok(()) => Ok(None),
+        Err(Refusal::BackupWipeRequired) => not_ready_reply(rows, "backup_wipe_required").map(Some),
+        Err(Refusal::SetCorrupt) => {
+            crate::internal_error("v3 admission fence", &"account flags unreadable").map(Some)
+        }
+        Err(code) => crate::typed_error(code.http_status(), code.code()).map(Some),
+    }
+}
+
+/// Session and lease routes check readiness after their body await, with
+/// `admission_refusal`, instead of at entry.
+pub(crate) const fn readiness_deferred(route: routes::Route) -> bool {
+    use routes::Route;
+    matches!(
+        route,
+        Route::DeviceLease
+            | Route::DeviceLeaseRenew
+            | Route::ContainerBind
+            | Route::ContainerRelease
+            | Route::ContainerTake
+            | Route::ContainerRead
+            | Route::SessionClaimBatch
+            | Route::SessionCas
+            | Route::IndexDeclare
+            | Route::IndexChunk
+            | Route::IndexFinalize
+            | Route::CutHandoff
+            | Route::CutTakeover
+    )
+}

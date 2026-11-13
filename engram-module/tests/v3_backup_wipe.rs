@@ -39,6 +39,31 @@ async fn call(
     serde_json::from_slice(&frame.body).unwrap()
 }
 
+/// Run the Worker's late-upload drain at its deadline, as its alarm would once
+/// the pre-wipe receipts expired, until the account is v3-ready again.
+fn drain_backup_wipe(worker: &WorkerHarness, account: [u8; 16], ready_at_ms: u64) {
+    tokio::task::block_in_place(|| {
+        let client = worker.client_for_account(account).unwrap();
+        for _ in 0..16 {
+            let response = client
+                .post_v2_with_header(
+                    account,
+                    "test-v3?quiet_wipe=1",
+                    &json!({"operation":"wipe_fixture","data":{"action":"drain"}}),
+                    engram_worker_harness::V2Credential::AccountJwt,
+                    "x-engram-test-now-ms",
+                    &ready_at_ms.to_string(),
+                )
+                .unwrap();
+            assert_eq!(response.status, 200, "{}", response.text());
+            if response.json().unwrap_or(Value::Null)["drained"] == true {
+                return;
+            }
+        }
+        panic!("backup wipe drain did not finish");
+    });
+}
+
 #[test]
 fn backup_wipe_crash_after_cloud_completion_resumes_without_erasing_following_backup() {
     if support::run_as_ckdev_test() {
@@ -78,16 +103,33 @@ fn backup_wipe_crash_after_cloud_completion_resumes_without_erasing_following_ba
         let mut posted = false;
         let syncing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reached_sync = std::sync::Arc::clone(&syncing);
+        // Hold the chain synchronization that follows local clearing. A
+        // resumed op also resynchronizes its token before that, while its
+        // journal still records the earlier phase.
+        let journal_store = daemon.temp_dir.join("data/cortexkit/engram/store.db");
+        let local_cleared = move || {
+            rusqlite::Connection::open(&journal_store)
+                .and_then(|db| db.query_row("SELECT phase FROM backup_wipe_journal WHERE id=1", [], |row| row.get::<_, String>(0)))
+                .is_ok_and(|phase| phase == "local_cleared")
+        };
         proxy.set_fault(Some(Box::new(move |request| {
             if request.method == "POST" && request.path.ends_with("/lifecycle") { posted = true; }
-            if posted && request.path.contains("/sync-challenge") {
+            if posted && request.path.contains("/sync-challenge") && local_cleared() {
                 reached_sync.store(true, std::sync::atomic::Ordering::SeqCst);
                 Some(ProxyFault::DelayResponse(std::time::Duration::from_secs(5)))
             } else { None }
         })));
-        let mut pending_params = wipe_params.clone();
-        pending_params["fresh"] = json!(true);
+        let mut fresh_params = wipe_params.clone();
+        fresh_params["fresh"] = json!(true);
         proxy.take_requests();
+        // The first backup's upload receipts are still valid, so the cloud
+        // finishes the wipe pages and then holds v3 closed until they expire.
+        // The op reports that time instead of waiting for it.
+        let draining = call(&mut stream, route, "engram.backup_wipe", fresh_params, true).await;
+        assert_eq!(draining["result"]["status"], "draining", "{draining}");
+        assert_eq!(draining["result"]["complete"], false, "{draining}");
+        drain_backup_wipe(&worker, account, draining["result"]["readyAtMs"].as_u64().unwrap());
+        let pending_params = wipe_params.clone();
         let pending = tokio::spawn(async move { call(&mut stream, route, "engram.backup_wipe", pending_params, true).await });
         let store_path = daemon.temp_dir.join("data/cortexkit/engram/store.db");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -123,7 +165,8 @@ fn backup_wipe_crash_after_cloud_completion_resumes_without_erasing_following_ba
         let db = rusqlite::Connection::open(&store_path).unwrap();
         assert_eq!(store_value(&db, "SELECT COUNT(*) FROM generations"), 1, "the following local backup must survive");
         let fresh = call(&mut stream, route, "engram.backup_wipe", json!({"workerUrl":proxy.url(),"accountJwt":jwt,"fresh":true}), true).await;
-        assert_eq!(fresh["result"]["resumed"], false, "{fresh}");
+        // The following backup's receipts are live, so this new wipe drains.
+        assert_eq!(fresh["result"]["status"], "draining", "{fresh}");
         assert_eq!(proxy.take_requests().iter().filter(|r| r.method == "POST" && r.path.ends_with("/lifecycle")).count(), 1, "only an explicit fresh request appends another act");
         assert!(support::prompt_events(&daemon.operator_events).last().unwrap().to_string().contains("start a new wipe"));
     });

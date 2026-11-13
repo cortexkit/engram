@@ -158,8 +158,11 @@ pub(crate) fn begin_backup_wipe<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
     struct Expiry {
         expires_at: Option<u64>,
     }
+    // Only a ready account can have issued a receipt since its last wipe:
+    // claim routes refuse otherwise. An account still draining an earlier
+    // wipe carries that deadline instead; its claim rows are already gone.
     let mut upload_deadline = draining(rows)?.unwrap_or(0);
-    if exists(rows, "v3_claim_batches")? {
+    if super::retention::ready(rows)? && exists(rows, "v3_claim_batches")? {
         if let Some(latest) = query::<_, Expiry>(
             rows,
             "SELECT MAX(expires_at) AS expires_at FROM v3_claim_batches",

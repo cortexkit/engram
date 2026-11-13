@@ -776,7 +776,7 @@ fn abandoned(n: u8) -> Candidate {
 fn dropping_an_abandoned_candidate_releases_its_kept_charge_once() {
     let mut s = store();
     bind(&mut s, 10, 1, 0);
-    // A fresh pending claim names id 22 (C4): its abandoned candidate is an
+    // A fresh pending upload claim names id 22: its abandoned candidate is an
     // anomaly. Id 20 already has deletion history. Neither is deleted, and
     // both objects stay in R2 as ordinary charged objects.
     session_claim(&mut s, 10, 1, 1, &[id(22)], 0);

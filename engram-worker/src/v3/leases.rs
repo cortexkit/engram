@@ -39,8 +39,6 @@ pub(crate) fn fence_and_renew<B: SqlBackend>(
 ) -> Decision<DeviceLeaseReply> {
     let store = SqlStore::new(rows)?;
     store.transaction(|| {
-        // Renewal writes the lease row, so it is fenced like an admission.
-        super::admission_fence(rows)?;
         let row = rows.counting().query_typed::<LeaseRow>(
             "SELECT term,instance_id,expires_at,renewed_at FROM v3_device_leases WHERE device=?",
             &[SqlParam::Blob(writer.device.to_vec())],
@@ -121,6 +119,11 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         Err(_) => return refusal(Refusal::InvalidInput),
     };
     account.test_v3_body_pause().await?;
+    // No await follows until this request's transactions commit, so this
+    // check is as current as one inside them; see `admission_refusal`.
+    if let Some(refused) = super::admission_refusal(rows)? {
+        return Ok(refused);
+    }
     let now = rows.request_time();
     let store = match SqlStore::new(rows) {
         Ok(store) => store,
@@ -136,7 +139,6 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                 instance_id: Hex(instance),
             } if route == Route::DeviceLease => {
                 let result = store.transaction(|| {
-                    super::admission_fence(rows)?;
                     let old = store.lease(device)?;
                     if let Some(old) = old
                         .as_ref()
@@ -217,80 +219,77 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
     if let Err(code) = fence_and_renew(rows, writer, now, false) {
         return refusal(code);
     }
-    let result = store.transaction(|| {
-        super::admission_fence(rows)?;
-        match request {
-            SessionRequest::ContainerBind {
-                session_ref,
-                expected_head,
+    let result = store.transaction(|| match request {
+        SessionRequest::ContainerBind {
+            session_ref,
+            expected_head,
+            expected_bind_gen,
+            ..
+        } => {
+            let effects = decide::container_bind(
+                &store,
+                session_ref.0,
+                writer,
+                &expected_head,
                 expected_bind_gen,
-                ..
-            } => {
-                let effects = decide::container_bind(
-                    &store,
-                    session_ref.0,
-                    writer,
-                    &expected_head,
-                    expected_bind_gen,
-                    now,
-                )?;
-                store.apply(&effects)?;
-                let c = store
-                    .container(session_ref.0)?
-                    .ok_or(Refusal::ContainerNotBound)?;
-                Ok(SessionReply::ContainerBound {
-                    head: c.head,
-                    bind_gen: c.bind_gen,
-                })
-            }
-            SessionRequest::ContainerRelease {
-                session_ref,
-                expected_seq,
-                expected_bind_gen,
-                ..
-            } => {
-                let mut c = store
-                    .container(session_ref.0)?
-                    .ok_or(Refusal::ContainerNotBound)?;
-                holder(&c, writer)?;
-                expected(&c, expected_seq, expected_bind_gen)?;
-                c.released = true;
-                c.bind_gen = c.bind_gen.checked_add(1).ok_or(Refusal::InvalidInput)?;
-                store.apply(&[Effect::Container(c.clone())])?;
-                Ok(SessionReply::ContainerReleased {
-                    head: c.head,
-                    bind_gen: c.bind_gen,
-                })
-            }
-            SessionRequest::ContainerTake {
-                session_ref,
+                now,
+            )?;
+            store.apply(&effects)?;
+            let c = store
+                .container(session_ref.0)?
+                .ok_or(Refusal::ContainerNotBound)?;
+            Ok(SessionReply::ContainerBound {
+                head: c.head,
+                bind_gen: c.bind_gen,
+            })
+        }
+        SessionRequest::ContainerRelease {
+            session_ref,
+            expected_seq,
+            expected_bind_gen,
+            ..
+        } => {
+            let mut c = store
+                .container(session_ref.0)?
+                .ok_or(Refusal::ContainerNotBound)?;
+            holder(&c, writer)?;
+            expected(&c, expected_seq, expected_bind_gen)?;
+            c.released = true;
+            c.bind_gen = c.bind_gen.checked_add(1).ok_or(Refusal::InvalidInput)?;
+            store.apply(&[Effect::Container(c.clone())])?;
+            Ok(SessionReply::ContainerReleased {
+                head: c.head,
+                bind_gen: c.bind_gen,
+            })
+        }
+        SessionRequest::ContainerTake {
+            session_ref,
+            expected_seq,
+            expected_bind_gen,
+            force,
+            ..
+        } => {
+            let c = store
+                .container(session_ref.0)?
+                .ok_or(Refusal::ContainerNotBound)?;
+            let holder_live = store
+                .lease(c.holder_device)?
+                .is_some_and(|l| l.expires_at > now);
+            let c = take_binding(
+                c,
+                writer,
+                holder_live,
                 expected_seq,
                 expected_bind_gen,
                 force,
-                ..
-            } => {
-                let c = store
-                    .container(session_ref.0)?
-                    .ok_or(Refusal::ContainerNotBound)?;
-                let holder_live = store
-                    .lease(c.holder_device)?
-                    .is_some_and(|l| l.expires_at > now);
-                let c = take_binding(
-                    c,
-                    writer,
-                    holder_live,
-                    expected_seq,
-                    expected_bind_gen,
-                    force,
-                )?;
-                store.apply(&[Effect::Container(c.clone())])?;
-                Ok(SessionReply::ContainerTaken {
-                    head: c.head,
-                    bind_gen: c.bind_gen,
-                })
-            }
-            _ => Err(Refusal::InvalidInput),
+            )?;
+            store.apply(&[Effect::Container(c.clone())])?;
+            Ok(SessionReply::ContainerTaken {
+                head: c.head,
+                bind_gen: c.bind_gen,
+            })
         }
+        _ => Err(Refusal::InvalidInput),
     });
     match result {
         Ok(reply) => Response::from_json(&reply),
