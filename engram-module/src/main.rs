@@ -240,6 +240,14 @@ fn restore_row_work_dir(
     };
     let detail: RestoreJournalDetail =
         serde_json::from_slice(blob).map_err(|error| error.to_string())?;
+    restore_detail_work_dir(&detail, row, legacy)
+}
+
+fn restore_detail_work_dir(
+    detail: &RestoreJournalDetail,
+    row: &engram_store::RestoreRow,
+    legacy: &std::path::Path,
+) -> Result<PathBuf, String> {
     if detail.scratch_dirs.is_empty() {
         return Ok(legacy.to_path_buf());
     }
@@ -252,6 +260,68 @@ fn restore_row_work_dir(
         return Err("journal scratch location does not match target sibling".into());
     }
     Ok(expected)
+}
+
+/// Keep shared recovery metadata decoded once, even when a run has thousands
+/// of progress rows. Legacy rows still carry and validate their own details.
+struct RestoreRunRows {
+    rows: Vec<engram_store::RestoreRow>,
+    detail: Option<Result<RestoreJournalDetail, String>>,
+}
+
+impl std::ops::Deref for RestoreRunRows {
+    type Target = [engram_store::RestoreRow];
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl RestoreRunRows {
+    fn load(
+        store: &engram_store::EngramStore,
+        restore_id: [u8; 16],
+    ) -> Result<Self, engram_store::EngramStoreError> {
+        let (rows, detail) = store.restore_rows_shared(restore_id)?;
+        Ok(Self {
+            rows,
+            detail: detail
+                .map(|blob| serde_json::from_slice(&blob).map_err(|error| error.to_string())),
+        })
+    }
+
+    fn work_dir(
+        &self,
+        row: &engram_store::RestoreRow,
+        legacy: &std::path::Path,
+    ) -> Result<PathBuf, String> {
+        match &self.detail {
+            Some(detail) => {
+                restore_detail_work_dir(detail.as_ref().map_err(Clone::clone)?, row, legacy)
+            }
+            None => restore_row_work_dir(row, legacy),
+        }
+    }
+
+    fn recovery_detail(&self) -> Result<RestoreJournalDetail, String> {
+        if let Some(detail) = &self.detail {
+            return detail.clone();
+        }
+        let mut details = self.rows.iter().map(|row| {
+            let blob = row
+                .detail_blob
+                .as_deref()
+                .ok_or("recovery metadata unavailable")?;
+            serde_json::from_slice::<RestoreJournalDetail>(blob).map_err(|error| error.to_string())
+        });
+        let detail = details.next().ok_or("no journal rows")??;
+        for other in details {
+            if other? != detail {
+                return Err("inconsistent recovery metadata".into());
+            }
+        }
+        Ok(detail)
+    }
 }
 
 fn restore_undo_root_has_entries(undo_root: &std::path::Path) -> std::io::Result<bool> {
@@ -292,13 +362,8 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
         // A journal write failure must surface loudly — the engine's
         // durability contract is what crash recovery stands on.
         self.store
-            .put_restore_state(&engram_store::RestoreRow {
-                restore_id: self.restore_id,
-                entry_id: entry_id.to_string(),
-                state: state_str.to_string(),
-                detail_blob: Some(serde_json::to_vec(&self.detail).map_err(|error| {
-                    engram_core::restore::RestoreError::JournalWrite(std::io::Error::other(error))
-                })?),
+            .record_restore_progress(self.restore_id, entry_id, state_str, || {
+                serde_json::to_vec(&self.detail)
             })
             .map_err(|error| {
                 engram_core::restore::RestoreError::JournalWrite(std::io::Error::other(error))
@@ -319,8 +384,8 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
     > {
         use engram_core::restore::RestoreState as S;
         self.store
-            .restore_rows(self.restore_id)
-            .map(|rows| {
+            .restore_rows_shared(self.restore_id)
+            .map(|(rows, _)| {
                 rows.into_iter()
                     .map(|r| {
                         let s = match r.state.as_str() {
@@ -18675,7 +18740,7 @@ impl EngramState {
             else {
                 continue;
             };
-            let Ok(rows) = store.restore_rows(restore_id) else {
+            let Ok(rows) = RestoreRunRows::load(store, restore_id) else {
                 // If the journal cannot be read completely, the restore state
                 // is unknown and this directory may contain parked live data.
                 continue;
@@ -18707,7 +18772,7 @@ impl EngramState {
         };
         let mut removed = Vec::new();
         for summary in summaries {
-            let Ok(rows) = store.restore_rows(summary.restore_id) else {
+            let Ok(rows) = RestoreRunRows::load(store, summary.restore_id) else {
                 continue;
             };
             if validate_restore_journal_rows(summary.restore_id, &rows).is_err() {
@@ -18717,8 +18782,8 @@ impl EngramState {
                 .data_dir()
                 .join("restore")
                 .join(hex16(&summary.restore_id));
-            for row in rows.into_iter().filter(|row| row.state == "prepared") {
-                let Ok(work) = restore_row_work_dir(&row, &legacy) else {
+            for row in rows.iter().filter(|row| row.state == "prepared") {
+                let Ok(work) = rows.work_dir(row, &legacy) else {
                     continue;
                 };
                 if let Ok(Some(path)) =
@@ -18754,7 +18819,7 @@ impl EngramState {
         let mut recovered = Vec::new();
 
         for restore_id in candidates {
-            let rows = store.restore_rows(restore_id).map_err(|error| {
+            let rows = RestoreRunRows::load(store, restore_id).map_err(|error| {
                 ModuleError::Message(format!(
                     "read restore run {} for recovery: {error}",
                     hex16(&restore_id)
@@ -18769,7 +18834,7 @@ impl EngramState {
             });
             let work_dirs = match rows
                 .iter()
-                .map(|row| restore_row_work_dir(row, &work_dir).map_err(ModuleError::Message))
+                .map(|row| rows.work_dir(row, &work_dir).map_err(ModuleError::Message))
                 .collect::<Result<Vec<_>, _>>()
             {
                 Ok(work_dirs) => work_dirs,
@@ -18816,38 +18881,12 @@ impl EngramState {
             // wrong live or undo path. Halt startup and leave every tree intact.
             validate_restore_journal_rows(restore_id, &rows)?;
 
-            let mut details = rows.iter().map(|row| {
-                row.detail_blob
-                    .as_deref()
-                    .ok_or_else(|| {
-                        ModuleError::Message(format!(
-                            "restore run {} lacks recovery metadata",
-                            hex16(&restore_id)
-                        ))
-                    })
-                    .and_then(|blob| {
-                        serde_json::from_slice::<RestoreJournalDetail>(blob).map_err(|error| {
-                            ModuleError::Message(format!(
-                                "decode restore run {} recovery metadata: {error}",
-                                hex16(&restore_id)
-                            ))
-                        })
-                    })
-            });
-            let detail = details.next().transpose()?.ok_or_else(|| {
+            let detail = rows.recovery_detail().map_err(|error| {
                 ModuleError::Message(format!(
-                    "restore run {} has no journal rows",
+                    "restore run {} recovery metadata: {error}",
                     hex16(&restore_id)
                 ))
             })?;
-            for other in details {
-                if other? != detail {
-                    return Err(ModuleError::Message(format!(
-                        "restore run {} has inconsistent recovery metadata",
-                        hex16(&restore_id)
-                    )));
-                }
-            }
 
             let targets = rows
                 .iter()
@@ -18911,7 +18950,7 @@ impl EngramState {
             if !summary.states.contains("prepared") {
                 continue;
             }
-            let Ok(rows) = store.restore_rows(summary.restore_id) else {
+            let Ok(rows) = RestoreRunRows::load(store, summary.restore_id) else {
                 continue;
             };
             if validate_restore_journal_rows(summary.restore_id, &rows).is_err() {
@@ -18919,8 +18958,8 @@ impl EngramState {
             }
             let legacy = restore_root.join(hex16(&summary.restore_id));
             let mut changed = false;
-            for row in rows.into_iter().filter(|row| row.state == "prepared") {
-                let Ok(work) = restore_row_work_dir(&row, &legacy) else {
+            for row in rows.iter().filter(|row| row.state == "prepared") {
+                let Ok(work) = rows.work_dir(row, &legacy) else {
                     continue;
                 };
                 let safe_parents = [&work, &work.join("tmp"), &work.join("undo")]
@@ -18941,7 +18980,7 @@ impl EngramState {
                     && store
                         .put_restore_state(&engram_store::RestoreRow {
                             state: "rolled_back".into(),
-                            ..row
+                            ..row.clone()
                         })
                         .is_ok()
                 {
@@ -18989,13 +19028,13 @@ impl EngramState {
             if !restore_run_is_finished(&summary.states) {
                 continue;
             }
-            let Ok(rows) = store.restore_rows(summary.restore_id) else {
+            let Ok(rows) = RestoreRunRows::load(store, summary.restore_id) else {
                 continue;
             };
             let legacy = restore_root.join(&name);
             let Ok(work_dirs) = rows
                 .iter()
-                .map(|row| restore_row_work_dir(row, &legacy))
+                .map(|row| rows.work_dir(row, &legacy))
                 .collect::<Result<std::collections::BTreeSet<_>, _>>()
             else {
                 continue;
@@ -19071,13 +19110,17 @@ impl EngramState {
 
     fn restore_backup_has_recorded_retention(&self, restore_id: [u8; 16]) -> Result<bool, String> {
         let store = self.store.as_ref().ok_or("restore store unavailable")?;
-        let rows = store
-            .restore_rows(restore_id)
-            .map_err(|error| error.to_string())?;
+        let rows = RestoreRunRows::load(store, restore_id).map_err(|error| error.to_string())?;
         if rows.is_empty() {
             return Ok(false);
         }
-        for row in rows {
+        if let Some(detail) = &rows.detail {
+            return detail
+                .as_ref()
+                .map(|detail| detail.keep_backup)
+                .map_err(Clone::clone);
+        }
+        for row in rows.iter() {
             let blob = row
                 .detail_blob
                 .as_deref()
@@ -19131,13 +19174,13 @@ impl EngramState {
         if let Some(store) = &self.store {
             if let Ok(summaries) = store.restore_run_summaries() {
                 for summary in summaries {
-                    if let Ok(rows) = store.restore_rows(summary.restore_id) {
+                    if let Ok(rows) = RestoreRunRows::load(store, summary.restore_id) {
                         let legacy = kf
                             .data_dir()
                             .join("restore")
                             .join(hex16(&summary.restore_id));
-                        for row in rows {
-                            if let Ok(work) = restore_row_work_dir(&row, &legacy) {
+                        for row in rows.iter() {
+                            if let Ok(work) = rows.work_dir(row, &legacy) {
                                 let copy = work.join("restore-unconsented");
                                 if work != legacy && copy.is_dir() {
                                     paths.push((hex16(&summary.restore_id), copy));
@@ -19208,13 +19251,13 @@ impl EngramState {
             .collect();
         if let Some(store) = &self.store {
             for summary in &summaries {
-                if let Ok(rows) = store.restore_rows(summary.restore_id) {
+                if let Ok(rows) = RestoreRunRows::load(store, summary.restore_id) {
                     let legacy = kf
                         .data_dir()
                         .join("restore")
                         .join(hex16(&summary.restore_id));
-                    for row in rows {
-                        if let Ok(work) = restore_row_work_dir(&row, &legacy) {
+                    for row in rows.iter() {
+                        if let Ok(work) = rows.work_dir(row, &legacy) {
                             let copy = work.join("restore-backups");
                             if work != legacy && copy.is_dir() {
                                 copies.push((hex16(&summary.restore_id), copy));
@@ -20297,21 +20340,19 @@ impl EngramState {
             );
         }
         journal.detail.consented_plan.clone_from(&plan);
-        // Rewrite Prepared rows with the consented plan before any entry can
-        // reach Installing. Crash recovery can then distinguish an interrupted
-        // normal commit from an undo tree that must be retained for safety.
-        for entry in &entries {
-            engram_core::restore::RestoreJournal::record(
-                &mut journal,
-                &entry.entry_id,
-                engram_core::restore::RestoreState::Prepared,
-            )
-            .map_err(|error| {
-                (
-                    "restore_journal_failed".to_string(),
-                    format!("persist consented restore plan: {error:?}"),
-                )
-            })?;
+        // Bind the complete plan once before any Installing intent. Prepared
+        // rows already have durable recovery paths, but no destructive consent.
+        if !entries.is_empty() {
+            let detail = serde_json::to_vec(&journal.detail)
+                .map_err(|error| ("restore_journal_failed".to_string(), error.to_string()))?;
+            store
+                .finalize_restore_plan(restore_id, &detail)
+                .map_err(|error| {
+                    (
+                        "restore_journal_failed".to_string(),
+                        format!("persist consented restore plan: {error:?}"),
+                    )
+                })?;
         }
 
         let plan_json: Vec<serde_json::Value> = plan
@@ -20715,12 +20756,12 @@ fn journal_scratch_roots(store: &engram_store::EngramStore, data_dir: &Path) -> 
     };
     let mut roots = std::collections::BTreeSet::new();
     for summary in summaries {
-        let Ok(rows) = store.restore_rows(summary.restore_id) else {
+        let Ok(rows) = RestoreRunRows::load(store, summary.restore_id) else {
             continue;
         };
         let legacy = data_dir.join("restore").join(hex16(&summary.restore_id));
-        for row in rows {
-            if let Ok(root) = restore_row_work_dir(&row, &legacy) {
+        for row in rows.iter() {
+            if let Ok(root) = rows.work_dir(row, &legacy) {
                 if root != legacy {
                     roots.insert(root);
                 }
@@ -29370,6 +29411,125 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    #[test]
+    fn restore_journal_plan_bytes_are_linear_in_entry_count() {
+        use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+        use engram_core::restore::{PlannedAction, PlannedChange, RestoreJournal, RestoreState};
+
+        let mut measurements = Vec::new();
+        for count in [256, 4096] {
+            let path = ceremony_test_dir();
+            std::fs::create_dir_all(&path).unwrap();
+            let db_path = path.join("store.db");
+            let store = engram_store::EngramStore::open(&StorageDescriptor {
+                module_id: "engram-journal-bytes-test".into(),
+                storage_namespace: "engram".into(),
+                isolation: Isolation::Module,
+                backend: StorageBackend::Sqlite {
+                    path: db_path.to_string_lossy().into_owned(),
+                },
+            })
+            .unwrap();
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE journal_bytes(bytes INTEGER NOT NULL, plans INTEGER NOT NULL);
+                 INSERT INTO journal_bytes VALUES(0, 0);
+                 CREATE TRIGGER count_journal_insert AFTER INSERT ON restore_journal BEGIN
+                   UPDATE journal_bytes SET bytes = bytes + COALESCE(length(NEW.detail_blob),0),
+                     plans = plans + (NEW.detail_blob IS NOT NULL);
+                 END;
+                 CREATE TRIGGER count_journal_update AFTER UPDATE ON restore_journal BEGIN
+                   UPDATE journal_bytes SET bytes = bytes + COALESCE(length(NEW.detail_blob),0),
+                     plans = plans + (NEW.detail_blob IS NOT NULL);
+                 END;",
+            )
+            .unwrap();
+            let has_run_table: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='restore_run_details')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if has_run_table {
+                conn.execute_batch(
+                    "CREATE TRIGGER count_plan_insert AFTER INSERT ON restore_run_details BEGIN
+                       UPDATE journal_bytes SET bytes = bytes + length(NEW.detail_blob), plans = plans + 1;
+                     END;
+                     CREATE TRIGGER count_plan_update AFTER UPDATE ON restore_run_details BEGIN
+                       UPDATE journal_bytes SET bytes = bytes + length(NEW.detail_blob), plans = plans + 1;
+                     END;",
+                )
+                .unwrap();
+            }
+            let mut detail = RestoreJournalDetail {
+                paths: None,
+                target_root: path.join("target"),
+                keep_backup: true,
+                consented_plan: Vec::new(),
+                scratch_dirs: Default::default(),
+                targets: Default::default(),
+            };
+            let ids: Vec<_> = (0..count)
+                .map(|index| format!("resume/t{index:05}"))
+                .collect();
+            for entry_id in &ids {
+                let target = detail
+                    .target_root
+                    .join(engram_core::restore::restore_entry_key(entry_id).unwrap());
+                detail.scratch_dirs.insert(
+                    entry_id.clone(),
+                    engram_core::restore::target_scratch_dir(&target, &hex16(&[42; 16])).unwrap(),
+                );
+                detail.targets.insert(entry_id.clone(), target.clone());
+                detail.consented_plan.push(PlannedChange {
+                    entry_id: entry_id.clone(),
+                    path: "data.txt".into(),
+                    bytes: 1000,
+                    action: PlannedAction::Add,
+                    target_fingerprint: None,
+                });
+            }
+            let plan_bytes = serde_json::to_vec(&detail).unwrap().len() as u64;
+            let mut journal = StoreJournal {
+                store: &store,
+                restore_id: [42; 16],
+                detail,
+            };
+            for state in [
+                RestoreState::Prepared,
+                RestoreState::Installing,
+                RestoreState::Installed,
+                RestoreState::ValidatedOffline,
+                RestoreState::Committed,
+            ] {
+                for entry_id in &ids {
+                    journal.record(entry_id, state).unwrap();
+                }
+            }
+            let (bytes, plans): (u64, u64) = conn
+                .query_row("SELECT bytes, plans FROM journal_bytes", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .unwrap();
+            eprintln!("restore journal: entries={count} plan_bytes={plan_bytes} written_blob_bytes={bytes} plan_writes={plans}");
+            measurements.push((count, plan_bytes, bytes, plans));
+            drop(conn);
+            drop(store);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+        for (count, plan_bytes, bytes, plans) in measurements {
+            assert_eq!(
+                plans, 1,
+                "entries={count}: persist the run plan exactly once"
+            );
+            assert!(
+                bytes <= plan_bytes + count as u64 * 1024,
+                "entries={count}: {bytes} blob bytes"
+            );
+        }
+    }
+
     fn startup_restore_fixture(
         restore_id: [u8; 16],
         state: &str,
@@ -29431,6 +29591,99 @@ mod tests {
             .unwrap();
         drop(store);
         (path, descriptor, live_entry)
+    }
+
+    #[test]
+    fn legacy_and_shared_restore_plans_recover_every_crash_state() {
+        let _kdf_slot = crate::test_support::kdf();
+        for shared in [false, true] {
+            for (index, phase) in [
+                "prepared",
+                "installing",
+                "installed",
+                "validated_offline",
+                "committed",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let restore_id = [0xA0 + index as u8; 16];
+                let (path, descriptor, live) =
+                    startup_restore_fixture(restore_id, phase, phase != "prepared", true);
+                if phase == "installing" {
+                    std::fs::remove_dir_all(&live).unwrap();
+                }
+                let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
+                // Seed a real consented preimage so recovery must read the
+                // journal's plan rather than treating the run as planless.
+                let blob: Vec<u8> = conn
+                    .query_row(
+                        "SELECT detail_blob FROM restore_journal WHERE restore_id=?1",
+                        [restore_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let mut detail: RestoreJournalDetail = serde_json::from_slice(&blob).unwrap();
+                detail
+                    .consented_plan
+                    .push(engram_core::restore::PlannedChange {
+                        entry_id: "configs/tree".into(),
+                        path: "data.bin".into(),
+                        action: engram_core::restore::PlannedAction::Replace,
+                        bytes: 13,
+                        target_fingerprint: Some(
+                            *blake3::hash(b"file\0pre-restore data").as_bytes(),
+                        ),
+                    });
+                let blob = serde_json::to_vec(&detail).unwrap();
+                if shared {
+                    conn.execute(
+                        "INSERT INTO restore_run_details(restore_id,detail_blob,plan_recorded) VALUES(?1,?2,1)",
+                        rusqlite::params![restore_id,blob],
+                    ).unwrap();
+                    conn.execute(
+                        "UPDATE restore_journal SET detail_blob=NULL WHERE restore_id=?1",
+                        [restore_id],
+                    )
+                    .unwrap();
+                } else {
+                    conn.execute(
+                        "UPDATE restore_journal SET detail_blob=?2 WHERE restore_id=?1",
+                        rusqlite::params![restore_id, blob],
+                    )
+                    .unwrap();
+                }
+                drop(conn);
+                let state = startup_restore_state(&path, &descriptor);
+                state.recover_pending_restore_runs().unwrap();
+                let expected: &[u8] = if matches!(phase, "prepared" | "committed") {
+                    b"restored data"
+                } else {
+                    b"pre-restore data"
+                };
+                assert_eq!(
+                    std::fs::read(live.join("data.bin")).unwrap(),
+                    expected,
+                    "shared={shared} phase={phase}"
+                );
+                let rows = state
+                    .store
+                    .as_ref()
+                    .unwrap()
+                    .restore_rows(restore_id)
+                    .unwrap();
+                assert_eq!(
+                    rows[0].state,
+                    match phase {
+                        "prepared" => "prepared",
+                        "committed" => "committed",
+                        _ => "rolled_back",
+                    }
+                );
+                drop(state);
+                std::fs::remove_dir_all(path).unwrap();
+            }
+        }
     }
 
     #[test]
