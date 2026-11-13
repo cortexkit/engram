@@ -56,7 +56,7 @@ R2 stores ciphertext at `{account}/{object_id}`, generation mirrors under
 `{account}/retired/v3/`. Wrapper keys remain separate under `wrapper/`.
 See [`objects.rs`](engram-worker/src/objects.rs), the mirror write in
 [`v3/publish.rs`](engram-worker/src/v3/publish.rs#L738-L806), the intent key in
-[`v3/sweep.rs`](engram-worker/src/v3/sweep.rs#L954-L960), and
+[`v3/sweep.rs`](engram-worker/src/v3/sweep.rs#L1007-L1013), and
 [`v3/wipe.rs`](engram-worker/src/v3/wipe.rs). Agent identity logs, records and
 device streams stay in account rows, outside the object sweep; the wipe's
 explicit keep inventory preserves them.
@@ -197,12 +197,20 @@ New restore pins have these scopes, materialized as exact object ids:
 | Retired with floors | Generation section plus the floor entry sections |
 | Otherwise, or scope intersects active deletion | `generation_not_restorable` |
 
-See [`pin_scope`](engram-core/src/cloud/v3/decide.rs#L817-L863). A pin does not
-reverse the generation's state. Renewing/replaying a live pin keeps its exact
-scope rather than recalculating moving floors; expired pins need fresh
-admission. Pins expire at most 24 hours ahead and the account limit is 64.
-See [`restore_routes.rs`](engram-worker/src/restore_routes.rs#L20-L31) and
-[`pin_effects`](engram-worker/src/v3/retention.rs#L741-L863).
+See [`closure_live` and `pin_scope`](engram-core/src/cloud/v3/decide.rs#L824-L850).
+The quarantine row uses the same `closure_live` rule that makes such a closure
+a C1 contributor below, so a closure that can still be pinned is never swept.
+A pin does not reverse the generation's state. Renewing/replaying a live pin
+keeps its exact scope rather than recalculating moving floors; expired pins
+need fresh admission. Pins expire at most 24 hours ahead and the account limit
+is 64. Every deadline decision in a pin request (admission, renewal, expiry
+and the quarantine window) uses a clock read inside the ownership
+transaction, not the request's start time, which precedes the body and
+transaction awaits. See
+[`restore_routes.rs`](engram-worker/src/restore_routes.rs#L20-L31),
+`TransactionClock` and
+[`pin_effects`](engram-worker/src/v3/retention.rs#L742-L875), and its caller
+[`handle`](engram-worker/src/v3/retention.rs#L1041-L1082).
 
 Generation-record removal is separate from object deletion: the retention
 implementation removes generation metadata, set chunks and its mirror only
@@ -218,14 +226,20 @@ makes that decision.
 
 ## Mark and sweep
 
-The production contributor enumeration is
-[`live_contributors`](engram-core/src/cloud/v3/decide.rs#L865-L967), used both
-for mark and the synchronous deletion-claim check:
+Contributors are defined once, by
+[`live_contributors`](engram-core/src/cloud/v3/decide.rs#L893-L981), which
+materializes every kind for in-memory decisions and differential tests. The
+Worker never materializes them: `Store::visit_live` streams the same kinds
+from SQL in
+[`stream_live`](engram-worker/src/v3/store/stream.rs#L574-L645), with
+generation rows decided by
+[`visit_generation`](engram-worker/src/v3/store/stream.rs#L249-L325). Both the
+mark and every deletion-claim check read that stream.
 
 | Kind | Protection |
 | --- | --- |
-| C1 | Full closure of each Retained generation |
-| C2 | Generation section and floor sections of non-Removing, non-Retained generations with floors |
+| C1 | Full closure of each generation `closure_live` accepts: Retained, or Quarantined less than seven days ago, while a restore pin may still be admitted on it |
+| C2 | Generation section and floor sections of other non-Removing generations with floors |
 | C3 | Exact scopes of unexpired pins |
 | C4 | Pending claims in Open/Resolving batches; upload protection, not reader references |
 | C5 | Container protected set and current token object |
@@ -237,57 +251,94 @@ for mark and the synchronous deletion-claim check:
 The Worker persists epoch, phase, listing position and deletion progress in
 [`v3/sweep.rs`](engram-worker/src/v3/sweep.rs). It schedules daily sweeps
 (11:00 UTC), bounds each run to 30 steps and each sweep to 20 deletion batches.
-A sweep older than a day is abandoned rather than using an indefinitely stale
-mark. Ready, purge, halt and account-incarnation fences guard progress.
+A sweep whose mark is a day old is abandoned rather than acting on a stale
+mark. The deadline is checked when an alarm starts, before every step
+([`abandon_stale` in `run_inner`](engram-worker/src/v3/sweep.rs#L613-L688)),
+and after every R2 await, where
+[`current`](engram-worker/src/v3/sweep.rs#L198-L210) compares a freshly read
+clock with the epoch together with the ready, purge, halt, account-incarnation
+and progress fences. A step that finds itself stale writes nothing; the next
+step abandons the sweep.
 
-1. **Mark:** store the sorted contributor union and event sequence. Missing or
-   invalid set chunks and a container closure-digest mismatch halt the sweep;
-   they never become an empty live set. See `mark` in
-   [`decide.rs`](engram-core/src/cloud/v3/decide.rs#L969-L988) and `begin`/`run`
-   in [`sweep.rs`](engram-worker/src/v3/sweep.rs#L513-L675).
+1. **Mark:** stream the contributor union through fixed-size sorted windows
+   ([`sorted_windows_in`](engram-core/src/cloud/v3/decide.rs#L1020-L1059)) and
+   store it with the event sequence, in one transaction. Missing or invalid
+   set chunks and a container closure-digest mismatch halt the sweep; they
+   never become an empty live set. See
+   [`stream_mark`](engram-worker/src/v3/store/stream.rs#L688-L771) and
+   [`begin`](engram-worker/src/v3/sweep.rs#L521-L551). `mark` in
+   [`decide.rs`](engram-core/src/cloud/v3/decide.rs#L983-L1004) is the
+   whole-set reference the streamed mark is tested against.
 2. **Scan:** list direct 32-hex object keys under the account prefix, at most
    1,000 per page, using R2 size and upload time. Only `truncated == false`
    ends the listing: a short page is not completion. The implementation
    advances a `start_after` key across objects and delimited prefixes; it does
-   not descend into wrapper, mirror or intent subdirectories. See `direct_id`
-   and `scan_step` in
-   [`sweep.rs`](engram-worker/src/v3/sweep.rs#L678-L809).
+   not descend into wrapper, mirror or intent subdirectories. Each page's
+   merge, its retry check and its cursor are one transaction with no await.
+   See `scan_step` and
+   [`merge_page`](engram-worker/src/v3/sweep.rs#L708-L994).
 3. **Age candidates:** outside-mark keys retain their first-seen time across
    completed scans. New candidates inside the 180-second upload exclusion
    window are skipped. Ordinary candidates need seven days since first seen;
    resolved abandoned uploads need no additional grace because they were never
-   reader references. A missing listing entry requires a confirming HEAD,
-   not an inferred absence. Only completed scans advance the event watermark
-   and prune consumed events. See `scan_merge`, `complete_scan`,
-   `missing_candidates` and `confirm_missing` in
-   [`decide.rs`](engram-core/src/cloud/v3/decide.rs#L996-L1157).
-4. **Claim deletion:** atomically re-enumerate current contributors and claim
-   at most 1,000 candidates. A hit on E1/C1/C2/C5/C6/C7 halts the sweep with no
-   partial batch. A hit on C3/E2 drops the candidate. A C4 hit drops it and logs
-   an anomaly. See `deletion_claim_check` and `claim_deletion` in
-   [`decide.rs`](engram-core/src/cloud/v3/decide.rs#L1166-L1273).
-5. **Delete and verify:** write/verify a conditional batched R2 intent, then
+   reader references. Only completed scans advance the event watermark and
+   prune consumed events. See
+   [`scan_merge` and `complete_scan`](engram-core/src/cloud/v3/decide.rs#L1089-L1250).
+   Candidates are read in key ranges of at most `CLEANUP_WINDOW` (32,768),
+   never as a whole set; see
+   [`candidate_range`](engram-worker/src/v3/store/cleanup.rs#L501-L547).
+4. **Confirm missing entries:** a candidate absent from a completed listing is
+   HEADed one range at a time
+   ([`missing_candidates_page` and `missing_from`](engram-core/src/cloud/v3/decide.rs#L1260-L1286)).
+   The HEAD runs outside the transaction, so
+   [`confirm_missing`](engram-core/src/cloud/v3/decide.rs#L1288-L1333) records
+   nothing when an open claim batch names the id or any current contributor
+   holds it: the id may have been claimed and uploaded since the HEAD. An
+   accepted absence releases the candidate's quota once and is recorded as a
+   `Deleted` batch with no `deleted_at`, which names no R2 upload, so no later
+   listing can ever be retried against it.
+5. **Claim deletion:** for each candidate range, atomically re-enumerate the
+   current contributors of that range and claim at most 1,000 candidates. A
+   hit on E1/C1/C2/C5/C6/C7 halts the sweep with no partial batch. A hit on
+   C3/E2 drops the candidate. A C4 hit drops it and logs an anomaly. A second
+   pass over every later range halts on any halt-class hit before the batch is
+   stored. See [`deletion_claim_check` and `claim_deletion_range`](engram-core/src/cloud/v3/decide.rs#L1371-L1502)
+   and [`claim`](engram-worker/src/v3/sweep.rs#L1014-L1100).
+6. **Delete and verify:** write/verify a conditional batched R2 intent, then
    delete the member keys. After R2 acknowledgement, decrement quota once,
    guarded by the durable batch flag. Pending batches resume after a crash.
-   Later listing/HEAD verification distinguishes an old surviving upload from
-   a strictly newer incarnation using `uploaded_at > deleted_at`. Admission
-   blocks ids in batches not yet Deleted, not ids in Deleted history. See
-   [`sweep.rs`](engram-worker/src/v3/sweep.rs#L943-L1133), `confirm_delete` and
-   `verify_deletion` in
-   [`decide.rs`](engram-core/src/cloud/v3/decide.rs#L1133-L1324), and
-   [`SqlStore::active_deletion`](engram-worker/src/v3/store.rs#L896-L936).
+   Admission blocks ids in batches not yet Deleted, not ids in Deleted
+   history. See [`delete_step`](engram-worker/src/v3/sweep.rs#L1101-L1204),
+   [`confirm_delete`](engram-core/src/cloud/v3/decide.rs#L1511-L1549) and
+   [`SqlStore::active_deletion`](engram-worker/src/v3/store.rs#L905-L945).
+7. **Deletion history:** each member records the R2 upload time its listing
+   reported; see
+   [`Deletion::incarnation`](engram-core/src/cloud/v3/store.rs#L221-L226).
+   [`verify_deletion`](engram-core/src/cloud/v3/decide.rs#L1335-L1362) drops a
+   batch once every member is absent or listed with a different upload time.
+   No R2 time is compared with the DO clock. A later scan that lists the very
+   upload a Deleted batch recorded, outside the mark, retries it only if
+   `deletion_claim_check` passes against contributors read in that page's
+   transaction, and only by moving it into a new Claimed batch, created
+   already decremented, so the fence and the delete phase apply exactly as
+   for an ordinary claim. A halt-class hit halts the sweep; a pin or claim
+   keeps the object and its history. Projections of history are paged by
+   batch; see
+   [`history_projection`](engram-worker/src/v3/store/cleanup.rs#L352-L377).
 
 Safety depends on both the grace and reference admission: reuse hands over
 from a live source, while claims/pins produce events. The claim check closes
 the gap after mark; the active deletion fence closes the gap from claim to R2
-delete. There is no permanent per-object retired-id tombstone.
+delete. No R2 delete is issued for an object that has not passed the claim
+check in the transaction that installed its fence. There is no permanent
+per-object retired-id tombstone.
 
 The scan also performs a quota audit when its reservation/batch fence permits
 a coherent comparison. It compares charged listed bytes to
 `used_bytes - stream_bytes - wrapper_bytes`, emits `engram_quota_audit`, and
 reports `quota_audit_mismatch` as a health reason without halting deletion for
 that mismatch alone. Corruption and unsafe claim-check hits do halt it. See
-[`sweep.rs`](engram-worker/src/v3/sweep.rs#L811-L939).
+`scan_step` in [`sweep.rs`](engram-worker/src/v3/sweep.rs#L752-L994).
 
 ## Device-leased sessions
 
@@ -577,7 +628,7 @@ account state rather than a fabricated zero. See
 
 See [`product_usage.rs`](engram-worker/src/product_usage.rs#L90-L267),
 [`SqlStore` effect application](engram-worker/src/v3/store.rs#L1139-L1182), and
-[`pin_effects`](engram-worker/src/v3/retention.rs#L783-L810).
+[`pin_effects`](engram-worker/src/v3/retention.rs#L823-L850).
 
 An ordinary **unpinned object GET sends no `/meter` request to the account
 DO**. A GET carrying a restore-pin header queues the edge report, and the DO
