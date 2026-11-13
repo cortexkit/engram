@@ -589,18 +589,22 @@ fn p4_lost_commit_reply_replays_one_atomic_head_and_settlement() {
 }
 
 #[test]
-fn p5_scan_mid_page_crash_keeps_cursor_and_partial_candidates_atomic() {
+fn p5_scan_page_and_its_fenced_retry_commit_together_and_survive_a_delete_crash() {
     let c = Case::new();
     for n in [1, 2] {
         c.fixture(json!({"action":"object","key":c.key(id(n)),"bytes":vec![1;7]}));
     }
-    c.fixture(json!({"action":"deleted","id":id(2),"deleted_at":c.at}));
+    // A scan never deletes inline: a retry of the recorded upload is fenced
+    // in the same transaction that advances the listing cursor.
+    let uploaded = c.fixture(json!({"action":"head","key":c.key(id(2))}))["uploaded"]
+        .as_u64()
+        .unwrap();
+    c.fixture(json!({"action":"deleted","id":id(2),"deleted_at":c.at,"uploaded_at":uploaded}));
     c.sql("UPDATE v2_registers SET used_bytes=7 WHERE id=1");
     c.fixture(json!({"action":"list_limit","limit":1}));
     c.fixture(json!({"action":"step_limit","steps":1}));
     c.run("Mark");
     c.run("Scan");
-    let before = c.query("SELECT scan_cursor FROM v3_sweep");
     assert_eq!(
         c.fixture(json!({"action":"stats"}))["scan"]
             .as_array()
@@ -608,12 +612,24 @@ fn p5_scan_mid_page_crash_keeps_cursor_and_partial_candidates_atomic() {
             .len(),
         1
     );
-    c.hook(json!({"operation":"crash_after","point":"R2Delete"}));
-    assert_eq!(c.phase("Scan").status(), 500);
-    assert_eq!(c.query("SELECT scan_cursor FROM v3_sweep"), before);
-    assert!(!c.exists(id(2)));
+    let states = |c: &Case| c.query("SELECT state FROM v3_deletion_batches");
+    assert_eq!(states(&c), json!([{"state":2}]));
+    c.run("Scan");
+    let cursor = c.query("SELECT scan_cursor FROM v3_sweep");
+    assert!(cursor[0]["scan_cursor"]
+        .as_str()
+        .unwrap()
+        .ends_with(&hex(&id(2))));
+    assert_eq!(states(&c), json!([{"state":0}]));
+    assert!(c.exists(id(2)));
     c.fixture(json!({"action":"step_limit","steps":30}));
     c.run("Scan");
+    c.hook(json!({"operation":"crash_after","point":"R2Delete"}));
+    assert_eq!(c.phase("Delete").status(), 500);
+    assert!(!c.exists(id(2)));
+    assert_eq!(states(&c), json!([{"state":1}]));
+    c.run("Delete");
+    assert_eq!(states(&c), json!([{"state":2}]));
     let stats = c.fixture(json!({"action":"stats"}));
     assert_eq!(stats["candidates"], 1);
     assert_eq!(stats["first_seen"], json!([c.at]));

@@ -813,8 +813,10 @@ async fn scan_step<B: SqlBackend + 'static>(
         let halted = rows.atomic(|| {
             // Retry batches count towards this epoch's batch limit, so the
             // fenced deletion batches stay within what admission snapshots.
+            // The batch number is taken only if a retry batch is created.
+            let mut reserved = p.clone();
             let retry_batch = if p.batches < MAX_BATCHES {
-                Some(next_batch(&mut p)?)
+                Some(next_batch(&mut reserved)?)
             } else {
                 None
             };
@@ -831,6 +833,7 @@ async fn scan_step<B: SqlBackend + 'static>(
             store.apply(&merged.effects).map_err(core)?;
             if !merged.retried.is_empty() {
                 worker::console_error!("engram_sweep_delete_retry {}", merged.retried.len());
+                p.seq = reserved.seq;
                 p.batches += 1;
             }
             audit_observe(rows, &mut p)?;

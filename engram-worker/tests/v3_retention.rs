@@ -299,6 +299,26 @@ fn c1_quarantine_grace_and_live_pin() {
 }
 
 #[test]
+fn c1_delayed_pin_request_is_judged_at_its_transaction_time() {
+    let (_h, t) = setup();
+    let now = t.now();
+    t.seed(DEVICE, 1, 1, Some(now), 0, false, false);
+    // The request starts a minute before restore grace ends, but its
+    // transaction runs two minutes later, after the deadline.
+    t.offset(GRACE - 60_000);
+    expect(
+        &t.hook(json!({"operation":"transaction_delay","delay_ms":120_000})),
+        200,
+    );
+    assert_eq!(
+        expect(&t.pin(50, 1, t.now() + HOUR), 409)["code"],
+        "generation_not_restorable"
+    );
+    // Without the delay the same request is admitted.
+    expect(&t.pin(50, 1, t.now() + HOUR), 200);
+}
+
+#[test]
 fn c1_floor_rank_stale_and_recapture() {
     let (_h, mut t) = setup();
     t.seed(DEVICE, 1, 2, None, 0, false, true);

@@ -111,6 +111,23 @@ impl Test {
             .as_bool()
             .unwrap()
     }
+    /// R2's own upload time for `key`, as a listing reports it.
+    fn uploaded(&self, key: impl Into<String>) -> u64 {
+        self.fixture(json!({"action":"head","key":key.into()}))["uploaded"]
+            .as_u64()
+            .unwrap()
+    }
+    fn deleted(&self, deleted_at: u64, uploaded_at: u64) {
+        self.fixture(
+            json!({"action":"deleted","id":ID,"deleted_at":deleted_at,"uploaded_at":uploaded_at}),
+        );
+    }
+    fn sweep(&self) {
+        self.sql("DELETE FROM v2_tasks WHERE kind=110");
+        for phase in ["Mark", "Scan", "Delete", "Verify"] {
+            self.run(phase);
+        }
+    }
     fn candidate(&self, id: [u8; 16], uncharged: bool, abandoned: bool) {
         self.fixture(json!({"action":"candidate","id":id,"bytes":7,"first_seen":self.now()-GRACE-1000,"uncharged":uncharged,"abandoned":abandoned}));
     }
@@ -461,15 +478,171 @@ fn v3_sweep_scan_deleted_reupload_becomes_new_candidate() {
 }
 
 #[test]
-fn v3_sweep_scan_retries_old_deleted_key_without_refund() {
+fn v3_sweep_scan_retries_the_recorded_upload_through_a_fenced_batch_without_refund() {
     let (_h, t) = setup();
     t.object(t.key(ID), vec![1; 7]);
-    t.fixture(json!({"action":"deleted","id":ID,"deleted_at":t.now()}));
+    // An acknowledged delete of this very upload did not take.
+    let uploaded = t.uploaded(t.key(ID));
+    t.deleted(t.now(), uploaded);
     t.run("Mark");
     t.run("Scan");
+    // The scan only fences the retry; nothing is deleted before the claim's
+    // batch reaches the delete phase.
+    assert!(t.exists(t.key(ID)));
+    assert_eq!(
+        t.query("SELECT state,decremented FROM v3_deletion_batches"),
+        json!([{"state":0,"decremented":1}])
+    );
+    t.run("Delete");
     assert!(!t.exists(t.key(ID)));
     assert_eq!(t.reg("used_bytes"), 0);
+    assert_eq!(
+        t.query("SELECT state FROM v3_deletion_batches"),
+        json!([{"state":2}])
+    );
+}
+
+#[test]
+fn v3_sweep_scan_keeps_a_reupload_with_the_same_or_an_earlier_r2_time() {
+    for later in [0, 1000] {
+        let (_h, t) = setup();
+        t.object(t.key(ID), vec![1; 7]);
+        let uploaded = t.uploaded(t.key(ID));
+        // The history recorded an earlier upload, and its Durable Object
+        // deletion time equals or follows this upload's R2 time.
+        t.deleted(uploaded + later, uploaded - 1);
+        t.run("Mark");
+        t.run("Scan");
+        t.run("Delete");
+        t.run("Verify");
+        assert!(t.exists(t.key(ID)), "deletion time {later} ms after upload");
+        assert_eq!(t.count("v3_deletion_batches"), 0);
+    }
+}
+
+#[test]
+fn v3_sweep_scan_retry_keeps_an_object_pinned_after_the_mark() {
+    let (_h, t) = setup();
+    t.object(t.key(ID), vec![1; 7]);
+    let uploaded = t.uploaded(t.key(ID));
+    t.deleted(t.now(), uploaded);
+    t.run("Mark");
+    t.contributor("C3");
+    t.run("Scan");
+    t.run("Delete");
+    t.run("Verify");
+    assert!(t.exists(t.key(ID)));
+    assert_eq!(
+        t.query("SELECT state FROM v3_deletion_batches"),
+        json!([{"state":2}])
+    );
+}
+
+/// A candidate is missing from R2. After the sweep's HEAD sees it absent, the
+/// id is uploaded again (after a claim when `claim`) before the sweep's
+/// transaction runs. A later sweep, whose mark leaves the upload out and which
+/// sees a pin admitted after that mark, must still keep it.
+fn missing_head_race(claim: bool) {
+    let (_h, t) = setup();
+    t.sql("UPDATE v2_registers SET used_bytes=7 WHERE id=1");
+    t.candidate(ID, false, false);
+    t.run("Mark");
+    t.fixture(json!({"action":"missing_race","claim":claim}));
+    // Stop after the list step and the HEAD step: the scan's own
+    // verification would otherwise see the upload and drop the record.
+    t.fixture(json!({"action":"step_limit","steps":2}));
+    t.run("Scan");
+    assert!(t.exists(t.key(ID)));
+    if claim {
+        // The claim makes the absence stale: nothing is recorded or refunded.
+        assert_eq!(t.count("v3_deletion_batches"), 0);
+        assert_eq!(t.reg("used_bytes"), 7);
+    } else {
+        // The absence names no upload, so no later listing can match it.
+        assert_eq!(
+            t.query("SELECT state,deleted_at FROM v3_deletion_batches"),
+            json!([{"state":2,"deleted_at":null}])
+        );
+        assert_eq!(t.reg("used_bytes"), 0);
+    }
+    t.fixture(json!({"action":"step_limit","steps":30}));
+    t.run("Scan");
+    t.run("Delete");
+    t.run("Verify");
+    assert!(t.exists(t.key(ID)));
+    if claim {
+        t.fixture(json!({"action":"close_claim"}));
+    }
+    t.sql("DELETE FROM v2_tasks WHERE kind=110");
+    t.run("Mark");
+    t.contributor("C3");
+    t.run("Scan");
+    t.run("Delete");
+    t.run("Verify");
+    assert!(t.exists(t.key(ID)));
     assert_eq!(t.count("v3_deletion_batches"), 0);
+}
+
+#[test]
+fn v3_sweep_missing_head_race_with_a_claim_records_nothing() {
+    missing_head_race(true);
+}
+
+#[test]
+fn v3_sweep_missing_head_race_upload_never_matches_the_absence() {
+    missing_head_race(false);
+}
+
+#[test]
+fn v3_sweep_pin_on_quarantined_generation_protects_its_closure() {
+    let (_h, t) = setup();
+    t.object(t.key(ID), vec![1; 7]);
+    let uploaded = t.uploaded(t.key(ID));
+    t.deleted(t.now(), uploaded);
+    let now = t.now();
+    let device = [1u8; 16];
+    let manifest = [10u8; 16];
+    let pin_id = [50u8; 16];
+    // ID is in the closure but in no floor section.
+    expect(&t.hook(json!({"operation":"retention_fixture","data":{"action":"seed","device":device,"rank":1,"manifest":manifest,"full":vec![ID,manifest],"generation_section":vec![manifest],"sections":[],"state":1,"at":now,"published_at":0,"head":false,"captured":[]}})),200);
+    t.run("Mark");
+    expect(
+        &t.client
+            .post_v2_with_header(
+                t.account,
+                "restore",
+                &json!({"operation":"pin_set","pin_id":pin_id,"device":device,"rank":1,"expires_at":now + 3_600_000}),
+                V2Credential::WorkerToken,
+                "x-engram-protocol",
+                "3",
+            )
+            .unwrap(),
+        200,
+    );
+    t.run("Scan");
+    t.run("Delete");
+    t.run("Verify");
+    assert!(t.exists(t.key(ID)));
+    t.sweep();
+    assert!(t.exists(t.key(ID)));
+}
+
+#[test]
+fn v3_sweep_mark_deadline_is_checked_after_every_await() {
+    let (_h, t) = setup();
+    t.prepare_delete();
+    // R2 acknowledges the delete a day after the mark.
+    t.fixture(json!({"action":"delete_advance","ms":DAY}));
+    t.run("Delete");
+    assert!(!t.exists(t.key(ID)));
+    let p = &t.inspect()["progress"];
+    assert_eq!(p["finished"], true, "the stale sweep is abandoned");
+    assert_eq!(p["phase"], "Delete");
+    // The fenced batch is confirmed by the next sweep, not by the stale one.
+    assert_eq!(
+        t.query("SELECT state FROM v3_deletion_batches"),
+        json!([{"state":1}])
+    );
 }
 
 #[test]
