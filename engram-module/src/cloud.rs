@@ -1175,6 +1175,16 @@ impl CloudTarget {
         signer: &ed25519_dalek::SigningKey,
         act: engram_core::control::LifecycleAct,
     ) -> Result<serde_json::Value, CloudError> {
+        let wire = self.prepare_lifecycle_act(account_id, signer, act)?;
+        self.post_signed_lifecycle_act(account_id, &wire)
+    }
+
+    fn prepare_lifecycle_act(
+        &self,
+        account_id: &[u8; 16],
+        signer: &ed25519_dalek::SigningKey,
+        act: engram_core::control::LifecycleAct,
+    ) -> Result<Vec<u8>, CloudError> {
         // The whole chain on purpose: the tip is trusted only after a
         // verification from genesis, and the roster fold cannot resume from a
         // saved state. A lifecycle act is a rare, human-started operation.
@@ -1199,7 +1209,18 @@ impl CloudTarget {
             signer,
             engram_core::control::RecordBody::Lifecycle(act),
         );
-        let record_wire = engram_core::control::record_to_bytes(&record);
+        Ok(engram_core::control::record_to_bytes(&record))
+    }
+
+    /// Send the exact signed act, never signing against a newer head. Wipe
+    /// callers journal these bytes before sending so restarts reuse them.
+    pub fn post_signed_lifecycle_act(
+        &self,
+        account_id: &[u8; 16],
+        record_wire: &[u8],
+    ) -> Result<serde_json::Value, CloudError> {
+        let record = engram_core::control::record_from_bytes(record_wire)
+            .ok_or_else(|| CloudError::Http("malformed saved lifecycle record".into()))?;
         let body = serde_json::to_vec(&serde_json::json!({
             "operation": "signed_act",
             "record": record_wire,
@@ -1215,7 +1236,7 @@ impl CloudTarget {
             || {
                 control_record_landing(
                     self.get_chain_with_account_jwt(account_id, record.seq),
-                    &record_wire,
+                    record_wire,
                 )
             },
         )?;
@@ -1467,16 +1488,14 @@ impl CloudTarget {
         )
     }
 
-    /// Append the signed `BackupWipe` act. The Worker sets its wipe flag in
-    /// the same transaction, then refuses every other account route,
-    /// `/state` included, until its paged alarm finishes. The caller therefore
-    /// observes progress and completion by polling `/state`.
-    pub fn backup_wipe_request(
+    /// Prepare without sending: the caller must durably save the exact act
+    /// before the Worker can start its destructive work.
+    pub fn prepare_backup_wipe(
         &self,
         account_id: [u8; 16],
         signer: &ed25519_dalek::SigningKey,
-    ) -> Result<serde_json::Value, CloudError> {
-        self.post_lifecycle_act(
+    ) -> Result<Vec<u8>, CloudError> {
+        self.prepare_lifecycle_act(
             &account_id,
             signer,
             engram_core::control::LifecycleAct::BackupWipe,

@@ -16,9 +16,9 @@ use worker::{Request, Response, Result};
 
 const HOUR: u64 = 60 * 60 * 1000;
 const DAY: u64 = 24 * HOUR;
-pub(crate) const TASK: i64 = 100;
+pub(crate) const TASK: i64 = crate::rows_sql::task_kinds::RETENTION;
 // Task ranges: retention 100, settlement 101-109, sweep 110-119, sessions 120-129.
-pub(crate) const SWEEP_TASK: i64 = 110;
+pub(crate) const SWEEP_TASK: i64 = crate::rows_sql::task_kinds::SWEEP;
 const PAGE: usize = 256;
 
 fn number(value: u64) -> R<SqlParam> {

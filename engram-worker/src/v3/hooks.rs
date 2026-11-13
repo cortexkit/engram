@@ -40,6 +40,7 @@ pub struct Controls {
     pub(crate) sweep_steps: Option<usize>,
     pub(crate) wipe_manual: bool,
     mirror_put_advance_ms: i64,
+    pub(crate) alarm_passes: u64,
 }
 
 impl Controls {

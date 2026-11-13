@@ -122,6 +122,16 @@ struct Progress {
 /// Called only after signature verification, in the chain-append transaction.
 pub(crate) fn begin_backup_wipe<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
     refuse_write(rows)?;
+    // Refuse an unclassified task before committing either the act or its
+    // fence. Discovering it in the deletion phase would strand a half-wiped
+    // account with no route available to repair it.
+    #[derive(Deserialize)]
+    struct Kind {
+        kind: i64,
+    }
+    for task in query::<_, Kind>(rows, "SELECT DISTINCT kind FROM v2_tasks", &[])? {
+        delete_raw_task(task.kind)?;
+    }
     exec(
         rows,
         "UPDATE v2_registers SET backup_wiping=1,backup_wipe_progress=?,v3_ready=0 WHERE id=1",
@@ -143,67 +153,17 @@ pub(crate) fn lifecycle(
     Ok(Vec::new())
 }
 
-// Persisted task codes remain part of the wipe inventory after their executors
-// are removed. Keep the inventory local so no active backup path can schedule one.
-#[derive(Clone, Copy)]
-enum LegacyTaskKind {
-    Reconstruction,
-    Freeze,
-    Rescue,
-    Retirement,
-    ExpirySweep,
-    Demotion,
-    DeleteClaim,
-    DeleteExecute,
-    IntentRevoke,
-    GenerationGc,
-    ReattestAbort,
-    HeadCas,
-    PublicationMaterialize,
-    Reattest,
-    ReservationSweep,
-}
+// The pre-removal Worker at 305e5f61 defined 0–14 and 20–23; 15–19
+// and 24–99 were reserved and never written. The whole retired namespace
+// has no executor now, except usage drain/seal (20/22), which we keep.
+const LEGACY_TASK_KINDS: std::ops::RangeInclusive<i64> = 0..=99;
 
-fn delete_legacy_task(kind: LegacyTaskKind) -> bool {
-    match kind {
-        LegacyTaskKind::Reconstruction
-        | LegacyTaskKind::Freeze
-        | LegacyTaskKind::Rescue
-        | LegacyTaskKind::Retirement
-        | LegacyTaskKind::ExpirySweep
-        | LegacyTaskKind::Demotion
-        | LegacyTaskKind::DeleteClaim
-        | LegacyTaskKind::DeleteExecute
-        | LegacyTaskKind::IntentRevoke
-        | LegacyTaskKind::GenerationGc
-        | LegacyTaskKind::ReattestAbort
-        | LegacyTaskKind::HeadCas
-        | LegacyTaskKind::PublicationMaterialize
-        | LegacyTaskKind::Reattest
-        | LegacyTaskKind::ReservationSweep => true,
-    }
-}
 fn delete_raw_task(kind: i64) -> R<bool> {
     use super::{retention, sessions, settlement};
     match kind {
-        0 => Ok(delete_legacy_task(LegacyTaskKind::Reconstruction)),
-        1 => Ok(delete_legacy_task(LegacyTaskKind::Freeze)),
-        2 => Ok(delete_legacy_task(LegacyTaskKind::Rescue)),
-        3 => Ok(delete_legacy_task(LegacyTaskKind::Retirement)),
-        4 => Ok(delete_legacy_task(LegacyTaskKind::ExpirySweep)),
-        5 => Ok(delete_legacy_task(LegacyTaskKind::Demotion)),
-        6 => Ok(delete_legacy_task(LegacyTaskKind::DeleteClaim)),
-        7 => Ok(delete_legacy_task(LegacyTaskKind::DeleteExecute)),
-        8 => Ok(delete_legacy_task(LegacyTaskKind::IntentRevoke)),
-        9 => Ok(delete_legacy_task(LegacyTaskKind::GenerationGc)),
-        10 => Ok(delete_legacy_task(LegacyTaskKind::ReattestAbort)),
-        11 => Ok(delete_legacy_task(LegacyTaskKind::HeadCas)),
-        12 => Ok(delete_legacy_task(LegacyTaskKind::PublicationMaterialize)),
-        13 => Ok(delete_legacy_task(LegacyTaskKind::Reattest)),
-        14 => Ok(delete_legacy_task(LegacyTaskKind::ReservationSweep)),
         crate::rows_sql::usage_rows::USAGE_DRAIN_TASK
         | crate::rows_sql::usage_rows::HELD_SEAL_TASK => Ok(false),
-        21 | 23 => Ok(true),
+        kind if LEGACY_TASK_KINDS.contains(&kind) => Ok(true),
         retention::TASK
         | retention::SWEEP_TASK
         | settlement::EXPIRY_TASK
@@ -458,6 +418,10 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
             )
         }
         Some("alarm") => account.test_backup_wipe_alarm().await,
+        Some("alarm_status") => account.test_backup_wipe_alarm_status().await,
+        Some("alarm_deadline") => {
+            Response::from_json(&rows.earliest_alarm_deadline().map_err(failed)?)
+        }
         Some("frozen") => Response::from_json(&account.sweep_frozen().await?),
         Some("page") => {
             alarm(

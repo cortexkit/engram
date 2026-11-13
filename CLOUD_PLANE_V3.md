@@ -490,7 +490,10 @@ Its inventories, not a `v2_*` prefix match, decide backup-only erasure:
   it does not migrate their rows into new structures. Separately empty the
   still-used `v2_journal`, `v2_pins` and `v2_cut_receipts`.
 - Delete obsolete and current backup/pin/session task kinds, retain usage
-  drain/seal tasks, and refuse unknown task kinds rather than guess.
+  drain/seal tasks, and refuse unknown task kinds before committing the act or
+  deleting anything. The retired task namespace is 0–99 except usage 20/22;
+  only known live v3 kinds are accepted above it. Alarm scheduling ignores
+  tasks without a live executor, including retired tasks awaiting the wipe.
 - Preserve control chain, roster/keys, enrollment, incarnation/wrappers,
   authentication metadata, reseed confirmation state, identity logs/records,
   streams and usage history. The `v2_` prefix on these shared tables is not a
@@ -522,10 +525,21 @@ in [`engram-store/src/lib.rs`](engram-store/src/lib.rs#L205-L260),
 [`migration 58`](engram-store/src/lib.rs#L1375-L1388) and
 [`wipe_backup_plane_rows`](engram-store/src/lib.rs#L2807-L2948).
 
-The management op holds a lifecycle run guard, waits for cloud completion,
-clears this device's store/staging, then synchronizes the moved control head.
-A still-running wipe returns an in-progress reply that can be resumed without
-appending another act. See
+Migration 60 adds `backup_wipe_journal`, explicitly kept by the backup wipe and
+cleared on unenroll or account purge. Before sending, the management op saves
+the exact signed act. A device without a journal joins a running wipe without
+sending an act: it saves a join marker while the chain is fenced and binds the
+verified wipe identity when the account answers again. A ready account with
+no local journal requires `fresh:true`, so another device cannot infer a new
+wipe from readiness. Its durable phases record cloud completion, local SQL
+clearing (atomically with that clearing), and the final result after staging
+cleanup and control-chain synchronization. While the op runs, its shared run
+guard excludes concurrent capture, publish and restore work on this device.
+Reruns without `fresh` resume the saved act, even after cloud
+completion; a fully completed rerun returns the saved result and does nothing
+destructive. Only `fresh:true`, with operator confirmation, requests another
+wipe, and it refuses while the saved operation is incomplete. Cloud readiness
+alone is not evidence of a new request. See
 [`backup_wipe.rs`](engram-module/src/backup_wipe.rs#L45-L133). The next backup
 uses the normal no-source publication path and uploads its whole closure.
 

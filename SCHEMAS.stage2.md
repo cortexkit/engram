@@ -35,7 +35,7 @@ advertise `operator.confirm` refuses with `operator_confirm_failed` and
 `detail.daemonCode` `unsupported_control_frame`. Every branch refuses before
 the operation is entered.
 
-Gated methods: `engram.purge`, `engram.unenroll`, `engram.retention_set`,
+Gated methods: `engram.purge`, `engram.backup_wipe`, `engram.unenroll`, `engram.retention_set`,
 `engram.quota_set`, `engram.enroll`, `engram.recover`,
 `engram.recovery_confirm`, `engram.revoke`, `engram.enroll_approve`,
 `engram.enroll_complete` when installing `approveBlob`,
@@ -43,6 +43,20 @@ Gated methods: `engram.purge`, `engram.unenroll`, `engram.retention_set`,
 `restore.run` except `dryRun:true`, `restore.unit`, `session.force_take`,
 and `session.park_repair`. Read-only status, capture, verify, ordinary backups
 and coordinated session writes/handoff do not require presence.
+
+`engram.backup_wipe` accepts optional boolean `fresh` (default `false`), plus
+the account credentials `workerUrl` and `accountJwt`. The first call durably
+records its signed wipe act before sending it. Without a local journal, a
+default call may start only the first clean start of an unready account. A
+ready account refuses with `backup_wipe_fresh_required`; a running wipe is
+joined without signing another act. The join intent is durable while the
+cloud fences chain reads, and is bound to the verified act after completion.
+Calls without `fresh` resume
+that same act, including local clearing and control-chain synchronization;
+after completion they return its recorded result without another cloud wipe.
+`fresh:true` explicitly requests another destructive wipe and still requires
+operator confirmation. It refuses while any phase of the recorded wipe is
+incomplete. A ready cloud account alone never requests a fresh wipe.
 
 | Refusal code | Meaning |
 | --- | --- |
