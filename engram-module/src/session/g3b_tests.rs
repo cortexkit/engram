@@ -736,7 +736,11 @@ mod session_v3_g3b_header_limit {
             let runtime = target.session_runtime(ks.account_id).unwrap();
             let runtime = runtime.lock().unwrap();
             let (term, instance) = runtime.writer().unwrap();
-            let proof = runtime.receipts[&built.blob.object_id].clone();
+            let proof = runtime
+                .receipts
+                .get(&built.blob.object_id)
+                .cloned()
+                .unwrap();
             drop(runtime);
             previous = built.ancestry_header.hash().unwrap();
             current = built.blob.object_id;

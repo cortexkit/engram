@@ -724,6 +724,14 @@ fn lease_admits(lease: LeaseState) -> Result<bool> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs in `admit_locally` after its own checks and before the store
+    /// append, to model a caller paused between the two.
+    pub(crate) static ADMIT_BEFORE_APPEND: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 /// Admit one record using local store work only, under the session's handoff
 /// fence and without the upload lane, so an admit never waits for a writer
 /// pass. The cut fence, the stream offset and the writable lease are checked
@@ -759,9 +767,18 @@ fn admit_locally(
     if from != end {
         return Err(json!({"error":"offset_mismatch","expectedOffset":end}));
     }
-    if state.enrollment().is_some_and(|ks| {
-        !session::device_lease::admits(ks.account_id, ks.device_pseudonym, session_ref)
-    }) {
+    // The device lease grant lives only in this process and lapses on its
+    // own. Check it here for the early answer and again inside the append
+    // transaction: a pause in between, such as waiting for the store, must
+    // not let a record in after the grant lapsed and another device may have
+    // taken the container.
+    let enrollment = state.enrollment();
+    let authorized = || {
+        enrollment.as_ref().is_none_or(|ks| {
+            session::device_lease::admits(ks.account_id, ks.device_pseudonym, session_ref)
+        })
+    };
+    if !authorized() {
         return Ok(None);
     }
     let lease = store
@@ -771,14 +788,23 @@ fn admit_locally(
     if !lease_admits(lease)? {
         return Ok(None);
     }
+    #[cfg(test)]
+    ADMIT_BEFORE_APPEND.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
     match store
-        .append_session_door_record(session_ref, stream, from, bytes.len() as u64, |offset| {
-            session::records::encode(&session::records::Record {
-                stream: stream.into(),
-                offset,
-                bytes: bytes.to_vec(),
-            })
-        })
+        .append_session_door_record(
+            session_ref,
+            stream,
+            from,
+            bytes.len() as u64,
+            authorized,
+            |offset| {
+                session::records::encode(&session::records::Record {
+                    stream: stream.into(),
+                    offset,
+                    bytes: bytes.to_vec(),
+                })
+            },
+        )
         .map_err(storage)?
     {
         DoorAppend::Record(SessionRecordAppend::Appended { .. }) => {
@@ -796,6 +822,8 @@ fn admit_locally(
         DoorAppend::LeaseNotWritable(lease) => {
             lease_admits(lease.unwrap_or(LeaseState::Inactive)).map(|_| None)
         }
+        // The grant lapsed after the check above; the caller re-acquires it.
+        DoorAppend::AuthorityLapsed => Ok(None),
     }
 }
 

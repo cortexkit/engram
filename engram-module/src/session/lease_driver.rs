@@ -1130,6 +1130,17 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
     }
 }
 
+/// The token's upload receipt was not in memory after its upload. This is a
+/// retryable failure, not a writer defect: the CAS intent stays saved, so the
+/// next writer pass uploads the token again, or builds a fresh token if the
+/// cloud refuses the repeated upload. Sending the CAS without the token's
+/// claim proof would instead be refused as an addition without a claim.
+fn missing_token_receipt() -> UploadError {
+    UploadError::Rejected(
+        "token upload receipt missing; the token is claimed again next pass".into(),
+    )
+}
+
 impl CloudTokenCasPublisher<'_> {
     fn cas_v3(
         &mut self,
@@ -1176,7 +1187,7 @@ impl CloudTokenCasPublisher<'_> {
                 .session_upload_receipts_v3(self.session_ref)
                 .map_err(|e| UploadError::Rejected(format!("{e:?}")))?
             {
-                runtime.receipts.insert(proof.object_id.0, proof);
+                runtime.receipts.insert(self.session_ref, proof);
             }
         }
         if !runtime
@@ -1207,11 +1218,29 @@ impl CloudTokenCasPublisher<'_> {
                 }
                 return Err(error);
             }
-            let proof = runtime.lock().expect("device lease").receipts[&object].clone();
+            let proof = runtime
+                .lock()
+                .expect("device lease")
+                .receipts
+                .get(&object)
+                .cloned()
+                .ok_or_else(missing_token_receipt)?;
             self.store
                 .put_session_upload_receipt_v3(self.session_ref, &proof)
                 .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;
         }
+        // Copy this session's receipts once, while the token's receipt is
+        // known to be present. The device lease lock is released below for
+        // index reads, and the shared map may change in that time.
+        let held = runtime
+            .lock()
+            .expect("device lease")
+            .receipts
+            .for_session(self.session_ref);
+        let token = held
+            .get(&object)
+            .cloned()
+            .ok_or_else(missing_token_receipt)?;
         #[cfg(test)]
         token_cas_test_hook();
         let runtime = runtime.lock().expect("device lease");
@@ -1238,21 +1267,10 @@ impl CloudTokenCasPublisher<'_> {
                 indexes.get(id).cloned()
             })
             .map_err(|e| UploadError::Rejected(e.to_string()))?;
-        let runtime = self
-            .target
-            .session_runtime(self.account_id)
-            .map_err(upload_cloud_error)?;
-        let runtime = runtime.lock().expect("device lease");
-        let token = runtime
-            .receipts
-            .get(&object)
-            .cloned()
-            .ok_or(UploadError::AdditionWithoutClaim)?;
         let receipts = closure
             .iter()
-            .filter_map(|id| runtime.receipts.get(id).cloned())
+            .filter_map(|id| held.get(id).cloned())
             .collect();
-        drop(runtime);
         let started = std::time::Instant::now();
         let reply = super::device_lease::send(
             &self.target,
@@ -1340,7 +1358,9 @@ impl CloudTokenCasPublisher<'_> {
             .map_err(upload_cloud_error)?;
         let mut runtime = runtime.lock().expect("device lease");
         if action == engram_store::SessionCasRetryV3::FreshClaims {
-            runtime.receipts.clear();
+            // Only this session's claims expired. Other sessions' receipts
+            // stay valid and may be in use by their own CAS right now.
+            runtime.receipts.clear_session(self.session_ref);
             runtime.clear_upload_metadata(self.session_ref);
         } else {
             runtime.receipts.remove(&request.new_blob.object_id);
