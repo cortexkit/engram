@@ -67,6 +67,7 @@ fn respond(result: Decision<Reply>) -> Result<Response> {
     }
 }
 fn fence<B: SqlBackend>(rows: &SqlRows<B>, expected: [u8; 32]) -> Decision<()> {
+    super::admission_fence(rows)?;
     if rows.control_head().map_err(corrupt)? != expected {
         return Err(Refusal::HeadConflict);
     }

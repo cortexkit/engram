@@ -102,10 +102,10 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
     route: Route,
     req: &mut Request,
     rows: &SqlRows<B>,
-    _account: &EngramAccountDo,
+    account: &EngramAccountDo,
 ) -> Result<Response> {
     if route == Route::ContainerRead {
-        return super::sessions::handle(route, req, rows, _account).await;
+        return super::sessions::handle(route, req, rows, account).await;
     }
     let Some(device) = req
         .headers()
@@ -118,6 +118,12 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         Ok(body) => body,
         Err(_) => return refusal(Refusal::InvalidInput),
     };
+    account.test_v3_body_pause().await?;
+    // No await follows until this request's transactions commit, so this
+    // check is as current as one inside them; see `admission_refusal`.
+    if let Some(refused) = super::admission_refusal(rows)? {
+        return Ok(refused);
+    }
     let now = rows.request_time();
     let store = match SqlStore::new(rows) {
         Ok(store) => store,

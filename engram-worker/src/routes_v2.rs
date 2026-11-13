@@ -356,10 +356,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(devices) => devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
         Err(error) => return Some(crate::internal_error(&path, &error)),
     };
-    let (sweep_halted, v3, state_counts) = match crate::v3::sweep::state_fields(rows) {
-        Ok(fields) => fields,
-        Err(error) => return Some(crate::internal_error(&path, &error)),
-    };
+    let (sweep_halted, v3, state_counts, backup_wipe_draining) =
+        match crate::v3::sweep::state_fields(rows) {
+            Ok(fields) => fields,
+            Err(error) => return Some(crate::internal_error(&path, &error)),
+        };
     let payload = serde_json::json!({
         "account_generation": registers.account_generation,
         "used_bytes": registers.used_bytes,
@@ -369,6 +370,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         "retention_keep_generations": registers.retention_keep_generations,
         "sweep_halted": sweep_halted,
         "v3": v3,
+        // Set while a repeat backup wipe waits for pre-wipe upload receipts
+        // to expire; `v3` stays null until then.
+        "backup_wipe_draining": backup_wipe_draining.map(|ready_at_ms| serde_json::json!({"ready_at_ms": ready_at_ms})),
         "retention_keep_days": registers.retention_keep_days,
         "control_head": control_head,
         "roster": roster.devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
@@ -517,12 +521,14 @@ async fn dispatch_v3<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
 ) -> Result<Response> {
     use crate::v3::{self, routes::Route};
-    let ready = match v3::retention::ready(rows) {
-        Ok(ready) => ready,
-        Err(error) => return crate::internal_error("v3 readiness", &error),
-    };
-    if let Some(code) = v3::routes::readiness_refusal(route, ready) {
-        return crate::typed_error(409, code);
+    if !v3::readiness_deferred(route) {
+        let ready = match v3::retention::ready(rows) {
+            Ok(ready) => ready,
+            Err(error) => return crate::internal_error("v3 readiness", &error),
+        };
+        if let Some(code) = v3::routes::readiness_refusal(route, ready) {
+            return v3::not_ready_reply(rows, code);
+        }
     }
     match route {
         Route::ObjectPut => v3::publish::handle(route, req, rows, account_do).await,

@@ -45,6 +45,7 @@ refusals! {
     InvalidInput => ("invalid_input", 400),
     ReceiptInvalid => ("receipt_invalid", 403),
     CloudPlaneVersionMismatch => ("cloud_plane_version_mismatch", 426),
+    AccountPurging => ("account_purging", 409),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +99,7 @@ mod tests {
             ("invalid_input", 400),
             ("receipt_invalid", 403),
             ("cloud_plane_version_mismatch", 426),
+            ("account_purging", 409),
         ];
         assert_eq!(Refusal::ALL.len(), vectors.len());
         for (code, status) in vectors {

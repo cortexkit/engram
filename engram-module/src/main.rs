@@ -1539,6 +1539,10 @@ struct PublishFailure {
     used_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     quota_bytes: Option<u64>,
+    /// When a draining backup wipe reopens backups, in Unix milliseconds.
+    /// Held only in memory: the next attempt reports it again after restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ready_at_ms: Option<u64>,
 }
 
 /// Last-known module state served on the health lane. The supervisor's
@@ -1892,6 +1896,13 @@ fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
             "publish_storage_ceiling_exceeded" => {
                 "Cloud backup paused: account storage limit reached".to_string()
             }
+            engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => match failure.ready_at_ms {
+                Some(at) => format!(
+                    "Cloud backup paused: a backup wipe is finishing; backups resume in {}",
+                    health_age_short((at / 1000).saturating_sub(snapshot.now_unix))
+                ),
+                None => "Cloud backup paused: a backup wipe is finishing".into(),
+            },
             engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => {
                 "Cloud backup retrying after an upload failed".into()
             }
@@ -3726,6 +3737,9 @@ fn capture_outcome_class(code: &str) -> &'static str {
         // the live-producer proof that the capture loop is reaching the funnel.
         engram_store::NOTHING_TO_CAPTURE_CODE => "routine",
         engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => "transient",
+        // The account is finishing a backup wipe; the capture staged locally
+        // and publishes once the cloud reopens backups.
+        engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => "transient",
         // A caller sent a malformed request. Nothing about the box is wrong.
         "invalid_request" => "caller",
         // Configuration, not failure: the module cannot capture until an
@@ -4719,7 +4733,11 @@ impl EngramState {
             && !snap.capture_halted
             && capture_failure_halted == Some(false)
             && !publish_loud
-            && snap.last_publish_failure.is_none()
+            // A draining backup wipe is an operator's clean start, not a
+            // failure: captures stage and publish once the cloud reopens.
+            && snap.last_publish_failure.as_ref().is_none_or(|failure| {
+                failure.code == engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE
+            })
             && !verify_degraded
             && !keystore_unreadable
             && !journal_large
@@ -4920,6 +4938,7 @@ impl EngramState {
                 at: failure.at,
                 used_bytes: failure.used_bytes,
                 quota_bytes: failure.quota_bytes,
+                ready_at_ms: None,
             }),
             Ok(None) => {
                 if let Err(error) = store.clear_last_publish_failure() {
@@ -4935,6 +4954,7 @@ impl EngramState {
                     at: failure.at,
                     used_bytes: failure.used_bytes,
                     quota_bytes: failure.quota_bytes,
+                    ready_at_ms: None,
                 })
             }
         }
@@ -4948,12 +4968,17 @@ impl EngramState {
     ) {
         match result {
             Err(error) => {
+                let code = publish_phase_error(error.clone()).0;
+                let ready_at_ms = (code == engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE)
+                    .then(|| cloud::backup_wipe_ready_at_ms(&error.1))
+                    .flatten();
                 self.update_last_publish_failure(Some(PublishFailure {
                     generation_seq,
-                    code: publish_phase_error(error.clone()).0,
+                    code,
                     at: unix_now_secs().max(0) as u64,
                     used_bytes: quota.map(|(used, _)| used),
                     quota_bytes: quota.map(|(_, quota)| quota),
+                    ready_at_ms,
                 }));
             }
             Ok(Some(_)) => self.update_last_publish_failure(None),
@@ -15480,6 +15505,13 @@ fn classify_publish_recovery(
         cloud::PublishRefusalKind::StaleObjectId => PublishRecoveryAction::ReplanObjectIds {
             code: refusal.code.clone(),
             object_ids: refusal.candidate_object_ids.clone(),
+        },
+        cloud::PublishRefusalKind::BackupWipeDraining => PublishRecoveryAction::Terminal {
+            code: "backup_wipe_draining".into(),
+            detail: format!(
+                "the cloud is finishing a backup wipe and reopens backups later; the staged generation publishes then (HTTP {}): {}",
+                refusal.status, refusal.detail
+            ),
         },
         cloud::PublishRefusalKind::StorageCeiling => PublishRecoveryAction::Terminal {
             code: engram_core::cloud::rows::STORAGE_CEILING_EXCEEDED.into(),

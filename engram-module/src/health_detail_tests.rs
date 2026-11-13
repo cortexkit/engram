@@ -443,6 +443,7 @@ fn storage_failure() -> PublishFailure {
         at: NOW,
         used_bytes: Some(102_700_000_000),
         quota_bytes: Some(103_100_000_000),
+        ready_at_ms: None,
     }
 }
 
@@ -703,9 +704,45 @@ fn unknown_publish_failures_do_not_expose_internal_codes() {
         at: NOW,
         used_bytes: None,
         quota_bytes: None,
+        ready_at_ms: None,
     });
     assert_eq!(
         summary(&backup),
         "Cloud backup failing: the latest attempt did not complete."
+    );
+}
+
+#[test]
+fn draining_backup_wipe_names_when_backups_resume() {
+    let mut backup = backed_up(3600);
+    backup.last_publish_failure = Some(PublishFailure {
+        generation_seq: 45,
+        code: engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE.into(),
+        at: NOW,
+        used_bytes: None,
+        quota_bytes: None,
+        ready_at_ms: Some((NOW + 3 * 3600) * 1000),
+    });
+    assert_eq!(
+        summary(&backup),
+        "Cloud backup paused: a backup wipe is finishing; backups resume in 3 hours."
+    );
+    assert_eq!(
+        crate::cloud::backup_wipe_ready_at_ms(
+            r#"conflict: {"code":"backup_wipe_draining","ready_at_ms":1700000000123}"#
+        ),
+        Some(1_700_000_000_123)
+    );
+    assert_eq!(
+        crate::cloud::classify_publish_refusal(
+            409,
+            r#"{"code":"backup_wipe_draining","ready_at_ms":5}"#.into()
+        )
+        .kind,
+        crate::cloud::PublishRefusalKind::BackupWipeDraining
+    );
+    assert_eq!(
+        capture_outcome_class(engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE),
+        "transient"
     );
 }

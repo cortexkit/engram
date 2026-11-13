@@ -205,6 +205,14 @@ impl Account {
     }
 }
 
+struct Pending {
+    claim: engram_core::client_ops::PublishClaim,
+    wire: Vec<u8>,
+    batch: [u8; 16],
+    expiry: u64,
+    mac: [u8; 16],
+}
+
 fn success(r: reqwest::blocking::Response) -> Value {
     let status = r.status();
     let body = r.text().unwrap();
@@ -502,6 +510,204 @@ impl Account {
         );
         total
     }
+    fn publish_raw(&self, request: engram_core::cloud::v3::publish_wire::Request) -> (u16, Value) {
+        use engram_core::cloud::v3::{publish_wire::Envelope, session::Hex};
+        let response = self
+            .http()
+            .post(self.url("publish"))
+            .bearer_auth(self.client.worker_token().unwrap())
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_vec(&Envelope {
+                    control_head: Hex(self.head),
+                    request,
+                })
+                .unwrap(),
+            )
+            .send()
+            .unwrap();
+        let status = response.status().as_u16();
+        let text = response.text().unwrap();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        )
+    }
+    /// Reserve and claim one object without uploading it, keeping the
+    /// receipt a device would still hold.
+    fn claim_only(&self, p: u8) -> Pending {
+        use engram_core::{
+            client_ops::PublishClaim,
+            cloud::v3::{
+                publish_wire::{Reply, Request},
+                session::Hex,
+            },
+            envelope::{self, Encoding, ObjectContext, ObjectType},
+        };
+        let wire = envelope::seal(
+            &[9; 32],
+            &ObjectContext {
+                account_id: self.id,
+                keyset_id: [2; 16],
+                key_epoch: 0,
+                object_type: ObjectType::Chunk,
+                object_id: [p; 16],
+                encoding: Encoding::Raw,
+            },
+            &[p; 24],
+            &[p; 32],
+        )
+        .unwrap();
+        let claim = PublishClaim {
+            object_id: [p; 16],
+            object_type: ObjectType::Chunk as u8,
+            wire_len: wire.len() as u64,
+            wire_b3: *blake3::hash(&wire).as_bytes(),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let (status, reply) = self.publish_raw(Request::Reserve {
+            pub_id: Hex([p; 16]),
+            bytes: claim.wire_len,
+            expires_at: now + 600_000,
+            sources: vec![],
+        });
+        assert_eq!(status, 200, "{reply}");
+        let (status, reply) = self.publish_raw(Request::ClaimBatch {
+            pub_id: Hex([p; 16]),
+            batch_seq: 0,
+            claims: vec![claim.clone()],
+        });
+        assert_eq!(status, 200, "{reply}");
+        let Reply::Claimed {
+            batch_id,
+            expires_at,
+            receipts,
+        } = serde_json::from_value(reply).unwrap()
+        else {
+            panic!("expected claim")
+        };
+        Pending {
+            claim,
+            wire,
+            batch: batch_id.0,
+            expiry: expires_at,
+            mac: receipts[0].0,
+        }
+    }
+    fn put_pending(&self, p: &Pending) -> reqwest::blocking::Response {
+        use engram_core::cloud::v3::claim::{ClaimHeader, CLAIM_HEADER};
+        let header = ClaimHeader {
+            batch_id: p.batch,
+            object_type: p.claim.object_type,
+            wire_len: p.claim.wire_len,
+            wire_b3: p.claim.wire_b3,
+            expires_at: p.expiry,
+            mac: p.mac,
+        };
+        self.http()
+            .put(format!(
+                "{}/o/{}",
+                self.base,
+                runtime::hex(&p.claim.object_id)
+            ))
+            .bearer_auth(self.client.worker_token().unwrap())
+            .header(CLAIM_HEADER, header.encode())
+            .body(p.wire.clone())
+            .send()
+            .unwrap()
+    }
+    fn keys(&self) -> Vec<String> {
+        serde_json::from_value(self.fixture(json!({"action":"keys"}))).unwrap()
+    }
+    /// One drain page as the alarm would run it at `at`.
+    fn drain_at(&self, at: u64) -> Value {
+        expect(
+            &self
+                .client
+                .post_v2_with_header(
+                    self.id,
+                    "test-v3?quiet_wipe=1",
+                    &json!({"operation":"wipe_fixture","data":{"action":"drain"}}),
+                    V2Credential::AccountJwt,
+                    "x-engram-test-now-ms",
+                    &at.to_string(),
+                )
+                .unwrap(),
+            200,
+        )
+    }
+    /// Run the late-upload drain at its deadline until the account is ready.
+    fn drain(&self) {
+        let state = expect(&self.client.state(self.id).unwrap(), 200);
+        let Some(at) = state["backup_wipe_draining"]["ready_at_ms"].as_u64() else {
+            return;
+        };
+        for _ in 0..16 {
+            if self.drain_at(at)["drained"] == true {
+                return;
+            }
+        }
+        panic!("drain did not finish");
+    }
+    fn sweep_cycle(&self) {
+        self.sql("DELETE FROM v2_tasks WHERE kind=110");
+        for phase in ["Mark", "Scan", "Delete", "Verify"] {
+            expect(
+                &self.hook(json!({"operation":"run_sweep_phase","phase":phase})),
+                200,
+            );
+        }
+    }
+    fn append_stream(&self, seq: u64) -> u64 {
+        use engram_core::device_stream::*;
+        let keys = StreamStableKeys::from_epoch_zero(Some(&[9; 32])).unwrap();
+        let tag = keys.module_tag("magic-context");
+        let plaintext = b"memory stream";
+        let wire = seal_stream(
+            StreamHeader {
+                common: CommonHeader {
+                    envelope_version: STREAM_VERSION,
+                    account_id: self.id,
+                    signer: self.key.verifying_key().to_bytes(),
+                    control_head: self.head,
+                    control_seq: self.seq - 1,
+                    key_id: KeyId { epoch: 0 },
+                    nonce: [7; 24],
+                },
+                writer: self.device,
+                module_tag: tag,
+                seq,
+                entry_digest: keys
+                    .entry_digest(&self.device, &tag, seq, plaintext)
+                    .unwrap(),
+            },
+            plaintext,
+            &[9; 32],
+            &self.key,
+        )
+        .unwrap()
+        .encode();
+        let append = StreamAppendRequest {
+            module_tag: tag,
+            seq,
+            fence: None,
+            entries: vec![wire.clone()],
+        }
+        .encode()
+        .unwrap();
+        success(
+            self.http()
+                .post(self.url("stream/append"))
+                .bearer_auth(self.client.worker_token().unwrap())
+                .body(append)
+                .send()
+                .unwrap(),
+        );
+        wire.len() as u64
+    }
     fn uploaded_meter(&self) -> u64 {
         self.query("SELECT COALESCE(SUM(quantity),0) AS n FROM v2_usage_product_open WHERE resource='uploaded_bytes'")[0]["n"].as_u64().unwrap()
     }
@@ -518,6 +724,9 @@ fn g1a_publish_wipe_publish_resets_upload_meter_mark_and_charges_kept_families()
     assert_eq!(a.uploaded_meter(), first);
     a.start();
     a.finish();
+    // The first publication's receipts are still valid, so v3 stays closed
+    // until the drain at their deadline.
+    a.drain();
     assert_eq!(a.reg()["uploaded_bytes"], 0);
     let meter = a.uploaded_meter();
     let second = a.publish(60);
@@ -1103,4 +1312,88 @@ fn g1a_wipe_gates_routes_fences_writes_and_freezes_due_sweep() {
     );
     a.finish();
     assert_eq!(a.fixture(json!({"action":"frozen"})), false);
+}
+
+#[test]
+fn g1a_repeat_wipe_drains_late_receipt_uploads_before_v3_is_ready() {
+    use engram_core::cloud::v3::{publish_wire::Request, session::Hex};
+    let h = harness();
+    let mut a = Account::new(&h);
+    a.sql("UPDATE v2_registers SET v3_ready=1 WHERE id=1");
+    let late = a.claim_only(80);
+    let deadline = late.expiry + 180_000;
+    a.start();
+    a.finish();
+    let reg = a.reg();
+    assert_eq!(
+        reg["backup_wiping"], 0,
+        "the wipe fence outlived the wipe pages"
+    );
+    assert_eq!(
+        reg["v3_ready"], 0,
+        "v3 became ready while a pre-wipe receipt can still upload"
+    );
+    let state = expect(&a.client.state(a.id).unwrap(), 200);
+    assert_eq!(state["backup_wipe_draining"]["ready_at_ms"], deadline);
+    assert!(state["v3"].is_null());
+    let (status, refused) = a.publish_raw(Request::Reserve {
+        pub_id: Hex([90; 16]),
+        bytes: 1,
+        expires_at: late.expiry,
+        sources: vec![],
+    });
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["code"], "backup_wipe_draining");
+    assert_eq!(refused["ready_at_ms"], deadline);
+    // Account routes outside the v3 backup plane keep working.
+    let used = a.reg()["used_bytes"].as_u64().unwrap();
+    let appended = a.append_stream(1);
+    assert_eq!(a.reg()["used_bytes"].as_u64().unwrap(), used + appended);
+    // The edge accepts the old receipt; the account cannot refuse it.
+    success(a.put_pending(&late));
+    let late_key = a.key(&runtime::hex(&late.claim.object_id));
+    assert!(a.keys().contains(&late_key), "the late upload did not land");
+    assert_eq!(a.drain_at(deadline - 1)["due"], false, "drained early");
+    a.drain();
+    assert!(
+        !a.keys().contains(&late_key),
+        "the drain left the late upload"
+    );
+    let reg = a.reg();
+    assert_eq!(reg["v3_ready"], 1);
+    assert_eq!(reg["backup_wipe_progress"], Value::Null);
+    assert_eq!(
+        reg["used_bytes"].as_u64().unwrap(),
+        reg["stream_bytes"].as_u64().unwrap() + reg["wrapper_bytes"].as_u64().unwrap()
+    );
+    assert_eq!(
+        a.count("v2_tasks WHERE kind=130"),
+        0,
+        "drain task left behind"
+    );
+    let state = expect(&a.client.state(a.id).unwrap(), 200);
+    assert!(state["v3"].is_object(), "{state}");
+    assert!(state["backup_wipe_draining"].is_null());
+    // A late object left behind would carry no charge and, a grace period
+    // later, halt the sweep when its deletion underflowed the registers.
+    a.sweep_cycle();
+    expect(
+        &a.hook(json!({"operation":"clock_offset","offset_ms":8 * 86_400_000i64})),
+        200,
+    );
+    a.sweep_cycle();
+    assert_eq!(a.reg()["halted"], 0);
+}
+
+#[test]
+fn g1a_first_clean_start_without_receipts_is_ready_at_once() {
+    let h = harness();
+    let mut a = Account::with_old_plan(&h, true);
+    a.start();
+    a.finish();
+    let reg = a.reg();
+    assert_eq!(reg["v3_ready"], 1);
+    assert_eq!(reg["backup_wipe_progress"], Value::Null);
+    let state = expect(&a.client.state(a.id).unwrap(), 200);
+    assert!(state["backup_wipe_draining"].is_null());
 }

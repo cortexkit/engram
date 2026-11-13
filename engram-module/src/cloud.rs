@@ -2315,6 +2315,9 @@ pub enum PublishRefusalKind {
     /// reservation. Retrying cannot help until an operator raises it or the
     /// account frees space, so the publish stops with a message saying so.
     StorageCeiling,
+    /// A repeat backup wipe is waiting for pre-wipe upload receipts to
+    /// expire. Publishing resumes on its own at the reported time.
+    BackupWipeDraining,
     Terminal,
 }
 
@@ -2409,6 +2412,18 @@ fn publish_refusal_token(detail: &str, token: &str) -> bool {
         .any(|part| part == token)
 }
 
+/// The time a draining account reopens v3 backup routes, from the Worker's
+/// `backup_wipe_draining` refusal body or a detail that quotes it.
+pub(crate) fn backup_wipe_ready_at_ms(detail: &str) -> Option<u64> {
+    let (_, tail) = detail.split_once("\"ready_at_ms\":")?;
+    let digits: String = tail
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
 pub(crate) fn classify_publish_refusal(status: u16, detail: String) -> PublishRefusal {
     let v3 = [
         "object_exists",
@@ -2426,6 +2441,11 @@ pub(crate) fn classify_publish_refusal(status: u16, detail: String) -> PublishRe
         (
             PublishRefusalKind::ReservationExpired,
             "reservation_expired",
+        )
+    } else if publish_refusal_token(&detail, "backup_wipe_draining") {
+        (
+            PublishRefusalKind::BackupWipeDraining,
+            "backup_wipe_draining",
         )
     } else if storage_ceiling_detail(&detail) {
         (

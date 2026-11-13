@@ -121,6 +121,13 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         let backup_wipe = engram_core::control::record_from_bytes(&record).is_some_and(|record| {
             matches!(record.body, RecordBody::Lifecycle(LifecycleAct::BackupWipe))
         });
+        let purge_request =
+            engram_core::control::record_from_bytes(&record).is_some_and(|record| {
+                matches!(
+                    record.body,
+                    RecordBody::Lifecycle(LifecycleAct::PurgeRequest)
+                )
+            });
         if backup_wipe {
             if let Err(error) = crate::v3::wipe::arm(account_do).await {
                 return Some(Err(error));
@@ -136,6 +143,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 write_rows.apply(&effects)?;
                 if backup_wipe {
                     crate::v3::wipe::begin_backup_wipe(write_rows)?;
+                }
+                if purge_request {
+                    super::super::purge_lifecycle::preserve_receipt_deadline(write_rows)?;
                 }
                 Ok(new_head)
             })

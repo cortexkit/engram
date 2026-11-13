@@ -113,6 +113,11 @@ enum Command {
     ClockOffset {
         offset_ms: i64,
     },
+    /// Arm or release the pause after a session or lease request's body
+    /// await; `None` only reports whether a request has entered it.
+    BodyPause {
+        armed: Option<bool>,
+    },
     MirrorPutAdvance {
         elapsed_ms: i64,
     },
@@ -166,6 +171,11 @@ pub(crate) async fn dispatch<B: SqlBackend + 'static>(
             match command {
                 Command::ClockOffset { offset_ms } => {
                     account.v3_hooks.borrow_mut().offset_ms = offset_ms
+                }
+                Command::BodyPause { armed } => {
+                    return Response::from_json(
+                        &serde_json::json!({"entered":account.test_v3_body_pause_control(armed)}),
+                    )
                 }
                 Command::MirrorPutAdvance { elapsed_ms } => {
                     account.v3_hooks.borrow_mut().mirror_put_advance_ms = elapsed_ms

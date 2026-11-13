@@ -157,6 +157,7 @@ pub struct EngramAccountDo {
     test_followup_capture_pause: TestPause,
     test_followup_drain_pause: TestPause,
     test_request_dispatch_pause: TestPause,
+    test_v3_body_pause: TestPause,
     test_wrapper_rollback_failure: Cell<bool>,
     test_wrapper_rollback_failures: Cell<u64>,
     alarm_tasks_ready: Cell<bool>,
@@ -195,6 +196,29 @@ impl TestPause {
 }
 
 impl EngramAccountDo {
+    /// Test-only: hold a v3 session or lease request just after its body
+    /// await, so a test can commit a lifecycle act while the request is
+    /// suspended there, as a slow body upload can in production.
+    pub(crate) async fn test_v3_body_pause(&self) -> Result<()> {
+        if crate::test_hooks_enabled(&self.env) {
+            self.test_v3_body_pause.wait().await?;
+        }
+        Ok(())
+    }
+
+    /// Test-only control for `test_v3_body_pause`; returns whether a request
+    /// has entered the pause since it was last armed.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn test_v3_body_pause_control(&self, armed: Option<bool>) -> bool {
+        if let Some(armed) = armed {
+            self.test_v3_body_pause.armed.set(armed);
+            if armed {
+                self.test_v3_body_pause.entered.set(false);
+            }
+        }
+        self.test_v3_body_pause.entered.get()
+    }
+
     /// Stage the operator's `metered_since` override (and fold re-seat, if
     /// opted into) for this account. Does nothing when the vars are unset.
     /// A malformed value is logged and not staged, never guessed at.
@@ -373,6 +397,7 @@ impl DurableObject for EngramAccountDo {
             test_followup_capture_pause: TestPause::default(),
             test_followup_drain_pause: TestPause::default(),
             test_request_dispatch_pause: TestPause::default(),
+            test_v3_body_pause: TestPause::default(),
             test_wrapper_rollback_failure: Cell::new(false),
             test_wrapper_rollback_failures: Cell::new(0),
             alarm_tasks_ready: Cell::new(false),
@@ -1218,6 +1243,10 @@ impl EngramAccountDo {
         rows.prepare_publish_schema()
             .map_err(|error| Error::RustError(error.to_string()))?;
         self.stage_metering_override(&rows);
+        if let Some(response) = crate::v3::wipe::drain(&rows, self, now).await? {
+            self.rearm_publish_alarm(&rows).await?;
+            return Ok(response);
+        }
         if let Some(response) = crate::v3::settlement::run_due(&rows, self, now).await? {
             self.rearm_publish_alarm(&rows).await?;
             return Ok(response);

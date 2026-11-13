@@ -1444,6 +1444,23 @@ pub fn claim_deletion_range(
     let mut effects = vec![];
     let mut members = vec![];
     let mut anomalies = vec![];
+    // An abandoned candidate carries a kept charge (`abandoned_kept_*`) that
+    // settlement added when it found the upload in R2. Dropping the candidate
+    // without deleting the object leaves the object charged as an ordinary
+    // one, so the kept charge must be released with the candidate record, or
+    // it is never released: the object's later deletion takes the ordinary
+    // path. Releases are summed and applied only if no later hit halts the
+    // page, because a halt discards the candidate removals.
+    let mut released_bytes = 0;
+    let mut released_objects = 0;
+    let mut drop_candidate = |c: &Candidate, effects: &mut Vec<Effect>| -> Result<()> {
+        if c.abandoned && !c.uncharged {
+            released_bytes = add(released_bytes, c.object.wire_len)?;
+            released_objects = add(released_objects, 1)?;
+        }
+        effects.push(Effect::RemoveCandidate(c.object.id));
+        Ok(())
+    };
     for c in candidates {
         if members.len() == 1000 {
             break;
@@ -1452,7 +1469,7 @@ pub fn claim_deletion_range(
             continue;
         }
         if existing.contains_key(&c.object.id) {
-            effects.push(Effect::RemoveCandidate(c.object.id));
+            drop_candidate(&c, &mut effects)?;
             continue;
         }
         match deletion_claim_check(&contributors, c.object.id) {
@@ -1468,13 +1485,20 @@ pub fn claim_deletion_range(
             }
             ClaimCheck::Anomaly => {
                 anomalies.push(c.object.id);
-                effects.push(Effect::RemoveCandidate(c.object.id));
+                drop_candidate(&c, &mut effects)?;
             }
-            ClaimCheck::Drop => effects.push(Effect::RemoveCandidate(c.object.id)),
+            ClaimCheck::Drop => drop_candidate(&c, &mut effects)?,
             ClaimCheck::Eligible => {
                 effects.push(Effect::RemoveCandidate(c.object.id));
                 members.push(c);
             }
+        }
+    }
+    if released_objects != 0 {
+        r.abandoned_kept_bytes = sub(r.abandoned_kept_bytes, released_bytes)?;
+        r.abandoned_kept_objects = sub(r.abandoned_kept_objects, released_objects)?;
+        if members.is_empty() {
+            effects.push(Effect::Registers(r.clone()));
         }
     }
     if !members.is_empty() {

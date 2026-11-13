@@ -516,6 +516,73 @@ impl Account {
     fn key(&self, suffix: &str) -> String {
         format!("{}/{suffix}", runtime::hex(&self.id))
     }
+    fn post_raw(&self, endpoint: &str, body: &Value) -> (u16, Value) {
+        let response = self
+            .http()
+            .post(self.url(endpoint))
+            .bearer_auth(self.client.worker_token().unwrap())
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(body).unwrap())
+            .send()
+            .unwrap();
+        let status = response.status().as_u16();
+        let text = response.text().unwrap();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        )
+    }
+    fn lease_and_bind(&self) {
+        self.post(
+            "session",
+            json!({"operation":"v3.device_lease","instance_id":runtime::hex(&INSTANCE)}),
+        );
+        self.post("session",json!({"operation":"v3.container_bind","session_ref":runtime::hex(&SESSION),"term":1,"instance_id":runtime::hex(&INSTANCE),"expected_bind_gen":0,"expected_head":{"seq":0,"token_object_id":null,"token_digest":null,"header_hash":null}}));
+    }
+    fn session_claim(&self, n: u8) -> Value {
+        use engram_core::cloud::v3::session_wire::{Envelope, Request};
+        serde_json::to_value(Envelope {
+            session_ref: Hex(SESSION),
+            term: 1,
+            instance_id: Hex(INSTANCE),
+            request: Request::ClaimBatch {
+                client_key: Hex([n; 16]),
+                claims: vec![self.object(n, ObjectType::Slab).0],
+            },
+        })
+        .unwrap()
+    }
+    fn reserve(&self, n: u8) -> Value {
+        serde_json::to_value(publish_wire::Envelope {
+            control_head: Hex(self.head),
+            request: publish_wire::Request::Reserve {
+                pub_id: Hex([n; 16]),
+                bytes: 100,
+                expires_at: now() + 600_000,
+                sources: vec![],
+            },
+        })
+        .unwrap()
+    }
+    fn sign_act(&mut self, act: LifecycleAct) {
+        let record = control::sign_record(self.head, 1, &self.key, RecordBody::Lifecycle(act));
+        expect(
+            &self
+                .client
+                .post_v2(
+                    self.id,
+                    "lifecycle",
+                    &json!({"operation":"signed_act","record":control::record_to_bytes(&record)}),
+                    V2Credential::AccountJwt,
+                )
+                .unwrap(),
+            200,
+        );
+        self.head = control::record_hash(&record);
+    }
+    fn body_pause(&self, armed: Option<bool>) -> bool {
+        self.hook(json!({"operation":"body_pause","armed":armed}))["entered"] == true
+    }
     fn exists(&self, key: &str) -> bool {
         self.hook(json!({"operation":"retention_fixture","data":{"action":"mirror","key":key}}))
             ["exists"]
@@ -888,4 +955,90 @@ fn g1b_late_upload_sweep_preserves_recreated_account_objects() {
     for object in &objects {
         a.assert_object(object);
     }
+}
+
+#[test]
+fn g1b_purge_request_refuses_new_ownership_before_its_first_page() {
+    let h = harness();
+    let mut a = Account::new(&h, 0xc1);
+    let late = a.publish(20);
+    a.lease_and_bind();
+    let deadline = a.query("SELECT MAX(expires_at) AS expiry FROM v3_claim_batches")[0]["expiry"]
+        .as_u64()
+        .unwrap()
+        + 180_000;
+    a.sign_purge();
+    // No purge page has run, so the follow-up checkpoint that fences
+    // ownership at request entry does not exist yet. The admission
+    // transaction itself must refuse once the purge request has committed.
+    let (status, claim) = a.post_raw("session", &a.session_claim(30));
+    assert_eq!(
+        (status, &claim["code"]),
+        (409, &json!("account_purging")),
+        "{claim}"
+    );
+    let (status, reserve) = a.post_raw("publish", &a.reserve(40));
+    assert_eq!(
+        (status, &reserve["code"]),
+        (409, &json!("account_purging")),
+        "{reserve}"
+    );
+    assert_eq!(
+        a.count("v3_reservations"),
+        1,
+        "a refused reservation was stored"
+    );
+    // Settled or pruned batches must not shorten the late-upload wait: the
+    // purge request recorded the latest receipt deadline before any page.
+    a.sql("DELETE FROM v3_claim_batches");
+    a.wipe();
+    let late_key = a.key(&runtime::hex(&late.object.0.object_id));
+    assert!(!a.exists(&late_key), "initial purge must remove the upload");
+    success(a.put(&late.object, late.batch, late.expiry, late.mac));
+    assert!(a.exists(&late_key), "the pre-purge receipt did not land");
+    let before = a.followup_at(deadline - 1);
+    assert_eq!(
+        before["ran"], false,
+        "follow-up ran before the pre-purge receipt's upload window closed"
+    );
+    a.finish_at(deadline + 1);
+    assert!(
+        !a.exists(&late_key),
+        "the follow-up left the late upload of a pre-purge receipt"
+    );
+}
+
+#[test]
+fn g1b_session_admission_suspended_across_a_backup_wipe_is_refused() {
+    let h = harness();
+    let mut a = Account::new(&h, 0xc2);
+    a.lease_and_bind();
+    a.body_pause(Some(true));
+    let request = a
+        .http()
+        .post(a.url("session"))
+        .bearer_auth(a.client.worker_token().unwrap())
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&a.session_claim(30)).unwrap());
+    let claim = std::thread::spawn(move || {
+        let response = request.send().unwrap();
+        (response.status().as_u16(), response.text().unwrap())
+    });
+    let started = std::time::Instant::now();
+    while !a.body_pause(None) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "claim never reached its body await"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // The wipe commits while the claim is suspended after its entry checks.
+    a.sign_act(LifecycleAct::BackupWipe);
+    a.body_pause(Some(false));
+    let (status, text) = claim.join().unwrap();
+    assert_eq!(
+        status, 409,
+        "a claim admitted after the wipe started: {text}"
+    );
+    assert!(text.contains("backup_wipe_required"), "{text}");
 }
