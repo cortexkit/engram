@@ -79,6 +79,82 @@ impl Account {
     }
 }
 
+fn bounded_scale(mark: bool) {
+    let mut h =
+        WorkerHarness::start(runtime_or_skip().expect("scale gates require workerd"), &[]).unwrap();
+    let mut memories = vec![];
+    for (byte, count) in [(0x83, 50_000u32), (0x84, 500_000)] {
+        let mut account = Account::open(&h, byte);
+        account.fixture(json!({"action":"init"}));
+        account.fixture(json!({"action":"seed_retained","device":engram_worker_harness::hex(&account.device),"rank":1,"start":0,"count":count}));
+        // Exclude fixture construction from the invocation's WASM high water.
+        h.restart().unwrap();
+        account.client = h.client_for_account(account.id).unwrap();
+        account
+            .client
+            .mint_worker_token(
+                account.id,
+                &SigningKey::from_bytes(&[42; 32]),
+                account.head,
+                0,
+            )
+            .unwrap();
+        let start = Instant::now();
+        let response = if mark {
+            account.hook(json!({"operation":"run_sweep_phase","phase":"Mark"}))
+        } else {
+            let ids = [count - 1, count].map(|n| {
+                let mut id = [0u8; 16];
+                id[12..].copy_from_slice(&n.to_be_bytes());
+                id
+            });
+            account
+                .hook(json!({"operation":"sweep_fixture","data":{"action":"ownership","ids":ids}}))
+        };
+        assert_eq!(response.status, 200, "{}", response.text());
+        if mark {
+            assert_eq!(
+                response
+                    .header("x-engram-mark-count")
+                    .unwrap()
+                    .parse::<u32>()
+                    .unwrap(),
+                count
+            );
+        } else {
+            assert_eq!(response.json().unwrap()["owned"], 1);
+        }
+        let memory = response
+            .header("x-engram-wasm-memory-bytes")
+            .expect("WASM memory counter")
+            .parse::<u64>()
+            .unwrap();
+        eprintln!(
+            "BOUNDED_SCALE operation={} ids={count} wasm_linear_bytes={memory} wall_ms={}",
+            if mark { "mark" } else { "ownership" },
+            start.elapsed().as_millis()
+        );
+        assert!(
+            memory < 64 * 1024 * 1024,
+            "bounded operation used {memory} WASM bytes"
+        );
+        memories.push(memory);
+    }
+    assert!(
+        memories[1] <= memories[0] + 8 * 1024 * 1024,
+        "WASM memory grew with account size: {memories:?}"
+    );
+}
+
+#[test]
+fn v3_mark_wasm_memory_flat_across_account_scales() {
+    bounded_scale(true);
+}
+#[test]
+fn v3_purge_ownership_wasm_memory_flat_across_account_scales() {
+    bounded_scale(false);
+}
+
 #[test]
 #[ignore = "Owner redesign: 600k mark used 59 MB linear memory in ~1 s; 4M used 215 MiB, above the 128 MiB isolate limit. Replace the materialized union with a bounded-memory sorted-set/R2-listing merge."]
 fn m4_mark_limits() {

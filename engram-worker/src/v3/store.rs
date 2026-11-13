@@ -20,6 +20,12 @@ const PAGE: usize = 256;
 pub(crate) const BLOB_CHUNK: usize = 512 * 1024;
 const MEMBERS_PER_CHUNK: usize = 8192;
 
+#[cfg(test)]
+mod memory_tests;
+mod stream;
+#[cfg(test)]
+mod stream_tests;
+
 pub const SCHEMA: &[&str] = &[
     super::set_store::SCHEMA,
     "CREATE TABLE IF NOT EXISTS v3_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB, head_hash BLOB, published_at INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL, quarantined_at INTEGER, set_version INTEGER NOT NULL DEFAULT 0, object_count INTEGER NOT NULL, mirror_state INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL, PRIMARY KEY(device,rank)) WITHOUT ROWID",
@@ -957,6 +963,16 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
             &[],
         )
     }
+    fn mark_for(&self, ids: &[Id]) -> Result<Option<Mark>> {
+        self.project_mark(ids)
+    }
+    fn visit_live(
+        &self,
+        now: u64,
+        emit: &mut dyn FnMut(engram_core::cloud::v3::decide::ContributorKind, Id) -> Result<()>,
+    ) -> Result<()> {
+        self.stream_live(now, emit)
+    }
 }
 
 impl<B: SqlBackend> SqlStore<'_, B> {
@@ -1164,6 +1180,21 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                         let payload=self.encode_record(owner(4,epoch),mark,true)?;
                         self.exec("INSERT INTO v3_sweep(id,mark_time,mark_seq,payload) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET mark_time=excluded.mark_time,mark_seq=excluded.mark_seq,payload=excluded.payload",&[number(mark.at)?,number(mark.seq)?,blob(payload)])?;
                     }
+                    Effect::MarkReset => {
+                        scan=Some(BTreeMap::new());
+                        self.drop_previous("v3_sweep", "id=1", &[])?;
+                    }
+                    Effect::MarkChunk {seq,chunk,bytes} => {
+                        let mut epoch=[0;16]; epoch[..8].copy_from_slice(&seq.to_be_bytes());
+                        self.exec("INSERT INTO v3_set_chunks(owner_key,chunk,first_id,last_id,bytes) VALUES(?,?,NULL,NULL,?)", &[blob(owner(4,epoch).encode()),number(u64::from(*chunk))?,blob(bytes)])?;
+                    }
+                    Effect::MarkStored {at,seq,chunks,len,digest} => {
+                        let mut epoch=[0;16]; epoch[..8].copy_from_slice(&seq.to_be_bytes());
+                        let key=owner(4,epoch);
+                        let mut payload=vec![1]; key.kind.write(&mut payload); key.id.write(&mut payload); key.version.write(&mut payload);
+                        chunks.write(&mut payload); len.write(&mut payload); digest.write(&mut payload);
+                        self.exec("INSERT INTO v3_sweep(id,mark_time,mark_seq,payload) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET mark_time=excluded.mark_time,mark_seq=excluded.mark_seq,payload=excluded.payload", &[number(*at)?,number(*seq)?,blob(payload)])?;
+                    }
                     _=>self.apply_row(effect)?,
                 }
             }
@@ -1313,7 +1344,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                 self.exec("INSERT INTO v3_deletion_batches(epoch,seq,batch_id,state,members,bytes,decremented,deleted_at) VALUES(?,0,?,?,?,?,?,?) ON CONFLICT(epoch,seq) DO UPDATE SET batch_id=excluded.batch_id,state=excluded.state,members=excluded.members,bytes=excluded.bytes,decremented=excluded.decremented,deleted_at=excluded.deleted_at",&[blob(d.batch_id),blob(d.batch_id),SqlParam::Integer(match d.state{DeleteState::Claimed=>0,DeleteState::IntentWritten=>1,DeleteState::Deleted=>2}),blob(payload),number(bytes)?,SqlParam::Integer(i64::from(d.decremented)),d.deleted_at.map_or(Ok(SqlParam::Null),number)?])
             }
             Effect::RemoveDeletion(id)=>self.delete_records("v3_deletion_batches","members","epoch=? AND seq=0",&[blob(id)]),
-            Effect::Uncharged(_,_)|Effect::RemoveUncharged(_)|Effect::Candidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates|Effect::RemoveCandidate(_)|Effect::Mark(_)=>unreachable!("chunk effects are coalesced by apply"),
+            Effect::Uncharged(_,_)|Effect::RemoveUncharged(_)|Effect::Candidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates|Effect::RemoveCandidate(_)|Effect::Mark(_)|Effect::MarkReset|Effect::MarkChunk {..}|Effect::MarkStored {..}=>unreachable!("chunk effects are coalesced by apply"),
         }
     }
 }
@@ -1494,6 +1525,48 @@ mod snapshot_tests {
     use engram_core::cloud::v3::decide::{self, ClaimRequest};
     use engram_core::envelope::ObjectType;
     use std::sync::Arc;
+
+    #[test]
+    fn baseline_account_sized_mark_and_purge_structures() {
+        for count in [50_000usize, 500_000] {
+            let backend = Arc::new(crate::test_sqlite::Sqlite::new());
+            let rows = SqlRows::new(CountingSql::new(
+                backend,
+                RequestCounters::new(Arc::new(InstanceGauge::new("memory-baseline".into()))),
+            ));
+            let sql = SqlStore::new(&rows).unwrap();
+            let ids: Vec<Id> = (0..count as u128).map(u128::to_be_bytes).collect();
+            sql.apply(&[Effect::Generation(Generation {
+                key: GenerationKey {
+                    device: [1; 16],
+                    rank: 1,
+                },
+                state: GenerationState::Retained,
+                manifest: ids[0],
+                full: ids.clone(),
+                generation_section: ids,
+                sections: Default::default(),
+                floors: Default::default(),
+            })])
+            .unwrap();
+            let effects = decide::mark(&sql, 100).unwrap();
+            let Effect::Mark(mark) = &effects[0] else {
+                panic!("expected mark")
+            };
+            let mark_bytes = mark.ids.capacity() * std::mem::size_of::<Id>();
+            let generations = sql.generations().unwrap();
+            let purge_bytes: usize = generations
+                .iter()
+                .map(|g| {
+                    (g.full.capacity() + g.generation_section.capacity())
+                        * std::mem::size_of::<Id>()
+                })
+                .sum();
+            eprintln!("BASELINE objects={count} mark_ids_bytes={mark_bytes} purge_generations_id_vectors_bytes={purge_bytes}");
+            assert_eq!(mark.ids.len(), count);
+            assert_eq!(generations[0].full.len(), count);
+        }
+    }
 
     #[test]
     fn deletion_and_uncharged_snapshot_matches_memstore() {

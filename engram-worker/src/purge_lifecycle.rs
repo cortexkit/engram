@@ -41,11 +41,8 @@ fn v3_owned_objects<B: rows_sql::SqlBackend>(
     rows: &rows_sql::SqlRows<B>,
     ids: &[[u8; 16]],
 ) -> Result<BTreeSet<[u8; 16]>> {
-    use engram_core::cloud::v3::store::Store;
-    let mut wanted = ids.iter().copied().collect::<BTreeSet<_>>();
-    let mut owned = BTreeSet::new();
-    if wanted.is_empty() {
-        return Ok(owned);
+    if ids.is_empty() {
+        return Ok(BTreeSet::new());
     }
     // Old accounts may never have created v3 tables. Read only existing rows:
     // schema preparation here could recreate account state after its wipe.
@@ -61,30 +58,16 @@ fn v3_owned_objects<B: rows_sql::SqlBackend>(
     let failed = |error: engram_core::cloud::v3::refusal::Refusal| {
         Error::RustError(format!("purge v3 ownership: {error:?}"))
     };
-    for table in tables {
-        // A claim establishes ownership before publication. Generation sets
-        // retain it after committed claim batches have been pruned. Inspect all
-        // states, not only live references: reclamation, not purge follow-up,
-        // decides when the new incarnation's unreferenced data can be deleted.
-        if table.name == "v3_claim_batches" {
-            for batch in store.event_batches().map_err(failed)? {
-                for claim in batch.claims {
-                    if wanted.remove(&claim.object_id) {
-                        owned.insert(claim.object_id);
-                    }
-                }
-            }
-        } else {
-            for generation in store.generations().map_err(failed)? {
-                for id in generation.full.into_iter().chain([generation.manifest]) {
-                    if wanted.remove(&id) {
-                        owned.insert(id);
-                    }
-                }
-            }
-        }
-    }
-    Ok(owned)
+    // Claims protect unpublished uploads and generations retain ownership after
+    // claim pruning, in every state. Retain only this R2 page's intersections,
+    // but finish validating every record before allowing any deletion.
+    store
+        .owned_objects(
+            ids,
+            tables.iter().any(|t| t.name == "v3_claim_batches"),
+            tables.iter().any(|t| t.name == "v3_generations"),
+        )
+        .map_err(failed)
 }
 
 impl EngramAccountDo {

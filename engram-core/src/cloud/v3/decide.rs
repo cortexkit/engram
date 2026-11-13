@@ -879,9 +879,10 @@ pub struct Contributor {
     pub kind: ContributorKind,
     pub ids: Vec<Id>,
 }
-/// This is the production enumeration used by both mark and the final claim
-/// check. C7 is the set of objects protected after disaster reconstruction.
-/// Reconstruction is not enabled in v3, so that source is always empty.
+/// Whole-set reference enumeration for in-memory decisions and differential
+/// tests. Persisted stores override `Store::visit_live` to stream the same
+/// contributors without materializing their union. C7 protects objects after
+/// disaster reconstruction, which is not enabled in v3 and is therefore empty.
 pub fn live_contributors(s: &impl Store, now: u64) -> Result<Vec<Contributor>> {
     use ContributorKind::*;
     let mut out: BTreeMap<ContributorKind, BTreeSet<Id>> = [C1, C2, C3, C4, C5, C6, C7, E1, E2]
@@ -966,6 +967,8 @@ pub fn live_contributors(s: &impl Store, now: u64) -> Result<Vec<Contributor>> {
         .collect())
 }
 
+/// Materialized reference mark. The Worker writes the identical serialized
+/// snapshot with bounded union windows instead of using this allocation path.
 pub fn mark(s: &impl Store, now: u64) -> Result<Vec<Effect>> {
     if s.registers()?.halted {
         return Err(Refusal::SetCorrupt);
@@ -987,6 +990,78 @@ pub fn mark(s: &impl Store, now: u64) -> Result<Vec<Effect>> {
     })])
 }
 
+pub const MARK_WINDOW_IDS: usize = 262_144;
+
+/// Emit a sorted union using fixed storage, even when sources overlap or arrive
+/// out of order. Repeated passes select the next window without retaining a
+/// cursor for every source. Callers must keep the source snapshot unchanged
+/// until the last window has been consumed.
+pub fn sorted_windows(
+    visit: impl FnMut(&mut dyn FnMut(Id) -> Result<()>) -> Result<()>,
+    emit: impl FnMut(&[Id]) -> Result<()>,
+) -> Result<usize> {
+    let mut window = Vec::with_capacity(2 * MARK_WINDOW_IDS);
+    sorted_windows_in(&mut window, visit, emit)
+}
+
+/// Reuse the fixed allocation when a consumer needs multiple union passes.
+pub fn sorted_windows_in(
+    window: &mut Vec<Id>,
+    mut visit: impl FnMut(&mut dyn FnMut(Id) -> Result<()>) -> Result<()>,
+    mut emit: impl FnMut(&[Id]) -> Result<()>,
+) -> Result<usize> {
+    if window.capacity() < 2 * MARK_WINDOW_IDS {
+        return invalid();
+    }
+    let mut after = None;
+    loop {
+        window.clear();
+        let mut overflow = false;
+        visit(&mut |id| {
+            if after.is_none_or(|last| id > last) {
+                window.push(id);
+                if window.len() == 2 * MARK_WINDOW_IDS {
+                    window.sort_unstable();
+                    window.dedup();
+                    if window.len() > MARK_WINDOW_IDS {
+                        overflow = true;
+                        window.truncate(MARK_WINDOW_IDS);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        window.sort_unstable();
+        window.dedup();
+        if window.len() > MARK_WINDOW_IDS {
+            overflow = true;
+            window.truncate(MARK_WINDOW_IDS);
+        }
+        emit(window)?;
+        if !overflow {
+            return Ok(window.capacity());
+        }
+        after = window.last().copied();
+    }
+}
+
+pub fn contributors_for(s: &impl Store, now: u64, ids: &[Id]) -> Result<Vec<Contributor>> {
+    let mut out: BTreeMap<ContributorKind, BTreeSet<Id>> = BTreeMap::new();
+    s.visit_live(now, &mut |kind, id| {
+        if ids.binary_search(&id).is_ok() {
+            out.entry(kind).or_default().insert(id);
+        }
+        Ok(())
+    })?;
+    Ok(out
+        .into_iter()
+        .map(|(kind, ids)| Contributor {
+            kind,
+            ids: ids.into_iter().collect(),
+        })
+        .collect())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanMerge {
     pub effects: Vec<Effect>,
@@ -997,7 +1072,8 @@ pub struct ScanMerge {
 /// Worker transaction as these effects. Absence needs a HEAD, not an omitted
 /// key in a possibly truncated page, so it is handled separately below.
 pub fn scan_merge(s: &impl Store, listed: &[Object]) -> Result<ScanMerge> {
-    let mark = s.mark()?.ok_or(Refusal::SetCorrupt)?;
+    let ids: Vec<_> = listed.iter().map(|o| o.id).collect();
+    let mark = s.mark_for(&ids)?.ok_or(Refusal::SetCorrupt)?;
     ids_valid(&mark.ids)?;
     if !listed.windows(2).all(|w| w[0].id < w[1].id) {
         return invalid();
@@ -1052,7 +1128,7 @@ pub fn scan_merge(s: &impl Store, listed: &[Object]) -> Result<ScanMerge> {
 /// Only a completed scan consumes events. In particular, abandoning a mark
 /// leaves both the old candidates and watermark intact.
 pub fn complete_scan(s: &impl Store) -> Result<Vec<Effect>> {
-    let m = s.mark()?.ok_or(Refusal::SetCorrupt)?;
+    let m = s.mark_for(&[])?.ok_or(Refusal::SetCorrupt)?;
     let mut r = s.registers()?;
     if r.halted {
         return Err(Refusal::SetCorrupt);
@@ -1077,14 +1153,17 @@ pub fn complete_scan(s: &impl Store) -> Result<Vec<Effect>> {
 /// A missing listing entry is not absence evidence. The Worker HEADs these
 /// candidates before completing the scan and passes only confirmed absences.
 pub fn missing_candidates(s: &impl Store) -> Result<Vec<Candidate>> {
-    let mark = s.mark()?.ok_or(Refusal::SetCorrupt)?;
+    let candidates = s.candidates()?;
+    let mut ids: Vec<_> = candidates.iter().map(|c| c.object.id).collect();
+    ids.sort_unstable();
+    let mark = s.mark_for(&ids)?.ok_or(Refusal::SetCorrupt)?;
     let scanned: BTreeSet<_> = s.scan_candidates()?.iter().map(|c| c.object.id).collect();
     let deleting: BTreeSet<_> = s
         .deletions()?
         .iter()
         .flat_map(|d| d.members.iter().map(|m| m.object.id))
         .collect();
-    Ok(s.candidates()?
+    Ok(candidates
         .into_iter()
         .filter(|c| {
             !c.abandoned
@@ -1199,7 +1278,10 @@ pub fn claim_deletion(s: &impl Store, batch_id: Id, now: u64) -> Result<DeleteCl
             anomalies: vec![],
         });
     }
-    let contributors = match live_contributors(s, now) {
+    let mut candidates = s.candidates()?;
+    candidates.sort_by_key(|c| c.object.id);
+    let ids: Vec<_> = candidates.iter().map(|c| c.object.id).collect();
+    let contributors = match contributors_for(s, now, &ids) {
         Ok(c) => c,
         Err(_) => {
             r.halted = true;
@@ -1213,8 +1295,6 @@ pub fn claim_deletion(s: &impl Store, batch_id: Id, now: u64) -> Result<DeleteCl
     let mut effects = vec![];
     let mut members = vec![];
     let mut anomalies = vec![];
-    let mut candidates = s.candidates()?;
-    candidates.sort_by_key(|c| c.object.id);
     for c in candidates {
         if members.len() == 1000 {
             break;

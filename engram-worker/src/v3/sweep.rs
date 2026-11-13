@@ -339,7 +339,7 @@ pub(crate) fn state_fields<B: SqlBackend>(
     Ok((sweep_halted, v3, counts))
 }
 fn release_mark<B: SqlBackend>(rows: &SqlRows<B>, store: &SqlStore<'_, B>) -> R<()> {
-    if let Some(mark) = store.mark().map_err(core)? {
+    if let Some(mark) = store.mark_for(&[]).map_err(core)? {
         super::set_store::SetStore::new(rows)
             .map_err(core)?
             .delete_set(mark_owner(mark.seq))
@@ -525,23 +525,14 @@ fn begin<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<bool> {
         let mut p = new_progress(rows, now, f)?;
         p.last_completed_at = progress(rows)?.and_then(|p| p.last_completed_at);
         save(rows, &p, now)?;
-        let effects = decide::mark(&store, now).map_err(core)?;
-        if effects
-            .iter()
-            .any(|e| matches!(e,Effect::Registers(r) if r.halted))
-        {
-            let reason = decide::live_contributors(&store, now)
-                .err()
-                .unwrap_or(Refusal::SetCorrupt);
-            halt(rows, reason.code(), now)?;
-            return Ok(false);
-        }
-        store.apply(&effects).map_err(core)?;
-        let m = store
-            .mark()
-            .map_err(core)?
-            .ok_or_else(|| error("set_corrupt"))?;
-        let owner = mark_owner(m.seq);
+        let seq = match store.stream_mark(now) {
+            Ok((_, seq)) => seq,
+            Err(reason) => {
+                halt(rows, reason.code(), now)?;
+                return Ok(false);
+            }
+        };
+        let owner = mark_owner(seq);
         exec(
             rows,
             "UPDATE v3_sweep SET epoch=?,mark_owner=?,scan_cursor='' WHERE id=1",
@@ -570,10 +561,8 @@ pub(crate) async fn run_phase<B: SqlBackend + 'static>(
     if matches!(phase, SweepPhase::Mark) {
         let count = SqlStore::new(rows)
             .map_err(|e| worker::Error::RustError(e.code().into()))?
-            .mark()
-            .map_err(|e| worker::Error::RustError(e.code().into()))?
-            .map(|m| m.ids.len())
-            .unwrap_or(0);
+            .mark_count()
+            .map_err(|e| worker::Error::RustError(e.code().into()))?;
         response
             .headers_mut()
             .set("x-engram-mark-count", &count.to_string())?;
@@ -904,7 +893,7 @@ async fn scan_step<B: SqlBackend + 'static>(
         // complete_scan promotes this listing's candidates to the completed
         // candidate set and advances the watermark before releasing event sets.
         let mark = store
-            .mark()
+            .mark_for(&[])
             .map_err(core)?
             .ok_or_else(|| error("set_corrupt"))?;
         let merged = store
@@ -979,7 +968,9 @@ fn claim<B: SqlBackend>(
     let c7 = account.v3_hooks.borrow().sweep_c7.clone();
     #[cfg(not(feature = "test-hooks"))]
     let _ = account;
-    let contributors = decide::live_contributors(&store, now).map_err(core)?;
+    let candidates = store.candidates().map_err(core)?;
+    let ids: Vec<_> = candidates.iter().map(|c| c.object.id).collect();
+    let contributors = decide::contributors_for(&store, now, &ids).map_err(core)?;
     #[cfg(feature = "test-hooks")]
     let contributors = {
         let mut c = contributors;
@@ -998,7 +989,7 @@ fn claim<B: SqlBackend>(
         .iter()
         .flat_map(|d| d.members.iter().map(|m| m.object.id))
         .collect();
-    for c in store.candidates().map_err(core)? {
+    for c in candidates {
         if (c.abandoned || c.first_seen.saturating_add(GRACE_MS) <= now)
             && !deleting.contains(&c.object.id)
         {
@@ -1230,6 +1221,9 @@ enum Fixture {
         start: u32,
         count: u32,
     },
+    Ownership {
+        ids: Vec<Id>,
+    },
     UploadReceipts {
         pub_id: String,
         batch_seq: u64,
@@ -1270,6 +1264,10 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
             Fixture::Init=>{
                 exec(rows,"UPDATE v2_registers SET v3_ready=1,used_bytes=0,stream_bytes=0,wrapper_bytes=0,halted=0 WHERE id=1",&[])?;
                 arm(rows,rows.request_time())?;
+            }
+            Fixture::Ownership{ids}=>{
+                let owned=store.owned_objects(&ids,true,true).map_err(core)?;
+                return Ok(serde_json::json!({"owned":owned.len()}));
             }
             Fixture::StateReadCost=>{
                 let counters=rows.counting().counters();

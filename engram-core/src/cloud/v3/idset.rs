@@ -130,6 +130,31 @@ pub fn read(
     mut get_chunk: impl FnMut(u32) -> Option<Vec<u8>>,
 ) -> Result<Vec<Id>, SetCorrupt> {
     let mut ids = Vec::new();
+    visit(
+        owner,
+        kind,
+        chunk_count,
+        expected_digest,
+        &mut get_chunk,
+        |id| ids.push(id),
+    )?;
+    Ok(ids)
+}
+
+/// Validate the same address, ordering and whole-set digest as `read`, retaining
+/// only the current storage chunk. Consumers must discard partial results if
+/// validation fails after the last emitted id.
+pub fn visit(
+    owner: OwnerKey,
+    kind: u8,
+    chunk_count: u32,
+    expected_digest: Digest,
+    mut get_chunk: impl FnMut(u32) -> Option<Vec<u8>>,
+    mut emit: impl FnMut(Id),
+) -> Result<(), SetCorrupt> {
+    let mut previous = None;
+    let mut digest = blake3::Hasher::new();
+    digest.update(b"engram/v3/idset");
     if chunk_count == 0 {
         return Err(SetCorrupt { owner, chunk: 0 });
     }
@@ -159,23 +184,27 @@ pub fn read(
         {
             return Err(bad);
         }
-        let part = b[HEADER_LEN..].as_chunks::<16>().0.to_vec();
-        if !sorted(&part)
+        let part = b[HEADER_LEN..].as_chunks::<16>().0;
+        if !sorted(part)
             || b[44..60] != *part.first().unwrap_or(&[0; 16])
             || b[60..76] != *part.last().unwrap_or(&[0; 16])
-            || matches!((ids.last(), part.first()), (Some(a), Some(b)) if a >= b)
+            || matches!((previous.as_ref(), part.first()), (Some(a), Some(b)) if a >= b)
         {
             return Err(bad);
         }
-        ids.extend(part);
+        for id in part {
+            digest.update(id);
+            emit(*id);
+        }
+        previous = part.last().copied().or(previous);
     }
-    if content_digest(&ids) != expected_digest {
+    if digest.finalize().as_bytes()[..16] != expected_digest {
         return Err(SetCorrupt {
             owner,
             chunk: chunk_count - 1,
         });
     }
-    Ok(ids)
+    Ok(())
 }
 
 #[cfg(test)]

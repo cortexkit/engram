@@ -254,6 +254,28 @@ pub trait Store {
     fn candidates(&self) -> Result<Vec<Candidate>>;
     fn scan_candidates(&self) -> Result<Vec<Candidate>>;
     fn mark(&self) -> Result<Option<Mark>>;
+    /// Return only requested memberships; an empty request reads epoch metadata.
+    fn mark_for(&self, ids: &[Id]) -> Result<Option<Mark>> {
+        Ok(self.mark()?.map(|mut mark| {
+            mark.ids.retain(|id| ids.binary_search(id).is_ok());
+            mark
+        }))
+    }
+    fn visit_live(
+        &self,
+        now: u64,
+        emit: &mut dyn FnMut(super::decide::ContributorKind, Id) -> Result<()>,
+    ) -> Result<()>
+    where
+        Self: Sized,
+    {
+        for contributor in super::decide::live_contributors(self, now)? {
+            for id in contributor.ids {
+                emit(contributor.kind, id)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,6 +305,21 @@ pub enum Effect {
     Deletion(Deletion),
     RemoveDeletion(Id),
     Mark(Mark),
+    MarkReset,
+    /// Storage adapters can install the existing serialized mark a chunk at a
+    /// time inside one transaction, without retaining its complete membership.
+    MarkChunk {
+        seq: u64,
+        chunk: u32,
+        bytes: Vec<u8>,
+    },
+    MarkStored {
+        at: u64,
+        seq: u64,
+        chunks: u32,
+        len: u64,
+        digest: [u8; 32],
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -368,6 +405,9 @@ impl MemStore {
                 Effect::Mark(m) => {
                     next.mark = Some(m);
                     next.scan_candidates.clear();
+                }
+                Effect::MarkReset | Effect::MarkChunk { .. } | Effect::MarkStored { .. } => {
+                    return Err(Refusal::SetCorrupt)
                 }
             }
         }
