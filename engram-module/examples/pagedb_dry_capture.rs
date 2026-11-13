@@ -104,13 +104,13 @@ impl Scratch {
                 return Err("--out must be outside the live data roots".into());
             }
         }
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
         }
-        builder.create(&path)?;
+        #[cfg(not(unix))]
+        fs::DirBuilder::new().create(&path)?;
         if let Err(error) = engram_core::private_fs::create_dir_all(&path) {
             let _ = fs::remove_dir(&path);
             return Err(error.into());
