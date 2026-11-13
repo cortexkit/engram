@@ -797,12 +797,14 @@ async fn scan_step<B: SqlBackend + 'static>(
         })?;
         return Ok(());
     }
-    let mut missing = decide::missing_candidates(&store).map_err(core)?;
-    missing.sort_by_key(|c| c.object.id);
-    if let Some(c) = missing
-        .into_iter()
-        .find(|c| p.missing_after.is_none_or(|id| c.object.id > id))
-    {
+    let mut candidates = store
+        .candidate_page(p.missing_after, CLEANUP_WINDOW + 1)
+        .map_err(core)?;
+    let full_range = candidates.len() > CLEANUP_WINDOW;
+    candidates.truncate(CLEANUP_WINDOW);
+    let range_end = candidates.last().map(|c| c.object.id);
+    let missing = decide::missing_from(&store, candidates).map_err(core)?;
+    if let Some(c) = missing.into_iter().next() {
         let object = bucket
             .head(format!("{prefix}{}", crate::hex(&c.object.id)))
             .await
@@ -830,11 +832,11 @@ async fn scan_step<B: SqlBackend + 'static>(
         })?;
         return Ok(());
     }
-    let mut deletions = store.deletions().map_err(core)?;
-    deletions.sort_by_key(|d| d.batch_id);
-    if let Some(d) = deletions.into_iter().find(|d| {
-        d.state == DeleteState::Deleted && p.verified_after.is_none_or(|id| d.batch_id > id)
-    }) {
+    if full_range {
+        p.missing_after = range_end;
+        return save(rows, &p, now);
+    }
+    if let Some(d) = store.deletion_page(p.verified_after, true).map_err(core)? {
         if let Some(m) = d.members.get(p.verified_members.len()) {
             let object = bucket
                 .head(format!("{prefix}{}", crate::hex(&m.object.id)))
@@ -925,6 +927,7 @@ async fn scan_step<B: SqlBackend + 'static>(
         p.reconciled = true;
         p.last_completed_at = Some(now);
         p.phase = SweepPhase::Delete;
+        p.cursor.clear();
         save(rows, &p, now)
     })
 }
@@ -955,7 +958,15 @@ fn claim<B: SqlBackend>(
 ) -> R<()> {
     let store = SqlStore::new(rows).map_err(core)?;
     let id = next_batch(p)?;
-    let result = decide::claim_deletion(&store, id, now).map_err(core)?;
+    // Listing cursors contain the account prefix and a slash. A bare canonical
+    // id in Delete is a completed candidate range, so older checkpoints cannot
+    // accidentally be interpreted as new range progress.
+    let after = if p.cursor.len() == 32 {
+        Some(crate::decode_hex::<16>(&p.cursor).ok_or_else(|| error("set_corrupt"))?)
+    } else {
+        None
+    };
+    let (result, resume) = decide::claim_deletion_range(&store, id, now, after).map_err(core)?;
     p.anomalies += result.anomalies.len() as u64;
     for anomaly in &result.anomalies {
         worker::console_error!("engram_sweep_claim_anomaly C4 {}", crate::hex(anomaly));
@@ -968,37 +979,44 @@ fn claim<B: SqlBackend>(
     let c7 = account.v3_hooks.borrow().sweep_c7.clone();
     #[cfg(not(feature = "test-hooks"))]
     let _ = account;
-    let candidates = store.candidates().map_err(core)?;
-    let ids: Vec<_> = candidates.iter().map(|c| c.object.id).collect();
-    let contributors = decide::contributors_for(&store, now, &ids).map_err(core)?;
-    #[cfg(feature = "test-hooks")]
-    let contributors = {
-        let mut c = contributors;
-        c.push(decide::Contributor {
-            kind: decide::ContributorKind::C7,
-            ids: c7,
-        });
-        c
-    };
+    let mut after = None;
     let mut reason = "set_corrupt".to_string();
-    // Read the in-flight deletion members once: re-reading them per candidate
-    // costs row reads proportional to candidates times batches.
-    let deleting: std::collections::BTreeSet<Id> = store
-        .deletions()
-        .map_err(core)?
-        .iter()
-        .flat_map(|d| d.members.iter().map(|m| m.object.id))
-        .collect();
-    for c in candidates {
-        if (c.abandoned || c.first_seen.saturating_add(GRACE_MS) <= now)
-            && !deleting.contains(&c.object.id)
-        {
-            if let ClaimCheck::Halt(kind) = decide::deletion_claim_check(&contributors, c.object.id)
+    loop {
+        let mut candidates = store
+            .candidate_page(after, CLEANUP_WINDOW + 1)
+            .map_err(core)?;
+        let full = candidates.len() > CLEANUP_WINDOW;
+        candidates.truncate(CLEANUP_WINDOW);
+        after = candidates.last().map(|c| c.object.id);
+        let ids: Vec<_> = candidates.iter().map(|c| c.object.id).collect();
+        let contributors = decide::contributors_for(&store, now, &ids).map_err(core)?;
+        #[cfg(feature = "test-hooks")]
+        let contributors = {
+            let mut c = contributors;
+            c.push(decide::Contributor {
+                kind: decide::ContributorKind::C7,
+                ids: c7.clone(),
+            });
+            c
+        };
+        // Read projected deletion facts once per range. Looking them up for each
+        // candidate would multiply the retained-history reads.
+        let deleting = store.deletion_facts(&ids).map_err(core)?;
+        for c in candidates {
+            if (c.abandoned || c.first_seen.saturating_add(GRACE_MS) <= now)
+                && !deleting.contains_key(&c.object.id)
             {
-                halted = true;
-                reason = format!("{kind:?}");
-                break;
+                if let ClaimCheck::Halt(kind) =
+                    decide::deletion_claim_check(&contributors, c.object.id)
+                {
+                    halted = true;
+                    reason = format!("{kind:?}");
+                    break;
+                }
             }
+        }
+        if halted || !full {
+            break;
         }
     }
     if halted {
@@ -1012,6 +1030,8 @@ fn claim<B: SqlBackend>(
     store.apply(&result.effects).map_err(core)?;
     if has_batch {
         p.batches += 1;
+    } else if let Some(after) = resume {
+        p.cursor = crate::hex(&after);
     } else {
         p.phase = SweepPhase::Verify;
     }
@@ -1025,11 +1045,7 @@ async fn delete_step<B: SqlBackend + 'static>(
 ) -> R<()> {
     let store = SqlStore::new(rows).map_err(core)?;
     // Finish existing durable deletion claims before opening a new batch.
-    let pending = store
-        .deletions()
-        .map_err(core)?
-        .into_iter()
-        .find(|d| d.state != DeleteState::Deleted);
+    let pending = store.deletion_page(None, false).map_err(core)?;
     let Some(d) = pending else {
         if p.batches >= MAX_BATCHES {
             p.phase = SweepPhase::Verify;
@@ -1135,6 +1151,17 @@ fn finish<B: SqlBackend>(rows: &SqlRows<B>, mut p: Progress, now: u64) -> R<()> 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Fixture {
+    CleanupSeed {
+        count: u32,
+        #[serde(default)]
+        history: bool,
+        #[serde(default)]
+        first_seen: u64,
+    },
+    CleanupStartClaim,
+    CleanupProbe {
+        operation: String,
+    },
     Init,
     Inspect,
     StateReadCost,
@@ -1261,6 +1288,40 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
     let store = SqlStore::new(rows).map_err(|e| worker::Error::RustError(e.code().into()))?;
     let result: R<serde_json::Value>=async {
         match action {
+            Fixture::CleanupSeed { count, history, first_seen } => {
+                store.seed_cleanup(count, history, first_seen).map_err(core)?;
+            }
+            Fixture::CleanupStartClaim => {
+                let mut p = new_progress(rows, rows.request_time(), fence(rows)?)?;
+                p.phase = SweepPhase::Delete;
+                p.reconciled = true;
+                save(rows, &p, rows.request_time())?;
+            }
+            Fixture::CleanupProbe { operation } => {
+                match operation.as_str() {
+                    "apply" => {
+                        store.apply(&[Effect::Candidate(Candidate { object: Object { id: [255;16], wire_len:1, uploaded_at:0 }, first_seen:0, uncharged:true, abandoned:false }), Effect::ScanCandidate(Candidate { object: Object { id: [254;16], wire_len:1, uploaded_at:0 }, first_seen:0, uncharged:true, abandoned:false }), Effect::CompleteCandidates]).map_err(core)?;
+                    }
+                    "claim" => {
+                        let mut p = new_progress(rows, rows.request_time(), fence(rows)?)?;
+                        claim(rows, account, &mut p, rows.request_time())?;
+                    }
+                    "missing" => {
+                        let missing = decide::missing_candidates_page(&store, None, CLEANUP_WINDOW).map_err(core)?;
+                        return Ok(serde_json::json!({"missing":missing.len()}));
+                    }
+                    "history" => {
+                        let objects = [Object { id:[0;16], wire_len:1, uploaded_at:0 }];
+                        let merge = decide::scan_merge(&store, &objects).map_err(core)?;
+                        let d = store.deletion_page(None, true).map_err(core)?.ok_or_else(||error("missing history"))?;
+                        let observed: Vec<_> = d.members.iter().map(|c|(c.object.id,None)).collect();
+                        store.apply(&decide::verify_deletion(&store,d.batch_id,&observed).map_err(core)?).map_err(core)?;
+                        return Ok(serde_json::json!({"retry":merge.retry_delete.len()}));
+                    }
+                    _ => return Err(error("unknown cleanup probe")),
+                }
+                return Ok(serde_json::json!({"ok":true}));
+            }
             Fixture::Init=>{
                 exec(rows,"UPDATE v2_registers SET v3_ready=1,used_bytes=0,stream_bytes=0,wrapper_bytes=0,halted=0 WHERE id=1",&[])?;
                 arm(rows,rows.request_time())?;

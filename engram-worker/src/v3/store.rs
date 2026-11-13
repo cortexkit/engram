@@ -20,6 +20,9 @@ const PAGE: usize = 256;
 pub(crate) const BLOB_CHUNK: usize = 512 * 1024;
 const MEMBERS_PER_CHUNK: usize = 8192;
 
+mod cleanup;
+#[cfg(test)]
+mod cleanup_tests;
 #[cfg(test)]
 mod memory_tests;
 mod stream;
@@ -948,6 +951,23 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
             &[],
         )
     }
+    fn deletion(&self, id: Id) -> Result<Option<Deletion>> {
+        self.one(
+            "SELECT members AS payload FROM v3_deletion_batches WHERE epoch=? AND seq=0",
+            &[blob(id)],
+        )
+    }
+    fn deletion_page(&self, after: Option<Id>, deleted: bool) -> Result<Option<Deletion>> {
+        let (predicate, params) = if let Some(id) = after {
+            (" AND epoch>?", vec![blob(id)])
+        } else {
+            ("", vec![])
+        };
+        self.one(&format!("SELECT members AS payload FROM v3_deletion_batches WHERE state{}{predicate} ORDER BY epoch,seq LIMIT 1", if deleted {"=2"} else {"!=2"}), &params)
+    }
+    fn deletion_facts(&self, ids: &[Id]) -> Result<DeletionFacts> {
+        self.history_projection(ids)
+    }
     fn candidates(&self) -> Result<Vec<Candidate>> {
         let mut values = self.read_chunks::<Candidate>("v3_candidates", Some(0))?;
         values.extend(self.read_chunks::<Candidate>("v3_abandoned", None)?);
@@ -956,6 +976,19 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
     }
     fn scan_candidates(&self) -> Result<Vec<Candidate>> {
         self.read_chunks("v3_candidates", Some(1))
+    }
+    fn candidate_page(&self, after: Option<Id>, limit: usize) -> Result<Vec<Candidate>> {
+        self.candidate_range(false, after, limit.min(CLEANUP_WINDOW + 1))
+    }
+    fn candidates_for(&self, ids: &[Id]) -> Result<Vec<Candidate>> {
+        self.candidate_projection(false, ids)
+    }
+    fn scanned_for(&self, ids: &[Id]) -> Result<BTreeSet<Id>> {
+        Ok(self
+            .candidate_projection(true, ids)?
+            .into_iter()
+            .map(|c| c.object.id)
+            .collect())
     }
     fn mark(&self) -> Result<Option<Mark>> {
         self.one(
@@ -1156,32 +1189,21 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         self.transaction(|| {
             let uploaded_before = if effects.iter().any(|e|matches!(e,Effect::Registers(_))) { Some(self.registers()?.uploaded_bytes) } else { None };
             super::retention::generation_effect_floors(self.rows,effects)?;
-            let mut candidates:Option<BTreeMap<Id,Candidate>>=None;
-            let mut scan:Option<BTreeMap<Id,Candidate>>=None;
             let mut uncharged:Option<BTreeMap<Id,u64>>=None;
             for effect in effects {
                 match effect {
-                    Effect::Candidate(c)=>{if candidates.is_none(){candidates=Some(self.candidates()?.into_iter().map(|c|(c.object.id,c)).collect());}candidates.as_mut().unwrap().insert(c.object.id,c.clone());}
-                    Effect::RemoveCandidate(id)=>{if candidates.is_none(){candidates=Some(self.candidates()?.into_iter().map(|c|(c.object.id,c)).collect());}candidates.as_mut().unwrap().remove(id);}
-                    Effect::ScanCandidate(c)=>{if scan.is_none(){scan=Some(self.scan_candidates()?.into_iter().map(|c|(c.object.id,c)).collect());}scan.as_mut().unwrap().insert(c.object.id,c.clone());}
-                    Effect::CompleteCandidates=>{
-                        if candidates.is_none(){candidates=Some(self.candidates()?.into_iter().map(|c|(c.object.id,c)).collect());}
-                        if scan.is_none(){scan=Some(self.scan_candidates()?.into_iter().map(|c|(c.object.id,c)).collect());}
-                        let candidates=candidates.as_mut().unwrap();candidates.retain(|_,c|c.abandoned);candidates.append(scan.as_mut().unwrap());
-                    }
+                    Effect::Candidate(_)|Effect::RemoveCandidate(_)|Effect::ScanCandidate(_)|Effect::CompleteCandidates=>{}
                     Effect::Uncharged(id,_)|Effect::RemoveUncharged(id)=>{
                         if uncharged.is_none(){uncharged=Some(self.read_chunks::<(Id,u64)>("v3_uncharged",None)?.into_iter().collect());}
                         let set=uncharged.as_mut().unwrap();if let Effect::Uncharged(_,at)=effect{set.insert(*id,*at);}else{set.remove(id);}
                     }
                     Effect::Mark(mark)=>{
-                        scan=Some(BTreeMap::new());
                         self.drop_previous("v3_sweep", "id=1", &[])?;
                         let mut epoch=[0;16];epoch[..8].copy_from_slice(&mark.seq.to_be_bytes());
                         let payload=self.encode_record(owner(4,epoch),mark,true)?;
                         self.exec("INSERT INTO v3_sweep(id,mark_time,mark_seq,payload) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET mark_time=excluded.mark_time,mark_seq=excluded.mark_seq,payload=excluded.payload",&[number(mark.at)?,number(mark.seq)?,blob(payload)])?;
                     }
                     Effect::MarkReset => {
-                        scan=Some(BTreeMap::new());
                         self.drop_previous("v3_sweep", "id=1", &[])?;
                     }
                     Effect::MarkChunk {seq,chunk,bytes} => {
@@ -1198,12 +1220,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                     _=>self.apply_row(effect)?,
                 }
             }
-            if let Some(values)=candidates {
-                let (abandoned,ordinary):(Vec<_>,Vec<_>)=values.into_values().partition(|c|c.abandoned);
-                self.write_chunks("v3_candidates",Some(0),&ordinary)?;
-                self.write_chunks("v3_abandoned",None,&abandoned)?;
-            }
-            if let Some(values)=scan{self.write_chunks("v3_candidates",Some(1),&values.into_values().collect::<Vec<_>>())?;}
+            self.apply_candidates(effects)?;
             if let Some(values)=uncharged{self.write_chunks("v3_uncharged",None,&values.into_iter().collect::<Vec<_>>())?;}
             if let Some(before) = uploaded_before {
                 crate::rows_sql::usage_rows::product::v3_changed(self.rows, before).map_err(storage_error)?;
