@@ -140,6 +140,30 @@ impl DeviceLease {
         self.expires.is_some_and(|at| Instant::now() < at)
     }
 
+    /// Whether the cloud row still names this device as holder at this
+    /// process's current device term, unreleased and not handed off. Device
+    /// terms are per-device counters, so a term is only compared once the
+    /// holder is known to be this device; a matching term also means this
+    /// process instance, because the Worker only issues a new instance a new
+    /// term.
+    fn holds_unreleased(&self, container: &Container) -> bool {
+        self.key
+            .as_ref()
+            .is_some_and(|(_, _, device, _)| container.holder_device.0 == *device)
+            && container.holder_term == self.term
+            && !container.released
+            && container.handoff_to.is_none()
+    }
+
+    /// Whether this process can release `session` as bound at `term`: either
+    /// it still has the local binding, or the device lease is live at that
+    /// same term, so `release` can fence the request with the generation it
+    /// reads from the cloud.
+    pub(crate) fn can_release(&self, session: [u8; 16], term: u64) -> bool {
+        self.bindings.get(&session).is_some_and(|b| b.term == term)
+            || (self.live() && self.term == term)
+    }
+
     fn publish(&self) {
         if let Some(key) = &self.key {
             ADMISSION
@@ -298,6 +322,20 @@ impl DeviceLease {
             .map(|c| c.head.clone())
             .unwrap_or_else(empty_head);
         let generation = container.as_ref().map_or(0, |c| c.bind_gen);
+        // The local binding can be dropped while the cloud row stays bound to
+        // this device at this same term: the client lease view lapsed before
+        // the server's and reacquiring returned the same term, or the writer
+        // invalidated the binding after a refusal. The Worker treats a bind
+        // at the current term as new only when it names the generation from
+        // before that bind, and otherwise reports taken_over. Name that
+        // earlier generation so the Worker answers with the existing binding,
+        // exactly as it does for a resent bind whose reply was lost. Every
+        // fence still applies: the Worker accepts this only for the same
+        // device, term, instance and head, with the row unreleased.
+        let replay_gen = container
+            .as_ref()
+            .filter(|c| !force && self.holds_unreleased(c))
+            .and_then(|c| c.bind_gen.checked_sub(1));
         // Taking requires an existing row. Even an operator-confirmed first
         // acquisition creates the container with the sole creation operation.
         let request = if force && container.is_some() {
@@ -315,7 +353,7 @@ impl DeviceLease {
                 term: self.term,
                 instance_id: Hex(instance_id()),
                 expected_head: head.clone(),
-                expected_bind_gen: generation,
+                expected_bind_gen: replay_gen.unwrap_or(generation),
             }
         };
         let started = Instant::now();
@@ -370,19 +408,34 @@ impl DeviceLease {
         term: u64,
         generation: Option<u64>,
     ) -> Result<(), CloudError> {
-        let binding = self
-            .bindings
-            .get(&session)
-            .cloned()
-            .ok_or_else(|| invalid("container has no current bind"))?;
-        if binding.term != term || generation != Some(binding.generation) {
+        let local = self.bindings.get(&session).cloned();
+        if local
+            .as_ref()
+            .is_some_and(|b| b.term != term || generation != Some(b.generation))
+        {
             return Err(invalid("release names an older bind"));
         }
         let (_, container) = read(target, account, session)?;
-        let seq = container
-            .ok_or_else(|| invalid("container absent"))?
-            .head
-            .seq;
+        let container = container.ok_or_else(|| invalid("container absent"))?;
+        let seq = container.head.seq;
+        let bind_gen = match local {
+            Some(binding) => binding.generation,
+            // A failed or interrupted release has already evicted the local
+            // binding below, and an invalidated binding is gone too, while
+            // the cloud row can still be bound to this device at this term.
+            // Release it with the generation read from the cloud, so a retry
+            // does not fail locally. A caller that knows the generation it
+            // bound must still match it, and the Worker fences the request by
+            // device, term, instance, sequence and generation.
+            None if self.live()
+                && term == self.term
+                && self.holds_unreleased(&container)
+                && generation.is_none_or(|g| g == container.bind_gen) =>
+            {
+                container.bind_gen
+            }
+            None => return Err(invalid("container has no current bind")),
+        };
         // Evict before sending: a lost release reply cannot leave admission open.
         self.bindings.remove(&session);
         self.receipts.clear();
@@ -396,7 +449,7 @@ impl DeviceLease {
                 term,
                 instance_id: Hex(instance_id()),
                 expected_seq: seq,
-                expected_bind_gen: binding.generation,
+                expected_bind_gen: bind_gen,
             },
         )?;
         Ok(())
@@ -444,6 +497,12 @@ pub(crate) fn read(
     }
 }
 
+/// The container's lease view as JSON. `term` and `holder` name the device
+/// and device term of the last bind, and are kept after a release, which only
+/// sets `released`. Device terms are per-device counters, so `term` can only
+/// be compared with a term of the device named by `holder`. `unexpired` is
+/// true when the row is unreleased and the holder device has any live device
+/// lease, which may be a later term or process instance than the bind.
 pub(crate) fn status(
     target: &CloudTarget,
     account: [u8; 16],
@@ -452,11 +511,11 @@ pub(crate) fn status(
     let (now, container) = read(target, account, session)?;
     let Some(c) = container else {
         return Ok(
-            serde_json::json!({"term":0,"holder":null,"unexpired":false,"expiryDoMs":0,"nowDoMs":now,"tokenSeq":0,"currentBlobB3":null,"headerInterval":[],"cumulativeArchiveIndex":[]}),
+            serde_json::json!({"term":0,"holder":null,"released":false,"unexpired":false,"expiryDoMs":0,"nowDoMs":now,"tokenSeq":0,"currentBlobB3":null,"headerInterval":[],"cumulativeArchiveIndex":[]}),
         );
     };
     Ok(
-        serde_json::json!({"term":c.holder_term,"holder":c.holder_device,"unexpired":!c.released && c.holder_lease_unexpired,"expiryDoMs":c.holder_lease_expires_at,"nowDoMs":now,"tokenSeq":c.head.seq,"currentBlobB3":c.head.token_digest,"currentObjectId":c.head.token_object_id,"currentHeaderHash":c.head.header_hash,"headerInterval":c.header_interval,"cumulativeArchiveIndex":c.cumulative_archive_index,"lastCasWasFold":c.last_cas_was_fold,"plane":c.plane,"handoffTo":c.handoff_to,"cutId":c.cut_id,"parked":c.parked,"forked":c.forked}),
+        serde_json::json!({"term":c.holder_term,"holder":c.holder_device,"released":c.released,"unexpired":!c.released && c.holder_lease_unexpired,"expiryDoMs":c.holder_lease_expires_at,"nowDoMs":now,"tokenSeq":c.head.seq,"currentBlobB3":c.head.token_digest,"currentObjectId":c.head.token_object_id,"currentHeaderHash":c.head.header_hash,"headerInterval":c.header_interval,"cumulativeArchiveIndex":c.cumulative_archive_index,"lastCasWasFold":c.last_cas_was_fold,"plane":c.plane,"handoffTo":c.handoff_to,"cutId":c.cut_id,"parked":c.parked,"forked":c.forked}),
     )
 }
 

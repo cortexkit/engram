@@ -1855,6 +1855,7 @@ mod tests {
                 term: 1,
                 acquire_id: None,
                 holder: self.0,
+                released: false,
                 unexpired: true,
                 expiry_do_ms: u64::MAX,
                 now_do_ms: 0,

@@ -10339,7 +10339,7 @@ impl EngramState {
         let cache = session_door::read_cache(self, ks, session_ref)?;
         let mut expected_head = None;
         let verified =
-            match read_current_session_token_cached(target, ks, session_ref, Some(&cache)) {
+            match read_current_session_token_classified(target, ks, session_ref, Some(&cache)) {
                 // An empty session has no existing cloud token or records to verify.
                 Ok(None) => true,
                 Ok(Some((blob, token))) => {
@@ -10419,9 +10419,14 @@ impl EngramState {
                         false
                     }
                 }
-                // An unreadable/undecryptable head is a verification FAILURE
-                // (fail closed), not a transport hiccup to retry through.
-                Err(_) => false,
+                // A head that is missing, malformed or fails authentication is
+                // a verification FAILURE (fail closed). A failed cloud read is
+                // not evidence about the head: the lease stays in
+                // TakeoverVerify and the next attempt verifies again.
+                Err(TokenReadError::Unavailable(reason)) => {
+                    return Err(("cloud_unreachable".into(), reason));
+                }
+                Err(TokenReadError::Untrusted(_)) => false,
             };
         if !verified {
             let _lease = session_door::VERIFY_LEASE_LANE
@@ -10880,7 +10885,21 @@ impl EngramState {
                 let held = status["term"].as_u64() == Some(term)
                     && status["holder"].as_str().and_then(hex_to_16) == Some(ks.device_pseudonym)
                     && status["unexpired"] == true;
-                Ok((held && covered, status["lastCasWasFold"] == true))
+                // `term` is this device's own term, so comparing it with the
+                // row's holder term is meaningful once the holder is this
+                // device. The row can still be bound at a term from an
+                // earlier daemon process, which this process cannot release;
+                // persisting Handoff for it would only fail the release.
+                let releasable = target
+                    .session_runtime(ks.account_id)
+                    .map_err(|e| format!("{e:?}"))?
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .can_release(session_ref, term);
+                Ok((
+                    held && covered && releasable,
+                    status["lastCasWasFold"] == true,
+                ))
             })();
             match preflight {
                 Ok((true, true)) => {}
@@ -14749,50 +14768,88 @@ fn read_current_session_token_cached(
     )>,
     String,
 > {
+    read_current_session_token_classified(target, ks, session_ref, cache)
+        .map_err(TokenReadError::into_message)
+}
+
+/// Why the current session token could not be read and verified.
+#[derive(Debug)]
+enum TokenReadError {
+    /// A cloud request or the local read cache failed, or the token's key
+    /// epoch has not reached this keystore yet. A later attempt can succeed.
+    Unavailable(String),
+    /// The cloud names a head that is missing, malformed, or fails
+    /// authentication against this account and roster.
+    Untrusted(String),
+}
+
+impl TokenReadError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Unavailable(message) | Self::Untrusted(message) => message,
+        }
+    }
+}
+
+fn read_current_session_token_classified(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+    cache: Option<&session::read_cache::ReadCache>,
+) -> Result<
+    Option<(
+        engram_core::cloud::token::TokenBlob,
+        engram_core::cloud::token::SignedToken,
+    )>,
+    TokenReadError,
+> {
+    use TokenReadError::{Unavailable, Untrusted};
     let writer_cache = session::read_cache::writer_cache();
     let cache = cache.or(writer_cache.as_ref());
     let (blob, was_cached) = if let Some(cache) = cache {
         let value = target
             .session_status(ks.account_id, session_ref)
-            .map_err(|error| format!("session token read failed: {error:?}"))?;
+            .map_err(|error| Unavailable(format!("session token read failed: {error:?}")))?;
         let Some(object_id) = value["currentObjectId"].as_str().and_then(hex_to_16) else {
             return Ok(None);
         };
-        let cached = cache.get(object_id)?;
+        let cached = cache.get(object_id).map_err(Unavailable)?;
         let was_cached = cached.is_some();
         let wire =
             match cached.or_else(|| target.uploaded_session_metadata(ks.account_id, object_id)) {
                 Some(wire) => wire,
                 None => target
                     .get_object(&object_id)
-                    .map_err(|error| format!("session token read failed: {error:?}"))?
-                    .ok_or("session token head object is absent")?,
+                    .map_err(|error| Unavailable(format!("session token read failed: {error:?}")))?
+                    .ok_or_else(|| Untrusted("session token head object is absent".into()))?,
             };
         (
             engram_core::cloud::token::TokenBlob::from_wire(object_id, wire)
-                .map_err(|error| format!("current token is malformed: {error:?}"))?,
+                .map_err(|error| Untrusted(format!("current token is malformed: {error:?}")))?,
             was_cached,
         )
     } else {
         let value = target
             .session_token(ks.account_id, session_ref)
-            .map_err(|error| format!("session token read failed: {error:?}"))?;
+            .map_err(|error| Unavailable(format!("session token read failed: {error:?}")))?;
         let Some(encoded) = value["current"].as_str() else {
             return Ok(None);
         };
-        let bytes =
-            cloud::hex_decode_public(encoded).ok_or("current token blob is not valid hex")?;
+        let bytes = cloud::hex_decode_public(encoded)
+            .ok_or_else(|| Untrusted("current token blob is not valid hex".into()))?;
         (
             engram_core::cloud::token::TokenBlob::decode(&bytes)
-                .map_err(|error| format!("current token is malformed: {error:?}"))?,
+                .map_err(|error| Untrusted(format!("current token is malformed: {error:?}")))?,
             false,
         )
     };
     let header = engram_core::envelope::parse_header(&blob.wire)
-        .map_err(|_| "current token envelope header is malformed".to_string())?;
+        .map_err(|_| Untrusted("current token envelope header is malformed".into()))?;
+    // A key rotated on another device reaches this keystore by sync, so a
+    // missing epoch is not evidence against the token.
     let bmk = ks
         .bmk_for_epoch(header.key_epoch)
-        .ok_or_else(|| "current token key epoch is unavailable".to_string())?;
+        .ok_or_else(|| Unavailable("current token key epoch is unavailable".into()))?;
     let context = engram_core::envelope::ObjectContext {
         account_id: ks.account_id,
         keyset_id: ks.keyset_id,
@@ -14801,41 +14858,52 @@ fn read_current_session_token_cached(
         key_epoch: header.key_epoch,
         encoding: header.encoding,
     };
-    let token = blob
-        .open(&bmk, &context)
-        .map_err(|error| format!("current token authenticated open failed: {error:?}"))?;
+    let token = blob.open(&bmk, &context).map_err(|error| {
+        Untrusted(format!(
+            "current token authenticated open failed: {error:?}"
+        ))
+    })?;
     if token.body.session_ref != session_ref
         || token.body.account_id != ks.account_id
         || header.object_type != engram_core::envelope::ObjectType::Token
     {
-        return Err(
+        return Err(Untrusted(
             "current token names a different session or account, or has the wrong envelope type"
                 .into(),
-        );
+        ));
     }
     if !ks.roster_devices.iter().any(|(key, holder)| {
         *holder == token.body.holder
             && ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| token.verify(&key))
     }) {
-        return Err("current token holder signature is invalid".into());
+        return Err(Untrusted(
+            "current token holder signature is invalid".into(),
+        ));
     }
     {
         let status = target
             .session_status(ks.account_id, session_ref)
-            .map_err(|e| format!("{e:?}"))?;
+            .map_err(|e| Unavailable(format!("{e:?}")))?;
+        // Reading the ancestry fetches archive objects as well as checking
+        // signatures, and its errors do not say which failed. Takeover
+        // verification already retries this same check on failure, so it is
+        // retryable here too; the token bytes are still checked against the
+        // signed head below.
         let headers =
-            verified_session_headers_cached(target, ks, session_ref, &status, None, cache)?;
-        let head = headers.first().ok_or("signed token header missing")?;
-        verify_v3_token_bytes(&blob, &token, head)?;
+            verified_session_headers_cached(target, ks, session_ref, &status, None, cache)
+                .map_err(Unavailable)?;
+        let head = headers
+            .first()
+            .ok_or_else(|| Untrusted("signed token header missing".into()))?;
+        verify_v3_token_bytes(&blob, &token, head).map_err(Untrusted)?;
     }
     if !was_cached {
         if let Some(cache) = cache {
-            cache.put(blob.object_id, &blob.wire)?;
+            cache.put(blob.object_id, &blob.wire).map_err(Unavailable)?;
         }
     }
     Ok(Some((blob, token)))
 }
-
 fn verified_planned_token_hash(
     ks: &keystore::Keystore,
     blob: &engram_core::cloud::token::TokenBlob,
@@ -37382,6 +37450,7 @@ mod tests {
                     term: 1,
                     acquire_id: None,
                     holder: [8; 16],
+                    released: false,
                     unexpired: false,
                     expiry_do_ms: 0,
                     now_do_ms: 1,
@@ -40419,6 +40488,318 @@ mod tests {
             "a later quiet window must permit another attempt"
         );
         drop(_lane);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Every way a container release can fail to complete must end in a state
+    /// the stream leaves by itself: a send the Worker never applied, a release
+    /// that landed but whose reply was lost, and a release interrupted after
+    /// Handoff was persisted, with the local binding already gone.
+    #[test]
+    fn session_idle_release_recovers_failed_lost_and_interrupted_releases_real_worker() {
+        use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"idle-lease-00004";
+        let Some((worker, path, state, target, params)) = session_fix_worker(marker) else {
+            return;
+        };
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        let observed = cloud::CloudTarget::new(
+            proxy.url(),
+            params["accountJwt"].as_str().unwrap().into(),
+            None,
+        );
+        let lane = state.session_lane_for(marker);
+        let released = |seq: u64| {
+            let container = session::device_lease::read(&target, ks.account_id, marker)
+                .unwrap()
+                .1
+                .unwrap();
+            container.released && container.head.seq >= seq
+        };
+        let lease = || store.get_lease_state(marker).unwrap().unwrap();
+        let release_ops = |requests: Vec<engram_worker_harness::proxy::ProxiedRequest>| {
+            requests
+                .iter()
+                .filter(|r| {
+                    r.json_body
+                        .as_ref()
+                        .is_some_and(|b| b["operation"] == "v3.container_release")
+                })
+                .count()
+        };
+        let mut end = 0;
+        let mut ready = |bytes: &[u8]| {
+            session_fix_acquire(&state, &target, marker);
+            session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+            door_admit(&state, marker, end, bytes).unwrap();
+            end += bytes.len() as u64;
+            session_idle_settle(&state, &target, marker);
+            session_idle_age(&state, marker);
+            observed.ensure_worker_token(&ks).unwrap();
+            session::device_lease::alias_fixture(&observed, ks.account_id, ks.device_pseudonym);
+            proxy.take_requests();
+            assert_eq!(lease().state, engram_store::LeaseState::Active);
+        };
+
+        // A release the Worker refuses to apply. Readback shows the row still
+        // bound here with a live lease, so the stream keeps its lease instead
+        // of waiting in Handoff, and the next idle pass releases it although
+        // the failed attempt already dropped the local binding.
+        ready(b"aa");
+        proxy.set_fault(Some(Box::new(|request| {
+            request
+                .json_body
+                .as_ref()
+                .is_some_and(|b| b["operation"] == "v3.container_release")
+                .then_some(ProxyFault::InternalError)
+        })));
+        {
+            let _lane = lane.lock().unwrap();
+            assert!(state.release_idle_session(&observed, &ks, marker).is_err());
+        }
+        assert_eq!(
+            lease().state,
+            engram_store::LeaseState::Active,
+            "a release readback proves did not land must not strand Handoff"
+        );
+        assert!(!released(0));
+        proxy.set_fault(None);
+        session_idle_age(&state, marker);
+        {
+            let _lane = lane.lock().unwrap();
+            assert_eq!(
+                state.release_idle_session(&observed, &ks, marker).unwrap(),
+                IdleSessionRelease::Released
+            );
+        }
+        assert_eq!(lease().state, engram_store::LeaseState::Inactive);
+        assert!(released(0));
+
+        // A release that lands but whose reply is lost. The Worker keeps the
+        // holder and term on a released row, so only its released flag tells
+        // this apart from a release that never arrived.
+        ready(b"bb");
+        let mut dropped = false;
+        proxy.set_fault(Some(Box::new(move |request| {
+            let release = request
+                .json_body
+                .as_ref()
+                .is_some_and(|b| b["operation"] == "v3.container_release");
+            (release && !std::mem::replace(&mut dropped, true)).then_some(ProxyFault::DropResponse)
+        })));
+        {
+            let _lane = lane.lock().unwrap();
+            assert_eq!(
+                state.release_idle_session(&observed, &ks, marker).unwrap(),
+                IdleSessionRelease::Released,
+                "readback must recognise the landed release"
+            );
+        }
+        proxy.set_fault(None);
+        assert!(release_ops(proxy.take_requests()) >= 1);
+        assert_eq!(lease().state, engram_store::LeaseState::Inactive);
+        assert!(released(0));
+
+        // A release interrupted after Handoff was persisted and the local
+        // binding dropped, before anything was sent. The resumed release reads
+        // the row, sees it still bound here, and sends the release itself.
+        ready(b"cc");
+        let term = lease().classification_term.unwrap();
+        {
+            let _journal = FOLD_RECOVERY_LANE.lock().unwrap();
+            let mut journal = read_fold_journal(store, marker).unwrap();
+            journal.idle_release_term = Some(term);
+            write_fold_journal(store, marker, &journal).unwrap();
+        }
+        let mut row = lease();
+        row.state = engram_store::LeaseState::Handoff;
+        store.put_lease_state(&row).unwrap();
+        observed
+            .session_runtime(ks.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .invalidate(marker);
+        {
+            let _lane = lane.lock().unwrap();
+            assert_eq!(
+                state.release_idle_session(&observed, &ks, marker).unwrap(),
+                IdleSessionRelease::Released,
+                "a resumed release must not need the binding it already evicted"
+            );
+        }
+        assert_eq!(release_ops(proxy.take_requests()), 1);
+        assert_eq!(lease().state, engram_store::LeaseState::Inactive);
+        assert!(released(0));
+        assert_eq!(
+            state.session_read(&params).unwrap()["records"],
+            json!([
+                {"stream":"reserved:mc","offset":0,"walBytes":hex_bytes(b"aa")},
+                {"stream":"reserved:mc","offset":2,"walBytes":hex_bytes(b"bb")},
+                {"stream":"reserved:mc","offset":4,"walBytes":hex_bytes(b"cc")},
+            ])
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Losing only the local binding while the Worker keeps this device's
+    /// term must not make the stream's own container look held elsewhere.
+    #[test]
+    fn session_same_term_rebind_after_lost_local_binding_real_worker() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"same-term-rebind";
+        let Some((worker, path, state, target, params)) = session_fix_worker(marker) else {
+            return;
+        };
+        let ks = state.enrollment().unwrap();
+        session_fix_acquire(&state, &target, marker);
+        session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+        door_admit(&state, marker, 0, b"aa").unwrap();
+        let runtime = target.session_runtime(ks.account_id).unwrap();
+        let (term, generation) = {
+            let lease = runtime.lock().unwrap();
+            (
+                lease.writer().unwrap().0,
+                lease.bind_generation(marker).unwrap(),
+            )
+        };
+        runtime.lock().unwrap().invalidate(marker);
+        let config_path = config::default_path().unwrap();
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config_path,
+            json!({"workerUrl":worker.base_url()}).to_string(),
+        )
+        .unwrap();
+        let refused = door_admit(&state, marker, 2, b"bb").unwrap_err();
+        assert_eq!(
+            refused["error"], "lease_acquiring",
+            "rebinding this device's own container must not report it held elsewhere: {refused}"
+        );
+        state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+        assert_eq!(
+            door_admit(&state, marker, 2, b"bb").unwrap()["durableOffset"],
+            4
+        );
+        {
+            let lease = runtime.lock().unwrap();
+            assert_eq!(lease.writer().unwrap().0, term);
+            assert_eq!(
+                lease.bind_generation(marker),
+                Some(generation),
+                "the existing binding is recognised, not replaced"
+            );
+        }
+        session_idle_settle(&state, &target, marker);
+        assert_eq!(
+            state.session_read(&params).unwrap()["records"],
+            json!([
+                {"stream":"reserved:mc","offset":0,"walBytes":hex_bytes(b"aa")},
+                {"stream":"reserved:mc","offset":2,"walBytes":hex_bytes(b"bb")},
+            ])
+        );
+        std::fs::remove_file(config_path).unwrap();
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// A cloud read that fails while takeover verification reads the head is
+    /// not evidence against the head: the lease stays in TakeoverVerify and a
+    /// later attempt verifies, with no operator repair.
+    #[test]
+    fn takeover_verification_retries_a_transient_head_read_failure_real_worker() {
+        use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"verify-transient";
+        let Some((worker, path, state, target, params)) = session_fix_worker(marker) else {
+            return;
+        };
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        session_fix_acquire(&state, &target, marker);
+        session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+        door_admit(&state, marker, 0, b"aa").unwrap();
+        session_idle_settle(&state, &target, marker);
+        session_idle_age(&state, marker);
+        {
+            let lane = state.session_lane_for(marker);
+            let _lane = lane.lock().unwrap();
+            assert_eq!(
+                state.release_idle_session(&target, &ks, marker).unwrap(),
+                IdleSessionRelease::Released
+            );
+        }
+        let mut driver = session::lease_driver::LeaseDriver::load(
+            store,
+            marker,
+            session::lease_driver::CloudLeaseTransport {
+                target: target.clone(),
+                account_id: ks.account_id,
+                session_ref: marker,
+                holder: ks.device_pseudonym,
+            },
+        )
+        .unwrap();
+        driver.acquire(false).unwrap();
+        assert_eq!(
+            store.get_lease_state(marker).unwrap().unwrap().state,
+            engram_store::LeaseState::TakeoverVerify
+        );
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        let observed = cloud::CloudTarget::new(
+            proxy.url(),
+            params["accountJwt"].as_str().unwrap().into(),
+            None,
+        );
+        observed.ensure_worker_token(&ks).unwrap();
+        session::device_lease::alias_fixture(&observed, ks.account_id, ks.device_pseudonym);
+        // The liveness check reads the container under the verify lease lane;
+        // the head read that follows does not. Fail only that first head read.
+        let mut armed = true;
+        proxy.set_fault(Some(Box::new(move |request| {
+            let read = request
+                .json_body
+                .as_ref()
+                .is_some_and(|b| b["operation"] == "v3.container_read");
+            (read
+                && session_door::VERIFY_LEASE_LANE.try_lock().is_ok()
+                && std::mem::take(&mut armed))
+            .then_some(ProxyFault::InternalError)
+        })));
+        assert!(state
+            .complete_takeover_verify(&observed, &ks, marker)
+            .is_err());
+        assert!(
+            proxy.take_requests().iter().any(|r| r.fault.is_some()),
+            "the head read must actually fail"
+        );
+        assert_eq!(
+            store.get_lease_state(marker).unwrap().unwrap().state,
+            engram_store::LeaseState::TakeoverVerify,
+            "a failed cloud read must not park the lease"
+        );
+        proxy.set_fault(None);
+        state
+            .complete_takeover_verify(&observed, &ks, marker)
+            .unwrap();
+        assert_eq!(
+            store.get_lease_state(marker).unwrap().unwrap().state,
+            engram_store::LeaseState::Active
+        );
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
