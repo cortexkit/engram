@@ -208,7 +208,7 @@ const CUT_COORDINATION_TABLES: [&str; 5] = [
 /// sync and device streams have no tables in this store. The generation
 /// allocator row is kept but reset; see `wipe_backup_plane_rows`. The
 /// pending-wipe marker is removed by the transaction that performs the wipe.
-const BACKUP_WIPE_KEPT_TABLES: [&str; 13] = [
+const BACKUP_WIPE_KEPT_TABLES: [&str; 14] = [
     "backup_plane_wipe_pending",
     "capture_attempt_latch",
     "cloud_state",
@@ -219,6 +219,7 @@ const BACKUP_WIPE_KEPT_TABLES: [&str; 13] = [
     "pending_purge",
     "pending_recovery_confirm",
     "restore_journal",
+    "restore_run_details",
     "restore_unit_runs",
     "rotation_wal",
     "scheduled_verify_runs",
@@ -1385,6 +1386,16 @@ const MIGRATIONS: &[Migration] = &[
             id INTEGER PRIMARY KEY CHECK(id = 1)
         ) STRICT;
         INSERT INTO backup_plane_wipe_pending(id) VALUES(1);
+        "#,
+    },
+    Migration {
+        version: 59,
+        statements: r#"
+        CREATE TABLE restore_run_details (
+            restore_id BLOB PRIMARY KEY CHECK(length(restore_id) = 16),
+            detail_blob BLOB NOT NULL,
+            plan_recorded INTEGER NOT NULL DEFAULT 0 CHECK(plan_recorded IN (0,1))
+        ) STRICT;
         "#,
     },
 ];
@@ -4209,6 +4220,73 @@ impl EngramStore {
 
     // ---- restore journal (§9) -------------------------------------------
 
+    /// Record small progress rows, creating shared recovery metadata in the
+    /// same transaction as the first state. Old runs retain their per-row
+    /// format so recovery never mixes two sources of recovery authority.
+    /// The encoder runs only when metadata actually needs to be written.
+    pub fn record_restore_progress(
+        &self,
+        restore_id: [u8; 16],
+        entry_id: &str,
+        state: &str,
+        encode_detail: impl FnOnce() -> Result<Vec<u8>, serde_json::Error>,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let shared: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM restore_run_details WHERE restore_id=?1)",
+                params![restore_id], |row| row.get(0),
+            )?;
+            let mut legacy_detail = None;
+            if !shared {
+                let legacy: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM restore_journal WHERE restore_id=?1)",
+                    params![restore_id], |row| row.get(0),
+                )?;
+                let detail = encode_detail().map_err(|error| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                })?;
+                if legacy {
+                    legacy_detail = Some(detail);
+                } else {
+                    conn.execute(
+                        "INSERT INTO restore_run_details(restore_id,detail_blob) VALUES(?1,?2)",
+                        params![restore_id, detail],
+                    )?;
+                }
+            }
+            conn.execute(
+                "INSERT INTO restore_journal(restore_id,entry_id,state,detail_blob,updated_at)
+                 VALUES(?1,?2,?3,?4,unixepoch())
+                 ON CONFLICT(restore_id,entry_id) DO UPDATE SET
+                   state=excluded.state, detail_blob=excluded.detail_blob, updated_at=excluded.updated_at",
+                params![restore_id,entry_id,state,legacy_detail],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Bind the finalized consented plan once, after preparation and before
+    /// any Installing intent. Preparation's metadata has no consented plan yet.
+    pub fn finalize_restore_plan(
+        &self,
+        restore_id: [u8; 16],
+        detail: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "UPDATE restore_run_details SET detail_blob=?2,plan_recorded=1
+                 WHERE restore_id=?1 AND plan_recorded=0
+                 AND EXISTS(SELECT 1 FROM restore_journal WHERE restore_id=?1)
+                 AND NOT EXISTS(SELECT 1 FROM restore_journal WHERE restore_id=?1 AND state!='prepared')",
+                params![restore_id,detail],
+            )?;
+            if changed != 1 {
+                return Err(store_conflict("restore plan already finalized or installation started"));
+            }
+            Ok(())
+        })
+    }
+
     /// Record an entry's restore state. States only advance through the
     /// §9 machine; the caller owns ordering, the table owns durability.
     pub fn put_restore_state(&self, row: &RestoreRow) -> Result<(), EngramStoreError> {
@@ -4230,9 +4308,32 @@ impl EngramStore {
     /// All rows of a restore run — crash recovery reads this to decide
     /// what rolls back (INSTALLED-not-COMMITTED per §9).
     pub fn restore_rows(&self, restore_id: [u8; 16]) -> Result<Vec<RestoreRow>, EngramStoreError> {
+        let (mut rows, detail) = self.restore_rows_shared(restore_id)?;
+        if let Some(detail) = detail {
+            for row in &mut rows {
+                row.detail_blob = Some(detail.clone());
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Read progress and its shared metadata in one snapshot without expanding
+    /// the run plan into every entry. Legacy runs return their original blobs.
+    pub fn restore_rows_shared(
+        &self,
+        restore_id: [u8; 16],
+    ) -> Result<(Vec<RestoreRow>, Option<Vec<u8>>), EngramStoreError> {
         self.inner
             .with_conn(|conn| {
-                let mut stmt = conn.prepare(
+                let tx = conn.unchecked_transaction()?;
+                let detail = tx
+                    .query_row(
+                        "SELECT detail_blob FROM restore_run_details WHERE restore_id=?1",
+                        params![restore_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let mut stmt = tx.prepare(
                     "SELECT entry_id, state, detail_blob FROM restore_journal
                  WHERE restore_id = ?1 ORDER BY entry_id",
                 )?;
@@ -4246,7 +4347,9 @@ impl EngramStore {
                         })
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
+                drop(stmt);
+                tx.commit()?;
+                Ok((rows, detail))
             })
             .map_err(Into::into)
     }
@@ -4316,6 +4419,10 @@ impl EngramStore {
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "DELETE FROM restore_journal WHERE restore_id = ?1",
+                params![restore_id],
+            )?;
+            conn.execute(
+                "DELETE FROM restore_run_details WHERE restore_id = ?1",
                 params![restore_id],
             )?;
             Ok(())
@@ -10035,7 +10142,7 @@ mod tests {
     /// enrollment and key-rotation intents, the restore journal, verify state
     /// and account markers are kept; everything else in the store is backup
     /// or session state and is emptied.
-    const KEPT_BY_BACKUP_WIPE: [&str; 12] = [
+    const KEPT_BY_BACKUP_WIPE: [&str; 13] = [
         "capture_attempt_latch",
         "cloud_state",
         "enrollment_challenges",
@@ -10045,6 +10152,7 @@ mod tests {
         "pending_purge",
         "pending_recovery_confirm",
         "restore_journal",
+        "restore_run_details",
         "restore_unit_runs",
         "rotation_wal",
         "scheduled_verify_runs",
@@ -11048,6 +11156,114 @@ mod tests {
             detail_blob: None,
         });
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn restore_run_metadata_and_first_progress_are_atomic() {
+        let (_dir, s) = store();
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_progress BEFORE INSERT ON restore_journal
+             BEGIN SELECT RAISE(ABORT,'injected progress failure'); END;",
+                )
+            })
+            .unwrap();
+        assert!(s
+            .record_restore_progress([4; 16], "a", "prepared", || Ok(b"paths".to_vec()))
+            .is_err());
+        let (rows, detail) = s.restore_rows_shared([4; 16]).unwrap();
+        assert!(rows.is_empty());
+        assert!(
+            detail.is_none(),
+            "failed progress must not leave an orphan plan"
+        );
+        s.inner
+            .with_conn_fenced(|conn| conn.execute_batch("DROP TRIGGER refuse_progress"))
+            .unwrap();
+
+        s.record_restore_progress([4; 16], "a", "prepared", || Ok(b"paths".to_vec()))
+            .unwrap();
+        s.record_restore_progress([4; 16], "b", "prepared", || {
+            panic!("metadata must not be re-encoded")
+        })
+        .unwrap();
+        s.finalize_restore_plan([4; 16], b"consented plan").unwrap();
+        assert!(s.finalize_restore_plan([4; 16], b"replacement").is_err());
+        s.record_restore_progress([4; 16], "a", "installing", || {
+            panic!("progress must not rewrite the plan")
+        })
+        .unwrap();
+        let (rows, detail) = s.restore_rows_shared([4; 16]).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.detail_blob.is_none()));
+        assert_eq!(detail.as_deref(), Some(b"consented plan".as_slice()));
+        assert_eq!(s.restore_recovery_candidates().unwrap(), vec![[4; 16]]);
+        s.delete_restore_run([4; 16]).unwrap();
+        assert_eq!(s.restore_rows_shared([4; 16]).unwrap(), (Vec::new(), None));
+    }
+
+    #[test]
+    fn restore_plan_cannot_change_after_installing() {
+        let (_dir, s) = store();
+        s.record_restore_progress([5; 16], "a", "prepared", || Ok(b"paths".to_vec()))
+            .unwrap();
+        s.record_restore_progress([5; 16], "a", "installing", || unreachable!())
+            .unwrap();
+        assert!(s.finalize_restore_plan([5; 16], b"late plan").is_err());
+        assert_eq!(
+            s.restore_rows_shared([5; 16]).unwrap().1.as_deref(),
+            Some(b"paths".as_slice())
+        );
+    }
+
+    #[test]
+    fn migration_59_preserves_legacy_restore_rows() {
+        let dir = store_dir();
+        let descriptor = descriptor_at(&dir);
+        let row = RestoreRow {
+            restore_id: [6; 16],
+            entry_id: "a".into(),
+            state: "installed".into(),
+            detail_blob: Some(b"legacy plan".to_vec()),
+        };
+        {
+            let older = EngramStore::open_with_chain(&descriptor, migrations_before(59)).unwrap();
+            older.put_restore_state(&row).unwrap();
+        }
+        let upgraded = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(
+            upgraded.restore_rows_shared(row.restore_id).unwrap(),
+            (vec![row.clone()], None)
+        );
+        upgraded
+            .record_restore_progress(row.restore_id, &row.entry_id, "rolled_back", || {
+                Ok(b"legacy plan".to_vec())
+            })
+            .unwrap();
+        let (rows, detail) = upgraded.restore_rows_shared(row.restore_id).unwrap();
+        assert!(
+            detail.is_none(),
+            "legacy recovery retains its per-row authority"
+        );
+        assert_eq!(rows[0].state, "rolled_back");
+        assert_eq!(rows[0].detail_blob, row.detail_blob);
+    }
+
+    #[test]
+    fn shared_restore_metadata_follows_journal_account_lifecycle() {
+        let (_dir, s) = store();
+        s.record_restore_progress([7; 16], "a", "prepared", || Ok(b"paths".to_vec()))
+            .unwrap();
+        s.inner
+            .with_conn_fenced(|conn| wipe_backup_plane_rows(conn))
+            .unwrap();
+        assert_eq!(
+            s.restore_rows_shared([7; 16]).unwrap().1.as_deref(),
+            Some(b"paths".as_slice())
+        );
+        s.clear_for_unenroll().unwrap();
+        assert_eq!(s.restore_rows_shared([7; 16]).unwrap(), (Vec::new(), None));
     }
 
     #[test]
