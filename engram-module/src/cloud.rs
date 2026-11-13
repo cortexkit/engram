@@ -3409,7 +3409,7 @@ impl CloudTarget {
                 .lock()
                 .expect("device lease")
                 .receipts
-                .insert(upload.object_id, proof);
+                .insert(session, proof);
             // Commit/index/header bytes are needed to derive the CAS closure.
             // Retain only metadata, never record slabs, until local completion
             // so that deriving the closure does not download our own uploads.

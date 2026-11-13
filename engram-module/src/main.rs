@@ -9115,50 +9115,97 @@ impl EngramState {
                     c.head.seq.checked_add(1) == Some(pending.ancestry_header.body.token_seq)
                         && c.head.token_digest.map_or([0; 32], |d| d.0) == pending.expected_blob_b3
                 });
-                if !landed && same_term && predecessor_matches {
-                    if let Some(reason) = session::WriterDeferral::for_row(&row) {
-                        // A durable CAS intent may already be in flight. The
-                        // local publication gate applies to its resend too;
-                        // uncertain authority is not permission to send again.
-                        return Ok(session::WriterOutcome::Deferred(reason));
+                let pending_compaction = store
+                    .pending_writer_fold_plan(session_ref)
+                    .map_err(store_error)?
+                    .filter(|plan| {
+                        plan.kind == engram_store::WriterFoldKind::Compaction
+                            && pending.ancestry_header.hash().ok() == Some(plan.token_header_hash)
+                    });
+                // The cloud refuses any header past a full interval unless it
+                // is a fold. Only a fold, which also moves the head, can empty
+                // the interval, and a moved head no longer matches this
+                // request's predecessor, so an unlanded non-fold request can
+                // never land. Resending it every pass would wedge the writer.
+                let interval_full = !landed
+                    && pending.fold_marker.is_none()
+                    && current.as_ref().is_some_and(|c| {
+                        c.header_interval.len() >= engram_core::cloud::token::HEADER_INTERVAL_LIMIT
+                    });
+                if interval_full {
+                    // Drop the request, and a compaction plan frozen around
+                    // it, and continue this pass; it publishes the tails it
+                    // carried with a fold.
+                    store
+                        .record_session_cas_refusal_v3(
+                            session_ref,
+                            &encoded,
+                            pending.new_blob.object_id,
+                            engram_store::SessionCasRetryV3::FreshToken,
+                        )
+                        .map_err(store_error)?;
+                    if let Some(plan) = &pending_compaction {
+                        discard_compaction_publication(store, session_ref, plan, false)
+                            .map_err(|error| ("writer_fold_failed".into(), error))?;
                     }
-                }
-                if landed || (same_term && predecessor_matches) {
-                    use session::writer::TokenCasPublisher;
-                    let mut publisher = session::lease_driver::CloudTokenCasPublisher {
-                        keystore: ks,
-                        token_claim_seq: store
-                            .writer_claim_seq(session_ref)
-                            .map_err(store_error)?
-                            .unwrap_or(0),
-                        store,
-                        target: target.clone(),
-                        account_id: ks.account_id,
-                        session_ref,
-                        account_generation: ks.account_generation,
-                    };
-                    publisher
-                        .cas(pending)
-                        .map_err(|e| session_upload_error(e, "unavailable"))?;
-                    return Ok(session::WriterOutcome::Uploaded(0));
-                }
-                // A new term or a changed predecessor cannot replay this header.
-                // Cloud abandoned-claim resolution (ResolveAbandoned) reclaims
-                // the pending token if it never committed; confirmed tokens
-                // remain protected by the cloud's state.
-                store
-                    .record_session_cas_refusal_v3(
-                        session_ref,
-                        &encoded,
-                        pending.new_blob.object_id,
-                        engram_store::SessionCasRetryV3::FreshToken,
-                    )
-                    .map_err(store_error)?;
-                if same_term {
-                    return Err((
-                        "lease_acquiring".into(),
-                        "a newer token head requires verification".into(),
-                    ));
+                } else if !landed
+                    && same_term
+                    && predecessor_matches
+                    && pending_compaction.is_some()
+                    && !compaction_may_resume(store, session_ref)
+                        .map_err(|error| ("writer_fold_failed".into(), error))?
+                {
+                    // A compaction whose saved decision no longer holds (a
+                    // cut reservation, a lease change, or a floor no longer
+                    // requested) must never be sent again, whichever path
+                    // would send it. The plan stays unsent until
+                    // reconciliation finds it landed or superseded.
+                } else {
+                    if !landed && same_term && predecessor_matches {
+                        if let Some(reason) = session::WriterDeferral::for_row(&row) {
+                            // A durable CAS intent may already be in flight. The
+                            // local publication gate applies to its resend too;
+                            // uncertain authority is not permission to send again.
+                            return Ok(session::WriterOutcome::Deferred(reason));
+                        }
+                    }
+                    if landed || (same_term && predecessor_matches) {
+                        use session::writer::TokenCasPublisher;
+                        let mut publisher = session::lease_driver::CloudTokenCasPublisher {
+                            keystore: ks,
+                            token_claim_seq: store
+                                .writer_claim_seq(session_ref)
+                                .map_err(store_error)?
+                                .unwrap_or(0),
+                            store,
+                            target: target.clone(),
+                            account_id: ks.account_id,
+                            session_ref,
+                            account_generation: ks.account_generation,
+                        };
+                        publisher
+                            .cas(pending)
+                            .map_err(|e| session_upload_error(e, "unavailable"))?;
+                        return Ok(session::WriterOutcome::Uploaded(0));
+                    }
+                    // A new term or a changed predecessor cannot replay this header.
+                    // Cloud abandoned-claim resolution (ResolveAbandoned) reclaims
+                    // the pending token if it never committed; confirmed tokens
+                    // remain protected by the cloud's state.
+                    store
+                        .record_session_cas_refusal_v3(
+                            session_ref,
+                            &encoded,
+                            pending.new_blob.object_id,
+                            engram_store::SessionCasRetryV3::FreshToken,
+                        )
+                        .map_err(store_error)?;
+                    if same_term {
+                        return Err((
+                            "lease_acquiring".into(),
+                            "a newer token head requires verification".into(),
+                        ));
+                    }
                 }
             }
         }
@@ -9330,12 +9377,21 @@ impl EngramState {
                 .map_err(|error| session_writer_error(error, "writer_upload_failed"))?
         };
         let completed = writer.take_completed_uploads();
-        if local_backlog.is_none() && completed.is_empty() && !force_fold {
+        // Unfinished trim work needs ordinary folds even when no new tails
+        // arrive. Each compaction step adds a header to the cloud's header
+        // interval, and once the interval is full only a fold, whose marker
+        // archives the interval, can publish; a requested floor whose
+        // checkpoint is covered only by tails also waits for a fold to sign
+        // its end. So a due fold goes first, as it does when tails are new.
+        let fold_for_trim = writer.fold_due(now)
+            && session_trim_pending(store, session_ref)
+                .map_err(|error| ("writer_fold_failed".into(), error))?;
+        if local_backlog.is_none() && completed.is_empty() && !force_fold && !fold_for_trim {
             writer.persist_fold_state(store).map_err(store_error)?;
-            // No ordinary fold is due (folds take precedence and are
-            // published below), so this pass may take one bounded compaction
-            // step. Each completed step raises the barrier count, which
-            // eventually makes an ordinary fold due even without new appends.
+            // No ordinary fold is due, so this pass may take one bounded
+            // compaction step. Each pass and each completed step raise the
+            // barrier count, which makes an ordinary fold due above even
+            // without new appends.
             {
                 writer_compaction_step(
                     store,
@@ -9422,7 +9478,14 @@ impl EngramState {
             bmk,
             predecessor_header_hash,
         };
-        let fold_due = local_backlog.is_some() || writer.fold_due(now) || force_fold;
+        // The local fold counters can undercount the cloud's header interval,
+        // for example after a takeover inherits a long interval or after a
+        // crash before the counters were saved. The cloud refuses a header
+        // past the limit unless it is a fold, so a full interval forces one.
+        let fold_due = local_backlog.is_some()
+            || writer.fold_due(now)
+            || force_fold
+            || header_interval_full(&status);
         if fold_due {
             // A direct local fold covers its bounded durable suffix, whereas a
             // tail-backed fold must stop at the uploaded-through position.
@@ -13086,6 +13149,15 @@ fn takeover_import_fence_changes(
     changes
 }
 
+/// Whether the container's header interval already holds the most headers the
+/// cloud accepts. Only a fold may be published then: its marker archives the
+/// interval and starts a new one, while any other header would be refused.
+fn header_interval_full(status: &serde_json::Value) -> bool {
+    status["headerInterval"]
+        .as_array()
+        .is_some_and(|interval| interval.len() >= engram_core::cloud::token::HEADER_INTERVAL_LIMIT)
+}
+
 fn read_session_header_interval(
     target: &cloud::CloudTarget,
     account_id: [u8; 16],
@@ -13752,7 +13824,7 @@ fn upload_prepared_tails_v3(
             .lock()
             .expect("device lease")
             .receipts
-            .insert(proof.object_id.0, proof);
+            .insert(session, proof);
     }
     let mut uploads = Vec::new();
     for tail in store.completed_tail_uploads(session).map_err(store_error)? {
@@ -14048,17 +14120,24 @@ fn resume_writer_fold(
         .session_runtime(ks.account_id)
         .map_err(cloud_route_error)?;
     for upload in &uploads {
-        if let Some(receipt) = runtime
+        // Every object of a successful batch has a receipt, and the CAS below
+        // reads them back from the store. A missing one is retried by
+        // resuming this plan again, which claims and uploads the same
+        // objects again, rather than letting the CAS go out without a claim
+        // proof and stop the writer as a defect.
+        let receipt = runtime
             .lock()
             .expect("device lease")
             .receipts
             .get(&upload.object_id)
             .cloned()
-        {
-            store
-                .put_session_upload_receipt_v3(session, &receipt)
-                .map_err(store_error)?;
-        }
+            .ok_or((
+                "writer_fold_failed".into(),
+                "fold upload receipt missing; the fold is resumed again".into(),
+            ))?;
+        store
+            .put_session_upload_receipt_v3(session, &receipt)
+            .map_err(store_error)?;
     }
     writer_fold_crash_point("after_v3_uploads")?;
     let indexes = fold_plan_indexes(ks, plan).map_err(|e| ("writer_fold_failed".into(), e))?;
@@ -22937,6 +23016,7 @@ mod capture_pass_test_hook {
 mod tests {
     include!("session/f2_tests.rs");
     include!("session/g3b_tests.rs");
+    include!("session/writer_recovery_tests.rs");
     use super::*;
 
     mod module_reader_tests {
@@ -37201,6 +37281,40 @@ mod tests {
             "session.admit",
             &json!({"sessionRef": hex16(&session_ref), "fromOffset": from, "bytes": hex_bytes(bytes)}),
         )
+    }
+
+    #[test]
+    fn door_admit_refuses_once_the_device_grant_lapses_before_the_append() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state) = ceremony_test_state();
+        enroll_local_only(&state);
+        let ks = state.enrollment().unwrap();
+        let session = [0x4d; 16];
+        activate_session_lease(&state, session);
+        let (account, device) = (ks.account_id, ks.device_pseudonym);
+        // The grant is live when the door checks it and lapses before the
+        // store append runs; the durable lease row still says Active.
+        session_door::ADMIT_BEFORE_APPEND.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let target = cloud::CloudTarget::new(
+                    "http://offline-session-fixture".into(),
+                    "fixture".into(),
+                    None,
+                );
+                session::device_lease::runtime(&target, account, device)
+                    .lock()
+                    .unwrap()
+                    .expire_for_test();
+            }))
+        });
+        let admitted = door_admit(&state, session, 0, b"late");
+        session_door::ADMIT_BEFORE_APPEND.with(|hook| hook.borrow_mut().take());
+        assert!(admitted.is_err(), "{admitted:?}");
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(store.session_wal_watermark(session).unwrap(), 0);
+        assert!(store.session_stream_offsets(session).unwrap().is_empty());
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     fn door_seal(

@@ -10,7 +10,7 @@ use std::{
 use crate::cloud::{CloudError, CloudTarget};
 use engram_core::cloud::v3::{
     lease_wire::DeviceLeaseReply,
-    session::{Container, Head, Hex, SessionReply, SessionRequest},
+    session::{Container, Head, Hex, SessionReply, SessionRequest, Uploaded},
 };
 
 type Key = (String, [u8; 16], [u8; 16], [u8; 16]);
@@ -118,8 +118,59 @@ pub(crate) struct DeviceLease {
     renew_at: Option<Instant>,
     renewed_at: Option<Instant>,
     bindings: HashMap<[u8; 16], Binding>,
-    pub(crate) receipts: HashMap<[u8; 16], engram_core::cloud::v3::session::Uploaded>,
+    pub(crate) receipts: Receipts,
     pub(crate) upload_metadata: HashMap<[u8; 16], ([u8; 16], Vec<u8>)>,
+}
+
+/// Upload receipts held in memory for every session on this device lease,
+/// looked up by object id. Each receipt remembers the session whose claim
+/// batch produced it, so that releasing one session's container, or throwing
+/// away one session's expired claims, removes only that session's receipts.
+/// Clearing them all would pull receipts out from under another session's
+/// token CAS that is running at the same time.
+#[derive(Default)]
+pub(crate) struct Receipts(HashMap<[u8; 16], ([u8; 16], Uploaded)>);
+
+impl Receipts {
+    pub(crate) fn insert(&mut self, session: [u8; 16], proof: Uploaded) {
+        self.0.insert(proof.object_id.0, (session, proof));
+    }
+
+    pub(crate) fn get(&self, object: &[u8; 16]) -> Option<&Uploaded> {
+        self.0.get(object).map(|(_, proof)| proof)
+    }
+
+    pub(crate) fn contains_key(&self, object: &[u8; 16]) -> bool {
+        self.0.contains_key(object)
+    }
+
+    pub(crate) fn remove(&mut self, object: &[u8; 16]) -> Option<Uploaded> {
+        self.0.remove(object).map(|(_, proof)| proof)
+    }
+
+    /// A copy of one session's receipts, keyed by object id.
+    pub(crate) fn for_session(&self, session: [u8; 16]) -> HashMap<[u8; 16], Uploaded> {
+        self.0
+            .iter()
+            .filter(|(_, (owner, _))| *owner == session)
+            .map(|(object, (_, proof))| (*object, proof.clone()))
+            .collect()
+    }
+
+    pub(crate) fn clear_session(&mut self, session: [u8; 16]) {
+        self.0.retain(|_, (owner, _)| *owner != session);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Drop every receipt, as a daemon restart does.
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
 fn invalid(message: &str) -> CloudError {
@@ -385,7 +436,7 @@ impl DeviceLease {
             .seq;
         // Evict before sending: a lost release reply cannot leave admission open.
         self.bindings.remove(&session);
-        self.receipts.clear();
+        self.receipts.clear_session(session);
         self.clear_upload_metadata(session);
         self.publish();
         send(
