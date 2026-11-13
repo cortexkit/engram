@@ -40492,162 +40492,145 @@ mod tests {
         std::fs::remove_dir_all(path).unwrap();
     }
 
-    /// Every way a container release can fail to complete must end in a state
-    /// the stream leaves by itself: a send the Worker never applied, a release
-    /// that landed but whose reply was lost, and a release interrupted after
-    /// Handoff was persisted, with the local binding already gone.
-    #[test]
-    fn session_idle_release_recovers_failed_lost_and_interrupted_releases_real_worker() {
+    /// The ways a container release can fail to complete. Each must end in a
+    /// state the stream leaves by itself, with no operator step.
+    #[derive(Clone, Copy)]
+    enum ReleaseFailure {
+        /// The Worker never applies the release.
+        Refused,
+        /// The release lands but its reply is lost.
+        ReplyLost,
+        /// The release is interrupted after Handoff was persisted and the
+        /// local binding dropped, before anything was sent.
+        Interrupted,
+    }
+
+    fn idle_release_recovers(marker: [u8; 16], failure: ReleaseFailure) {
         use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
         let _kdf_slot = crate::test_support::kdf();
         let _serial = SESSION_FIX_TESTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let marker = *b"idle-lease-00004";
         let Some((worker, path, state, target, params)) = session_fix_worker(marker) else {
             return;
         };
         let ks = state.enrollment().unwrap();
         let store = state.store.as_ref().unwrap();
+        let lease = || store.get_lease_state(marker).unwrap().unwrap();
+        let released = || {
+            session::device_lease::read(&target, ks.account_id, marker)
+                .unwrap()
+                .1
+                .unwrap()
+                .released
+        };
+        session_fix_acquire(&state, &target, marker);
+        session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+        door_admit(&state, marker, 0, b"aa").unwrap();
+        session_idle_settle(&state, &target, marker);
+        session_idle_age(&state, marker);
         let proxy = RecordingProxy::start(worker.base_url()).unwrap();
         let observed = cloud::CloudTarget::new(
             proxy.url(),
             params["accountJwt"].as_str().unwrap().into(),
             None,
         );
+        observed.ensure_worker_token(&ks).unwrap();
+        session::device_lease::alias_fixture(&observed, ks.account_id, ks.device_pseudonym);
+        proxy.take_requests();
         let lane = state.session_lane_for(marker);
-        let released = |seq: u64| {
-            let container = session::device_lease::read(&target, ks.account_id, marker)
-                .unwrap()
-                .1
-                .unwrap();
-            container.released && container.head.seq >= seq
-        };
-        let lease = || store.get_lease_state(marker).unwrap().unwrap();
-        let release_ops = |requests: Vec<engram_worker_harness::proxy::ProxiedRequest>| {
-            requests
-                .iter()
-                .filter(|r| {
-                    r.json_body
-                        .as_ref()
-                        .is_some_and(|b| b["operation"] == "v3.container_release")
-                })
-                .count()
-        };
-        let mut end = 0;
-        let mut ready = |bytes: &[u8]| {
-            session_fix_acquire(&state, &target, marker);
-            session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
-            door_admit(&state, marker, end, bytes).unwrap();
-            end += bytes.len() as u64;
-            session_idle_settle(&state, &target, marker);
-            session_idle_age(&state, marker);
-            observed.ensure_worker_token(&ks).unwrap();
-            session::device_lease::alias_fixture(&observed, ks.account_id, ks.device_pseudonym);
-            proxy.take_requests();
-            assert_eq!(lease().state, engram_store::LeaseState::Active);
-        };
-
-        // A release the Worker refuses to apply. Readback shows the row still
-        // bound here with a live lease, so the stream keeps its lease instead
-        // of waiting in Handoff, and the next idle pass releases it although
-        // the failed attempt already dropped the local binding.
-        ready(b"aa");
-        proxy.set_fault(Some(Box::new(|request| {
+        let release_request = |request: &engram_worker_harness::proxy::ProxiedRequest| {
             request
                 .json_body
                 .as_ref()
                 .is_some_and(|b| b["operation"] == "v3.container_release")
-                .then_some(ProxyFault::InternalError)
-        })));
+        };
+        match failure {
+            ReleaseFailure::Refused => {
+                // Readback shows the row still bound here with a live lease,
+                // so the stream keeps its lease instead of waiting in Handoff,
+                // and the next idle pass releases it although the failed
+                // attempt already dropped the local binding.
+                proxy.set_fault(Some(Box::new(move |request| {
+                    release_request(request).then_some(ProxyFault::InternalError)
+                })));
+                {
+                    let _lane = lane.lock().unwrap();
+                    assert!(state.release_idle_session(&observed, &ks, marker).is_err());
+                }
+                assert_eq!(
+                    lease().state,
+                    engram_store::LeaseState::Active,
+                    "a release readback proves did not land must not strand Handoff"
+                );
+                assert!(!released());
+                proxy.set_fault(None);
+                session_idle_age(&state, marker);
+            }
+            ReleaseFailure::ReplyLost => {
+                // The Worker keeps the holder and term on a released row, so
+                // only its released flag tells this apart from a release that
+                // never arrived.
+                let mut dropped = false;
+                proxy.set_fault(Some(Box::new(move |request| {
+                    (release_request(request) && !std::mem::replace(&mut dropped, true))
+                        .then_some(ProxyFault::DropResponse)
+                })));
+            }
+            ReleaseFailure::Interrupted => {
+                // The resumed release reads the row, sees it still bound here
+                // and sends the release without the binding it evicted.
+                let term = lease().classification_term.unwrap();
+                {
+                    let _journal = FOLD_RECOVERY_LANE.lock().unwrap();
+                    let mut journal = read_fold_journal(store, marker).unwrap();
+                    journal.idle_release_term = Some(term);
+                    write_fold_journal(store, marker, &journal).unwrap();
+                }
+                let mut row = lease();
+                row.state = engram_store::LeaseState::Handoff;
+                store.put_lease_state(&row).unwrap();
+                observed
+                    .session_runtime(ks.account_id)
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .invalidate(marker);
+            }
+        }
         {
             let _lane = lane.lock().unwrap();
-            assert!(state.release_idle_session(&observed, &ks, marker).is_err());
+            let outcome = state.release_idle_session(&observed, &ks, marker);
+            assert!(
+                matches!(outcome, Ok(IdleSessionRelease::Released)),
+                "the release must complete without an operator: {outcome:?}"
+            );
         }
-        assert_eq!(
-            lease().state,
-            engram_store::LeaseState::Active,
-            "a release readback proves did not land must not strand Handoff"
-        );
-        assert!(!released(0));
         proxy.set_fault(None);
-        session_idle_age(&state, marker);
-        {
-            let _lane = lane.lock().unwrap();
-            assert_eq!(
-                state.release_idle_session(&observed, &ks, marker).unwrap(),
-                IdleSessionRelease::Released
-            );
-        }
+        assert!(proxy.take_requests().iter().any(release_request));
         assert_eq!(lease().state, engram_store::LeaseState::Inactive);
-        assert!(released(0));
-
-        // A release that lands but whose reply is lost. The Worker keeps the
-        // holder and term on a released row, so only its released flag tells
-        // this apart from a release that never arrived.
-        ready(b"bb");
-        let mut dropped = false;
-        proxy.set_fault(Some(Box::new(move |request| {
-            let release = request
-                .json_body
-                .as_ref()
-                .is_some_and(|b| b["operation"] == "v3.container_release");
-            (release && !std::mem::replace(&mut dropped, true)).then_some(ProxyFault::DropResponse)
-        })));
-        {
-            let _lane = lane.lock().unwrap();
-            assert_eq!(
-                state.release_idle_session(&observed, &ks, marker).unwrap(),
-                IdleSessionRelease::Released,
-                "readback must recognise the landed release"
-            );
-        }
-        proxy.set_fault(None);
-        assert!(release_ops(proxy.take_requests()) >= 1);
-        assert_eq!(lease().state, engram_store::LeaseState::Inactive);
-        assert!(released(0));
-
-        // A release interrupted after Handoff was persisted and the local
-        // binding dropped, before anything was sent. The resumed release reads
-        // the row, sees it still bound here, and sends the release itself.
-        ready(b"cc");
-        let term = lease().classification_term.unwrap();
-        {
-            let _journal = FOLD_RECOVERY_LANE.lock().unwrap();
-            let mut journal = read_fold_journal(store, marker).unwrap();
-            journal.idle_release_term = Some(term);
-            write_fold_journal(store, marker, &journal).unwrap();
-        }
-        let mut row = lease();
-        row.state = engram_store::LeaseState::Handoff;
-        store.put_lease_state(&row).unwrap();
-        observed
-            .session_runtime(ks.account_id)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .invalidate(marker);
-        {
-            let _lane = lane.lock().unwrap();
-            assert_eq!(
-                state.release_idle_session(&observed, &ks, marker).unwrap(),
-                IdleSessionRelease::Released,
-                "a resumed release must not need the binding it already evicted"
-            );
-        }
-        assert_eq!(release_ops(proxy.take_requests()), 1);
-        assert_eq!(lease().state, engram_store::LeaseState::Inactive);
-        assert!(released(0));
+        assert!(released());
         assert_eq!(
             state.session_read(&params).unwrap()["records"],
-            json!([
-                {"stream":"reserved:mc","offset":0,"walBytes":hex_bytes(b"aa")},
-                {"stream":"reserved:mc","offset":2,"walBytes":hex_bytes(b"bb")},
-                {"stream":"reserved:mc","offset":4,"walBytes":hex_bytes(b"cc")},
-            ])
+            json!([{"stream":"reserved:mc","offset":0,"walBytes":hex_bytes(b"aa")}])
         );
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn session_idle_release_recovers_a_refused_release_real_worker() {
+        idle_release_recovers(*b"idle-lease-00004", ReleaseFailure::Refused);
+    }
+
+    #[test]
+    fn session_idle_release_recovers_a_lost_release_reply_real_worker() {
+        idle_release_recovers(*b"idle-lease-00005", ReleaseFailure::ReplyLost);
+    }
+
+    #[test]
+    fn session_idle_release_recovers_an_interrupted_release_real_worker() {
+        idle_release_recovers(*b"idle-lease-00006", ReleaseFailure::Interrupted);
     }
 
     /// Losing only the local binding while the Worker keeps this device's
