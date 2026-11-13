@@ -2399,6 +2399,11 @@ pub struct RotationWalRow {
 /// attempt. The latch retains this diagnosis without counting a capture strike.
 pub const TRANSIENT_PUBLISH_UPLOAD_CODE: &str = "publish_upload_transient";
 
+/// The cloud finished a repeat backup wipe's pages but keeps v3 backup routes
+/// closed until upload receipts issued before the wipe expire. Captures keep
+/// staging locally; the attempt is not a capture failure.
+pub const BACKUP_WIPE_DRAINING_PUBLISH_CODE: &str = "publish_backup_wipe_draining";
+
 /// The capture loop ran and found no module catalog or declared repository
 /// to capture. Nothing failed, so the latch records the attempt (its time is
 /// the proof that the loop is running) without counting a capture strike.
@@ -3596,7 +3601,9 @@ impl EngramStore {
             // This outcome follows a successfully captured, durably staged
             // generation. A storage outage delays publication but is not a
             // failed capture, so it must not close the capture failure gate.
-            let failed = outcome_code.is_some_and(|code| code != TRANSIENT_PUBLISH_UPLOAD_CODE);
+            let failed = outcome_code.is_some_and(|code| {
+                code != TRANSIENT_PUBLISH_UPLOAD_CODE && code != BACKUP_WIPE_DRAINING_PUBLISH_CODE
+            });
             // An idle attempt found nothing to capture. It is not a failure, so
             // it adds no strike; it is not a success either, so it does not
             // clear the strikes real failures already earned. The streak and

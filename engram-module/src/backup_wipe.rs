@@ -20,6 +20,10 @@ const WIPE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 enum CloudWipe {
     /// The Worker refuses account routes because its wipe is running.
     Running,
+    /// The wipe's pages finished, but the Worker keeps v3 backup routes closed
+    /// until upload receipts issued before the wipe expire, at `ready_at_ms`.
+    /// For this op it is still a running wipe.
+    Draining { ready_at_ms: u64 },
     /// The account answers normally; `ready` is whether it serves v3 routes,
     /// which is how a finished wipe leaves it.
     Answering { ready: bool },
@@ -32,9 +36,14 @@ fn cloud_wipe(
     match target.get_state(&account_id) {
         // `v3` is null exactly while the account is not v3-ready (and not
         // halted, which only a ready account can be).
-        Ok(state) => Ok(CloudWipe::Answering {
-            ready: state["v3"].is_object(),
-        }),
+        Ok(state) => Ok(
+            match state["backup_wipe_draining"]["ready_at_ms"].as_u64() {
+                Some(ready_at_ms) => CloudWipe::Draining { ready_at_ms },
+                None => CloudWipe::Answering {
+                    ready: state["v3"].is_object(),
+                },
+            },
+        ),
         Err(cloud::CloudError::Rejected(409, text)) if text.contains("backup_wipe_in_progress") => {
             Ok(CloudWipe::Running)
         }
@@ -99,10 +108,10 @@ pub(crate) fn handle(
         (saved, true)
     } else {
         let (wire, phase, resumed) = match cloud_wipe(&target, ks.account_id)? {
-            CloudWipe::Running if fresh => return Err(("backup_wipe_incomplete".into(), "join the running wipe without fresh before requesting another wipe".into())),
+            CloudWipe::Running | CloudWipe::Draining { .. } if fresh => return Err(("backup_wipe_incomplete".into(), "join the running wipe without fresh before requesting another wipe".into())),
             // The account fences chain reads while running. Save the join
             // intent now, then learn the signed identity when that fence lifts.
-            CloudWipe::Running => (Vec::new(), "joining", true),
+            CloudWipe::Running | CloudWipe::Draining { .. } => (Vec::new(), "joining", true),
             CloudWipe::Answering { ready: true } if !fresh => return Err(("backup_wipe_fresh_required".into(), "the account already completed a wipe; use fresh=true to explicitly request another destructive wipe".into())),
             CloudWipe::Answering { .. } => {
                 let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
@@ -154,6 +163,17 @@ pub(crate) fn handle(
                     "backup_wipe_not_started".into(),
                     "the Worker accepted the backup wipe but reports neither a running nor a finished wipe".into(),
                 ));
+                }
+                // Waiting out receipt lifetimes can take up to two days, so
+                // report when the cloud reopens rather than polling for it.
+                CloudWipe::Draining { ready_at_ms } => {
+                    return Ok(json!({
+                        "wiped": false,
+                        "complete": false,
+                        "status": "draining",
+                        "readyAtMs": ready_at_ms,
+                        "resume": "the cloud reopens backups at readyAtMs; re-run engram.backup_wipe without fresh then to finish this same wipe",
+                    }));
                 }
                 CloudWipe::Running if std::time::Instant::now() >= deadline => {
                     return Ok(json!({

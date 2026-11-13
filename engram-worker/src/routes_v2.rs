@@ -360,6 +360,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(fields) => fields,
         Err(error) => return Some(crate::internal_error(&path, &error)),
     };
+    let backup_wipe_draining = match crate::v3::wipe::draining(rows) {
+        Ok(until) => until,
+        Err(error) => return Some(crate::internal_error(&path, &error)),
+    };
     let payload = serde_json::json!({
         "account_generation": registers.account_generation,
         "used_bytes": registers.used_bytes,
@@ -369,6 +373,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         "retention_keep_generations": registers.retention_keep_generations,
         "sweep_halted": sweep_halted,
         "v3": v3,
+        // Set while a repeat backup wipe waits for pre-wipe upload receipts
+        // to expire; `v3` stays null until then.
+        "backup_wipe_draining": backup_wipe_draining.map(|ready_at_ms| serde_json::json!({"ready_at_ms": ready_at_ms})),
         "retention_keep_days": registers.retention_keep_days,
         "control_head": control_head,
         "roster": roster.devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
@@ -522,7 +529,18 @@ async fn dispatch_v3<B: rows_sql::SqlBackend + 'static>(
         Err(error) => return crate::internal_error("v3 readiness", &error),
     };
     if let Some(code) = v3::routes::readiness_refusal(route, ready) {
-        return crate::typed_error(409, code);
+        // After a repeat wipe the account waits for pre-wipe upload receipts
+        // to expire before it is ready again; say when, so the daemon can
+        // report it instead of treating the refusal as a failure.
+        return match v3::wipe::draining(rows) {
+            Ok(Some(ready_at_ms)) => Response::from_json(&serde_json::json!({
+                "code": "backup_wipe_draining",
+                "ready_at_ms": ready_at_ms,
+            }))
+            .map(|response| response.with_status(409)),
+            Ok(None) => crate::typed_error(409, code),
+            Err(error) => crate::internal_error("v3 readiness", &error),
+        };
     }
     match route {
         Route::ObjectPut => v3::publish::handle(route, req, rows, account_do).await,

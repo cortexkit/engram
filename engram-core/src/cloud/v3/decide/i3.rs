@@ -434,7 +434,31 @@ impl Model {
         if changed {
             self.observe();
         }
+        self.check_kept();
         changed
+    }
+
+    /// Accounting: the kept charge is exactly the abandoned candidates that
+    /// still hold one. A candidate removed without its charge being released
+    /// (or released twice) breaks the equality at the step that removed it.
+    fn check_kept(&self) {
+        let kept: Vec<_> = self
+            .rows
+            .candidates
+            .values()
+            .filter(|c| c.abandoned && !c.uncharged)
+            .collect();
+        assert_eq!(
+            (
+                self.rows.registers.abandoned_kept_bytes,
+                self.rows.registers.abandoned_kept_objects
+            ),
+            (
+                kept.iter().map(|c| c.object.wire_len).sum::<u64>(),
+                kept.len() as u64
+            ),
+            "abandoned_kept_* differs from the abandoned candidates: {kept:?}"
+        );
     }
 
     fn fingerprint(&self) -> [u8; 32] {

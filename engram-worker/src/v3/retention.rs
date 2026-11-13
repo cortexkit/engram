@@ -1069,6 +1069,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
     let clock = TransactionClock::capture(req, rows.request_time(), account)?;
     let outcome = account
         .in_ownership_transaction(rows, move |page| {
+            super::admission_fence(page).map_err(core_error)?;
             if !page.roster()?.devices.contains(&caller) {
                 return Err(RowsError::Conflict("device_not_enrolled".into()));
             }

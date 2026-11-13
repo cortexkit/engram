@@ -106,3 +106,37 @@ pub(crate) async fn request_route(req: &worker::Request) -> Result<RouteProbe> {
     };
     Ok(json_route(endpoint, &body))
 }
+
+/// Re-check, inside the SQL transaction that would commit it, every account
+/// flag that closes v3 admission: claims, references, pins, leases and
+/// container bindings. The entry checks ran before the handler awaited the
+/// request body, and a signed purge or backup wipe may have committed during
+/// that await. A purge request sets `purging` in its own transaction, so once
+/// it commits nothing new can be uploaded under, or protected by, an account
+/// that purge pages are deleting. A backup wipe clears `v3_ready` in its
+/// transaction, so nothing lands in the tables or R2 prefix it is emptying.
+/// A missing register row means a purge has already erased the account.
+pub(crate) fn admission_fence<B: crate::rows_sql::SqlBackend>(
+    rows: &crate::rows_sql::SqlRows<B>,
+) -> Result<(), engram_core::cloud::v3::refusal::Refusal> {
+    use engram_core::cloud::v3::refusal::Refusal;
+    #[derive(serde::Deserialize)]
+    struct Flags {
+        v3_ready: i64,
+        backup_wiping: i64,
+        purging: i64,
+    }
+    let flags = rows
+        .counting()
+        .query_typed::<Flags>(
+            "SELECT v3_ready,backup_wiping,purging FROM v2_registers WHERE id=1",
+            &[],
+        )
+        .map_err(|_| Refusal::SetCorrupt)?;
+    match flags.first() {
+        None => Err(Refusal::AccountPurging),
+        Some(f) if f.purging != 0 => Err(Refusal::AccountPurging),
+        Some(f) if f.v3_ready == 0 || f.backup_wiping != 0 => Err(Refusal::BackupWipeRequired),
+        Some(_) => Ok(()),
+    }
+}

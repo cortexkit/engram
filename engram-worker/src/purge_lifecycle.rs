@@ -37,6 +37,61 @@ pub(super) fn refuse_ownership(pending: bool) -> rows_sql::R<()> {
     }
 }
 
+/// Runs in the signed PurgeRequest's chain-append transaction, before any
+/// purge page can list or delete an object. From that commit on, every v3
+/// admission refuses with `account_purging` (`v3::routes::admission_fence`),
+/// so no receipt is issued after it and the latest v3 receipt deadline is
+/// final here. Edge PUTs never consult the account, so a receipt issued before
+/// the request can still land bytes until that deadline plus the upload
+/// window. Record the deadline in the row `finish_purge_locked` reads for the
+/// late-upload follow-up, so the follow-up waits for those uploads even if
+/// claim batches are settled or pruned before the purge pages finish.
+pub(crate) fn preserve_receipt_deadline<B: rows_sql::SqlBackend>(
+    rows: &rows_sql::SqlRows<B>,
+) -> rows_sql::R<()> {
+    #[derive(Deserialize)]
+    struct Expiry {
+        expires_at: Option<u64>,
+    }
+    let storage = rows_sql::RowsError::Storage;
+    let has_batches = rows
+        .counting()
+        .query_typed::<serde_json::Value>(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='v3_claim_batches'",
+            &[],
+        )
+        .map_err(storage)?;
+    if has_batches.is_empty() {
+        return Ok(());
+    }
+    let latest = rows
+        .counting()
+        .query_typed::<Expiry>(
+            "SELECT MAX(expires_at) AS expires_at FROM v3_claim_batches",
+            &[],
+        )
+        .map_err(storage)?
+        .first()
+        .and_then(|row| row.expires_at);
+    let Some(latest) = latest else {
+        return Ok(());
+    };
+    let latest = i64::try_from(latest)
+        .map_err(|_| rows_sql::RowsError::Storage("receipt deadline out of range".into()))?;
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS v2_receipt_deadline (id INTEGER PRIMARY KEY CHECK(id=1), expires_at INTEGER NOT NULL)",
+        "INSERT INTO v2_receipt_deadline(id,expires_at) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET expires_at=MAX(expires_at,excluded.expires_at)",
+    ] {
+        let params = if sql.starts_with("INSERT") {
+            vec![rows_sql::SqlParam::Integer(latest)]
+        } else {
+            vec![]
+        };
+        rows.counting().exec_direct(sql, &params).map_err(storage)?;
+    }
+    Ok(())
+}
+
 fn v3_owned_objects<B: rows_sql::SqlBackend>(
     rows: &rows_sql::SqlRows<B>,
     ids: &[[u8; 16]],

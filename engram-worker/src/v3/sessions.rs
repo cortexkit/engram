@@ -704,6 +704,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         Ok(b) => b,
         Err(_) => return response::<Reply>(Err(Refusal::InvalidInput)),
     };
+    account.test_v3_body_pause().await?;
     let Some(device) = req
         .headers()
         .get(crate::DEVICE_PSEUDONYM_HEADER)?
@@ -762,6 +763,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
             return response::<Reply>(Err(e));
         }
         return response(store.transaction(|| {
+            super::admission_fence(rows)?;
             cas(
                 rows,
                 &store,
@@ -799,6 +801,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         return response::<Reply>(Err(e));
     }
     response(store.transaction(|| {
+        super::admission_fence(rows)?;
         mutate(
             rows,
             &store,

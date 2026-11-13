@@ -117,7 +117,26 @@ struct Progress {
     wrapper_bytes: u64,
     r2_cursor: Option<String>,
     r2_done: bool,
+    /// The last instant an upload capability issued before the wipe can still
+    /// land bytes: the latest claim batch expiry plus the edge upload window,
+    /// or a drain deadline inherited from an earlier wipe. Zero when the
+    /// account never issued a v3 receipt.
+    #[serde(default)]
+    upload_deadline: u64,
 }
+
+/// The checkpoint kept in `backup_wipe_progress` after the wipe pages finish
+/// while pre-wipe receipts can still land bytes. The wipe fence is lifted
+/// (`backup_wiping=0`), so account, stream and record routes work, but
+/// `v3_ready` stays 0 until `drain` has removed every late arrival.
+#[derive(Default, Serialize, Deserialize)]
+struct Drain {
+    until: u64,
+    cursor: Option<String>,
+}
+
+/// Persisted alarm task that wakes the drain at its deadline.
+pub(crate) const DRAIN_TASK: i64 = crate::rows_sql::task_kinds::BACKUP_WIPE_DRAIN;
 
 /// Called only after signature verification, in the chain-append transaction.
 pub(crate) fn begin_backup_wipe<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
@@ -132,14 +151,67 @@ pub(crate) fn begin_backup_wipe<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
     for task in query::<_, Kind>(rows, "SELECT DISTINCT kind FROM v2_tasks", &[])? {
         delete_raw_task(task.kind)?;
     }
+    // The claim MAC binds only the account and its generation, and edge PUTs
+    // never consult the account, so clearing claim rows does not revoke a
+    // receipt. Take the latest deadline before the tables are emptied.
+    #[derive(Deserialize)]
+    struct Expiry {
+        expires_at: Option<u64>,
+    }
+    let mut upload_deadline = draining(rows)?.unwrap_or(0);
+    if exists(rows, "v3_claim_batches")? {
+        if let Some(latest) = query::<_, Expiry>(
+            rows,
+            "SELECT MAX(expires_at) AS expires_at FROM v3_claim_batches",
+            &[],
+        )?
+        .first()
+        .and_then(|row| row.expires_at)
+        {
+            upload_deadline = upload_deadline
+                .max(latest.saturating_add(engram_core::cloud::v3::decide::MAX_EDGE_UPLOAD_MS));
+        }
+    }
+    let progress = Progress {
+        upload_deadline,
+        ..Progress::default()
+    };
     exec(
         rows,
         "UPDATE v2_registers SET backup_wiping=1,backup_wipe_progress=?,v3_ready=0 WHERE id=1",
-        &[serde_json::to_string(&Progress::default())
+        &[serde_json::to_string(&progress)
             .map_err(|e| RowsError::Storage(e.to_string()))?
             .into()],
     )?;
     Ok(())
+}
+
+/// The deadline of a running late-upload drain, if the account is in one.
+pub(crate) fn draining<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<u64>> {
+    load_drain(rows).map(|drain| drain.map(|d| d.until))
+}
+
+fn load_drain<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<Drain>> {
+    #[derive(Deserialize)]
+    struct Checkpoint {
+        progress: String,
+    }
+    let checkpoint = match query::<_, Checkpoint>(
+        rows,
+        "SELECT backup_wipe_progress AS progress FROM v2_registers WHERE id=1 AND backup_wiping=0 AND v3_ready=0 AND backup_wipe_progress IS NOT NULL",
+        &[],
+    ) {
+        Ok(mut found) => found.pop(),
+        // Before the one-time upgrade adds the wipe columns there is no drain.
+        Err(RowsError::Storage(error)) if error.contains("no such column") => None,
+        Err(error) => return Err(error),
+    };
+    let Some(checkpoint) = checkpoint else {
+        return Ok(None);
+    };
+    serde_json::from_str(&checkpoint.progress)
+        .map(Some)
+        .map_err(|e| RowsError::Storage(e.to_string()))
 }
 
 pub(crate) fn lifecycle(
@@ -169,7 +241,9 @@ fn delete_raw_task(kind: i64) -> R<bool> {
         | settlement::EXPIRY_TASK
         | settlement::RESOLUTION_TASK
         | sessions::SESSION_BATCH_EXPIRY
-        | sessions::SESSION_INDEX_EXPIRY => Ok(true),
+        | sessions::SESSION_INDEX_EXPIRY
+        // A new wipe carries the drain deadline in its own checkpoint.
+        | DRAIN_TASK => Ok(true),
         _ => Err(RowsError::Conflict(format!(
             "backup_wipe_unknown_task_kind:{kind}"
         ))),
@@ -328,12 +402,33 @@ fn sql_page<B: SqlBackend>(
 /// The upload meter takes its previous mark from the register at the start of
 /// each transaction, so resetting uploaded_bytes here also resets that mark.
 /// Usage history is deliberately not rewritten by a backup-only wipe.
-fn finish_backup_wipe<B: SqlBackend>(rows: &SqlRows<B>, p: &Progress) -> R<()> {
+///
+/// While a pre-wipe receipt can still land bytes, readiness waits: the account
+/// enters the drain instead, and `drain` sets `v3_ready` after removing every
+/// late arrival. A late object has no charge record, so letting the sweep
+/// find it would subtract bytes these zeroed registers never held.
+fn finish_backup_wipe<B: SqlBackend>(rows: &SqlRows<B>, p: &Progress, now: u64) -> R<()> {
     let used = p
         .stream_bytes
         .checked_add(p.wrapper_bytes)
         .ok_or_else(|| RowsError::Storage("kept bytes overflow".into()))?;
-    exec(rows, "UPDATE v2_registers SET used_bytes=?,stream_bytes=?,wrapper_bytes=?,current_rank=0,unspent_allotment=0,claimed_bytes=0,claimed_objects=0,pending_claim_bytes=0,pending_claim_objects=0,abandoned_kept_bytes=0,abandoned_kept_objects=0,deleting_bytes=0,deleting_objects=0,uploaded_bytes=0,unknown_bytes=0,unknown_objects=0,open_claim_count=0,in_flight_deletion_count=0,event_seq=0,watermark=0,halted=0,v3_ready=1,backup_wiping=0,backup_wipe_progress=NULL WHERE id=1", &[used.try_into()?,p.stream_bytes.try_into()?,p.wrapper_bytes.try_into()?])?;
+    let drain = (p.upload_deadline > now)
+        .then(|| {
+            serde_json::to_string(&Drain {
+                until: p.upload_deadline,
+                cursor: None,
+            })
+        })
+        .transpose()
+        .map_err(|e| RowsError::Storage(e.to_string()))?;
+    exec(rows, "UPDATE v2_registers SET used_bytes=?,stream_bytes=?,wrapper_bytes=?,current_rank=0,unspent_allotment=0,claimed_bytes=0,claimed_objects=0,pending_claim_bytes=0,pending_claim_objects=0,abandoned_kept_bytes=0,abandoned_kept_objects=0,deleting_bytes=0,deleting_objects=0,uploaded_bytes=0,unknown_bytes=0,unknown_objects=0,open_claim_count=0,in_flight_deletion_count=0,event_seq=0,watermark=0,halted=0,v3_ready=?,backup_wiping=0,backup_wipe_progress=? WHERE id=1", &[used.try_into()?,p.stream_bytes.try_into()?,p.wrapper_bytes.try_into()?,i64::from(drain.is_none()).into(),drain.map_or(SqlParam::Null, SqlParam::Text)])?;
+    if p.upload_deadline > now {
+        exec(
+            rows,
+            "INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(?,'',NULL,?) ON CONFLICT(kind,task_key) DO UPDATE SET deadline=excluded.deadline",
+            &[DRAIN_TASK.into(), p.upload_deadline.try_into()?],
+        )?;
+    }
     Ok(())
 }
 
@@ -341,7 +436,7 @@ pub(crate) async fn alarm<B: SqlBackend + 'static>(
     _task: super::routes::AlarmTask,
     rows: &SqlRows<B>,
     account: &EngramAccountDo,
-    _now: u64,
+    now: u64,
 ) -> Result<Response> {
     let _writer = account.purge_finish_writer.lock().await;
     let failed = |e: RowsError| Error::RustError(e.to_string());
@@ -388,7 +483,7 @@ pub(crate) async fn alarm<B: SqlBackend + 'static>(
         super::hooks::after_await(account, super::hooks::CrashPoint::WipePage)?;
         rows.atomic(|| save(rows, &p)).map_err(failed)?;
     } else if sql_done {
-        rows.atomic(|| finish_backup_wipe(rows, &p))
+        rows.atomic(|| finish_backup_wipe(rows, &p, now))
             .map_err(failed)?;
     }
     #[cfg(feature = "test-hooks")]
@@ -396,6 +491,116 @@ pub(crate) async fn alarm<B: SqlBackend + 'static>(
     Response::from_json(
         &serde_json::json!({"complete":!active(rows).map_err(failed)?,"table":p.table,"rows_deleted":rows_deleted}),
     )
+}
+
+/// After the wipe pages, wait until no pre-wipe receipt can land bytes, then
+/// delete everything the wipe deletes (every key except recovery wrappers)
+/// one listing page per run, and only then make the account v3-ready. Nothing
+/// can be uploaded under a new claim meanwhile: v3 routes refuse with
+/// `backup_wipe_draining` until `v3_ready` is set. Returns `None` when no
+/// drain page is due.
+pub(crate) async fn drain<B: SqlBackend + 'static>(
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    now: u64,
+) -> Result<Option<Response>> {
+    let failed = |e: RowsError| Error::RustError(e.to_string());
+    #[derive(Deserialize)]
+    struct Due {
+        deadline: u64,
+    }
+    let due = query::<_, Due>(
+        rows,
+        "SELECT deadline FROM v2_tasks WHERE kind=? AND task_key=''",
+        &[DRAIN_TASK.into()],
+    )
+    .map_err(failed)?;
+    if due.first().is_none_or(|task| task.deadline > now) {
+        return Ok(None);
+    }
+    // Wipe pages hold the same lock, so a drain page never interleaves with
+    // a newer wipe's pages. Everything below rereads state under it.
+    let _writer = account.purge_finish_writer.lock().await;
+    let clear_task = || {
+        exec(
+            rows,
+            "DELETE FROM v2_tasks WHERE kind=? AND task_key=''",
+            &[DRAIN_TASK.into()],
+        )
+        .map(|_| ())
+    };
+    let Some(mut d) = load_drain(rows).map_err(failed)? else {
+        // A newer wipe took over the deadline, or the drain already finished.
+        rows.atomic(clear_task).map_err(failed)?;
+        return Ok(Some(Response::ok("no backup wipe drain")?));
+    };
+    if now < d.until {
+        rows.atomic(|| {
+            exec(
+                rows,
+                "UPDATE v2_tasks SET deadline=? WHERE kind=? AND task_key=''",
+                &[d.until.try_into()?, DRAIN_TASK.into()],
+            )
+            .map(|_| ())
+        })
+        .map_err(failed)?;
+        return Ok(Some(Response::ok("backup wipe drain waiting")?));
+    }
+    let identity = rows
+        .account_identity()
+        .map_err(failed)?
+        .ok_or_else(|| Error::RustError("drain account identity missing".into()))?;
+    let prefix = format!("{identity}/");
+    let wrapper = format!("{prefix}wrapper/");
+    let bucket = account.env.bucket("ENGRAM_OBJECTS")?;
+    let mut list = bucket.list().prefix(prefix).limit(1000);
+    if let Some(cursor) = &d.cursor {
+        list = list.start_after(cursor.clone());
+    }
+    let page = list.execute().await?;
+    let objects = page.objects();
+    if page.truncated() && objects.is_empty() {
+        return Err(Error::RustError("drain R2 cursor did not advance".into()));
+    }
+    if let Some(last) = objects.last() {
+        d.cursor = Some(last.key());
+    }
+    let keys = objects
+        .iter()
+        .map(|o| o.key())
+        .filter(|key| !key.starts_with(&wrapper))
+        .collect::<Vec<_>>();
+    let deleted = keys.len();
+    if !keys.is_empty() {
+        bucket.delete_multiple(keys).await?;
+    }
+    let done = !page.truncated();
+    rows.atomic(|| {
+        if done {
+            // The v3 counters stayed zero since the wipe: nothing could be
+            // claimed while the account was not ready, and late uploads
+            // never touch registers. The kept charge is streams and wrappers.
+            exec(
+                rows,
+                "UPDATE v2_registers SET used_bytes=stream_bytes+wrapper_bytes,v3_ready=1,backup_wipe_progress=NULL WHERE id=1 AND backup_wiping=0 AND v3_ready=0",
+                &[],
+            )?;
+            clear_task()
+        } else {
+            let progress =
+                serde_json::to_string(&d).map_err(|e| RowsError::Storage(e.to_string()))?;
+            exec(
+                rows,
+                "UPDATE v2_registers SET backup_wipe_progress=? WHERE id=1 AND backup_wiping=0 AND v3_ready=0",
+                &[progress.into()],
+            )
+            .map(|_| ())
+        }
+    })
+    .map_err(failed)?;
+    Ok(Some(Response::from_json(
+        &serde_json::json!({"drained":done,"deleted":deleted}),
+    )?))
 }
 
 #[cfg(feature = "test-hooks")]
@@ -432,6 +637,10 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
             )
             .await
         }
+        Some("drain") => match drain(rows, account, rows.request_time()).await? {
+            Some(response) => Ok(response),
+            None => Response::from_json(&serde_json::json!({"due":false})),
+        },
         Some("manual") => {
             account.v3_hooks.borrow_mut().wipe_manual = data["on"].as_bool().unwrap_or(false);
             Response::ok("configured")

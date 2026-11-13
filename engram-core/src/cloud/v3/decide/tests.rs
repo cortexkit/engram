@@ -763,6 +763,78 @@ fn deletion_halt_does_not_move_counters_for_a_partial_batch() {
     assert!(s.deletions.is_empty());
 }
 
+fn abandoned(n: u8) -> Candidate {
+    Candidate {
+        object: listed(n, 0),
+        first_seen: 0,
+        uncharged: false,
+        abandoned: true,
+    }
+}
+
+#[test]
+fn dropping_an_abandoned_candidate_releases_its_kept_charge_once() {
+    let mut s = store();
+    bind(&mut s, 10, 1, 0);
+    // A fresh pending claim names id 22 (C4): its abandoned candidate is an
+    // anomaly. Id 20 already has deletion history. Neither is deleted, and
+    // both objects stay in R2 as ordinary charged objects.
+    session_claim(&mut s, 10, 1, 1, &[id(22)], 0);
+    deleted_history(&mut s, 71, &[20], 5, Some(6));
+    s.registers.used_bytes += 2;
+    s.registers.claimed_bytes += 2;
+    s.registers.claimed_objects += 2;
+    s.registers.abandoned_kept_bytes = 2;
+    s.registers.abandoned_kept_objects = 2;
+    for n in [20, 22] {
+        s.candidates.insert(id(n), abandoned(n));
+    }
+    let before = s.registers.clone();
+    let claim = claim_deletion(&s, id(70), 1).unwrap();
+    assert_eq!(claim.anomalies, vec![id(22)]);
+    s.apply(&claim.effects).unwrap();
+    assert!(s.candidates.is_empty());
+    assert!(!s.deletions.contains_key(&id(70)));
+    assert_eq!(s.registers.abandoned_kept_bytes, 0);
+    assert_eq!(s.registers.abandoned_kept_objects, 0);
+    assert_eq!(s.registers.used_bytes, before.used_bytes);
+    assert_eq!(s.registers.claimed_bytes, before.claimed_bytes);
+    assert_eq!(s.registers.deleting_bytes, 0);
+    // The released bytes are now ordinary live bytes.
+    assert_eq!(
+        s.registers.live_bytes().unwrap(),
+        before.live_bytes().unwrap() + 2
+    );
+    // The candidate records are gone, so nothing is released a second time.
+    assert!(claim_deletion(&s, id(72), 1).unwrap().effects.is_empty());
+
+    // A halt later in the same range discards the candidate removals, so the
+    // kept charge must not move either.
+    let mut s = store();
+    deleted_history(&mut s, 71, &[20], 5, Some(6));
+    s.registers.used_bytes = 2;
+    s.registers.claimed_bytes = 2;
+    s.registers.claimed_objects = 2;
+    s.registers.abandoned_kept_bytes = 1;
+    s.registers.abandoned_kept_objects = 1;
+    s.candidates.insert(id(20), abandoned(20));
+    s.candidates.insert(
+        id(21),
+        Candidate {
+            abandoned: false,
+            ..abandoned(21)
+        },
+    );
+    let g = generation(1, 1, vec![id(21)]);
+    s.generations.insert(g.key, g);
+    s.apply(&claim_deletion(&s, id(70), GRACE_MS + 1).unwrap().effects)
+        .unwrap();
+    assert!(s.registers.halted);
+    assert_eq!(s.registers.abandoned_kept_bytes, 1);
+    assert_eq!(s.registers.abandoned_kept_objects, 1);
+    assert!(s.candidates.contains_key(&id(20)));
+}
+
 fn deleted_history(
     s: &mut MemStore,
     batch: u8,
