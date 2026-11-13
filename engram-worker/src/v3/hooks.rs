@@ -39,6 +39,7 @@ pub struct Controls {
     pub(crate) sweep_delete_advance: i64,
     pub(crate) sweep_steps: Option<usize>,
     pub(crate) wipe_manual: bool,
+    mirror_put_advance_ms: i64,
 }
 
 impl Controls {
@@ -71,6 +72,12 @@ impl Controls {
 
 /// Call immediately after the named await succeeds, before recording its result.
 pub fn after_await(account: &EngramAccountDo, point: CrashPoint) -> Result<()> {
+    if point == CrashPoint::MirrorPut && crate::test_hooks_enabled(&account.env) {
+        let mut controls = account.v3_hooks.borrow_mut();
+        controls.offset_ms = controls
+            .offset_ms
+            .saturating_add(std::mem::take(&mut controls.mirror_put_advance_ms));
+    }
     if account
         .v3_hooks
         .borrow_mut()
@@ -88,6 +95,8 @@ pub fn after_await(account: &EngramAccountDo, point: CrashPoint) -> Result<()> {
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Command {
     ClockOffset { offset_ms: i64 },
+    MirrorPutAdvance { elapsed_ms: i64 },
+    PublishBatch { data: super::publish::FixtureBatch },
     CrashAfter { point: CrashPoint },
     RunAlarm { task: AlarmTask },
     RunSweepPhase { phase: SweepPhase },
@@ -117,6 +126,10 @@ pub(crate) async fn dispatch<B: SqlBackend + 'static>(
                 Command::ClockOffset { offset_ms } => {
                     account.v3_hooks.borrow_mut().offset_ms = offset_ms
                 }
+                Command::MirrorPutAdvance { elapsed_ms } => {
+                    account.v3_hooks.borrow_mut().mirror_put_advance_ms = elapsed_ms
+                }
+                Command::PublishBatch { data } => return super::publish::fixture_batch(rows, data),
                 Command::CrashAfter { point } => account.v3_hooks.borrow_mut().crash = Some(point),
                 Command::RunAlarm { task } => {
                     return account.run_v3_alarm(task, rows, rows.request_time()).await

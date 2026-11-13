@@ -3092,6 +3092,31 @@ fn v3_reservation_matches_plan(bytes: u64, uploads: u64) -> Result<(), CloudErro
     }
 }
 
+fn v3_publication_bounds(
+    declaration: &client_ops::PublicationDeclaration,
+    manifest: [u8; 16],
+) -> Result<(), CloudError> {
+    use engram_core::cloud::v3::publish_wire::{MAX_CLOSURE, MAX_ENTRIES, MAX_MEMBERSHIPS};
+    // The local declaration omits the root manifest; the Worker's full set
+    // includes it, even when every payload object is reused rather than PUT.
+    let closure = declaration
+        .closure
+        .iter()
+        .map(|claim| claim.object_id)
+        .chain(std::iter::once(manifest))
+        .collect::<std::collections::BTreeSet<_>>();
+    let refusal = if declaration.entries.len() as u64 > MAX_ENTRIES {
+        Some("publication_entry_cap")
+    } else if declaration.support.len() as u64 > MAX_MEMBERSHIPS {
+        Some("publication_support_cap")
+    } else if closure.len() as u64 > MAX_CLOSURE {
+        Some("publication_object_cap")
+    } else {
+        None
+    };
+    refusal.map_or(Ok(()), |code| Err(CloudError::Http(code.into())))
+}
+
 /// Split `claims` into the objects this publication uploads and the ones it
 /// reuses.
 ///
@@ -3637,6 +3662,7 @@ impl CloudTarget {
         let invalid = |error: &dyn std::fmt::Display| CloudError::Http(error.to_string());
         let mut declaration = p.declaration.clone();
         declaration.normalize();
+        v3_publication_bounds(&declaration, p.new_head.object_id)?;
         declaration
             .validate()
             .map_err(|e| CloudError::Http(e.into()))?;
@@ -4135,6 +4161,165 @@ impl CloudTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v3_publish_refuses_65537_objects_before_any_network_or_staging_read() {
+        use client_ops::{
+            PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
+            PublishClaim,
+        };
+        use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+        let directory = crate::session::TestDirectory(std::env::temp_dir().join(format!(
+            "engram-publish-bound-{}-{}",
+            std::process::id(),
+            now_ms()
+        )));
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let store = engram_store::EngramStore::open(&StorageDescriptor {
+            module_id: "publish-bound".into(),
+            storage_namespace: "engram".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: directory.0.join("store.db").to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let target = CloudTarget::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "unused".into(),
+            None,
+        );
+        let mut args = PublishArgs {
+            account_id: [1; 16],
+            journal_cursor: (0, [0; 16]),
+            commit_hash: [0; 32],
+            control_head: [0; 32],
+            device_pseudonym: [2; 16],
+            pub_id: [3; 16],
+            rank: 1,
+            declaration: PublicationDeclaration {
+                entries: vec![PublicationEntry {
+                    entry_pseudonym: [4; 16],
+                    disposition: PublicationDisposition::Captured,
+                    object_count: 65_535,
+                }],
+                closure: (1..65_536u128)
+                    .map(|n| PublishClaim {
+                        object_id: n.to_be_bytes(),
+                        object_type: 0,
+                        wire_len: 1,
+                        wire_b3: [0; 32],
+                    })
+                    .collect(),
+                support: (1..65_536u128)
+                    .map(|n| PublicationSupport {
+                        entry_pseudonym: [4; 16],
+                        object_id: n.to_be_bytes(),
+                    })
+                    .collect(),
+            },
+            reused_object_ids: vec![],
+            store: &store,
+            staging_dir: directory.0.join("missing-staging"),
+            expected_head: None,
+            new_head: WireRefOwned { object_id: [0; 16] },
+            test_expire_after_reserve: false,
+            test_lapse_stored_reservation: false,
+            test_stop_after_first_upload: false,
+            progress: None,
+        };
+        // 65,535 payload objects plus the root pass admission and reach the
+        // intentionally absent manifest; no credentials or network are needed.
+        assert!(matches!(
+            target.publish(&args),
+            Err(CloudError::StagingMissing(_))
+        ));
+        args.declaration.entries[0].object_count += 1;
+        args.declaration.closure.push(PublishClaim {
+            object_id: 65_536u128.to_be_bytes(),
+            object_type: 0,
+            wire_len: 1,
+            wire_b3: [0; 32],
+        });
+        args.declaration.support.push(PublicationSupport {
+            entry_pseudonym: [4; 16],
+            object_id: 65_536u128.to_be_bytes(),
+        });
+        assert!(
+            args.declaration.validate().is_ok(),
+            "the old payload-only gate admitted this graph"
+        );
+        assert!(
+            matches!(target.publish(&args), Err(CloudError::Http(code)) if code == "publication_object_cap")
+        );
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn v3_publication_bounds_include_manifest_and_shared_caps() {
+        use engram_core::{
+            client_ops::{
+                PublicationDeclaration, PublicationDisposition, PublicationEntry,
+                PublicationSupport, PublishClaim,
+            },
+            cloud::v3::publish_wire::{MAX_CLOSURE, MAX_ENTRIES, MAX_MEMBERSHIPS},
+        };
+        assert_eq!(engram_core::staging::GENERATION_CLOSURE_LIMIT, MAX_CLOSURE);
+        assert_eq!(client_ops::PUBLICATION_ENTRY_CAP as u64, MAX_ENTRIES);
+        assert_eq!(client_ops::PUBLICATION_SUPPORT_CAP as u64, MAX_MEMBERSHIPS);
+        let mut declaration = PublicationDeclaration {
+            entries: vec![],
+            closure: (1..MAX_CLOSURE)
+                .map(|n| PublishClaim {
+                    object_id: (n as u128).to_be_bytes(),
+                    object_type: 0,
+                    wire_len: 1,
+                    wire_b3: [0; 32],
+                })
+                .collect(),
+            support: vec![],
+        };
+        assert!(v3_publication_bounds(&declaration, [0; 16]).is_ok());
+        declaration.closure.push(PublishClaim {
+            object_id: (MAX_CLOSURE as u128).to_be_bytes(),
+            object_type: 0,
+            wire_len: 1,
+            wire_b3: [0; 32],
+        });
+        assert!(
+            matches!(v3_publication_bounds(&declaration, [0; 16]), Err(CloudError::Http(code)) if code == "publication_object_cap")
+        );
+        declaration.closure.clear();
+        declaration.entries = vec![
+            PublicationEntry {
+                entry_pseudonym: [1; 16],
+                disposition: PublicationDisposition::Captured,
+                object_count: 0,
+            };
+            MAX_ENTRIES as usize
+        ];
+        declaration.support = vec![
+            PublicationSupport {
+                entry_pseudonym: [1; 16],
+                object_id: [1; 16],
+            };
+            MAX_MEMBERSHIPS as usize
+        ];
+        assert!(v3_publication_bounds(&declaration, [0; 16]).is_ok());
+        declaration.support.push(declaration.support[0].clone());
+        assert!(
+            matches!(v3_publication_bounds(&declaration, [0; 16]), Err(CloudError::Http(code)) if code == "publication_support_cap")
+        );
+        declaration.support.pop();
+        declaration.entries.push(declaration.entries[0].clone());
+        assert!(
+            matches!(v3_publication_bounds(&declaration, [0; 16]), Err(CloudError::Http(code)) if code == "publication_entry_cap")
+        );
+    }
 
     #[test]
     fn v3_reservation_bytes_must_match_the_upload_plan() {

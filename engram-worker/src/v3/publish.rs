@@ -449,6 +449,12 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                 request,
                 &keys,
                 now,
+                || {
+                    let now = crate::request_now(req, &account.env)?;
+                    #[cfg(feature = "test-hooks")]
+                    let now = account.v3_hooks.borrow().clock(&account.env, now);
+                    Ok(now)
+                },
             )
             .await
         }
@@ -471,6 +477,80 @@ struct Prepared {
     uploads: Vec<UploadProof>,
     entries: Vec<(Id, u8)>,
 }
+
+// Scale tests seed acknowledged uploads instead of issuing 65,536 object PUTs.
+// Commit still verifies every authentic upload receipt against persisted claims.
+#[cfg(feature = "test-hooks")]
+#[derive(Deserialize)]
+pub(crate) struct FixtureBatch {
+    pub_id: Hex<16>,
+    device: Hex<16>,
+    seq: u64,
+}
+
+#[cfg(feature = "test-hooks")]
+pub(crate) fn fixture_batch<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    fixture: FixtureBatch,
+) -> Result<Response> {
+    use engram_core::cloud::v3::store::{Batch, BatchKey, BatchState, Effect, SeqKey, Settlement};
+    let store = SqlStore::new(rows).map_err(|e| worker::Error::RustError(e.code().into()))?;
+    let result = store.transaction(|| {
+        let mut reservation = open(
+            &store,
+            fixture.pub_id.0,
+            fixture.device.0,
+            rows.request_time(),
+        )?;
+        if fixture.seq >= 16 {
+            return Err(Refusal::InvalidInput);
+        }
+        let key = BatchKey {
+            domain: Domain::Publish,
+            owner: fixture.pub_id.0,
+            seq_key: SeqKey::BatchSeq(fixture.seq),
+        };
+        let claims = (fixture.seq * 4096 + 1..=(fixture.seq + 1) * 4096)
+            .map(|n| engram_core::client_ops::PublishClaim {
+                object_id: (n as u128).to_be_bytes(),
+                object_type: if n == 1 { 2 } else { 0 },
+                wire_len: 71 * 1024 * 1024 * 1024 / 65_536,
+                wire_b3: [0x51; 32],
+            })
+            .collect::<Vec<_>>();
+        let bytes: u64 = claims.iter().map(|c| c.wire_len).sum();
+        let mut registers = store.registers()?;
+        registers.unspent_allotment -= bytes;
+        registers.claimed_bytes += bytes;
+        registers.claimed_objects += claims.len() as u64;
+        registers.pending_claim_bytes += bytes;
+        registers.pending_claim_objects += claims.len() as u64;
+        reservation.unspent -= bytes;
+        let batch = Batch {
+            key,
+            batch_id: ((fixture.seq + 1) as u128).to_be_bytes(),
+            device: fixture.device.0,
+            expires_at: reservation.expires_at,
+            settlements: vec![Settlement::Pending; claims.len()],
+            claims,
+            state: BatchState::Open,
+            named_seq: 0,
+        };
+        let mut open = store.open_batches()?;
+        open.insert(key);
+        store.apply(&[
+            Effect::Reservation(reservation),
+            Effect::Registers(registers),
+            Effect::Batches {
+                put: vec![batch],
+                remove: vec![],
+                open,
+            },
+        ])?;
+        Ok(Reply::Staged)
+    });
+    respond(result)
+}
 fn prepare<B: SqlBackend>(
     rows: &SqlRows<B>,
     store: &SqlStore<'_, B>,
@@ -485,22 +565,49 @@ fn prepare<B: SqlBackend>(
     if b.device.0 != device {
         return Err(Refusal::HeadConflict);
     }
-    let pages = query::<_,StageRow>(rows,"SELECT page,bytes,running_hash FROM v3_staging WHERE pub_id=? AND page>=0 ORDER BY page LIMIT 33", &[blob(pub_id)])?;
-    if pages.len() as u64 != b.page_count {
+    #[derive(Deserialize)]
+    struct PageCount {
+        count: u64,
+    }
+    let staged = query::<_, PageCount>(
+        rows,
+        "SELECT COUNT(*) AS count FROM v3_staging WHERE pub_id=? AND page>=0",
+        &[blob(pub_id)],
+    )?;
+    if staged.first().map(|r| r.count) != Some(b.page_count) {
         return Err(Refusal::InvalidInput);
     }
     let mut running = publication::chain_start(pub_id, device, b.rank, counts(b));
-    let mut payload = Vec::new();
-    for (index, row) in pages.iter().enumerate() {
+    // Counts are bounded at CommitBegin. Reserve the exact encoded length so
+    // Vec growth cannot leave a second declaration-sized allocation live.
+    let expected_bytes = b
+        .entry_count
+        .checked_mul(21)
+        .and_then(|n| n.checked_add(b.member_count.checked_mul(16)?))
+        .and_then(|n| n.checked_add(b.upload_count.checked_mul(89)?))
+        .and_then(|n| n.checked_add(8))
+        .ok_or(Refusal::InvalidInput)?;
+    if !publish_wire::declaration_size_allowed(usize::try_from(expected_bytes).map_err(invalid)?) {
+        return Err(Refusal::InvalidInput);
+    }
+    let mut payload = Vec::with_capacity(expected_bytes as usize);
+    for index in 0..b.page_count {
+        let row = query::<_, StageRow>(
+            rows,
+            "SELECT page,bytes,running_hash FROM v3_staging WHERE pub_id=? AND page=?",
+            &[blob(pub_id), number(index)?],
+        )?
+        .pop()
+        .ok_or(Refusal::InvalidInput)?;
         let p = Page::decode(&row.bytes).map_err(invalid)?;
         if row.page != index as i64
-            || p.page_index != index as u64
+            || p.page_index != index
             || p.pub_id != pub_id
             || p.control_head != h.control_head.0
         {
             return Err(Refusal::InvalidInput);
         }
-        running = publication::fold_page(&running, index as u64, &row.bytes);
+        running = publication::fold_page(&running, index, &row.bytes);
         if row.running_hash != running {
             return Err(Refusal::SetCorrupt);
         }
@@ -513,6 +620,7 @@ fn prepare<B: SqlBackend>(
         return Err(Refusal::InvalidInput);
     }
     let declaration = Declaration::decode(&payload).map_err(invalid)?;
+    drop(payload);
     if declaration.entries.len() as u64 != b.entry_count
         || declaration.uploads.len() as u64 != b.upload_count
         || declaration
@@ -532,7 +640,7 @@ fn prepare<B: SqlBackend>(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    if full.len() > 65_536 {
+    if full.len() as u64 > publish_wire::MAX_CLOSURE {
         return Err(Refusal::InvalidInput);
     }
     let positions = |ids: &[Id]| -> Decision<Vec<u32>> {
@@ -676,6 +784,7 @@ async fn commit<B: SqlBackend>(
     request: PublishRequest,
     keys: &ReceiptKeys,
     now: u64,
+    server_now: impl Fn() -> Result<u64>,
 ) -> Result<Response> {
     let PublishRequest::Commit {
         pub_id,
@@ -699,7 +808,7 @@ async fn commit<B: SqlBackend>(
         Err(e) => return respond(Err(e)),
         Ok(None) => {}
     }
-    let prepare_checked = || -> Decision<Prepared> {
+    let prepare_checked = |now| -> Decision<Prepared> {
         fence(rows, control_head)?;
         let p = prepare(rows, store, pub_id.0, device, now)?;
         let b = &p.header.begin;
@@ -710,14 +819,20 @@ async fn commit<B: SqlBackend>(
         {
             return Err(Refusal::HeadConflict);
         }
+        Ok(p)
+    };
+    let prepared = match store.transaction(|| {
+        let p = prepare_checked(now)?;
         // Validate receipts and membership before writing an unattached mirror.
+        // Admission consumes the decoded generation; only the mirror set needs
+        // to survive preflight. Reload durable state after the R2 await.
         decide::commit(
             store,
             decide::Commit {
                 pub_id: pub_id.0,
-                expected_manifest: b.expected_manifest_id.map(|id| id.0),
-                generation: p.generation.clone(),
-                uploads: p.uploads.clone(),
+                expected_manifest: p.header.begin.expected_manifest_id.map(|id| id.0),
+                generation: p.generation,
+                uploads: p.uploads,
             },
             Receipts {
                 account: account_id,
@@ -725,9 +840,8 @@ async fn commit<B: SqlBackend>(
             },
             now,
         )?;
-        Ok(p)
-    };
-    let prepared = match store.transaction(prepare_checked) {
+        Ok((p.header, p.set))
+    }) {
         Ok(p) => p,
         Err(e) => return respond_commit_error(rows, store, pub_id.0, device, now, e),
     };
@@ -735,24 +849,26 @@ async fn commit<B: SqlBackend>(
         Ok(h) => h,
         Err(e) => return respond(Err(e)),
     };
-    let mirror = GenerationMirror {
-        device,
-        rank: *rank,
-        pub_id: pub_id.0,
-        manifest_id: manifest_id.0,
-        commit_hash: hash,
-        head_hash: head_hash.0,
-        published_at: prepared.header.published_at,
-        state: 0,
-        quarantined_at: None,
-        set_version: 0,
-        object_count: prepared.set.full.len() as u64,
-        mirror_written: true,
-        set: prepared.set,
-    };
-    let bytes = match mirror.encode() {
-        Ok(b) => b,
-        Err(_) => return respond(Err(Refusal::InvalidInput)),
+    let bytes = {
+        let mirror = GenerationMirror {
+            device,
+            rank: *rank,
+            pub_id: pub_id.0,
+            manifest_id: manifest_id.0,
+            commit_hash: hash,
+            head_hash: head_hash.0,
+            published_at: prepared.0.published_at,
+            state: 0,
+            quarantined_at: None,
+            set_version: 0,
+            object_count: prepared.1.full.len() as u64,
+            mirror_written: true,
+            set: prepared.1,
+        };
+        match mirror.encode() {
+            Ok(b) => b,
+            Err(_) => return respond(Err(Refusal::InvalidInput)),
+        }
     };
     let mirror_key = format!(
         "{}/gen/{}/{:016}/{}",
@@ -777,18 +893,26 @@ async fn commit<B: SqlBackend>(
         });
     #[cfg(feature = "test-hooks")]
     super::hooks::after_await(account, super::hooks::CrashPoint::MirrorPut)?;
+    let admission_now = std::cell::Cell::new(now);
     let result = store.transaction(|| {
+        // R2 can take us past reservation or upload-proof expiry. Sample the
+        // server clock inside admission, with no await before applying effects.
+        let now = server_now().map_err(corrupt)?;
+        admission_now.set(now);
         fence(rows,control_head)?;
         if let Some(reply) = committed(rows,store,&request,device)? { return Ok(reply); }
         // No await may split this reload, admission and effect application.
-        let p = prepare_checked()?;
+        let p = prepare_checked(now)?;
         let b = &p.header.begin;
         let effects=decide::commit(store,decide::Commit {pub_id:pub_id.0,expected_manifest:b.expected_manifest_id.map(|id|id.0),generation:p.generation,uploads:p.uploads},Receipts {account:account_id,keys},now)?;
-        let sets=SetStore::new(rows)?;
-        let owner=OwnerKey::generation(device,*rank,0);
-        let encoded=p.set.encode().map_err(invalid)?;
-        let chunks=encoded.chunks(512*1024).map(<[u8]>::to_vec).collect::<Vec<_>>();
-        sets.put_chunks(owner,&chunks)?;
+        {
+            let sets=SetStore::new(rows)?;
+            let owner=OwnerKey::generation(device,*rank,0);
+            let encoded=p.set.encode().map_err(invalid)?;
+            drop(p.set);
+            let chunks=encoded.chunks(512*1024).collect::<Vec<_>>();
+            sets.put_chunks(owner,&chunks)?;
+        }
         store.apply(&effects)?;
         exec(rows,"UPDATE v3_generations SET commit_hash=?,head_hash=?,published_at=?,mirror_state=1 WHERE device=? AND rank=?", &[blob(hash),blob(head_hash.0),number(p.header.published_at)?,blob(device),number(*rank)?])?;
         exec(rows,"UPDATE v2_registers SET current_rank=MAX(current_rank,?) WHERE id=1", &[number(*rank)?])?;
@@ -807,7 +931,7 @@ async fn commit<B: SqlBackend>(
     });
     match result {
         Ok(reply) => respond(Ok(reply)),
-        Err(e) => respond_commit_error(rows, store, pub_id.0, device, now, e),
+        Err(e) => respond_commit_error(rows, store, pub_id.0, device, admission_now.get(), e),
     }
 }
 fn respond_commit_error<B: SqlBackend>(

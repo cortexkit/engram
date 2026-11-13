@@ -155,11 +155,20 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
         chunks: bool,
     ) -> Result<Vec<u8>> {
         let bytes = encode(value);
+        self.encode_record_bytes(owner, bytes, chunks)
+    }
+
+    fn encode_record_bytes(
+        &self,
+        owner: OwnerKey,
+        bytes: Vec<u8>,
+        chunks: bool,
+    ) -> Result<Vec<u8>> {
         if !chunks && bytes.len() <= BLOB_CHUNK {
             SetStore::prepared(self.rows).delete_set(owner)?;
             return Ok([&[0], bytes.as_slice()].concat());
         }
-        let pieces: Vec<_> = bytes.chunks(BLOB_CHUNK).map(<[u8]>::to_vec).collect();
+        let pieces: Vec<_> = bytes.chunks(BLOB_CHUNK).collect();
         SetStore::prepared(self.rows).put_chunks(owner, &pieces)?;
         let mut descriptor = vec![1];
         owner.kind.write(&mut descriptor);
@@ -365,6 +374,27 @@ fn encode<T: Binary>(value: &T) -> Vec<u8> {
     let mut out = vec![1];
     value.write(&mut out);
     out
+}
+
+fn immutable_generation_bytes(g: &Generation) -> Vec<u8> {
+    // Serialize the existing Generation layout directly from its borrowed ID
+    // vectors, avoiding a deep clone of every section. Mutable state and floors
+    // live in keyed SQL rows, so the payload uses Retained and an empty floor set.
+    // Fixed fields occupy 82 bytes, each section adds a 16-byte key and 8-byte
+    // count, and each full/root/section object ID occupies another 16 bytes.
+    let ids = g.full.len()
+        + g.generation_section.len()
+        + g.sections.values().map(Vec::len).sum::<usize>();
+    let mut bytes = Vec::with_capacity(82 + 24 * g.sections.len() + 16 * ids);
+    bytes.push(1);
+    g.key.write(&mut bytes);
+    GenerationState::Retained.write(&mut bytes);
+    g.manifest.write(&mut bytes);
+    g.full.write(&mut bytes);
+    g.generation_section.write(&mut bytes);
+    g.sections.write(&mut bytes);
+    BTreeSet::<Id>::new().write(&mut bytes);
+    bytes
 }
 fn decode<T: Binary>(bytes: &[u8]) -> Result<T> {
     let mut input = bytes;
@@ -1327,13 +1357,12 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                 if previous.as_ref()==Some(g) {return Ok(());}
                 // The payload encodes the immutable snapshot; mutable state
                 // and floors are read from keyed SQL rows.
-                let mut immutable=g.clone();immutable.floors.clear();immutable.state=GenerationState::Retained;
-                let same_snapshot=previous.is_some_and(|mut old| {old.floors.clear();old.state=GenerationState::Retained;old==immutable});
+                let same_snapshot=previous.is_some_and(|old| old.key==g.key && old.manifest==g.manifest && old.full==g.full && old.generation_section==g.generation_section && old.sections==g.sections);
                 let payload=if same_snapshot {
                     #[derive(Deserialize)] struct Payload {#[serde(with="serde_bytes")] payload:Vec<u8>}
                     self.query::<Payload>("SELECT payload FROM v3_generations WHERE device=? AND rank=?",&[blob(g.key.device),number(g.key.rank)?])?.pop().ok_or(Refusal::SetCorrupt)?.payload
                 } else {
-                    let payload=self.encode_record(key,&immutable,true)?;
+                    let payload=self.encode_record_bytes(key,immutable_generation_bytes(g),true)?;
                     super::retention::preserve_generation_metadata(self.rows,g.key,payload)?
                 };
                 let (state,at)=match g.state{GenerationState::Retained=>(0,SqlParam::Null),GenerationState::Quarantined(at)=>(1,number(at)?),GenerationState::Retired=>(2,SqlParam::Null),GenerationState::Removing=>(3,SqlParam::Null)};
@@ -1537,6 +1566,27 @@ pub(crate) fn clear_writes() {
 
 #[cfg(test)]
 mod snapshot_tests {
+    #[test]
+    fn immutable_generation_encoding_matches_existing_codec() {
+        use super::*;
+        let mut generation = Generation {
+            key: GenerationKey {
+                device: [1; 16],
+                rank: 7,
+            },
+            state: GenerationState::Quarantined(123),
+            manifest: [2; 16],
+            full: vec![[2; 16], [3; 16]],
+            generation_section: vec![[2; 16]],
+            sections: BTreeMap::from([([4; 16], vec![[3; 16]])]),
+            floors: BTreeSet::from([[4; 16]]),
+        };
+        let borrowed = immutable_generation_bytes(&generation);
+        generation.state = GenerationState::Retained;
+        generation.floors.clear();
+        assert_eq!(borrowed, encode(&generation));
+        assert_eq!(decode::<Generation>(&borrowed), Ok(generation));
+    }
     use super::*;
     use crate::rows_sql::{CountingSql, InstanceGauge, RequestCounters};
     use engram_core::cloud::v3::decide::{self, ClaimRequest};
