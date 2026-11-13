@@ -539,8 +539,9 @@ fn v3_sweep_scan_retry_keeps_an_object_pinned_after_the_mark() {
 }
 
 /// A candidate is missing from R2. After the sweep's HEAD sees it absent, the
-/// id is uploaded again (after a claim when `claim`) before the sweep's
-/// transaction runs. A later sweep, whose mark leaves the upload out and which
+/// id is uploaded again before the sweep's transaction runs; when `claim` is
+/// set, an open publish claim for the id (a pending C4 upload claim) is
+/// admitted first, as a real client must before its PUT. A later sweep, whose mark leaves the upload out and which
 /// sees a pin admitted after that mark, must still keep it.
 fn missing_head_race(claim: bool) {
     let (_h, t) = setup();
@@ -554,11 +555,13 @@ fn missing_head_race(claim: bool) {
     t.run("Scan");
     assert!(t.exists(t.key(ID)));
     if claim {
-        // The claim makes the absence stale: nothing is recorded or refunded.
+        // The open claim shows the HEAD's absence is out of date: nothing is
+        // recorded and the old upload's quota is not released.
         assert_eq!(t.count("v3_deletion_batches"), 0);
         assert_eq!(t.reg("used_bytes"), 7);
     } else {
-        // The absence names no upload, so no later listing can match it.
+        // The record has no deletion time, so it names no R2 upload time that
+        // a later listing of the id could equal; it can never be retried.
         assert_eq!(
             t.query("SELECT state,deleted_at FROM v3_deletion_batches"),
             json!([{"state":2,"deleted_at":null}])
@@ -603,7 +606,9 @@ fn v3_sweep_pin_on_quarantined_generation_protects_its_closure() {
     let device = [1u8; 16];
     let manifest = [10u8; 16];
     let pin_id = [50u8; 16];
-    // ID is in the closure but in no floor section.
+    // ID is in `full` but not in `generation_section` or any floor section,
+    // so before the fix nothing protected it once the generation was
+    // quarantined.
     expect(&t.hook(json!({"operation":"retention_fixture","data":{"action":"seed","device":device,"rank":1,"manifest":manifest,"full":vec![ID,manifest],"generation_section":vec![manifest],"sections":[],"state":1,"at":now,"published_at":0,"head":false,"captured":[]}})),200);
     t.run("Mark");
     expect(

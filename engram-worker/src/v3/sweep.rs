@@ -620,8 +620,10 @@ async fn run_inner<B: SqlBackend + 'static>(
         return Ok("sweep disabled");
     }
     let store = SqlStore::new(rows).map_err(core)?;
-    if abandon_stale(rows, &store, now)? {
-        return Ok("sweep abandoned");
+    if let Some(p) = progress(rows)? {
+        if abandon_stale(rows, &store, p, now)? {
+            return Ok("sweep abandoned");
+        }
     }
     if requested == Some(SweepPhase::Mark) || progress(rows)?.is_none_or(|p| p.finished) {
         if requested.is_none() && task(rows)?.is_some_and(|t| t.deadline > now) {
@@ -642,16 +644,16 @@ async fn run_inner<B: SqlBackend + 'static>(
         if account.sweep_frozen().await.map_err(error)? || !allowed(rows)? {
             return Ok("sweep disabled");
         }
-        // Every step rechecks the one-day mark limit: earlier steps of this
-        // alarm awaited R2 and may have carried it past the deadline.
-        if abandon_stale(rows, &store, fresh(account, now))? {
-            return Ok("sweep abandoned");
-        }
         let Some(p) = progress(rows)? else {
             return Ok("sweep idle");
         };
         if p.finished {
             break;
+        }
+        // Every step rechecks the one-day mark limit: earlier steps of this
+        // alarm awaited R2 and may have carried it past the deadline.
+        if abandon_stale(rows, &store, p.clone(), fresh(account, now))? {
+            return Ok("sweep abandoned");
         }
         if let Some(phase) = requested {
             let matches = phase == p.phase
@@ -672,10 +674,12 @@ async fn run_inner<B: SqlBackend + 'static>(
 
 /// Abandon an unfinished sweep whose mark is a day old at `now`. Releasing the
 /// mark leaves the completed candidates and the event watermark untouched.
-fn abandon_stale<B: SqlBackend>(rows: &SqlRows<B>, store: &SqlStore<'_, B>, now: u64) -> R<bool> {
-    let Some(mut p) = progress(rows)? else {
-        return Ok(false);
-    };
+fn abandon_stale<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    store: &SqlStore<'_, B>,
+    mut p: Progress,
+    now: u64,
+) -> R<bool> {
     if p.finished || now < p.epoch.saturating_add(DAY) {
         return Ok(false);
     }
@@ -811,8 +815,9 @@ async fn scan_step<B: SqlBackend + 'static>(
         // the contributors a retry is checked against are still current when
         // its fence is installed.
         let halted = rows.atomic(|| {
-            // Retry batches count towards this epoch's batch limit, so the
-            // fenced deletion batches stay within what admission snapshots.
+            // Retry batches count towards this epoch's MAX_BATCHES limit.
+            // Admission loads every unfinished batch's members at once and
+            // refuses more than MAX_BATCHES of them as corrupt.
             // The batch number is taken only if a retry batch is created.
             let mut reserved = p.clone();
             let retry_batch = if p.batches < MAX_BATCHES {
