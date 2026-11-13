@@ -3,6 +3,23 @@ use std::collections::BTreeMap;
 use engram_core::staging::GenerationClosureOverCap;
 use engram_store::{GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip};
 
+pub(crate) fn run<T>(
+    log: &mut dyn std::io::Write,
+    mut capture: impl FnMut(&mut RepoBudget) -> T,
+) -> T {
+    let mut budget = RepoBudget::default();
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        budget.changed = false;
+        let result = capture(&mut budget);
+        if !budget.changed {
+            return result;
+        }
+        budget.log_replan(attempt, log);
+    }
+}
+
 /// Replanning only removes repo entries (or their optional carried copies).
 /// Every retry makes progress, while module-only refusals keep their original
 /// diagnostic and still count as capture failures.
@@ -11,6 +28,7 @@ pub(crate) struct RepoBudget {
     /// Original projected object count and permission to try a last-good copy.
     pub skipped: BTreeMap<String, (u64, bool)>,
     pub changed: bool,
+    replan: Option<String>,
 }
 
 impl RepoBudget {
@@ -20,21 +38,28 @@ impl RepoBudget {
     pub fn refusal(
         &mut self,
         projection: &BTreeMap<String, u64>,
+        captured: &BTreeMap<String, u64>,
         error: GenerationClosureOverCap,
     ) -> (String, String) {
         let repos = projection.iter().filter(|(id, _)| {
             id.starts_with("repo/") && self.skipped.get(*id).is_none_or(|(_, carry)| *carry)
         });
-        let rank = |(a_id, a_count): &(&String, &u64), (b_id, b_count): &(&String, &u64)| {
-            a_count.cmp(b_count).then_with(|| b_id.cmp(a_id))
-        };
         // An optional old copy must never displace a fresh entry that fits.
-        let largest = repos
-            .clone()
-            .filter(|(id, _)| self.skipped.contains_key(*id))
-            .max_by(rank)
-            .or_else(|| repos.max_by(rank));
-        if let Some((id, &objects)) = largest {
+        let mut repos: Vec<_> = repos.collect();
+        repos.sort_by(|(a_id, a_count), (b_id, b_count)| {
+            self.skipped
+                .contains_key(*b_id)
+                .cmp(&self.skipped.contains_key(*a_id))
+                .then_with(|| b_count.cmp(a_count))
+                .then_with(|| a_id.cmp(b_id))
+        });
+        let mut remaining = error.used;
+        let mut dropped_entries = 0;
+        let mut dropped_objects = 0u64;
+        for (id, &objects) in repos {
+            if remaining <= error.limit {
+                break;
+            }
             match self.skipped.get_mut(id) {
                 Some((_, carry)) => {
                     // A carried copy is optional too: it must not consume room
@@ -46,8 +71,41 @@ impl RepoBudget {
                 }
             }
             self.changed = true;
+            dropped_entries += 1;
+            dropped_objects = dropped_objects.saturating_add(objects);
+            remaining = remaining.saturating_sub(objects);
+        }
+        if dropped_entries > 0 {
+            let mut contributors: Vec<_> = projection.iter().collect();
+            contributors.sort_by(|(a_id, a_count), (b_id, b_count)| {
+                b_count.cmp(a_count).then_with(|| a_id.cmp(b_id))
+            });
+            let contributors = contributors
+                .into_iter()
+                .take(8)
+                .map(|(id, objects)| {
+                    let actual = captured.get(id).copied().unwrap_or(0);
+                    let reserved = if captured.contains_key(id) {
+                        0
+                    } else {
+                        *objects
+                    };
+                    format!("{id}:captured={actual},reserved={reserved}")
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.replan = Some(format!(
+                "projected={} limit={} dropped_entries={dropped_entries} dropped_objects={dropped_objects} contributors=[{contributors}] reason={}",
+                error.used, error.limit, error.detail,
+            ));
         }
         ("generation_closure_over_cap".into(), error.to_string())
+    }
+
+    pub fn log_replan(&self, attempt: u64, log: &mut dyn std::io::Write) {
+        if let Some(replan) = &self.replan {
+            let _ = writeln!(log, "engram: restarting capture after repo object-cap replan: attempt={attempt} {replan}");
+        }
     }
 
     pub fn skips(
@@ -113,8 +171,8 @@ mod tests {
             ("repo/a".into(), 20),
             ("repo/c".into(), 10),
         ]);
-        let error = engram_core::staging::generation_closure_within(&projection, 110).unwrap_err();
-        budget.refusal(&projection, error);
+        let error = engram_core::staging::generation_closure_within(&projection, 130).unwrap_err();
+        budget.refusal(&projection, &BTreeMap::new(), error);
         assert_eq!(
             budget
                 .skipped
@@ -127,7 +185,7 @@ mod tests {
         while engram_core::staging::generation_closure_within(&projection, 110).is_err() {
             let error =
                 engram_core::staging::generation_closure_within(&projection, 110).unwrap_err();
-            budget.refusal(&projection, error);
+            budget.refusal(&projection, &BTreeMap::new(), error);
             projection.retain(|id, _| !budget.skipped.contains_key(id));
         }
         assert_eq!(
@@ -151,8 +209,37 @@ mod tests {
             ("repo/old".into(), 10),
         ]);
         let error = engram_core::staging::generation_closure_within(&projection, 95).unwrap_err();
-        budget.refusal(&projection, error);
+        budget.refusal(&projection, &BTreeMap::new(), error);
         assert_eq!(budget.skipped["repo/old"], (200, false));
         assert!(!budget.skipped.contains_key("repo/fresh"));
+    }
+
+    #[test]
+    fn drops_multiple_carried_copies_before_fresh_entries_and_logs_charges() {
+        let mut budget = RepoBudget::default();
+        budget.skipped.insert("repo/old-a".into(), (200, true));
+        budget.skipped.insert("repo/old-b".into(), (200, true));
+        let projection = BTreeMap::from([
+            ("module/db".into(), 80),
+            ("module/tree".into(), 10),
+            ("repo/fresh".into(), 90),
+            ("repo/old-a".into(), 6),
+            ("repo/old-b".into(), 5),
+        ]);
+        let captured = BTreeMap::from([("module/db".into(), 80)]);
+        let error = engram_core::staging::generation_closure_within(&projection, 180).unwrap_err();
+        budget.refusal(&projection, &captured, error);
+        assert_eq!(budget.skipped["repo/old-a"], (200, false));
+        assert_eq!(budget.skipped["repo/old-b"], (200, false));
+        assert!(!budget.skipped.contains_key("repo/fresh"));
+        let mut log = Vec::new();
+        budget.log_replan(3, &mut log);
+        let log = String::from_utf8(log).unwrap();
+        assert!(
+            log.contains("attempt=3 projected=191 limit=180 dropped_entries=2 dropped_objects=11"),
+            "{log}"
+        );
+        assert!(log.contains("module/db:captured=80,reserved=0"), "{log}");
+        assert!(log.contains("module/tree:captured=0,reserved=10"), "{log}");
     }
 }
