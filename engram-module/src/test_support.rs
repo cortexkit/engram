@@ -11,30 +11,73 @@ mod supervisor_support;
 /// A subc supervisor for unit tests that embed a daemon, launching through the
 /// test privacy trampoline on macOS (see `tests/support/test_supervisor.rs`).
 /// Cargo neither builds that binary for this crate's unit tests nor names its
-/// path, so the tests look for it where any build of the package leaves it:
-/// beside the `deps` directory that holds the unit-test executable.
+/// path, so the tests look for it in the Cargo profile directory, regardless of
+/// where Cargo places the unit-test executable.
 /// `cargo build -p engram-module` or any integration-test build puts it there.
 pub(crate) fn test_supervisor(
     registry: std::sync::Arc<subc_daemon::Registry>,
     policy: subc_daemon::RestartPolicy,
 ) -> subc_daemon::Supervisor {
-    supervisor_support::supervisor_with_test_trampoline(registry, policy, || {
-        let path = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .and_then(std::path::Path::parent)
-            .unwrap()
-            .join("ckdev-privacy-trampoline");
-        // Without it every macOS launch is refused, and the test would fail
-        // later on a module that never started, which names the wrong cause.
+    supervisor_support::supervisor_with_test_trampoline(registry, policy, privacy_trampoline_path)
+}
+
+fn privacy_trampoline_path() -> PathBuf {
+    let path = cortexkit_test_support::cargo_profile_bin("ckdev-privacy-trampoline");
+    // Without it every macOS launch is refused, and the test would fail
+    // later on a module that never started, which names the wrong cause.
+    #[cfg(target_os = "macos")]
+    assert!(
+        path.exists(),
+        "ckdev-privacy-trampoline is not built at {}: run `cargo build -p engram-module \
+         --bin ckdev-privacy-trampoline` first",
+        path.display()
+    );
+    path
+}
+
+#[test]
+fn privacy_trampoline_lookup_supports_both_cargo_layouts() {
+    const EXPECTED: &str = "ENGRAM_TEST_EXPECTED_TRAMPOLINE";
+    if let Some(expected) = std::env::var_os(EXPECTED) {
+        let path = privacy_trampoline_path();
+        assert_eq!(path, PathBuf::from(expected));
+        assert!(path.is_file());
+        return;
+    }
+
+    let root = cortexkit_test_support::ScratchDir::new("engram-trampoline-layout");
+    for (layout, relative_exe) in [
+        ("legacy", "deps/ckdev-layout-test"),
+        ("nested", "build/engram-module/hash/out/ckdev-layout-test"),
+    ] {
+        let profile = root.path().join(layout).join("debug");
+        let executable = profile.join(format!("{relative_exe}{}", std::env::consts::EXE_SUFFIX));
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        // Each fixture has only its own layout, so the nested case cannot
+        // accidentally resolve through a deps directory left by an older Cargo.
+        let expected = profile.join(format!(
+            "ckdev-privacy-trampoline{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        std::fs::write(&expected, b"lookup fixture, never executed").unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        let output = std::process::Command::new(&executable)
+            .args([
+                "--exact",
+                "test_support::privacy_trampoline_lookup_supports_both_cargo_layouts",
+                "--nocapture",
+            ])
+            .env(EXPECTED, &expected)
+            .output()
+            .unwrap();
         assert!(
-            path.exists(),
-            "ckdev-privacy-trampoline is not built at {}: run `cargo build -p engram-module \
-             --bin ckdev-privacy-trampoline` first",
-            path.display()
+            output.status.success(),
+            "{layout} layout: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
-        path
-    })
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+    }
 }
 
 thread_local! {
