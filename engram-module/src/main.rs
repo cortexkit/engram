@@ -30057,6 +30057,74 @@ mod tests {
     }
 
     #[test]
+    fn restore_recovery_before_park_leaves_zero_unrecovered_runs() {
+        use engram_core::restore::{
+            PlannedAction, PlannedChange, PreparedEntry, PreparedNode, RestoreJournal, RestoreState,
+        };
+        let _kdf_slot = crate::test_support::kdf();
+        let id = [0x46; 16];
+        let (path, descriptor, live) = startup_restore_fixture(id, "prepared", false, true);
+        std::fs::write(live.join("data.bin"), b"original data").unwrap();
+        let before = std::fs::read(live.join("data.bin")).unwrap();
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        let mut detail = RestoreRunRows::load(&store, id)
+            .unwrap()
+            .recovery_detail()
+            .unwrap();
+        detail.consented_plan = vec![PlannedChange {
+            entry_id: "configs/tree".into(),
+            path: "data.bin".into(),
+            action: PlannedAction::Replace,
+            bytes: 11,
+            target_fingerprint: Some(*blake3::hash(b"file\0original data").as_bytes()),
+        }];
+        store.delete_restore_run(id).unwrap();
+        let mut journal = StoreJournal {
+            store: &store,
+            restore_id: id,
+            detail,
+        };
+        journal
+            .record_preparation(
+                "configs/tree",
+                RestoreState::Installing,
+                PreparedEntry {
+                    nodes: std::collections::BTreeMap::from([(
+                        "data.bin".into(),
+                        PreparedNode {
+                            digest: *blake3::hash(b"replacement").as_bytes(),
+                            bytes: 11,
+                            symlink: false,
+                        },
+                    )]),
+                    original_absent: false,
+                },
+            )
+            .unwrap();
+        drop(journal);
+        drop(store);
+        assert!(!path
+            .join("restore")
+            .join(hex16(&id))
+            .join("undo/configs_tree")
+            .exists());
+
+        let state = startup_restore_state(&path, &descriptor);
+        let recovered = state.recover_pending_restore_runs().unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].rolled_back, vec!["configs/tree"]);
+        assert_eq!(std::fs::read(live.join("data.bin")).unwrap(), before);
+        assert_eq!(
+            state.store.as_ref().unwrap().restore_rows(id).unwrap()[0].state,
+            "rolled_back"
+        );
+        assert_eq!(state.status(&json!({}))["unrecoveredRestoreRuns"], 0);
+        assert!(state.restore_recovery_refusal().is_none());
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn restore_recovery_continues_after_bad_run() {
         let _kdf_slot = crate::test_support::kdf();
         let bad = [0x01; 16];

@@ -2652,12 +2652,26 @@ impl RestoreRun<'_> {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let state = journal.try_states()?.get(entry_id).copied();
+                let installing =
+                    state == Some(RestoreState::Installing) && !installed_state_recorded;
+                let original_absent = journal
+                    .preparation(entry_id)
+                    .is_some_and(|p| p.original_absent);
+                // Installing is recorded before the original live tree is moved
+                // to undo. A live tree matching the recorded preimage is already
+                // the rollback result; no rename or deletion is needed. A missing
+                // plan or unreadable live tree cannot supply that proof.
+                let live_is_preimage = installing
+                    && !original_absent
+                    && consented_plan.is_some_and(|plan| {
+                        plan.iter().any(|change| {
+                            change.entry_id == entry_id && change.target_fingerprint.is_some()
+                        }) && fs::metadata(live).is_ok()
+                            && preimage_mismatches(entry_id, live, plan)
+                                .is_ok_and(|mismatches| mismatches.is_empty())
+                    });
                 let nothing_parked = state == Some(RestoreState::Prepared)
-                    || (state == Some(RestoreState::Installing)
-                        && !installed_state_recorded
-                        && journal
-                            .preparation(entry_id)
-                            .is_some_and(|p| p.original_absent));
+                    || (installing && (original_absent || live_is_preimage));
                 if state == Some(RestoreState::RolledBack) {
                     return Ok(());
                 }
@@ -3085,6 +3099,52 @@ mod tests {
         let (item, (oid, bytes)) = item_for("a.toml", b"alpha = 2\n", [1; 16]);
         let source = MemSource(HashMap::from([(oid, bytes)]));
         (work, live, source, vec![entry("configs/tree", vec![item])])
+    }
+
+    #[test]
+    fn installing_before_park_recovers_from_matching_live_preimage() {
+        let (work, live, source, entries) = run_setup("before-park-preimage");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
+        fs::write(live.join("owner-only"), b"preserve this too").unwrap();
+        let before = fs::read(live.join("a.toml")).unwrap();
+        let run = RestoreRun {
+            scratch_dirs: Default::default(),
+            targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal::default();
+        run.prepare(&entries, &mut journal).unwrap();
+        let plan = run.plan_entry("configs/tree").unwrap();
+        assert!(!journal.preparation("configs/tree").unwrap().original_absent);
+        journal
+            .record("configs/tree", RestoreState::Installing)
+            .unwrap();
+        assert!(!run.undo_root("configs/tree").unwrap().exists());
+
+        let outcome = run.recover(&plan, &mut journal).unwrap();
+        assert_eq!(outcome.rolled_back, vec!["configs/tree"]);
+        assert!(outcome.ambiguous_entries.is_empty());
+        assert_eq!(journal.0["configs/tree"], RestoreState::RolledBack);
+        assert_eq!(fs::read(live.join("a.toml")).unwrap(), before);
+        assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 1\n");
+        assert_eq!(
+            fs::read(live.join("owner-only")).unwrap(),
+            b"preserve this too"
+        );
+        for state in [RestoreState::Installed, RestoreState::ValidatedOffline] {
+            journal.record("configs/tree", state).unwrap();
+            assert!(matches!(
+                run.recover(&plan, &mut journal),
+                Err(RestoreError::UndoUnavailable { .. })
+            ));
+            assert_eq!(journal.0["configs/tree"], state);
+        }
+        fs::remove_dir_all(work).unwrap();
+        fs::remove_dir_all(live.parent().unwrap()).unwrap();
     }
 
     #[test]
