@@ -42,9 +42,16 @@ pub struct RenewReply {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseRead {
+    /// Device term of the container's last bind. Terms count per device, so
+    /// this is only comparable with a term of the device named by `holder`.
     pub term: u64,
     pub acquire_id: Option<[u8; 16]>,
+    /// Device of the container's last bind, kept after a release.
     pub holder: [u8; 16],
+    /// The holder released the container. Release keeps `holder` and `term`.
+    pub released: bool,
+    /// Unreleased, and the holder device has some live device lease. That
+    /// lease may belong to a later term than `term`.
     pub unexpired: bool,
     pub expiry_do_ms: u64,
     pub now_do_ms: u64,
@@ -394,11 +401,21 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         first_error: TransportError,
     ) -> Result<AcquireReply, DriverError> {
         let readback = self.transport.signed_read(self.session_ref).ok();
+        let holder = self.transport.holder();
         let observation = readback.map(|read| AcquireObservation {
             current_term: read.term,
             current_acquire_id: read.acquire_id,
         });
-        match session_lease::reconcile_acquire(self.state.term, acquire_id, observation) {
+        // A row bound to another device proves this acquire did not land.
+        // Its term counts that device's leases, so comparing it with ours
+        // would classify a lower foreign term as unknown and retry forever.
+        let decision = match readback {
+            Some(read) if read.holder != holder && read.holder != [0; 16] => {
+                AcquireDecision::Superseded
+            }
+            _ => session_lease::reconcile_acquire(self.state.term, acquire_id, observation),
+        };
+        match decision {
             AcquireDecision::Landed { term } => {
                 self.state =
                     session_lease::transition(self.state, LeaseEvent::AcquireLanded { term }).state;
@@ -676,11 +693,47 @@ impl<T: LeaseTransport> LeaseDriver<T> {
                     self.complete_release()
                 }
                 Ok(read) if release_still_held(read, holder, term) => {
+                    self.release_not_landed(read)?;
                     Err(DriverError::Transport(send_error))
                 }
                 Ok(_) | Err(_) => self.release_readback_unknown(),
             },
         }
+    }
+
+    /// Readback proved the release did not land and this device still holds
+    /// the container at its term. Leave Handoff instead of retrying from it:
+    /// Handoff refuses admissions and acquisition, so staying there would
+    /// strand the stream. With a live lease the writer simply keeps it
+    /// (Active), and a later idle pass may release again. Once that lease has
+    /// expired the stream is LocalOnly, which the next admission reacquires.
+    fn release_not_landed(&mut self, read: LeaseRead) -> Result<(), DriverError> {
+        if self.state.lease == LeaseState::Ambiguous {
+            // The store persists Ambiguous without its prior state, which
+            // for a release is always Handoff.
+            self.state.pending_before_ambiguous = Some(LeaseState::Handoff);
+            self.state = session_lease::transition(
+                self.state,
+                LeaseEvent::CasReconciled {
+                    outcome: CasOutcome::NotCommitted,
+                },
+            )
+            .state;
+        }
+        if read.unexpired && read.expiry_do_ms > read.now_do_ms {
+            self.state = session_lease::transition(self.state, LeaseEvent::ReleaseNotLanded).state;
+            self.observe_expiry(read.expiry_do_ms, read.now_do_ms, wall_now_ms());
+        } else {
+            self.store.put_lease_loss_cause(
+                self.session_ref,
+                Some(engram_store::LeaseLossCause::Expired),
+            )?;
+            self.state =
+                session_lease::transition(self.state, LeaseEvent::ReleaseCouldNotLandBeforeExpiry)
+                    .state;
+            self.renewal_deadline_unix_ms = None;
+        }
+        self.persist()
     }
 
     fn complete_release(&mut self) -> Result<(), DriverError> {
@@ -1011,6 +1064,12 @@ fn parse_lease_status(status: &serde_json::Value) -> Result<LeaseRead, Transport
         term,
         acquire_id,
         holder,
+        // `device_lease::status` always sets the flag; hand-built statuses
+        // that omit it describe an unreleased row.
+        released: status
+            .get("released")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         unexpired,
         expiry_do_ms,
         now_do_ms: status["nowDoMs"]
@@ -1567,38 +1626,25 @@ fn classify_renewal_readback(
     }
 }
 
-/// True when the readback proves OUR release reached the session DO.
+/// True when the readback proves this device no longer holds the bind it
+/// tried to release.
 ///
-/// Two shapes count, and the holder is deliberately not consulted in
-/// either. A cleared holder at our own term is our release: the term
-/// only advances on an acquire, so nobody else could have cleared it
-/// without first taking the lease and moving the term past ours. An
-/// advanced term means a successor already acquired, which it can only
-/// do once the lease is free -- so our release landed and was then
-/// superseded.
-///
-/// The `holder` parameter is taken and ignored so that this predicate
-/// and its `release_still_held` counterpart share one signature and are
-/// read as the pair they are. Comparing a holder here would be actively
-/// wrong: on the cleared-holder branch there is no holder left to match,
-/// and on the advanced-term branch the holder is someone else.
-fn release_landed(read: LeaseRead, _holder: [u8; 16], term: u64) -> bool {
-    read.term > term
-        || (read.holder == [0; 16] && !read.unexpired && (read.term == term || read.term == 0))
+/// The Worker keeps `holder` and `term` on a released row and only sets
+/// `released`, so a landed release reads back as this holder and term with
+/// `released`. A row naming another device, or this device at another term,
+/// was rebound after the release or by a takeover; either way the bind being
+/// released is gone. Terms are never compared by size: each device counts its
+/// own, so a higher number on another device proves nothing about ours.
+fn release_landed(read: LeaseRead, holder: [u8; 16], term: u64) -> bool {
+    read.released || read.holder != holder || read.term != term
 }
 
 /// True when the readback proves the release did NOT land: this device
-/// still holds the lease at the term it tried to release.
-///
-/// Deliberately NOT the negation of `release_landed`. Anything matching
-/// neither predicate -- a different holder at our own term, which should
-/// be unreachable -- is treated as unknown rather than being folded into
-/// whichever branch happens to catch it. A wrong "landed" would report a
-/// lease released while a writer still holds it; a wrong "still held"
-/// would strand a session that is actually free. Neither is worth
-/// guessing, so the caller routes the gap to the ambiguous path.
+/// still holds the unreleased container at the term it tried to release.
+/// This is the exact complement of `release_landed`; only a failed read
+/// leaves the outcome unknown.
 fn release_still_held(read: LeaseRead, holder: [u8; 16], term: u64) -> bool {
-    read.term == term && read.holder == holder
+    !release_landed(read, holder, term)
 }
 
 #[cfg(test)]
@@ -1777,6 +1823,7 @@ mod tests {
             term,
             acquire_id: None,
             holder,
+            released: false,
             unexpired: holder != [0; 16],
             expiry_do_ms: if holder != [0; 16] { u64::MAX } else { 0 },
             now_do_ms: 0,
@@ -2021,6 +2068,7 @@ mod tests {
                 term: 1,
                 acquire_id: Some([9; 16]),
                 holder: [0; 16],
+                released: false,
                 unexpired: true,
                 expiry_do_ms: u64::MAX,
                 now_do_ms: 0,
@@ -2109,6 +2157,7 @@ mod tests {
                     term,
                     acquire_id: None,
                     holder,
+                    released: false,
                     unexpired: true,
                     expiry_do_ms: deadline,
                     now_do_ms: now_unix_ms,
@@ -2119,6 +2168,7 @@ mod tests {
                     term,
                     acquire_id: None,
                     holder,
+                    released: false,
                     unexpired: true,
                     expiry_do_ms: deadline,
                     now_do_ms: now_unix_ms,
@@ -2264,7 +2314,115 @@ mod tests {
             "a release that readback proves did not land must surface the send error: \
              {not_landed:?}"
         );
-        assert_eq!(driver.state().lease, LeaseState::Handoff);
+        // Handoff refuses admissions and acquisition, so a release proven not
+        // to have landed returns the stream to the live lease it still holds.
+        assert_eq!(driver.state().lease, LeaseState::Active);
+    }
+
+    /// The Worker keeps holder and term on a released row and only sets
+    /// `released`, so that shape, not a cleared holder, proves a release whose
+    /// reply was lost.
+    #[test]
+    fn lost_release_reply_is_recognised_by_the_released_flag() {
+        let (_dir, store) = store();
+        let holder = [4; 16];
+        let read = LeaseRead {
+            released: true,
+            unexpired: false,
+            ..read_at(7, holder)
+        };
+        let transport = release_transport(Arc::default(), holder, [Ok(read)]);
+        let mut driver = LeaseDriver::load(&store, [3; 16], transport).unwrap();
+        make_active(&mut driver, 7);
+        driver.release().unwrap();
+        assert_eq!(driver.state().lease, LeaseState::Inactive);
+    }
+
+    /// A release that did not land must leave a state the stream recovers
+    /// from by itself: Active while the lease is live, LocalOnly once it has
+    /// expired. Handoff and Ambiguous would refuse every later admission.
+    #[test]
+    fn release_that_did_not_land_never_strands_handoff() {
+        let holder = [4; 16];
+        for (expired, from_ambiguous) in [(false, false), (true, false), (false, true)] {
+            let (_dir, store) = store();
+            let mut read = read_at(7, holder);
+            if expired {
+                read.unexpired = false;
+                read.expiry_do_ms = 5;
+                read.now_do_ms = 5;
+            }
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let reads = if from_ambiguous {
+                vec![Ok(read), Ok(read)]
+            } else {
+                vec![Ok(read)]
+            };
+            let transport = release_transport(calls.clone(), holder, reads);
+            let mut driver = LeaseDriver::load(&store, [3; 16], transport).unwrap();
+            make_active(&mut driver, 7);
+            if from_ambiguous {
+                driver.state.lease = LeaseState::Ambiguous;
+                driver.persist().unwrap();
+            }
+            assert!(matches!(
+                driver.release(),
+                Err(DriverError::Transport(TransportError::Unavailable(_)))
+            ));
+            let expected = if expired {
+                LeaseState::LocalOnly
+            } else {
+                LeaseState::Active
+            };
+            assert_eq!(driver.state().lease, expected);
+            assert_eq!(
+                LeaseDriver::load(
+                    &store,
+                    [3; 16],
+                    release_transport(Arc::default(), holder, [])
+                )
+                .unwrap()
+                .state()
+                .lease,
+                expected
+            );
+            assert_eq!(
+                store.lease_loss_cause([3; 16]).unwrap(),
+                expired.then_some(engram_store::LeaseLossCause::Expired)
+            );
+            // A resumed release reads first and resends once it sees the row
+            // still held; it never strands on a local precondition.
+            assert_eq!(
+                calls.lock().unwrap().as_slice(),
+                if from_ambiguous {
+                    ["read", "release", "read"].as_slice()
+                } else {
+                    ["release", "read"].as_slice()
+                }
+            );
+        }
+    }
+
+    /// Device terms count per device. A row bound to another device at a
+    /// lower term than ours still proves this acquire did not land.
+    #[test]
+    fn acquire_readback_naming_another_device_is_superseded_whatever_its_term() {
+        let (_dir, store) = store();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut transport = release_transport(calls, [1; 16], [Ok(read_at(2, [9; 16]))]);
+        transport.acquire_results = vec![Err(TransportError::Timeout)];
+        let mut driver = LeaseDriver::load(&store, [8; 16], transport).unwrap();
+        driver.state.term = 5;
+        driver.persist().unwrap();
+        assert!(matches!(
+            driver.acquire(false),
+            Err(DriverError::ForeignHolder)
+        ));
+        assert_eq!(driver.state().lease, LeaseState::LocalOnly);
+        assert_eq!(
+            store.lease_loss_cause([8; 16]).unwrap(),
+            Some(engram_store::LeaseLossCause::ForeignHolder)
+        );
     }
 
     #[test]

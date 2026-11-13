@@ -100,6 +100,10 @@ pub enum LeaseEvent {
     ReleaseRequested,
     FinalCasSucceeded,
     FinalCasTimedOut,
+    /// Signed readback after a failed release shows this device still holds
+    /// the container at its term with a live lease: nothing was released, so
+    /// the writer keeps the lease it already had.
+    ReleaseNotLanded,
     ReleaseCouldNotLandBeforeExpiry,
     TokenCasTimedOut,
     CasReconciled {
@@ -399,6 +403,20 @@ pub fn transition(mut state: ClientState, event: LeaseEvent) -> Transition {
                         &[LeaseEffect::ReconcileTokenCas],
                     )
                 }
+                LeaseState::Inactive
+                | LeaseState::Active
+                | LeaseState::Uncertain
+                | LeaseState::LocalOnly
+                | LeaseState::TakeoverVerify
+                | LeaseState::Ambiguous
+                | LeaseState::AcquireAmbiguous
+                | LeaseState::Parked
+                | LeaseState::Forked => Transition::unchanged(state),
+            };
+        }
+        LeaseEvent::ReleaseNotLanded => {
+            return match state.lease {
+                LeaseState::Handoff => Transition::changed(state, LeaseState::Active, &[]),
                 LeaseState::Inactive
                 | LeaseState::Active
                 | LeaseState::Uncertain
