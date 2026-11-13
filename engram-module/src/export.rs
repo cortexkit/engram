@@ -4,12 +4,13 @@
 //! keystore that can open it. Cloud reads use the already-minted worker token;
 //! the account JWT is never the authority for object recovery.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use engram_core::commit::DataRef;
+use engram_core::commit::{DataRef, ObjRef};
+use engram_core::envelope::ObjectType;
 
 use crate::{cloud, hex16, hex_bytes as hex, keystore};
 
@@ -272,7 +273,18 @@ pub fn export_generation(
     // generation's staging journal may have been swept. Resolve PageDb support
     // exactly as restore does: the tip alone does not name its slabs or all
     // predecessor and split map objects.
-    let mut closure = BTreeSet::new();
+    let mut closure = BTreeMap::new();
+    let mut include = |object: ObjRef, object_type: ObjectType| {
+        if let Some(previous) = closure.insert(object.object_id, (object.clone(), object_type)) {
+            if previous != (object.clone(), object_type) {
+                return Err(ExportError::ManifestInvalid {
+                    generation: generation_seq,
+                    detail: format!("conflicting references for {}", hex16(&object.object_id)),
+                });
+            }
+        }
+        Ok(())
+    };
     let source = ExportSource {
         dir: &staging_dir,
         keystore,
@@ -287,19 +299,19 @@ pub fn export_generation(
                         detail: format!("resolving page map for {}: {error:?}", entry.entry_id),
                     }
                 })?;
-                closure.extend(map.map_objects.iter().map(|object| object.object_id));
-                closure.extend(
-                    map.rows
-                        .values()
-                        .filter_map(|row| row.slab.as_ref().map(|slab| slab.object_id)),
-                );
+                for object in map.map_objects {
+                    include(object, ObjectType::PageMap)?;
+                }
+                for slab in map.rows.values().filter_map(|row| row.slab.as_ref()) {
+                    include(slab.to_obj_ref(), ObjectType::Slab)?;
+                }
                 continue;
             }
             for data in item.data {
-                closure.insert(match data {
-                    DataRef::Whole { obj } => obj.object_id,
-                    DataRef::Slice { slab, .. } => slab.object_id,
-                });
+                match data {
+                    DataRef::Whole { obj } => include(obj, ObjectType::Chunk)?,
+                    DataRef::Slice { slab, .. } => include(slab, ObjectType::Slab)?,
+                }
             }
         }
     }
@@ -317,8 +329,8 @@ pub fn export_generation(
         piece_objects += 1;
         piece_bytes = piece_bytes.saturating_add(wire.len() as u64);
     }
-    let payloads = closure.into_iter().collect::<Vec<_>>();
-    let copied = copy_payloads(&payloads, &staging_dir, dir, target)?;
+    let payloads = closure.into_values().collect::<Vec<_>>();
+    let copied = copy_payloads(&payloads, &source, dir)?;
 
     // The keystore that just opened the manifest is the one exported, so the
     // export can never pair this closure with a keystore file that changed on
@@ -357,24 +369,67 @@ struct ExportSource<'a, T> {
     target: &'a T,
 }
 
+struct VerifiedObject {
+    wire: Vec<u8>,
+    plaintext: Vec<u8>,
+}
+
+impl<T: CloudObjectReader> ExportSource<'_, T> {
+    /// Return only a wire and plaintext that both match the authenticated
+    /// reference. A damaged staged copy must not hide a healthy cloud copy.
+    fn verified_object(
+        &self,
+        object: &ObjRef,
+        object_type: ObjectType,
+    ) -> Result<Option<VerifiedObject>, std::io::Error> {
+        let name = hex16(&object.object_id);
+        let verify = |wire: &[u8]| {
+            if wire.len() as u64 != object.wire_len
+                || *blake3::hash(wire).as_bytes() != object.wire_b3
+            {
+                return None;
+            }
+            let plaintext =
+                crate::open_object_wire(self.keystore, object, object_type, wire).ok()?;
+            (plaintext.len() as u64 == object.raw_len
+                && *blake3::hash(&plaintext).as_bytes() == object.digest)
+                .then_some(plaintext)
+        };
+        match fs::read(self.dir.join(&name)) {
+            Ok(wire) => {
+                if let Some(plaintext) = verify(&wire) {
+                    return Ok(Some(VerifiedObject { wire, plaintext }));
+                }
+                eprintln!("engram export: staged object {name} failed verification");
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match self.target.get_object(&object.object_id) {
+            Ok(Some(wire)) => {
+                if let Some(plaintext) = verify(&wire) {
+                    return Ok(Some(VerifiedObject { wire, plaintext }));
+                }
+                eprintln!("engram export: cloud object {name} failed verification");
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("engram export: object {name} unavailable: {error:?}"),
+        }
+        Ok(None)
+    }
+}
+
 impl<T: CloudObjectReader> engram_core::restore::ChunkSource for ExportSource<'_, T> {
     fn fetch(
         &self,
         object: &engram_core::commit::ObjRef,
         object_type: engram_core::envelope::ObjectType,
     ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
-        let wire = match fs::read(self.dir.join(hex16(&object.object_id))) {
-            Ok(wire) => wire,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self
-                .target
-                .get_object(&object.object_id)
-                .map_err(|error| std::io::Error::other(format!("cloud read: {error:?}")))?
-                .ok_or(engram_core::restore::RestoreError::ObjectCorrupt(
-                    object.object_id,
-                ))?,
-            Err(error) => return Err(error.into()),
-        };
-        crate::open_object_wire(self.keystore, object, object_type, &wire)
+        self.verified_object(object, object_type)?
+            .map(|verified| verified.plaintext)
+            .ok_or(engram_core::restore::RestoreError::ObjectCorrupt(
+                object.object_id,
+            ))
     }
 }
 
@@ -390,14 +445,13 @@ struct CopiedPayloads {
     missing: Vec<String>,
 }
 
-/// Copy every payload object into `dir`, from local staging when it is there
-/// and from the cloud otherwise. An object the cloud cannot supply is recorded
-/// in `missing`; a local read or write failure stops the export.
+/// Copy verified payloads into `dir`, falling back to the cloud when staging
+/// is absent or corrupt. An object neither source can verify is recorded in
+/// `missing`; a local read or write failure stops the export.
 fn copy_payloads(
-    payloads: &[[u8; 16]],
-    staging_dir: &Path,
+    payloads: &[(ObjRef, ObjectType)],
+    source: &ExportSource<'_, impl CloudObjectReader>,
     dir: &Path,
-    target: &impl CloudObjectReader,
 ) -> Result<CopiedPayloads, ExportError> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let copied = std::sync::Mutex::new(CopiedPayloads::default());
@@ -407,27 +461,17 @@ fn copy_payloads(
             return;
         }
         let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(object_id) = payloads.get(index) else {
+        let Some((object, object_type)) = payloads.get(index) else {
             return;
         };
-        let name = hex16(object_id);
-        let local_path = staging_dir.join(&name);
-        let wire = match fs::read(&local_path) {
-            Ok(wire) => Some(wire),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match target.get_object(object_id) {
-                    Ok(wire) => wire,
-                    Err(error) => {
-                        eprintln!("engram export: object {name} unavailable: {error:?}");
-                        None
-                    }
-                }
-            }
+        let name = hex16(&object.object_id);
+        let wire = match source.verified_object(object, *object_type) {
+            Ok(object) => object.map(|verified| verified.wire),
             Err(error) => {
                 failure
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get_or_insert(io(local_path, error));
+                    .get_or_insert(io(source.dir.join(&name), error));
                 return;
             }
         };
@@ -656,6 +700,7 @@ mod windows_permission_tests {
 #[cfg(test)]
 mod transport_tests {
     use super::*;
+    use std::collections::BTreeSet;
     fn fixture() -> (PathBuf, crate::EngramState, engram_store::GenerationRow) {
         use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -745,6 +790,260 @@ mod transport_tests {
         fn get_object(&self, _: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
             Ok(None)
         }
+    }
+
+    fn page_slab(
+        state: &crate::EngramState,
+        generation: &engram_store::GenerationRow,
+        staging: &Path,
+    ) -> engram_core::commit::ObjRef {
+        let ks = state.enrollment().unwrap();
+        let wire = fs::read(staging.join(hex16(&generation.manifest_object_id))).unwrap();
+        let entries = crate::decode_generation_manifest(generation, &ks, &wire, &mut |id| {
+            Ok(Some(fs::read(staging.join(hex16(&id))).unwrap()))
+        })
+        .unwrap();
+        let tip = entries
+            .iter()
+            .flat_map(|entry| &entry.items)
+            .find_map(engram_core::restore::page_map_tip)
+            .unwrap();
+        let source = ExportSource {
+            dir: staging,
+            keystore: &ks,
+            target: &Offline,
+        };
+        engram_core::restore::fetch_page_map(&source, tip)
+            .unwrap()
+            .rows
+            .values()
+            .find_map(|row| row.slab.as_ref())
+            .unwrap()
+            .to_obj_ref()
+    }
+
+    struct MissingPayloadCloud {
+        url: String,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MissingPayloadCloud {
+        fn start(object_id: [u8; 16]) -> Self {
+            use std::io::{BufRead, Read};
+            use std::sync::atomic::Ordering;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stopped = stop.clone();
+            let thread = std::thread::spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                            continue;
+                        }
+                        Err(error) => panic!("accept export request: {error}"),
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                        .unwrap();
+                    let mut reader = std::io::BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let request = line.clone();
+                    let mut content_length = 0;
+                    loop {
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse::<usize>().unwrap();
+                            }
+                        }
+                    }
+                    reader.read_exact(&mut vec![0; content_length]).unwrap();
+                    let (status, body) = if request.starts_with("POST ") {
+                        assert!(request.contains("/auth "), "{request}");
+                        (
+                            "200 OK",
+                            r#"{"token":"test.eyJleHAiOjQxMDI0NDQ4MDB9.signature"}"#,
+                        )
+                    } else {
+                        assert!(request.starts_with("GET "), "{request}");
+                        assert!(request.contains(&hex16(&object_id)), "{request}");
+                        ("404 Not Found", "")
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            });
+            Self {
+                url,
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for MissingPayloadCloud {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.thread.take().unwrap().join().unwrap();
+        }
+    }
+
+    #[test]
+    fn export_corrupt_staged_slab_uses_healthy_cloud_copy() {
+        let (path, state, generation) = fixture();
+        let staging = path.join("staging").join(hex16(&generation.pub_id));
+        let slab = page_slab(&state, &generation, &staging);
+        let name = hex16(&slab.object_id);
+        let healthy = fs::read(staging.join(&name)).unwrap();
+        struct HealthySlab([u8; 16], Vec<u8>);
+        impl CloudObjectReader for HealthySlab {
+            fn get_object(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
+                assert_eq!(id, &self.0);
+                Ok(Some(self.1.clone()))
+            }
+        }
+        let cloud = HealthySlab(slab.object_id, healthy.clone());
+        for truncated in [false, true] {
+            let mut corrupt = healthy.clone();
+            if truncated {
+                corrupt.pop();
+            } else {
+                let last = corrupt.len() - 1;
+                corrupt[last] ^= 1;
+            }
+            fs::write(staging.join(&name), corrupt).unwrap();
+            let output = path.join(format!("export-{truncated}"));
+            let result = export_generation(
+                state.store.as_ref().unwrap(),
+                state.keystore.as_ref().unwrap(),
+                &state.enrollment().unwrap(),
+                &cloud,
+                generation.device_seq,
+                &output,
+            )
+            .unwrap();
+            assert!(result.missing.is_empty(), "{result:?}");
+            assert!(
+                fs::read(output.join(&name)).unwrap() == healthy,
+                "export must contain the healthy cloud wire, not the corrupt staged wire"
+            );
+        }
+        drop(state);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    fn assert_management_export_incomplete(corrupt: bool) {
+        let (path, state, generation) = fixture();
+        let staging = path.join("staging").join(hex16(&generation.pub_id));
+        let slab = page_slab(&state, &generation, &staging);
+        let name = hex16(&slab.object_id);
+        if corrupt {
+            let mut wire = fs::read(staging.join(&name)).unwrap();
+            let last = wire.len() - 1;
+            wire[last] ^= 1;
+            fs::write(staging.join(&name), wire).unwrap();
+        } else {
+            fs::remove_file(staging.join(&name)).unwrap();
+        }
+        let cloud = MissingPayloadCloud::start(slab.object_id);
+        let output = path.join("export");
+        let error = crate::dispatch_management_op(
+            &state,
+            crate::EXPORT_GENERATION_OP,
+            &serde_json::json!({
+                "generationSeq": generation.device_seq,
+                "dir": output,
+                "workerUrl": cloud.url,
+                "accountJwt": "unused",
+            }),
+        )
+        .expect_err("an incomplete export must never be management success");
+        assert_eq!(error.0, "export_incomplete", "{error:?}");
+        assert!(error.1.contains(&name), "{error:?}");
+        assert!(output.join(KEYSTORE_EXPORT_NAME).is_file());
+        assert!(output.join(MANIFEST_SHA256_RECORD).is_file());
+        assert!(!output.join(&name).exists());
+        drop(cloud);
+        drop(state);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn export_corrupt_staged_slab_without_cloud_copy_refuses() {
+        assert_management_export_incomplete(true);
+    }
+
+    #[test]
+    fn export_missing_payload_refuses_at_management_op() {
+        assert_management_export_incomplete(false);
+    }
+
+    #[test]
+    fn export_checks_wire_plaintext_and_open_against_each_reference() {
+        use engram_core::envelope::Encoding;
+        use engram_core::restore::ChunkSource;
+
+        let (path, state, _) = fixture();
+        let ks = state.enrollment().unwrap();
+        let source = ExportSource {
+            dir: &path,
+            keystore: &ks,
+            target: &Absent,
+        };
+        for kind in [ObjectType::Chunk, ObjectType::Slab, ObjectType::PageMap] {
+            let object = seal_fixture_object(
+                &ks,
+                &path,
+                [kind as u8; 16],
+                kind,
+                Encoding::Raw,
+                b"verified plaintext",
+            );
+            assert_eq!(source.fetch(&object, kind).unwrap(), b"verified plaintext");
+            for field in ["wire_len", "wire_b3", "raw_len", "digest", "key_epoch"] {
+                let mut mismatched = object.clone();
+                match field {
+                    "wire_len" => mismatched.wire_len += 1,
+                    "wire_b3" => mismatched.wire_b3[0] ^= 1,
+                    "raw_len" => mismatched.raw_len += 1,
+                    "digest" => mismatched.digest[0] ^= 1,
+                    "key_epoch" => mismatched.key_epoch += 1,
+                    _ => unreachable!(),
+                }
+                assert!(
+                    source.fetch(&mismatched, kind).is_err(),
+                    "{kind:?}: {field}"
+                );
+            }
+            let name = hex16(&object.object_id);
+            let mut wire = fs::read(path.join(&name)).unwrap();
+            let last = wire.len() - 1;
+            wire[last] ^= 1;
+            fs::write(path.join(&name), &wire).unwrap();
+            let mut matching_wire = object;
+            matching_wire.wire_b3 = *blake3::hash(&wire).as_bytes();
+            assert!(
+                source.fetch(&matching_wire, kind).is_err(),
+                "matching wire metadata is insufficient when the object cannot open"
+            );
+        }
+        drop(state);
+        fs::remove_dir_all(path).unwrap();
     }
 
     /// Open and authenticate a manifest root with nothing but a keystore and

@@ -16659,6 +16659,16 @@ impl EngramState {
             std::path::Path::new(dir),
         )
         .map_err(|error| ("export_failed".into(), error.to_string()))?;
+        if !result.missing.is_empty() {
+            return Err((
+                "export_incomplete".into(),
+                format!(
+                    "export retained at {dir} for inspection, but {} objects are missing or invalid: {}",
+                    result.missing.len(),
+                    result.missing.join(", ")
+                ),
+            ));
+        }
         serde_json::to_value(result).map_err(|error| ("export_failed".into(), error.to_string()))
     }
 
