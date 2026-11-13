@@ -48,4 +48,7 @@ the filter is too broad. Narrow it rather than waiting on it, and don't loop
 - Never commit an ignored `.cortexkit/` file. Internal documents go in
   `.cortexkit/internal-docs/`, where git ignores them.
 - Stop and ask before a store migration, a Worker or wire change, or anything
-  that changes what the cloud protects from deletion.
+  that changes what the cloud protects from deletion, unless the brief already
+  names that change as the task. A brief that asks for a Worker fix is the
+  approval for that fix; ask only when you need a change the brief doesn't
+  name.
