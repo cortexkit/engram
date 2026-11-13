@@ -356,14 +356,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(devices) => devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
         Err(error) => return Some(crate::internal_error(&path, &error)),
     };
-    let (sweep_halted, v3, state_counts) = match crate::v3::sweep::state_fields(rows) {
-        Ok(fields) => fields,
-        Err(error) => return Some(crate::internal_error(&path, &error)),
-    };
-    let backup_wipe_draining = match crate::v3::wipe::draining(rows) {
-        Ok(until) => until,
-        Err(error) => return Some(crate::internal_error(&path, &error)),
-    };
+    let (sweep_halted, v3, state_counts, backup_wipe_draining) =
+        match crate::v3::sweep::state_fields(rows) {
+            Ok(fields) => fields,
+            Err(error) => return Some(crate::internal_error(&path, &error)),
+        };
     let payload = serde_json::json!({
         "account_generation": registers.account_generation,
         "used_bytes": registers.used_bytes,

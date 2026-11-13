@@ -296,15 +296,28 @@ fn new_progress<B: SqlBackend>(rows: &SqlRows<B>, now: u64, f: AuditFence) -> R<
     })
 }
 
+/// Halt, detailed v3 and numeric-count fields, then the late-upload drain
+/// deadline after a repeat backup wipe if one is running.
+type StateFields = (
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    Option<u64>,
+);
+
 /// Project the account state's halt, detailed v3 and numeric-count fields from
 /// one register snapshot. Only ready or halted accounts need a sweep task read.
-pub(crate) fn state_fields<B: SqlBackend>(
-    rows: &SqlRows<B>,
-) -> R<(serde_json::Value, serde_json::Value, serde_json::Value)> {
+pub(crate) fn state_fields<B: SqlBackend>(rows: &SqlRows<B>) -> R<StateFields> {
     let row = rows.read_account_state()?;
     let counts = row.counts();
+    let drain = row.backup_wipe_draining_until;
     if !row.v3_ready && !row.halted {
-        return Ok((serde_json::Value::Null, serde_json::Value::Null, counts));
+        return Ok((
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            counts,
+            drain,
+        ));
     }
     let p = progress(rows)?;
     let sweep_halted = if !row.halted {
@@ -313,7 +326,7 @@ pub(crate) fn state_fields<B: SqlBackend>(
         serde_json::json!({"reason":p.as_ref().and_then(|p|p.health_reason.as_deref()).and_then(|s|s.strip_prefix("sweep_halted ")).unwrap_or("set_corrupt"),"at_ms":p.as_ref().and_then(|p|p.halted_at).unwrap_or(0).to_string()})
     };
     if !row.v3_ready {
-        return Ok((sweep_halted, serde_json::Value::Null, counts));
+        return Ok((sweep_halted, serde_json::Value::Null, counts, drain));
     }
     let Some((r, live_bytes, live_objects)) = row.registers.and_then(|r| {
         let live_bytes = r.live_bytes().ok()?;
@@ -321,7 +334,7 @@ pub(crate) fn state_fields<B: SqlBackend>(
         Some((r, live_bytes, live_objects))
     }) else {
         worker::console_error!("engram_sweep_corrupt_registers");
-        return Ok((sweep_halted, serde_json::Value::Null, counts));
+        return Ok((sweep_halted, serde_json::Value::Null, counts, drain));
     };
     let phase = match p.as_ref() {
         None => "idle",
@@ -344,7 +357,7 @@ pub(crate) fn state_fields<B: SqlBackend>(
         },
         "sweep":{"phase":phase,"epoch":p.as_ref().map(|p|p.epoch).unwrap_or(0).to_string(),"last_completed_at_ms":p.and_then(|p|p.last_completed_at).map(|n|n.to_string())}
     });
-    Ok((sweep_halted, v3, counts))
+    Ok((sweep_halted, v3, counts, drain))
 }
 fn release_mark<B: SqlBackend>(rows: &SqlRows<B>, store: &SqlStore<'_, B>) -> R<()> {
     if let Some(mark) = store.mark_for(&[]).map_err(core)? {
@@ -1501,7 +1514,7 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
             Fixture::StateReadCost=>{
                 let counters=rows.counting().counters();
                 let before=counters.rows_written.load(std::sync::atomic::Ordering::SeqCst);
-                let (halted,v3,_)=state_fields(rows)?;
+                let (halted,v3,_,_)=state_fields(rows)?;
                 return Ok(serde_json::json!({"v3":v3,"sweep_halted":halted,"writes":counters.rows_written.load(std::sync::atomic::Ordering::SeqCst)-before}));
             }
             Fixture::DeleteAdvance{ms}=>{account.v3_hooks.borrow_mut().sweep_delete_advance=ms;}

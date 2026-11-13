@@ -117,7 +117,7 @@ fn stream_range(from: u64, through: u64) -> R<()> {
 pub const SQL_BIND_PARAM_CAP: usize = 90;
 pub const MAX_SQL_INTEGER: i64 = (1_i64 << 53) - 1;
 
-pub const ACCOUNT_STATE_COUNTS_SQL: &str = "SELECT v3_ready,halted,json_object('used_bytes',used_bytes,'quota_bytes',quota_bytes,'stream_bytes',stream_bytes,'wrapper_bytes',wrapper_bytes,'unspent_allotment',unspent_allotment,'claimed_bytes',claimed_bytes,'claimed_objects',claimed_objects,'pending_claim_bytes',pending_claim_bytes,'pending_claim_objects',pending_claim_objects,'abandoned_kept_bytes',abandoned_kept_bytes,'abandoned_kept_objects',abandoned_kept_objects,'deleting_bytes',deleting_bytes,'deleting_objects',deleting_objects,'uploaded_bytes',uploaded_bytes,'event_seq',event_seq,'watermark',watermark,'halted',json(CASE WHEN halted=0 THEN 'false' ELSE 'true' END)) AS payload FROM v2_registers WHERE id=1";
+pub const ACCOUNT_STATE_COUNTS_SQL: &str = "SELECT v3_ready,halted,json_object('used_bytes',used_bytes,'quota_bytes',quota_bytes,'stream_bytes',stream_bytes,'wrapper_bytes',wrapper_bytes,'unspent_allotment',unspent_allotment,'claimed_bytes',claimed_bytes,'claimed_objects',claimed_objects,'pending_claim_bytes',pending_claim_bytes,'pending_claim_objects',pending_claim_objects,'abandoned_kept_bytes',abandoned_kept_bytes,'abandoned_kept_objects',abandoned_kept_objects,'deleting_bytes',deleting_bytes,'deleting_objects',deleting_objects,'uploaded_bytes',uploaded_bytes,'event_seq',event_seq,'watermark',watermark,'halted',json(CASE WHEN halted=0 THEN 'false' ELSE 'true' END)) AS payload,CASE WHEN backup_wiping=0 AND v3_ready=0 THEN backup_wipe_progress END AS drain FROM v2_registers WHERE id=1";
 
 pub const HEADER_ROWS_READ: &str = "x-engram-rows-read";
 pub const HEADER_ROWS_WRITTEN: &str = "x-engram-rows-written";
@@ -1091,6 +1091,9 @@ pub struct AccountStateRegisters {
     pub v3_ready: bool,
     pub halted: bool,
     pub registers: Option<engram_core::cloud::v3::store::Registers>,
+    /// When a repeat backup wipe's late-upload drain makes v3 ready again;
+    /// `None` outside a drain. Read from the same register row.
+    pub backup_wipe_draining_until: Option<u64>,
 }
 
 impl AccountStateRegisters {
@@ -1126,6 +1129,7 @@ impl<B: SqlBackend> SqlRows<B> {
             v3_ready: u64,
             halted: u64,
             payload: String,
+            drain: Option<String>,
         }
         let found = self
             .counting
@@ -1138,6 +1142,11 @@ impl<B: SqlBackend> SqlRows<B> {
             v3_ready: row.v3_ready != 0,
             halted: row.halted != 0,
             registers: serde_json::from_str(&row.payload).ok(),
+            backup_wipe_draining_until: row
+                .drain
+                .as_deref()
+                .and_then(|drain| serde_json::from_str::<serde_json::Value>(drain).ok())
+                .and_then(|drain| drain["until"].as_u64()),
         })
     }
 
