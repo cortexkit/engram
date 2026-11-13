@@ -108,7 +108,15 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             )?;
             "permanently purge the backup account and all cloud backups".into()
         }
-        BACKUP_WIPE_OP => "wipe every backup and conversation-stream copy in the cloud and in this machine's engram store; keep the account, enrolled devices, agent records and memory streams".into(),
+        BACKUP_WIPE_OP => {
+            let fresh = optional_bool(params, "fresh")?;
+            let action = if fresh {
+                "start a new wipe of"
+            } else {
+                "resume or start a wipe of"
+            };
+            format!("{action} every backup and conversation-stream copy in the cloud and in this machine's engram store; keep the account, enrolled devices, agent records and memory streams")
+        }
         UNENROLL_OP => {
             phrase(params, "confirmPhrase", "delete my local engram enrollment")?;
             "delete local enrollment, keys, staged backups and session read cache".into()
@@ -541,6 +549,10 @@ mod tests {
         let effect = describe(&state, BACKUP_WIPE_OP, &json!({}))
             .unwrap()
             .expect("a backup wipe must ask the person before any work");
+        assert!(
+            effect.len() <= 200,
+            "operator summaries must fit the daemon's prompt: {effect}"
+        );
         for named in [
             "every backup and conversation-stream copy",
             "in the cloud",
@@ -557,6 +569,11 @@ mod tests {
             prepare(&state, BACKUP_WIPE_OP, &json!({})).unwrap_err().0,
             "not_enrolled"
         );
+        assert!(describe(&state, BACKUP_WIPE_OP, &json!({"fresh":true}))
+            .unwrap()
+            .unwrap()
+            .contains("start a new wipe"));
+        assert!(describe(&state, BACKUP_WIPE_OP, &json!({"fresh":"true"})).is_err());
     }
 
     #[test]

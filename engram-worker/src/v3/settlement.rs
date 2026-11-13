@@ -17,8 +17,8 @@ use worker::{Response, Result};
 
 // Durable task ranges: retention 100, settlement 101-109,
 // sweep 110-119, session expiry 120-129.
-pub const EXPIRY_TASK: i64 = 101;
-pub const RESOLUTION_TASK: i64 = 102;
+pub const EXPIRY_TASK: i64 = crate::rows_sql::task_kinds::PUBLISH_EXPIRY;
+pub const RESOLUTION_TASK: i64 = crate::rows_sql::task_kinds::RESOLUTION;
 const HEAD_LIMIT: usize = 100;
 
 fn storage(error: impl std::fmt::Debug) -> rows_sql::RowsError {

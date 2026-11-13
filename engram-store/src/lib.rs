@@ -208,8 +208,9 @@ const CUT_COORDINATION_TABLES: [&str; 5] = [
 /// sync and device streams have no tables in this store. The generation
 /// allocator row is kept but reset; see `wipe_backup_plane_rows`. The
 /// pending-wipe marker is removed by the transaction that performs the wipe.
-const BACKUP_WIPE_KEPT_TABLES: [&str; 14] = [
+const BACKUP_WIPE_KEPT_TABLES: [&str; 15] = [
     "backup_plane_wipe_pending",
+    "backup_wipe_journal",
     "capture_attempt_latch",
     "cloud_state",
     "enrollment_challenges",
@@ -1398,6 +1399,20 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 60,
+        statements: r#"
+        CREATE TABLE backup_wipe_journal (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            account_id BLOB NOT NULL CHECK(length(account_id) = 16),
+            record_wire BLOB NOT NULL,
+            phase TEXT NOT NULL CHECK(phase IN ('joining','prepared','cloud_complete','local_cleared','complete')),
+            result_json TEXT,
+            CHECK((phase = 'joining') = (length(record_wire) = 0)),
+            CHECK((phase = 'complete') = (result_json IS NOT NULL))
+        ) STRICT;
+        "#,
+    },
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.
@@ -2320,6 +2335,16 @@ pub struct PendingRecoveryConfirm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingPurge {
     pub account_id: [u8; 16],
+}
+
+/// Durable identity and completion boundary of one operator-confirmed wipe.
+/// Kept by the local backup wipe, forgotten with the account on purge/unenroll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupWipeJournal {
+    pub account_id: [u8; 16],
+    pub record_wire: Vec<u8>,
+    pub phase: String,
+    pub result_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6816,6 +6841,75 @@ impl EngramStore {
         self.with_conn_fenced(wipe_backup_plane_rows)
     }
 
+    pub fn backup_wipe_journal(&self) -> Result<Option<BackupWipeJournal>, EngramStoreError> {
+        let row = self.inner.with_conn(|conn| {
+            conn.query_row("SELECT account_id,record_wire,phase,result_json FROM backup_wipe_journal WHERE id=1", [], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?))
+            }).optional()
+        })?;
+        row.map(|(account_id, record_wire, phase, result_json)| {
+            Ok(BackupWipeJournal {
+                account_id: fixed_bytes(account_id, "backup wipe account")?,
+                record_wire,
+                phase,
+                result_json,
+            })
+        })
+        .transpose()
+    }
+
+    /// Save the exact signed record before any request can leave the daemon.
+    /// Empty bytes record a join of an already-running wipe: its identity is
+    /// bound after the cloud fence lifts, without sending another act.
+    /// Only an explicit fresh request may replace a completed operation.
+    pub fn prepare_backup_wipe(
+        &self,
+        account_id: [u8; 16],
+        record_wire: &[u8],
+        fresh: bool,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let phase = if record_wire.is_empty() { "joining" } else { "prepared" };
+            let changed = conn.execute("INSERT INTO backup_wipe_journal(id,account_id,record_wire,phase) VALUES(1,?1,?2,?4) ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,record_wire=excluded.record_wire,phase=excluded.phase,result_json=NULL WHERE ?3 AND backup_wipe_journal.phase='complete' AND backup_wipe_journal.account_id=excluded.account_id", params![account_id, record_wire, fresh, phase])?;
+            if changed != 1 { return Err(store_conflict("backup_wipe_already_recorded")); }
+            Ok(())
+        })
+    }
+
+    /// Bind a join marker to the verified wipe on the now-readable chain.
+    pub fn bind_joined_backup_wipe(
+        &self,
+        account_id: [u8; 16],
+        record_wire: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute("UPDATE backup_wipe_journal SET record_wire=?1,phase='cloud_complete' WHERE id=1 AND account_id=?2 AND phase='joining'", params![record_wire, account_id])?;
+            if changed != 1 { return Err(store_conflict("backup_wipe_journal_changed")); }
+            Ok(())
+        })
+    }
+
+    /// Advance only the saved act. Clearing local rows and recording that
+    /// boundary share a transaction, so a restart never clears a new backup.
+    pub fn advance_backup_wipe(
+        &self,
+        journal: &BackupWipeJournal,
+        result: Option<&str>,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let next = match journal.phase.as_str() {
+                "prepared" if result.is_none() => "cloud_complete",
+                "cloud_complete" if result.is_none() => "local_cleared",
+                "local_cleared" if result.is_some() => "complete",
+                _ => return Err(store_conflict("backup_wipe_invalid_phase")),
+            };
+            let changed = conn.execute("UPDATE backup_wipe_journal SET phase=?1,result_json=?2 WHERE id=1 AND account_id=?3 AND record_wire=?4 AND phase=?5", params![next,result,journal.account_id,journal.record_wire,journal.phase])?;
+            if changed != 1 { return Err(store_conflict("backup_wipe_journal_changed")); }
+            if next == "local_cleared" { wipe_backup_plane_rows(conn)?; }
+            Ok(())
+        })
+    }
+
     pub fn put_session_cas_intent_v3(
         &self,
         session: [u8; 16],
@@ -7305,6 +7399,7 @@ impl EngramStore {
             conn.execute("INSERT INTO cloud_state(id,purged) VALUES(1,1) ON CONFLICT(id) DO UPDATE SET purged=1", [])?;
             conn.execute("DELETE FROM publication_upload_receipts", [])?;
             conn.execute("DELETE FROM publication_sources", [])?;
+            conn.execute("DELETE FROM backup_wipe_journal", [])?;
             conn.execute("DELETE FROM session_upload_receipts_v3", [])?;
             conn.execute("DELETE FROM session_activity_v3", [])?;
             conn.execute("DELETE FROM session_cas_intents_v3", [])?;
@@ -7445,6 +7540,7 @@ impl EngramStore {
                 [],
             )?;
             conn.execute("DELETE FROM pending_purge WHERE id=1", [])?;
+            conn.execute("DELETE FROM backup_wipe_journal", [])?;
             // Cut rows, their container index and the handed-off latches all
             // describe coordination with the cloud: manifests, abort receipts,
             // and leases moved to another device. A completed purge deleted
@@ -11264,6 +11360,77 @@ mod tests {
         );
         s.clear_for_unenroll().unwrap();
         assert_eq!(s.restore_rows_shared([7; 16]).unwrap(), (Vec::new(), None));
+    }
+
+    #[test]
+    fn migration_60_backup_wipe_journal_survives_each_completion_boundary() {
+        let dir = store_dir();
+        let descriptor = descriptor_at(&dir);
+        {
+            let older = EngramStore::open_with_chain(&descriptor, migrations_before(60)).unwrap();
+            older
+                .record_restore_progress([7; 16], "a", "prepared", || Ok(b"kept".to_vec()))
+                .unwrap();
+        }
+        let mut s = EngramStore::open(&descriptor).unwrap();
+        assert!(s.backup_wipe_journal().unwrap().is_none());
+        s.prepare_backup_wipe([6; 16], b"exact signed act", false)
+            .unwrap();
+        for phase in ["prepared", "cloud_complete", "local_cleared"] {
+            drop(s);
+            s = EngramStore::open(&descriptor).unwrap();
+            let journal = s.backup_wipe_journal().unwrap().unwrap();
+            assert_eq!(journal.phase, phase);
+            assert_eq!(journal.record_wire, b"exact signed act");
+            assert!(
+                s.prepare_backup_wipe([6; 16], b"new act", true).is_err(),
+                "fresh must not replace {phase}"
+            );
+            s.advance_backup_wipe(
+                &journal,
+                if phase == "local_cleared" {
+                    Some("{\"wiped\":true}")
+                } else {
+                    None
+                },
+            )
+            .unwrap();
+        }
+        drop(s);
+        let s = EngramStore::open(&descriptor).unwrap();
+        let complete = s.backup_wipe_journal().unwrap().unwrap();
+        assert_eq!(complete.phase, "complete");
+        assert_eq!(complete.result_json.as_deref(), Some("{\"wiped\":true}"));
+        assert_eq!(
+            s.restore_rows_shared([7; 16]).unwrap().1.as_deref(),
+            Some(b"kept".as_slice())
+        );
+        assert!(s.prepare_backup_wipe([6; 16], b"new act", false).is_err());
+        s.prepare_backup_wipe([6; 16], b"new act", true).unwrap();
+        assert_eq!(
+            s.backup_wipe_journal().unwrap().unwrap().record_wire,
+            b"new act"
+        );
+    }
+
+    #[test]
+    fn backup_wipe_journal_is_cleared_with_the_account() {
+        for cleanup in ["unenroll", "mark_purged", "purge"] {
+            let (_dir, s) = store();
+            s.prepare_backup_wipe([6; 16], b"act", false).unwrap();
+            match cleanup {
+                "unenroll" => s.clear_for_unenroll().unwrap(),
+                "mark_purged" => s.mark_cloud_purged().unwrap(),
+                _ => {
+                    s.put_pending_purge(PendingPurge {
+                        account_id: [6; 16],
+                    })
+                    .unwrap();
+                    s.complete_pending_purge([6; 16]).unwrap();
+                }
+            }
+            assert!(s.backup_wipe_journal().unwrap().is_none(), "{cleanup}");
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::*;
 
 /// How long one call waits for the Worker's paged wipe before it returns an
 /// in-progress reply. Re-running the op resumes waiting without appending a
-/// second act while the wipe is still running.
+/// second act, even if the cloud already finished.
 const WIPE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// What `/state` says about the wipe.
@@ -61,6 +61,30 @@ pub(crate) fn handle(
     let ks = state
         .enrollment_checked()?
         .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+    let fresh = match params.get("fresh") {
+        None | Some(serde_json::Value::Bool(false)) => false,
+        Some(serde_json::Value::Bool(true)) => true,
+        _ => return Err(("invalid_params".into(), "fresh must be a boolean".into())),
+    };
+    let saved = store.backup_wipe_journal().map_err(store_error)?;
+    if let Some(saved) = &saved {
+        if saved.account_id != ks.account_id {
+            return Err((
+                "backup_wipe_account_changed".into(),
+                "the saved wipe belongs to another account".into(),
+            ));
+        }
+        if fresh && saved.phase != "complete" {
+            return Err((
+                "backup_wipe_incomplete".into(),
+                "resume the recorded wipe before requesting a fresh wipe".into(),
+            ));
+        }
+        if !fresh && saved.phase == "complete" {
+            return serde_json::from_str(saved.result_json.as_deref().unwrap_or_default())
+                .map_err(|error| ("backup_wipe_invalid_result".into(), error.to_string()));
+        }
+    }
     let target = cloud_target(params).ok_or((
         "cloud_required".into(),
         "backup wipe requires the cloud control plane".into(),
@@ -71,65 +95,191 @@ pub(crate) fn handle(
         eprintln!("engram backup wipe: worker token mint failed [{error:?}]; reads fall back to the account JWT");
     }
 
-    let resumed = match cloud_wipe(&target, ks.account_id)? {
-        CloudWipe::Running => true,
-        CloudWipe::Answering { .. } => {
-            let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-            if let Err(error) = target.backup_wipe_request(ks.account_id, &signer) {
-                // A lost reply is settled by readback. While the wipe runs the
-                // Worker refuses the chain read the lifecycle client uses, so
-                // a running wipe on `/state` is the evidence that it landed.
-                if !matches!(cloud_wipe(&target, ks.account_id)?, CloudWipe::Running) {
-                    return Err(cloud_route_error(error));
-                }
+    let (mut journal, resumed) = if let Some(saved) = saved.filter(|_| !fresh) {
+        (saved, true)
+    } else {
+        let (wire, phase, resumed) = match cloud_wipe(&target, ks.account_id)? {
+            CloudWipe::Running if fresh => return Err(("backup_wipe_incomplete".into(), "join the running wipe without fresh before requesting another wipe".into())),
+            // The account fences chain reads while running. Save the join
+            // intent now, then learn the signed identity when that fence lifts.
+            CloudWipe::Running => (Vec::new(), "joining", true),
+            CloudWipe::Answering { ready: true } if !fresh => return Err(("backup_wipe_fresh_required".into(), "the account already completed a wipe; use fresh=true to explicitly request another destructive wipe".into())),
+            CloudWipe::Answering { .. } => {
+                let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+                (target.prepare_backup_wipe(ks.account_id, &signer).map_err(cloud_route_error)?, "prepared", false)
             }
-            false
-        }
+        };
+        store
+            .prepare_backup_wipe(ks.account_id, &wire, fresh)
+            .map_err(store_error)?;
+        (
+            engram_store::BackupWipeJournal {
+                account_id: ks.account_id,
+                record_wire: wire,
+                phase: phase.into(),
+                result_json: None,
+            },
+            resumed,
+        )
     };
 
-    let deadline = std::time::Instant::now() + WIPE_WAIT;
-    let mut polls = 0;
-    loop {
-        match cloud_wipe(&target, ks.account_id)? {
-            CloudWipe::Answering { ready: true } => break,
-            CloudWipe::Answering { ready: false } => {
-                // The act sets the wipe flag in its own transaction, and only
-                // a finished wipe clears it, by making the account ready.
-                return Err((
-                    "backup_wipe_not_started".into(),
-                    "the Worker accepted the backup wipe but reports neither a running nor a finished wipe".into(),
-                ));
-            }
-            CloudWipe::Running if std::time::Instant::now() >= deadline => {
-                return Ok(json!({
-                    "wiped": false,
-                    "complete": false,
-                    "status": "in_progress",
-                    "resume": "re-run engram.backup_wipe to keep waiting; it does not start a second wipe while this one runs",
-                }));
-            }
-            CloudWipe::Running => {
-                std::thread::sleep(purge_slice_backoff(polls));
-                polls += 1;
+    if journal.phase == "prepared"
+        && matches!(
+            cloud_wipe(&target, ks.account_id)?,
+            CloudWipe::Answering { .. }
+        )
+        && !act_landed(&target, &journal)?
+    {
+        if let Err(error) = target.post_signed_lifecycle_act(&ks.account_id, &journal.record_wire) {
+            // A running wipe fences chain reads. Once it answers again,
+            // require this exact act on the chain, not readiness alone.
+            if !matches!(cloud_wipe(&target, ks.account_id)?, CloudWipe::Running)
+                && !act_landed(&target, &journal)?
+            {
+                return Err(cloud_route_error(error));
             }
         }
     }
 
+    if journal.phase == "prepared" || journal.phase == "joining" {
+        let deadline = std::time::Instant::now() + WIPE_WAIT;
+        let mut polls = 0;
+        loop {
+            match cloud_wipe(&target, ks.account_id)? {
+                CloudWipe::Answering { ready: true } => break,
+                CloudWipe::Answering { ready: false } => {
+                    // The act sets the wipe flag in its own transaction, and only
+                    // a finished wipe clears it, by making the account ready.
+                    return Err((
+                    "backup_wipe_not_started".into(),
+                    "the Worker accepted the backup wipe but reports neither a running nor a finished wipe".into(),
+                ));
+                }
+                CloudWipe::Running if std::time::Instant::now() >= deadline => {
+                    return Ok(json!({
+                        "wiped": false,
+                        "complete": false,
+                        "status": "in_progress",
+                        "resume": "re-run engram.backup_wipe without fresh to finish this same wipe",
+                    }));
+                }
+                CloudWipe::Running => {
+                    std::thread::sleep(purge_slice_backoff(polls));
+                    polls += 1;
+                }
+            }
+        }
+
+        if journal.phase == "joining" {
+            let wire = joined_act(&target, ks.account_id)?;
+            store
+                .bind_joined_backup_wipe(ks.account_id, &wire)
+                .map_err(store_error)?;
+            journal.record_wire = wire;
+        } else {
+            if !act_landed(&target, &journal)? {
+                return Err((
+                    "backup_wipe_not_landed".into(),
+                    "the ready cloud does not contain the recorded wipe act".into(),
+                ));
+            }
+            store
+                .advance_backup_wipe(&journal, None)
+                .map_err(store_error)?;
+        }
+        journal.phase = "cloud_complete".into();
+    }
+
     // The cloud no longer holds anything this device's backup or session state
     // refers to, so that state goes too.
-    store.wipe_backup_plane().map_err(store_error)?;
+    if journal.phase == "cloud_complete" {
+        store
+            .advance_backup_wipe(&journal, None)
+            .map_err(store_error)?;
+        journal.phase = "local_cleared".into();
+    }
     let staging_removed = state.reclaim_unindexed_staging().len();
     // The act moved the control head. Worker tokens are minted only at the
     // current head, so the keystore must learn it before the next publish.
     sync_chain(&target, &ks, kf)
         .map_err(|failure| landed_but_unreconciled("the backup wipe", failure))?;
-    Ok(json!({
+    let result = json!({
         "wiped": true,
         "complete": true,
         "resumed": resumed,
         "stagingDirsRemoved": staging_removed,
-        "detail": "the cloud backup and session plane and this device's copy of it are empty; the next backup starts at generation 1",
-    }))
+        "detail": "the recorded cloud and local backup wipe completed; subsequent backups are not wiped by resuming this operation",
+    });
+    store
+        .advance_backup_wipe(&journal, Some(&result.to_string()))
+        .map_err(store_error)?;
+    Ok(result)
+}
+
+fn joined_act(
+    target: &cloud::CloudTarget,
+    account_id: [u8; 16],
+) -> Result<Vec<u8>, (String, String)> {
+    let records = target
+        .get_chain_with_account_jwt(&account_id, 0)
+        .map_err(cloud_route_error)?;
+    let decoded = records
+        .iter()
+        .map(|wire| {
+            engram_core::control::record_from_bytes(wire)
+                .ok_or(("chain_invalid".into(), "malformed control record".into()))
+        })
+        .collect::<Result<Vec<_>, (String, String)>>()?;
+    let roster = engram_core::control::verify_chain(&decoded).map_err(|error| {
+        (
+            "chain_invalid".into(),
+            format!("invalid control chain: {error:?}"),
+        )
+    })?;
+    if roster.account_id != account_id {
+        return Err((
+            "chain_invalid".into(),
+            "the wipe chain belongs to another account".into(),
+        ));
+    }
+    decoded
+        .iter()
+        .zip(records.iter())
+        .rev()
+        .find(|(record, _)| {
+            matches!(
+                record.body,
+                engram_core::control::RecordBody::Lifecycle(
+                    engram_core::control::LifecycleAct::BackupWipe
+                )
+            )
+        })
+        .map(|(_, wire)| wire.clone())
+        .ok_or((
+            "backup_wipe_not_landed".into(),
+            "the joined wipe has no signed act on the chain".into(),
+        ))
+}
+
+fn act_landed(
+    target: &cloud::CloudTarget,
+    journal: &engram_store::BackupWipeJournal,
+) -> Result<bool, (String, String)> {
+    let record = engram_core::control::record_from_bytes(&journal.record_wire).ok_or((
+        "backup_wipe_invalid_record".into(),
+        "the saved wipe act is malformed".into(),
+    ))?;
+    let chain = target
+        .get_chain_with_account_jwt(&journal.account_id, record.seq)
+        .map_err(cloud_route_error)?;
+    match chain.first() {
+        Some(wire) if wire == &journal.record_wire => Ok(true),
+        None => Ok(false),
+        Some(_) => Err((
+            "backup_wipe_act_conflict".into(),
+            "another act occupies the saved wipe's sequence; no new wipe was signed".into(),
+        )),
+    }
 }
 
 #[cfg(test)]

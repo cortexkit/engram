@@ -1110,7 +1110,21 @@ impl EngramAccountDo {
         self.alarm_inner().await
     }
 
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn test_backup_wipe_alarm_status(&self) -> Result<Response> {
+        let passes = self.v3_hooks.borrow().alarm_passes;
+        let scheduled = crate::do_rows::storage(&self.state).get_alarm().await?;
+        Response::from_json(&serde_json::json!({
+            "passes": passes,
+            "scheduled": scheduled,
+        }))
+    }
+
     async fn alarm_inner(&self) -> Result<Response> {
+        #[cfg(feature = "test-hooks")]
+        if crate::test_hooks_enabled(&self.env) {
+            self.v3_hooks.borrow_mut().alarm_passes += 1;
+        }
         if crate::test_hooks_enabled(&self.env)
             && crate::do_rows::storage(&self.state)
                 .get::<bool>("test_alarm_probe")

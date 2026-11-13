@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 
 #[path = "metering.rs"]
 pub mod metering;
+#[path = "v3/task_kinds.rs"]
+pub(crate) mod task_kinds;
 #[path = "usage_rows.rs"]
 pub mod usage_rows;
 
@@ -1348,10 +1350,25 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     pub fn earliest_alarm_deadline(&self) -> R<Option<u64>> {
-        // The deadline index lets MIN stop at one task, independent of publication count.
+        // Retired tasks remain until the clean-start wipe, but cannot make
+        // progress. Only kinds with an executor may re-arm the alarm.
+        // Keep the deadline-index fast path: choosing the kind index for IN
+        // would issue one seek per executor even on an otherwise idle account.
         let rows = self
             .counting
-            .query_typed::<V2CountSqlRow>("SELECT MIN(deadline) AS count FROM v2_tasks", &[])
+            .query_typed::<V2CountSqlRow>(
+                "SELECT MIN(deadline) AS count FROM v2_tasks INDEXED BY v2_tasks_deadline WHERE kind IN (?,?,?,?,?,?,?,?)",
+                &[
+                    usage_rows::USAGE_DRAIN_TASK.into(),
+                    usage_rows::HELD_SEAL_TASK.into(),
+                    task_kinds::RETENTION.into(),
+                    task_kinds::SWEEP.into(),
+                    task_kinds::PUBLISH_EXPIRY.into(),
+                    task_kinds::RESOLUTION.into(),
+                    task_kinds::SESSION_BATCH_EXPIRY.into(),
+                    task_kinds::SESSION_INDEX_EXPIRY.into(),
+                ],
+            )
             .map_err(RowsError::Storage)?;
         rows.first()
             .and_then(|row| row.count)

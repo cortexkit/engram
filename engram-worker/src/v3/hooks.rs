@@ -39,6 +39,7 @@ pub struct Controls {
     pub(crate) sweep_delete_advance: i64,
     pub(crate) sweep_steps: Option<usize>,
     pub(crate) wipe_manual: bool,
+    pub(crate) alarm_passes: u64,
 }
 
 impl Controls {

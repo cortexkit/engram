@@ -646,35 +646,52 @@ fn assert_backup_inventory(inventory: &Value) {
 }
 
 #[test]
-fn g1a_unknown_task_fails_closed_and_purge_covers_without_rowid_v3_inventory() {
+fn g1a_unknown_task_refuses_before_deletion_and_purge_covers_without_rowid_v3_inventory() {
     let h = harness();
     let mut a = Account::new(&h);
     let inventory = a.fixture(json!({"action":"init"}));
     assert_backup_inventory(&inventory);
+    a.seed("v2_objects");
+    let before = a.snapshot("v2_objects");
+    let registers = a.reg();
+    let chain = a.snapshot("v2_control_chain");
     a.sql("INSERT INTO v2_tasks VALUES(999,'future',NULL,9999999999999)");
-    a.start();
-    let mut failed = false;
-    for _ in 0..120 {
-        let result = a.page();
-        if result.status == 500 {
-            assert!(
-                result.text().contains("backup_wipe_unknown_task_kind:999"),
-                "{}",
-                result.text()
-            );
-            failed = true;
-            break;
-        }
-        expect(&result, 200);
-    }
-    assert!(failed);
-    assert_eq!(a.reg()["v3_ready"], 0);
-    assert_eq!(a.reg()["used_bytes"], 0);
+    let record = control::sign_record(
+        a.head,
+        a.seq,
+        &a.key,
+        RecordBody::Lifecycle(LifecycleAct::BackupWipe),
+    );
+    let response = a
+        .client
+        .post_v2(
+            a.id,
+            "lifecycle",
+            &json!({"operation":"signed_act","record":control::record_to_bytes(&record)}),
+            V2Credential::AccountJwt,
+        )
+        .unwrap();
+    assert_eq!(response.status, 409, "{}", response.text());
+    assert!(
+        response
+            .text()
+            .contains("backup_wipe_unknown_task_kind:999"),
+        "{}",
+        response.text()
+    );
+    assert_eq!(a.snapshot("v2_objects"), before);
+    assert_eq!(a.reg(), registers, "refusal must not fence the account");
+    assert_eq!(
+        a.snapshot("v2_control_chain"),
+        chain,
+        "refusal must not append the act"
+    );
     assert_eq!(
         a.query("SELECT COUNT(*) AS n FROM v2_tasks WHERE kind=999")[0]["n"],
         1
     );
     a.sql("DELETE FROM v2_tasks WHERE kind=999");
+    a.start();
     a.finish();
     for table in inventory["v3"].as_array().unwrap() {
         a.seed(table.as_str().unwrap());
@@ -693,6 +710,65 @@ fn g1a_unknown_task_fails_closed_and_purge_covers_without_rowid_v3_inventory() {
         result["registers"],
         json!([]),
         "purge removes every register including uploaded_bytes"
+    );
+}
+
+#[test]
+fn overdue_legacy_tasks_do_not_spin_the_real_alarm() {
+    let h = harness();
+    let mut a = Account::with_old_plan(&h, true);
+    a.fixture(json!({"action":"init"}));
+    for kind in (0..100)
+        .filter(|kind| ![20, 22].contains(kind))
+        .chain([999])
+    {
+        a.sql(format!(
+            "INSERT INTO v2_tasks VALUES({kind},'retired',NULL,1)"
+        ));
+    }
+    let before = a.fixture(json!({"action":"alarm_status"}))["passes"]
+        .as_u64()
+        .unwrap();
+    a.fixture(json!({"action":"alarm"}));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let after = a.fixture(json!({"action":"alarm_status"}));
+    assert_eq!(
+        after["passes"].as_u64().unwrap(),
+        before + 1,
+        "retired rows must not schedule another alarm: {after}"
+    );
+    assert_eq!(
+        a.query("SELECT COUNT(*) AS n FROM v2_tasks WHERE task_key='retired'")[0]["n"],
+        99,
+        "alarm must not run or delete retired/unknown work"
+    );
+    // Each executor's future deadline remains eligible, including usage work
+    // in the otherwise retired namespace.
+    for kind in [20, 22, 100, 101, 102, 110, 120, 121] {
+        a.sql(format!(
+            "INSERT INTO v2_tasks VALUES({kind},'live',NULL,1000)"
+        ));
+        assert_eq!(
+            a.fixture(json!({"action":"alarm_deadline"})),
+            json!(1000),
+            "live kind {kind}"
+        );
+        a.sql(format!(
+            "DELETE FROM v2_tasks WHERE kind={kind} AND task_key='live'"
+        ));
+    }
+    a.sql("DELETE FROM v2_tasks WHERE kind=999");
+    let usage = a.query("SELECT COUNT(*) AS n FROM v2_tasks WHERE kind IN (20,22)");
+    a.start();
+    a.finish();
+    assert_eq!(
+        a.query("SELECT COUNT(*) AS n FROM v2_tasks WHERE task_key='retired'")[0]["n"],
+        0
+    );
+    assert_eq!(
+        a.query("SELECT COUNT(*) AS n FROM v2_tasks WHERE kind IN (20,22)"),
+        usage,
+        "the wipe keeps usage tasks"
     );
 }
 
