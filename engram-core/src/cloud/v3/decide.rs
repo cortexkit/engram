@@ -821,11 +821,22 @@ fn floor_scope(g: &Generation) -> Result<Vec<Id>> {
     }
     union(sections)
 }
+/// Whether a generation's whole closure is still live: it is Retained, or it
+/// was quarantined less than `GRACE_MS` ago and a restore pin may still be
+/// admitted on it. `pin_scope`, `live_contributors` and the Worker's streamed
+/// enumeration all decide through this one function, so a closure that can
+/// still be pinned is always a contributor and the sweep never deletes it.
+pub fn closure_live(state: GenerationState, now: u64) -> bool {
+    match state {
+        GenerationState::Retained => true,
+        GenerationState::Quarantined(at) => now < at.saturating_add(GRACE_MS),
+        GenerationState::Retired | GenerationState::Removing => false,
+    }
+}
 pub fn pin_scope(s: &impl Store, key: GenerationKey, now: u64) -> Result<Vec<Id>> {
     let g = s.generation(key)?.ok_or(Refusal::GenerationNotRestorable)?;
     let scope = match g.state {
-        GenerationState::Retained => g.full.clone(),
-        GenerationState::Quarantined(at) if now < add(at, GRACE_MS)? => g.full.clone(),
+        state if closure_live(state, now) => g.full.clone(),
         GenerationState::Retired if !g.floors.is_empty() => floor_scope(&g)?,
         _ => return Err(Refusal::GenerationNotRestorable),
     };
@@ -881,8 +892,10 @@ pub struct Contributor {
 }
 /// Whole-set reference enumeration for in-memory decisions and differential
 /// tests. Persisted stores override `Store::visit_live` to stream the same
-/// contributors without materializing their union. C7 protects objects after
-/// disaster reconstruction, which is not enabled in v3 and is therefore empty.
+/// contributors without materializing their union. C1 is the full closure of
+/// every generation `closure_live` accepts, including a quarantined one that
+/// can still be pinned for restore. C7 protects objects after disaster
+/// reconstruction, which is not enabled in v3 and is therefore empty.
 pub fn live_contributors(s: &impl Store, now: u64) -> Result<Vec<Contributor>> {
     use ContributorKind::*;
     let mut out: BTreeMap<ContributorKind, BTreeSet<Id>> = [C1, C2, C3, C4, C5, C6, C7, E1, E2]
@@ -895,7 +908,7 @@ pub fn live_contributors(s: &impl Store, now: u64) -> Result<Vec<Contributor>> {
         Ok(())
     };
     for g in s.generations()? {
-        if g.state == GenerationState::Retained {
+        if closure_live(g.state, now) {
             append(C1, g.full)?;
         } else if g.state != GenerationState::Removing && !g.floors.is_empty() {
             append(C2, floor_scope(&g)?)?;
@@ -1065,13 +1078,33 @@ pub fn contributors_for(s: &impl Store, now: u64, ids: &[Id]) -> Result<Vec<Cont
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanMerge {
     pub effects: Vec<Effect>,
-    /// These deletes failed to take; repeat R2 delete without charging again.
-    pub retry_delete: Vec<Id>,
+    /// Listed objects whose recorded incarnation survived an acknowledged R2
+    /// delete and passed the deletion claim check. `effects` moves them into
+    /// the fenced retry batch; the Worker deletes them only through that batch.
+    pub retried: Vec<Id>,
+    /// A retry found a contributor that halts the sweep. `effects` then holds
+    /// only the halted registers.
+    pub halt: Option<ContributorKind>,
 }
 /// Merge one sorted listing page. Cursor/chunk persistence belongs in the same
 /// Worker transaction as these effects. Absence needs a HEAD, not an omitted
 /// key in a possibly truncated page, so it is handled separately below.
-pub fn scan_merge(s: &impl Store, listed: &[Object]) -> Result<ScanMerge> {
+///
+/// A listed id outside the mark whose `Deleted` history names the same R2
+/// incarnation (equal recorded upload time, both read from R2 listings) was
+/// not removed by the acknowledged delete. It is retried only after the same
+/// `deletion_claim_check` an ordinary claim uses, against contributors read
+/// in this transaction, and only through a new `Claimed` batch `retry_batch`
+/// whose fence refuses new references until the Worker's delete phase removes
+/// the object. Any other upload time is a newer incarnation and is treated as
+/// an ordinary listing. Without `retry_batch` the object and its history stay
+/// for a later scan.
+pub fn scan_merge(
+    s: &impl Store,
+    listed: &[Object],
+    now: u64,
+    retry_batch: Option<Id>,
+) -> Result<ScanMerge> {
     let ids: Vec<_> = listed.iter().map(|o| o.id).collect();
     let mark = s.mark_for(&ids)?.ok_or(Refusal::SetCorrupt)?;
     ids_valid(&mark.ids)?;
@@ -1085,18 +1118,18 @@ pub fn scan_merge(s: &impl Store, listed: &[Object]) -> Result<ScanMerge> {
         .collect();
     let deletions = s.deletion_facts(&ids)?;
     let mut effects = vec![];
-    let mut retry_delete = vec![];
+    let mut retry = vec![];
     for object in listed {
         let id = object.id;
         if mark.ids.binary_search(&id).is_ok() {
             continue;
         }
-        if let Some((state, deleted_at)) = deletions.get(&id) {
-            if *state != DeleteState::Deleted {
+        if let Some(fact) = deletions.get(&id) {
+            if fact.state != DeleteState::Deleted {
                 continue;
             }
-            if object.uploaded_at <= deleted_at.ok_or(Refusal::SetCorrupt)? {
-                retry_delete.push(id);
+            if fact.incarnation == Some(object.uploaded_at) {
+                retry.push((fact.batch_id, id));
                 continue;
             }
         }
@@ -1116,9 +1149,78 @@ pub fn scan_merge(s: &impl Store, listed: &[Object]) -> Result<ScanMerge> {
             abandoned: false,
         }));
     }
+    let Some(batch_id) = retry_batch.filter(|_| !retry.is_empty()) else {
+        return Ok(ScanMerge {
+            effects,
+            retried: vec![],
+            halt: None,
+        });
+    };
+    if s.deletion(batch_id)?.is_some() {
+        return invalid();
+    }
+    let retry_ids: Vec<_> = retry.iter().map(|(_, id)| *id).collect();
+    let contributors = contributors_for(s, now, &retry_ids)?;
+    let mut moved: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+    for (from, id) in retry {
+        match deletion_claim_check(&contributors, id) {
+            ClaimCheck::Halt(kind) => {
+                let mut r = s.registers()?;
+                r.halted = true;
+                return Ok(ScanMerge {
+                    effects: vec![Effect::Registers(r)],
+                    retried: vec![],
+                    halt: Some(kind),
+                });
+            }
+            // Pinned, recently pinned or claimed for upload: keep the object
+            // and its history. A later scan decides again.
+            ClaimCheck::Drop | ClaimCheck::Anomaly => {}
+            ClaimCheck::Eligible => {
+                moved.entry(from).or_default().insert(id);
+            }
+        }
+    }
+    let mut members = vec![];
+    for (from, ids) in moved {
+        let mut d = s.deletion(from)?.ok_or(Refusal::SetCorrupt)?;
+        let (out, keep): (Vec<_>, Vec<_>) = d
+            .members
+            .into_iter()
+            .partition(|m| ids.contains(&m.object.id));
+        if out.len() != ids.len() {
+            return Err(Refusal::SetCorrupt);
+        }
+        members.extend(out);
+        if keep.is_empty() {
+            effects.push(Effect::RemoveDeletion(from));
+        } else {
+            d.members = keep;
+            effects.push(Effect::Deletion(d));
+        }
+    }
+    if members.is_empty() {
+        return Ok(ScanMerge {
+            effects,
+            retried: vec![],
+            halt: None,
+        });
+    }
+    members.sort_by_key(|m| m.object.id);
+    let retried = members.iter().map(|m| m.object.id).collect();
+    // The earlier batch already released these members' quota, so the retry
+    // batch starts decremented and `confirm_delete` changes no register.
+    effects.push(Effect::Deletion(Deletion {
+        batch_id,
+        members,
+        state: DeleteState::Claimed,
+        decremented: true,
+        deleted_at: None,
+    }));
     Ok(ScanMerge {
         effects,
-        retry_delete,
+        retried,
+        halt: None,
     })
 }
 
@@ -1183,6 +1285,12 @@ pub fn missing_from(s: &impl Store, candidates: Vec<Candidate>) -> Result<Vec<Ca
         .collect())
 }
 
+/// Record a HEAD-confirmed absence. The HEAD ran before this transaction, so
+/// the id may have been claimed and uploaded again since; an open claim batch
+/// naming it or any current contributor means the absence no longer describes
+/// the object, and nothing is recorded. The record is a `Deleted` batch with
+/// no `deleted_at`: it names no incarnation, so neither a scan retry nor
+/// deletion verification can ever match an object uploaded after the HEAD.
 pub fn confirm_missing(s: &impl Store, id: Id, batch_id: Id, now: u64) -> Result<Vec<Effect>> {
     if s.deletion(batch_id)?.is_some() || s.deletion_facts(&[id])?.contains_key(&id) {
         return Ok(vec![]);
@@ -1191,6 +1299,15 @@ pub fn confirm_missing(s: &impl Store, id: Id, batch_id: Id, now: u64) -> Result
         .into_iter()
         .find(|c| c.object.id == id)
         .ok_or(Refusal::InvalidInput)?;
+    for key in s.open_batches()? {
+        let b = s.batch(key)?.ok_or(Refusal::SetCorrupt)?;
+        if b.claims.iter().any(|claim| claim.object_id == id) {
+            return Ok(vec![]);
+        }
+    }
+    if !contributors_for(s, now, &[id])?.is_empty() {
+        return Ok(vec![]);
+    }
     let mut r = s.registers()?;
     if !c.uncharged {
         r.used_bytes = sub(r.used_bytes, c.object.wire_len)?;
@@ -1210,13 +1327,16 @@ pub fn confirm_missing(s: &impl Store, id: Id, batch_id: Id, now: u64) -> Result
             members: vec![c],
             state: DeleteState::Deleted,
             decremented: true,
-            deleted_at: Some(now),
+            deleted_at: None,
         }),
     ])
 }
 
-/// Observations come from the next listing (or a confirming HEAD). A strictly
-/// newer upload belongs to a new incarnation of the key, not the old deletion.
+/// Observations come from the next listing (or a confirming HEAD). A member is
+/// gone when R2 reports it absent or lists an upload time other than the
+/// recorded incarnation's; both times come from R2, so no Durable Object clock
+/// takes part. A recorded absence names no incarnation and so verifies on any
+/// observation.
 pub fn verify_deletion(
     s: &impl Store,
     batch_id: Id,
@@ -1228,11 +1348,11 @@ pub fn verify_deletion(
     if d.state != DeleteState::Deleted {
         return invalid();
     }
-    let deleted_at = d.deleted_at.ok_or(Refusal::SetCorrupt)?;
     let verified = d.members.iter().all(|m| {
+        let recorded = d.incarnation(m);
         observations
             .iter()
-            .any(|(id, at)| *id == m.object.id && at.is_none_or(|at| at > deleted_at))
+            .any(|(id, at)| *id == m.object.id && (at.is_none() || *at != recorded))
     });
     Ok(if verified {
         vec![Effect::RemoveDeletion(batch_id)]
@@ -1389,34 +1509,38 @@ pub fn intent_written(s: &impl Store, batch_id: Id) -> Result<Vec<Effect>> {
     Ok(vec![Effect::Deletion(d)])
 }
 /// Called after R2 acknowledged the delete. The batch flag, rather than the
-/// caller's retry counter, guards the one quota decrement.
+/// caller's retry counter, guards the one quota decrement. A retry batch is
+/// created already decremented and only changes state here.
 pub fn confirm_delete(s: &impl Store, batch_id: Id, now: u64) -> Result<Vec<Effect>> {
     let mut d = s.deletion(batch_id)?.ok_or(Refusal::InvalidInput)?;
     if d.state == DeleteState::Claimed {
         return invalid();
     }
-    if d.decremented {
+    if d.state == DeleteState::Deleted {
         return Ok(vec![]);
     }
     let mut r = s.registers()?;
     if r.halted {
         return Err(Refusal::SetCorrupt);
     }
-    let bytes = d
-        .members
-        .iter()
-        .filter(|m| !m.uncharged)
-        .try_fold(0, |n, m| add(n, m.object.wire_len))?;
-    r.used_bytes = sub(r.used_bytes, bytes)?;
-    r.claimed_bytes = sub(r.claimed_bytes, bytes)?;
-    r.deleting_bytes = sub(r.deleting_bytes, bytes)?;
-    let count = d.members.iter().filter(|m| !m.uncharged).count() as u64;
-    r.claimed_objects = sub(r.claimed_objects, count)?;
-    r.deleting_objects = sub(r.deleting_objects, count)?;
-    d.decremented = true;
+    let mut effects = vec![];
+    if !d.decremented {
+        let bytes = d
+            .members
+            .iter()
+            .filter(|m| !m.uncharged)
+            .try_fold(0, |n, m| add(n, m.object.wire_len))?;
+        r.used_bytes = sub(r.used_bytes, bytes)?;
+        r.claimed_bytes = sub(r.claimed_bytes, bytes)?;
+        r.deleting_bytes = sub(r.deleting_bytes, bytes)?;
+        let count = d.members.iter().filter(|m| !m.uncharged).count() as u64;
+        r.claimed_objects = sub(r.claimed_objects, count)?;
+        r.deleting_objects = sub(r.deleting_objects, count)?;
+        d.decremented = true;
+        effects.push(Effect::Registers(r));
+    }
     d.state = DeleteState::Deleted;
     d.deleted_at = Some(now);
-    let mut effects = vec![Effect::Registers(r)];
     for m in &d.members {
         effects.push(Effect::RemoveUncharged(m.object.id));
     }

@@ -29,6 +29,8 @@ fn account(seed: u64) -> Vec<Effect> {
     let event = subset();
     let descendants = subset();
     let mut set = subset();
+    let quarantined_full = subset();
+    let quarantined_floor = subset();
     let leaf = id(200);
     let root = id(201);
     let token = id(202);
@@ -90,6 +92,20 @@ fn account(seed: u64) -> Vec<Effect> {
             generation_section,
             sections: BTreeMap::from([(id(212), floor)]),
             floors: BTreeSet::from([id(212)]),
+        }),
+        // Restorable at the test's mark time; only its floor is live one grace
+        // later.
+        Effect::Generation(Generation {
+            key: GenerationKey {
+                device: id(216),
+                rank: 1,
+            },
+            state: GenerationState::Quarantined(1),
+            manifest: id(2),
+            full: quarantined_full,
+            generation_section: vec![],
+            sections: BTreeMap::from([(id(217), quarantined_floor)]),
+            floors: BTreeSet::from([id(217)]),
         }),
         Effect::Pin(Pin {
             pin_id: id(213),
@@ -181,6 +197,16 @@ fn streamed_mark_and_sweep_match_whole_set_oracle_many_seeds() {
             "mark seed {seed}"
         );
         let all_ids: Vec<_> = (0..220).map(id).collect();
+        let late = decide::GRACE_MS + 1;
+        assert_eq!(
+            decide::contributors_for(&sql, late, &all_ids).unwrap(),
+            decide::live_contributors(&oracle, late)
+                .unwrap()
+                .into_iter()
+                .filter(|c| !c.ids.is_empty())
+                .collect::<Vec<_>>(),
+            "contributors after restore grace, seed {seed}"
+        );
         let projected = decide::contributors_for(&sql, 300_000, &all_ids).unwrap();
         for width in [1, 7, 31, 1000] {
             let objects: Vec<_> = (0..220)
@@ -192,8 +218,8 @@ fn streamed_mark_and_sweep_match_whole_set_oracle_many_seeds() {
                 .collect();
             for page in objects.chunks(width) {
                 assert_eq!(
-                    decide::scan_merge(&sql, page),
-                    decide::scan_merge(&oracle, page),
+                    decide::scan_merge(&sql, page, 300_000, None),
+                    decide::scan_merge(&oracle, page, 300_000, None),
                     "scan seed {seed} width {width}"
                 );
                 for object in page {

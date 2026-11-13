@@ -599,7 +599,7 @@ fn scan_abandonment_keeps_completed_candidates_and_reupload_is_new() {
     let at = MAX_EDGE_UPLOAD_MS + 1;
     s.apply(&mark(&s, at).unwrap()).unwrap();
     s.apply(
-        &scan_merge(&s, std::slice::from_ref(&object))
+        &scan_merge(&s, std::slice::from_ref(&object), at, None)
             .unwrap()
             .effects,
     )
@@ -608,7 +608,8 @@ fn scan_abandonment_keeps_completed_candidates_and_reupload_is_new() {
     s.apply(&complete_scan(&s).unwrap()).unwrap();
     assert_eq!(s.candidates[&id(20)].first_seen, at);
     s.apply(&mark(&s, at + GRACE_MS).unwrap()).unwrap();
-    s.apply(&scan_merge(&s, &[]).unwrap().effects).unwrap();
+    s.apply(&scan_merge(&s, &[], at, None).unwrap().effects)
+        .unwrap();
     assert_eq!(missing_candidates(&s).unwrap().len(), 1);
     // An abandoned partial scan cannot replace the last completed candidates.
     s.apply(&mark(&s, at + GRACE_MS + 1).unwrap()).unwrap();
@@ -624,7 +625,9 @@ fn scan_abandonment_keeps_completed_candidates_and_reupload_is_new() {
     let deleted_at = at + GRACE_MS + 2;
     s.apply(&confirm_delete(&s, id(70), deleted_at).unwrap())
         .unwrap();
-    assert!(verify_deletion(&s, id(70), &[(id(20), Some(deleted_at))])
+    // Only a listing of the recorded incarnation keeps the history; R2 listed
+    // it at upload time 0. The Durable Object's deletion time plays no part.
+    assert!(verify_deletion(&s, id(70), &[(id(20), Some(0))])
         .unwrap()
         .is_empty());
     s.apply(&mark(&s, deleted_at + MAX_EDGE_UPLOAD_MS + 2).unwrap())
@@ -633,8 +636,8 @@ fn scan_abandonment_keeps_completed_candidates_and_reupload_is_new() {
         uploaded_at: deleted_at + 1,
         ..object
     };
-    let merged = scan_merge(&s, &[reupload]).unwrap();
-    assert!(merged.retry_delete.is_empty());
+    let merged = scan_merge(&s, &[reupload], deleted_at, Some(id(71))).unwrap();
+    assert!(merged.retried.is_empty());
     s.apply(&merged.effects).unwrap();
     s.apply(&verify_deletion(&s, id(70), &[(id(20), Some(deleted_at + 1))]).unwrap())
         .unwrap();
@@ -705,6 +708,8 @@ fn late_put_after_refund_deletes_without_a_second_quota_debit() {
                 wire_len: 1,
                 uploaded_at: at + 1,
             }],
+            at,
+            None,
         )
         .unwrap()
         .effects,
@@ -756,4 +761,203 @@ fn deletion_halt_does_not_move_counters_for_a_partial_batch() {
     assert_eq!(s.registers.deleting_bytes, before.deleting_bytes);
     assert_eq!(s.registers.deleting_objects, before.deleting_objects);
     assert!(s.deletions.is_empty());
+}
+
+fn deleted_history(
+    s: &mut MemStore,
+    batch: u8,
+    ids: &[u8],
+    uploaded_at: u64,
+    deleted_at: Option<u64>,
+) {
+    s.deletions.insert(
+        id(batch),
+        Deletion {
+            batch_id: id(batch),
+            members: ids
+                .iter()
+                .map(|n| Candidate {
+                    object: Object {
+                        id: id(*n),
+                        wire_len: 1,
+                        uploaded_at,
+                    },
+                    first_seen: 0,
+                    uncharged: false,
+                    abandoned: false,
+                })
+                .collect(),
+            state: DeleteState::Deleted,
+            decremented: true,
+            deleted_at,
+        },
+    );
+}
+fn listed(n: u8, uploaded_at: u64) -> Object {
+    Object {
+        id: id(n),
+        wire_len: 1,
+        uploaded_at,
+    }
+}
+
+#[test]
+fn scan_retry_matches_the_recorded_incarnation_never_the_deletion_clock() {
+    let mut s = store();
+    deleted_history(&mut s, 80, &[20, 21], 5, Some(100));
+    let now = MAX_EDGE_UPLOAD_MS + 1000;
+    s.apply(&mark(&s, now).unwrap()).unwrap();
+    // A different R2 upload time is a newer incarnation, even when it is not
+    // later than the Durable Object's deletion time.
+    for uploaded_at in [4, 6, 100] {
+        let merged = scan_merge(&s, &[listed(20, uploaded_at)], now, Some(id(81))).unwrap();
+        assert!(merged.retried.is_empty(), "uploaded_at {uploaded_at}");
+        assert!(!merged
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::Deletion(_) | Effect::RemoveDeletion(_))));
+    }
+    // Without a batch to fence it, the same incarnation is left for later.
+    let merged = scan_merge(&s, &[listed(20, 5)], now, None).unwrap();
+    assert!(merged.retried.is_empty() && merged.effects.is_empty());
+
+    // The same incarnation moves out of the old history into a fenced batch
+    // that starts decremented, so its later confirmation moves no quota.
+    let merged = scan_merge(&s, &[listed(20, 5)], now, Some(id(81))).unwrap();
+    assert_eq!(merged.retried, [id(20)]);
+    s.apply(&merged.effects).unwrap();
+    assert_eq!(s.deletions[&id(80)].members.len(), 1);
+    assert_eq!(s.deletions[&id(80)].members[0].object.id, id(21));
+    let retry = &s.deletions[&id(81)];
+    assert_eq!(retry.state, DeleteState::Claimed);
+    assert!(retry.decremented);
+    assert!(s.active_deletion(id(20)).unwrap());
+    let registers = s.registers.clone();
+    s.apply(&intent_written(&s, id(81)).unwrap()).unwrap();
+    s.apply(&confirm_delete(&s, id(81), now + 1).unwrap())
+        .unwrap();
+    assert_eq!(s.registers, registers);
+    assert_eq!(s.deletions[&id(81)].state, DeleteState::Deleted);
+    assert!(confirm_delete(&s, id(81), now + 2).unwrap().is_empty());
+}
+
+#[test]
+fn scan_retry_passes_the_deletion_claim_check() {
+    let now = MAX_EDGE_UPLOAD_MS + 1000;
+    let base = || {
+        let mut s = store();
+        deleted_history(&mut s, 80, &[20], 5, Some(100));
+        s.apply(&mark(&s, now).unwrap()).unwrap();
+        s
+    };
+    // A pin admitted after the mark keeps the object and its history.
+    let mut s = base();
+    s.pins.insert(
+        id(50),
+        Pin {
+            pin_id: id(50),
+            generation: GenerationKey {
+                device: id(1),
+                rank: 1,
+            },
+            expires_at: now + 1,
+            scope: vec![id(20)],
+        },
+    );
+    let merged = scan_merge(&s, &[listed(20, 5)], now, Some(id(81))).unwrap();
+    assert!(merged.retried.is_empty() && merged.halt.is_none());
+    assert!(merged.effects.is_empty());
+    // An open upload claim does too.
+    let mut s = base();
+    bind(&mut s, 10, 1, 0);
+    session_claim(&mut s, 10, 1, 40, &[id(20)], 0);
+    let merged = scan_merge(&s, &[listed(20, 5)], now, Some(id(81))).unwrap();
+    assert!(merged.retried.is_empty() && merged.effects.is_empty());
+    // A retained generation naming it halts, exactly as an ordinary claim.
+    let mut s = base();
+    let g = generation(1, 1, vec![id(20)]);
+    s.generations.insert(g.key, g);
+    let merged = scan_merge(&s, &[listed(20, 5)], now, Some(id(81))).unwrap();
+    assert_eq!(merged.halt, Some(ContributorKind::C1));
+    assert!(merged.retried.is_empty());
+    assert!(matches!(&merged.effects[..], [Effect::Registers(r)] if r.halted));
+}
+
+#[test]
+fn confirm_missing_refuses_a_reclaimed_id_and_records_no_incarnation() {
+    let at = MAX_EDGE_UPLOAD_MS + 1;
+    let object = listed(20, 0);
+    let mut s = store();
+    s.registers.used_bytes = 1;
+    s.registers.claimed_bytes = 1;
+    s.registers.claimed_objects = 1;
+    s.apply(&mark(&s, at).unwrap()).unwrap();
+    s.apply(
+        &scan_merge(&s, std::slice::from_ref(&object), at, None)
+            .unwrap()
+            .effects,
+    )
+    .unwrap();
+    s.apply(&complete_scan(&s).unwrap()).unwrap();
+    s.apply(&mark(&s, at + 1).unwrap()).unwrap();
+    assert_eq!(missing_candidates(&s).unwrap().len(), 1);
+
+    // The id was claimed again after the HEAD saw it absent.
+    let mut reclaimed = s.clone();
+    bind(&mut reclaimed, 10, 1, 0);
+    session_claim(&mut reclaimed, 10, 1, 40, &[id(20)], at);
+    assert!(confirm_missing(&reclaimed, id(20), id(70), at)
+        .unwrap()
+        .is_empty());
+    // A reference to it appeared instead.
+    let mut referenced = s.clone();
+    let g = generation(1, 1, vec![id(20)]);
+    referenced.generations.insert(g.key, g);
+    assert!(confirm_missing(&referenced, id(20), id(70), at)
+        .unwrap()
+        .is_empty());
+
+    s.apply(&confirm_missing(&s, id(20), id(70), at).unwrap())
+        .unwrap();
+    assert_eq!(s.registers.used_bytes, 0);
+    let d = &s.deletions[&id(70)];
+    assert_eq!((d.state, d.deleted_at), (DeleteState::Deleted, None));
+    assert_eq!(d.incarnation(&d.members[0]), None);
+    // No later listing matches a recorded absence, whatever its upload time.
+    s.apply(&mark(&s, at + 2).unwrap()).unwrap();
+    for uploaded_at in [0, at, at + 2] {
+        let merged = scan_merge(&s, &[listed(20, uploaded_at)], at + 2, Some(id(71))).unwrap();
+        assert!(merged.retried.is_empty());
+        assert_eq!(
+            verify_deletion(&s, id(70), &[(id(20), Some(uploaded_at))]).unwrap(),
+            [Effect::RemoveDeletion(id(70))]
+        );
+    }
+}
+
+#[test]
+fn restorable_quarantined_closure_is_a_contributor_until_pins_close() {
+    let at = 1000;
+    let mut s = store();
+    let mut g = generation(1, 1, vec![id(20), id(21)]);
+    g.generation_section = vec![id(20)];
+    g.state = GenerationState::Quarantined(at);
+    s.generations.insert(g.key, g.clone());
+    let c1 = |s: &MemStore, now| {
+        live_contributors(s, now)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.kind == ContributorKind::C1)
+            .unwrap()
+            .ids
+    };
+    for now in [at, at + GRACE_MS - 1] {
+        assert_eq!(c1(&s, now), [id(20), id(21)]);
+        assert_eq!(pin_scope(&s, g.key, now).unwrap(), [id(20), id(21)]);
+    }
+    assert!(c1(&s, at + GRACE_MS).is_empty());
+    assert_eq!(
+        pin_scope(&s, g.key, at + GRACE_MS),
+        Err(Refusal::GenerationNotRestorable)
+    );
 }

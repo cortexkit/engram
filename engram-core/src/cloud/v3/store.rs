@@ -203,6 +203,11 @@ pub enum DeleteState {
     Deleted,
 }
 
+/// A deletion batch. `Deleted` with `deleted_at: None` records an absence the
+/// sweep observed with a HEAD: nothing was deleted, so the batch names no R2
+/// incarnation and no later listing of the id can match it. A batch created
+/// with `decremented: true` while not yet `Deleted` repeats an R2 delete whose
+/// quota was already released by an earlier batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Deletion {
     pub batch_id: Id,
@@ -210,6 +215,24 @@ pub struct Deletion {
     pub state: DeleteState,
     pub decremented: bool,
     pub deleted_at: Option<u64>,
+}
+
+impl Deletion {
+    /// The R2 upload time of the object this batch deleted or will delete, as
+    /// recorded from an R2 listing. `None` for a recorded absence.
+    pub fn incarnation(&self, member: &Candidate) -> Option<u64> {
+        (self.state != DeleteState::Deleted || self.deleted_at.is_some())
+            .then_some(member.object.uploaded_at)
+    }
+}
+
+/// Deletion history for one id, taken from the lowest batch id naming it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeletionFact {
+    pub batch_id: Id,
+    pub state: DeleteState,
+    /// See `Deletion::incarnation`.
+    pub incarnation: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,7 +244,7 @@ pub struct Mark {
 
 /// Candidates decided per cleanup range; readers may add one bounded lookahead.
 pub const CLEANUP_WINDOW: usize = 32_768;
-pub type DeletionFacts = BTreeMap<Id, (DeleteState, Option<u64>)>;
+pub type DeletionFacts = BTreeMap<Id, DeletionFact>;
 
 /// Overlap admission has deliberately no all-batches operation: it must use the
 /// open-batch directory exposed by `open_batches()` (the v3_open_batches
@@ -269,9 +292,13 @@ pub trait Store {
         let mut deletions = self.deletions()?;
         deletions.sort_by_key(|d| d.batch_id);
         for d in deletions {
-            for c in d.members {
+            for c in &d.members {
                 if ids.binary_search(&c.object.id).is_ok() {
-                    out.entry(c.object.id).or_insert((d.state, d.deleted_at));
+                    out.entry(c.object.id).or_insert(DeletionFact {
+                        batch_id: d.batch_id,
+                        state: d.state,
+                        incarnation: d.incarnation(c),
+                    });
                 }
             }
         }

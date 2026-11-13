@@ -250,6 +250,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         &self,
         payload: &[u8],
         ownership: bool,
+        now: u64,
         emit: &mut dyn FnMut(ContributorKind, Id) -> Result<()>,
     ) -> Result<()> {
         use ContributorKind::*;
@@ -279,7 +280,9 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                 floors: Default::default(),
             },
         )?;
-        let full = metadata.state == GenerationState::Retained;
+        // Same rule as `decide::live_contributors`: a closure that a restore
+        // pin may still be admitted on is protected whole.
+        let full = decide::closure_live(metadata.state, now);
         let floor =
             !full && metadata.state != GenerationState::Removing && !metadata.floors.is_empty();
         if ownership {
@@ -578,7 +581,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             &[("device", KeyColumn::BlobA), ("rank", KeyColumn::Number)],
             "1",
             &[],
-            |payload| self.visit_generation(payload, false, emit),
+            |payload| self.visit_generation(payload, false, now, emit),
         )?;
         self.visit_records(
             "(SELECT pin_id,scope AS payload FROM v2_pins WHERE length(scope)>0)",
@@ -674,7 +677,9 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                 &[("device", KeyColumn::BlobA), ("rank", KeyColumn::Number)],
                 "1",
                 &[],
-                |payload| self.visit_generation(payload, true, &mut emit),
+                // Ownership emits every generation id whatever its state, so
+                // the clock plays no part.
+                |payload| self.visit_generation(payload, true, 0, &mut emit),
             )?;
         }
         Ok(owned)
