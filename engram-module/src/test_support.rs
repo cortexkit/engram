@@ -61,7 +61,12 @@ fn privacy_trampoline_lookup_supports_both_cargo_layouts() {
         ));
         std::fs::write(&expected, b"lookup fixture, never executed").unwrap();
         std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        // The child gets a cleared environment, as every child engram starts
+        // must (the launch-nonce source scan enforces it); Windows still
+        // needs SYSTEMROOT to load system libraries.
         let output = std::process::Command::new(&executable)
+            .env_clear()
+            .envs(std::env::var_os("SYSTEMROOT").map(|root| ("SYSTEMROOT", root)))
             .args([
                 "--exact",
                 "test_support::privacy_trampoline_lookup_supports_both_cargo_layouts",
