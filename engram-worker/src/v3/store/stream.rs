@@ -203,7 +203,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
     /// Pages contain at most four records. Inline bodies are capped at
     /// `BLOB_CHUNK`, and wrappers carry only bounded per-generation metadata.
     /// A short page avoids a redundant terminal lookup.
-    fn visit_records(
+    pub(super) fn visit_records(
         &self,
         table: &str,
         keys: &[(&str, KeyColumn)],

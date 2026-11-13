@@ -155,6 +155,115 @@ fn v3_purge_ownership_wasm_memory_flat_across_account_scales() {
     bounded_scale(false);
 }
 
+fn cleanup_scale(operation: &str) {
+    let mut h = WorkerHarness::start(
+        runtime_or_skip().expect("cleanup memory gates require workerd"),
+        &[],
+    )
+    .unwrap();
+    let mut memories = vec![];
+    for (byte, count) in [(0x91, 50_000u32), (0x92, 500_000)] {
+        let mut account = Account::open(&h, byte);
+        assert_eq!(
+            account
+                .hook(json!({"operation":"manual_alarms","paused":true}))
+                .status,
+            200
+        );
+        account.fixture(json!({"action":"init"}));
+        account
+            .fixture(json!({"action":"cleanup_seed","count":count,"history":operation=="history"}));
+        h.restart().unwrap();
+        account.client = h.client_for_account(account.id).unwrap();
+        account
+            .client
+            .mint_worker_token(
+                account.id,
+                &SigningKey::from_bytes(&[42; 32]),
+                account.head,
+                0,
+            )
+            .unwrap();
+        let start = Instant::now();
+        let response = account.hook(json!({"operation":"sweep_fixture","data":{"action":"cleanup_probe","operation":operation}}));
+        assert_eq!(response.status, 200, "{}", response.text());
+        let memory: u64 = response
+            .header("x-engram-wasm-memory-bytes")
+            .unwrap()
+            .parse()
+            .unwrap();
+        eprintln!("CLEANUP_WASM operation={operation} count={count} wasm_linear_bytes={memory} wall_ms={} rows_read={} rows_written={}",start.elapsed().as_millis(),response.header("x-engram-rows-read").unwrap_or_default(),response.header("x-engram-rows-written").unwrap_or_default());
+        assert!(
+            memory < 64 * 1024 * 1024,
+            "cleanup exceeded memory ceiling: {memory}"
+        );
+        memories.push(memory);
+    }
+    assert!(
+        memories[1] <= memories[0] + 8 * 1024 * 1024,
+        "cleanup WASM memory grew with backlog: {memories:?}"
+    );
+}
+
+#[test]
+fn v3_cleanup_apply_wasm_memory_flat_across_scales() {
+    cleanup_scale("apply");
+}
+#[test]
+fn v3_cleanup_missing_wasm_memory_flat_across_scales() {
+    cleanup_scale("missing");
+}
+#[test]
+fn v3_cleanup_claim_wasm_memory_flat_across_scales() {
+    cleanup_scale("claim");
+}
+#[test]
+fn v3_cleanup_history_wasm_memory_flat_across_scales() {
+    cleanup_scale("history");
+}
+
+#[test]
+fn v3_cleanup_claim_large_backlog_read_costs() {
+    let mut h = WorkerHarness::start(
+        runtime_or_skip().expect("cleanup cost gate requires workerd"),
+        &[],
+    )
+    .unwrap();
+    for (byte, count) in [(0xA1, 100_000u32), (0xA2, 1_000_000), (0xA3, 2_000_000)] {
+        let mut account = Account::open(&h, byte);
+        assert_eq!(
+            account
+                .hook(json!({"operation":"manual_alarms","paused":true}))
+                .status,
+            200
+        );
+        account.fixture(json!({"action":"init"}));
+        account.fixture(json!({"action":"cleanup_seed","count":1000,"history":true}));
+        account.fixture(json!({"action":"cleanup_seed","count":count}));
+        account.fixture(json!({"action":"seed_retained","device":engram_worker_harness::hex(&account.device),"rank":1,"start":10_000_000,"count":32_768}));
+        h.restart().unwrap();
+        account.client = h.client_for_account(account.id).unwrap();
+        account
+            .client
+            .mint_worker_token(
+                account.id,
+                &SigningKey::from_bytes(&[42; 32]),
+                account.head,
+                0,
+            )
+            .unwrap();
+        let start = Instant::now();
+        let response = account.hook(json!({"operation":"sweep_fixture","data":{"action":"cleanup_probe","operation":"claim"}}));
+        assert_eq!(response.status, 200, "{}", response.text());
+        let elapsed = start.elapsed();
+        eprintln!("CLEANUP_COST candidates={count} windows={} live_ids=32768 history_members=1000 history_batches=1 rows_read={} rows_written={} wall_ms={} cpu_ms=unavailable",count.div_ceil(32_768),response.header("x-engram-rows-read").unwrap(),response.header("x-engram-rows-written").unwrap(),elapsed.as_millis());
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "a synchronous claim exceeded the default DO CPU time ceiling in wall time"
+        );
+    }
+}
+
 #[test]
 #[ignore = "Owner redesign: 600k mark used 59 MB linear memory in ~1 s; 4M used 215 MiB, above the 128 MiB isolate limit. Replace the materialized union with a bounded-memory sorted-set/R2-listing merge."]
 fn m4_mark_limits() {

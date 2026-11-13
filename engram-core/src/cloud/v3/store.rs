@@ -219,6 +219,10 @@ pub struct Mark {
     pub ids: Vec<Id>,
 }
 
+/// Candidates decided per cleanup range; readers may add one bounded lookahead.
+pub const CLEANUP_WINDOW: usize = 32_768;
+pub type DeletionFacts = BTreeMap<Id, (DeleteState, Option<u64>)>;
+
 /// Overlap admission has deliberately no all-batches operation: it must use the
 /// open-batch directory exposed by `open_batches()` (the v3_open_batches
 /// singleton row) and keyed lookups. Historical batches are read only by
@@ -246,6 +250,33 @@ pub trait Store {
     fn pin_events(&self) -> Result<Vec<PinEvent>>;
     fn uncharged(&self, id: Id) -> Result<bool>;
     fn deletions(&self) -> Result<Vec<Deletion>>;
+    fn deletion(&self, id: Id) -> Result<Option<Deletion>> {
+        Ok(self.deletions()?.into_iter().find(|d| d.batch_id == id))
+    }
+    fn deletion_page(&self, after: Option<Id>, deleted: bool) -> Result<Option<Deletion>> {
+        Ok(self
+            .deletions()?
+            .into_iter()
+            .filter(|d| {
+                (d.state == DeleteState::Deleted) == deleted
+                    && after.is_none_or(|id| d.batch_id > id)
+            })
+            .min_by_key(|d| d.batch_id))
+    }
+    /// The first batch by id wins, matching the historical collection lookup.
+    fn deletion_facts(&self, ids: &[Id]) -> Result<DeletionFacts> {
+        let mut out = BTreeMap::new();
+        let mut deletions = self.deletions()?;
+        deletions.sort_by_key(|d| d.batch_id);
+        for d in deletions {
+            for c in d.members {
+                if ids.binary_search(&c.object.id).is_ok() {
+                    out.entry(c.object.id).or_insert((d.state, d.deleted_at));
+                }
+            }
+        }
+        Ok(out)
+    }
     fn active_deletion(&self, id: Id) -> Result<bool> {
         Ok(self.deletions()?.iter().any(|d| {
             d.state != DeleteState::Deleted && d.members.iter().any(|m| m.object.id == id)
@@ -253,6 +284,30 @@ pub trait Store {
     }
     fn candidates(&self) -> Result<Vec<Candidate>>;
     fn scan_candidates(&self) -> Result<Vec<Candidate>>;
+    fn candidate_page(&self, after: Option<Id>, limit: usize) -> Result<Vec<Candidate>> {
+        let mut candidates = self.candidates()?;
+        candidates.sort_by_key(|c| c.object.id);
+        Ok(candidates
+            .into_iter()
+            .filter(|c| after.is_none_or(|id| c.object.id > id))
+            .take(limit)
+            .collect())
+    }
+    fn candidates_for(&self, ids: &[Id]) -> Result<Vec<Candidate>> {
+        Ok(self
+            .candidates()?
+            .into_iter()
+            .filter(|c| ids.binary_search(&c.object.id).is_ok())
+            .collect())
+    }
+    fn scanned_for(&self, ids: &[Id]) -> Result<BTreeSet<Id>> {
+        Ok(self
+            .scan_candidates()?
+            .into_iter()
+            .map(|c| c.object.id)
+            .filter(|id| ids.binary_search(id).is_ok())
+            .collect())
+    }
     fn mark(&self) -> Result<Option<Mark>>;
     /// Return only requested memberships; an empty request reads epoch metadata.
     fn mark_for(&self, ids: &[Id]) -> Result<Option<Mark>> {

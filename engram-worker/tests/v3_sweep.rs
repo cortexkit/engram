@@ -999,3 +999,38 @@ fn v3_sweep_state_helpers_are_read_only() {
     assert_eq!(measured["sweep_halted"]["reason"], "C1");
     assert_eq!(measured["v3"]["sweep"]["phase"], "delete");
 }
+
+#[test]
+fn v3_sweep_candidate_ranges_resume_after_thirty_steps() {
+    let (_h, t) = setup();
+    let window = engram_core::cloud::v3::store::CLEANUP_WINDOW as u32;
+    let count = 32 * window;
+    t.fixture(json!({"action":"cleanup_seed","count":count,"first_seen":t.now()}));
+    t.fixture(json!({"action":"cleanup_start_claim"}));
+    t.run("Delete");
+    let p = t.inspect()["progress"].clone();
+    assert_eq!(p["phase"], "Delete");
+    let cursor = u128::from(30 * window) - 1;
+    assert_eq!(p["cursor"], format!("{cursor:032x}"));
+    t.run("Delete");
+    assert_eq!(t.inspect()["progress"]["phase"], "Verify");
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+    assert_eq!(
+        t.fixture(
+            json!({"action":"query","sql":"SELECT COUNT(*) AS n FROM v3_candidates WHERE epoch=0"})
+        )[0]["n"],
+        count.div_ceil(8192)
+    );
+}
+
+#[test]
+fn v3_sweep_candidate_safety_check_covers_later_windows() {
+    let (_h, t) = setup();
+    let count = engram_core::cloud::v3::store::CLEANUP_WINDOW as u32 + 1;
+    t.fixture(json!({"action":"cleanup_seed","count":count}));
+    let id = (u128::from(count) - 1).to_be_bytes();
+    t.fixture(json!({"action":"contributor","kind":"C1","id":id}));
+    t.fixture(json!({"action":"cleanup_probe","operation":"claim"}));
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+    assert_eq!(t.reg("halted"), 1);
+}

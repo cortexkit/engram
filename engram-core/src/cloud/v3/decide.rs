@@ -1079,11 +1079,11 @@ pub fn scan_merge(s: &impl Store, listed: &[Object]) -> Result<ScanMerge> {
         return invalid();
     }
     let previous: BTreeMap<_, _> = s
-        .candidates()?
+        .candidates_for(&ids)?
         .into_iter()
         .map(|c| (c.object.id, c))
         .collect();
-    let deletions = s.deletions()?;
+    let deletions = s.deletion_facts(&ids)?;
     let mut effects = vec![];
     let mut retry_delete = vec![];
     for object in listed {
@@ -1091,14 +1091,11 @@ pub fn scan_merge(s: &impl Store, listed: &[Object]) -> Result<ScanMerge> {
         if mark.ids.binary_search(&id).is_ok() {
             continue;
         }
-        if let Some(d) = deletions
-            .iter()
-            .find(|d| d.members.iter().any(|m| m.object.id == id))
-        {
-            if d.state != DeleteState::Deleted {
+        if let Some((state, deleted_at)) = deletions.get(&id) {
+            if *state != DeleteState::Deleted {
                 continue;
             }
-            if object.uploaded_at <= d.deleted_at.ok_or(Refusal::SetCorrupt)? {
+            if object.uploaded_at <= deleted_at.ok_or(Refusal::SetCorrupt)? {
                 retry_delete.push(id);
                 continue;
             }
@@ -1152,36 +1149,45 @@ pub fn complete_scan(s: &impl Store) -> Result<Vec<Effect>> {
 
 /// A missing listing entry is not absence evidence. The Worker HEADs these
 /// candidates before completing the scan and passes only confirmed absences.
+/// This convenience call classifies the first bounded input range, not the
+/// whole backlog. SQL drivers must advance by the input range's final id.
 pub fn missing_candidates(s: &impl Store) -> Result<Vec<Candidate>> {
-    let candidates = s.candidates()?;
+    missing_candidates_page(s, None, CLEANUP_WINDOW)
+}
+
+/// Classify one candidate range; callers advance by the input range's final id,
+/// even when no missing candidate is returned.
+pub fn missing_candidates_page(
+    s: &impl Store,
+    after: Option<Id>,
+    limit: usize,
+) -> Result<Vec<Candidate>> {
+    let candidates = s.candidate_page(after, limit)?;
+    missing_from(s, candidates)
+}
+
+pub fn missing_from(s: &impl Store, candidates: Vec<Candidate>) -> Result<Vec<Candidate>> {
     let mut ids: Vec<_> = candidates.iter().map(|c| c.object.id).collect();
     ids.sort_unstable();
     let mark = s.mark_for(&ids)?.ok_or(Refusal::SetCorrupt)?;
-    let scanned: BTreeSet<_> = s.scan_candidates()?.iter().map(|c| c.object.id).collect();
-    let deleting: BTreeSet<_> = s
-        .deletions()?
-        .iter()
-        .flat_map(|d| d.members.iter().map(|m| m.object.id))
-        .collect();
+    let scanned = s.scanned_for(&ids)?;
+    let deleting = s.deletion_facts(&ids)?;
     Ok(candidates
         .into_iter()
         .filter(|c| {
             !c.abandoned
                 && !scanned.contains(&c.object.id)
-                && !deleting.contains(&c.object.id)
+                && !deleting.contains_key(&c.object.id)
                 && mark.ids.binary_search(&c.object.id).is_err()
         })
         .collect())
 }
 
 pub fn confirm_missing(s: &impl Store, id: Id, batch_id: Id, now: u64) -> Result<Vec<Effect>> {
-    if s.deletions()?
-        .iter()
-        .any(|d| d.batch_id == batch_id || d.members.iter().any(|m| m.object.id == id))
-    {
+    if s.deletion(batch_id)?.is_some() || s.deletion_facts(&[id])?.contains_key(&id) {
         return Ok(vec![]);
     }
-    let c = missing_candidates(s)?
+    let c = missing_from(s, s.candidates_for(&[id])?)?
         .into_iter()
         .find(|c| c.object.id == id)
         .ok_or(Refusal::InvalidInput)?;
@@ -1216,7 +1222,7 @@ pub fn verify_deletion(
     batch_id: Id,
     observations: &[(Id, Option<u64>)],
 ) -> Result<Vec<Effect>> {
-    let Some(d) = s.deletions()?.into_iter().find(|d| d.batch_id == batch_id) else {
+    let Some(d) = s.deletion(batch_id)? else {
         return Ok(vec![]);
     };
     if d.state != DeleteState::Deleted {
@@ -1267,31 +1273,54 @@ pub struct DeleteClaim {
     pub effects: Vec<Effect>,
     pub anomalies: Vec<Id>,
 }
+/// Decide the first bounded candidate range. SQL drivers use
+/// `claim_deletion_range` and persist its continuation when no batch is ready.
 pub fn claim_deletion(s: &impl Store, batch_id: Id, now: u64) -> Result<DeleteClaim> {
+    claim_deletion_range(s, batch_id, now, None).map(|(claim, _)| claim)
+}
+
+/// Inspect one bounded range, using one lookahead to distinguish an exact final
+/// window from more input. A range with more input must be resumed even when
+/// every member was pinned or young and no deletion batch was produced.
+pub fn claim_deletion_range(
+    s: &impl Store,
+    batch_id: Id,
+    now: u64,
+    after: Option<Id>,
+) -> Result<(DeleteClaim, Option<Id>)> {
     let mut r = s.registers()?;
     if r.halted {
         return Err(Refusal::SetCorrupt);
     }
-    if s.deletions()?.iter().any(|d| d.batch_id == batch_id) {
-        return Ok(DeleteClaim {
-            effects: vec![],
-            anomalies: vec![],
-        });
+    if s.deletion(batch_id)?.is_some() {
+        return Ok((
+            DeleteClaim {
+                effects: vec![],
+                anomalies: vec![],
+            },
+            None,
+        ));
     }
-    let mut candidates = s.candidates()?;
+    let mut candidates = s.candidate_page(after, CLEANUP_WINDOW + 1)?;
     candidates.sort_by_key(|c| c.object.id);
+    let more = candidates.len() > CLEANUP_WINDOW;
+    candidates.truncate(CLEANUP_WINDOW);
+    let resume = more.then(|| candidates.last().unwrap().object.id);
     let ids: Vec<_> = candidates.iter().map(|c| c.object.id).collect();
     let contributors = match contributors_for(s, now, &ids) {
         Ok(c) => c,
         Err(_) => {
             r.halted = true;
-            return Ok(DeleteClaim {
-                effects: vec![Effect::Registers(r)],
-                anomalies: vec![],
-            });
+            return Ok((
+                DeleteClaim {
+                    effects: vec![Effect::Registers(r)],
+                    anomalies: vec![],
+                },
+                None,
+            ));
         }
     };
-    let existing = s.deletions()?;
+    let existing = s.deletion_facts(&ids)?;
     let mut effects = vec![];
     let mut members = vec![];
     let mut anomalies = vec![];
@@ -1302,20 +1331,20 @@ pub fn claim_deletion(s: &impl Store, batch_id: Id, now: u64) -> Result<DeleteCl
         if !c.abandoned && add(c.first_seen, GRACE_MS)? > now {
             continue;
         }
-        if existing
-            .iter()
-            .any(|d| d.members.iter().any(|m| m.object.id == c.object.id))
-        {
+        if existing.contains_key(&c.object.id) {
             effects.push(Effect::RemoveCandidate(c.object.id));
             continue;
         }
         match deletion_claim_check(&contributors, c.object.id) {
             ClaimCheck::Halt(_) => {
                 r.halted = true;
-                return Ok(DeleteClaim {
-                    effects: vec![Effect::Registers(r)],
-                    anomalies,
-                });
+                return Ok((
+                    DeleteClaim {
+                        effects: vec![Effect::Registers(r)],
+                        anomalies,
+                    },
+                    None,
+                ));
             }
             ClaimCheck::Anomaly => {
                 anomalies.push(c.object.id);
@@ -1349,14 +1378,10 @@ pub fn claim_deletion(s: &impl Store, batch_id: Id, now: u64) -> Result<DeleteCl
             deleted_at: None,
         }));
     }
-    Ok(DeleteClaim { effects, anomalies })
+    Ok((DeleteClaim { effects, anomalies }, resume))
 }
 pub fn intent_written(s: &impl Store, batch_id: Id) -> Result<Vec<Effect>> {
-    let mut d = s
-        .deletions()?
-        .into_iter()
-        .find(|d| d.batch_id == batch_id)
-        .ok_or(Refusal::InvalidInput)?;
+    let mut d = s.deletion(batch_id)?.ok_or(Refusal::InvalidInput)?;
     if d.state != DeleteState::Claimed {
         return Ok(vec![]);
     }
@@ -1366,11 +1391,7 @@ pub fn intent_written(s: &impl Store, batch_id: Id) -> Result<Vec<Effect>> {
 /// Called after R2 acknowledged the delete. The batch flag, rather than the
 /// caller's retry counter, guards the one quota decrement.
 pub fn confirm_delete(s: &impl Store, batch_id: Id, now: u64) -> Result<Vec<Effect>> {
-    let mut d = s
-        .deletions()?
-        .into_iter()
-        .find(|d| d.batch_id == batch_id)
-        .ok_or(Refusal::InvalidInput)?;
+    let mut d = s.deletion(batch_id)?.ok_or(Refusal::InvalidInput)?;
     if d.state == DeleteState::Claimed {
         return invalid();
     }
