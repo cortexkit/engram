@@ -195,10 +195,18 @@ fn allowed<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
     .first()
     .is_some_and(|r| r.v3_ready != 0 && r.purging == 0 && r.halted == 0))
 }
-fn current<B: SqlBackend>(rows: &SqlRows<B>, p: &Progress) -> R<bool> {
-    Ok(allowed(rows)?
+/// A step may act only while this sweep is still the stored one and its mark
+/// is less than a day old. `now` must be read after the step's last await;
+/// the alarm's start time would let a long alarm run past the deadline.
+fn current<B: SqlBackend>(rows: &SqlRows<B>, p: &Progress, now: u64) -> R<bool> {
+    Ok(now < p.epoch.saturating_add(DAY)
+        && allowed(rows)?
         && rows.registers()?.account_incarnation == p.incarnation
         && progress(rows)?.as_ref() == Some(p))
+}
+/// The current time for a stale-mark decision, never earlier than the alarm's.
+fn fresh(account: &EngramAccountDo, now: u64) -> u64 {
+    clock(account).max(now)
 }
 fn fence<B: SqlBackend>(rows: &SqlRows<B>) -> R<AuditFence> {
     #[derive(Deserialize)]
@@ -612,15 +620,8 @@ async fn run_inner<B: SqlBackend + 'static>(
         return Ok("sweep disabled");
     }
     let store = SqlStore::new(rows).map_err(core)?;
-    if let Some(mut p) = progress(rows)? {
-        if !p.finished && now >= p.epoch.saturating_add(DAY) {
-            rows.atomic(|| {
-                release_mark(rows, &store)?;
-                p.finished = true;
-                save(rows, &p, next_start(now))
-            })?;
-            return Ok("sweep abandoned");
-        }
+    if abandon_stale(rows, &store, now)? {
+        return Ok("sweep abandoned");
     }
     if requested == Some(SweepPhase::Mark) || progress(rows)?.is_none_or(|p| p.finished) {
         if requested.is_none() && task(rows)?.is_some_and(|t| t.deadline > now) {
@@ -640,6 +641,11 @@ async fn run_inner<B: SqlBackend + 'static>(
     for _ in 0..steps {
         if account.sweep_frozen().await.map_err(error)? || !allowed(rows)? {
             return Ok("sweep disabled");
+        }
+        // Every step rechecks the one-day mark limit: earlier steps of this
+        // alarm awaited R2 and may have carried it past the deadline.
+        if abandon_stale(rows, &store, fresh(account, now))? {
+            return Ok("sweep abandoned");
         }
         let Some(p) = progress(rows)? else {
             return Ok("sweep idle");
@@ -664,6 +670,23 @@ async fn run_inner<B: SqlBackend + 'static>(
     Ok("sweep advanced")
 }
 
+/// Abandon an unfinished sweep whose mark is a day old at `now`. Releasing the
+/// mark leaves the completed candidates and the event watermark untouched.
+fn abandon_stale<B: SqlBackend>(rows: &SqlRows<B>, store: &SqlStore<'_, B>, now: u64) -> R<bool> {
+    let Some(mut p) = progress(rows)? else {
+        return Ok(false);
+    };
+    if p.finished || now < p.epoch.saturating_add(DAY) {
+        return Ok(false);
+    }
+    rows.atomic(|| {
+        release_mark(rows, store)?;
+        p.finished = true;
+        save(rows, &p, next_start(now))
+    })?;
+    Ok(true)
+}
+
 fn direct_id(prefix: &str, key: &str) -> Option<Id> {
     let name = key.strip_prefix(prefix)?;
     if name.len() != 32
@@ -681,6 +704,49 @@ fn next_batch(p: &mut Progress) -> R<Id> {
     id[..8].copy_from_slice(&p.epoch.to_be_bytes());
     id[8..].copy_from_slice(&p.seq.to_be_bytes());
     Ok(id)
+}
+/// Count one listing page's charged bytes and merge it. No write splits the
+/// two, so every key in the page reuses one read of the uncharged list's last
+/// chunk number and one cached chunk of that list, both taken from this
+/// transaction's consistent snapshot.
+fn merge_page<B: SqlBackend>(
+    store: &SqlStore<'_, B>,
+    objects: &[Object],
+    listed: u64,
+    now: u64,
+    retry_batch: Option<Id>,
+) -> R<(u64, decide::ScanMerge)> {
+    store
+        .transaction(|| {
+            let mut listed = listed;
+            for object in objects {
+                if !store.uncharged(object.id)? {
+                    listed = listed
+                        .checked_add(object.wire_len)
+                        .ok_or(Refusal::SetCorrupt)?;
+                }
+            }
+            Ok((
+                listed,
+                decide::scan_merge(store, objects, now, retry_batch)?,
+            ))
+        })
+        .map_err(core)
+}
+/// Deletion batches not yet Deleted; each one fences its members.
+fn pending_batches<B: SqlBackend>(rows: &SqlRows<B>) -> R<u64> {
+    #[derive(Deserialize)]
+    struct Count {
+        n: u64,
+    }
+    Ok(query::<_, Count>(
+        rows,
+        "SELECT COUNT(*) AS n FROM v3_deletion_batches WHERE state!=2",
+        &[],
+    )?
+    .first()
+    .ok_or_else(|| error("set_corrupt"))?
+    .n)
 }
 
 async fn scan_step<B: SqlBackend + 'static>(
@@ -715,7 +781,8 @@ async fn scan_step<B: SqlBackend + 'static>(
                 r2_class_a_ops: 1,
                 ..Default::default()
             });
-        if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
+        if account.sweep_frozen().await.map_err(error)? || !current(rows, &p, fresh(account, now))?
+        {
             return Ok(());
         }
         let mut objects = Vec::new();
@@ -739,50 +806,33 @@ async fn scan_step<B: SqlBackend + 'static>(
         if page.truncated() && cursor <= p.cursor {
             return Err(error("R2 listing cursor did not advance"));
         }
-        // Listing awaits are over. No write or await splits this classification
-        // and merge, so every key in the page reuses one read of the uncharged
-        // list's last chunk number and one cached chunk of that list, both
-        // taken from this transaction's consistent snapshot.
-        let (listed, merged) = store
-            .transaction(|| {
-                let mut listed = p.listed;
-                for object in &objects {
-                    if !store.uncharged(object.id)? {
-                        listed = listed
-                            .checked_add(object.wire_len)
-                            .ok_or(Refusal::SetCorrupt)?;
-                    }
-                }
-                Ok((listed, decide::scan_merge(&store, &objects)?))
-            })
-            .map_err(core)?;
-        if !merged.retry_delete.is_empty() {
-            worker::console_error!("engram_sweep_delete_retry {}", merged.retry_delete.len());
-            bucket
-                .delete_multiple(
-                    merged
-                        .retry_delete
-                        .iter()
-                        .map(|id| format!("{prefix}{}", crate::hex(id)))
-                        .collect::<Vec<_>>(),
-                )
-                .await
-                .map_err(error)?;
-            rows.counting()
-                .counters()
-                .add_usage(crate::metering::MeterDelta {
-                    r2_class_a_ops: 1,
-                    ..Default::default()
-                });
-            #[cfg(feature = "test-hooks")]
-            super::hooks::after_await(account, super::hooks::CrashPoint::R2Delete)
-                .map_err(error)?;
-            if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
-                return Ok(());
+        // Listing awaits are over. Classification, the retry claim check and
+        // every write for this page share one transaction with no await, so
+        // the contributors a retry is checked against are still current when
+        // its fence is installed.
+        let halted = rows.atomic(|| {
+            // Retry batches count towards this epoch's batch limit, so the
+            // fenced deletion batches stay within what admission snapshots.
+            let retry_batch = if p.batches < MAX_BATCHES {
+                Some(next_batch(&mut p)?)
+            } else {
+                None
+            };
+            let mut merged = merge_page(&store, &objects, p.listed, now, retry_batch)?;
+            // Batches left pending by an abandoned sweep also hold fences.
+            // Keep the objects for a later scan rather than exceed the limit.
+            if !merged.1.retried.is_empty() && pending_batches(rows)? >= u64::from(MAX_BATCHES) {
+                merged = merge_page(&store, &objects, p.listed, now, None)?;
             }
-        }
-        rows.atomic(|| {
+            let (listed, merged) = merged;
+            if let Some(kind) = merged.halt {
+                return Ok(Some(kind));
+            }
             store.apply(&merged.effects).map_err(core)?;
+            if !merged.retried.is_empty() {
+                worker::console_error!("engram_sweep_delete_retry {}", merged.retried.len());
+                p.batches += 1;
+            }
             audit_observe(rows, &mut p)?;
             p.listed = listed;
             p.list_steps += 1;
@@ -793,8 +843,12 @@ async fn scan_step<B: SqlBackend + 'static>(
                 "UPDATE v3_sweep SET scan_cursor=? WHERE id=1",
                 &[SqlParam::Text(p.cursor.clone())],
             )?;
-            save(rows, &p, now)
+            save(rows, &p, now)?;
+            Ok(None)
         })?;
+        if let Some(kind) = halted {
+            halt(rows, &format!("{kind:?}"), now)?;
+        }
         return Ok(());
     }
     let mut candidates = store
@@ -809,7 +863,10 @@ async fn scan_step<B: SqlBackend + 'static>(
             .head(format!("{prefix}{}", crate::hex(&c.object.id)))
             .await
             .map_err(error)?;
-        if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
+        #[cfg(feature = "test-hooks")]
+        missing_head_race(rows, account, &bucket, &prefix, c.object.id).await?;
+        if account.sweep_frozen().await.map_err(error)? || !current(rows, &p, fresh(account, now))?
+        {
             return Ok(());
         }
         rows.atomic(|| {
@@ -820,11 +877,10 @@ async fn scan_step<B: SqlBackend + 'static>(
                     crate::hex(&c.object.id)
                 );
                 let id = next_batch(&mut p)?;
+                // The alarm's start time judges pin expiry and restore grace
+                // conservatively: both stay protective for longer.
                 store
-                    .apply(
-                        &decide::confirm_missing(&store, c.object.id, id, clock(account))
-                            .map_err(core)?,
-                    )
+                    .apply(&decide::confirm_missing(&store, c.object.id, id, now).map_err(core)?)
                     .map_err(core)?;
             }
             p.missing_after = Some(c.object.id);
@@ -842,7 +898,9 @@ async fn scan_step<B: SqlBackend + 'static>(
                 .head(format!("{prefix}{}", crate::hex(&m.object.id)))
                 .await
                 .map_err(error)?;
-            if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
+            if account.sweep_frozen().await.map_err(error)?
+                || !current(rows, &p, fresh(account, now))?
+            {
                 return Ok(());
             }
             return rows.atomic(|| {
@@ -1076,7 +1134,8 @@ async fn delete_step<B: SqlBackend + 'static>(
             });
         #[cfg(feature = "test-hooks")]
         super::hooks::after_await(account, super::hooks::CrashPoint::IntentPut).map_err(error)?;
-        if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
+        if account.sweep_frozen().await.map_err(error)? || !current(rows, &p, fresh(account, now))?
+        {
             return Ok(());
         }
         if written.is_none() {
@@ -1092,7 +1151,9 @@ async fn delete_step<B: SqlBackend + 'static>(
                 .bytes()
                 .await
                 .map_err(error)?;
-            if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
+            if account.sweep_frozen().await.map_err(error)?
+                || !current(rows, &p, fresh(account, now))?
+            {
                 return Ok(());
             }
             if existing != bytes {
@@ -1125,7 +1186,7 @@ async fn delete_step<B: SqlBackend + 'static>(
     account.v3_hooks.borrow_mut().sweep_delete_ack();
     #[cfg(feature = "test-hooks")]
     super::hooks::after_await(account, super::hooks::CrashPoint::R2Delete).map_err(error)?;
-    if account.sweep_frozen().await.map_err(error)? || !current(rows, &p)? {
+    if account.sweep_frozen().await.map_err(error)? || !current(rows, &p, fresh(account, now))? {
         return Ok(());
     }
     // The timestamp must follow R2's acknowledgement, not the alarm start;
@@ -1210,7 +1271,17 @@ enum Fixture {
         deleted_at: u64,
         #[serde(default)]
         state: Option<u8>,
+        /// The recorded R2 upload time of the deleted incarnation.
+        #[serde(default)]
+        uploaded_at: u64,
     },
+    /// Let a claim (when `claim`) and an upload of the next HEAD-checked
+    /// missing candidate land between that HEAD and its transaction.
+    MissingRace {
+        claim: bool,
+    },
+    /// Close the open claim batch the `C4` contributor fixture created.
+    CloseClaim,
     Stats,
     ReplayDelete,
     DeleteAdvance {
@@ -1266,6 +1337,94 @@ enum Fixture {
 }
 
 #[cfg(feature = "test-hooks")]
+fn fixture_claim_key() -> BatchKey {
+    BatchKey {
+        domain: Domain::Publish,
+        owner: [34; 16],
+        seq_key: SeqKey::BatchSeq(1),
+    }
+}
+
+/// One publish claim for `id`: still open and pending, or committed and named
+/// after the current watermark.
+#[cfg(feature = "test-hooks")]
+fn claim_effects<B: SqlBackend>(
+    store: &SqlStore<'_, B>,
+    id: Id,
+    now: u64,
+    named: bool,
+) -> R<Vec<Effect>> {
+    use engram_core::client_ops::PublishClaim;
+    let mut r = store.registers().map_err(core)?;
+    let key = fixture_claim_key();
+    let mut open = store.open_batches().map_err(core)?;
+    if named {
+        r.event_seq += 1;
+    } else {
+        open.insert(key);
+    }
+    Ok(vec![
+        Effect::Batches {
+            put: vec![Batch {
+                key,
+                batch_id: [35; 16],
+                device: [31; 16],
+                expires_at: now + DAY,
+                claims: vec![PublishClaim {
+                    object_id: id,
+                    object_type: 0,
+                    wire_len: 7,
+                    wire_b3: [0; 32],
+                }],
+                settlements: vec![if named {
+                    Settlement::Named
+                } else {
+                    Settlement::Pending
+                }],
+                state: if named {
+                    BatchState::Committed
+                } else {
+                    BatchState::Open
+                },
+                named_seq: if named { r.event_seq } else { 0 },
+            }],
+            remove: vec![],
+            open,
+        },
+        Effect::Registers(r),
+    ])
+}
+
+/// Test hook: when armed, a client claims (optionally) and uploads `id` after
+/// the sweep's HEAD reported it absent and before the sweep's transaction.
+#[cfg(feature = "test-hooks")]
+async fn missing_head_race<B: SqlBackend + 'static>(
+    rows: &SqlRows<B>,
+    account: &EngramAccountDo,
+    bucket: &worker::Bucket,
+    prefix: &str,
+    id: Id,
+) -> R<()> {
+    let Some(claim) = account.v3_hooks.borrow_mut().sweep_missing_race.take() else {
+        return Ok(());
+    };
+    if claim {
+        let store = SqlStore::new(rows).map_err(core)?;
+        rows.atomic(|| {
+            store
+                .apply(&claim_effects(&store, id, rows.request_time(), false)?)
+                .map_err(core)
+        })?;
+    }
+    bucket
+        .put(format!("{prefix}{}", crate::hex(&id)), vec![1; 7])
+        .execute()
+        .await
+        .map_err(error)?;
+    Ok(())
+}
+
+#[cfg(feature = "test-hooks")]
 fn seed_id(n: u32) -> Id {
     let mut id = [0; 16];
     id[12..].copy_from_slice(&n.to_be_bytes());
@@ -1312,11 +1471,12 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                     }
                     "history" => {
                         let objects = [Object { id:[0;16], wire_len:1, uploaded_at:0 }];
-                        let merge = decide::scan_merge(&store, &objects).map_err(core)?;
+                        // No retry batch: the probe measures history reads only.
+                        let merge = decide::scan_merge(&store, &objects, rows.request_time(), None).map_err(core)?;
                         let d = store.deletion_page(None, true).map_err(core)?.ok_or_else(||error("missing history"))?;
                         let observed: Vec<_> = d.members.iter().map(|c|(c.object.id,None)).collect();
                         store.apply(&decide::verify_deletion(&store,d.batch_id,&observed).map_err(core)?).map_err(core)?;
-                        return Ok(serde_json::json!({"retry":merge.retry_delete.len()}));
+                        return Ok(serde_json::json!({"retry":merge.retried.len()}));
                     }
                     _ => return Err(error("unknown cleanup probe")),
                 }
@@ -1374,10 +1534,17 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                 let chunks=engram_core::cloud::v3::idset::encode(owner,1,&[[7;16]]).map_err(|_|error("set_corrupt"))?;
                 super::set_store::SetStore::new(rows).map_err(core)?.put_chunks(owner,&chunks).map_err(core)?;
             }
-            Fixture::Deleted{id,deleted_at,state}=>{
+            Fixture::MissingRace{claim}=>{account.v3_hooks.borrow_mut().sweep_missing_race=Some(claim);}
+            Fixture::CloseClaim=>{
+                let key=fixture_claim_key();
+                let mut open=store.open_batches().map_err(core)?;
+                open.remove(&key);
+                store.apply(&[Effect::Batches{put:vec![],remove:vec![key],open}]).map_err(core)?;
+            }
+            Fixture::Deleted{id,deleted_at,state,uploaded_at}=>{
                 let mut batch=[0;16];batch[0]=250;
                 let state=match state.unwrap_or(2){0=>DeleteState::Claimed,1=>DeleteState::IntentWritten,_=>DeleteState::Deleted};
-                store.apply(&[Effect::Deletion(Deletion{batch_id:batch,members:vec![Candidate{object:Object{id,wire_len:7,uploaded_at:0},first_seen:0,uncharged:false,abandoned:false}],state,decremented:state==DeleteState::Deleted,deleted_at:(state==DeleteState::Deleted).then_some(deleted_at)})]).map_err(core)?;
+                store.apply(&[Effect::Deletion(Deletion{batch_id:batch,members:vec![Candidate{object:Object{id,wire_len:7,uploaded_at},first_seen:0,uncharged:false,abandoned:false}],state,decremented:state==DeleteState::Deleted,deleted_at:(state==DeleteState::Deleted).then_some(deleted_at)})]).map_err(core)?;
             }
             Fixture::ReplayDelete=>{
                 let d=store.deletions().map_err(core)?.into_iter().next().ok_or_else(||error("missing fixture deletion"))?;
@@ -1395,7 +1562,10 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
             Fixture::Sql{sql}=>{exec(rows,&sql,&[])?;}
             Fixture::Query{sql}=>{return Ok(serde_json::json!(query::<_,serde_json::Value>(rows,&sql,&[])?));}
             Fixture::Object{key,bytes}=>{account.env.bucket("ENGRAM_OBJECTS").map_err(error)?.put(key,bytes).execute().await.map_err(error)?;}
-            Fixture::Head{key}=>{return Ok(serde_json::json!({"exists":account.env.bucket("ENGRAM_OBJECTS").map_err(error)?.head(key).await.map_err(error)?.is_some()}));}
+            Fixture::Head{key}=>{
+                let object=account.env.bucket("ENGRAM_OBJECTS").map_err(error)?.head(key).await.map_err(error)?;
+                return Ok(serde_json::json!({"exists":object.is_some(),"uploaded":object.map(|o|o.uploaded().as_millis())}));
+            }
             Fixture::Remove{key}=>{account.env.bucket("ENGRAM_OBJECTS").map_err(error)?.delete(key).await.map_err(error)?;}
             Fixture::Candidate{id,bytes,first_seen,uncharged,abandoned}=>{
                 let new=!store.candidates().map_err(core)?.iter().any(|c|c.object.id==id) && !store.deletions().map_err(core)?.iter().any(|d|d.members.iter().any(|m|m.object.id==id));
@@ -1415,7 +1585,7 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                 }
             }
             Fixture::Contributor{kind,id}=>{
-                use engram_core::{client_ops::PublishClaim,cloud::v3::{session::{Head,Hex},closure::{Index,IndexKind},idset::content_digest}};
+                use engram_core::cloud::v3::{session::{Head,Hex},closure::{Index,IndexKind},idset::content_digest};
                 let now=rows.request_time();
                 let mut r=store.registers().map_err(core)?;
                 let key=GenerationKey{device:[31;16],rank:1};
@@ -1423,12 +1593,7 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                     "C1"|"C2"=>vec![Effect::Generation(Generation{key,state:if kind=="C1"{GenerationState::Retained}else{GenerationState::Retired},manifest:id,full:vec![id],generation_section:vec![id],sections:std::collections::BTreeMap::from([([32;16],vec![])]),floors:if kind=="C2"{std::collections::BTreeSet::from([[32;16]])}else{Default::default()}})],
                     "C3"=>vec![Effect::Pin(Pin{pin_id:[33;16],generation:key,expires_at:now+DAY,scope:vec![id]})],
                     "E2"=>{r.event_seq+=1;vec![Effect::PinEvent(PinEvent{seq:r.event_seq,scope:vec![id]}),Effect::Registers(r)]},
-                    "E1"|"C4"=>{
-                        let key=BatchKey{domain:Domain::Publish,owner:[34;16],seq_key:SeqKey::BatchSeq(1)};
-                        let mut open=store.open_batches().map_err(core)?;
-                        if kind=="C4" {open.insert(key);}else{r.event_seq+=1;}
-                        vec![Effect::Batches{put:vec![Batch{key,batch_id:[35;16],device:[31;16],expires_at:now+DAY,claims:vec![PublishClaim{object_id:id,object_type:0,wire_len:7,wire_b3:[0;32]}],settlements:vec![if kind=="C4"{Settlement::Pending}else{Settlement::Named}],state:if kind=="C4"{BatchState::Open}else{BatchState::Committed},named_seq:if kind=="C4"{0}else{r.event_seq}}],remove:vec![],open},Effect::Registers(r)]
-                    }
+                    "E1"|"C4"=>claim_effects(&store,id,now,kind=="E1")?,
                     "C5"|"C6"|"closure_mismatch"=>{
                         let set=if kind=="C6"{vec![[36;16]]}else{vec![id]};
                         let mut closure=set.clone();closure.push([38;16]);if kind=="C6"{closure.push(id);}closure.sort();

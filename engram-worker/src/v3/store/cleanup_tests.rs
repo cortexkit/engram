@@ -41,10 +41,15 @@ fn seed(sql: &SqlStore<'_, crate::test_sqlite::Sqlite>, memory: &MemStore) {
 // These collection algorithms deliberately preserve the implementation before
 // candidate paging. Do not use them in production or derive their expected
 // result from the paged selectors they are meant to check.
-fn whole_scan(s: &MemStore, listed: &[Object]) -> decide::ScanMerge {
+fn whole_scan(
+    s: &MemStore,
+    listed: &[Object],
+    now: u64,
+    retry_batch: Option<Id>,
+) -> decide::ScanMerge {
     let mark = s.mark.as_ref().unwrap();
     let mut effects = vec![];
-    let mut retry_delete = vec![];
+    let mut retry = vec![];
     for object in listed {
         let id = object.id;
         if mark.ids.binary_search(&id).is_ok() {
@@ -58,8 +63,10 @@ fn whole_scan(s: &MemStore, listed: &[Object]) -> decide::ScanMerge {
             if d.state != DeleteState::Deleted {
                 continue;
             }
-            if object.uploaded_at <= d.deleted_at.unwrap() {
-                retry_delete.push(id);
+            // A recorded absence (no deletion time) names no upload.
+            let member = d.members.iter().find(|c| c.object.id == id).unwrap();
+            if d.deleted_at.is_some() && member.object.uploaded_at == object.uploaded_at {
+                retry.push((d.batch_id, member.clone()));
                 continue;
             }
         }
@@ -77,9 +84,63 @@ fn whole_scan(s: &MemStore, listed: &[Object]) -> decide::ScanMerge {
             abandoned: false,
         }));
     }
+    let Some(batch_id) = retry_batch.filter(|_| !retry.is_empty()) else {
+        return decide::ScanMerge {
+            effects,
+            retried: vec![],
+            halt: None,
+        };
+    };
+    let contributors = decide::live_contributors(s, now).unwrap();
+    let mut members = vec![];
+    let mut moved: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    for (from, member) in retry {
+        match decide::deletion_claim_check(&contributors, member.object.id) {
+            ClaimCheck::Halt(kind) => {
+                let mut r = s.registers.clone();
+                r.halted = true;
+                return decide::ScanMerge {
+                    effects: vec![Effect::Registers(r)],
+                    retried: vec![],
+                    halt: Some(kind),
+                };
+            }
+            ClaimCheck::Eligible => {
+                moved.entry(from).or_default().push(member.object.id);
+                members.push(member);
+            }
+            ClaimCheck::Drop | ClaimCheck::Anomaly => {}
+        }
+    }
+    for (from, ids) in moved {
+        let mut d = s.deletions[&from].clone();
+        d.members.retain(|m| !ids.contains(&m.object.id));
+        effects.push(if d.members.is_empty() {
+            Effect::RemoveDeletion(from)
+        } else {
+            Effect::Deletion(d)
+        });
+    }
+    if members.is_empty() {
+        return decide::ScanMerge {
+            effects,
+            retried: vec![],
+            halt: None,
+        };
+    }
+    members.sort_by_key(|m| m.object.id);
+    let retried = members.iter().map(|m| m.object.id).collect();
+    effects.push(Effect::Deletion(Deletion {
+        batch_id,
+        members,
+        state: DeleteState::Claimed,
+        decremented: true,
+        deleted_at: None,
+    }));
     decide::ScanMerge {
         effects,
-        retry_delete,
+        retried,
+        halt: None,
     }
 }
 fn whole_missing(s: &MemStore) -> Vec<Candidate> {
@@ -161,10 +222,16 @@ fn whole_claim(s: &MemStore, batch_id: Id, now: u64) -> decide::DeleteClaim {
     decide::DeleteClaim { effects, anomalies }
 }
 fn whole_verify(d: &Deletion, observed: &[(Id, Option<u64>)]) -> Vec<Effect> {
+    // Gone means absent, or listed with an upload time other than the deleted
+    // one. A recorded absence names no upload, so any listing is newer.
+    let gone = |m: &Candidate, at: &Option<u64>| match (at, d.deleted_at) {
+        (None, _) | (Some(_), None) => true,
+        (Some(at), Some(_)) => *at != m.object.uploaded_at,
+    };
     if d.members.iter().all(|m| {
         observed
             .iter()
-            .any(|(id, at)| *id == m.object.id && at.is_none_or(|at| at > d.deleted_at.unwrap()))
+            .any(|(id, at)| *id == m.object.id && gone(m, at))
     }) {
         vec![Effect::RemoveDeletion(d.batch_id)]
     } else {
@@ -326,12 +393,15 @@ fn cleanup_differential_whole_collection_oracle_random_seeds() {
         ]
         .map(|n| candidate(n).object)
         .into();
-        let expected = whole_scan(&memory, &listed);
-        let actual = decide::scan_merge(&sql, &listed).unwrap();
-        assert_eq!(actual.effects, expected.effects, "scan seed {seed_number}");
-        assert_eq!(actual.retry_delete, expected.retry_delete);
-        sql.apply(&actual.effects).unwrap();
-        memory.apply(&expected.effects).unwrap();
+        let retry = Some([252; 16]);
+        let expected = whole_scan(&memory, &listed, 2 * GRACE_MS, retry);
+        let actual = decide::scan_merge(&sql, &listed, 2 * GRACE_MS, retry).unwrap();
+        assert_eq!(actual, expected, "scan seed {seed_number}");
+        // A halted page writes nothing else; keep both stores comparable.
+        if expected.halt.is_none() {
+            sql.apply(&actual.effects).unwrap();
+            memory.apply(&expected.effects).unwrap();
+        }
         let mut missing = vec![];
         let mut after = None;
         loop {
@@ -353,8 +423,12 @@ fn cleanup_differential_whole_collection_oracle_random_seeds() {
         let (actual, _) = decide::claim_deletion_range(&sql, id, 2 * GRACE_MS, None).unwrap();
         assert_eq!(actual.effects, expected.effects, "claim seed {seed_number}");
         assert_eq!(actual.anomalies, expected.anomalies);
-        for d in memory.deletions.values() {
-            for at in [None, Some(9), Some(10), Some(11)] {
+        for d in memory
+            .deletions
+            .values()
+            .filter(|d| d.state == DeleteState::Deleted)
+        {
+            for at in [None, Some(0), Some(9), Some(10), Some(11)] {
                 let observed = vec![(d.members[0].object.id, at)];
                 assert_eq!(
                     decide::verify_deletion(&sql, d.batch_id, &observed).unwrap(),
@@ -363,8 +437,9 @@ fn cleanup_differential_whole_collection_oracle_random_seeds() {
             }
             if d.members.len() > 1 {
                 let mut observed: Vec<_> = d.members.iter().map(|c| (c.object.id, None)).collect();
-                for at in [None, Some(10), Some(11)] {
-                    observed[999].1 = at;
+                let last = observed.len() - 1;
+                for at in [None, Some(0), Some(10), Some(11)] {
+                    observed[last].1 = at;
                     assert_eq!(
                         decide::verify_deletion(&sql, d.batch_id, &observed).unwrap(),
                         whole_verify(d, &observed)

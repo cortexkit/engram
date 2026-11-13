@@ -14,11 +14,25 @@ struct Model {
     last_reference: BTreeMap<Id, u64>,
     claims: BTreeMap<Id, (Candidate, u64, Option<u64>, u64)>,
     first_seen_order: BTreeMap<Id, u64>,
+    /// Which upload of each key R2 currently holds, and which upload each
+    /// deletion claim was made against. An R2 delete must only ever remove the
+    /// claimed upload.
+    incarnations: BTreeMap<Id, u64>,
+    claimed_incarnation: BTreeMap<Id, u64>,
+    uploads: u64,
+    /// Keys a sweep HEAD has seen absent; its transaction may run much later.
+    absent_seen: BTreeSet<Id>,
     order: u64,
     mark_order: u64,
     now: u64,
     serial: u8,
     deletes: usize,
+    /// Scan retries fenced, and HEAD absences recorded or refused because
+    /// the key was claimed or referenced again; reported so a run shows it
+    /// reached those paths.
+    retries: usize,
+    absences: usize,
+    raced: usize,
 }
 
 impl Model {
@@ -49,11 +63,18 @@ impl Model {
             last_reference: BTreeMap::new(),
             claims: BTreeMap::new(),
             first_seen_order: BTreeMap::new(),
+            incarnations: (0..ids).map(|n| (id(20 + n as u8), n as u64)).collect(),
+            claimed_incarnation: BTreeMap::new(),
+            uploads: ids as u64,
+            absent_seen: BTreeSet::new(),
             order: 0,
             mark_order: 0,
             now: MAX_EDGE_UPLOAD_MS + 1,
             serial: 80,
             deletes: 0,
+            retries: 0,
+            absences: 0,
+            raced: 0,
         };
         model.observe();
         model
@@ -65,6 +86,8 @@ impl Model {
         for g in self.rows.generations.values() {
             match g.state {
                 GenerationState::Retained => ids.extend(&g.full),
+                // A restore pin may still be admitted on the whole closure.
+                GenerationState::Quarantined(at) if self.now < at + GRACE_MS => ids.extend(&g.full),
                 GenerationState::Quarantined(_) | GenerationState::Retired
                     if !g.floors.is_empty() =>
                 {
@@ -130,9 +153,17 @@ impl Model {
         self.rows.apply(&effects).unwrap();
         true
     }
-    fn check_deleted(&mut self, deletion: &Deletion) {
+    /// `survives` models an acknowledged R2 delete that did not take.
+    fn check_deleted(&mut self, deletion: &Deletion, survives: bool) {
         for member in &deletion.members {
             let id = member.object.id;
+            if self.objects.contains_key(&id) {
+                assert_eq!(
+                    self.incarnations.get(&id),
+                    self.claimed_incarnation.get(&id),
+                    "R2 delete reached an upload the claim never saw: {id:?}"
+                );
+            }
             let (candidate, claim_at, reference_at_claim, sighting_order) = &self.claims[&id];
             assert!(
                 candidate.abandoned || candidate.first_seen + GRACE_MS <= *claim_at,
@@ -156,8 +187,11 @@ impl Model {
                 reference_at_claim.as_ref(),
                 "reference admitted between claim and R2 delete: {id:?}"
             );
-            self.objects.remove(&id);
-            self.binds.remove(&id);
+            if !survives {
+                self.objects.remove(&id);
+                self.binds.remove(&id);
+                self.incarnations.remove(&id);
+            }
             self.deletes += 1;
         }
     }
@@ -177,9 +211,24 @@ impl Model {
                     return false;
                 }
                 let page: Vec<_> = self.objects.values().cloned().collect();
-                let Ok(merged) = scan_merge(&self.rows, &page) else {
+                let batch = id(self.serial);
+                let Ok(merged) = scan_merge(&self.rows, &page, self.now, Some(batch)) else {
                     return false;
                 };
+                if merged.halt.is_some() {
+                    return self.apply(Ok(merged.effects));
+                }
+                if !merged.retried.is_empty() {
+                    // A retry is a new claim on the upload its history names:
+                    // record when it was made and what was referenced then.
+                    for id in &merged.retried {
+                        let claim = self.claims.get_mut(id).expect("retry without a claim");
+                        claim.1 = self.now;
+                        claim.2 = self.last_reference.get(id).copied();
+                    }
+                    self.serial = self.serial.wrapping_add(1);
+                    self.retries += merged.retried.len();
+                }
                 let mut effects = merged.effects;
                 let Ok(end) = complete_scan(&self.rows) else {
                     return false;
@@ -202,6 +251,9 @@ impl Model {
                 self.rows.apply(&result.effects).unwrap();
                 if let Some(d) = self.rows.deletions.get(&key) {
                     for c in &d.members {
+                        if let Some(n) = self.incarnations.get(&c.object.id) {
+                            self.claimed_incarnation.insert(c.object.id, *n);
+                        }
                         self.claims.insert(
                             c.object.id,
                             (
@@ -216,7 +268,7 @@ impl Model {
                 self.serial = self.serial.wrapping_add(1);
                 true
             }
-            Action::Delete => {
+            Action::Delete | Action::DeleteSurvives => {
                 let Some(d) = self
                     .rows
                     .deletions
@@ -229,7 +281,7 @@ impl Model {
                 if self.rows.registers.halted {
                     return false;
                 }
-                self.check_deleted(&d);
+                self.check_deleted(&d, matches!(action, Action::DeleteSurvives));
                 self.rows
                     .apply(&intent_written(&self.rows, d.batch_id).unwrap())
                     .unwrap();
@@ -293,6 +345,8 @@ impl Model {
                             uploaded_at: self.now,
                         },
                     );
+                    self.incarnations.insert(target, self.uploads);
+                    self.uploads += 1;
                     self.binds.insert(target, key);
                     self.last_reference.remove(&target);
                 }
@@ -321,6 +375,40 @@ impl Model {
                     vec![proof(&self.rows, key, target)],
                 );
                 self.apply(session_cas(&self.rows, c, auth(&keys()), self.now))
+            }
+            Action::Lose(n) => {
+                // An unreferenced candidate disappears from R2 outside the
+                // protocol, and a sweep HEAD then sees it absent. Losing a
+                // referenced object is data loss no sweep decision causes.
+                let target = id(20 + n);
+                if !self.rows.candidates.contains_key(&target)
+                    || self.references().contains(&target)
+                    || self.objects.remove(&target).is_none()
+                {
+                    return false;
+                }
+                self.binds.remove(&target);
+                self.incarnations.remove(&target);
+                self.absent_seen.insert(target);
+                true
+            }
+            Action::ConfirmMissing(n) => {
+                // The transaction for an earlier absent HEAD. A claim and
+                // upload may have landed in between.
+                let target = id(20 + n);
+                if !self.absent_seen.remove(&target) {
+                    return false;
+                }
+                let batch = id(self.serial);
+                let changed = self.apply(confirm_missing(&self.rows, target, batch, self.now));
+                if changed {
+                    self.serial = self.serial.wrapping_add(1);
+                    self.absences += 1;
+                } else if self.objects.contains_key(&target) {
+                    self.raced += 1;
+                }
+                // The observation is spent even when nothing was recorded.
+                true
             }
             Action::Expire(n, container) => {
                 let key = session_key(10 + container, 40 + n);
@@ -420,8 +508,20 @@ impl Model {
                 (*id, since_mark, since_sighting, after_claim)
             })
             .collect();
-        *blake3::hash(format!("{rows:?}{objects:?}{history:?}{:?}", self.binds).as_bytes())
-            .as_bytes()
+        // Upload counters only matter as "is this the upload a claim saw".
+        let incarnations: Vec<_> = self
+            .incarnations
+            .iter()
+            .map(|(id, n)| (*id, self.claimed_incarnation.get(id) == Some(n)))
+            .collect();
+        *blake3::hash(
+            format!(
+                "{rows:?}{objects:?}{history:?}{:?}{incarnations:?}{:?}",
+                self.binds, self.absent_seen
+            )
+            .as_bytes(),
+        )
+        .as_bytes()
     }
 }
 
@@ -432,11 +532,14 @@ enum Action {
     Advance,
     ClaimDelete,
     Delete,
+    DeleteSurvives,
     Drop(u8),
     Pin(u8),
     Claim(u8, u8),
     Cas(u8, u8),
     Expire(u8, u8),
+    Lose(u8),
+    ConfirmMissing(u8),
 }
 fn actions(ids: u8) -> Vec<Action> {
     let mut out = vec![
@@ -445,9 +548,15 @@ fn actions(ids: u8) -> Vec<Action> {
         Action::Advance,
         Action::ClaimDelete,
         Action::Delete,
+        Action::DeleteSurvives,
     ];
     for n in 0..ids {
-        out.extend([Action::Drop(n), Action::Pin(n)]);
+        out.extend([
+            Action::Drop(n),
+            Action::Pin(n),
+            Action::Lose(n),
+            Action::ConfirmMissing(n),
+        ]);
         for container in 0..2 {
             out.extend([
                 Action::Claim(n, container),
@@ -599,7 +708,7 @@ fn t_i3_exhaustive_three_ids_two_devices_two_containers_eight_steps() {
         alphabet: &[Action],
         remaining: usize,
         seen: &mut [HashSet<[u8; 32]>],
-        deletes: &mut usize,
+        totals: &mut [usize; 4],
     ) {
         if remaining == 0 || !seen[remaining - 1].insert(m.fingerprint()) {
             return;
@@ -607,17 +716,27 @@ fn t_i3_exhaustive_three_ids_two_devices_two_containers_eight_steps() {
         for action in alphabet {
             let mut next = m.clone();
             if next.step(*action) {
-                *deletes += next.deletes - m.deletes;
-                visit(&next, alphabet, remaining - 1, seen, deletes);
+                totals[0] += next.deletes - m.deletes;
+                totals[1] += next.retries - m.retries;
+                totals[2] += next.absences - m.absences;
+                totals[3] += next.raced - m.raced;
+                visit(&next, alphabet, remaining - 1, seen, totals);
             }
         }
     }
     let mut seen: Vec<_> = (0..8).map(|_| HashSet::new()).collect();
-    let mut deletes = 0;
-    visit(&initial, &alphabet, 8, &mut seen, &mut deletes);
+    let mut totals = [0; 4];
+    visit(&initial, &alphabet, 8, &mut seen, &mut totals);
     let states: usize = seen.iter().map(|s| s.len()).sum();
+    let [deletes, retries, absences, raced] = totals;
     assert!(deletes > 0, "the explorer must reach R2 deletion");
-    eprintln!("T-I3 exhaustive depth=8 total_states={states} R2_deletes={deletes}");
+    assert!(
+        retries > 0 && absences > 0 && raced > 0,
+        "the explorer must reach scan retries, recorded absences and HEAD races"
+    );
+    eprintln!(
+        "T-I3 exhaustive depth=8 total_states={states} R2_deletes={deletes} retries={retries} absences={absences} raced={raced}"
+    );
 }
 
 #[test]
@@ -629,6 +748,7 @@ fn t_i3_seeded_100000_schedules_sixteen_ids_forty_steps() {
     let alphabet = actions(16);
     let mut rng = SEED;
     let mut deletes = 0;
+    let (mut retries, mut absences, mut raced) = (0, 0, 0);
     for _ in 0..100_000 {
         let mut m = Model::new(16);
         for n in 0..16 {
@@ -646,14 +766,19 @@ fn t_i3_seeded_100000_schedules_sixteen_ids_forty_steps() {
             // Sweep phases are deliberately common enough to exercise deletes
             // rather than spending most schedules on refused random mutations.
             let action = if rng & 3 == 0 {
-                alphabet[(rng as usize >> 8) % 5]
+                alphabet[(rng as usize >> 8) % 6]
             } else {
                 alphabet[(rng as usize >> 8) % alphabet.len()]
             };
             m.step(action);
         }
         deletes += m.deletes;
+        retries += m.retries;
+        absences += m.absences;
+        raced += m.raced;
     }
     assert!(deletes > 0);
-    eprintln!("T-I3 seeded R2 deletes={deletes}");
+    eprintln!(
+        "T-I3 seeded R2 deletes={deletes} retries={retries} absences={absences} raced={raced}"
+    );
 }

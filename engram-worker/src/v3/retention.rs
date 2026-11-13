@@ -738,14 +738,54 @@ fn pin_scope_row<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> R<Vec<u8>> {
     .map(|r| r.scope)
     .ok_or_else(|| RowsError::NotFound("pin".into()))
 }
+/// Reads the time inside a restore transaction. The request's own time was
+/// taken before its body and the ownership transaction were awaited, so a
+/// delayed request could otherwise pass a pin deadline that has already gone.
+#[derive(Clone, Copy)]
+struct TransactionClock {
+    request_now: u64,
+    /// A test clock header fixes the request's time; keep using it.
+    fixed: bool,
+    /// Test-hook clock offset, zero in production.
+    offset_ms: i64,
+}
+impl TransactionClock {
+    fn capture(req: &Request, rows_now: u64, account: &EngramAccountDo) -> Result<Self> {
+        let fixed = req.headers().get(crate::TEST_CLOCK_HEADER)?.is_some();
+        #[cfg(feature = "test-hooks")]
+        let offset_ms = account
+            .v3_hooks
+            .borrow_mut()
+            .transaction_offset(&account.env);
+        #[cfg(not(feature = "test-hooks"))]
+        let offset_ms = {
+            let _ = account;
+            0
+        };
+        Ok(Self {
+            request_now: rows_now,
+            fixed,
+            offset_ms,
+        })
+    }
+    fn now(&self) -> u64 {
+        if self.fixed || cfg!(not(target_arch = "wasm32")) {
+            return self.request_now;
+        }
+        crate::account_do::rows_sql::wall_clock_ms()
+            .saturating_add_signed(self.offset_ms)
+            .max(self.request_now)
+    }
+}
+/// `now` is read inside the transaction that applies the effects.
 fn pin_effects<B: SqlBackend>(
     rows: &SqlRows<B>,
     request: crate::account_do::routes_v2::restore_routes::RestoreRequest,
+    now: u64,
 ) -> R<()> {
     use crate::account_do::routes_v2::restore_routes::{
         pin_deadline, RestoreRequest, MAX_ACCOUNT_PINS,
     };
-    let now = rows.request_time();
     let store = super::store::SqlStore::new(rows).map_err(core_error)?;
     match request {
         RestoreRequest::Set {
@@ -1026,12 +1066,13 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
     else {
         return crate::typed_error(403, "device_token_required");
     };
+    let clock = TransactionClock::capture(req, rows.request_time(), account)?;
     let outcome = account
         .in_ownership_transaction(rows, move |page| {
             if !page.roster()?.devices.contains(&caller) {
                 return Err(RowsError::Conflict("device_not_enrolled".into()));
             }
-            pin_effects(page, request)
+            pin_effects(page, request, clock.now())
         })
         .await;
     match outcome {

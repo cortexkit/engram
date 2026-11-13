@@ -38,7 +38,12 @@ pub struct Controls {
     pub(crate) sweep_list_limit: Option<u32>,
     pub(crate) sweep_delete_advance: i64,
     pub(crate) sweep_steps: Option<usize>,
+    /// Armed by the sweep fixture: `Some(claim)` races one missing-candidate
+    /// HEAD with an upload, preceded by an open claim when `claim` is set.
+    pub(crate) sweep_missing_race: Option<bool>,
     pub(crate) wipe_manual: bool,
+    /// Time that passes, once, between a request's start and its transaction.
+    transaction_delay_ms: i64,
 }
 
 impl Controls {
@@ -46,6 +51,16 @@ impl Controls {
         self.offset_ms = self
             .offset_ms
             .saturating_add(std::mem::take(&mut self.sweep_delete_advance));
+    }
+    /// The clock offset a request's transaction applies to the wall clock,
+    /// including any armed one-off delay.
+    pub(crate) fn transaction_offset(&mut self, env: &Env) -> i64 {
+        let delay = std::mem::take(&mut self.transaction_delay_ms);
+        if crate::test_hooks_enabled(env) {
+            self.offset_ms.saturating_add(delay)
+        } else {
+            0
+        }
     }
     pub fn clock(&self, env: &Env, now: u64) -> u64 {
         self.offset_clock(crate::test_hooks_enabled(env), now)
@@ -87,15 +102,36 @@ pub fn after_await(account: &EngramAccountDo, point: CrashPoint) -> Result<()> {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Command {
-    ClockOffset { offset_ms: i64 },
-    CrashAfter { point: CrashPoint },
-    RunAlarm { task: AlarmTask },
-    RunSweepPhase { phase: SweepPhase },
-    ManualAlarms { paused: bool },
+    ClockOffset {
+        offset_ms: i64,
+    },
+    /// Make the next restore request's transaction run `delay_ms` after the
+    /// request started.
+    TransactionDelay {
+        delay_ms: i64,
+    },
+    CrashAfter {
+        point: CrashPoint,
+    },
+    RunAlarm {
+        task: AlarmTask,
+    },
+    RunSweepPhase {
+        phase: SweepPhase,
+    },
+    ManualAlarms {
+        paused: bool,
+    },
     StoreConformance,
-    RetentionFixture { data: serde_json::Value },
-    SweepFixture { data: serde_json::Value },
-    WipeFixture { data: serde_json::Value },
+    RetentionFixture {
+        data: serde_json::Value,
+    },
+    SweepFixture {
+        data: serde_json::Value,
+    },
+    WipeFixture {
+        data: serde_json::Value,
+    },
     Reset,
 }
 
@@ -116,6 +152,9 @@ pub(crate) async fn dispatch<B: SqlBackend + 'static>(
             match command {
                 Command::ClockOffset { offset_ms } => {
                     account.v3_hooks.borrow_mut().offset_ms = offset_ms
+                }
+                Command::TransactionDelay { delay_ms } => {
+                    account.v3_hooks.borrow_mut().transaction_delay_ms = delay_ms
                 }
                 Command::CrashAfter { point } => account.v3_hooks.borrow_mut().crash = Some(point),
                 Command::RunAlarm { task } => {

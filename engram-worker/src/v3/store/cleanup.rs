@@ -361,9 +361,13 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                 if d.members.len() > 1000 {
                     return Err(Refusal::SetCorrupt);
                 }
-                for c in d.members {
+                for c in &d.members {
                     if ids.binary_search(&c.object.id).is_ok() {
-                        out.entry(c.object.id).or_insert((d.state, d.deleted_at));
+                        out.entry(c.object.id).or_insert(DeletionFact {
+                            batch_id: d.batch_id,
+                            state: d.state,
+                            incarnation: d.incarnation(c),
+                        });
                     }
                 }
                 Ok(())
