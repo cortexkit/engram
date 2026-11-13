@@ -45,19 +45,20 @@ impl<'a, B: SqlBackend> SetStore<'a, B> {
 
     /// Replacing a version removes trailing chunks from an earlier, longer write.
     /// The delete and all insert pages share the caller's storage transaction.
-    pub fn put_chunks(&self, owner: OwnerKey, chunks: &[Vec<u8>]) -> Result<()> {
+    pub fn put_chunks(&self, owner: OwnerKey, chunks: &[impl AsRef<[u8]>]) -> Result<()> {
         self.rows.counting().atomic(|| {
             self.delete_set(owner)?;
             for (page, chunks) in chunks.chunks(SQL_BIND_PARAM_CAP / 5).enumerate() {
                 let mut params = Vec::with_capacity(chunks.len() * 5);
                 for (offset, bytes) in chunks.iter().enumerate() {
+                    let bytes = bytes.as_ref();
                     let index = page * (SQL_BIND_PARAM_CAP / 5) + offset;
                     params.push(SqlParam::Blob(owner.encode().to_vec()));
                     params.push(SqlParam::Integer(i64::try_from(index).map_err(storage_error)?));
                     let bounds = bytes.len() >= 92 && &bytes[..4] == b"EIS1";
                     params.push(if bounds { SqlParam::Blob(bytes[44..60].to_vec()) } else { SqlParam::Null });
                     params.push(if bounds { SqlParam::Blob(bytes[60..76].to_vec()) } else { SqlParam::Null });
-                    params.push(SqlParam::Blob(bytes.clone()));
+                    params.push(SqlParam::Blob(bytes.to_vec()));
                 }
                 self.exec(
                     &format!("INSERT INTO v3_set_chunks(owner_key,chunk,first_id,last_id,bytes) VALUES {}", vec!["(?,?,?,?,?)"; chunks.len()].join(",")),

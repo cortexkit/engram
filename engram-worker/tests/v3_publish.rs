@@ -32,6 +32,9 @@ struct Account {
 }
 impl Account {
     fn new() -> Self {
+        Self::with_quota(1_000_000)
+    }
+    fn with_quota(quota: u64) -> Self {
         let harness =
             WorkerHarness::start(runtime::runtime_or_skip().expect("workerd required"), &[])
                 .unwrap();
@@ -57,7 +60,7 @@ impl Account {
         );
         let head = engram_core::control::record_hash(&record);
         let mut client = harness.client_for_account(id).unwrap();
-        let response=client.post_v2(id,"lifecycle", &serde_json::json!({"operation":"genesis_create","account_generation":0,"quota_bytes":1_000_000,"control_head":head,"control_record":engram_core::control::record_to_bytes(&record),"device":pseudonym}), V2Credential::AccountJwt).unwrap();
+        let response=client.post_v2(id,"lifecycle", &serde_json::json!({"operation":"genesis_create","account_generation":0,"quota_bytes":quota,"control_head":head,"control_record":engram_core::control::record_to_bytes(&record),"device":pseudonym}), V2Credential::AccountJwt).unwrap();
         assert_eq!(response.status, 200, "{}", response.text());
         client.mint_worker_token(id, &device, head, 0).unwrap();
         Self {
@@ -511,6 +514,22 @@ fn commit_rechecks_head_after_begin_and_recovers_after_mirror_crash() {
 }
 
 #[test]
+fn commit_refuses_reservation_expiring_during_mirror_put() {
+    let a = Account::new();
+    a.hook(serde_json::json!({"operation":"manual_alarms","paused":true}));
+    let manifest = object(&a, 5, ObjectType::Manifest);
+    a.reserve(1, manifest.0.wire_len, vec![]);
+    let uploads = a.upload(1, 0, &[manifest]);
+    let (begin, _) = a.staged(1, 1, [5; 16], None, vec![], uploads);
+    // Advance only after the R2 PUT, leaving the reservation Open in SQL.
+    // An expiry alarm must not be needed to refuse the late installation.
+    a.hook(serde_json::json!({"operation":"mirror_put_advance","elapsed_ms":120_000}));
+    refusal(a.post(Account::commit_request(&begin)), "claim_expired");
+    a.hook(serde_json::json!({"operation":"clock_offset","offset_ms":0}));
+    refusal(a.post(Account::commit_request(&begin)), "claim_expired");
+}
+
+#[test]
 fn forged_internal_receipt_context_never_supplies_mac_generation() {
     let a = Account::new();
     let (c, wire) = object(&a, 5, ObjectType::Manifest);
@@ -640,6 +659,159 @@ fn declaration_budget_accepts_exact_cap_and_refuses_one_more_byte() {
     .encode()
     .unwrap();
     refusal(a.page(&excess), "invalid_input");
+}
+
+fn measure_fleet_commit(memberships: usize) {
+    use engram_core::cloud::v3::publish_wire::MAX_CLOSURE;
+    let mut a = Account::with_quota(72 * 1024 * 1024 * 1024);
+    a.hook(serde_json::json!({"operation":"manual_alarms","paused":true}));
+    a.ok(Request::Reserve {
+        pub_id: Hex([1; 16]),
+        bytes: 71 * 1024 * 1024 * 1024,
+        expires_at: now() + 3_600_000,
+        sources: vec![],
+    });
+    let mut uploads = Vec::new();
+    for seq in 0..16u64 {
+        a.hook(serde_json::json!({"operation":"publish_batch","data":{
+            "pub_id":hex(&[1;16]),"device":hex(&a.device),"seq":seq,
+        }}));
+        let response = a.client.post_v2(a.id, "test-v3", &serde_json::json!({
+            "operation":"sweep_fixture","data":{"action":"upload_receipts","pub_id":hex(&[1;16]),"batch_seq":seq},
+        }), V2Credential::WorkerToken).unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+        #[derive(serde::Deserialize)]
+        struct Receipts {
+            batch_id: Hex<16>,
+            receipts: Vec<Hex<16>>,
+        }
+        let receipts: Receipts = serde_json::from_value(response.json().unwrap()).unwrap();
+        assert_eq!(receipts.receipts.len(), 4096);
+        for (offset, receipt) in receipts.receipts.into_iter().enumerate() {
+            let n = seq * 4096 + offset as u64 + 1;
+            uploads.push(Upload {
+                claim: PublishClaim {
+                    object_id: (n as u128).to_be_bytes(),
+                    object_type: if n == 1 {
+                        ObjectType::Manifest
+                    } else {
+                        ObjectType::Chunk
+                    } as u8,
+                    wire_len: 71 * 1024 * 1024 * 1024 / MAX_CLOSURE,
+                    wire_b3: [0x51; 32],
+                },
+                batch_id: receipts.batch_id.0,
+                receipt: receipt.0,
+            });
+        }
+    }
+    let mut next = 0;
+    let entries = (0..170usize)
+        .map(|index| {
+            let count = memberships / 170 + usize::from(index < memberships % 170);
+            let mut members = (next..next + count)
+                .map(|n| ((n % (MAX_CLOSURE as usize - 1) + 2) as u128).to_be_bytes())
+                .collect::<Vec<_>>();
+            next += count;
+            members.sort();
+            Entry {
+                pseudonym: (index as u128 + 1).to_be_bytes(),
+                disposition: 0,
+                members,
+            }
+        })
+        .collect::<Vec<_>>();
+    let declaration = Declaration { entries, uploads };
+    let payload = declaration.encode().unwrap();
+    let counts = Counts {
+        entries: 170,
+        members: memberships as u64,
+        uploads: MAX_CLOSURE,
+    };
+    let pages = payload
+        .chunks(publication::PAGE_MAX - publication::PAGE_HEADER)
+        .enumerate()
+        .map(|(index, bytes)| {
+            Page {
+                pub_id: [1; 16],
+                page_index: index as u64,
+                control_head: a.head,
+                payload: bytes.to_vec(),
+            }
+            .encode()
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let begin = Begin {
+        pub_id: Hex([1; 16]),
+        device: Hex(a.device),
+        rank: 1,
+        manifest_id: Hex(1u128.to_be_bytes()),
+        expected_manifest_id: None,
+        head_hash: Hex([1; 32]),
+        entry_count: counts.entries,
+        member_count: counts.members,
+        upload_count: counts.uploads,
+        page_count: pages.len() as u64,
+        commitment: Hex(
+            publication::commitment([1; 16], a.device, 1, counts, a.head, &pages).unwrap(),
+        ),
+    };
+    a.ok(Request::CommitBegin(begin.clone()));
+    for page in &pages {
+        assert_ok(a.page(page));
+    }
+    // Fixture construction and staging do not belong to the commit's high-water
+    // measurement. A cold isolate reloads exactly the durable production state.
+    a.harness.restart().unwrap();
+    a.client = a.harness.client_for_account(a.id).unwrap();
+    a.client
+        .mint_worker_token(a.id, &SigningKey::from_bytes(&[0x32; 32]), a.head, 0)
+        .unwrap();
+    a.hook(serde_json::json!({"operation":"manual_alarms","paused":true}));
+    let started = std::time::Instant::now();
+    let response = a.post(Account::commit_request(&begin));
+    let wall_ms = started.elapsed().as_millis();
+    let memory = response
+        .headers()
+        .get("x-engram-wasm-memory-bytes")
+        .expect("WASM memory counter")
+        .to_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let status = response.status();
+    let body = response.text().unwrap();
+    eprintln!("PUBLISH_SCALE closure={MAX_CLOSURE} entries=170 memberships={memberships} uploads={MAX_CLOSURE} declaration_bytes={} wasm_linear_peak_bytes={memory} wall_ms={wall_ms} isolate_heap_bytes=unavailable cpu_ms=unavailable", payload.len());
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Reply>(&body).unwrap(),
+        Reply::HeadCasCommitted {
+            manifest_id: begin.manifest_id,
+            rank: 1
+        }
+    );
+    assert!(
+        memory < 96 * 1024 * 1024,
+        "commit used {memory} WASM bytes; leave headroom below the 128 MiB isolate limit"
+    );
+    assert_eq!(
+        a.ok(Account::commit_request(&begin)),
+        Reply::HeadCasCommitted {
+            manifest_id: begin.manifest_id,
+            rank: 1
+        }
+    );
+}
+
+#[test]
+fn fleet_sized_commit_measures_wasm_memory_and_wall_time() {
+    measure_fleet_commit(65_535);
+}
+
+#[test]
+fn membership_cap_commit_measures_wasm_memory_and_wall_time() {
+    measure_fleet_commit(1_048_576);
 }
 
 #[test]
