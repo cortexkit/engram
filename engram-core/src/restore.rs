@@ -2659,19 +2659,29 @@ impl RestoreRun<'_> {
                     .is_some_and(|p| p.original_absent);
                 // Installing is recorded before the original live tree is moved
                 // to undo. A live tree matching the recorded preimage is already
-                // the rollback result; no rename or deletion is needed. A missing
-                // plan or unreadable live tree cannot supply that proof.
-                let live_is_preimage = installing
+                // the rollback result; no rename or deletion is needed. Absence
+                // also matches when the plan records no original and live is
+                // still absent. A missing plan or unreadable live tree is no proof.
+                let plan_preimage_matches = installing
                     && !original_absent
                     && consented_plan.is_some_and(|plan| {
-                        plan.iter().any(|change| {
+                        if !plan.iter().any(|change| change.entry_id == entry_id) {
+                            return false;
+                        }
+                        let recorded_present = plan.iter().any(|change| {
                             change.entry_id == entry_id && change.target_fingerprint.is_some()
-                        }) && fs::metadata(live).is_ok()
-                            && preimage_mismatches(entry_id, live, plan)
-                                .is_ok_and(|mismatches| mismatches.is_empty())
+                        });
+                        match fs::symlink_metadata(live) {
+                            Ok(_) if recorded_present => preimage_mismatches(entry_id, live, plan)
+                                .is_ok_and(|mismatches| mismatches.is_empty()),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                !recorded_present
+                            }
+                            _ => false,
+                        }
                     });
                 let nothing_parked = state == Some(RestoreState::Prepared)
-                    || (installing && (original_absent || live_is_preimage));
+                    || (installing && (original_absent || plan_preimage_matches));
                 if state == Some(RestoreState::RolledBack) {
                     return Ok(());
                 }
@@ -3099,6 +3109,68 @@ mod tests {
         let (item, (oid, bytes)) = item_for("a.toml", b"alpha = 2\n", [1; 16]);
         let source = MemSource(HashMap::from([(oid, bytes)]));
         (work, live, source, vec![entry("configs/tree", vec![item])])
+    }
+
+    #[test]
+    fn installing_before_absence_record_recovers_from_absent_preimage() {
+        let (work, live, source, entries) = run_setup("before-absence-record");
+        let run = RestoreRun {
+            scratch_dirs: Default::default(),
+            targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal::default();
+        run.prepare(&entries, &mut journal).unwrap();
+        let plan = run.plan_entry("configs/tree").unwrap();
+        assert!(!plan.is_empty());
+        assert!(plan
+            .iter()
+            .all(|change| change.target_fingerprint.is_none()));
+        assert!(!journal.preparation("configs/tree").unwrap().original_absent);
+        journal
+            .record("configs/tree", RestoreState::Installing)
+            .unwrap();
+        assert!(!run.undo_root("configs/tree").unwrap().exists());
+
+        let outcome = run.recover(&plan, &mut journal).unwrap();
+        assert_eq!(outcome.rolled_back, vec!["configs/tree"]);
+        assert!(outcome.ambiguous_entries.is_empty());
+        assert_eq!(journal.0["configs/tree"], RestoreState::RolledBack);
+        assert!(
+            matches!(fs::symlink_metadata(&live), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        );
+
+        fs::create_dir_all(&live).unwrap();
+        journal
+            .record("configs/tree", RestoreState::Installing)
+            .unwrap();
+        assert!(matches!(
+            run.recover(&plan, &mut journal),
+            Err(RestoreError::UndoUnavailable { .. })
+        ));
+        assert_eq!(journal.0["configs/tree"], RestoreState::Installing);
+        assert!(
+            live.is_dir(),
+            "even an unexpected empty live tree must be preserved"
+        );
+        fs::remove_dir(&live).unwrap();
+        assert!(matches!(
+            run.recover(&[], &mut journal),
+            Err(RestoreError::UndoUnavailable { .. })
+        ));
+        for state in [RestoreState::Installed, RestoreState::ValidatedOffline] {
+            journal.record("configs/tree", state).unwrap();
+            assert!(matches!(
+                run.recover(&plan, &mut journal),
+                Err(RestoreError::UndoUnavailable { .. })
+            ));
+            assert_eq!(journal.0["configs/tree"], state);
+        }
+        fs::remove_dir_all(work).unwrap();
+        fs::remove_dir_all(live.parent().unwrap()).unwrap();
     }
 
     #[test]
