@@ -4260,20 +4260,57 @@ impl EngramStore {
         state: &str,
         encode_detail: impl FnOnce() -> Result<Vec<u8>, serde_json::Error>,
     ) -> Result<(), EngramStoreError> {
+        self.record_restore_progress_detail(restore_id, entry_id, state, None, encode_detail)
+    }
+
+    /// Persist newly verified preparation evidence with the state it certifies.
+    /// Shared recovery metadata stays write-once. Per-entry evidence lives in
+    /// the progress row so preparing many entries does not rewrite a growing run.
+    pub fn record_restore_preparation(
+        &self,
+        restore_id: [u8; 16],
+        entry_id: &str,
+        state: &str,
+        preparation: &[u8],
+        encode_detail: impl FnOnce() -> Result<Vec<u8>, serde_json::Error>,
+    ) -> Result<(), EngramStoreError> {
+        self.record_restore_progress_detail(
+            restore_id,
+            entry_id,
+            state,
+            Some(preparation),
+            encode_detail,
+        )
+    }
+
+    fn record_restore_progress_detail(
+        &self,
+        restore_id: [u8; 16],
+        entry_id: &str,
+        state: &str,
+        preparation: Option<&[u8]>,
+        encode_detail: impl FnOnce() -> Result<Vec<u8>, serde_json::Error>,
+    ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             let shared: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM restore_run_details WHERE restore_id=?1)",
-                params![restore_id], |row| row.get(0),
+                params![restore_id],
+                |row| row.get(0),
             )?;
             let mut legacy_detail = None;
             if !shared {
                 let legacy: bool = conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM restore_journal WHERE restore_id=?1)",
-                    params![restore_id], |row| row.get(0),
+                    params![restore_id],
+                    |row| row.get(0),
                 )?;
-                let detail = encode_detail().map_err(|error| {
-                    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                })?;
+                if legacy && preparation.is_some() {
+                    return Err(store_conflict(
+                        "prepare a new restore run rather than rewriting legacy recovery metadata",
+                    ));
+                }
+                let detail = encode_detail()
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
                 if legacy {
                     legacy_detail = Some(detail);
                 } else {
@@ -4287,8 +4324,15 @@ impl EngramStore {
                 "INSERT INTO restore_journal(restore_id,entry_id,state,detail_blob,updated_at)
                  VALUES(?1,?2,?3,?4,unixepoch())
                  ON CONFLICT(restore_id,entry_id) DO UPDATE SET
-                   state=excluded.state, detail_blob=excluded.detail_blob, updated_at=excluded.updated_at",
-                params![restore_id,entry_id,state,legacy_detail],
+                   state=excluded.state,
+                   detail_blob=COALESCE(excluded.detail_blob,restore_journal.detail_blob),
+                   updated_at=excluded.updated_at",
+                params![
+                    restore_id,
+                    entry_id,
+                    state,
+                    preparation.or(legacy_detail.as_deref())
+                ],
             )?;
             Ok(())
         })
@@ -11386,6 +11430,79 @@ mod tests {
         assert_eq!(s.restore_recovery_candidates().unwrap(), vec![[4; 16]]);
         s.delete_restore_run([4; 16]).unwrap();
         assert_eq!(s.restore_rows_shared([4; 16]).unwrap(), (Vec::new(), None));
+    }
+
+    #[test]
+    fn restore_preparation_evidence_and_progress_update_atomically() {
+        let (_dir, s) = store();
+        let id = [0x43; 16];
+        s.record_restore_preparation(id, "a", "prepared", b"first expectation", || {
+            Ok(b"shared paths".to_vec())
+        })
+        .unwrap();
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_preparation BEFORE INSERT ON restore_journal
+             BEGIN SELECT RAISE(ABORT,'injected preparation failure'); END;",
+                )
+            })
+            .unwrap();
+        assert!(s
+            .record_restore_preparation(
+                id,
+                "b",
+                "prepared",
+                b"second expectation",
+                || unreachable!()
+            )
+            .is_err());
+        let (rows, detail) = s.restore_rows_shared(id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].entry_id, "a");
+        assert_eq!(
+            rows[0].detail_blob.as_deref(),
+            Some(b"first expectation".as_slice())
+        );
+        assert_eq!(detail.as_deref(), Some(b"shared paths".as_slice()));
+        s.inner
+            .with_conn_fenced(|conn| conn.execute_batch("DROP TRIGGER refuse_preparation"))
+            .unwrap();
+        s.record_restore_preparation(
+            id,
+            "b",
+            "prepared",
+            b"second expectation",
+            || unreachable!(),
+        )
+        .unwrap();
+        s.finalize_restore_plan(id, b"consented plan").unwrap();
+        s.record_restore_preparation(
+            id,
+            "a",
+            "installing",
+            b"first expectation and absence proof",
+            || unreachable!(),
+        )
+        .unwrap();
+        s.record_restore_progress(id, "a", "installed", || unreachable!())
+            .unwrap();
+        let (rows, detail) = s.restore_rows_shared(id).unwrap();
+        let first = rows.iter().find(|row| row.entry_id == "a").unwrap();
+        assert_eq!(first.state, "installed");
+        assert_eq!(
+            first.detail_blob.as_deref(),
+            Some(b"first expectation and absence proof".as_slice())
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.entry_id == "b")
+                .unwrap()
+                .detail_blob
+                .as_deref(),
+            Some(b"second expectation".as_slice())
+        );
+        assert_eq!(detail.as_deref(), Some(b"consented plan".as_slice()));
     }
 
     #[test]

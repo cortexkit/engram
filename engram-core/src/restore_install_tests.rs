@@ -22,7 +22,7 @@ fn rollback_failures_preserve_original_and_recovery_converges() {
             retain_backup_dir: None,
             unconsented_backup_dir: None,
         };
-        let mut journal = MemJournal(BTreeMap::new());
+        let mut journal = MemJournal::default();
         run.prepare(&entries, &mut journal).unwrap();
         let plan = run.plan_entry("m").unwrap();
         let undo = run.undo_root("m").unwrap();

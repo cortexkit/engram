@@ -4288,6 +4288,18 @@ mod tests {
     fn page_db_restore_entry_points_agree() {
         struct Journal;
         impl crate::restore::RestoreJournal for Journal {
+            fn preparation(&self, _: &str) -> Option<crate::restore::PreparedEntry> {
+                None
+            }
+            fn record_preparation(
+                &mut self,
+                entry_id: &str,
+                state: crate::restore::RestoreState,
+                _: crate::restore::PreparedEntry,
+            ) -> Result<(), crate::restore::RestoreError> {
+                self.record(entry_id, state)
+            }
+
             fn record(
                 &mut self,
                 _: &str,
@@ -6768,9 +6780,25 @@ mod tests {
     // rollback. These tests pin that, plus that restore itself leaves no
     // companions beside the database it writes.
 
-    struct RecordingJournal(BTreeMap<String, crate::restore::RestoreState>);
+    struct RecordingJournal(
+        BTreeMap<String, crate::restore::RestoreState>,
+        BTreeMap<String, crate::restore::PreparedEntry>,
+    );
 
     impl crate::restore::RestoreJournal for RecordingJournal {
+        fn preparation(&self, entry_id: &str) -> Option<crate::restore::PreparedEntry> {
+            self.1.get(entry_id).cloned()
+        }
+        fn record_preparation(
+            &mut self,
+            entry_id: &str,
+            state: crate::restore::RestoreState,
+            preparation: crate::restore::PreparedEntry,
+        ) -> Result<(), crate::restore::RestoreError> {
+            self.1.insert(entry_id.into(), preparation);
+            self.record(entry_id, state)
+        }
+
         fn record(
             &mut self,
             entry_id: &str,
@@ -6888,11 +6916,40 @@ mod tests {
     }
 
     #[test]
+    fn pagedb_prepared_assembled_bytes_changed_refuses_install() {
+        let fixture = LeftoverWal::new("prepared-pagedb-drift");
+        let before = directory_bytes(&fixture.live);
+        let source = StagedPageSource(&fixture.staging);
+        let run = fixture.run(&source);
+        let mut journal = RecordingJournal(BTreeMap::new(), BTreeMap::new());
+        run.prepare(&fixture.entries, &mut journal).unwrap();
+        let prepared = fixture.tmp.join("run/tmp/db/db");
+        let mut bytes = fs::read(&prepared).unwrap();
+        // The SQLite user-version field changes bytes without invalidating the
+        // database, so structural validation alone would accept this mutation.
+        bytes[63] ^= 1;
+        fs::write(&prepared, &bytes).unwrap();
+        restored_integrity_check(&prepared).unwrap();
+        let plan = run.plan_entry("db").unwrap();
+        let result = run.install_entry("db", &plan, &mut journal, &|_| Ok(()));
+        assert!(
+            matches!(
+                result,
+                Err(crate::restore::RestoreError::PreparedContentChanged { .. })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(directory_bytes(&fixture.live), before);
+        assert_eq!(journal.0["db"], crate::restore::RestoreState::Prepared);
+        fs::remove_dir_all(&fixture.tmp).unwrap();
+    }
+
+    #[test]
     fn in_place_database_restore_parks_the_old_wal_with_the_old_database() {
         let fixture = LeftoverWal::new("leftover-wal");
         let source = StagedPageSource(&fixture.staging);
         let run = fixture.run(&source);
-        let mut journal = RecordingJournal(BTreeMap::new());
+        let mut journal = RecordingJournal(BTreeMap::new(), BTreeMap::new());
         run.prepare(&fixture.entries, &mut journal).unwrap();
         let plan = run.plan_entry("db").unwrap();
         run.install_entry("db", &plan, &mut journal, &|_| Ok(()))
@@ -6934,7 +6991,7 @@ mod tests {
         );
         let source = StagedPageSource(&fixture.staging);
         let run = fixture.run(&source);
-        let mut journal = RecordingJournal(BTreeMap::new());
+        let mut journal = RecordingJournal(BTreeMap::new(), BTreeMap::new());
         run.prepare(&fixture.entries, &mut journal).unwrap();
         let plan = run.plan_entry("db").unwrap();
 
@@ -6966,7 +7023,7 @@ mod tests {
         let before = directory_bytes(&fixture.live);
         let source = StagedPageSource(&fixture.staging);
         let run = fixture.run(&source);
-        let mut journal = RecordingJournal(BTreeMap::new());
+        let mut journal = RecordingJournal(BTreeMap::new(), BTreeMap::new());
         run.prepare(&fixture.entries, &mut journal).unwrap();
         let plan = run.plan_entry("db").unwrap();
         // Simulate a crash inside install: the Installing intent is durable
@@ -7020,8 +7077,11 @@ mod tests {
             retain_backup_dir: None,
             unconsented_backup_dir: None,
         };
-        run.prepare(&entries, &mut RecordingJournal(BTreeMap::new()))
-            .unwrap();
+        run.prepare(
+            &entries,
+            &mut RecordingJournal(BTreeMap::new(), BTreeMap::new()),
+        )
+        .unwrap();
         // The prepared tree of entry `db`, which install swaps in whole.
         let prepared = tmp.join("run").join("tmp").join("db");
         assert_eq!(

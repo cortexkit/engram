@@ -728,6 +728,8 @@ mod transport_tests {
             repo_roots_override: std::sync::Mutex::new(Some(Ok(Vec::new()))),
             run_slot: Default::default(),
             active_run: Default::default(),
+            unrecovered_restore_runs: Default::default(),
+            restore_recovery_failures: Default::default(),
             run_acquisitions: Default::default(),
             capture_environment_derivations: Default::default(),
             verify_cloud_override: Default::default(),
