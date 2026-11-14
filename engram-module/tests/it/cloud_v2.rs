@@ -4878,21 +4878,14 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
             let invalid = rpc_error(&mut consumer, route, corr, "engram.retention_set", params).await;
             assert!(invalid.to_string().contains(field), "{invalid}");
         }
-        let missing_jwt = rpc_error(
-            &mut consumer,
-            route,
-            19,
-            "engram.retention_set",
-            json!({ "keepGenerations": 30, "workerUrl": worker_url }),
-        )
-        .await;
-        assert!(missing_jwt.to_string().contains("account JWT"), "{missing_jwt}");
+        // No account JWT: the module sends the device-signed act under its own
+        // worker token, so an enrolled machine needs no login to set retention.
         let set = rpc(
             &mut consumer,
             route,
             20,
             "engram.retention_set",
-            json!({ "keepGenerations": 30, "keepDays": 30, "workerUrl": worker_url, "accountJwt": account_jwt }),
+            json!({ "keepGenerations": 30, "keepDays": 30, "workerUrl": worker_url }),
         )
         .await;
         assert_eq!(set["result"]["applied"], json!(true), "{set}");
@@ -4944,20 +4937,27 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
         );
         assert_eq!(state("after lowering")["quota_bytes"], json!(quota - 1024));
         let chain_before_raise = tokio::task::block_in_place(|| worker_chain(&client, account_id)).0.len();
+        // Raising needs no account JWT either: it is a device-signed
+        // `QuotaRaise` act under the device's worker token.
         let raised = rpc(
             &mut consumer,
             route,
             22,
             "engram.quota_set",
-            json!({ "quotaBytes": quota, "workerUrl": worker_url, "accountJwt": account_jwt }),
+            json!({ "quotaBytes": quota, "workerUrl": worker_url }),
         )
         .await;
         assert_eq!(raised["result"]["ok"], json!(true), "{raised}");
         assert_eq!(state("after raising")["quota_bytes"], json!(quota));
         assert_eq!(
             tokio::task::block_in_place(|| worker_chain(&client, account_id)).0.len(),
-            chain_before_raise,
-            "raising quota needs no record"
+            chain_before_raise + 1,
+            "raising quota lands one signed record"
+        );
+        assert_eq!(
+            tail_act(),
+            (LifecycleAct::QuotaRaise { quota_bytes: quota }, device_pubkey),
+            "the module signed the quota raise with its device key"
         );
 
         // A publish after the head moved: the module syncs past the lifecycle

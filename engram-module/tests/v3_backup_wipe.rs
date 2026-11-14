@@ -433,6 +433,28 @@ fn journal_phase(store_path: &std::path::Path) -> Option<String> {
         .ok()
 }
 
+/// Land the enrolled device's genesis in the cloud, as the first backup would.
+/// Enabling backup is the human bootstrap, so this one request carries the
+/// account JWT; nothing the module does afterwards needs it.
+fn create_cloud_account(worker: &WorkerHarness, account: [u8; 16], temp_dir: &std::path::Path) {
+    let ks: Value = serde_json::from_slice(
+        &std::fs::read(temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap(),
+    )
+    .unwrap();
+    tokio::task::block_in_place(|| {
+        let client = worker.client_for_account(account).unwrap();
+        let response = client
+            .post_v2(
+                account,
+                "lifecycle",
+                &json!({"operation":"genesis_create","account_generation":ks["account_generation"],"quota_bytes":100_000_000,"control_head":ks["control_head"],"control_record":ks["genesis_wire"],"device":ks["device_pseudonym"]}),
+                engram_worker_harness::V2Credential::AccountJwt,
+            )
+            .unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+    });
+}
+
 /// A cloud wipe that outlives the daemon's worker token finishes on a later
 /// resume with no account login anywhere: the targets name only the Worker
 /// URL. The resumed daemon starts with no token and a keystore head from
@@ -481,6 +503,7 @@ fn wipe_outliving_its_token_finishes_on_resume_without_any_login() {
             true,
         )
         .await;
+        create_cloud_account(&worker, account, &daemon.temp_dir);
         let store_path = daemon.temp_dir.join("data/cortexkit/engram/store.db");
         // Hold the cloud wipe at its first page for as long as the test needs.
         wipe_fixture(&worker, account, json!({"action":"manual","on":true}));
@@ -593,6 +616,7 @@ fn resume_keeps_local_state_when_this_device_already_published_to_the_wiped_acco
         let (daemon, module, mut stream, route) = support::open_engram_route_with_storage().await;
         let enrolled = call(&mut stream, route, "engram.enroll", json!({"accountJwt":jwt,"quotaBytes":100_000_000}), true).await;
         call(&mut stream, route, "engram.recovery_confirm", json!({"recoveryCode":enrolled["result"]["recoveryCode"]}), true).await;
+        create_cloud_account(&worker, account, &daemon.temp_dir);
         let store_path = daemon.temp_dir.join("data/cortexkit/engram/store.db");
         wipe_fixture(&worker, account, json!({"action":"manual","on":true}));
         let wipe_params = json!({"workerUrl":proxy.url()});
