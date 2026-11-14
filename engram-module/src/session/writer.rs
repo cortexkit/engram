@@ -153,7 +153,8 @@ pub enum UploadError {
     StorageCeiling,
     /// The account refuses session writes until a backup wipe finishes
     /// (`backup_wipe_required` or `backup_wipe_in_progress`). A waiting
-    /// state: the WAL keeps the records and uploads resume after the wipe.
+    /// state: the session's local write-ahead log keeps the records, and
+    /// uploads resume after the wipe.
     BackupWipePending,
     Rejected(String),
 }

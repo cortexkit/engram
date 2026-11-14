@@ -456,8 +456,8 @@ fn create_cloud_account(worker: &WorkerHarness, account: [u8; 16], temp_dir: &st
 }
 
 /// A cloud wipe that outlives the daemon's worker token finishes on a later
-/// resume with no account login anywhere: the targets name only the Worker
-/// URL. The resumed daemon starts with no token and a keystore head from
+/// resume with no account login anywhere: both `engram.backup_wipe` calls pass
+/// only `workerUrl`, never an account JWT. The resumed daemon starts with no token and a keystore head from
 /// before its own wipe act, so it must mint, sync and verify the chain while
 /// the cloud wipe runs. The fresh wipe asks the person once; the resume asks
 /// nothing.
