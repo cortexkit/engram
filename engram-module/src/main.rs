@@ -1903,6 +1903,9 @@ fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
                 ),
                 None => "Cloud backup paused: a backup wipe is finishing".into(),
             },
+            engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => {
+                "Cloud backup paused: waiting for a backup wipe to finish; run engram.backup_wipe to complete it".into()
+            }
             engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => {
                 "Cloud backup retrying after an upload failed".into()
             }
@@ -3740,6 +3743,9 @@ fn capture_outcome_class(code: &str) -> &'static str {
         // The account is finishing a backup wipe; the capture staged locally
         // and publishes once the cloud reopens backups.
         engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => "transient",
+        // A backup wipe is recorded but not finished; the capture staged
+        // locally and publishes once the wipe completes.
+        engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => "transient",
         // A caller sent a malformed request. Nothing about the box is wrong.
         "invalid_request" => "caller",
         // Configuration, not failure: the module cannot capture until an
@@ -4737,6 +4743,7 @@ impl EngramState {
             // failure: captures stage and publish once the cloud reopens.
             && snap.last_publish_failure.as_ref().is_none_or(|failure| {
                 failure.code == engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE
+                    || failure.code == engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE
             })
             && !verify_degraded
             && !keystore_unreadable
@@ -6408,14 +6415,10 @@ impl EngramState {
         let (keep_generations, keep_days) = retention_policy_params(params)?;
         let target = cloud_target(params).ok_or((
             "cloud_unconfigured".into(),
-            "a cloud worker URL and account JWT are required to set retention policy".into(),
+            "a cloud worker URL is required to set retention policy".into(),
         ))?;
-        if target.jwt.is_empty() {
-            return Err((
-                "cloud_unconfigured".into(),
-                "an account JWT is required to set retention policy".into(),
-            ));
-        }
+        // The act is device-signed and sent under this device's worker token,
+        // so no account JWT is needed.
         signed_op_fresh(self, &target, kf, |target, current| {
             target.retention_set(
                 current.account_id,
@@ -8211,19 +8214,18 @@ impl EngramState {
             "cloud_required".into(),
             "purge requires the cloud control plane".into(),
         ))?;
-        // The sweep runs on self-minted device credentials. Deleting this
-        // account's objects takes ~250 slices of 1000 keys, far longer than an
-        // account JWT's 900s lifetime, so a JWT-only drive would demand a human
-        // login every 15 minutes for hours. The edge admits worker tokens on
-        // DELETE /purge precisely because that route carries no authority of its
-        // own: only the signed ACCOUNT_PURGE_REQUEST sets the flag it obeys.
-        // Minting is best-effort here — the request half still needs the account
-        // JWT, and a device that cannot mint must still reach that refusal
-        // rather than failing earlier with a different reason. The outcome is
-        // logged rather than discarded: without it, a mint refusal is invisible
-        // and the caller sees only bearer()'s fallback error, which names the
-        // expired account JWT instead of the refusal that actually decided the
-        // request.
+        // The sweep and the signed request both run on self-minted device
+        // credentials. Deleting this account's objects takes ~250 slices of
+        // 1000 keys, far longer than an account JWT's 900s lifetime, and the
+        // `PurgeRequest` act is authorized by this device's signature, so no
+        // human login is needed at any step. The edge admits worker tokens on
+        // DELETE /purge because that route carries no authority of its own:
+        // only the signed ACCOUNT_PURGE_REQUEST sets the flag it obeys.
+        // Minting is best-effort here so that a device that cannot mint still
+        // reaches the cloud's own refusal (or uses a configured account JWT).
+        // The outcome is logged rather than discarded: without it, a mint
+        // refusal is invisible and the caller sees only the fallback
+        // credential's error instead of the refusal that decided the request.
         let mint_outcome = match ensure_worker_token_resyncing(&target, &ks, Some(kf)) {
             Ok(_) => "ok".to_string(),
             Err(error) => {
@@ -8462,11 +8464,11 @@ impl EngramState {
     }
 
     /// `engram.quota_set` — set the account's data quota (arm-(a) bridge
-    /// primitive). Params: `{quotaBytes: <u64>}`. Roster-device-signed and
-    /// worker-token-refused, so it rides the account JWT (interactive admin
-    /// capability). The gateway enforces the monotonic floor: a lower below
-    /// current `used_bytes` is refused, so this can never strand the account
-    /// over-quota.
+    /// primitive). Params: `{quotaBytes: <u64>}`. Sent as a device-signed
+    /// `QuotaLower` or `QuotaRaise` act under this device's worker token, so
+    /// no account JWT is needed. The gateway enforces the monotonic floor: a
+    /// lower below current `used_bytes` is refused, so this can never strand
+    /// the account over-quota.
     fn quota_set(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
         let new_quota = params["quotaBytes"].as_u64().ok_or((
             "invalid_request".into(),
@@ -8492,10 +8494,9 @@ impl EngramState {
         let result = target
             .quota_adjust(ks.account_id, &signer, new_quota)
             .map_err(cloud_route_error)?;
-        // Lowering the quota appends a signed `QuotaLower` record, which moves
-        // the cloud's control head; the Worker refuses to mint a worker token
-        // for any other head, so sync before reporting success. A raise moves
-        // nothing, and the sync then only confirms the head this device holds.
+        // Either act appends a signed record, which moves the cloud's control
+        // head; the Worker refuses to mint a worker token for any other head,
+        // so sync before reporting success.
         sync_chain(&target, &ks, kf)
             .map_err(|failure| landed_but_unreconciled("the quota change", failure))?;
         Ok(json!({
@@ -8868,6 +8869,15 @@ impl EngramState {
         force_fold: bool,
         store: &engram_store::EngramStore,
     ) -> Result<session::WriterOutcome, (String, String)> {
+        // Session uploads wait for an unfinished backup wipe, as publication
+        // does: a resumed wipe may still clear this device's session state,
+        // and the cloud refuses session writes until the wipe finishes.
+        if store.backup_wipe_unfinished().map_err(store_error)? {
+            return Err((
+                BACKUP_WIPE_PENDING_CODE.into(),
+                BACKUP_WIPE_PENDING_SESSION_DETAIL.into(),
+            ));
+        }
         {
             let _guard = FOLD_RECOVERY_LANE
                 .lock()
@@ -15513,6 +15523,13 @@ fn classify_publish_recovery(
                 refusal.status, refusal.detail
             ),
         },
+        cloud::PublishRefusalKind::BackupWipePending => PublishRecoveryAction::Terminal {
+            code: "backup_wipe_pending".into(),
+            detail: format!(
+                "the cloud refuses backups until a backup wipe finishes; the staged generation publishes after engram.backup_wipe completes (HTTP {}): {}",
+                refusal.status, refusal.detail
+            ),
+        },
         cloud::PublishRefusalKind::StorageCeiling => PublishRecoveryAction::Terminal {
             code: engram_core::cloud::rows::STORAGE_CEILING_EXCEEDED.into(),
             detail: format!(
@@ -18381,6 +18398,16 @@ impl EngramState {
             .store
             .as_ref()
             .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        // A recorded wipe that has not finished may still clear this device's
+        // local backup state when it resumes, which would orphan a generation
+        // published now. The capture stays staged and publishes after the
+        // wipe completes.
+        if store.backup_wipe_unfinished().map_err(store_error)? {
+            return Err((
+                BACKUP_WIPE_PENDING_CODE.into(),
+                "a backup wipe is recorded but not finished; this generation stays staged and publishes after engram.backup_wipe completes".into(),
+            ));
+        }
         let kf = self
             .keystore
             .as_ref()
@@ -22357,9 +22384,18 @@ fn session_upload_error(error: session::writer::UploadError, fallback: &str) -> 
             engram_core::cloud::rows::STORAGE_CEILING_EXCEEDED.into(),
             engram_core::cloud::rows::STORAGE_CEILING_MESSAGE.into(),
         ),
+        session::writer::UploadError::BackupWipePending => (
+            BACKUP_WIPE_PENDING_CODE.into(),
+            BACKUP_WIPE_PENDING_SESSION_DETAIL.into(),
+        ),
         other => (fallback.into(), format!("{other:?}")),
     }
 }
+
+/// The code a session writer pass or publish returns while it waits for a
+/// backup wipe to finish.
+const BACKUP_WIPE_PENDING_CODE: &str = "backup_wipe_pending";
+const BACKUP_WIPE_PENDING_SESSION_DETAIL: &str = "a backup wipe is not finished; session records stay in the local log and upload after engram.backup_wipe completes";
 
 fn session_writer_stop_code(message: &str) -> &'static str {
     if message.starts_with("writer_defect:") {
@@ -39690,6 +39726,46 @@ mod tests {
             door_admit(&state, id, 4, b"cc").unwrap()["durableOffset"],
             6
         );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// An unfinished backup wipe journal holds the session writer back before
+    /// any upload: the records stay in the local log and the cloud token does
+    /// not move.
+    #[test]
+    fn session_writer_waits_for_unfinished_backup_wipe_real_worker() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = *b"wipe-wait-writer";
+        let Some((_worker, path, state, target, _params)) = session_fix_worker(id) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        door_admit(&state, id, 0, b"aa").unwrap();
+        state.drive_session_writer(&target, &ks, id, true).unwrap();
+        let (_, before) = read_current_session_token(&target, &ks, id)
+            .unwrap()
+            .unwrap();
+        store
+            .prepare_backup_wipe(ks.account_id, b"recorded act", false)
+            .unwrap();
+        door_admit(&state, id, 2, b"bb").unwrap();
+        let refused = match state.drive_session_writer(&target, &ks, id, true) {
+            Err(refused) => refused,
+            Ok(_) => panic!("the session writer uploaded during an unfinished backup wipe"),
+        };
+        assert_eq!(refused.0, BACKUP_WIPE_PENDING_CODE, "{refused:?}");
+        let (_, after) = read_current_session_token(&target, &ks, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.body.token_seq, before.body.token_seq);
+        assert_eq!(after.body.last_seq, before.body.last_seq);
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }

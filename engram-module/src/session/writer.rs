@@ -134,7 +134,9 @@ impl WalSource for StoreWalSource<'_> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadError {
-    BatchFloor { retry_after_do_ms: u64 },
+    BatchFloor {
+        retry_after_do_ms: u64,
+    },
     DeviceLeaseNotActive,
     DeviceLeaseOtherInstance,
     ContainerNotBound,
@@ -149,6 +151,10 @@ pub enum UploadError {
     ClaimBatchConflict,
     CloudPlaneVersionMismatch,
     StorageCeiling,
+    /// The account refuses session writes until a backup wipe finishes
+    /// (`backup_wipe_required` or `backup_wipe_in_progress`). A waiting
+    /// state: the WAL keeps the records and uploads resume after the wipe.
+    BackupWipePending,
     Rejected(String),
 }
 
@@ -184,6 +190,9 @@ impl UploadError {
             // `quota_exceeded` still sends the old one.
             (409, Some(code)) if engram_core::cloud::rows::is_storage_ceiling_code(code) => {
                 Self::StorageCeiling
+            }
+            (409, Some("backup_wipe_required" | "backup_wipe_in_progress")) => {
+                Self::BackupWipePending
             }
             _ => Self::Rejected(body.to_owned()),
         }
@@ -1618,6 +1627,16 @@ mod tests {
                 409,
                 serde_json::json!({"code": "quota_exceeded"}),
                 UploadError::StorageCeiling,
+            ),
+            (
+                409,
+                serde_json::json!({"code": "backup_wipe_required"}),
+                UploadError::BackupWipePending,
+            ),
+            (
+                409,
+                serde_json::json!({"code": "backup_wipe_in_progress"}),
+                UploadError::BackupWipePending,
             ),
         ] {
             assert_eq!(

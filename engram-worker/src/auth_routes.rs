@@ -2,7 +2,7 @@ use super::*;
 use crate::typed_error;
 use engram_core::cloud::gateway::{mint_device_auth, verify_device_auth_fences};
 use engram_core::signed_req::{req_from_bytes, Operation};
-use rows_sql::{AccountRows, Effect, RowsError};
+use rows_sql::{AccountRows, RowsError};
 use worker::{Method, Request, Response, Result};
 
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
@@ -38,16 +38,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Err(error) => return Some(crate::internal_error("auth", &error)),
     };
     Some(
-        match apply_effects(
-            rows,
-            account_do,
-            vec![Effect::RecordNonce {
-                nonce,
-                seen_at: now,
-            }],
-        )
-        .await
-        {
+        match record_nonce_during_wipe(rows, account_do, nonce, now).await {
             Ok(()) => Response::from_json(&serde_json::json!({"token": token})),
             Err(error) => crate::internal_error("auth", &error),
         },

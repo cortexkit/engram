@@ -746,3 +746,37 @@ fn draining_backup_wipe_names_when_backups_resume() {
         "transient"
     );
 }
+
+/// A publish that waits for an unfinished backup wipe, locally recorded or
+/// reported by the cloud, is a waiting state with its own sentence and no
+/// capture strike, not an unclassified publish refusal.
+#[test]
+fn pending_backup_wipe_is_a_waiting_state() {
+    let mut backup = backed_up(3600);
+    backup.last_publish_failure = Some(PublishFailure {
+        generation_seq: 45,
+        code: engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE.into(),
+        at: NOW,
+        used_bytes: None,
+        quota_bytes: None,
+        ready_at_ms: None,
+    });
+    assert_eq!(
+        summary(&backup),
+        "Cloud backup paused: waiting for a backup wipe to finish; run engram.backup_wipe to complete it."
+    );
+    for code in ["backup_wipe_required", "backup_wipe_in_progress"] {
+        let refusal =
+            crate::cloud::classify_publish_refusal(409, format!(r#"{{"code":"{code}"}}"#));
+        assert_eq!(
+            refusal.kind,
+            crate::cloud::PublishRefusalKind::BackupWipePending,
+            "{code}"
+        );
+        assert_eq!(refusal.code, "backup_wipe_pending", "{code}");
+    }
+    assert_eq!(
+        capture_outcome_class(engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE),
+        "transient"
+    );
+}

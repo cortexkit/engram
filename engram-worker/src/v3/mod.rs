@@ -58,7 +58,8 @@ pub(crate) fn lifecycle_route(act: &engram_core::control::LifecycleAct) -> Optio
         | LifecycleAct::Reseed { .. }
         | LifecycleAct::ReseedConfirm { .. }
         | LifecycleAct::ReseedOverride { .. }
-        | LifecycleAct::QuotaLower { .. } => None,
+        | LifecycleAct::QuotaLower { .. }
+        | LifecycleAct::QuotaRaise { .. } => None,
     }
 }
 

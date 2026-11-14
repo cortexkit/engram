@@ -102,8 +102,13 @@ Worker.
   The production edge drops request bodies of 6 MiB and more, so no object
   class may grow toward the 16 MiB read caps.
 - **Capability is the route** (`account_route_credential_denial`). Worker
-  tokens are refused on `/lifecycle` and `/recovery`, which take the account
-  JWT (human, CortexKit identity). Account JWTs are refused on publish, roster,
+  tokens are refused on `/recovery`, which takes the account JWT (human,
+  CortexKit identity). On `/lifecycle` a worker token is admitted only for
+  `signed_act` (`lifecycle_operation_credential_denial`), and the account
+  object requires the record's signer to be the token's own device;
+  `genesis_create` and the unsigned `quota_set` stay account-JWT only, so an
+  enrolled machine never needs a login for its own signed acts. Account JWTs
+  are refused on publish, roster,
   restore, session, generations, purge, identity-log, record, cut, stream and
   stream-heads, which need a device worker
   token. `/chain` admits both, because a machine recovering after losing every
@@ -132,7 +137,8 @@ Worker.
   retirement backfill and session force-take or park repair first ask the
   daemon for operator confirmation (`operator_confirm.rs`; the summaries are
   in `approval.rs`). On macOS that is Touch ID; daemons on other systems have
-  no confirmation provider yet and refuse.
+  no confirmation provider yet and refuse. One operation asks once: resuming a
+  recorded backup wipe or purge does not ask again.
 
 ## Capture
 
@@ -473,17 +479,22 @@ route and no implemented server reconstruction from R2 mirrors. See
   carrying a device-signed genesis record. With
   `ENGRAM_ENFORCE_ATTESTATION=1` (production) an engram-enable attestation is
   required and bound to the account, genesis record hash and wrapper locator.
-- **Signed acts.** Only `genesis_create` and a quota raise run on the account
-  JWT alone. Purge, backup wipe, retention, entry-floor release, the
-  reseed family and lowering the quota arrive as `signed_act`: a control-chain
-  record (`RecordBody::Lifecycle`) signed by a roster device (the recovery
-  authority for reseed override), verified, applied and appended in one
-  transaction (`DESTRUCTIVE_AUTH.md`).
+- **Signed acts.** Only `genesis_create` and the unsigned `quota_set` raise run
+  on the account JWT alone. Purge, backup wipe, retention, entry-floor release,
+  the reseed family and both quota directions (`QuotaLower`, `QuotaRaise`)
+  arrive as `signed_act`: a control-chain record (`RecordBody::Lifecycle`)
+  signed by a roster device (the recovery authority for reseed override),
+  verified, applied and appended in one transaction (`DESTRUCTIVE_AUTH.md`).
+  The module sends them under the signing device's own worker token, so an
+  enrolled machine needs no login; each operation asks the person once.
 - **Backup wipe.** `engram.backup_wipe` runs the signed `BackupWipe` act and
   resumable server wipe, then migrates the daemon's backup/session state.
   Pre-v3 accounts refuse publish, claim and session operations with
   `backup_wipe_required` until ready. The wipe preserves identity, roster,
   wrappers, agent sync, device streams and usage; it is not full-account purge.
+  While it runs, the account still serves token mint, sealed sync, `/chain`
+  and `GET /roster`, so a wipe that outlives a token finishes on resume. While
+  the daemon's wipe journal is unfinished, captures stage but nothing uploads.
 - **Purge.** `DELETE /a/:id/purge` (worker token) runs only after a signed
   purge act set `purging`, and deletes R2 objects in resumable 1,000-key
   slices. The persisted `purge_followup` checkpoint fences genesis and

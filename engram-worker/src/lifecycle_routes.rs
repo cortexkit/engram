@@ -1,4 +1,4 @@
-//! Account lifecycle: `POST /a/:id/lifecycle`, account JWT only.
+//! Account lifecycle: `POST /a/:id/lifecycle`.
 //!
 //! Two operations run on the account JWT alone: `genesis_create` (which
 //! already carries a device-signed genesis record) and `quota_set` when it
@@ -8,6 +8,15 @@
 //! record whose body is `RecordBody::Lifecycle`, signed by a roster device or,
 //! for `ReseedOverride`, by the recovery authority. A stolen login alone can
 //! therefore no longer destroy an account.
+//!
+//! `signed_act` is also admitted under a device worker token, so an enrolled
+//! machine never needs a human login for these acts: the device signature is
+//! the authority, and the account JWT added nothing a stolen login could not
+//! supply. Under a worker token the record must be signed by the token's own
+//! device, so one device's token cannot carry another key's record.
+//! `genesis_create` and `quota_set` stay account-JWT only: enabling backup is
+//! the human bootstrap, before any device token exists. An enrolled device
+//! raises the quota with the signed `QuotaRaise` act instead.
 //!
 //! A signed act is verified, applied and appended in ONE storage transaction:
 //! the record's parent must be the current head and its seq the next one, the
@@ -59,6 +68,9 @@ const RECORD_REQUIRED_OPERATIONS: &[&str] = &[
 pub(crate) const RECORD_REQUIRED: &str = "lifecycle_record_required";
 /// The refusal code for a record whose signer may not sign that act.
 pub(crate) const SIGNER_UNAUTHORIZED: &str = "lifecycle_signer_unauthorized";
+/// The refusal code for a record sent under a worker token whose device is
+/// not the record's signer.
+pub(crate) const SIGNER_NOT_TOKEN_DEVICE: &str = "lifecycle_signer_not_token_device";
 
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     req: &mut Request,
@@ -68,15 +80,20 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if req.method() != Method::Post || !req.path().ends_with("/lifecycle") {
         return None;
     }
-    if req
+    // The edge sets this header only from a verified worker token, so its
+    // presence means the caller is that device, not an account login.
+    let token_device = match req
         .headers()
         .get(crate::DEVICE_PSEUDONYM_HEADER)
         .ok()
         .flatten()
-        .is_some()
     {
-        return Some(typed_error(403, "account_jwt_required"));
-    }
+        None => None,
+        Some(value) => match hex_to_array::<16>(&value) {
+            Some(device) => Some(device),
+            None => return Some(typed_error(400, "bad_device_pseudonym")),
+        },
+    };
     let attestation = if req
         .headers()
         .get(crate::auth::ATTESTATION_HEADER)
@@ -106,6 +123,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_lifecycle_request")),
     };
+    if token_device.is_some() && !matches!(&request, LifecycleRequest::SignedAct { .. }) {
+        return Some(typed_error(403, "account_jwt_required"));
+    }
     match rows.account_exists() {
         Ok(false) if !matches!(&request, LifecycleRequest::GenesisCreate { .. }) => {
             return Some(typed_error(404, "account_not_found"));
@@ -118,6 +138,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         return Some(typed_error(400, "bad_account_id"));
     };
     if let LifecycleRequest::SignedAct { record } = request {
+        if let Some(device) = token_device {
+            if let Err(error) = signer_is_token_device(rows, &record, device, true) {
+                return Some(refusal(error));
+            }
+        }
         let backup_wipe = engram_core::control::record_from_bytes(&record).is_some_and(|record| {
             matches!(record.body, RecordBody::Lifecycle(LifecycleAct::BackupWipe))
         });
@@ -138,6 +163,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         let cache = std::rc::Rc::clone(&account_do.verified_fold);
         let applied = account_do
             .in_row_transaction(rows, move |write_rows| {
+                // Re-check inside the transaction: the key binding only changes
+                // with a control append, which this transaction would also see.
+                if let Some(device) = token_device {
+                    signer_is_token_device(write_rows, &record, device, false)?;
+                }
                 let (effects, new_head) =
                     signed_act_effects_cached(&*write_rows, &record, Some(&cache))?;
                 write_rows.apply(&effects)?;
@@ -218,7 +248,10 @@ async fn apply_genesis<B: rows_sql::SqlBackend + 'static>(
 fn refusal(error: RowsError) -> Result<Response> {
     match error {
         RowsError::Conflict(code) => {
-            let status = if code == RECORD_REQUIRED || code == SIGNER_UNAUTHORIZED {
+            let status = if code == RECORD_REQUIRED
+                || code == SIGNER_UNAUTHORIZED
+                || code == SIGNER_NOT_TOKEN_DEVICE
+            {
                 403
             } else {
                 409
@@ -228,6 +261,32 @@ fn refusal(error: RowsError) -> Result<Response> {
         RowsError::InvalidInput(code) => typed_error(400, &code),
         RowsError::NotFound(code) => typed_error(404, &code),
         error => crate::internal_error("lifecycle", &error),
+    }
+}
+
+/// Under a worker token, the record's signer key must be the key the chain
+/// binds to the token's device. `backfill` lets the first check rebuild key
+/// bindings for an account created before they were stored; the check inside
+/// the write transaction only reads. A malformed record passes here and is
+/// refused by the verifier with its own code.
+fn signer_is_token_device<B: rows_sql::SqlBackend>(
+    rows: &rows_sql::SqlRows<B>,
+    wire: &[u8],
+    device: [u8; 16],
+    backfill: bool,
+) -> std::result::Result<(), RowsError> {
+    let Some(record) = engram_core::control::record_from_bytes(wire) else {
+        return Ok(());
+    };
+    let bound = if backfill {
+        rows.resolve_bound_device(&record.signer_pubkey)?
+    } else {
+        rows.bound_device(&record.signer_pubkey)?
+    };
+    if bound == Some(device) {
+        Ok(())
+    } else {
+        Err(RowsError::Conflict(SIGNER_NOT_TOKEN_DEVICE.into()))
     }
 }
 
@@ -407,7 +466,9 @@ fn act_effects(
     let refuse = |code: &str| Err(RowsError::Conflict(code.into()));
     let integers: Vec<u64> = match act {
         LifecycleAct::BackupWipe => Vec::new(),
-        LifecycleAct::QuotaLower { quota_bytes } => vec![*quota_bytes],
+        LifecycleAct::QuotaLower { quota_bytes } | LifecycleAct::QuotaRaise { quota_bytes } => {
+            vec![*quota_bytes]
+        }
         LifecycleAct::RetentionPolicySet {
             keep_generations, ..
         } => vec![*keep_generations],
@@ -494,6 +555,15 @@ fn act_effects(
             }
             if *quota_bytes < registers.used_bytes {
                 return refuse("quota_below_used_bytes");
+            }
+            registers.quota_bytes = *quota_bytes;
+            Ok(vec![Effect::UpdateRegisters(registers)])
+        }
+        LifecycleAct::QuotaRaise { quota_bytes } => {
+            // The same rule as the account-JWT `quota_set`: equal is a no-op
+            // raise, and lowering needs `QuotaLower`.
+            if *quota_bytes < registers.quota_bytes {
+                return refuse("quota_raise_must_not_lower");
             }
             registers.quota_bytes = *quota_bytes;
             Ok(vec![Effect::UpdateRegisters(registers)])
@@ -876,6 +946,33 @@ mod tests {
         );
         fixture.land(&lower).unwrap();
         assert_eq!(fixture.rows.registers().unwrap().quota_bytes, 80);
+    }
+
+    /// A device raises the quota with a signed `QuotaRaise`, so it needs no
+    /// account login; the act can keep the quota but never lower it.
+    #[test]
+    fn signed_quota_raise_raises_or_keeps_but_never_lowers() {
+        let mut fixture = Fixture::new(false);
+        let raise = fixture.sign(
+            &fixture.device,
+            LifecycleAct::QuotaRaise { quota_bytes: 300 },
+        );
+        fixture.land(&raise).unwrap();
+        assert_eq!(fixture.rows.registers().unwrap().quota_bytes, 300);
+        let keep = fixture.sign(
+            &fixture.device,
+            LifecycleAct::QuotaRaise { quota_bytes: 300 },
+        );
+        fixture.land(&keep).unwrap();
+        let lower = fixture.sign(
+            &fixture.device,
+            LifecycleAct::QuotaRaise { quota_bytes: 299 },
+        );
+        assert_eq!(
+            fixture.land(&lower),
+            Err("quota_raise_must_not_lower".into())
+        );
+        assert_eq!(fixture.rows.registers().unwrap().quota_bytes, 300);
     }
 
     #[test]

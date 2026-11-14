@@ -3,7 +3,7 @@ use crate::{decode_hex, typed_error};
 use engram_core::cloud::sync::{
     device_pseudonym, issue_challenge, verify_and_seal, SyncRequest, SyncStateView,
 };
-use rows_sql::{AccountRows, Effect};
+use rows_sql::AccountRows;
 use std::collections::BTreeSet;
 
 const DEVICE_KEY_HEADER: &str = "x-engram-device-key";
@@ -166,15 +166,8 @@ async fn sync<B: rows_sql::SqlBackend + 'static>(
     if !take_budget(&account_do.sync_window, Date::now().as_millis(), false) {
         return typed_error(429, "sync_rate_limited");
     }
-    if let Err(error) = apply_effects(
-        rows,
-        account_do,
-        vec![Effect::RecordNonce {
-            nonce,
-            seen_at: Date::now().as_millis(),
-        }],
-    )
-    .await
+    if let Err(error) =
+        record_nonce_during_wipe(rows, account_do, nonce, Date::now().as_millis()).await
     {
         return crate::internal_error("sync", &error);
     }

@@ -118,6 +118,22 @@ async fn apply_effects<B: rows_sql::SqlBackend + 'static>(
     apply_effects_and_bindings(rows, account_do, effects, None).await
 }
 
+/// Record the nonce a token mint or sealed sync consumed, admitted while a
+/// backup wipe runs. A device must be able to mint and learn its head during a
+/// wipe that outlives its token, and `v2_nonces` is a row the wipe keeps.
+async fn record_nonce_during_wipe<B: rows_sql::SqlBackend + 'static>(
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+    nonce: [u8; 24],
+    seen_at: u64,
+) -> std::result::Result<(), rows_sql::RowsError> {
+    account_do
+        .in_wipe_admitted_transaction(rows, move |write_rows| {
+            write_rows.apply(&[rows_sql::Effect::RecordNonce { nonce, seen_at }])
+        })
+        .await
+}
+
 /// Apply a control-chain append's effects and replace the roster key
 /// bindings with the chain's new projection, in one storage transaction, so
 /// the Worker never holds a roster whose keys disagree with its chain.

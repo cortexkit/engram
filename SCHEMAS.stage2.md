@@ -45,18 +45,32 @@ and `session.park_repair`. Read-only status, capture, verify, ordinary backups
 and coordinated session writes/handoff do not require presence.
 
 `engram.backup_wipe` accepts optional boolean `fresh` (default `false`), plus
-the account credentials `workerUrl` and `accountJwt`. The first call durably
+`workerUrl` and an optional `accountJwt`. The first call durably
 records its signed wipe act before sending it. Without a local journal, a
 default call may start only the first clean start of an unready account. A
 ready account refuses with `backup_wipe_fresh_required`; a running wipe is
 joined without signing another act. The join intent is durable while the
-cloud fences chain reads, and is bound to the verified act after completion.
+cloud wipe runs, and is bound to the verified act after completion.
 Calls without `fresh` resume
 that same act, including local clearing and control-chain synchronization;
 after completion they return its recorded result without another cloud wipe.
+One call waits up to ten minutes for the cloud wipe; a longer wipe finishes on
+a later call. When the resume finds this device already has a publication
+head on the wiped account, it records the wipe complete without clearing local
+backup state, which now describes that publication.
 `fresh:true` explicitly requests another destructive wipe and still requires
 operator confirmation. It refuses while any phase of the recorded wipe is
-incomplete. A ready cloud account alone never requests a fresh wipe.
+incomplete. A ready cloud account alone never requests a fresh wipe. While a
+recorded wipe is incomplete, captures still stage, but publication and session
+uploads wait (`publish_backup_wipe_pending`, not a capture failure).
+
+An enrolled device needs no account JWT for `engram.backup_wipe`,
+`engram.purge`, `engram.retention_set` or `engram.quota_set` (raising or
+lowering): each sends a record signed by this device, under this device's
+own worker token, and reads `/chain` with that token. A configured
+`accountJwt` or `jwtPath` is used only when no worker token can be minted.
+Enrollment (`engram.enroll`) and total-loss recovery (`engram.recover`) still
+need the account JWT.
 
 | Refusal code | Meaning |
 | --- | --- |
@@ -67,8 +81,12 @@ incomplete. A ready cloud account alone never requests a fresh wipe.
 These errors include `detail.daemonCode` with the daemon's refusal code (or
 a local diagnostic such as `unsupported_control_frame` for an older daemon).
 Every failure refuses the operation. Approval authorizes only that one
-in-flight request: retries, resumed purges, recovery-code redisplays and
-idempotent sets ask again. No approval is cached. Long or unsafe summaries
+in-flight operation: recovery-code redisplays and idempotent sets ask again,
+and no approval is cached. One operation asks once: a call without `fresh`
+that resumes this device's recorded, unfinished `engram.backup_wipe`, and an
+`engram.purge` call that resumes this device's recorded purge, ask nothing,
+because the person already approved that exact recorded act and the resume
+sends no new one. A fresh operation asks again. Long or unsafe summaries
 are refused with `invalid_request`, never truncated. Caller-provided values
 are quoted and control, invisible and non-ASCII characters are escaped.
 

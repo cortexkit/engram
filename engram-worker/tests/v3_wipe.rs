@@ -1397,3 +1397,185 @@ fn g1a_first_clean_start_without_receipts_is_ready_at_once() {
     let state = expect(&a.client.state(a.id).unwrap(), 200);
     assert!(state["backup_wipe_draining"].is_null());
 }
+
+/// Sign `act` at the account's current head and send it under `credential`.
+fn signed_act(a: &mut Account, act: LifecycleAct, credential: V2Credential) -> HttpResponse {
+    let record = control::sign_record(a.head, a.seq, &a.key, RecordBody::Lifecycle(act));
+    let response = a
+        .client
+        .post_v2(
+            a.id,
+            "lifecycle",
+            &json!({"operation":"signed_act","record":control::record_to_bytes(&record)}),
+            credential,
+        )
+        .unwrap();
+    if response.status == 200 {
+        a.head = control::record_hash(&record);
+        a.seq += 1;
+    }
+    response
+}
+
+/// An enrolled device needs no account login for a signed act: its own worker
+/// token carries the record. The token admits only records its own device
+/// signed, and the human bootstrap (genesis, the unsigned quota raise,
+/// recovery) stays on the account JWT.
+#[test]
+fn worker_token_carries_its_own_devices_signed_acts_and_nothing_else() {
+    let h = harness();
+    let mut a = Account::new(&h);
+    let raised = signed_act(
+        &mut a,
+        LifecycleAct::QuotaRaise {
+            quota_bytes: 2_000_000,
+        },
+        V2Credential::WorkerToken,
+    );
+    expect(&raised, 200);
+    assert_eq!(a.reg()["quota_bytes"], 2_000_000);
+    assert_eq!(
+        expect(
+            &signed_act(
+                &mut a,
+                LifecycleAct::QuotaRaise { quota_bytes: 1 },
+                V2Credential::WorkerToken
+            ),
+            409
+        )["code"],
+        "quota_raise_must_not_lower"
+    );
+    // A record signed by any other key is refused under this device's token,
+    // before the chain verifier runs.
+    let outsider = SigningKey::from_bytes(&[77; 32]);
+    let foreign = control::sign_record(
+        a.head,
+        a.seq,
+        &outsider,
+        RecordBody::Lifecycle(LifecycleAct::PurgeRequest),
+    );
+    let refused = a
+        .client
+        .post_v2(
+            a.id,
+            "lifecycle",
+            &json!({"operation":"signed_act","record":control::record_to_bytes(&foreign)}),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(
+        expect(&refused, 403)["code"],
+        "lifecycle_signer_not_token_device"
+    );
+    assert_eq!(a.reg()["purging"], 0);
+    for body in [
+        json!({"operation":"quota_set","quota_bytes":3_000_000}),
+        json!({"operation":"genesis_create","account_generation":1,"quota_bytes":1,"control_head":a.head,"control_record":[],"device":a.device}),
+    ] {
+        let response = a
+            .client
+            .post_v2(a.id, "lifecycle", &body, V2Credential::WorkerToken)
+            .unwrap();
+        assert_eq!(
+            expect(&response, 403)["code"],
+            "worker_token_forbidden",
+            "{body}"
+        );
+    }
+    let recovery = a
+        .client
+        .post_v2(a.id, "recovery", &json!({}), V2Credential::WorkerToken)
+        .unwrap();
+    assert_eq!(expect(&recovery, 403)["code"], "worker_token_forbidden");
+    // The destructive acts run under the token too.
+    expect(
+        &signed_act(&mut a, LifecycleAct::BackupWipe, V2Credential::WorkerToken),
+        200,
+    );
+    assert_eq!(a.reg()["backup_wiping"], 1);
+    a.finish();
+}
+
+/// While a backup wipe runs, a device can still mint a token at the head its
+/// own wipe act moved, open a sealed sync, and read the chain and roster it
+/// needs to verify that head. Those routes touch only rows the wipe keeps;
+/// every other read and write stays fenced.
+#[test]
+fn running_wipe_admits_mint_sync_chain_and_roster_only() {
+    let h = harness();
+    let mut a = Account::new(&h);
+    a.start();
+    assert_eq!(a.reg()["backup_wiping"], 1);
+    a.client
+        .mint_worker_token(a.id, &a.key, a.head, 1)
+        .expect("a device mints during a running wipe");
+    let device_public = a.key.verifying_key().to_bytes();
+    let challenge = a
+        .client
+        .get_v2_with_header(
+            a.id,
+            "sync-challenge",
+            V2Credential::None,
+            "x-engram-device-key",
+            &runtime::hex(&device_public),
+        )
+        .unwrap();
+    assert_eq!(challenge.status, 200, "{}", challenge.text());
+    let challenge: engram_core::cloud::sync::SyncChallenge =
+        serde_json::from_slice(&challenge.body).unwrap();
+    let secret = x25519_dalek::StaticSecret::from([0xA6; 32]);
+    let request = engram_core::cloud::sync::sign_request(
+        &a.key,
+        challenge,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64,
+        x25519_dalek::PublicKey::from(&secret).to_bytes(),
+    );
+    let sealed = a
+        .client
+        .post_v2(
+            a.id,
+            "sync",
+            &serde_json::to_value(request).unwrap(),
+            V2Credential::None,
+        )
+        .unwrap();
+    assert_eq!(sealed.status, 200, "{}", sealed.text());
+    let sealed: engram_core::cloud::sync::SealedSyncResponse =
+        serde_json::from_slice(&sealed.body).unwrap();
+    let synced =
+        engram_core::cloud::sync::open_sync_response(&a.id, secret.to_bytes(), &sealed).unwrap();
+    assert_eq!(synced.current_head, a.head);
+    let chain = a
+        .client
+        .get_v2(a.id, "chain?from=0", V2Credential::WorkerToken)
+        .unwrap();
+    assert_eq!(chain.status, 200, "{}", chain.text());
+    assert!(!chain.body.is_empty());
+    let roster = expect(
+        &a.client
+            .get_v2(a.id, "roster", V2Credential::WorkerToken)
+            .unwrap(),
+        200,
+    );
+    assert_eq!(roster["head"], runtime::hex(&a.head));
+    // One fenced read and two fenced writes still refuse.
+    assert_eq!(
+        expect(&a.client.state(a.id).unwrap(), 409)["code"],
+        "backup_wipe_in_progress"
+    );
+    for (route, body) in [("roster", json!({})), ("publish", json!({}))] {
+        let response = a
+            .client
+            .post_v2(a.id, route, &body, V2Credential::WorkerToken)
+            .unwrap();
+        assert_eq!(
+            expect(&response, 409)["code"],
+            "backup_wipe_in_progress",
+            "{route}"
+        );
+    }
+    a.finish();
+}

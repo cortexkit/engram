@@ -15,7 +15,10 @@ pub enum ReferenceKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Credential {
     Device,
-    Account,
+    /// A device-signed lifecycle record: the signature is the authority, so
+    /// the account JWT and the signing device's own worker token are both
+    /// admitted (the account object checks the token's device is the signer).
+    SignedRecord,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -186,7 +189,7 @@ impl Route {
     pub const fn credential(self) -> Credential {
         match self {
             Self::ReleaseEntryFloors | Self::RetentionPolicySet | Self::BackupWipe => {
-                Credential::Account
+                Credential::SignedRecord
             }
             Self::ObjectPut
             | Self::Reserve

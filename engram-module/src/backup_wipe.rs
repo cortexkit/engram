@@ -99,9 +99,9 @@ pub(crate) fn handle(
         "backup wipe requires the cloud control plane".into(),
     ))?;
     // `/state` needs the device's mint credentials, which this also records.
-    // A failed mint leaves the account JWT to authenticate the reads.
+    // A failed mint leaves only a configured account JWT, if any, for the reads.
     if let Err(error) = ensure_worker_token_resyncing(&target, &ks, Some(kf)) {
-        eprintln!("engram backup wipe: worker token mint failed [{error:?}]; reads fall back to the account JWT");
+        eprintln!("engram backup wipe: worker token mint failed [{error:?}]; reads fall back to a configured account JWT, if any");
     }
 
     let (mut journal, resumed) = if let Some(saved) = saved.filter(|_| !fresh) {
@@ -109,8 +109,8 @@ pub(crate) fn handle(
     } else {
         let (wire, phase, resumed) = match cloud_wipe(&target, ks.account_id)? {
             CloudWipe::Running | CloudWipe::Draining { .. } if fresh => return Err(("backup_wipe_incomplete".into(), "join the running wipe without fresh before requesting another wipe".into())),
-            // The account fences chain reads while running. Save the join
-            // intent now, then learn the signed identity when that fence lifts.
+            // Save the join intent now, and bind the signed act from the
+            // chain once the cloud reports the wipe finished.
             CloudWipe::Running | CloudWipe::Draining { .. } => (Vec::new(), "joining", true),
             CloudWipe::Answering { ready: true } if !fresh => return Err(("backup_wipe_fresh_required".into(), "the account already completed a wipe; use fresh=true to explicitly request another destructive wipe".into())),
             CloudWipe::Answering { .. } => {
@@ -140,8 +140,9 @@ pub(crate) fn handle(
         && !act_landed(&target, &journal)?
     {
         if let Err(error) = target.post_signed_lifecycle_act(&ks.account_id, &journal.record_wire) {
-            // A running wipe fences chain reads. Once it answers again,
-            // require this exact act on the chain, not readiness alone.
+            // A lost reply can hide an act that landed and started the wipe.
+            // A running wipe is that act's effect; otherwise require this
+            // exact act on the chain, not readiness alone.
             if !matches!(cloud_wipe(&target, ks.account_id)?, CloudWipe::Running)
                 && !act_landed(&target, &journal)?
             {
@@ -213,9 +214,23 @@ pub(crate) fn handle(
     // The cloud no longer holds anything this device's backup or session state
     // refers to, so that state goes too.
     if journal.phase == "cloud_complete" {
-        store
-            .advance_backup_wipe(&journal, None)
-            .map_err(store_error)?;
+        // Unless this device already has a head on the wiped account. The wipe
+        // removed every head, so a head now can only come from a publish after
+        // the wipe, and clearing local state would erase that backup's records
+        // and staging. Daemons that let the scheduler publish while a wipe
+        // journal was unfinished left accounts in exactly this state.
+        if let Some(rank) = own_head_rank(&target, ks.account_id)? {
+            eprintln!(
+                "engram backup wipe: kept local backup state: this device already published generation {rank} to the wiped account, and clearing it would erase that backup"
+            );
+            store
+                .keep_local_after_backup_wipe(&journal)
+                .map_err(store_error)?;
+        } else {
+            store
+                .advance_backup_wipe(&journal, None)
+                .map_err(store_error)?;
+        }
         journal.phase = "local_cleared".into();
     }
     let staging_removed = state.reclaim_unindexed_staging().len();
@@ -236,12 +251,25 @@ pub(crate) fn handle(
     Ok(result)
 }
 
+/// The rank of this device's publication head on the account, or `None` when
+/// `/state` names no head for it (`calling_device_head` is null).
+fn own_head_rank(
+    target: &cloud::CloudTarget,
+    account_id: [u8; 16],
+) -> Result<Option<serde_json::Value>, (String, String)> {
+    let state = target.get_state(&account_id).map_err(cloud_route_error)?;
+    Ok(match &state["calling_device_head"] {
+        serde_json::Value::Null => None,
+        head => Some(head["rank"].clone()),
+    })
+}
+
 fn joined_act(
     target: &cloud::CloudTarget,
     account_id: [u8; 16],
 ) -> Result<Vec<u8>, (String, String)> {
     let records = target
-        .get_chain_with_account_jwt(&account_id, 0)
+        .get_chain_device_or_account(&account_id, 0)
         .map_err(cloud_route_error)?;
     let decoded = records
         .iter()
@@ -290,7 +318,7 @@ fn act_landed(
         "the saved wipe act is malformed".into(),
     ))?;
     let chain = target
-        .get_chain_with_account_jwt(&journal.account_id, record.seq)
+        .get_chain_device_or_account(&journal.account_id, record.seq)
         .map_err(cloud_route_error)?;
     match chain.first() {
         Some(wire) if wire == &journal.record_wire => Ok(true),

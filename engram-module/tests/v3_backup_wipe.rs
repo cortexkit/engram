@@ -146,18 +146,25 @@ fn backup_wipe_crash_after_cloud_completion_resumes_without_erasing_following_ba
         let (_module, mut stream, route) = support::crash_and_restart_engram_route(&daemon, module).await;
         proxy.set_fault(None);
         assert_eq!(proxy.take_requests().iter().filter(|r| r.method == "POST" && r.path.ends_with("/lifecycle")).count(), 1);
-        // Publish after the cloud has completed, but before the caller retries
-        // its lost management reply. Neither side of that retry may wipe it.
-        let published = call(&mut stream, route, "backup.run", backup_params, true).await;
-        assert_eq!(published["result"]["published"], true, "{published}");
-        proxy.take_requests();
+        // A backup taken after the cloud has completed, but before the caller
+        // retries its lost management reply, waits for that retry: the wipe
+        // journal is unfinished, so the capture stages and nothing uploads.
+        // Neither side of the retry may wipe the staged backup.
+        let waiting = call(&mut stream, route, "backup.run", backup_params.clone(), false).await;
+        assert!(waiting.to_string().contains("backup_wipe_pending"), "{waiting}");
+        assert_eq!(proxy.take_requests().iter().filter(|r| r.path.ends_with("/publish") || r.path.starts_with("/o/")).count(), 0, "nothing uploads while the wipe journal is unfinished");
+        let prompts_before_resume = support::prompt_events(&daemon.operator_events).len();
         let resumed = call(&mut stream, route, "engram.backup_wipe", wipe_params.clone(), true).await;
         assert_eq!(proxy.take_requests().iter().filter(|r| r.method == "POST" && r.path.ends_with("/lifecycle")).count(), 0, "a retry must append no second act");
         assert_eq!(resumed["result"]["complete"], true, "{resumed}");
         assert_eq!(resumed["result"]["resumed"], true, "{resumed}");
+        assert_eq!(support::prompt_events(&daemon.operator_events).len(), prompts_before_resume, "resuming the recorded wipe asks the person nothing");
         let again = call(&mut stream, route, "engram.backup_wipe", wipe_params.clone(), true).await;
         assert_eq!(again["result"], resumed["result"], "completed reruns return the recorded result");
         assert_eq!(proxy.take_requests().iter().filter(|r| r.method == "POST" && r.path.ends_with("/lifecycle")).count(), 0, "a retry must append no second act");
+        // The staged backup publishes once the wipe is complete.
+        let published = call(&mut stream, route, "backup.publish", backup_params.clone(), true).await;
+        assert_eq!(published["result"]["published"], true, "{published}");
         tokio::task::block_in_place(|| {
             let rows = worker.account_rows(account, "SELECT COUNT(*) FROM v3_generations").unwrap();
             assert_eq!(rows[0][0].as_deref(), Some("1"), "the following cloud backup must survive");
@@ -363,5 +370,271 @@ fn backup_wipe_then_first_publish_starts_at_rank_one_with_no_source() {
             assert_eq!(state["calling_device_head"]["rank"], 1, "{state}");
             assert_eq!(state["current_rank"], 1, "{state}");
         });
+    });
+}
+
+/// Turn the Worker's manual wipe mode on or off, or run one wipe page, through
+/// the runtime-test control. These are harness controls, not module requests.
+fn wipe_fixture(worker: &WorkerHarness, account: [u8; 16], data: Value) -> Value {
+    tokio::task::block_in_place(|| {
+        let client = worker.client_for_account(account).unwrap();
+        let response = client
+            .post_v2(
+                account,
+                "test-v3?quiet_wipe=1",
+                &json!({"operation":"wipe_fixture","data":data}),
+                engram_worker_harness::V2Credential::AccountJwt,
+            )
+            .unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+        response.json().unwrap_or(Value::Null)
+    })
+}
+
+/// Run the held cloud wipe's pages until the account is ready again.
+fn finish_cloud_wipe(worker: &WorkerHarness, account: [u8; 16]) {
+    for _ in 0..150 {
+        if wipe_fixture(worker, account, json!({"action":"page"}))["complete"] == true {
+            return;
+        }
+    }
+    panic!("cloud wipe did not finish");
+}
+
+/// Wait until the Worker has applied the wipe act and is running its wipe.
+async fn wait_for_cloud_wipe(worker: &WorkerHarness, account: [u8; 16]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let wiping = wipe_fixture(
+            worker,
+            account,
+            json!({"action":"query","sql":"SELECT backup_wiping AS w FROM v2_registers WHERE id=1"}),
+        )[0]["w"]
+            .as_i64();
+        if wiping == Some(1) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the wipe act never started the cloud wipe"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+fn journal_phase(store_path: &std::path::Path) -> Option<String> {
+    rusqlite::Connection::open(store_path)
+        .unwrap()
+        .query_row(
+            "SELECT phase FROM backup_wipe_journal WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .ok()
+}
+
+/// A cloud wipe that outlives the daemon's worker token finishes on a later
+/// resume with no account login anywhere: the targets name only the Worker
+/// URL. The resumed daemon starts with no token and a keystore head from
+/// before its own wipe act, so it must mint, sync and verify the chain while
+/// the cloud wipe runs. The fresh wipe asks the person once; the resume asks
+/// nothing.
+#[test]
+fn wipe_outliving_its_token_finishes_on_resume_without_any_login() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf = support::kdf();
+    let worker = WorkerHarness::start(
+        engram_worker_harness::runtime_or_skip().expect("workerd required"),
+        &[],
+    )
+    .unwrap();
+    let account = [0xba; 16];
+    let jwt = worker
+        .client_for_account(account)
+        .unwrap()
+        .account_jwt()
+        .to_string();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (daemon, module, mut stream, route) = support::open_engram_route_with_storage().await;
+        // Enabling backup is the one step that needs the person's login.
+        let enrolled = call(
+            &mut stream,
+            route,
+            "engram.enroll",
+            json!({"accountJwt":jwt,"quotaBytes":100_000_000}),
+            true,
+        )
+        .await;
+        call(
+            &mut stream,
+            route,
+            "engram.recovery_confirm",
+            json!({"recoveryCode":enrolled["result"]["recoveryCode"]}),
+            true,
+        )
+        .await;
+        let store_path = daemon.temp_dir.join("data/cortexkit/engram/store.db");
+        // Hold the cloud wipe at its first page for as long as the test needs.
+        wipe_fixture(&worker, account, json!({"action":"manual","on":true}));
+        let no_login = json!({"workerUrl":proxy.url()});
+        let mut fresh = no_login.clone();
+        fresh["fresh"] = json!(true);
+        let prompts_before = support::prompt_events(&daemon.operator_events).len();
+        let pending = tokio::spawn(async move {
+            call(&mut stream, route, "engram.backup_wipe", fresh, true).await
+        });
+        wait_for_cloud_wipe(&worker, account).await;
+        pending.abort();
+        assert_eq!(
+            support::prompt_events(&daemon.operator_events).len(),
+            prompts_before + 1,
+            "the fresh wipe asks once"
+        );
+        let (_module, mut stream, route) =
+            support::crash_and_restart_engram_route(&daemon, module).await;
+        assert_eq!(journal_phase(&store_path).as_deref(), Some("prepared"));
+        let lifecycle_posts = proxy
+            .take_requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path.ends_with("/lifecycle"))
+            .count();
+        assert_eq!(
+            lifecycle_posts, 1,
+            "the act was sent under the device token"
+        );
+
+        let prompts_before_resume = support::prompt_events(&daemon.operator_events).len();
+        let resume = no_login.clone();
+        let resumed = tokio::spawn(async move {
+            call(&mut stream, route, "engram.backup_wipe", resume, true).await
+        });
+        // Let the resume reach the running cloud wipe: it has minted, synced
+        // and is polling `/state`, which the running wipe refuses.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let polls = proxy.take_requests();
+            if polls
+                .iter()
+                .any(|r| r.method == "GET" && r.path.contains("/state"))
+                || resumed.is_finished()
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the resume never reached the running wipe"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !resumed.is_finished(),
+            "the resume ended before the cloud wipe finished"
+        );
+        finish_cloud_wipe(&worker, account);
+        let resumed = resumed
+            .await
+            .expect("the resume answers once the cloud wipe finishes");
+        assert_eq!(resumed["result"]["complete"], true, "{resumed}");
+        assert_eq!(resumed["result"]["resumed"], true, "{resumed}");
+        assert_eq!(
+            support::prompt_events(&daemon.operator_events).len(),
+            prompts_before_resume,
+            "resuming the recorded wipe asks the person nothing"
+        );
+        assert_eq!(
+            proxy
+                .take_requests()
+                .iter()
+                .filter(|r| r.method == "POST" && r.path.ends_with("/lifecycle"))
+                .count(),
+            0,
+            "a resume appends no second act"
+        );
+        assert_eq!(journal_phase(&store_path).as_deref(), Some("complete"));
+    });
+}
+
+/// A daemon that published to the wiped account while its wipe journal was
+/// still unfinished must not clear that publication's local records when the
+/// wipe resumes: this device's head on the wiped account can only come from a
+/// publish after the wipe.
+#[test]
+fn resume_keeps_local_state_when_this_device_already_published_to_the_wiped_account() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf = support::kdf();
+    let worker = WorkerHarness::start(
+        engram_worker_harness::runtime_or_skip().expect("workerd required"),
+        &[],
+    )
+    .unwrap();
+    let account = [0xbb; 16];
+    let jwt = worker
+        .client_for_account(account)
+        .unwrap()
+        .account_jwt()
+        .to_string();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (daemon, module, mut stream, route) = support::open_engram_route_with_storage().await;
+        let enrolled = call(&mut stream, route, "engram.enroll", json!({"accountJwt":jwt,"quotaBytes":100_000_000}), true).await;
+        call(&mut stream, route, "engram.recovery_confirm", json!({"recoveryCode":enrolled["result"]["recoveryCode"]}), true).await;
+        let store_path = daemon.temp_dir.join("data/cortexkit/engram/store.db");
+        wipe_fixture(&worker, account, json!({"action":"manual","on":true}));
+        let wipe_params = json!({"workerUrl":proxy.url()});
+        let mut fresh = wipe_params.clone();
+        fresh["fresh"] = json!(true);
+        let pending = tokio::spawn(async move { call(&mut stream, route, "engram.backup_wipe", fresh, true).await });
+        wait_for_cloud_wipe(&worker, account).await;
+        pending.abort();
+        let (_module, mut stream, route) = support::crash_and_restart_engram_route(&daemon, module).await;
+        finish_cloud_wipe(&worker, account);
+        assert_eq!(journal_phase(&store_path).as_deref(), Some("prepared"));
+
+        // Stand in for a daemon that published while the journal was
+        // unfinished: set the journal aside, publish, and put it back.
+        let db = rusqlite::Connection::open(&store_path).unwrap();
+        let (journal_account, record_wire): (Vec<u8>, Vec<u8>) = db
+            .query_row("SELECT account_id,record_wire FROM backup_wipe_journal WHERE id=1", [], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap();
+        db.execute("DELETE FROM backup_wipe_journal WHERE id=1", []).unwrap();
+        let source = daemon.temp_dir.join("published-source");
+        std::fs::create_dir_all(source.join("tree")).unwrap();
+        std::fs::write(source.join("tree/kept.bin"), vec![0x4b; 120_000]).unwrap();
+        let descriptor = daemon.temp_dir.join("published-catalog.json");
+        std::fs::write(&descriptor, r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap();
+        let published = call(&mut stream, route, "backup.run", json!({"descriptorPath":descriptor,"sourceRoot":source,"workerUrl":proxy.url()}), true).await;
+        assert_eq!(published["result"]["published"], true, "{published}");
+        db.execute(
+            "INSERT INTO backup_wipe_journal(id,account_id,record_wire,phase) VALUES(1,?1,?2,'prepared')",
+            rusqlite::params![journal_account, record_wire],
+        )
+        .unwrap();
+        assert_eq!(store_value(&db, "SELECT COUNT(*) FROM generations"), 1);
+
+        let resumed = call(&mut stream, route, "engram.backup_wipe", wipe_params, true).await;
+        assert_eq!(resumed["result"]["complete"], true, "{resumed}");
+        assert_eq!(journal_phase(&store_path).as_deref(), Some("complete"));
+        assert_eq!(store_value(&db, "SELECT COUNT(*) FROM generations"), 1, "the publication made after the wipe keeps its local records");
+        let generations = wipe_fixture(
+            &worker,
+            account,
+            json!({"action":"query","sql":"SELECT COUNT(*) AS n FROM v3_generations"}),
+        );
+        assert_eq!(generations[0]["n"], 1, "{generations}");
     });
 }

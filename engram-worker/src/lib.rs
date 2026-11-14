@@ -323,7 +323,8 @@ mod guard_tests {
     use super::{
         account_do_url, account_route_content_length_limit, account_route_credential_denial,
         classify_edge_route, content_length_exceeds, is_unauthenticated_sync_route,
-        receipt_key_from_hex, EdgeRoute, MAX_PUT_BYTES, MAX_SIGNED_OP_BYTES,
+        lifecycle_operation_credential_denial, receipt_key_from_hex, EdgeRoute, MAX_PUT_BYTES,
+        MAX_SIGNED_OP_BYTES,
     };
     use crate::auth::CredentialProfile;
     use worker::Method;
@@ -740,7 +741,7 @@ mod guard_tests {
     }
 
     #[test]
-    fn purge_execution_accepts_worker_tokens_while_lifecycle_authority_stays_denied() {
+    fn purge_execution_accepts_worker_tokens_and_lifecycle_admits_them_only_for_signed_acts() {
         let account = "0123456789abcdef0123456789abcdef";
         assert_eq!(
             classify_edge_route(&Method::Delete, &["a", account, "purge"]),
@@ -764,12 +765,66 @@ mod guard_tests {
         );
         assert_eq!(
             account_route_credential_denial(CredentialProfile::WorkerToken, "lifecycle"),
-            Some("worker_token_forbidden")
+            None
         );
         assert_eq!(
             account_route_credential_denial(CredentialProfile::AccountJwt, "purge"),
             Some("device_token_required")
         );
+    }
+
+    /// A device-signed act needs no human login: the record's signature is
+    /// the authority, and the account object checks the token's device
+    /// signed it.
+    #[test]
+    fn worker_token_is_admitted_on_lifecycle_signed_act() {
+        assert_eq!(
+            account_route_credential_denial(CredentialProfile::WorkerToken, "lifecycle"),
+            None
+        );
+        assert_eq!(
+            lifecycle_operation_credential_denial(
+                CredentialProfile::WorkerToken,
+                Some("signed_act")
+            ),
+            None
+        );
+    }
+
+    /// Enabling backup and the unsigned quota raise are the human bootstrap;
+    /// a body whose operation cannot be read is not guessed at.
+    #[test]
+    fn worker_token_is_refused_on_lifecycle_genesis_create() {
+        for operation in [Some("genesis_create"), Some("quota_set"), None] {
+            assert_eq!(
+                lifecycle_operation_credential_denial(CredentialProfile::WorkerToken, operation),
+                Some("worker_token_forbidden"),
+                "{operation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_token_is_refused_on_recovery() {
+        assert_eq!(
+            account_route_credential_denial(CredentialProfile::WorkerToken, "recovery"),
+            Some("worker_token_forbidden")
+        );
+    }
+
+    #[test]
+    fn account_jwt_is_admitted_on_every_lifecycle_operation() {
+        for operation in [
+            Some("genesis_create"),
+            Some("quota_set"),
+            Some("signed_act"),
+        ] {
+            assert_eq!(
+                lifecycle_operation_credential_denial(CredentialProfile::AccountJwt, operation),
+                None,
+                "{operation:?}"
+            );
+        }
     }
 
     /// The route-level credential policy, each entry with its reason, written
@@ -779,8 +834,8 @@ mod guard_tests {
         (
             CredentialProfile::WorkerToken,
             "lifecycle",
-            Some("worker_token_forbidden"),
-            "account lifecycle and bounds are human-gated",
+            None,
+            "admitted at the route; only signed_act passes the per-operation check",
         ),
         (
             CredentialProfile::WorkerToken,
@@ -1267,8 +1322,10 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
 /// Route-level credential boundary for the v2 account-DO forwarding path.
 /// Purge execution requires a device token and a prior lifecycle request from
 /// an account JWT, so neither credential can request and execute it alone.
-/// Publication and roster operations require a device token; lifecycle and
-/// total-loss recovery require an account JWT.
+/// Publication and roster operations require a device token; total-loss
+/// recovery requires an account JWT. `lifecycle` admits both at the route
+/// level and is narrowed per operation by `lifecycle_operation_credential_denial`
+/// once the body is read.
 ///
 /// After losing every enrolled device, the recovering machine has no device
 /// signing key. It can authenticate only with the account JWT:
@@ -1284,9 +1341,7 @@ pub(crate) fn account_route_credential_denial(
     route: &str,
 ) -> Option<&'static str> {
     match (profile, route) {
-        (auth::CredentialProfile::WorkerToken, "lifecycle" | "recovery") => {
-            Some("worker_token_forbidden")
-        }
+        (auth::CredentialProfile::WorkerToken, "recovery") => Some("worker_token_forbidden"),
         (
             auth::CredentialProfile::AccountJwt,
             "publish" | "roster" | "restore" | "session" | "generations" | "purge" | "identity-log"
@@ -1298,6 +1353,27 @@ pub(crate) fn account_route_credential_denial(
             Some("device_token_required")
         }
         _ => None,
+    }
+}
+
+/// Operation-level credential boundary for `POST /a/:id/lifecycle`.
+///
+/// A worker token is admitted only for `signed_act`: the act's authority is
+/// the device signature on its control record, and the account object checks
+/// that the record's signer is the token's own device. An enrolled machine
+/// therefore needs no human login for purge, backup wipe, retention, quota or
+/// reseed acts. `genesis_create` (enabling backup) and the unsigned
+/// `quota_set` raise stay account-JWT only: they are the human bootstrap, run
+/// before any device holds a token. A body without a readable operation is
+/// refused to a worker token too, rather than guessed at.
+pub(crate) fn lifecycle_operation_credential_denial(
+    profile: auth::CredentialProfile,
+    operation: Option<&str>,
+) -> Option<&'static str> {
+    match (profile, operation) {
+        (auth::CredentialProfile::WorkerToken, Some("signed_act")) => None,
+        (auth::CredentialProfile::WorkerToken, _) => Some("worker_token_forbidden"),
+        (auth::CredentialProfile::AccountJwt, _) => None,
     }
 }
 
@@ -1619,23 +1695,33 @@ async fn forward_to_account_do(
             }
             return Response::error("body exceeds maximum request size", 413);
         };
-        if binary_route.is_none() {
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
-                if !json_integers_are_exact(&value) {
-                    return typed_error(400, "sql_integer_precision_overflow");
-                }
-                match v3::json_route(route, &value) {
-                    v3::RouteProbe::InvalidRequest => return typed_error(400, "invalid_request"),
-                    v3::RouteProbe::Matched(v3_route) => {
-                        if let Some(code) = v3_route_credential_denial(claims.profile, v3_route) {
-                            return typed_error(403, code);
-                        }
-                        if body.len() as u64 > v3_route_content_length_limit(v3_route) {
-                            return typed_error(413, "body_too_large");
-                        }
+        let parsed = binary_route
+            .is_none()
+            .then(|| serde_json::from_slice::<serde_json::Value>(&body).ok())
+            .flatten();
+        if route == "lifecycle" {
+            let operation = parsed
+                .as_ref()
+                .and_then(|value| value.get("operation")?.as_str());
+            if let Some(code) = lifecycle_operation_credential_denial(claims.profile, operation) {
+                return typed_error(403, code);
+            }
+        }
+        if let Some(value) = parsed {
+            if !json_integers_are_exact(&value) {
+                return typed_error(400, "sql_integer_precision_overflow");
+            }
+            match v3::json_route(route, &value) {
+                v3::RouteProbe::InvalidRequest => return typed_error(400, "invalid_request"),
+                v3::RouteProbe::Matched(v3_route) => {
+                    if let Some(code) = v3_route_credential_denial(claims.profile, v3_route) {
+                        return typed_error(403, code);
                     }
-                    v3::RouteProbe::NotV3 => {}
+                    if body.len() as u64 > v3_route_content_length_limit(v3_route) {
+                        return typed_error(413, "body_too_large");
+                    }
                 }
+                v3::RouteProbe::NotV3 => {}
             }
         }
         init.with_body(Some(body.into()));
@@ -1673,9 +1759,6 @@ fn v3_route_credential_denial(
         (auth::CredentialProfile::AccountJwt, v3::routes::Credential::Device) => {
             Some("device_token_required")
         }
-        (auth::CredentialProfile::WorkerToken, v3::routes::Credential::Account) => {
-            Some("worker_token_forbidden")
-        }
         _ => None,
     }
 }
@@ -1712,20 +1795,6 @@ mod v3_registration_tests {
                 matches!(classify_edge_route(&method, &["a", "01010101010101010101010101010101", endpoint]),
                 EdgeRoute::AccountDo { route: classified, .. } if classified == endpoint)
             );
-            let (allowed, denied, code) = match route.credential() {
-                Credential::Device => (
-                    auth::CredentialProfile::WorkerToken,
-                    auth::CredentialProfile::AccountJwt,
-                    "device_token_required",
-                ),
-                Credential::Account => (
-                    auth::CredentialProfile::AccountJwt,
-                    auth::CredentialProfile::WorkerToken,
-                    "worker_token_forbidden",
-                ),
-            };
-            assert_eq!(v3_route_credential_denial(allowed, *route), None);
-            assert_eq!(v3_route_credential_denial(denied, *route), Some(code));
             assert_eq!(
                 v3_route_content_length_limit(*route),
                 if *route == Route::Generations {
@@ -1734,6 +1803,31 @@ mod v3_registration_tests {
                     MAX_SIGNED_OP_BYTES
                 }
             );
+            match route.credential() {
+                Credential::Device => {
+                    assert_eq!(
+                        v3_route_credential_denial(auth::CredentialProfile::WorkerToken, *route),
+                        None
+                    );
+                    assert_eq!(
+                        v3_route_credential_denial(auth::CredentialProfile::AccountJwt, *route),
+                        Some("device_token_required")
+                    );
+                }
+                // Both credentials are admitted: the device signature is the
+                // authority, and the account object checks that a worker
+                // token's device is the record's signer.
+                Credential::SignedRecord => {
+                    assert_eq!(
+                        v3_route_credential_denial(auth::CredentialProfile::AccountJwt, *route),
+                        None
+                    );
+                    assert_eq!(
+                        v3_route_credential_denial(auth::CredentialProfile::WorkerToken, *route),
+                        None
+                    );
+                }
+            }
         }
     }
 

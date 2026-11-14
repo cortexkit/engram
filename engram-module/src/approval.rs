@@ -83,7 +83,44 @@ pub(crate) fn prepare(
         return Ok(None);
     }
     preflight(state, method, params)?;
+    if resumes_recorded_operation(state, method, params)? {
+        return Ok(None);
+    }
     Ok(effect)
+}
+
+/// Whether `method` with `params` only resumes an operation this device has
+/// already recorded for its current account: a backup wipe journal that is
+/// not complete (without `fresh`), or a purge intent awaiting its sweep. The
+/// person approved that exact recorded act when the operation started, and a
+/// resume sends no new one, so it is not asked again. A fresh operation is.
+fn resumes_recorded_operation(
+    state: &EngramState,
+    method: &str,
+    params: &Value,
+) -> Result<bool, Refusal> {
+    let Some(store) = state.store.as_ref() else {
+        return Ok(false);
+    };
+    let Some(current) = state.enrollment_checked()? else {
+        return Ok(false);
+    };
+    Ok(match method {
+        BACKUP_WIPE_OP => {
+            !optional_bool(params, "fresh")?
+                && store
+                    .backup_wipe_journal()
+                    .map_err(store_error)?
+                    .is_some_and(|journal| {
+                        journal.account_id == current.account_id && journal.phase != "complete"
+                    })
+        }
+        PURGE_OP => store
+            .pending_purge()
+            .map_err(store_error)?
+            .is_some_and(|pending| pending.account_id == current.account_id),
+        _ => false,
+    })
 }
 
 fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<String>, Refusal> {
@@ -434,18 +471,12 @@ fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Re
             RECOVER_OP => "invalid_request",
             _ => "cloud_required",
         };
-        let target = target.ok_or_else(|| {
+        target.ok_or_else(|| {
             (
                 code.into(),
                 "the operation requires the cloud control plane".into(),
             )
         })?;
-        if method == RETENTION_SET_OP && target.jwt.is_empty() {
-            return Err((
-                "cloud_unconfigured".into(),
-                "an account JWT is required to set retention policy".into(),
-            ));
-        }
     }
     Ok(())
 }

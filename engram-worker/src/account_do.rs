@@ -573,10 +573,15 @@ impl EngramAccountDo {
                     .attach_test_counters(Response::error("account not found", 404)?, &counters);
             }
             let post = req.method() == Method::Post;
-            if account_state == Some(true) {
-                return crate::typed_error(409, "backup_wipe_in_progress");
-            }
-            let incarnation = post
+            // Sync stays open during a backup wipe: it reads the roster binding,
+            // registers and control head and records one nonce, all rows the
+            // wipe keeps. A device whose token expires mid-wipe needs it to
+            // learn the head its own wipe act moved and mint again. The
+            // incarnation capture is skipped because it prepares schema, which
+            // the wipe fence keeps closed; the request bookkeeping that uses it
+            // records nothing while the wipe runs.
+            let wiping = account_state == Some(true);
+            let incarnation = (post && !wiping)
                 .then(|| self.capture_request_incarnation(&rows))
                 .transpose()?;
             let response = routes_v2::dispatch_sync(&mut req, &rows, self).await?;
@@ -682,9 +687,12 @@ impl EngramAccountDo {
         // The backup checkpoint is independent of purge and survives every
         // SQL/R2 page. Fence requests before schema preparation or dispatch:
         // even reads can initialize migration rows in a partially emptied table.
+        // The few routes `admitted_during_backup_wipe` names touch only rows
+        // the wipe keeps, and a device needs them to outlast a long wipe.
         let backup_wiping = account_state == Some(true);
         if backup_wiping
             && !(crate::test_hooks_enabled(&self.env) && req.path().ends_with("/test-v3"))
+            && !admitted_during_backup_wipe(&req.method(), &req.path())
         {
             match crate::v3::wipe::refuse_write(&rows) {
                 Err(rows_sql::RowsError::Conflict(code)) => return crate::typed_error(409, &code),
@@ -745,7 +753,10 @@ impl EngramAccountDo {
             rows.prepare_unenrolled_schema()
                 .map_err(|e| Error::RustError(e.to_string()))?;
         }
-        let incarnation = if enrolled && !purge_request {
+        // During a backup wipe only `admitted_during_backup_wipe` routes get
+        // here; the capture may write the register row, and the bookkeeping
+        // that uses it records nothing while the wipe runs.
+        let incarnation = if enrolled && !purge_request && !backup_wiping {
             Some(self.capture_request_incarnation(&rows)?)
         } else {
             None
@@ -1655,7 +1666,7 @@ impl EngramAccountDo {
         T: 'static,
         F: FnOnce(&mut rows_sql::SqlRows<B>) -> rows_sql::R<T> + 'static,
     {
-        self.in_transaction(rows, false, work).await
+        self.in_transaction(rows, false, true, work).await
     }
 
     /// Re-read the durable purge fence in the same transaction as ownership.
@@ -1670,13 +1681,31 @@ impl EngramAccountDo {
         T: 'static,
         F: FnOnce(&mut rows_sql::SqlRows<B>) -> rows_sql::R<T> + 'static,
     {
-        self.in_transaction(rows, true, work).await
+        self.in_transaction(rows, true, true, work).await
+    }
+
+    /// `in_ownership_transaction` without the backup-wipe fence, for the
+    /// writes a device's token mint and sealed sync make while a wipe runs:
+    /// only the consumed nonce, in `v2_nonces`, which the wipe keeps. Every
+    /// other writer keeps the fence.
+    pub(crate) async fn in_wipe_admitted_transaction<B, T, F>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        work: F,
+    ) -> rows_sql::R<T>
+    where
+        B: rows_sql::SqlBackend + 'static,
+        T: 'static,
+        F: FnOnce(&mut rows_sql::SqlRows<B>) -> rows_sql::R<T> + 'static,
+    {
+        self.in_transaction(rows, true, false, work).await
     }
 
     async fn in_transaction<B, T, F>(
         &self,
         rows: &rows_sql::SqlRows<B>,
         ownership: bool,
+        wipe_fence: bool,
         work: F,
     ) -> rows_sql::R<T>
     where
@@ -1704,7 +1733,11 @@ impl EngramAccountDo {
                             ));
                         }
                     }
-                    let result = write_rows.with_backup_wipe_fence(work);
+                    let result = if wipe_fence {
+                        write_rows.with_backup_wipe_fence(work)
+                    } else {
+                        work(&mut write_rows)
+                    };
                     let refused = result.is_err();
                     *captured.borrow_mut() = Some(result);
                     if refused {
@@ -1721,7 +1754,11 @@ impl EngramAccountDo {
         {
             let _ = ownership;
             let mut write_rows = rows.fork();
-            write_rows.with_backup_wipe_fence(work)
+            if wipe_fence {
+                write_rows.with_backup_wipe_fence(work)
+            } else {
+                work(&mut write_rows)
+            }
         }
     }
 }
@@ -1857,6 +1894,57 @@ fn refuses_test_route(path: &str, test_binding: bool) -> bool {
             || path.ends_with("/test-retain-row")
             || path.ends_with("/test-session-state")
             || path.ends_with("/test-stream-row"))
+}
+
+/// The routes a running backup wipe still serves, besides `/sync` and
+/// `/sync-challenge` (served on their own path above). Each touches only rows
+/// the wipe keeps:
+/// - `POST /auth` (worker-token mint) reads the control head, registers,
+///   reseed state and roster key bindings, and records its nonce in
+///   `v2_nonces`;
+/// - `GET /chain` reads `v2_control_chain`;
+/// - `GET /roster` reads `v2_roster`, the control head and registers.
+///
+/// A device needs all three to recover a token that expires mid-wipe: the
+/// mint is refused at the head its own wipe act moved, so it syncs, verifies
+/// the chain and roster, and mints again. `POST /roster` (a control append)
+/// and every other route stay fenced.
+fn admitted_during_backup_wipe(method: &Method, path: &str) -> bool {
+    match method {
+        Method::Post => path.ends_with("/auth"),
+        Method::Get => path.ends_with("/chain") || path.ends_with("/roster"),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn backup_wipe_admits_only_mint_and_chain_reads() {
+    let account = "https://do/account/0123456789abcdef0123456789abcdef";
+    for (method, route) in [
+        (Method::Post, "auth"),
+        (Method::Get, "chain"),
+        (Method::Get, "roster"),
+    ] {
+        assert!(
+            admitted_during_backup_wipe(&method, &format!("{account}/{route}")),
+            "{method:?} {route}"
+        );
+    }
+    for (method, route) in [
+        (Method::Get, "state"),
+        (Method::Get, "generations"),
+        (Method::Post, "roster"),
+        (Method::Post, "publish"),
+        (Method::Post, "lifecycle"),
+        (Method::Post, "session"),
+        (Method::Delete, "purge"),
+    ] {
+        assert!(
+            !admitted_during_backup_wipe(&method, &format!("{account}/{route}")),
+            "{method:?} {route}"
+        );
+    }
 }
 
 /// Test-only access to stored device-stream rows, so runtime tests can store

@@ -1161,7 +1161,8 @@ impl CloudTarget {
     }
 
     /// Sign a lifecycle act with the device key at the account's current
-    /// chain tip and send it to the lifecycle route under the account JWT.
+    /// chain tip and send it to the lifecycle route under this device's
+    /// worker token.
     ///
     /// The Worker refuses destructive lifecycle operations on the account JWT
     /// alone: each must arrive as a control record signed by a roster device,
@@ -1169,6 +1170,11 @@ impl CloudTarget {
     /// chain (verified from genesis here) rather than the local head, because
     /// another device may have moved it since this one last synced; a record
     /// signed on any other parent is refused, never applied.
+    ///
+    /// The device signature is the act's authority, so an enrolled machine
+    /// needs no human login: the Worker admits `signed_act` under the
+    /// signing device's own worker token. A configured account JWT is used
+    /// only when no worker token can be had.
     fn post_lifecycle_act(
         &self,
         account_id: &[u8; 16],
@@ -1189,7 +1195,7 @@ impl CloudTarget {
         // verification from genesis, and the roster fold cannot resume from a
         // saved state. A lifecycle act is a rare, human-started operation.
         let records = self
-            .get_chain_with_account_jwt(account_id, 0)?
+            .get_chain_device_or_account(account_id, 0)?
             .iter()
             .map(|wire| {
                 engram_core::control::record_from_bytes(wire)
@@ -1232,10 +1238,10 @@ impl CloudTarget {
         // sequence says whether it landed.
         let reply = fenced_write(
             "lifecycle act",
-            || self.post_family_with_account_jwt_once(account_id, "lifecycle", body.clone(), None),
+            || self.post_family_with_device_or_account_once(account_id, "lifecycle", body.clone()),
             || {
                 control_record_landing(
-                    self.get_chain_with_account_jwt(account_id, record.seq),
+                    self.get_chain_device_or_account(account_id, record.seq),
                     record_wire,
                 )
             },
@@ -1311,6 +1317,17 @@ impl CloudTarget {
         from_seq: u64,
     ) -> Result<Vec<Vec<u8>>, CloudError> {
         self.get_chain_as(account_id, from_seq, || Ok(self.jwt.clone()))
+    }
+
+    /// `get_chain` for an enrolled device's lifecycle work: the device's
+    /// worker token, or the configured account JWT only when no token can be
+    /// minted. Lifecycle acts must never need a human login.
+    pub fn get_chain_device_or_account(
+        &self,
+        account_id: &[u8; 16],
+        from_seq: u64,
+    ) -> Result<Vec<Vec<u8>>, CloudError> {
+        self.get_chain_as(account_id, from_seq, || Ok(self.bearer_or_account_jwt()))
     }
 
     fn get_chain_as(
@@ -1508,35 +1525,25 @@ impl CloudTarget {
         signer: &ed25519_dalek::SigningKey,
         new_quota_bytes: u64,
     ) -> Result<serde_json::Value, CloudError> {
-        // Raising the quota is a plain account-JWT request. Lowering it can
-        // stop every publish, so the Worker takes it only as a device-signed
-        // `QuotaLower` record.
+        // Both directions are device-signed acts sent under this device's
+        // worker token, so an enrolled machine needs no account login. Lowering
+        // can stop every publish, so the Worker takes it only as `QuotaLower`;
+        // raising (or keeping) the quota is `QuotaRaise`.
         let current = self
             .get_state(&account_id)?
             .get("quota_bytes")
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| CloudError::Http("state response has no quota_bytes".into()))?;
-        let mutation = if new_quota_bytes < current {
-            self.post_lifecycle_act(
-                &account_id,
-                signer,
-                engram_core::control::LifecycleAct::QuotaLower {
-                    quota_bytes: new_quota_bytes,
-                },
-            )
+        let act = if new_quota_bytes < current {
+            engram_core::control::LifecycleAct::QuotaLower {
+                quota_bytes: new_quota_bytes,
+            }
         } else {
-            let body = serde_json::to_vec(&serde_json::json!({
-                "operation": "quota_set",
-                "quota_bytes": new_quota_bytes,
-            }))
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-            // A replayed raise to the same value is admitted and applied again
-            // (lifecycle_routes.rs:lifecycle_effects refuses only a lower
-            // quota), so a lost reply is resent as is.
-            retrying("quota raise", || {
-                self.post_family_with_account_jwt_once(&account_id, "lifecycle", body.clone(), None)
-            })
+            engram_core::control::LifecycleAct::QuotaRaise {
+                quota_bytes: new_quota_bytes,
+            }
         };
+        let mutation = self.post_lifecycle_act(&account_id, signer, act);
         settle_by_readback(
             "quota mutation",
             "/state",
@@ -2318,6 +2325,11 @@ pub enum PublishRefusalKind {
     /// A repeat backup wipe is waiting for pre-wipe upload receipts to
     /// expire. Publishing resumes on its own at the reported time.
     BackupWipeDraining,
+    /// The account refuses backups until a backup wipe finishes: it was never
+    /// wiped onto the current plane (`backup_wipe_required`) or its wipe is
+    /// running (`backup_wipe_in_progress`). A waiting state, not a failure:
+    /// publishing resumes once `engram.backup_wipe` completes.
+    BackupWipePending,
     Terminal,
 }
 
@@ -2447,6 +2459,10 @@ pub(crate) fn classify_publish_refusal(status: u16, detail: String) -> PublishRe
             PublishRefusalKind::BackupWipeDraining,
             "backup_wipe_draining",
         )
+    } else if publish_refusal_token(&detail, "backup_wipe_required")
+        || publish_refusal_token(&detail, "backup_wipe_in_progress")
+    {
+        (PublishRefusalKind::BackupWipePending, "backup_wipe_pending")
     } else if storage_ceiling_detail(&detail) {
         (
             PublishRefusalKind::StorageCeiling,
@@ -3334,6 +3350,33 @@ impl CloudTarget {
         let reply = exchange(request)?;
         if reply.status != 200 {
             return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+        }
+        serde_json::from_slice(&reply.body)
+            .map_err(|error| CloudError::Http(format!("bad json: {error}")).into())
+    }
+
+    /// One send of a POST to an account route family that admits both
+    /// credentials, presenting this device's worker token when one can be had
+    /// and the configured account JWT otherwise. The edge names the device
+    /// from the token, so no pseudonym header is sent.
+    fn post_family_with_device_or_account_once(
+        &self,
+        account_id: &[u8; 16],
+        family: &str,
+        body: Vec<u8>,
+    ) -> Result<serde_json::Value, AttemptError> {
+        let url = format!("{}/a/{}/{family}", self.base_url, hex(account_id));
+        let reply = exchange(
+            self.client()
+                .post(url)
+                .bearer_auth(self.bearer_or_account_jwt())
+                .header("content-type", "application/json")
+                .body(body),
+        )?;
+        if reply.status != 200 {
+            let text = reply.error_text();
+            self.maybe_discard_stale_token(reply.status, &text);
+            return Err(CloudError::Rejected(reply.status, text).into());
         }
         serde_json::from_slice(&reply.body)
             .map_err(|error| CloudError::Http(format!("bad json: {error}")).into())

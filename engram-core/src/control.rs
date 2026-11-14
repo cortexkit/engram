@@ -135,11 +135,16 @@ pub enum LifecycleAct {
         account_generation: u32,
         devices: Vec<[u8; 16]>,
     },
-    /// Lower the account quota. Raising needs no device signature.
+    /// Lower the account quota.
     QuotaLower { quota_bytes: u64 },
     /// Clear backup and session data while preserving the account identity.
     /// Wire tag 8, with no payload bytes.
     BackupWipe,
+    /// Raise the account quota (or keep it). Wire tag 9, the same u64 field
+    /// as `QuotaLower`. The account JWT may still raise the quota without a
+    /// record; this act lets an enrolled device do it under its own worker
+    /// token, with no account login.
+    QuotaRaise { quota_bytes: u64 },
 }
 
 impl LifecycleAct {
@@ -154,6 +159,7 @@ impl LifecycleAct {
             Self::ReseedOverride { .. } => 6,
             Self::QuotaLower { .. } => 7,
             Self::BackupWipe => 8,
+            Self::QuotaRaise { .. } => 9,
         }
     }
 
@@ -196,7 +202,7 @@ impl LifecycleAct {
                     e.extend_from_slice(device);
                 }
             }
-            Self::QuotaLower { quota_bytes } => {
+            Self::QuotaLower { quota_bytes } | Self::QuotaRaise { quota_bytes } => {
                 e.extend_from_slice(&quota_bytes.to_le_bytes());
             }
         }
@@ -289,6 +295,12 @@ impl LifecycleAct {
                 8,
             ),
             8 => (Self::BackupWipe, 0),
+            9 => (
+                Self::QuotaRaise {
+                    quota_bytes: u64_at(0)?,
+                },
+                8,
+            ),
             _ => return None,
         };
         (rest.len() == len).then_some(act)
@@ -1926,6 +1938,7 @@ mod wire_tests {
             },
             LifecycleAct::QuotaLower { quota_bytes: 13 },
             LifecycleAct::BackupWipe,
+            LifecycleAct::QuotaRaise { quota_bytes: 14 },
         ]
     }
 
@@ -1971,6 +1984,9 @@ mod wire_tests {
         let mut expected = vec![7];
         expected.extend_from_slice(&13u64.to_le_bytes());
         assert_eq!(body(LifecycleAct::QuotaLower { quota_bytes: 13 }), expected);
+        let mut expected = vec![9];
+        expected.extend_from_slice(&14u64.to_le_bytes());
+        assert_eq!(body(LifecycleAct::QuotaRaise { quota_bytes: 14 }), expected);
     }
 
     /// Malformed lifecycle bodies refuse to decode: a non-canonical
@@ -2018,7 +2034,7 @@ mod wire_tests {
             "batch over the cap"
         );
         let mut unknown = wire(LifecycleAct::PurgeRequest);
-        unknown[73] = 9;
+        unknown[73] = 10;
         assert!(record_from_bytes(&unknown).is_none(), "unknown act tag");
     }
 

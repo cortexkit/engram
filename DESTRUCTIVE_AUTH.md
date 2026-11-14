@@ -1,19 +1,55 @@
 # Device co-signature for destructive lifecycle operations
 
 Status: draft 2, implemented (mechanism below). Shipped: `RecordBody::Lifecycle`
-(record tag 7) with the eight acts and signer rules below, batches capped at
+(record tag 7) with the lifecycle acts and signer rules below, batches capped at
 `LIFECYCLE_BATCH_MAX` (1,024) and refused when empty or repeating an entry;
 the lifecycle route's `signed_act` operation, which verifies, applies and
 appends in one transaction and refuses the old JSON operations with
 `lifecycle_record_required`; per-device reseed confirmation
 (`v2_reseed_pending`); the roster CAS refusing lifecycle records; the publish
 head re-check inside its commit transaction; and the module's
-`engram.retention_set`, `engram.purge` and `engram.quota_set` (when lowering)
-signing their records. No module operation sends `Reseed`, `ReseedConfirm`,
+`engram.retention_set`, `engram.purge`, `engram.backup_wipe` and
+`engram.quota_set` (lowering with `QuotaLower`, raising with `QuotaRaise`)
+signing their records. Signed acts no longer need the account JWT: see
+"No login for signed acts" below. No module operation sends `Reseed`, `ReseedConfirm`,
 `ReseedOverride`, `ReleaseEntryFloors` or `ReclaimUnknown`; those are left to
 tooling. Rollout condition 2 below is not enforced by code. Decision owner:
 Ufuk. His ruling on 2026-09-23: destroying cloud backups must require a
 signature from an enrolled device, not a GitHub login alone.
+
+## No login for signed acts
+
+The account service never required a human login for engram's actions; the
+15-minute account JWT on top of a device-signed act was a rule engram added.
+It made one clean start of the cloud cost four GitHub logins: every act, chain
+read and wipe poll fell back to the JWT, and a backup wipe outlived it. Ufuk's
+ruling: an enrolled machine never needs a GitHub login for engram actions, and
+every destructive action is confirmed by exactly one Touch ID per operation,
+never again on a retry or a resume.
+
+So `signed_act` is admitted under a device worker token as well as the account
+JWT. The device signature was always the authority; the JWT added nothing a
+stolen login could not supply. Under a worker token the account object also
+requires the record's signer to be the token's own device
+(`lifecycle_signer_not_token_device` otherwise), so one device's token cannot
+carry another key's record. The act must otherwise pass the verifier
+unchanged: parent equals head, seq is next, signer authorised for the act. The
+edge admits a worker token on `/lifecycle` only for `signed_act`
+(`lifecycle_operation_credential_denial`). `genesis_create`, the unsigned
+`quota_set` raise and `/recovery` stay account-JWT only: enabling backup and
+recovering after every device is lost are the human bootstrap.
+
+The threat this design closed is unchanged: an account JWT alone still cannot
+destroy anything. What changed is that an enrolled device no longer needs one.
+Presence (Touch ID) is asked once when an operation starts; resuming the
+operation's recorded act (a backup wipe journal, a purge intent) does not ask
+again, because the person approved that exact act.
+
+While a backup wipe runs, the account still serves token mint (`/auth`),
+sealed sync, `GET /chain` and `GET /roster`. They touch only rows the wipe
+keeps (nonces, roster and key bindings, the control chain and head,
+registers), and a device needs them to re-mint after its own wipe act moved
+the head, so a wipe that outlives any token finishes on resume.
 
 Draft 2 folds in an adversarial review (three models) and checks each of its
 load-bearing claims against the code. Two defects it found were live
@@ -38,7 +74,7 @@ replay protection beyond the JWT's lifetime:
 | `Reseed` | advances `account_generation`, sets `session_reseed_unacked` | Yes. It invalidates every device's tokens and freezes session writes. |
 | `ReseedConfirm` | today: clears `session_reseed_unacked` | Yes, per device (see "Reseed family"). |
 | `ReseedOverride` | today: the same effect as Confirm | Yes, by the recovery authority. |
-| `QuotaSet` | sets `quota_bytes`, floored at `used_bytes` | Only when lowering: lowering to `used_bytes` stops every publish. Raising stays JWT-only. |
+| `QuotaSet` | sets `quota_bytes`, floored at `used_bytes` | Only when lowering: lowering to `used_bytes` stops every publish. The unsigned raise stays on the account JWT; an enrolled device raises with the signed `QuotaRaise` instead. |
 
 Every other route that can destroy or loosen anything is already
 device-credential gated, and was checked for this draft: restore, session and
@@ -80,13 +116,16 @@ can read what was done, with which arguments, by which key.
     LifecycleAct::ReseedConfirm { account_generation: u32 }
     LifecycleAct::ReseedOverride { account_generation: u32, devices: Vec<[u8; 16]> }
     LifecycleAct::QuotaLower { quota_bytes: u64 }
+    LifecycleAct::BackupWipe                                                                 // tag 8
+    LifecycleAct::QuotaRaise { quota_bytes: u64 }                                            // tag 9
 
 The two per-object acts are batched because every record counts against the
 chain's 4,096-record cap.
 
-The request to `/lifecycle` carries the account JWT (proof that a human owns
-the account) and the record wire (proof that an enrolled device or the recovery
-authority agreed). The DO, in ONE storage transaction:
+The request to `/lifecycle` carries a credential (the account JWT, or the
+signing device's own worker token; see "No login for signed acts") and the
+record wire (proof that an enrolled device or the recovery authority agreed).
+The DO, in ONE storage transaction:
 
 1. decodes the record and verifies it with the existing chain verifier: signer
    authorised for this act, `parent` equals the current head, `seq` is next;
@@ -98,7 +137,8 @@ Replay is impossible by construction: a record's parent is the head it moves.
 
 Signer rules:
 - `Reseed`, `PurgeRequest`, `RetentionPolicySet`, `ReleaseEntryFloors`,
-  `ReclaimUnknown`, `QuotaLower`: any device in the roster.
+  `ReclaimUnknown`, `QuotaLower`, `BackupWipe`, `QuotaRaise`: any device in
+  the roster. Under a worker token, only the token's own device.
 - `ReseedConfirm`: the confirming device itself. It confirms only itself.
 - `ReseedOverride`: the current recovery authority key, as projected from the
   chain (Genesis, updated by `KeyRotate` and `RecoveryReset`). The chain
@@ -179,12 +219,16 @@ after its own `PurgeRequest` moves the head.
 
 The module already holds the device key, so the management operations that
 send these acts (`engram.retention_set`, `engram.purge`, `engram.quota_set`,
-and the cutover tooling for reseed) build and sign the record and send it with
-the JWT they already require. Device signatures are not evidence of current
+`engram.backup_wipe`, and the cutover tooling for reseed) build and sign the
+record and send it under the device's own worker token, reading `/chain` with
+that token too. A configured account JWT is used only when no worker token can
+be minted; it is never needed. Device signatures are not evidence of current
 operator approval: the module holds those keys even when a local program is
 the caller. Destructive and secret-bearing management operations therefore
 also require a fresh daemon-mediated presence approval (Touch ID on macOS)
-before execution. Every refusal fails closed, and a retry asks again. See
+when the operation starts. Every refusal fails closed, and a new operation
+asks again; resuming a recorded backup wipe or purge does not, because the
+person approved that exact recorded act. See
 `SCHEMAS.stage2.md`, "Operator approval", for the methods, named refusals and
 caller timeout. `ReseedOverride` tooling still requires the recovery code as
 well.

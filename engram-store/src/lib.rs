@@ -2404,6 +2404,12 @@ pub const TRANSIENT_PUBLISH_UPLOAD_CODE: &str = "publish_upload_transient";
 /// staging locally; the attempt is not a capture failure.
 pub const BACKUP_WIPE_DRAINING_PUBLISH_CODE: &str = "publish_backup_wipe_draining";
 
+/// Publication waits for a backup wipe: this device holds an unfinished wipe
+/// journal, or the cloud answered `backup_wipe_required` or
+/// `backup_wipe_in_progress`. Captures keep staging locally and publish once
+/// the wipe completes; the attempt is not a capture failure.
+pub const BACKUP_WIPE_PENDING_PUBLISH_CODE: &str = "publish_backup_wipe_pending";
+
 /// The capture loop ran and found no module catalog or declared repository
 /// to capture. Nothing failed, so the latch records the attempt (its time is
 /// the proof that the loop is running) without counting a capture strike.
@@ -3602,7 +3608,9 @@ impl EngramStore {
             // generation. A storage outage delays publication but is not a
             // failed capture, so it must not close the capture failure gate.
             let failed = outcome_code.is_some_and(|code| {
-                code != TRANSIENT_PUBLISH_UPLOAD_CODE && code != BACKUP_WIPE_DRAINING_PUBLISH_CODE
+                code != TRANSIENT_PUBLISH_UPLOAD_CODE
+                    && code != BACKUP_WIPE_DRAINING_PUBLISH_CODE
+                    && code != BACKUP_WIPE_PENDING_PUBLISH_CODE
             });
             // An idle attempt found nothing to capture. It is not a failure, so
             // it adds no strike; it is not a success either, so it does not
@@ -6932,6 +6940,30 @@ impl EngramStore {
         })
     }
 
+    /// Record the local half of a backup wipe as done WITHOUT clearing local
+    /// rows, for an account where this device already published after the
+    /// cloud wipe: those rows now describe that publication, not the wiped
+    /// plane. Moves only `cloud_complete` to `local_cleared`.
+    pub fn keep_local_after_backup_wipe(
+        &self,
+        journal: &BackupWipeJournal,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute("UPDATE backup_wipe_journal SET phase='local_cleared' WHERE id=1 AND account_id=?1 AND record_wire=?2 AND phase='cloud_complete'", params![journal.account_id, journal.record_wire])?;
+            if changed != 1 { return Err(store_conflict("backup_wipe_journal_changed")); }
+            Ok(())
+        })
+    }
+
+    /// Whether a backup wipe is recorded and not yet complete. Publication and
+    /// session uploads wait while it is: a resumed wipe may still clear this
+    /// device's local backup state, which would orphan anything uploaded now.
+    pub fn backup_wipe_unfinished(&self) -> Result<bool, EngramStoreError> {
+        Ok(self
+            .backup_wipe_journal()?
+            .is_some_and(|journal| journal.phase != "complete"))
+    }
+
     pub fn put_session_cas_intent_v3(
         &self,
         session: [u8; 16],
@@ -10165,6 +10197,81 @@ mod tests {
         assert_eq!(row.new_objects, None);
         assert_eq!(row.new_bytes, None);
         assert_eq!(row.entry_new, None);
+    }
+
+    /// Waiting for an unfinished backup wipe is not a capture failure: the
+    /// capture staged, so the attempt latches with no strike, as a draining
+    /// wipe does.
+    #[test]
+    fn pending_backup_wipe_publish_adds_no_capture_strike() {
+        let (_dir, store) = store();
+        store
+            .record_capture_attempt_with_cost(
+                Some("capture_failed"),
+                None,
+                None,
+                None,
+                CaptureCaller::Scheduler,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .capture_attempt()
+                .unwrap()
+                .unwrap()
+                .consecutive_failures,
+            1
+        );
+        store
+            .record_capture_attempt_with_cost(
+                Some(BACKUP_WIPE_PENDING_PUBLISH_CODE),
+                None,
+                None,
+                None,
+                CaptureCaller::Scheduler,
+            )
+            .unwrap();
+        let attempt = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(attempt.consecutive_failures, 0);
+        assert_eq!(
+            attempt.outcome_code.as_deref(),
+            Some(BACKUP_WIPE_PENDING_PUBLISH_CODE)
+        );
+    }
+
+    /// An unfinished wipe journal holds publication back until it completes,
+    /// and keeping local state after the cloud wipe leaves local rows intact.
+    #[test]
+    fn backup_wipe_journal_gates_publication_and_can_keep_local_rows() {
+        let (_dir, store) = store();
+        assert!(!store.backup_wipe_unfinished().unwrap());
+        let account = [0x51; 16];
+        store.prepare_backup_wipe(account, b"act", false).unwrap();
+        assert!(store.backup_wipe_unfinished().unwrap());
+        let generation = store
+            .record_generation_full(
+                store.reserve_generation().unwrap(),
+                [0x41; 16],
+                [0x42; 32],
+                [0x43; 16],
+                0,
+                ChunkPolicy::ContentDefined,
+                1,
+                1,
+                &[],
+                None,
+            )
+            .unwrap();
+        let mut journal = store.backup_wipe_journal().unwrap().unwrap();
+        store.advance_backup_wipe(&journal, None).unwrap();
+        journal.phase = "cloud_complete".into();
+        store.keep_local_after_backup_wipe(&journal).unwrap();
+        journal.phase = "local_cleared".into();
+        assert!(store.backup_wipe_unfinished().unwrap());
+        assert!(store.generation(Some(generation)).unwrap().is_some());
+        store.advance_backup_wipe(&journal, Some("{}")).unwrap();
+        assert!(!store.backup_wipe_unfinished().unwrap());
+        assert!(store.generation(Some(generation)).unwrap().is_some());
     }
 
     #[test]
