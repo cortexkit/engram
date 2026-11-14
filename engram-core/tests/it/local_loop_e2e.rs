@@ -56,8 +56,24 @@ impl ChunkSource for StagingSource<'_> {
     }
 }
 
-struct MemJournal(BTreeMap<String, RestoreState>);
+struct MemJournal(
+    BTreeMap<String, RestoreState>,
+    BTreeMap<String, engram_core::restore::PreparedEntry>,
+);
 impl RestoreJournal for MemJournal {
+    fn preparation(&self, entry_id: &str) -> Option<engram_core::restore::PreparedEntry> {
+        self.1.get(entry_id).cloned()
+    }
+    fn record_preparation(
+        &mut self,
+        entry_id: &str,
+        state: engram_core::restore::RestoreState,
+        preparation: engram_core::restore::PreparedEntry,
+    ) -> Result<(), engram_core::restore::RestoreError> {
+        self.1.insert(entry_id.into(), preparation);
+        self.record(entry_id, state)
+    }
+
     fn record(&mut self, entry_id: &str, state: RestoreState) -> Result<(), RestoreError> {
         self.0.insert(entry_id.to_string(), state);
         Ok(())
@@ -186,7 +202,7 @@ fn backup_then_restore_round_trips_byte_identical() {
         retain_backup_dir: None,
         unconsented_backup_dir: None,
     };
-    let mut rj = MemJournal(BTreeMap::new());
+    let mut rj = MemJournal(BTreeMap::new(), BTreeMap::new());
     let report = run.prepare(&split.entries, &mut rj).unwrap();
     assert!(
         report.is_empty(),

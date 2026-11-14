@@ -115,7 +115,7 @@ mod windows {
             retain_backup_dir: Some(base.join("backups")),
             unconsented_backup_dir: Some(base.join("unconsented")),
         };
-        let mut journal = MemJournal(BTreeMap::new());
+        let mut journal = MemJournal::default();
         let error = run.prepare(&entries, &mut journal).unwrap_err();
         let RestoreError::HostilePath(message) = error else {
             panic!("expected HostilePath, got {error:?}")
@@ -146,7 +146,7 @@ mod windows {
             unconsented_backup_dir: Some(base.join("safety")),
         };
         for id in ["CON", "nul.txt", "com¹.log", "x.", "x "] {
-            let mut journal = MemJournal(BTreeMap::new());
+            let mut journal = MemJournal::default();
             assert!(
                 matches!(
                     run.prepare(&[entry(id, vec![])], &mut journal),

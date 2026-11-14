@@ -3343,9 +3343,25 @@ mod sweep_tests {
     }
 
     #[derive(Default)]
-    struct MemoryRestoreJournal(std::collections::BTreeMap<String, crate::restore::RestoreState>);
+    struct MemoryRestoreJournal(
+        std::collections::BTreeMap<String, crate::restore::RestoreState>,
+        std::collections::BTreeMap<String, crate::restore::PreparedEntry>,
+    );
 
     impl crate::restore::RestoreJournal for MemoryRestoreJournal {
+        fn preparation(&self, entry_id: &str) -> Option<crate::restore::PreparedEntry> {
+            self.1.get(entry_id).cloned()
+        }
+        fn record_preparation(
+            &mut self,
+            entry_id: &str,
+            state: crate::restore::RestoreState,
+            preparation: crate::restore::PreparedEntry,
+        ) -> Result<(), crate::restore::RestoreError> {
+            self.1.insert(entry_id.into(), preparation);
+            self.record(entry_id, state)
+        }
+
         fn record(
             &mut self,
             entry_id: &str,

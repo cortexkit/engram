@@ -120,6 +120,10 @@ struct RestoreJournalDetail {
     /// destinations locally so boot recovery does not depend on current config.
     #[serde(default)]
     targets: std::collections::BTreeMap<String, PathBuf>,
+    /// Missing in old journals; rollback does not need replacement evidence.
+    /// Installs always require an entry here, including for an empty tree.
+    #[serde(default, skip_serializing)]
+    preparations: std::collections::BTreeMap<String, engram_core::restore::PreparedEntry>,
 }
 
 impl RestoreJournalDetail {
@@ -305,7 +309,18 @@ impl RestoreRunRows {
 
     fn recovery_detail(&self) -> Result<RestoreJournalDetail, String> {
         if let Some(detail) = &self.detail {
-            return detail.clone();
+            let mut detail = detail.clone()?;
+            for row in &self.rows {
+                if let Some(blob) = &row.detail_blob {
+                    let preparation = serde_json::from_slice(blob).map_err(|error| {
+                        format!("entry {} preparation metadata: {error}", row.entry_id)
+                    })?;
+                    detail
+                        .preparations
+                        .insert(row.entry_id.clone(), preparation);
+                }
+            }
+            return Ok(detail);
         }
         let mut details = self.rows.iter().map(|row| {
             let blob = row
@@ -345,6 +360,39 @@ impl engram_core::restore::ChunkSource for StartupRecoverySource {
 }
 
 impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
+    fn preparation(&self, entry_id: &str) -> Option<engram_core::restore::PreparedEntry> {
+        self.detail.preparations.get(entry_id).cloned()
+    }
+
+    fn record_preparation(
+        &mut self,
+        entry_id: &str,
+        state: engram_core::restore::RestoreState,
+        preparation: engram_core::restore::PreparedEntry,
+    ) -> Result<(), engram_core::restore::RestoreError> {
+        use engram_core::restore::{RestoreError, RestoreState};
+        let state = match state {
+            RestoreState::Prepared => "prepared",
+            RestoreState::Installing => "installing",
+            _ => {
+                return Err(RestoreError::JournalWrite(std::io::Error::other(
+                    "invalid preparation transition",
+                )))
+            }
+        };
+        let blob = serde_json::to_vec(&preparation)
+            .map_err(|error| RestoreError::JournalWrite(std::io::Error::other(error)))?;
+        self.store
+            .record_restore_preparation(self.restore_id, entry_id, state, &blob, || {
+                serde_json::to_vec(&self.detail)
+            })
+            .map_err(|error| RestoreError::JournalWrite(std::io::Error::other(error)))?;
+        self.detail
+            .preparations
+            .insert(entry_id.into(), preparation);
+        Ok(())
+    }
+
     fn record(
         &mut self,
         entry_id: &str,
@@ -1076,6 +1124,14 @@ fn restore_install_refusal(
     committed: &[String],
 ) -> (String, String) {
     match error {
+        engram_core::restore::RestoreError::PreparedContentChanged { entry_id, path } => (
+            "restore_prepared_content_changed".into(),
+            format!("verified replacement for {entry_id} changed at {}; original was not parked", path.display()),
+        ),
+        engram_core::restore::RestoreError::PreparedExpectationMissing { entry_id } => (
+            "restore_prepared_expectation_missing".into(),
+            format!("{entry_id}: installation requires durable prepared-file expectations; prepare the entry again"),
+        ),
         engram_core::restore::RestoreError::JournalWrite(error) => (
             "restore_journal_failed".to_string(),
             format!("install {entry_id}: {error}"),
@@ -3547,6 +3603,10 @@ struct EngramState {
     repo_roots_override: std::sync::Mutex<Option<repos::RootReply>>,
     run_slot: std::sync::Mutex<Option<RunKind>>,
     active_run: std::sync::atomic::AtomicU8,
+    /// Pending runs left unresolved by the latest boot recovery pass.
+    unrecovered_restore_runs: std::sync::atomic::AtomicUsize,
+    /// Bounded diagnostic samples; the count above includes every unresolved run.
+    restore_recovery_failures: std::sync::Mutex<Vec<(String, String)>>,
     #[cfg(test)]
     run_acquisitions: std::sync::Mutex<Vec<RunKind>>,
     /// How many times `capture_environment_token` has run against this state.
@@ -3647,6 +3707,8 @@ impl Default for EngramState {
             repo_roots_override: Default::default(),
             run_slot: std::sync::Mutex::new(None),
             active_run: std::sync::atomic::AtomicU8::new(0),
+            unrecovered_restore_runs: Default::default(),
+            restore_recovery_failures: Default::default(),
             run_acquisitions: std::sync::Mutex::new(Vec::new()),
             capture_environment_derivations: std::sync::atomic::AtomicUsize::new(0),
             verify_cloud_override: Default::default(),
@@ -4735,7 +4797,9 @@ impl EngramState {
             .map(|refusal| refusal.clone())
             .unwrap_or_default();
         let sweep_halted = cloud::sweep_halted(snap.account_id);
-        let status = if sweep_halted.is_none()
+        let recovery_pending = self.restore_recovery_refusal();
+        let status = if recovery_pending.is_none()
+            && sweep_halted.is_none()
             && !snap.capture_halted
             && capture_failure_halted == Some(false)
             && !publish_loud
@@ -4768,6 +4832,9 @@ impl EngramState {
             catalog_write_failed: self.catalog_write_error.is_some(),
             capture_failure_halted,
         });
+        if let Some((_, reason)) = recovery_pending {
+            detail = format!("{reason}. {detail}");
+        }
         if let Some(halt) = &sweep_halted {
             detail = format!(
                 "Cloud cleanup stopped: {}; it needs an operator. {detail}",
@@ -4833,6 +4900,7 @@ impl EngramState {
                 code => json!(RunKind::name_for_metric_code(code)),
             },
             "activeRunCode": (active_run != 0).then_some(active_run),
+            "unrecoveredRestoreRuns": self.unrecovered_restore_runs.load(std::sync::atomic::Ordering::Relaxed),
             "lastVerify": last_verify_json(
                 snap.last_verify.as_ref(),
                 snap.last_verify_run.as_ref(),
@@ -4843,6 +4911,7 @@ impl EngramState {
             metrics["oldestOpAgeMs"] = json!(age_ms);
         }
         metrics["readinessRefused"] = json!(readiness_refusal);
+        metrics["restoreRecoveryFailures"] = self.restore_recovery_failures_json();
         (status, detail, metrics)
     }
 
@@ -6393,6 +6462,10 @@ impl EngramState {
         // generation captures them; null as for absentPortableSources. Added
         // after the literal above, which is at serde_json's macro recursion
         // limit.
+        status["unrecoveredRestoreRuns"] = json!(self
+            .unrecovered_restore_runs
+            .load(std::sync::atomic::Ordering::Relaxed));
+        status["restoreRecoveryFailures"] = self.restore_recovery_failures_json();
         status["refusedTableExclusions"] = refused_table_exclusions_json(latest_row.as_ref());
         status["pageDbVersionAges"] = page_db_version_ages;
         // The scheduler's last power and network-cost sample, with the
@@ -19022,6 +19095,51 @@ impl EngramState {
         removed
     }
 
+    fn restore_recovery_failures_json(&self) -> serde_json::Value {
+        let failures = self
+            .restore_recovery_failures
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        json!(failures
+            .iter()
+            .map(|(id, reason)| json!({"restoreId": id, "reason": reason}))
+            .collect::<Vec<_>>())
+    }
+
+    fn restore_recovery_refusal(&self) -> Option<(String, String)> {
+        let count = self
+            .unrecovered_restore_runs
+            .load(std::sync::atomic::Ordering::Acquire);
+        if count == 0 {
+            return None;
+        }
+        let failures = self
+            .restore_recovery_failures
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let ids = failures
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(("restore_recovery_pending".into(), format!("{count} restore runs need recovery before backups can run; restore ids: {ids}{}; inspect the journal and restart after repair", if count > failures.len() { " (additional ids omitted)" } else { "" })))
+    }
+
+    fn recovery_request_refusal(&self) -> Option<(String, String)> {
+        self.restore_recovery_refusal().or_else(|| {
+            // Do not start an internal-service writer while boot is still
+            // deciding whether any restored tree needs operator inspection.
+            (self.active_run.load(std::sync::atomic::Ordering::Acquire)
+                == RunKind::BootRecovery.metric_code())
+            .then(|| {
+                (
+                    "busy".into(),
+                    "boot recovery is running; only health and backup.status are available".into(),
+                )
+            })
+        })
+    }
+
     fn recover_pending_restore_runs(&self) -> Result<Vec<RecoveredRestoreRun>, ModuleError> {
         let Some(store) = self.store.as_ref() else {
             return Ok(Vec::new());
@@ -19029,6 +19147,12 @@ impl EngramState {
         let candidates = store.restore_recovery_candidates().map_err(|error| {
             ModuleError::Message(format!("list restore recovery runs: {error}"))
         })?;
+        self.unrecovered_restore_runs
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.restore_recovery_failures
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
@@ -19043,121 +19167,164 @@ impl EngramState {
             .data_dir();
         let source = StartupRecoverySource;
         let mut recovered = Vec::new();
+        let mut first_error = None;
+        let mut unrecovered = 0;
+        let mut failures = Vec::new();
 
         for restore_id in candidates {
-            let rows = RestoreRunRows::load(store, restore_id).map_err(|error| {
-                ModuleError::Message(format!(
-                    "read restore run {} for recovery: {error}",
-                    hex16(&restore_id)
-                ))
-            })?;
-            let work_dir = data_dir.join("restore").join(hex16(&restore_id));
-            let needs_rollback = rows.iter().any(|row| {
-                matches!(
-                    row.state.as_str(),
-                    "installing" | "installed" | "validated_offline"
-                )
-            });
-            let work_dirs = match rows
-                .iter()
-                .map(|row| rows.work_dir(row, &work_dir).map_err(ModuleError::Message))
-                .collect::<Result<Vec<_>, _>>()
-            {
-                Ok(work_dirs) => work_dirs,
-                // Old completed records may lack readable recovery metadata. If
-                // no store-local undo remains, leave them untouched rather than
-                // preventing startup; unreadable paths never authorize mutation.
-                Err(_)
-                    if !needs_rollback
-                        && matches!(
-                            restore_undo_root_has_entries(&work_dir.join("undo")),
-                            Ok(false)
-                        ) =>
+            // A broken run must not prevent independent journals from being
+            // reconciled. Keep its error for startup after visiting every run.
+            let result = (|| -> Result<Option<RecoveredRestoreRun>, ModuleError> {
+                let rows = RestoreRunRows::load(store, restore_id).map_err(|error| {
+                    ModuleError::Message(format!(
+                        "read restore run {} for recovery: {error}",
+                        hex16(&restore_id)
+                    ))
+                })?;
+                let work_dir = data_dir.join("restore").join(hex16(&restore_id));
+                let needs_rollback = rows.iter().any(|row| {
+                    matches!(
+                        row.state.as_str(),
+                        "installing" | "installed" | "validated_offline"
+                    )
+                });
+                let work_dirs = match rows
+                    .iter()
+                    .map(|row| rows.work_dir(row, &work_dir).map_err(ModuleError::Message))
+                    .collect::<Result<Vec<_>, _>>()
                 {
-                    continue
+                    Ok(work_dirs) => work_dirs,
+                    // Old completed records may lack readable recovery metadata. If
+                    // no store-local undo remains, leave them untouched rather than
+                    // preventing startup; unreadable paths never authorize mutation.
+                    Err(_)
+                        if !needs_rollback
+                            && matches!(
+                                restore_undo_root_has_entries(&work_dir.join("undo")),
+                                Ok(false)
+                            ) =>
+                    {
+                        return Ok(None)
+                    }
+                    Err(error) => return Err(error),
+                };
+                if !needs_rollback
+                    && work_dirs.iter().all(|work| {
+                        matches!(restore_undo_root_has_entries(&work.join("undo")), Ok(false))
+                    })
+                {
+                    return Ok(None);
                 }
-                Err(error) => return Err(error),
-            };
-            if !needs_rollback
-                && work_dirs.iter().all(|work| {
-                    matches!(restore_undo_root_has_entries(&work.join("undo")), Ok(false))
-                })
-            {
-                continue;
-            }
-            if !needs_rollback && work_dirs.iter().all(|work| work == &work_dir) {
-                // Validate IDs only when rollback or undo cleanup must act on
-                // per-entry paths. A missing undo directory, or one that can be
-                // listed and is empty, has no committed cleanup to perform.
-                match restore_undo_root_has_entries(&work_dir.join("undo")) {
-                    Ok(false) => continue,
-                    Ok(true) => {}
-                    Err(error) => {
-                        validate_restore_journal_rows(restore_id, &rows)?;
-                        return Err(ModuleError::Message(format!(
-                            "inspect restore run {} undo root for recovery: {error}",
-                            hex16(&restore_id)
-                        )));
+                if !needs_rollback && work_dirs.iter().all(|work| work == &work_dir) {
+                    // Validate IDs only when rollback or undo cleanup must act on
+                    // per-entry paths. A missing undo directory, or one that can be
+                    // listed and is empty, has no committed cleanup to perform.
+                    match restore_undo_root_has_entries(&work_dir.join("undo")) {
+                        Ok(false) => return Ok(None),
+                        Ok(true) => {}
+                        Err(error) => {
+                            validate_restore_journal_rows(restore_id, &rows)?;
+                            return Err(ModuleError::Message(format!(
+                                "inspect restore run {} undo root for recovery: {error}",
+                                hex16(&restore_id)
+                            )));
+                        }
+                    }
+                }
+
+                // If a run requiring action contains an entry ID that cannot be
+                // converted safely into a filesystem key, recovery might select the
+                // wrong live or undo path. Refuse this run and leave its trees intact.
+                validate_restore_journal_rows(restore_id, &rows)?;
+
+                let detail = rows.recovery_detail().map_err(|error| {
+                    ModuleError::Message(format!(
+                        "restore run {} recovery metadata: {error}",
+                        hex16(&restore_id)
+                    ))
+                })?;
+
+                let targets = rows
+                    .iter()
+                    .map(|row| {
+                        detail
+                            .target(&row.entry_id)
+                            .map(|target| (row.entry_id.clone(), target))
+                            .map_err(ModuleError::Message)
+                    })
+                    .collect::<Result<_, _>>()?;
+                let backup_dir = data_dir.join("restore-backups").join(hex16(&restore_id));
+                let run = engram_core::restore::RestoreRun {
+                    scratch_dirs: detail.scratch_dirs.clone(),
+                    targets,
+                    work_dir,
+                    source: &source,
+                    retain_backup_dir: detail.keep_backup.then_some(backup_dir.clone()),
+                    unconsented_backup_dir: Some(
+                        data_dir
+                            .join("restore-unconsented")
+                            .join(hex16(&restore_id)),
+                    ),
+                };
+                let mut journal = StoreJournal {
+                    store,
+                    restore_id,
+                    detail,
+                };
+                let recovery_plan = journal.detail.consented_plan.clone();
+                let outcome = run.recover(&recovery_plan, &mut journal).map_err(|error| {
+                    ModuleError::Message(format!(
+                        "recover restore run {}: {error:?}",
+                        hex16(&restore_id)
+                    ))
+                })?;
+                for entry_id in &outcome.ambiguous_entries {
+                    eprintln!("engram: restore run {} entry {} requires operator inspection; live and undo trees were preserved", hex16(&restore_id), entry_id);
+                }
+                if !outcome.ambiguous_entries.is_empty() {
+                    unrecovered += 1;
+                    if failures.len() < 16 {
+                        failures.push((
+                            hex16(&restore_id),
+                            "ambiguous_rollback: live and undo trees need operator inspection"
+                                .into(),
+                        ));
+                    }
+                }
+                Ok(Some(RecoveredRestoreRun {
+                    restore_id,
+                    rolled_back: outcome.rolled_back,
+                    retained_unconsented_data: outcome.retained_unconsented_data,
+                }))
+            })();
+            match result {
+                Ok(Some(run)) => recovered.push(run),
+                Ok(None) => {}
+                Err(error) => {
+                    unrecovered += 1;
+                    if failures.len() < 16 {
+                        failures.push((
+                            hex16(&restore_id),
+                            error.to_string().chars().take(512).collect(),
+                        ));
+                    }
+                    eprintln!(
+                        "engram: restore_recovery_failed restore_id={} reason={error}",
+                        hex16(&restore_id)
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(error);
                     }
                 }
             }
-
-            // If a run requiring action contains an entry ID that cannot be
-            // converted safely into a filesystem key, recovery might select the
-            // wrong live or undo path. Halt startup and leave every tree intact.
-            validate_restore_journal_rows(restore_id, &rows)?;
-
-            let detail = rows.recovery_detail().map_err(|error| {
-                ModuleError::Message(format!(
-                    "restore run {} recovery metadata: {error}",
-                    hex16(&restore_id)
-                ))
-            })?;
-
-            let targets = rows
-                .iter()
-                .map(|row| {
-                    detail
-                        .target(&row.entry_id)
-                        .map(|target| (row.entry_id.clone(), target))
-                        .map_err(ModuleError::Message)
-                })
-                .collect::<Result<_, _>>()?;
-            let backup_dir = data_dir.join("restore-backups").join(hex16(&restore_id));
-            let run = engram_core::restore::RestoreRun {
-                scratch_dirs: detail.scratch_dirs.clone(),
-                targets,
-                work_dir,
-                source: &source,
-                retain_backup_dir: detail.keep_backup.then_some(backup_dir.clone()),
-                unconsented_backup_dir: Some(
-                    data_dir
-                        .join("restore-unconsented")
-                        .join(hex16(&restore_id)),
-                ),
-            };
-            let mut journal = StoreJournal {
-                store,
-                restore_id,
-                detail,
-            };
-            let recovery_plan = journal.detail.consented_plan.clone();
-            let outcome = run.recover(&recovery_plan, &mut journal).map_err(|error| {
-                ModuleError::Message(format!(
-                    "recover restore run {}: {error:?}",
-                    hex16(&restore_id)
-                ))
-            })?;
-            for entry_id in &outcome.ambiguous_entries {
-                eprintln!("engram: restore run {} entry {} requires operator inspection; live and undo trees were preserved", hex16(&restore_id), entry_id);
-            }
-            recovered.push(RecoveredRestoreRun {
-                restore_id,
-                rolled_back: outcome.rolled_back,
-                retained_unconsented_data: outcome.retained_unconsented_data,
-            });
         }
-        Ok(recovered)
+        *self
+            .restore_recovery_failures
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = failures;
+        self.unrecovered_restore_runs
+            .store(unrecovered, std::sync::atomic::Ordering::Release);
+        first_error.map_or(Ok(recovered), Err)
     }
 
     /// At boot, resolve Prepared rows whose temp and undo paths are both absent.
@@ -20534,6 +20701,7 @@ impl EngramState {
                 target_root: target_root.map(PathBuf::from).unwrap_or_default(),
                 keep_backup,
                 consented_plan: Vec::new(),
+                preparations: Default::default(),
                 scratch_dirs,
                 targets: if target_root.is_none() {
                     targets
@@ -20848,6 +21016,9 @@ fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
             );
         }
     }
+    if let Some((_, reason)) = state.restore_recovery_refusal() {
+        return Err(ModuleError::Message(reason));
+    }
     for path in state.reclaim_prepared_restore_entry_temp_dirs() {
         eprintln!(
             "engram: boot reclaim removed prepared restore entry temp {}",
@@ -20997,6 +21168,19 @@ fn journal_scratch_roots(store: &engram_store::EngramStore, data_dir: &Path) -> 
     roots.into_iter().collect()
 }
 
+/// Unresolved restores keep diagnostics available, but never start background
+/// work beside an unvalidated tree. Other boot failures remain fatal.
+fn boot_recovery_allows_work(
+    state: &EngramState,
+    result: Result<(), ModuleError>,
+) -> Result<bool, ModuleError> {
+    if let Some((_, reason)) = state.restore_recovery_refusal() {
+        eprintln!("engram: restore_recovery_pending: {reason}");
+        return Ok(false);
+    }
+    result.map(|()| true)
+}
+
 async fn module_loop<R>(
     read_half: &mut R,
     writer: mpsc::Sender<Frame>,
@@ -21052,6 +21236,8 @@ where
         repo_roots_override: Default::default(),
         run_slot: Default::default(),
         active_run: Default::default(),
+        unrecovered_restore_runs: Default::default(),
+        restore_recovery_failures: Default::default(),
         #[cfg(test)]
         run_acquisitions: Default::default(),
         #[cfg(test)]
@@ -21106,7 +21292,9 @@ where
     let mut boot_finished = false;
     let mut schedulers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let boot_outcome = |joined: Result<Result<(), ModuleError>, tokio::task::JoinError>| {
-        joined.map_err(|join| ModuleError::Message(format!("boot recovery panicked: {join}")))?
+        let result = joined
+            .map_err(|join| ModuleError::Message(format!("boot recovery panicked: {join}")))?;
+        boot_recovery_allows_work(&state, result)
     };
 
     let result = async {
@@ -21120,13 +21308,15 @@ where
                     biased;
                     joined = &mut boot_task, if !boot_finished => {
                         boot_finished = true;
-                        boot_outcome(joined)?;
+                        let allow_work = boot_outcome(joined)?;
                         // §14 scheduler: a background cadence loop sampling OS
                         // signals and driving fleet captures. It lives exactly
                         // as long as the module loop (aborted on exit) and
                         // shares the run guard with manual runs.
-                        schedulers.push(tokio::spawn(scheduler_loop(Arc::clone(&state))));
-                        schedulers.push(tokio::spawn(session_scheduler_loop(Arc::clone(&state))));
+                        if allow_work {
+                            schedulers.push(tokio::spawn(scheduler_loop(Arc::clone(&state))));
+                            schedulers.push(tokio::spawn(session_scheduler_loop(Arc::clone(&state))));
+                        }
                     }
                     frame = &mut read => break frame,
                 }
@@ -22160,6 +22350,21 @@ async fn handle_frame(
                 .lock()
                 .map(|routes| routes.contains_key(&frame.header.channel))
                 .unwrap_or(false);
+            if agent_route {
+                if let Some((code, reason)) = state.recovery_request_refusal() {
+                    send_route_error(
+                        &writer,
+                        frame.header.ver,
+                        frame.header.channel,
+                        frame.header.epoch,
+                        frame.header.corr,
+                        &code,
+                        &reason,
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+            }
             tokio::spawn(async move {
                 let result = if agent_route {
                     let kind = state
@@ -22242,6 +22447,20 @@ async fn handle_control_request(
                 || session_door::is_target(&target)
                 || device_streams::is_target(&target)
             {
+                if let Some((code, reason)) = state.recovery_request_refusal() {
+                    let refusal = Frame::build_with_version(
+                        frame.header.ver,
+                        FrameType::Error,
+                        control_flags(),
+                        0,
+                        0,
+                        frame.header.corr,
+                        serde_json::to_vec(&ErrorBody::new(code, reason))
+                            .map_err(ModuleError::Json)?,
+                    )
+                    .map_err(|error| ModuleError::Message(error.to_string()))?;
+                    return send(writer, refusal).await;
+                }
                 state
                     .agent_routes
                     .lock()
@@ -22474,6 +22693,12 @@ async fn handle_management_request(
             .await;
         }
     };
+
+    if request.method != BACKUP_STATUS_OP {
+        if let Some((code, reason)) = state.recovery_request_refusal() {
+            return send_route_error(writer, ver, channel, epoch, corr, &code, &reason).await;
+        }
+    }
 
     if agent_sync::METHODS.contains(&request.method.as_str()) {
         return send_route_error(
@@ -29705,6 +29930,7 @@ mod tests {
                 consented_plan: Vec::new(),
                 scratch_dirs: Default::default(),
                 targets: Default::default(),
+                preparations: Default::default(),
             };
             let ids: Vec<_> = (0..count)
                 .map(|index| format!("resume/t{index:05}"))
@@ -29811,6 +30037,7 @@ mod tests {
                     consented_plan: Vec::new(),
                     scratch_dirs: Default::default(),
                     targets: Default::default(),
+                    preparations: Default::default(),
                 })
                 .unwrap(),
             )
@@ -29827,6 +30054,278 @@ mod tests {
             .unwrap();
         drop(store);
         (path, descriptor, live_entry)
+    }
+
+    #[test]
+    fn restore_journal_preparation_evidence_survives_reopen_and_progress() {
+        use engram_core::restore::{PreparedEntry, PreparedNode, RestoreJournal, RestoreState};
+        let id = [0x44; 16];
+        let (path, descriptor, _) = startup_restore_fixture(id, "prepared", false, true);
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        let detail = RestoreRunRows::load(&store, id)
+            .unwrap()
+            .recovery_detail()
+            .unwrap();
+        assert!(
+            detail.preparations.is_empty(),
+            "legacy metadata has no preparation field"
+        );
+        store.delete_restore_run(id).unwrap();
+        let expected = PreparedEntry {
+            nodes: std::collections::BTreeMap::from([(
+                "data.bin".into(),
+                PreparedNode {
+                    digest: *blake3::hash(b"verified bytes").as_bytes(),
+                    bytes: 14,
+                    symlink: false,
+                },
+            )]),
+            original_absent: false,
+        };
+        let mut journal = StoreJournal {
+            store: &store,
+            restore_id: id,
+            detail,
+        };
+        journal
+            .record_preparation("configs/tree", RestoreState::Prepared, expected.clone())
+            .unwrap();
+        journal
+            .record_preparation(
+                "other/tree",
+                RestoreState::Prepared,
+                PreparedEntry::default(),
+            )
+            .unwrap();
+        journal
+            .record("configs/tree", RestoreState::Installing)
+            .unwrap();
+        drop(journal);
+        drop(store);
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        let detail = RestoreRunRows::load(&store, id)
+            .unwrap()
+            .recovery_detail()
+            .unwrap();
+        assert_eq!(detail.preparations["configs/tree"], expected);
+        assert_eq!(detail.preparations["other/tree"], PreparedEntry::default());
+        assert_eq!(
+            restore_install_refusal(
+                "configs/tree",
+                engram_core::restore::RestoreError::PreparedExpectationMissing {
+                    entry_id: "configs/tree".into()
+                },
+                &[]
+            )
+            .0,
+            "restore_prepared_expectation_missing"
+        );
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn restore_recovery_before_park_leaves_zero_unrecovered_runs() {
+        use engram_core::restore::{
+            PlannedAction, PlannedChange, PreparedEntry, PreparedNode, RestoreJournal, RestoreState,
+        };
+        let _kdf_slot = crate::test_support::kdf();
+        let id = [0x46; 16];
+        let (path, descriptor, live) = startup_restore_fixture(id, "prepared", false, true);
+        std::fs::write(live.join("data.bin"), b"original data").unwrap();
+        let before = std::fs::read(live.join("data.bin")).unwrap();
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        let mut detail = RestoreRunRows::load(&store, id)
+            .unwrap()
+            .recovery_detail()
+            .unwrap();
+        detail.consented_plan = vec![PlannedChange {
+            entry_id: "configs/tree".into(),
+            path: "data.bin".into(),
+            action: PlannedAction::Replace,
+            bytes: 11,
+            target_fingerprint: Some(*blake3::hash(b"file\0original data").as_bytes()),
+        }];
+        store.delete_restore_run(id).unwrap();
+        let mut journal = StoreJournal {
+            store: &store,
+            restore_id: id,
+            detail,
+        };
+        journal
+            .record_preparation(
+                "configs/tree",
+                RestoreState::Installing,
+                PreparedEntry {
+                    nodes: std::collections::BTreeMap::from([(
+                        "data.bin".into(),
+                        PreparedNode {
+                            digest: *blake3::hash(b"replacement").as_bytes(),
+                            bytes: 11,
+                            symlink: false,
+                        },
+                    )]),
+                    original_absent: false,
+                },
+            )
+            .unwrap();
+        drop(journal);
+        drop(store);
+        assert!(!path
+            .join("restore")
+            .join(hex16(&id))
+            .join("undo/configs_tree")
+            .exists());
+
+        let state = startup_restore_state(&path, &descriptor);
+        let recovered = state.recover_pending_restore_runs().unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].rolled_back, vec!["configs/tree"]);
+        assert_eq!(std::fs::read(live.join("data.bin")).unwrap(), before);
+        assert_eq!(
+            state.store.as_ref().unwrap().restore_rows(id).unwrap()[0].state,
+            "rolled_back"
+        );
+        assert_eq!(state.status(&json!({}))["unrecoveredRestoreRuns"], 0);
+        assert!(state.restore_recovery_refusal().is_none());
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn restore_recovery_continues_after_bad_run() {
+        let _kdf_slot = crate::test_support::kdf();
+        let bad = [0x01; 16];
+        let good = [0x02; 16];
+        let (path, descriptor, live) = startup_restore_fixture(good, "installed", true, true);
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        store
+            .put_restore_state(&engram_store::RestoreRow {
+                restore_id: bad,
+                entry_id: "configs/tree".into(),
+                state: "installed".into(),
+                detail_blob: Some(b"invalid".to_vec()),
+            })
+            .unwrap();
+        assert_eq!(
+            store.restore_recovery_candidates().unwrap(),
+            vec![bad, good]
+        );
+        drop(store);
+        let state = startup_restore_state(&path, &descriptor);
+        let _ = state.recover_pending_restore_runs();
+        assert_eq!(state.status(&json!({}))["unrecoveredRestoreRuns"], 1);
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(store.restore_rows(good).unwrap()[0].state, "rolled_back");
+        assert_eq!(store.restore_rows(bad).unwrap()[0].state, "installed");
+        assert_eq!(
+            std::fs::read(live.join("data.bin")).unwrap(),
+            b"pre-restore data"
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_recovery_pending_serves_health_and_status_but_no_work() {
+        let _kdf_slot = crate::test_support::kdf();
+        let id = [0x45; 16];
+        let (path, descriptor, _) = startup_restore_fixture(id, "installed", true, false);
+        let state = Arc::new(startup_restore_state(&path, &descriptor));
+        let error = state
+            .recover_pending_restore_runs()
+            .err()
+            .expect("recovery must refuse this run");
+        assert!(
+            !boot_recovery_allows_work(&state, Err(error)).unwrap(),
+            "neither scheduler may start"
+        );
+        assert!(
+            !boot_recovery_allows_work(&state, Ok(())).unwrap(),
+            "ambiguous outcomes must also block schedulers"
+        );
+        let (tx, mut rx) = mpsc::channel(EGRESS_BUFFER);
+        let health = Frame::build(
+            FrameType::Request,
+            control_flags(),
+            0,
+            0,
+            50,
+            serde_json::to_vec(&ModuleControlRequest::HealthCheck {}).unwrap(),
+        )
+        .unwrap();
+        handle_frame(health, &tx, &state).await.unwrap();
+        let reply = rx.recv().await.unwrap();
+        let ModuleControlResponse::HealthCheck {
+            status,
+            detail,
+            metrics,
+        } = serde_json::from_slice(&reply.body).unwrap()
+        else {
+            panic!("health reply")
+        };
+        assert_eq!(status, HealthStatus::Degraded);
+        assert!(detail.unwrap().contains(&hex16(&id)));
+        let metrics = metrics.unwrap();
+        assert_eq!(metrics["unrecoveredRestoreRuns"], 1);
+        assert_eq!(
+            metrics["restoreRecoveryFailures"][0]["restoreId"],
+            hex16(&id)
+        );
+        for method in MANAGEMENT_OPS {
+            let request = Frame::build(
+                FrameType::Request,
+                control_flags(),
+                7,
+                1,
+                51,
+                serde_json::to_vec(&json!({"method":method,"params":{}})).unwrap(),
+            )
+            .unwrap();
+            handle_management_request(request, &tx, &state)
+                .await
+                .unwrap();
+            let reply = rx.recv().await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+            if *method == BACKUP_STATUS_OP {
+                assert_eq!(reply.header.ty, FrameType::Response);
+                assert_eq!(body["result"]["unrecoveredRestoreRuns"], 1);
+            } else {
+                assert_eq!(reply.header.ty, FrameType::Error, "{method}");
+                assert_eq!(body["code"], "restore_recovery_pending", "{method}");
+                assert!(body["message"].as_str().unwrap().contains(&hex16(&id)));
+            }
+        }
+        for kind in [
+            agent_sync::BindingKind::AgentSync,
+            agent_sync::BindingKind::SessionDoor,
+            agent_sync::BindingKind::DeviceStreams,
+        ] {
+            state.agent_routes.lock().unwrap().insert(
+                8,
+                agent_sync::Binding {
+                    kind,
+                    epoch: 1,
+                    principal: None,
+                    scoped: false,
+                },
+            );
+            let request = Frame::build(
+                FrameType::Request,
+                control_flags(),
+                8,
+                1,
+                52,
+                b"{}".to_vec(),
+            )
+            .unwrap();
+            handle_frame(request, &tx, &state).await.unwrap();
+            let reply = rx.recv().await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(body["code"], "restore_recovery_pending");
+        }
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -30350,6 +30849,7 @@ mod tests {
             consented_plan: Vec::new(),
             scratch_dirs: std::collections::BTreeMap::from([(id.into(), scratch.clone())]),
             targets: std::collections::BTreeMap::from([(id.into(), live.clone())]),
+            preparations: Default::default(),
         };
         store
             .put_restore_state(&engram_store::RestoreRow {
@@ -30599,7 +31099,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_still_halts_for_active_run_with_legacy_invalid_entry_id() {
+    async fn restore_startup_quarantines_active_run_with_legacy_invalid_entry_id() {
         let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xAB; 16];
         let (path, descriptor, live_entry) =
@@ -30610,9 +31110,16 @@ mod tests {
         std::fs::create_dir_all(&work_dir).unwrap();
         std::fs::write(&witness, b"must remain quarantined").unwrap();
 
-        let error = production_startup_result(&descriptor).await.unwrap_err();
+        let state = startup_restore_state(&path, &descriptor);
+        let error = state
+            .recover_pending_restore_runs()
+            .err()
+            .expect("recovery must refuse this run");
 
         assert!(error.to_string().contains("unsafe or aliasing entry IDs"));
+        assert!(!boot_recovery_allows_work(&state, Err(error)).unwrap());
+        drop(state);
+        production_startup_result(&descriptor).await.unwrap();
         assert_eq!(
             std::fs::read(live_entry.join("data.bin")).unwrap(),
             b"restored data",
@@ -30623,7 +31130,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_still_halts_for_committed_invalid_run_with_nonempty_undo_root() {
+    async fn restore_startup_quarantines_committed_invalid_run_with_nonempty_undo_root() {
         let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xAC; 16];
         let (path, descriptor, live_entry) =
@@ -30636,9 +31143,16 @@ mod tests {
         std::fs::create_dir_all(undo_witness.parent().unwrap()).unwrap();
         std::fs::write(&undo_witness, b"parked data").unwrap();
 
-        let error = production_startup_result(&descriptor).await.unwrap_err();
+        let state = startup_restore_state(&path, &descriptor);
+        let error = state
+            .recover_pending_restore_runs()
+            .err()
+            .expect("recovery must refuse this run");
 
         assert!(error.to_string().contains("unsafe or aliasing entry IDs"));
+        assert!(!boot_recovery_allows_work(&state, Err(error)).unwrap());
+        drop(state);
+        production_startup_result(&descriptor).await.unwrap();
         assert_eq!(
             std::fs::read(live_entry.join("data.bin")).unwrap(),
             b"restored data",
@@ -30649,7 +31163,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_refuses_committed_run_when_undo_root_cannot_be_enumerated() {
+    async fn restore_startup_quarantines_committed_run_when_undo_root_cannot_be_enumerated() {
         let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xAD; 16];
         let (path, descriptor, live_entry) =
@@ -30658,11 +31172,18 @@ mod tests {
         std::fs::create_dir_all(undo_root.parent().unwrap()).unwrap();
         std::fs::write(&undo_root, b"not a directory").unwrap();
 
-        let error = production_startup_result(&descriptor).await.unwrap_err();
+        let state = startup_restore_state(&path, &descriptor);
+        let error = state
+            .recover_pending_restore_runs()
+            .err()
+            .expect("recovery must refuse this run");
 
         assert!(error
             .to_string()
             .contains("inspect restore run adadadadadadadadadadadadadadadad undo root"));
+        assert!(!boot_recovery_allows_work(&state, Err(error)).unwrap());
+        drop(state);
+        production_startup_result(&descriptor).await.unwrap();
         assert_eq!(std::fs::read(&undo_root).unwrap(), b"not a directory");
         assert_eq!(
             std::fs::read(live_entry.join("data.bin")).unwrap(),
@@ -36926,6 +37447,8 @@ mod tests {
                 repo_roots_override: std::sync::Mutex::new(Some(Ok(Vec::new()))),
                 run_slot: Default::default(),
                 active_run: Default::default(),
+                unrecovered_restore_runs: Default::default(),
+                restore_recovery_failures: Default::default(),
                 run_acquisitions: Default::default(),
                 capture_environment_derivations: Default::default(),
                 verify_cloud_override: Default::default(),
