@@ -410,6 +410,18 @@ fn sql_page<B: SqlBackend>(
 /// enters the drain instead, and `drain` sets `v3_ready` after removing every
 /// late arrival. A late object has no charge record, so letting the sweep
 /// find it would subtract bytes these zeroed registers never held.
+/// An account created before v3 may never have had v3 tables: the wipe
+/// skips absent tables, and only v3 routes create them. Readers that bind to
+/// existing tables (the `/state` head readback) would then fail on the first
+/// read after the account turns ready, so create them in the same
+/// transaction that sets `v3_ready`.
+fn create_v3_schema<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
+    for ddl in super::store::SCHEMA.iter().chain(super::sessions::SCHEMA) {
+        exec(rows, ddl, &[])?;
+    }
+    Ok(())
+}
+
 fn finish_backup_wipe<B: SqlBackend>(rows: &SqlRows<B>, p: &Progress, now: u64) -> R<()> {
     let used = p
         .stream_bytes
@@ -424,6 +436,9 @@ fn finish_backup_wipe<B: SqlBackend>(rows: &SqlRows<B>, p: &Progress, now: u64) 
         })
         .transpose()
         .map_err(|e| RowsError::Storage(e.to_string()))?;
+    if drain.is_none() {
+        create_v3_schema(rows)?;
+    }
     exec(rows, "UPDATE v2_registers SET used_bytes=?,stream_bytes=?,wrapper_bytes=?,current_rank=0,unspent_allotment=0,claimed_bytes=0,claimed_objects=0,pending_claim_bytes=0,pending_claim_objects=0,abandoned_kept_bytes=0,abandoned_kept_objects=0,deleting_bytes=0,deleting_objects=0,uploaded_bytes=0,unknown_bytes=0,unknown_objects=0,open_claim_count=0,in_flight_deletion_count=0,event_seq=0,watermark=0,halted=0,v3_ready=?,backup_wiping=0,backup_wipe_progress=? WHERE id=1", &[used.try_into()?,p.stream_bytes.try_into()?,p.wrapper_bytes.try_into()?,i64::from(drain.is_none()).into(),drain.map_or(SqlParam::Null, SqlParam::Text)])?;
     if p.upload_deadline > now {
         exec(
@@ -580,6 +595,7 @@ pub(crate) async fn drain<B: SqlBackend + 'static>(
     let done = !page.truncated();
     rows.atomic(|| {
         if done {
+            create_v3_schema(rows)?;
             // The v3 counters stayed zero since the wipe: nothing could be
             // claimed while the account was not ready, and late uploads
             // never touch registers. The kept charge is streams and wrappers.

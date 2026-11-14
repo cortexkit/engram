@@ -408,10 +408,32 @@ fn publication_head_for_state<B: rows_sql::SqlBackend>(
         return Ok(None);
     }
     let store = crate::v3::store::SqlStore::existing(rows);
-    let Some(manifest_id) = store
-        .head(device)
-        .map_err(|e| RowsError::Storage(e.code().into()))?
-    else {
+    let head = match store.head(device) {
+        Ok(head) => head,
+        Err(error) => {
+            // An account created before v3 and wiped by a build that did not
+            // yet create the v3 schema is ready with no v3 tables until its
+            // first v3 write creates them. No table means no head. Probe only on failure, so
+            // a healthy read costs nothing extra.
+            #[derive(serde::Deserialize)]
+            struct Name {
+                #[allow(dead_code)]
+                name: String,
+            }
+            let present = rows
+                .counting()
+                .query_typed::<Name>(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='v3_floors'",
+                    &[],
+                )
+                .map_err(RowsError::Storage)?;
+            if present.is_empty() {
+                return Ok(None);
+            }
+            return Err(RowsError::Storage(error.code().into()));
+        }
+    };
+    let Some(manifest_id) = head else {
         return Ok(None);
     };
     #[derive(serde::Deserialize)]
@@ -447,8 +469,17 @@ mod state_head_tests {
     };
     use std::sync::Arc;
 
+    /// How the head query behaves: answers, fails because `v3_floors` is
+    /// absent, or fails while the table exists (any other storage error).
+    #[derive(Clone, Copy, PartialEq)]
+    enum HeadTable {
+        Present,
+        Absent,
+        Broken,
+    }
+
     struct ReadOnlyBackend {
-        missing_head_table: bool,
+        head_table: HeadTable,
     }
 
     impl SqlBackend for ReadOnlyBackend {
@@ -462,10 +493,16 @@ mod state_head_tests {
             _: &[SqlParam],
         ) -> std::result::Result<Vec<Vec<u8>>, String> {
             let value = if sql.starts_with("SELECT head FROM v3_floors") {
-                if self.missing_head_table {
-                    return Err("no such table: v3_floors".into());
+                match self.head_table {
+                    HeadTable::Present => serde_json::json!({"head":vec![5u8;16]}),
+                    HeadTable::Absent => return Err("no such table: v3_floors".into()),
+                    HeadTable::Broken => return Err("database disk image is malformed".into()),
                 }
-                serde_json::json!({"head":vec![5u8;16]})
+            } else if sql.starts_with("SELECT name FROM sqlite_master") {
+                if self.head_table == HeadTable::Absent {
+                    return Ok(Vec::new());
+                }
+                serde_json::json!({"name":"v3_floors"})
             } else if sql.starts_with("SELECT rank,head_hash FROM v3_generations") {
                 serde_json::json!({"rank":7,"head_hash":vec![6u8;32]})
             } else {
@@ -491,23 +528,27 @@ mod state_head_tests {
 
     #[test]
     fn v3_state_head_projection_has_zero_writes_and_never_prepares_schema() {
-        for missing_head_table in [false, true] {
+        for head_table in [HeadTable::Present, HeadTable::Absent, HeadTable::Broken] {
             let rows = SqlRows::new(CountingSql::new(
-                Arc::new(ReadOnlyBackend { missing_head_table }),
+                Arc::new(ReadOnlyBackend { head_table }),
                 RequestCounters::new(Arc::new(InstanceGauge::new("state-head".into()))),
             ));
             let result = publication_head_for_state(&rows, [4; 16], true);
-            if missing_head_table {
-                assert!(
-                    result.is_err(),
-                    "missing v3 tables must not fall back or be repaired by a read"
-                );
-            } else {
-                let head = result.unwrap().unwrap();
-                assert_eq!(head.manifest_id, [5; 16]);
-                assert_eq!(head.head_hash, [6; 32]);
-                assert_eq!(head.rank, 7);
-                assert_eq!(rows.counting().counters().snapshot().rows_read, 2);
+            match head_table {
+                HeadTable::Present => {
+                    let head = result.unwrap().unwrap();
+                    assert_eq!(head.manifest_id, [5; 16]);
+                    assert_eq!(head.head_hash, [6; 32]);
+                    assert_eq!(head.rank, 7);
+                    assert_eq!(rows.counting().counters().snapshot().rows_read, 2);
+                }
+                // An account created before v3 can be ready after its wipe
+                // before any v3 write has created its tables. With no head table no head can exist,
+                // so the read answers "no head" rather than failing /state.
+                HeadTable::Absent => assert!(result.unwrap().is_none()),
+                // Any other failure must still surface: only proven absence
+                // of the table may read as "no head".
+                HeadTable::Broken => assert!(result.is_err()),
             }
             assert_eq!(rows.counting().counters().snapshot().rows_written, 0);
         }
