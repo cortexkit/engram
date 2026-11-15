@@ -1006,7 +1006,7 @@ fn second_device_keeps_a_generation_it_published_after_the_wipe() {
 
 /// The halted second Mac's exact state: it joined the account through the
 /// ceremony with a keystore written before `cloud_account` existed, its local
-/// backup plane was cleared, it staged captures that never published, and it
+/// backup records were cleared, it staged captures that never published, and it
 /// holds no published generation. Its next backup must publish a fresh
 /// generation with no capture strike, rather than reuse its own staged
 /// objects, which no cloud source holds.
