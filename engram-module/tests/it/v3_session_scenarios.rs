@@ -293,6 +293,142 @@ async fn start_supervised_door(
     (module, stream, route)
 }
 
+#[test]
+fn session_door_offsets_watch_uses_declared_management_delivery_for_module_routes() {
+    async fn watch_frame(stream: &mut tokio::net::TcpStream) -> subc_protocol::Frame {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            subc_transport::read_frame(stream),
+        )
+        .await
+        .expect("offsets watch route did not answer")
+        .unwrap()
+        .expect("offsets watch route closed")
+    }
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf_slot = support::kdf();
+    let _serial = serial();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (daemon, module, mut operator, operator_route, handle) =
+                open_supervised_engram_for_door().await;
+            let catalog = control_rpc(&mut operator, 2, json!({"op":"catalog.list"})).await;
+            let catalog: Value = serde_json::from_slice(&catalog.body).unwrap();
+            let engram = catalog["modules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|module| module["module_id"] == MODULE_ID)
+                .unwrap();
+            assert_eq!(
+                engram["operation_delivery"]["session.offsets_watch"],
+                "watch"
+            );
+            let refused = rpc_error(
+                &mut operator,
+                operator_route,
+                3,
+                "session.offsets_watch",
+                json!({"sessionRef":hex(&[0x91;16])}),
+            )
+            .await;
+            assert_eq!(refused["code"], "caller_forbidden");
+
+            let (participant, identity) = spawn_participant(&daemon, &handle, "mc", None).await;
+            let mut consumer = support::connect_consumer(&daemon.connection_file_path).await;
+            let opened = control_rpc(
+                &mut consumer,
+                1,
+                json!({"op":"route.open",
+            "target":{"kind":"management_surface","module_id":MODULE_ID},
+            "identity":subc_protocol::BindIdentity::new("offsets-watch-test","session-1"),
+            "consumer_identity":identity}),
+            )
+            .await;
+            assert_eq!(
+                opened.header.ty,
+                FrameType::Response,
+                "{}",
+                String::from_utf8_lossy(&opened.body)
+            );
+            let opened: Value = serde_json::from_slice(&opened.body).unwrap();
+            let channel = opened["route_channel"].as_u64().unwrap() as u16;
+            let epoch = opened["route_epoch"].as_u64().unwrap() as u32;
+            let request = subc_protocol::Frame::build(
+                FrameType::Request,
+                subc_protocol::Flags(
+                    subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false).0
+                        | subc_protocol::FLAG_SUBSCRIPTION,
+                ),
+                channel,
+                epoch,
+                44,
+                serde_json::to_vec(&json!({"method":"session.offsets_watch","params":{
+                    "sessionRef":hex(&[0x91;16]),"stream":"reserved:other"
+                }}))
+                .unwrap(),
+            )
+            .unwrap();
+            subc_transport::write_frame(&mut consumer, &request)
+                .await
+                .unwrap();
+            let notice = watch_frame(&mut consumer).await;
+            assert_eq!(
+                notice.header.ty,
+                FrameType::StreamData,
+                "{}",
+                String::from_utf8_lossy(&notice.body)
+            );
+            assert_eq!(
+                (
+                    notice.header.channel,
+                    notice.header.epoch,
+                    notice.header.corr
+                ),
+                (channel, epoch, 44)
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&notice.body).unwrap(),
+                json!({"durableOffset":0,"cloudOffset":0})
+            );
+            let cancel = subc_protocol::Frame::build(
+                FrameType::Cancel,
+                subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
+                channel,
+                epoch,
+                44,
+                vec![],
+            )
+            .unwrap();
+            subc_transport::write_frame(&mut consumer, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(
+                watch_frame(&mut consumer).await.header.ty,
+                FrameType::StreamEnd
+            );
+            let denied = rpc_error(
+                &mut consumer,
+                (channel, epoch),
+                45,
+                "backup.status",
+                json!({}),
+            )
+            .await;
+            assert_eq!(
+                denied["code"], "caller_forbidden",
+                "a module watch route must not gain operator methods"
+            );
+            drop((participant, module));
+        });
+}
+
 #[tokio::test]
 #[ignore = "supervised participant subprocess used by session_door_two_principals_replay_and_cache_from_real_worker"]
 async fn session_door_participant_child() {

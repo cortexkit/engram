@@ -71,7 +71,8 @@ const ADMIT: &str = "session.admit";
 const COVER: &str = "session.cover";
 const READ: &str = "session.read";
 const OFFSETS: &str = "session.offsets";
-const STREAM_METHODS: &[&str] = &[ADMIT, COVER, READ, OFFSETS];
+pub(crate) const OFFSETS_WATCH: &str = "session.offsets_watch";
+const STREAM_METHODS: &[&str] = &[ADMIT, COVER, READ, OFFSETS, OFFSETS_WATCH];
 
 /// The closed refusal contract for stream admission, coverage and reads.
 /// Keep this separate from retention: a pending handoff stops a writer, while
@@ -87,7 +88,7 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "caller_forbidden",
         methods: STREAM_METHODS,
-        meaning: "The caller needs a current, unscoped door binding with a daemon-attested module principal.",
+        meaning: "The caller needs a current, unscoped route binding with a daemon-attested module principal.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -146,7 +147,7 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     },
     RetentionRefusal {
         code: "container_handed_off",
-        methods: &[ADMIT],
+        methods: &[ADMIT, OFFSETS_WATCH],
         meaning: "This device handed off the container; stop this writer and continue on the receiver.",
         next: RefusalNext::Stop,
     },
@@ -1329,6 +1330,9 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
+    mod offsets_watch_tests {
+        include!("session_door/offsets_watch_tests.rs");
+    }
     use super::*;
     fn fixture() -> (session::TestDirectory, EngramState) {
         let mut id = [0; 16];

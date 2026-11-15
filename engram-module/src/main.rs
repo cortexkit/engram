@@ -38,6 +38,7 @@ mod repos;
 mod restore_unit;
 mod session;
 mod session_door;
+mod session_offsets_watch;
 mod signals;
 
 use std::{
@@ -3675,6 +3676,9 @@ struct EngramState {
     agent_sync_chain: agent_sync::ChainCache,
     agent_records: agent_sync::LocalRecords,
     agent_routes: std::sync::Mutex<std::collections::HashMap<u16, agent_sync::Binding>>,
+    management_routes:
+        std::sync::Mutex<std::collections::HashMap<u16, session_offsets_watch::Binding>>,
+    offsets_watches: session_offsets_watch::Watches,
     /// The last computed readable repo listing, keyed by newest generation
     /// identity. Status reuses the cached rows while the generation is
     /// unchanged instead of reopening the manifest root and index pieces on
@@ -3724,6 +3728,8 @@ impl Default for EngramState {
             agent_sync_chain: Default::default(),
             agent_records: Default::default(),
             agent_routes: Default::default(),
+            management_routes: Default::default(),
+            offsets_watches: Default::default(),
             repo_listing_cache: Default::default(),
             repo_piece_decode_count: std::sync::atomic::AtomicUsize::new(0),
             readiness_refusal: Default::default(),
@@ -21492,6 +21498,8 @@ where
         agent_sync_chain: Default::default(),
         agent_records: Default::default(),
         agent_routes: Default::default(),
+        management_routes: Default::default(),
+        offsets_watches: Default::default(),
         repo_listing_cache: Default::default(),
         #[cfg(test)]
         repo_piece_decode_count: Default::default(),
@@ -22526,11 +22534,37 @@ async fn handle_frame(
             send(writer, pong).await?;
             Ok(true)
         }
-        FrameType::Goodbye if frame.header.channel == 0 => Ok(false),
+        FrameType::Goodbye if frame.header.channel == 0 => {
+            let channels: Vec<_> = state
+                .management_routes
+                .lock()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect();
+            for channel in channels {
+                state.offsets_watches.close_route(channel, None);
+            }
+            Ok(false)
+        }
         FrameType::Goodbye => {
+            state
+                .offsets_watches
+                .close_route(frame.header.channel, Some(frame.header.epoch));
+            state
+                .management_routes
+                .lock()
+                .unwrap()
+                .retain(|&channel, binding| {
+                    channel != frame.header.channel || binding.epoch != frame.header.epoch
+                });
             if let Ok(mut routes) = state.agent_routes.lock() {
                 routes.remove(&frame.header.channel);
             }
+            Ok(true)
+        }
+        FrameType::Cancel => {
+            state.offsets_watches.cancel(&frame);
             Ok(true)
         }
         FrameType::Request if frame.header.channel == 0 => {
@@ -22603,6 +22637,40 @@ async fn handle_frame(
                     .await?;
                     return Ok(true);
                 }
+            }
+            if !agent_route && session_offsets_watch::is_request(&frame) {
+                handle_management_request(frame, &writer, &state).await?;
+                return Ok(true);
+            }
+            // Classify module callers before spawning: a following route close
+            // removes the binding, but must not turn queued module work into
+            // an unbound operator request in the management handler.
+            let module_management = !agent_route
+                && state
+                    .management_routes
+                    .lock()
+                    .unwrap()
+                    .get(&frame.header.channel)
+                    .is_some_and(|binding| {
+                        binding.epoch != frame.header.epoch
+                            || binding.scoped
+                            || matches!(
+                                binding.principal,
+                                Some(subc_protocol::Principal::Reserved { .. })
+                            )
+                    });
+            if module_management {
+                send_route_error(
+                    &writer,
+                    frame.header.ver,
+                    frame.header.channel,
+                    frame.header.epoch,
+                    frame.header.corr,
+                    "caller_forbidden",
+                    "management operation requires an operator connection",
+                )
+                .await?;
+                return Ok(true);
             }
             tokio::spawn(async move {
                 let result = if agent_route {
@@ -22679,6 +22747,12 @@ async fn handle_control_request(
             principal,
             ..
         } => {
+            state.offsets_watches.close_route(route_channel, None);
+            state
+                .management_routes
+                .lock()
+                .unwrap()
+                .remove(&route_channel);
             if let Ok(mut routes) = state.agent_routes.lock() {
                 routes.remove(&route_channel);
             }
@@ -22738,10 +22812,6 @@ async fn handle_control_request(
             // connection key; another local process can hold it too.
             let reason = if scope.is_some() {
                 Some("engram management refuses scoped binds".to_string())
-            } else if let Some(subc_protocol::Principal::Reserved { module_id }) = principal {
-                Some(format!(
-                    "engram management refuses reserved principal {module_id}"
-                ))
             } else {
                 None
             };
@@ -22761,6 +22831,16 @@ async fn handle_control_request(
                 .map_err(|e| ModuleError::Message(e.to_string()))?;
                 return send(writer, refusal).await;
             }
+            // Reserved callers may bind for offsets watches only. Other
+            // management methods retain their operator-only admission below.
+            state.management_routes.lock().unwrap().insert(
+                route_channel,
+                session_offsets_watch::Binding {
+                    epoch,
+                    principal,
+                    scoped: scope.is_some(),
+                },
+            );
             ModuleControlResponse::RouteBindAck {}
         }
         ModuleControlRequest::HealthCheck {} => {
@@ -22933,6 +23013,35 @@ async fn handle_management_request(
         }
     };
 
+    if request.method == session_door::OFFSETS_WATCH {
+        return session_offsets_watch::start(frame, writer, state, request.params).await;
+    }
+    let forbidden = state
+        .management_routes
+        .lock()
+        .unwrap()
+        .get(&channel)
+        .is_some_and(|binding| {
+            binding.epoch != epoch
+                || binding.scoped
+                || matches!(
+                    binding.principal,
+                    Some(subc_protocol::Principal::Reserved { .. })
+                )
+        });
+    if forbidden {
+        return send_route_error(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            "caller_forbidden",
+            "management operation requires an operator connection",
+        )
+        .await;
+    }
+
     if request.method != BACKUP_STATUS_OP {
         if let Some((code, reason)) = state.recovery_request_refusal() {
             return send_route_error(writer, ver, channel, epoch, corr, &code, &reason).await;
@@ -23008,6 +23117,7 @@ async fn handle_management_request(
 /// exactly these (a test holds the two together), and the unknown-method
 /// refusal lists them.
 const MANAGEMENT_OPS: &[&str] = &[
+    session_door::OFFSETS_WATCH,
     BACKUP_STATUS_OP,
     BACKUP_RUN_OP,
     BACKUP_PUBLISH_OP,
@@ -23269,6 +23379,11 @@ fn manifest(module_id: &str) -> ModuleManifest {
             concurrency: Concurrency::ModuleManaged,
             operations: vec![
                 ManagementOperation {
+                    name: session_door::OFFSETS_WATCH.to_string(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("Watch the daemon-attested module's durable and cloud offsets without polling.".to_string()),
+                },
+                ManagementOperation {
                     name: BACKUP_STATUS_OP.to_string(),
                     kind: ManagementOperationKind::Query,
                     description: Some("Report capture, publish, retention and GC state for this device.".to_string()),
@@ -23443,6 +23558,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
     // consumes and self_signals remain undeclared rather than asserting an
     // authoritative empty list.
     .provenance(Some(manifest_provenance()))
+    .operation_delivery(std::collections::BTreeMap::from([(
+        session_door::OFFSETS_WATCH.to_string(),
+        subc_protocol::manifest::OperationDelivery::WATCH,
+    )]))
     .build()
 }
 
@@ -25249,18 +25368,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn management_reserved_bind_is_refused() {
+    async fn management_reserved_bind_only_allows_offsets_watch() {
         let _kdf_slot = crate::test_support::kdf();
         for module_id in ["alfonso", "quota", "engram"] {
+            let (tx, mut rx) = mpsc::channel::<Frame>(4);
+            let state = Arc::new(EngramState::default());
             let frame = management_bind_frame(
                 json!({"kind": "reserved", "module_id": module_id}),
                 serde_json::Value::Null,
             );
-            let error = management_bind_refusal(frame).await;
-            assert_eq!(
-                error.message,
-                format!("engram management refuses reserved principal {module_id}")
-            );
+            handle_frame(frame, &tx, &state).await.unwrap();
+            assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+            for method in MANAGEMENT_OPS
+                .iter()
+                .filter(|&&method| method != session_door::OFFSETS_WATCH)
+            {
+                let frame = Frame::build(
+                    FrameType::Request,
+                    control_flags(),
+                    9,
+                    3,
+                    43,
+                    serde_json::to_vec(&json!({"method":method,"params":{}})).unwrap(),
+                )
+                .unwrap();
+                handle_management_request(frame, &tx, &state).await.unwrap();
+                let error: ErrorBody =
+                    serde_json::from_slice(&rx.recv().await.unwrap().body).unwrap();
+                assert_eq!(error.code, "caller_forbidden", "{method}");
+            }
         }
     }
 
@@ -38096,6 +38232,8 @@ mod tests {
                 agent_sync_chain: Default::default(),
                 agent_records: Default::default(),
                 agent_routes: Default::default(),
+                management_routes: Default::default(),
+                offsets_watches: Default::default(),
                 repo_listing_cache: Default::default(),
                 repo_piece_decode_count: Default::default(),
                 consecutive_stale_dedup_self_heals: Default::default(),

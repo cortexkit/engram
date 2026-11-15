@@ -9,6 +9,47 @@ struct Fixture {
     store: EngramStore,
     keep_dir: bool,
 }
+
+#[test]
+fn offsets_signals_cover_trim_prune_takeover_and_compaction_journals() {
+    let f = fixture();
+    let s = &f.store;
+    let check = |path: &str, action: &dyn Fn()| {
+        crate::tests::expect_offsets_wake(s, SESSION, path, action);
+    };
+    check("trim request", &|| {
+        s.request_session_trim(SESSION, STREAM, 100, 3).unwrap();
+    });
+    let compact = plan(s, 100);
+    check("compaction publication", &|| {
+        s.put_writer_compaction_plan(SESSION, &compact, b"{}")
+            .unwrap();
+    });
+    check("compaction discard", &|| {
+        s.discard_writer_compaction_plan(SESSION, compact.token_header_hash, b"{}")
+            .unwrap();
+    });
+    s.put_writer_compaction_plan(SESSION, &compact, b"{}")
+        .unwrap();
+    check("compaction confirmation", &|| {
+        s.complete_writer_fold_plan(SESSION, compact.token_header_hash)
+            .unwrap();
+    });
+    s.put_session_root(&SessionRootRow {
+        session_ref: SESSION,
+        last_verified_token_hash: [1; 32],
+        token_seq: 2,
+    })
+    .unwrap();
+    check("prune", &|| {
+        assert!(s.prune_session_below_floors(SESSION, 2).unwrap() > 0);
+    });
+    lease(s, LeaseState::TakeoverVerify);
+    let confirmed = s.session_confirmed_state(SESSION).unwrap().unwrap();
+    check("takeover confirmation", &|| {
+        s.put_takeover_confirmed_state(SESSION, &confirmed).unwrap();
+    });
+}
 impl Fixture {
     fn new() -> Self {
         // A per-process counter keeps parallel fixtures apart: the system clock
@@ -322,6 +363,7 @@ fn compaction_plan_rechecks_seal_atomically_without_orphan_publication() {
     let concurrent = EngramStore {
         inner: s.inner.clone(),
         enrollment_generation: s.enrollment_generation,
+        session_changes: s.session_changes.clone(),
     };
     COMPACTION_PLAN_INTERLEAVE.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
@@ -348,6 +390,7 @@ fn compaction_plan_rechecks_seal_atomically_without_orphan_publication() {
     let concurrent = EngramStore {
         inner: s.inner.clone(),
         enrollment_generation: s.enrollment_generation,
+        session_changes: s.session_changes.clone(),
     };
     let (join_tx, join_rx) = std::sync::mpsc::channel();
     COMPACTION_CHECKED_INTERLEAVE.with(|hook| {

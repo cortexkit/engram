@@ -743,6 +743,8 @@ mod transport_tests {
             agent_sync_chain: Default::default(),
             agent_records: Default::default(),
             agent_routes: Default::default(),
+            management_routes: Default::default(),
+            offsets_watches: Default::default(),
             repo_listing_cache: Default::default(),
             repo_piece_decode_count: Default::default(),
             readiness_refusal: Default::default(),

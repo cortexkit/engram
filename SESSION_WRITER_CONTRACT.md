@@ -340,6 +340,30 @@ read offsets, and `session.cover` only when the caller must wait for cloud
 coverage. Its callers are admitted and refused exactly as for the other door
 methods.
 
+Management Query `session.offsets_watch {sessionRef}` has watch delivery, while
+`session.offsets` remains on session-door. Only a daemon-attested, unscoped module
+caller may open the watch; operator connections and scoped callers are refused
+`caller_forbidden`. As on session-door, the caller's module ID determines
+`reserved:<module_id>`; request fields cannot select another stream.
+
+Opening sends one notice whose body is exactly `{durableOffset, cloudOffset}`.
+An unknown session opens at `{durableOffset: 0, cloudOffset: 0}` and stays open.
+Subsequent notices carry the current pair whenever either value changes:
+admission advances the durable offset, and confirmed uploads, folds and
+checkpoints advance cloud coverage. Bursts coalesce, so retain only the newest
+notice, never sum notices. The watch makes no cloud calls and does not poll.
+Keep a slow `session.offsets` read as a backstop, and reopen a lost watch.
+
+Handing off the container or releasing it for a move ends the watch with
+`container_handed_off` (Stop); continue on the receiver. An idle lease release
+does not end it. The watch reports current state: a handoff undone or cleared
+before the watch observes it may not end the watch. Participants must still act
+on admit and read refusals, never on the watch's silence.
+Unenroll and backup wipe instead push the cleared pair, which
+may be `{durableOffset: 0, cloudOffset: 0}`, and leave the watch open. Clearing
+is the one case where `durableOffset` can go backwards: an admission using the
+old offset then refuses `offset_mismatch` with the new `expectedOffset`.
+
 Door `session.digest {sessionRef, end?}` returns
 `{end, digest, floor, midstate: {chaining, tail}}` for the daemon-attested
 caller's own stream. `end` defaults to the local durable end reported by
@@ -488,18 +512,18 @@ carried in the protocol error's `detail` object.
 
 | code | methods | meaning | next |
 | --- | --- | --- | --- |
-| `invalid_request` | `session.admit`, `session.cover`, `session.read`, `session.offsets` | A parameter is missing, malformed or out of range; fix `detail.field` before resending. | Stop |
-| `caller_forbidden` | `session.admit`, `session.cover`, `session.read`, `session.offsets` | The caller needs a current, unscoped door binding with a daemon-attested module principal. | Stop |
-| `stream_label_too_long` | `session.admit`, `session.cover`, `session.read`, `session.offsets` | The caller's module ID makes a stream label longer than 64 bytes; use a shorter module ID. | Stop |
-| `unavailable` | `session.admit`, `session.cover`, `session.read`, `session.offsets` | Storage, cloud access, authentication or complete range verification failed; retry after service or verified data is available. | Retry |
+| `invalid_request` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch` | A parameter is missing, malformed or out of range; fix `detail.field` before resending. | Stop |
+| `caller_forbidden` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch` | The caller needs a current, unscoped route binding with a daemon-attested module principal. | Stop |
+| `stream_label_too_long` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch` | The caller's module ID makes a stream label longer than 64 bytes; use a shorter module ID. | Stop |
+| `unavailable` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch` | Storage, cloud access, authentication or complete range verification failed; retry after service or verified data is available. | Retry |
 | `record_too_large` | `session.admit`, `session.read` | The payload or read limit exceeds `detail.cap`; send a smaller admission or page. | Stop |
-| `response_too_large` | `session.admit`, `session.cover`, `session.read`, `session.offsets` | The serialized reply exceeds `detail.cap`; the operation may have completed. Check offsets or state before a narrower request or repairing the oversized error source. | Stop |
+| `response_too_large` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch` | The serialized reply exceeds `detail.cap`; the operation may have completed. Check offsets or state before a narrower request or repairing the oversized error source. | Stop |
 | `offset_mismatch` | `session.admit` | The admission does not start at the current durable end; resend from `detail.expectedOffset`. | Stop |
 | `lease_acquiring` | `session.admit` | Lease acquisition is ambiguous or takeover verification is pending; clears after acquisition and import finish. | Retry |
 | `lease_unavailable` | `session.admit`, `session.cover`, `session.read` | Cloud work needs enrollment, a cloud target or a successful cloud exchange; retry once those are available (reads do not acquire a lease). | Retry |
 | `lease_held_elsewhere` | `session.admit` | Another device holds an unexpired lease; stop this writer and use the holder or arrange a handoff. | Stop |
 | `lease_not_writable` | `session.admit` | The local lease is in a non-writable terminal or handoff state; stop this writer and recover on the rightful holder. | Stop |
-| `container_handed_off` | `session.admit` | This device handed off the container; stop this writer and continue on the receiver. | Stop |
+| `container_handed_off` | `session.admit`, `session.offsets_watch` | This device handed off the container; stop this writer and continue on the receiver. | Stop |
 | `cut_pending_handoff` | `session.admit` | A cut fences admission while awaiting handoff; stop this writer. Before handoff starts, the device holding the local cut record can abandon the handoff with `cut.abort` and clear the fence. | Stop |
 | `offset_out_of_range` | `session.read` | The read starts past the stream or cut end; resend at or below `detail.streamEnd`. | Stop |
 | `below_floor` | `session.read` | The read starts below the committed trim floor; stop a cut-bound import because the requested bytes are no longer available through the door. For an unbound read, restart at `detail.floor` using its authenticated midstate. | Stop |

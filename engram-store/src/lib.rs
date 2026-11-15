@@ -2749,7 +2749,11 @@ pub struct PublishedHistory {
 pub struct EngramStore {
     inner: std::sync::Arc<SqliteStore>,
     enrollment_generation: Option<i64>,
+    session_changes: std::sync::Arc<session_changes::SessionChanges>,
 }
+
+mod session_changes;
+pub use session_changes::SessionChangeSubscription;
 
 /// A persisted dedup map read back from its chunk rows: the object id it was
 /// sealed under, the chunk bodies in sequence order, and the plaintext digest
@@ -2925,6 +2929,27 @@ fn wipe_backup_plane_rows(conn: &rusqlite::Connection) -> Result<(), rusqlite::E
 }
 
 impl EngramStore {
+    /// Register before reading a snapshot, so a racing commit cannot be missed.
+    /// The callback must only signal a reader: no payload, store reads, or I/O.
+    /// It runs after commit, outside store locks; panics are isolated from writes.
+    pub fn subscribe_session_changes(
+        &self,
+        session: [u8; 16],
+        signal: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> SessionChangeSubscription {
+        self.session_changes.subscribe(session, signal)
+    }
+
+    fn with_session_change<T>(
+        &self,
+        session: Option<[u8; 16]>,
+        f: impl FnOnce(&rusqlite::Connection) -> Result<T, rusqlite::Error>,
+    ) -> Result<T, EngramStoreError> {
+        let result = self.with_conn_fenced(f)?;
+        self.session_changes.notify(session);
+        Ok(result)
+    }
+
     fn with_conn_fenced<T>(
         &self,
         f: impl FnOnce(&rusqlite::Connection) -> Result<T, rusqlite::Error>,
@@ -3018,6 +3043,7 @@ impl EngramStore {
         Ok(Self {
             inner: std::sync::Arc::new(inner),
             enrollment_generation: None,
+            session_changes: Default::default(),
         })
     }
 
@@ -3040,6 +3066,7 @@ impl EngramStore {
         Ok(Self {
             inner: std::sync::Arc::clone(&self.inner),
             enrollment_generation: Some(generation),
+            session_changes: std::sync::Arc::clone(&self.session_changes),
         })
     }
 
@@ -4676,7 +4703,7 @@ impl EngramStore {
     /// Persist a lease row — called BEFORE the corresponding network
     /// call (the durability contract that makes every state resumable).
     pub fn put_lease_state(&self, row: &LeaseRow) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(row.session_ref), |conn| {
             conn.execute(
                 "INSERT INTO lease_state
                    (session_ref, state, classification_term,
@@ -4753,7 +4780,7 @@ impl EngramStore {
         expected: &LeaseRow,
         row: &LeaseRow,
     ) -> Result<bool, EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(row.session_ref), |conn| {
             let changed = conn.execute(
                 "UPDATE lease_state SET state=?2, classification_term=?3,
                  classification_token_hash=?4, classification_cloud_durable=?5,
@@ -5018,7 +5045,7 @@ impl EngramStore {
         } else {
             None
         };
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(session_ref), |conn| {
             let previous = conn.query_row(SESSION_WAL_HEAD_SQL, params![session_ref], |row| {
                 row.get::<_, i64>(0)
             })? as u64;
@@ -5058,7 +5085,7 @@ impl EngramStore {
                 "invalid session stream label".into(),
             ));
         }
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(session_ref), |conn| {
             append_record_conn(conn, session_ref, stream, from_offset, payload_len, &frame)
         })
     }
@@ -5096,7 +5123,7 @@ impl EngramStore {
             ));
         }
         cut_admission_interleave();
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(session_ref), |conn| {
             if let Some((cut_id, handed_off)) = cut_fence(conn, session_ref)? {
                 return Ok(DoorAppend::Fenced { cut_id, handed_off });
             }
@@ -5353,7 +5380,7 @@ impl EngramStore {
     }
 
     pub fn start_cut_handoff(&self, id: [u8; 16]) -> Result<CutOutcome, EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(None, |conn| {
             let Some(mut row) = cut_load(conn,id)? else { return Ok(CutOutcome::refused("not_found")); };
             if !row.local { return Ok(CutOutcome::refused("not_found")); }
             if row.state != CutState::Published { return Ok(CutOutcome::refused("cut_not_published")); }
@@ -5527,6 +5554,28 @@ impl EngramStore {
         }).map_err(Into::into)
     }
 
+    /// Read a consistent pair while the module decodes its opaque confirmation
+    /// journal. Keeping all three reads on one connection prevents a concurrent
+    /// admission and confirmation from producing cloud coverage past the end.
+    pub fn session_stream_offset_snapshot(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        confirmed_seq: impl FnOnce(Option<&[u8]>) -> Result<u64, String>,
+    ) -> Result<(u64, u64), EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let journal: Option<Vec<u8>> = conn.query_row(
+                "SELECT fold_recovery_journal FROM writer_fold_state WHERE session_ref=?1",
+                params![session], |row| row.get(0)).optional()?.flatten();
+            let seq = confirmed_seq(journal.as_deref()).map_err(|error| index_error(&error))?;
+            let end = conn.query_row(
+                "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
+                params![session, stream], |row| row.get::<_, i64>(0)).optional()?.unwrap_or(0) as u64;
+            let cloud = retention::covered_offset(conn, session, stream, seq)?.unwrap_or(0);
+            Ok((end, cloud))
+        }).map_err(Into::into)
+    }
+
     /// Merge verified cloud stream ends during takeover; local admission can
     /// already extend that prefix, so importing it must never rewind a cursor.
     pub fn import_session_stream_offsets(
@@ -5534,7 +5583,7 @@ impl EngramStore {
         session_ref: [u8; 16],
         offsets: &std::collections::BTreeMap<String, u64>,
     ) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(session_ref), |conn| {
             let mut insert = conn.prepare("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset WHERE end_offset<excluded.end_offset")?;
             for (stream, offset) in offsets {
                 let end = i64::try_from(*offset).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -6554,7 +6603,7 @@ impl EngramStore {
         session_ref: [u8; 16],
         journal: &[u8],
     ) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(session_ref), |conn| {
             conn.execute(
                 "INSERT INTO writer_fold_state(session_ref,fold_recovery_journal)
                  VALUES(?1,?2)
@@ -6669,7 +6718,7 @@ impl EngramStore {
         session_ref: [u8; 16],
         token_header_hash: [u8; 32],
     ) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(session_ref), |conn| {
             let bytes: Option<Vec<u8>> = conn.query_row("SELECT pending_fold FROM writer_fold_state WHERE session_ref=?1", params![session_ref], |row| row.get(0)).optional()?.flatten();
             let Some(bytes) = bytes else {
                 let completed: Option<Vec<u8>> = conn.query_row("SELECT completed_header_hash FROM writer_fold_watermarks WHERE session_ref=?1", params![session_ref], |row| row.get(0)).optional()?;
@@ -6740,7 +6789,7 @@ impl EngramStore {
         journal: &[u8],
         retry_at: u64,
     ) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(session), |conn| {
             let pending: Vec<u8> = conn.query_row("SELECT pending_fold FROM writer_fold_state WHERE session_ref=?1", params![session], |r| r.get(0))?;
             let StoredWriterFold::Plan(plan) = serde_json::from_slice(&pending).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(e)))?;
             if plan != *expected { return Err(store_conflict("expired fold changed during replan")); }
@@ -6768,7 +6817,7 @@ impl EngramStore {
         pending_header: Option<[u8; 32]>,
         journal: &[u8],
     ) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(session_ref), |conn| {
             let uploaded: Option<i64> = conn.query_row("SELECT uploaded_through FROM writer_upload_watermarks WHERE session_ref=?1", params![session_ref], |row| row.get(0)).optional()?;
             if uploaded.is_some_and(|at| at as u64 > confirmed_through) {
                 return Err(store_conflict("confirmed session head regressed"));
@@ -6853,7 +6902,7 @@ impl EngramStore {
     ) -> Result<(), EngramStoreError> {
         let bytes =
             serde_json::to_vec(tail).map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(tail.claim.session_ref), |conn| {
             if let Some(receipt) = receipt {
                 if receipt.object_id.0 != tail.claim.object_id { return Err(store_conflict("receipt names a different tail")); }
                 insert_session_receipt_v3(conn, tail.claim.session_ref, receipt)?;
@@ -6922,7 +6971,7 @@ impl EngramStore {
     /// (`wipe_backup_plane_rows`). Migration 58 runs the same wipe once at
     /// open; this entry point keeps an account wiped again later consistent.
     pub fn wipe_backup_plane(&self) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(wipe_backup_plane_rows)
+        self.with_session_change(None, wipe_backup_plane_rows)
     }
 
     pub fn backup_wipe_journal(&self) -> Result<Option<BackupWipeJournal>, EngramStoreError> {
@@ -6980,7 +7029,7 @@ impl EngramStore {
         journal: &BackupWipeJournal,
         result: Option<&str>,
     ) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(None, |conn| {
             let next = match journal.phase.as_str() {
                 "prepared" if result.is_none() => "cloud_complete",
                 "cloud_complete" if result.is_none() => "local_cleared",
@@ -7027,7 +7076,7 @@ impl EngramStore {
                 "an adopted backup wipe needs its signed act".into(),
             ));
         }
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(None, |conn| {
             let changed = conn.execute("INSERT INTO backup_wipe_journal(id,account_id,record_wire,phase,result_json) VALUES(1,?1,?2,'complete',?3) ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,record_wire=excluded.record_wire,phase='complete',result_json=excluded.result_json WHERE backup_wipe_journal.phase='complete' AND backup_wipe_journal.record_wire<>excluded.record_wire", params![account_id, record_wire, result_json])?;
             if changed == 1 {
                 wipe_backup_plane_rows(conn)?;
@@ -7103,7 +7152,7 @@ impl EngramStore {
         roots.sort_unstable();
         roots.dedup();
         let roots: Vec<u8> = roots.into_iter().flatten().collect();
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(session), |conn| {
             let current: Option<Vec<u8>> = conn.query_row("SELECT request FROM session_cas_intents_v3 WHERE session_ref=?1", params![session], |row| row.get(0)).optional()?;
             if current.as_deref().is_some_and(|bytes| bytes != request) { return Err(store_conflict("session CAS intent changed")); }
             let changed = conn.execute("INSERT INTO session_protected_unions(session_ref,token_object_id,token_seq,roots) VALUES(?1,?2,?3,?4) ON CONFLICT(session_ref) DO UPDATE SET token_object_id=excluded.token_object_id,token_seq=excluded.token_seq,roots=excluded.roots WHERE excluded.token_seq>token_seq OR (excluded.token_seq=token_seq AND excluded.token_object_id=token_object_id AND excluded.roots=roots)", params![session,token,sql_u64(seq)?,roots])?;
@@ -7576,7 +7625,7 @@ impl EngramStore {
     /// forgotten by default, which is what unenroll means, and anything that
     /// must survive has to satisfy `STORE_OWNED_TABLE_PREFIX` explicitly.
     pub fn clear_for_unenroll(&self) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(None, |conn| {
             let generation: i64 = conn.query_row(
                 "SELECT enrollment_generation FROM generation_seq_watermark WHERE id=1",
                 [],
@@ -7946,6 +7995,193 @@ impl EngramStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(crate) fn expect_offsets_wake<T>(
+        store: &EngramStore,
+        session: [u8; 16],
+        path: &str,
+        action: impl FnOnce() -> T,
+    ) -> T {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let signal = std::sync::Arc::clone(&count);
+        let _subscription = store.subscribe_session_changes(
+            session,
+            std::sync::Arc::new(move || {
+                signal.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+        let result = action();
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{path} must signal after committing"
+        );
+        result
+    }
+
+    #[test]
+    fn offsets_signals_cover_admission_upload_checkpoint_fold_recovery_handoff_and_clears() {
+        let (dir, s) = store();
+        let session = [0xf1; 16];
+        expect_offsets_wake(&s, session, "record append", || cut_fixture(&s, session));
+        expect_offsets_wake(&s, session, "lease transition", || {
+            lease_in(&s, session, LeaseState::Active)
+        });
+        let scoped = s.enrollment_scope().unwrap();
+        expect_offsets_wake(&s, session, "door append through scoped handle", || {
+            assert!(matches!(
+                scoped
+                    .append_session_door_record(
+                        session,
+                        "reserved:mc",
+                        3,
+                        1,
+                        || true,
+                        |offset| engram_core::session_index::encode_record_frame(
+                            "reserved:mc",
+                            offset,
+                            b"d"
+                        )
+                        .map_err(|e| e.to_string())
+                    )
+                    .unwrap(),
+                DoorAppend::Record(SessionRecordAppend::Appended { .. })
+            ));
+        });
+        expect_offsets_wake(&s, session, "WAL import", || {
+            s.append_session_wal(session, b"raw").unwrap();
+        });
+        expect_offsets_wake(&s, session, "stream ends import", || {
+            s.import_session_stream_offsets(
+                session,
+                &std::collections::BTreeMap::from([("reserved:other".into(), 9)]),
+            )
+            .unwrap()
+        });
+        expect_offsets_wake(&s, session, "record index import", || {
+            s.import_session_record(
+                session,
+                4,
+                &engram_core::session_index::encode_record_frame("reserved:third", 0, b"z")
+                    .unwrap(),
+            )
+            .unwrap()
+        });
+        expect_offsets_wake(&s, session, "coverage journal", || {
+            s.put_writer_fold_recovery_journal(session, b"{}").unwrap()
+        });
+        let tail = sample_completed_tail(session);
+        s.put_pending_tail_claim(&tail.claim).unwrap();
+        expect_offsets_wake(&s, session, "confirmed tail upload", || {
+            s.complete_tail_upload_v3(&tail, None).unwrap()
+        });
+        s.put_session_cas_intent_v3(session, b"checkpoint").unwrap();
+        expect_offsets_wake(&s, session, "confirmed checkpoint CAS", || {
+            s.complete_session_cas_v3(session, b"checkpoint", [5; 16], 1, &[[6; 16]], b"{}")
+                .unwrap()
+        });
+        let previous = s.get_lease_state(session).unwrap().unwrap();
+        let mut released = previous.clone();
+        released.state = LeaseState::Inactive;
+        expect_offsets_wake(&s, session, "confirmed move release", || {
+            assert!(s.compare_lease_state(&previous, &released).unwrap())
+        });
+
+        let folded = [0xf2; 16];
+        let plan = sample_fold_plan();
+        s.put_writer_fold_plan(folded, &plan, &[]).unwrap();
+        expect_offsets_wake(&s, folded, "expired fold replan", || {
+            s.replan_expired_session_fold_v3(folded, &plan, b"{}", 300_000)
+                .unwrap()
+        });
+        s.put_writer_fold_plan(folded, &plan, &[]).unwrap();
+        expect_offsets_wake(&s, folded, "root recovery", || {
+            s.prepare_writer_root_rebuild(folded, 0, Some(plan.token_header_hash), b"{}")
+                .unwrap()
+        });
+        s.put_writer_fold_plan(folded, &plan, &[]).unwrap();
+        expect_offsets_wake(&s, folded, "confirmed fold", || {
+            s.complete_writer_fold_plan(folded, plan.token_header_hash)
+                .unwrap()
+        });
+
+        let moved = [0xf3; 16];
+        let item = cut_fixture(&s, moved);
+        s.seal_session_cut([7; 16], &[item], [8; 16]).unwrap();
+        s.resolve_session_cut([7; 16], CutState::Published, None)
+            .unwrap();
+        expect_offsets_wake(&s, moved, "cut handoff", || {
+            s.start_cut_handoff([7; 16]).unwrap();
+        });
+        expect_offsets_wake(&s, session, "backup wipe", || {
+            s.wipe_backup_plane().unwrap()
+        });
+        cut_fixture(&s, session);
+        s.prepare_backup_wipe([1; 16], b"local act", false).unwrap();
+        s.advance_backup_wipe(&s.backup_wipe_journal().unwrap().unwrap(), None)
+            .unwrap();
+        expect_offsets_wake(&s, session, "journaled backup wipe local clear", || {
+            s.advance_backup_wipe(&s.backup_wipe_journal().unwrap().unwrap(), None)
+                .unwrap();
+        });
+        s.advance_backup_wipe(&s.backup_wipe_journal().unwrap().unwrap(), Some("{}"))
+            .unwrap();
+        cut_fixture(&s, session);
+        expect_offsets_wake(&s, session, "adopted backup wipe", || {
+            assert!(s.adopt_backup_wipe([1; 16], b"foreign act", "{}").unwrap());
+        });
+        cut_fixture(&s, session);
+        expect_offsets_wake(&s, session, "unenroll", || s.clear_for_unenroll().unwrap());
+        drop((scoped, s));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn offsets_signals_never_fire_for_rollback_or_another_session() {
+        let (dir, s) = store();
+        let session = [0xf4; 16];
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let signal = std::sync::Arc::clone(&count);
+        let _subscription = s.subscribe_session_changes(
+            session,
+            std::sync::Arc::new(move || {
+                signal.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+        s.inner.with_conn(|conn| conn.execute_batch("CREATE TRIGGER fail_offset BEFORE INSERT ON session_stream_offsets BEGIN SELECT RAISE(ABORT,'rollback'); END;")).unwrap();
+        assert!(s
+            .append_session_record(session, "reserved:mc", Some(0), 1, esr("reserved:mc", b"x"))
+            .is_err());
+        assert_eq!(s.session_wal_watermark(session).unwrap(), 0);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        s.inner
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_offset"))
+            .unwrap();
+        cut_fixture(&s, [0xf5; 16]);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn offsets_panicking_subscriber_cannot_fail_or_poison_a_committed_write() {
+        let (dir, s) = store();
+        let session = [0xf6; 16];
+        let _subscription = s.subscribe_session_changes(
+            session,
+            std::sync::Arc::new(|| panic!("broken subscriber")),
+        );
+        expect_offsets_wake(&s, session, "commit with a panicking subscriber", || {
+            cut_fixture(&s, session)
+        });
+        expect_offsets_wake(&s, session, "next commit after a subscriber panic", || {
+            s.append_session_record(session, "reserved:mc", Some(3), 1, esr("reserved:mc", b"d"))
+                .unwrap();
+        });
+        assert_eq!(s.session_stream_offsets(session).unwrap()["reserved:mc"], 4);
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
     use cortexkit_store_types::{Isolation, StorageBackend};
 
     fn cut_fixture(s: &EngramStore, session: [u8; 16]) -> engram_core::cut::CutItem {

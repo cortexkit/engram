@@ -516,7 +516,7 @@ impl EngramStore {
         session: [u8; 16],
         state: &SessionConfirmedState,
     ) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(session), |conn| {
             let lease: Option<String> = conn.query_row("SELECT state FROM lease_state WHERE session_ref=?1",params![session],|r|r.get(0)).optional()?;
             if lease.as_deref()!=Some("takeover_verify") { return Err(store_conflict("lease_not_takeover_verify")); }
             write_confirmed_state(conn,session,state)?;
@@ -535,7 +535,7 @@ impl EngramStore {
     ) -> Result<(), EngramStoreError> {
         let frame = engram_core::session_index::parse_record_frame(bytes)
             .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(session), |conn| {
             if seq==0 { return Err(store_conflict("invalid_import_sequence")); }
             let running = session_record_running_state(conn, session, seq, &frame)?;
             // The index and WAL are committed together. Matching the frame's
@@ -661,7 +661,7 @@ impl EngramStore {
         session: [u8; 16],
         settled_token_seq: u64,
     ) -> Result<u64, EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(session), |conn| {
             let floors = {
                 let mut q = conn.prepare("SELECT stream,floor FROM session_stream_floors WHERE session_ref=?1 AND floor>0")?;
                 let rows = q
@@ -742,7 +742,7 @@ impl EngramStore {
         floor: u64,
         plane_version: u64,
     ) -> Result<SessionTrimStatus, EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(session), |conn| {
             plane(plane_version)?;
             check_trim(conn,session,stream,floor)?;
             conn.execute("INSERT INTO session_trim_requests(session_ref,stream,requested_floor) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET requested_floor=MAX(requested_floor,excluded.requested_floor)",params![session,stream,sql_u64(floor)?])?;
@@ -810,7 +810,7 @@ impl EngramStore {
                 hook();
             }
         });
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(session), |conn| {
             recheck_compaction(conn,session,plan)?;
             #[cfg(test)]
             COMPACTION_CHECKED_INTERLEAVE.with(|hook| {if let Some(hook)=hook.borrow_mut().take() {hook();}});
@@ -848,7 +848,7 @@ impl EngramStore {
         hash: [u8; 32],
         remaining_journal: &[u8],
     ) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(Some(session), |conn| {
             let plan=load_plan(conn,session)?.ok_or_else(||store_conflict("no matching fold plan"))?;
             if plan.kind!=WriterFoldKind::Compaction || plan.token_header_hash!=hash {return Err(store_conflict("fold header hash mismatch"));}
             conn.execute("UPDATE writer_fold_state SET pending_fold=NULL,cas_sent=0,fold_recovery_journal=?2 WHERE session_ref=?1",params![session,remaining_journal])?;

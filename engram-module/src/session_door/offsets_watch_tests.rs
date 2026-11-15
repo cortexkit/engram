@@ -1,0 +1,253 @@
+use super::*;
+use crate::session_offsets_watch::Binding;
+use std::sync::Arc;
+use subc_protocol::{Frame, FrameType};
+use tokio::sync::mpsc;
+
+fn request(id: [u8; 16], corr: u64) -> Frame {
+    Frame::build(FrameType::Request,
+        subc_protocol::Flags(crate::control_flags().0 | subc_protocol::FLAG_SUBSCRIPTION),
+        10, 2, corr,
+        serde_json::to_vec(&json!({"method":OFFSETS_WATCH,"params":{
+            "sessionRef":crate::hex16(&id),"stream":"reserved:other"
+        }})).unwrap()).unwrap()
+}
+
+fn bind(state: &EngramState, principal: Option<Principal>, scoped: bool) {
+    state.management_routes.lock().unwrap().insert(10, Binding { epoch: 2, principal, scoped });
+}
+
+async fn next(rx: &mut mpsc::Receiver<Frame>) -> Frame {
+    tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+        .await.expect("offsets watch did not wake").unwrap()
+}
+
+async fn pair(rx: &mut mpsc::Receiver<Frame>) -> Value {
+    let frame = next(rx).await;
+    assert_eq!(frame.header.ty, FrameType::StreamData, "{}", String::from_utf8_lossy(&frame.body));
+    assert_eq!((frame.header.channel, frame.header.epoch, frame.header.corr), (10, 2, 99));
+    serde_json::from_slice(&frame.body).unwrap()
+}
+
+async fn open(state: &Arc<EngramState>, id: [u8; 16]) -> (mpsc::Sender<Frame>, mpsc::Receiver<Frame>) {
+    bind(state, Some(Principal::Reserved { module_id: "mc".into() }), false);
+    let (tx, rx) = mpsc::channel(1);
+    crate::handle_frame(request(id, 99), &tx, state).await.unwrap();
+    (tx, rx)
+}
+
+async fn cancel(state: &Arc<EngramState>, tx: &mpsc::Sender<Frame>, rx: &mut mpsc::Receiver<Frame>) {
+    let frame = Frame::build(FrameType::Cancel, crate::control_flags(), 10, 2, 99, vec![]).unwrap();
+    crate::handle_frame(frame, tx, state).await.unwrap();
+    assert_eq!(next(rx).await.header.ty, FrameType::StreamEnd);
+}
+
+#[test]
+fn offsets_watch_is_a_declared_management_query_not_a_door_method() {
+    let manifest = crate::manifest(crate::DEFAULT_MODULE_ID);
+    assert!(manifest.is_watch_operation(OFFSETS_WATCH));
+    assert!(crate::MANAGEMENT_OPS.contains(&OFFSETS_WATCH));
+    assert!(!METHODS.contains(&OFFSETS_WATCH));
+}
+
+#[tokio::test]
+async fn offsets_watch_opens_unknown_snapshot_then_pushes_admit_and_confirmed_upload() {
+    let (_dir, state) = fixture();
+    let state = Arc::new(state);
+    let id = [81; 16];
+    let (tx, mut rx) = open(&state, id).await;
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":0,"cloudOffset":0}));
+    active(&state, id);
+    admit(&state, id, "reserved:other", 0, b"secret");
+    admit(&state, id, "reserved:mc", 0, b"abc");
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":0}));
+    let store = state.store.as_ref().unwrap();
+    let mut journal = crate::read_fold_journal(store, id).unwrap();
+    journal.confirmed_last_seq = 2;
+    store.complete_session_cas_v3(id, b"confirmed upload", [1;16], 1, &[[2;16]],
+        &serde_json::to_vec(&journal).unwrap()).unwrap();
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":3}));
+    cancel(&state, &tx, &mut rx).await;
+}
+
+#[tokio::test]
+async fn offsets_watch_coalesces_a_burst_and_suppresses_unchanged_pairs() {
+    let (_dir, state) = fixture();
+    let state = Arc::new(state);
+    let id = [82; 16];
+    active(&state, id);
+    let (tx, mut rx) = open(&state, id).await;
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":0,"cloudOffset":0}));
+    for offset in 0..100 {
+        admit(&state, id, "reserved:mc", offset, b"x");
+    }
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":100,"cloudOffset":0}));
+    crate::confirm_session_coverage(state.store.as_ref().unwrap(), id, 0).unwrap();
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await.is_err());
+    cancel(&state, &tx, &mut rx).await;
+}
+
+#[tokio::test]
+async fn offsets_watch_move_release_ends_but_idle_release_does_not() {
+    for idle in [true, false] {
+        let (_dir, state) = fixture();
+        let state = Arc::new(state);
+        let id = [83; 16];
+        active(&state, id);
+        let (tx, mut rx) = open(&state, id).await;
+        pair(&mut rx).await;
+        let store = state.store.as_ref().unwrap();
+        let previous = store.get_lease_state(id).unwrap().unwrap();
+        if idle {
+            let mut journal = crate::read_fold_journal(store, id).unwrap();
+            journal.idle_release_term = previous.classification_term;
+            crate::write_fold_journal(store, id, &journal).unwrap();
+        }
+        let mut row = previous.clone();
+        row.state = LeaseState::Inactive;
+        assert!(store.compare_lease_state(&previous, &row).unwrap());
+        if idle {
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await.is_err());
+            cancel(&state, &tx, &mut rx).await;
+        } else {
+            let frame = next(&mut rx).await;
+            assert_eq!(frame.header.ty, FrameType::Error);
+            let error: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(error.code, "container_handed_off");
+        }
+    }
+}
+
+#[tokio::test]
+async fn offsets_watch_handoff_ends_with_the_documented_stop_code() {
+    let (_dir, state) = fixture();
+    let state = Arc::new(state);
+    let id = [87;16];
+    active(&state, id);
+    admit(&state, id, "reserved:mc", 0, b"abc");
+    let (_tx, mut rx) = open(&state, id).await;
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":0}));
+    let store = state.store.as_ref().unwrap();
+    store.seal_session_cut([9;16], &[engram_core::cut::CutItem {
+        session_ref:id, stream:"reserved:mc".into(), end_offset:3, digest:sha256(b"abc"),
+    }], [10;16]).unwrap();
+    store.resolve_session_cut([9;16], engram_store::CutState::Published, None).unwrap();
+    store.start_cut_handoff([9;16]).unwrap();
+    let frame = next(&mut rx).await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let error: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(error.code, "container_handed_off");
+    assert_eq!(STREAM_REFUSALS.iter().find(|row| row.code == error.code
+        && row.methods.contains(&OFFSETS_WATCH)).unwrap().next, RefusalNext::Stop);
+}
+
+#[tokio::test]
+async fn offsets_watch_handoff_then_clear_before_reread_reports_current_reset_pair() {
+    let (_dir, state) = fixture();
+    let state = Arc::new(state);
+    let id = [88;16];
+    active(&state, id);
+    admit(&state, id, "reserved:mc", 0, b"abc");
+    let (tx, mut rx) = open(&state, id).await;
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":0}));
+    let store = state.store.as_ref().unwrap();
+    store.seal_session_cut([9;16], &[engram_core::cut::CutItem {
+        session_ref:id, stream:"reserved:mc".into(), end_offset:3, digest:sha256(b"abc"),
+    }], [10;16]).unwrap();
+    store.resolve_session_cut([9;16], engram_store::CutState::Published, None).unwrap();
+    // This single-threaded runtime cannot poll the watch between the two
+    // synchronous commits, so the watch must observe the cleared pair next.
+    store.start_cut_handoff([9;16]).unwrap();
+    store.wipe_backup_plane().unwrap();
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":0,"cloudOffset":0}));
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await.is_err());
+    let error = execute(&state, "reserved:mc", "session.admit", &params(id, 3, b"d")).unwrap_err();
+    assert_eq!(error["error"], "offset_mismatch");
+    assert_eq!(error["expectedOffset"], 0);
+    cancel(&state, &tx, &mut rx).await;
+}
+
+#[tokio::test]
+async fn offsets_watch_clears_push_zero_and_stay_open() {
+    for cleanup in ["wipe", "unenroll", "journaled_wipe", "adopted_wipe"] {
+        let (_dir, state) = fixture();
+        let state = Arc::new(state);
+        let id = [84; 16];
+        active(&state, id);
+        admit(&state, id, "reserved:mc", 0, b"abc");
+        crate::confirm_session_coverage(state.store.as_ref().unwrap(), id, 1).unwrap();
+        let (tx, mut rx) = open(&state, id).await;
+        assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":3}));
+        let store = state.store.as_ref().unwrap();
+        match cleanup {
+            "unenroll" => store.clear_for_unenroll().unwrap(),
+            "wipe" => store.wipe_backup_plane().unwrap(),
+            "journaled_wipe" => {
+                store.prepare_backup_wipe([1;16], b"local act", false).unwrap();
+                store.advance_backup_wipe(&store.backup_wipe_journal().unwrap().unwrap(), None).unwrap();
+                store.advance_backup_wipe(&store.backup_wipe_journal().unwrap().unwrap(), None).unwrap();
+            }
+            "adopted_wipe" => { assert!(store.adopt_backup_wipe([1;16], b"foreign act", "{}").unwrap()); }
+            _ => unreachable!(),
+        }
+        assert_eq!(pair(&mut rx).await, json!({"durableOffset":0,"cloudOffset":0}));
+        let error = execute(&state, "reserved:mc", "session.admit", &params(id, 3, b"d")).unwrap_err();
+        assert_eq!(error["error"], "offset_mismatch");
+        assert_eq!(error["expectedOffset"], 0);
+        active(&state, id);
+        admit(&state, id, "reserved:mc", 0, b"z");
+        assert_eq!(pair(&mut rx).await, json!({"durableOffset":1,"cloudOffset":0}));
+        cancel(&state, &tx, &mut rx).await;
+    }
+}
+
+#[tokio::test]
+async fn offsets_watch_refuses_non_attested_scoped_and_stale_callers() {
+    for (principal, scoped, epoch) in [
+        (None, false, 2),
+        (Some(Principal::Direct), false, 2),
+        (Some(Principal::Reserved { module_id: "mc".into() }), true, 2),
+        (Some(Principal::Reserved { module_id: "mc".into() }), false, 1),
+    ] {
+        let (_dir, state) = fixture();
+        let state = Arc::new(state);
+        bind(&state, principal, scoped);
+        state.management_routes.lock().unwrap().get_mut(&10).unwrap().epoch = epoch;
+        let (tx, mut rx) = mpsc::channel(1);
+        crate::handle_frame(request([85;16], 99), &tx, &state).await.unwrap();
+        let frame = next(&mut rx).await;
+        assert_eq!(frame.header.ty, FrameType::Error);
+        let error: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(error.code, "caller_forbidden");
+    }
+}
+
+#[tokio::test]
+async fn offsets_watch_immediate_cancel_and_route_close_do_not_leak() {
+    for goodbye in [false, true] {
+        let (_dir, state) = fixture();
+        let state = Arc::new(state);
+        let (tx, mut rx) = open(&state, [86;16]).await;
+        let ty = if goodbye { FrameType::Goodbye } else { FrameType::Cancel };
+        let frame = Frame::build(ty, crate::control_flags(), 10, 2, 99, vec![]).unwrap();
+        crate::handle_frame(frame, &tx, &state).await.unwrap();
+        assert_eq!(next(&mut rx).await.header.ty, FrameType::StreamEnd);
+    }
+}
+
+#[tokio::test]
+async fn offsets_watch_route_cannot_race_close_into_operator_admission() {
+    let (_dir, state) = fixture();
+    let state = Arc::new(state);
+    bind(&state, Some(Principal::Reserved { module_id:"mc".into() }), false);
+    let (tx, mut rx) = mpsc::channel(1);
+    let request = Frame::build(FrameType::Request, crate::control_flags(), 10, 2, 100,
+        serde_json::to_vec(&json!({"method":"backup.status","params":{}})).unwrap()).unwrap();
+    crate::handle_frame(request, &tx, &state).await.unwrap();
+    let close = Frame::build(FrameType::Goodbye, crate::control_flags(), 10, 2, 0, vec![]).unwrap();
+    crate::handle_frame(close, &tx, &state).await.unwrap();
+    let response = next(&mut rx).await;
+    assert_eq!(response.header.ty, FrameType::Error);
+    let error: subc_protocol::ErrorBody = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(error.code, "caller_forbidden");
+}
