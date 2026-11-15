@@ -953,6 +953,43 @@ mod tests {
         assert_eq!(ks.account_generation, 4);
     }
 
+    /// A local-only enrollment is not a cloud enrollment until the cloud
+    /// vouches for its account; once marked it stays marked, and a keystore
+    /// that predates the field reads as unmarked rather than failing to load.
+    #[test]
+    fn cloud_account_marks_a_local_quota_less_enrollment_once() {
+        let _kdf_slot = crate::test_support::kdf();
+        let dir = tempdir();
+        let kf = KeystoreFile::new(&dir);
+        kf.store_genesis(
+            &genesis(),
+            [0xAA; 16],
+            [0xBB; 16],
+            [0x01; 16],
+            [0xC1; 32],
+            None,
+        )
+        .unwrap();
+        let ks = kf.load().unwrap().unwrap();
+        assert!(!ks.is_cloud_enrollment());
+        let body = std::fs::read_to_string(dir.join("keystore.json")).unwrap();
+        assert!(
+            !body.contains("cloud_account"),
+            "an unmarked keystore keeps its old shape"
+        );
+
+        assert!(matches!(
+            kf.mark_cloud_account([0xAB; 16]),
+            Err(KeystoreError::Conflict(_))
+        ));
+        assert!(!kf.load().unwrap().unwrap().is_cloud_enrollment());
+        kf.mark_cloud_account([0xAA; 16]).unwrap();
+        kf.mark_cloud_account([0xAA; 16]).unwrap();
+        let ks = kf.load().unwrap().unwrap();
+        assert!(ks.cloud_account && ks.cloud_quota_bytes.is_none());
+        assert!(ks.is_cloud_enrollment());
+    }
+
     #[test]
     fn a_synced_root_writes_head_sequence_generation_and_roster_together() {
         let _kdf_slot = crate::test_support::kdf();

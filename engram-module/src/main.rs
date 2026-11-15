@@ -4659,16 +4659,20 @@ fn recover_stale_publish_plan(
         .map_err(|error| {
             repair_failed(format!("recording refused object ids failed: {error:?}"))
         })?;
-    // With no published head the reservation names no reuse source, so the
-    // worker refuses every reused object, one per publish attempt. Evicting
-    // only the named id then costs a full re-capture per stale row, and the
-    // capture failure gate halts the device long before the map is clean.
-    // Every row is stale in that case, so all of them go at once.
-    let no_published_head = store
-        .newest_published_generation()
-        .map_err(|error| repair_failed(format!("reading the published head failed: {error:?}")))?
-        .is_none();
-    let removed = if no_published_head {
+    // A cloud device with no published head reserves with no reuse source,
+    // so the worker refuses every reused object, one per publish attempt.
+    // Evicting only the named id then costs a full re-capture per stale row,
+    // and the capture failure gate halts the device long before the map is
+    // clean. Every row is stale in that case, so all of them go at once. A
+    // local-only device's rows name its own staging, which stays reusable.
+    let no_reuse_source = ks.is_cloud_enrollment()
+        && store
+            .newest_published_generation()
+            .map_err(|error| {
+                repair_failed(format!("reading the published head failed: {error:?}"))
+            })?
+            .is_none();
+    let removed = if no_reuse_source {
         evict_every_dedup_row(store, ks)
     } else {
         evict_dedup_object_ids(store, ks, object_ids)
@@ -44208,23 +44212,46 @@ mod tests {
         };
         assert_eq!(code, "reuse_not_in_source");
         assert_eq!(object_ids, vec![refused]);
-        // The re-plan reports itself as stale_dedup_plan, and an operator still
-        // sees a halted capture until a healthy generation publishes.
-        state
-            .store
-            .as_ref()
-            .unwrap()
-            .record_capture_attempt_with_cost(
-                Some("stale_dedup_plan"),
-                Some(&format!("re-planning {}", hex16(&refused))),
-                None,
-                None,
-                engram_store::CaptureCaller::Scheduler,
-            )
-            .unwrap();
+        // The re-plan reports itself as stale_dedup_plan. It retired the plan
+        // and evicted the stale rows, so the next capture repairs it: it earns
+        // no strike and does not clear the strikes real failures earned, or
+        // the capture failure gate would block the very re-capture that
+        // recovery asks for.
+        let store = state.store.as_ref().unwrap();
+        for attempt in 0..2 {
+            store
+                .record_capture_attempt_with_cost(
+                    Some("capture_failed"),
+                    Some(&format!("real failure {attempt}")),
+                    None,
+                    None,
+                    engram_store::CaptureCaller::Scheduler,
+                )
+                .unwrap();
+        }
+        for _ in 0..CAPTURE_FAILURE_CEILING {
+            store
+                .record_capture_attempt_with_cost(
+                    Some("stale_dedup_plan"),
+                    Some(&format!("re-planning {}", hex16(&refused))),
+                    None,
+                    None,
+                    engram_store::CaptureCaller::Scheduler,
+                )
+                .unwrap();
+        }
+        let latched = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(
+            latched.consecutive_failures, 2,
+            "stale_dedup_plan neither adds a strike nor clears the real ones"
+        );
+        assert!(!failure_streak_can_close_capture_gate(
+            latched.outcome_code.as_deref(),
+            CAPTURE_FAILURE_CEILING,
+        ));
         let status = state.status(&json!({}));
         assert_eq!(status["captureAttempt"]["code"], "stale_dedup_plan");
-        assert_eq!(status["captureAttempt"]["class"], "halted");
+        assert_eq!(status["captureAttempt"]["class"], "transient");
         drop(state);
         let _ = std::fs::remove_dir_all(path);
     }
@@ -44952,6 +44979,48 @@ mod tests {
                 assert_eq!(after.rows.get(digest), Some(row));
             }
         }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// A cloud device with no published head has no reuse source, so the one
+    /// id the worker names stands for every row in the map: recovery evicts
+    /// them all at once rather than one re-capture per row.
+    #[test]
+    fn stale_reuse_without_a_published_head_evicts_every_dedup_row_on_a_cloud_device() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state, generation) = stale_publish_recovery_fixture();
+        let store = state.store.as_ref().unwrap();
+        let kf = state.keystore.as_ref().unwrap();
+        let account_id = state.enrollment().unwrap().account_id;
+        kf.mark_cloud_account(account_id).unwrap();
+        let keystore = state.enrollment().unwrap();
+        assert!(keystore.is_cloud_enrollment() && keystore.cloud_quota_bytes.is_none());
+        assert!(store.newest_published_generation().unwrap().is_none());
+        let before = load_dedup_map(store, &keystore).expect("capture persisted dedup map");
+        assert!(!before.rows.is_empty());
+        let refused = before.rows.values().next().unwrap().object_id;
+
+        let detail = recover_stale_publish_plan(
+            store,
+            kf,
+            &keystore,
+            &generation,
+            "reuse_not_in_source",
+            &[refused],
+        )
+        .expect("a stale reuse is repairable");
+
+        assert!(
+            detail.contains(&format!(
+                "evicted {} matching dedup-map entries",
+                before.rows.len()
+            )),
+            "{detail}"
+        );
+        let after = load_dedup_map(store, &keystore).expect("repaired map reloads");
+        assert!(after.rows.is_empty(), "every row was stale");
 
         drop(state);
         let _ = std::fs::remove_dir_all(path);

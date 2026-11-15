@@ -10704,7 +10704,7 @@ mod tests {
 
         store
             .record_capture_attempt_with_cost(
-                Some("stale_dedup_plan"),
+                Some("capture_failed"),
                 Some("publishing"),
                 None,
                 None,
@@ -10722,7 +10722,7 @@ mod tests {
         // because only the scheduler's attempts are governed by the ceiling.
         store
             .record_capture_attempt_with_cost(
-                Some("stale_dedup_plan"),
+                Some("capture_failed"),
                 Some("publishing"),
                 Some(CaptureAttemptCost {
                     bytes_read: 7,

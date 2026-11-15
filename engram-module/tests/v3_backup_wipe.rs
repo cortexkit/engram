@@ -662,3 +662,422 @@ fn resume_keeps_local_state_when_this_device_already_published_to_the_wiped_acco
         assert_eq!(generations[0]["n"], 1, "{generations}");
     });
 }
+
+/// One enrolled daemon and the `backup.run` parameters for its own source.
+struct Device {
+    daemon: support::TestDaemon,
+    _module: support::ModuleProcess,
+    stream: tokio::net::TcpStream,
+    route: (u16, u32),
+    backup: Value,
+}
+
+impl Device {
+    fn store(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.daemon.temp_dir.join("data/cortexkit/engram/store.db"))
+            .unwrap()
+    }
+
+    fn keystore_path(&self) -> std::path::PathBuf {
+        self.daemon
+            .temp_dir
+            .join("data/cortexkit/engram/keystore.json")
+    }
+
+    async fn run(&mut self, method: &str, params: Value, success: bool) -> Value {
+        call(&mut self.stream, self.route, method, params, success).await
+    }
+
+    async fn backup(&mut self) -> Value {
+        let params = self.backup.clone();
+        let reply = self.run("backup.run", params, true).await;
+        assert_eq!(reply["result"]["published"], true, "{reply}");
+        reply
+    }
+
+    /// The capture failure streak and the latched outcome code.
+    fn capture_latch(&self) -> (i64, Option<String>) {
+        self.store()
+            .query_row(
+                "SELECT consecutive_failures, outcome_code FROM capture_attempt_latch WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+}
+
+/// Give `device` a one-file source of its own to back up.
+fn backup_source(
+    daemon: &support::TestDaemon,
+    byte: u8,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let source = daemon.temp_dir.join("device-source");
+    std::fs::create_dir_all(source.join("tree")).unwrap();
+    std::fs::write(source.join("tree/data.bin"), vec![byte; 120_000]).unwrap();
+    let descriptor = daemon.temp_dir.join("device-catalog.json");
+    std::fs::write(&descriptor, r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap();
+    (source, descriptor)
+}
+
+/// Device A creates the account and publishes once; device B joins it through
+/// the approval ceremony and has published nothing yet. B never holds the
+/// account JWT: like a real second Mac, it reaches the cloud with its own
+/// device token only.
+async fn two_devices(proxy_url: &str, jwt: &str, account: [u8; 16]) -> (Device, Device) {
+    let (daemon, module, stream, route) = support::open_engram_route_with_storage().await;
+    let (source, descriptor) = backup_source(&daemon, 0x6a);
+    let mut a = Device {
+        backup: json!({"descriptorPath":descriptor,"sourceRoot":source,"workerUrl":proxy_url,"accountJwt":jwt}),
+        daemon,
+        _module: module,
+        stream,
+        route,
+    };
+    let enrolled = a
+        .run(
+            "engram.enroll",
+            json!({"accountJwt":jwt,"quotaBytes":100_000_000}),
+            true,
+        )
+        .await;
+    a.run(
+        "engram.recovery_confirm",
+        json!({"recoveryCode":enrolled["result"]["recoveryCode"]}),
+        true,
+    )
+    .await;
+    a.backup().await;
+
+    let (daemon, module, stream, route) = support::open_engram_route_with_storage().await;
+    let config_dir = daemon.temp_dir.join("config/cortexkit");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("engram.jsonc"),
+        serde_json::to_vec(&json!({"workerUrl": proxy_url.replace("127.0.0.1", "localhost")}))
+            .unwrap(),
+    )
+    .unwrap();
+    let (source, descriptor) = backup_source(&daemon, 0x7b);
+    let mut b = Device {
+        backup: json!({"descriptorPath":descriptor,"sourceRoot":source,"workerUrl":proxy_url}),
+        daemon,
+        _module: module,
+        stream,
+        route,
+    };
+    let requested = b
+        .run(
+            "engram.enroll_request",
+            json!({"accountId": engram_worker_harness::hex(&account)}),
+            true,
+        )
+        .await;
+    let challenged = a
+        .run(
+            "engram.enroll_challenge",
+            json!({"requestBlob": requested["result"]["requestBlob"]}),
+            true,
+        )
+        .await;
+    let approved = a
+        .run(
+            "engram.enroll_approve",
+            json!({"challengeId": challenged["result"]["challengeId"], "confirm": true, "workerUrl": proxy_url, "accountJwt": jwt}),
+            true,
+        )
+        .await;
+    let completed = b
+        .run(
+            "engram.enroll_complete",
+            json!({"challengeBlob": challenged["result"]["challengeBlob"], "approveBlob": approved["result"]["approveBlob"]}),
+            true,
+        )
+        .await;
+    assert_eq!(completed["result"]["enrolled"], true, "{completed}");
+    (a, b)
+}
+
+/// Device A wipes the account's backups and waits the wipe out to the end, as
+/// the person did on the first Mac.
+async fn wipe_from(
+    a: &mut Device,
+    worker: &WorkerHarness,
+    account: [u8; 16],
+    proxy_url: &str,
+    jwt: &str,
+) {
+    let params = json!({"workerUrl":proxy_url,"accountJwt":jwt});
+    let mut fresh = params.clone();
+    fresh["fresh"] = json!(true);
+    let started = a.run("engram.backup_wipe", fresh, true).await;
+    if started["result"]["status"] == "draining" {
+        drain_backup_wipe(
+            worker,
+            account,
+            started["result"]["readyAtMs"].as_u64().unwrap(),
+        );
+        let finished = a.run("engram.backup_wipe", params, true).await;
+        assert_eq!(finished["result"]["complete"], true, "{finished}");
+    } else {
+        assert_eq!(started["result"]["complete"], true, "{started}");
+    }
+}
+
+fn cloud_generations(worker: &WorkerHarness, account: [u8; 16]) -> i64 {
+    wipe_fixture(
+        worker,
+        account,
+        json!({"action":"query","sql":"SELECT COUNT(*) AS n FROM v3_generations"}),
+    )[0]["n"]
+        .as_i64()
+        .unwrap()
+}
+
+fn start_worker() -> WorkerHarness {
+    WorkerHarness::start(
+        engram_worker_harness::runtime_or_skip().expect("workerd required"),
+        &[],
+    )
+    .unwrap()
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// The second Mac's case: B published, then A wiped the account's backups.
+/// B's ledger still names a head and objects the cloud deleted, so B clears
+/// its own copy once, without asking, and publishes a fresh generation, and
+/// the stale state never counts as a capture failure.
+#[test]
+fn second_device_clears_its_backup_state_once_after_another_device_wipes() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf = support::kdf();
+    let worker = start_worker();
+    let account = [0xc1; 16];
+    let jwt = worker
+        .client_for_account(account)
+        .unwrap()
+        .account_jwt()
+        .to_string();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    runtime().block_on(async {
+        let (mut a, mut b) = two_devices(&proxy.url(), &jwt, account).await;
+        let before = b.backup().await;
+        assert_eq!(before["result"]["generation"], 1, "{before}");
+        b.backup().await;
+        assert_eq!(
+            store_value(
+                &b.store(),
+                "SELECT COUNT(*) FROM generations WHERE published=1"
+            ),
+            2
+        );
+
+        wipe_from(&mut a, &worker, account, &proxy.url(), &jwt).await;
+        assert_eq!(cloud_generations(&worker, account), 0);
+        let prompts_before = support::prompt_events(&b.daemon.operator_events).len();
+
+        let after = b.backup().await;
+        assert_eq!(
+            after["result"]["generation"], 1,
+            "the wiped account's first generation from B is rank 1: {after}"
+        );
+        let db = b.store();
+        assert_eq!(
+            store_value(&db, "SELECT COUNT(*) FROM generations"),
+            1,
+            "B's pre-wipe generations are gone"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT phase FROM backup_wipe_journal WHERE id=1",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "complete",
+            "B records the wipe it adopted"
+        );
+        assert_eq!(
+            b.capture_latch(),
+            (0, None),
+            "the stale state cost B no capture strike"
+        );
+        assert_eq!(cloud_generations(&worker, account), 1);
+        assert_eq!(
+            support::prompt_events(&b.daemon.operator_events).len(),
+            prompts_before,
+            "clearing local state to match an approved wipe asks nothing"
+        );
+
+        // Once per wipe: the next backup builds on the fresh generation.
+        let next = b.backup().await;
+        assert_eq!(next["result"]["generation"], 2, "{next}");
+        assert_eq!(
+            store_value(
+                &b.store(),
+                "SELECT COUNT(*) FROM generations WHERE published=1"
+            ),
+            2
+        );
+    });
+}
+
+/// A healthy second device, on an account nobody wiped, never clears its
+/// backup state.
+#[test]
+fn second_device_without_a_wipe_keeps_its_backup_state() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf = support::kdf();
+    let worker = start_worker();
+    let account = [0xc2; 16];
+    let jwt = worker
+        .client_for_account(account)
+        .unwrap()
+        .account_jwt()
+        .to_string();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    runtime().block_on(async {
+        let (mut a, mut b) = two_devices(&proxy.url(), &jwt, account).await;
+        b.backup().await;
+        a.backup().await;
+        let second = b.backup().await;
+        assert_eq!(second["result"]["generation"], 2, "{second}");
+        let db = b.store();
+        assert_eq!(
+            store_value(&db, "SELECT COUNT(*) FROM generations WHERE published=1"),
+            2
+        );
+        assert_eq!(
+            store_value(&db, "SELECT COUNT(*) FROM backup_wipe_journal"),
+            0
+        );
+        assert_eq!(b.capture_latch(), (0, None));
+    });
+}
+
+/// A second device that first published after another device's wipe keeps
+/// that publication: its head is in the cloud, so nothing it holds is stale.
+#[test]
+fn second_device_keeps_a_generation_it_published_after_the_wipe() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf = support::kdf();
+    let worker = start_worker();
+    let account = [0xc3; 16];
+    let jwt = worker
+        .client_for_account(account)
+        .unwrap()
+        .account_jwt()
+        .to_string();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    runtime().block_on(async {
+        let (mut a, mut b) = two_devices(&proxy.url(), &jwt, account).await;
+        wipe_from(&mut a, &worker, account, &proxy.url(), &jwt).await;
+        let first = b.backup().await;
+        assert_eq!(first["result"]["generation"], 1, "{first}");
+        let second = b.backup().await;
+        assert_eq!(second["result"]["generation"], 2, "{second}");
+        let db = b.store();
+        assert_eq!(
+            store_value(&db, "SELECT COUNT(*) FROM generations WHERE published=1"),
+            2,
+            "the post-wipe generation is kept"
+        );
+        assert_eq!(
+            store_value(&db, "SELECT COUNT(*) FROM backup_wipe_journal"),
+            0,
+            "B adopted no wipe"
+        );
+        assert_eq!(cloud_generations(&worker, account), 2);
+    });
+}
+
+/// The halted second Mac's exact state: it joined the account through the
+/// ceremony with a keystore written before `cloud_account` existed, its local
+/// backup plane was cleared, it staged captures that never published, and it
+/// holds no published generation. Its next backup must publish a fresh
+/// generation with no capture strike, rather than reuse its own staged
+/// objects, which no cloud source holds.
+#[test]
+fn second_device_with_only_staged_captures_publishes_without_reusing_them() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf = support::kdf();
+    let worker = start_worker();
+    let account = [0xc4; 16];
+    let jwt = worker
+        .client_for_account(account)
+        .unwrap()
+        .account_jwt()
+        .to_string();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    runtime().block_on(async {
+        let (_a, mut b) = two_devices(&proxy.url(), &jwt, account).await;
+        let mut keystore: Value =
+            serde_json::from_slice(&std::fs::read(b.keystore_path()).unwrap()).unwrap();
+        assert_eq!(
+            keystore["cloud_account"], true,
+            "a ceremony enrollment records its cloud account"
+        );
+        keystore.as_object_mut().unwrap().remove("cloud_account");
+        std::fs::write(b.keystore_path(), serde_json::to_vec(&keystore).unwrap()).unwrap();
+
+        let mut staged = b.backup.clone();
+        staged["stageOnly"] = json!(true);
+        let mut reply = Value::Null;
+        for _ in 0..2 {
+            reply = b.run("backup.run", staged.clone(), true).await;
+            assert_eq!(reply["result"]["published"], false, "{reply}");
+        }
+        assert!(
+            reply["result"]["pinnedObjects"].as_u64().unwrap() > 0,
+            "the old keystore plans reuse of its own staged objects, as the halted Mac did: {reply}"
+        );
+        assert_eq!(
+            store_value(
+                &b.store(),
+                "SELECT COUNT(*) FROM generations WHERE published=1"
+            ),
+            0
+        );
+
+        proxy.take_requests();
+        let published = b.backup().await;
+        assert_eq!(
+            b.capture_latch(),
+            (0, None),
+            "no capture strike: {published}"
+        );
+        assert_eq!(cloud_generations(&worker, account), 2);
+        let keystore: Value =
+            serde_json::from_slice(&std::fs::read(b.keystore_path()).unwrap()).unwrap();
+        assert_eq!(
+            keystore["cloud_account"], true,
+            "the cloud's token mint marks the old keystore"
+        );
+
+        // From now on B plans no reuse the cloud cannot honour: one commit,
+        // no refused commit and re-capture.
+        proxy.take_requests();
+        b.backup().await;
+        let commits = proxy
+            .take_requests()
+            .iter()
+            .filter(|r| op(r) == Some("v3.commit"))
+            .count();
+        assert_eq!(commits, 1);
+    });
+}
