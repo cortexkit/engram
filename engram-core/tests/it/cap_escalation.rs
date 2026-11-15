@@ -343,7 +343,7 @@ fn capture_pass(
 /// budget share. Returns the journal and the objects the budget charged.
 fn capture_escalated(fleet: &mut Fleet, limit: u64) -> Result<(Journal, u64), StageError> {
     let roots = CaptureRoots::data(&fleet.source);
-    let mut needs = roots.page_db_closure_needs(&fleet.plan)?;
+    let mut needs = roots.page_db_closure_needs(&fleet.plan, &BTreeMap::new())?;
     needs.extend(roots.filetree_pack_reserves(&fleet.plan)?);
     PageDbClosureBudget::new(limit, &BTreeMap::new(), needs.clone())?;
     let mut journal = capture_pass(
@@ -354,10 +354,7 @@ fn capture_escalated(fleet: &mut Fleet, limit: u64) -> Result<(Journal, u64), St
         CapturePass::Unbudgeted,
     )?;
     let budget = PageDbClosureBudget::new(limit, &closure_by_entry(&journal), needs)?;
-    let mut budgeted = BudgetedHeadMaps {
-        head_maps: &mut fleet.heads,
-        budget,
-    };
+    let mut budgeted = BudgetedHeadMaps::new(&mut fleet.heads, budget);
     for pass in [CapturePass::FiletreeOnly, CapturePass::PageDbOnly] {
         let captured = capture_pass(
             &fleet.stage,
@@ -423,9 +420,11 @@ fn staged_bytes(journal: &Journal, entry_id: &str) -> u64 {
 fn fleet_over_the_limit_fits_by_escalation_and_restores_byte_exact() {
     let mut fleet = fleet("fleet", 7);
     let needs = CaptureRoots::data(&fleet.source)
-        .page_db_closure_needs(&fleet.plan)
+        .page_db_closure_needs(&fleet.plan, &BTreeMap::new())
         .unwrap();
-    let minimum: u64 = needs.values().map(|need| need.minimum).sum();
+    // With no earlier capture to learn from, each estimate is the geometric
+    // closure, one slot per page, which full consolidation never exceeds.
+    let minimum: u64 = needs.values().map(|need| need.estimate).sum();
 
     // Without escalation: the ordinary repack rule only.
     let unescalated = capture_pass(
@@ -512,32 +511,38 @@ fn fleet_over_the_limit_fits_by_escalation_and_restores_byte_exact() {
 fn a_fleet_whose_consolidated_closure_cannot_fit_is_refused_before_any_page_is_staged() {
     let mut fleet = fleet("floor", 3);
     let roots = CaptureRoots::data(&fleet.source);
-    let needs = roots.page_db_closure_needs(&fleet.plan).unwrap();
+    let needs = roots
+        .page_db_closure_needs(&fleet.plan, &BTreeMap::new())
+        .unwrap();
     let reserves = roots.filetree_pack_reserves(&fleet.plan).unwrap();
     assert_eq!(
-        reserves["fleet/files"].minimum, 1,
+        reserves["fleet/files"].estimate, 1,
         "one pack holds the small files"
     );
-    let minimum: u64 = needs
+    // What the budget can prove before reading anything: each PageDb entry
+    // adds at least a map root and one slab, and a filetree may add nothing
+    // (its files may be gone when it is walked). Estimates are not bounds, so
+    // only these floors may refuse a fleet before it is captured.
+    let floor: u64 = needs
         .values()
         .chain(reserves.values())
-        .map(|need| need.minimum)
+        .map(|need| need.floor)
         .sum();
+    assert_eq!(floor, 2 * fleet.page_dbs.len() as u64);
     let objects_before = fs::read_dir(&fleet.stage).unwrap().count();
 
-    // Below the budgeted entries' own minimums (the PageDb entries fully
-    // consolidated and the filetree's pack reserve): refused by the preflight,
-    // before any entry is captured.
-    let refusal = capture_escalated(&mut fleet, minimum - 1).unwrap_err();
+    // Below the budgeted entries' floors: refused by the preflight, before any
+    // entry is captured.
+    let refusal = capture_escalated(&mut fleet, floor - 1).unwrap_err();
     let StageError::GenerationClosureOverCap(refusal) = refusal else {
         panic!("expected a typed closure refusal, got {refusal:?}");
     };
-    assert_eq!((refusal.used, refusal.limit), (minimum, minimum - 1));
+    assert_eq!((refusal.used, refusal.limit), (floor, floor - 1));
     assert_eq!(fs::read_dir(&fleet.stage).unwrap().count(), objects_before);
 
-    // Room for the minimums but not for the large file's chunks as well:
-    // refused once the filetree's chunks are counted, before any PageDb page
-    // is read.
+    // Room for the PageDb floors and the large file's chunks but not for the
+    // filetree's pack as well: refused once the filetree's chunks are
+    // counted, before any PageDb page is read.
     let chunks = closure_by_entry(
         &capture_pass(
             &fleet.stage,
@@ -550,7 +555,7 @@ fn a_fleet_whose_consolidated_closure_cannot_fit_is_refused_before_any_page_is_s
     )["fleet/files"]
         - 1;
     let page_db_objects_before = fs::read_dir(&fleet.stage).unwrap().count();
-    let refusal = capture_escalated(&mut fleet, minimum + chunks - 1).unwrap_err();
+    let refusal = capture_escalated(&mut fleet, floor + chunks).unwrap_err();
     let StageError::GenerationClosureOverCap(refusal) = refusal else {
         panic!("expected a typed closure refusal, got {refusal:?}");
     };
@@ -558,7 +563,7 @@ fn a_fleet_whose_consolidated_closure_cannot_fit_is_refused_before_any_page_is_s
         refusal.top_consumers[0].entry_id, "fleet/files",
         "{refusal}"
     );
-    // Its share: its own pack reserve plus the whole spare (the chunks less one).
+    // Its share: everything but the PageDb floors, which is the chunks alone.
     assert_eq!((refusal.used, refusal.limit), (chunks + 1, chunks));
     assert!(
         fs::read_dir(&fleet.stage)

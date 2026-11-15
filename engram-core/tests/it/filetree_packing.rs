@@ -181,10 +181,8 @@ impl Device {
         };
         let reserves = roots.filetree_pack_reserves(plan)?;
         let budget = PageDbClosureBudget::new(limit, &BTreeMap::new(), reserves)?;
-        let mut budgeted = BudgetedHeadMaps {
-            head_maps: &mut NoPublishedHead,
-            budget,
-        };
+        let mut no_head = NoPublishedHead;
+        let mut budgeted = BudgetedHeadMaps::new(&mut no_head, budget);
         staging(&stage).capture_pass_uncommitted(
             plan,
             roots,
@@ -802,7 +800,7 @@ fn a_filetree_pressed_by_a_lowered_limit_consolidates_within_its_share_and_resto
     let reserves = CaptureRoots::data(&device.root)
         .filetree_pack_reserves(&plan)
         .unwrap();
-    assert_eq!(reserves["m/tree"].minimum, 2);
+    assert_eq!(reserves["m/tree"].estimate, 2);
     let refusal = device.try_capture(&plan, Some(&head), Some(1)).unwrap_err();
     assert!(
         matches!(refusal, StageError::GenerationClosureOverCap(ref over) if over.used == 2),

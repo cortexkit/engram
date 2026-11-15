@@ -17339,13 +17339,18 @@ impl EngramState {
         // over the captured journal before sealing; absent portable sources
         // were set aside above, before the carry.
         note_capture_phase(store, "planning_manifest");
-        // Every budgeted entry's smallest possible closure: a PageDb entry
-        // fully consolidated (two pragmas per database), a filetree entry's
-        // packs fully consolidated (a stat walk, `FILETREE_PACKING.md`). If
-        // even these cannot fit, no repack selection can make the generation
-        // publishable, so it is refused before staging exists. The same
-        // figures reserve room for each budgeted entry while the ones before it
-        // are captured (cap escalation).
+        // Every budgeted entry gets a floor and an estimate
+        // (`PageDbClosureNeed`). The floor is proven: a PageDb entry adds at
+        // least a map root and one slab, a filetree possibly nothing. The
+        // estimate is what the entry is expected to take consolidated: for a
+        // PageDb entry, its content as the previous capture saw it (two
+        // pragmas per database, no page read); for a filetree, its packs fully
+        // consolidated (a stat walk, `FILETREE_PACKING.md`). Only floors, and
+        // the exact counts of carried copies, can refuse the generation before
+        // staging exists or evict a repo entry; estimates only steer how the
+        // spare room is shared out as escalation targets. A database full of
+        // zeroed or duplicate pages consolidates far below one slot per page,
+        // so a reserve built from estimates would evict repo folders that fit.
         // Debug builds only: gate this capture against a smaller closure limit,
         // so a test can put a fleet of a few megabytes under the pressure the
         // real limit puts on gigabytes and exercise cap escalation end to end.
@@ -17379,6 +17384,56 @@ impl EngramState {
         // empty-capture guard above guarantees at least one group overall.
         let piece_reserve: u64 = pieced_groups.len().max(1) as u64;
         let payload_closure_limit = closure_limit.saturating_sub(piece_reserve);
+        // The generation this capture builds on: its PageDb statuses feed the
+        // estimates, and its repo entries are the copies a repo omitted for
+        // object pressure may carry forward. It is optional here: unreadable,
+        // the estimates fall back to one slot per page and no repo copy is
+        // offered for carrying.
+        let wants_previous_statuses = capture_set.iter().any(|(_, plan, _)| {
+            plan.include
+                .iter()
+                .any(|entry| entry.mechanism == engram_core::catalog::CaptureMechanism::PageDb)
+        });
+        let wants_carry_sizes = repo_budget.carry_objects.is_none()
+            && capture_set
+                .iter()
+                .flat_map(|(_, plan, _)| plan.include.iter())
+                .any(|entry| entry.entry_id.starts_with("repo/"));
+        let mut previous_page_db = std::collections::BTreeMap::new();
+        if wants_previous_statuses || wants_carry_sizes {
+            match self.carry_base_journal(store, &ks, published_head.as_ref(), &[]) {
+                Ok(Some(base)) => {
+                    previous_page_db = base.journal.page_db.clone();
+                    if wants_carry_sizes {
+                        repo_budget.carry_objects = Some(
+                            base.journal
+                                .entries
+                                .iter()
+                                .filter(|(entry_id, _)| entry_id.starts_with("repo/"))
+                                .map(|(entry_id, items)| {
+                                    let objects = engram_core::staging::entry_closure(items)
+                                        .map(|reference| reference.object_id)
+                                        .collect::<std::collections::BTreeSet<_>>()
+                                        .len()
+                                        as u64;
+                                    (entry_id.clone(), objects)
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err((_, reason)) => eprintln!(
+                    "engram: closure estimates fall back to one slot per page and no repo copy is \
+                     offered for carrying: {reason}"
+                ),
+            }
+            // Without a readable base there is no copy to carry; asking again
+            // on a later attempt would not change that.
+            if wants_carry_sizes && repo_budget.carry_objects.is_none() {
+                repo_budget.carry_objects = Some(Default::default());
+            }
+        }
         let mut budget_needs = std::collections::BTreeMap::new();
         for (module_id, plan, source_root) in &capture_set {
             let roots =
@@ -17397,16 +17452,19 @@ impl EngramState {
             );
             budget_needs.extend(
                 roots
-                    .page_db_closure_needs(plan)
+                    .page_db_closure_needs(plan, &previous_page_db)
                     .map_err(preflight_failed)?,
             );
         }
+        // What the gates may charge before an entry is captured: its floor.
+        // A carried copy is charged exactly.
         let mut budget_projection: std::collections::BTreeMap<String, u64> = budget_needs
             .iter()
-            .map(|(id, need)| (id.clone(), need.minimum))
+            .map(|(id, need)| (id.clone(), need.floor))
             .collect();
+        let mut carried_closure = std::collections::BTreeMap::new();
         for (id, (_, items)) in &carried.entries {
-            budget_projection.insert(
+            carried_closure.insert(
                 id.clone(),
                 engram_core::staging::entry_closure(items)
                     .map(|reference| reference.object_id)
@@ -17414,10 +17472,11 @@ impl EngramState {
                     .len() as u64,
             );
         }
+        budget_projection.extend(carried_closure.clone());
         budget_projection.insert("(index pieces)".into(), piece_reserve);
         engram_core::staging::PageDbClosureBudget::new(
             payload_closure_limit,
-            &std::collections::BTreeMap::new(),
+            &carried_closure,
             budget_needs.clone(),
         )
         .map_err(|mut error| {
@@ -17638,8 +17697,8 @@ impl EngramState {
         debug_assert_eq!(unbudgeted, engram_core::staging::CapturePass::Unbudgeted);
         capture_pass(unbudgeted, &mut *head_maps, &mut journal, repo_budget)?;
         // Charge the closure of every entry captured so far, counted exactly as
-        // the gate below counts it, and reserve every budgeted entry's minimum
-        // closure before any of them is captured.
+        // the gate below counts it, and reserve every budgeted entry's floor
+        // before any of them is captured.
         let fixed_closure = generation_closure_by_entry(&journal, &dedup);
         let mut fixed_projection = budget_projection.clone();
         fixed_projection.extend(fixed_closure.clone());
@@ -17653,15 +17712,13 @@ impl EngramState {
             error.limit = closure_limit;
             repo_budget.refusal(&fixed_projection, &fixed_closure, error)
         })?;
-        let mut budgeted = engram_core::staging::BudgetedHeadMaps {
-            head_maps: &mut *head_maps,
-            budget,
-        };
+        let mut budgeted = engram_core::staging::BudgetedHeadMaps::new(&mut *head_maps, budget);
         // The named sequence's remaining passes include ordinary filetrees,
         // PageDb, and finally filetrees that declare `capture=after_databases`.
         for pass in fleet_passes {
             capture_pass(pass, &mut budgeted, &mut journal, repo_budget)?;
         }
+        let fragmentation_slack = budgeted.fragmentation_slack();
         // A PageDb entry whose exclude_tables could not be emptied in this
         // snapshot was skipped by capture, alone: the rest of the fleet is
         // captured. Its last good copy is carried forward exactly as an absent
@@ -17792,18 +17849,73 @@ impl EngramState {
         capture_skips.extend(repo_discovery.skips);
         capture_skips.extend(carried.skips(&invalid_descriptors));
         capture_skips.extend(carried.absent_skips(&absent_sources));
-        capture_skips.extend(repo_budget.skips(&journal, closure_limit));
         note_capture_phase(store, "sealing_manifest");
-        // Object pressure may omit repo entries, never module entries. Index
-        // piece and manifest size refusals remain independent hard limits.
-        engram_core::staging::generation_closure_within(
-            &generation_closure_by_entry(&journal, &dedup),
-            closure_limit,
-        )
-        .map_err(|error| {
-            let captured = generation_closure_by_entry(&journal, &dedup);
-            repo_budget.refusal(&captured, &captured, error)
-        })?;
+        // Object pressure may omit repo entries, never module entries. Every
+        // count here is exact, so a repo entry that must go is omitted in
+        // place, without recapturing the fleet: it leaves the journal, whose
+        // closure is all that publication uploads and declares, and its last
+        // good copy takes its place when that copy fits. Each packing group
+        // left in the journal needs at least one index piece, so the gate
+        // charges one per group, leaving the exact piece gate below room to
+        // pass. Index piece and manifest size refusals remain independent hard
+        // limits.
+        let final_projection = |journal: &engram_core::staging::Journal| {
+            let mut projection = generation_closure_by_entry(journal, &dedup);
+            let groups = journal
+                .entries
+                .keys()
+                .map(|entry_id| pieced_group_key(entry_id))
+                .collect::<std::collections::BTreeSet<_>>();
+            projection.insert("(index pieces)".into(), groups.len().max(1) as u64);
+            projection
+        };
+        let projection = final_projection(&journal);
+        let mut omitted_in_place = std::collections::BTreeSet::new();
+        if let Err(error) =
+            engram_core::staging::generation_closure_within(&projection, closure_limit)
+        {
+            let omitted = repo_budget.evict_in_place(&projection, error, fragmentation_slack)?;
+            let mut carry_ids = Vec::new();
+            for (entry_id, carry) in &omitted {
+                journal.entries.remove(entry_id);
+                journal.filetree.remove(entry_id);
+                journal.skip_reports.remove(entry_id);
+                omitted_in_place.insert(entry_id.clone());
+                if *carry {
+                    carry_ids.push(entry_id.as_str());
+                }
+            }
+            if !carry_ids.is_empty() {
+                match self.carry_base_journal(store, &ks, published_head.as_ref(), &carry_ids) {
+                    Ok(Some(base)) => {
+                        for entry_id in carry_ids {
+                            if let Some(items) = base.journal.entries.get(entry_id) {
+                                journal.entries.insert(
+                                    entry_id.to_string(),
+                                    carried_items(items, base.key_epoch),
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    // Repo carry is optional; an unavailable older copy must
+                    // not block publication of the module fleet.
+                    Err((_, reason)) => {
+                        eprintln!("engram: omitting oversized repo paths: {reason}")
+                    }
+                }
+            }
+            // The omissions were sized from these exact counts, so this holds.
+            // Should it not, a restart without the omitted entries is still
+            // correct, only slower.
+            let projection = final_projection(&journal);
+            engram_core::staging::generation_closure_within(&projection, closure_limit)
+                .map_err(|error| repo_budget.refusal(&projection, &projection, error))?;
+        }
+        // A repo entry omitted above is not in this generation, so only its
+        // object-limit skip describes it.
+        capture_skips.retain(|skip| !omitted_in_place.contains(&skip.entry_id));
+        capture_skips.extend(repo_budget.skips(&journal, closure_limit));
         // Reserve the signed identity before building the commit. The same
         // fenced read snapshots the newest surviving parent, while the durable
         // watermark retains sequences of swept generations. A swept manifest
@@ -33297,6 +33409,353 @@ mod tests {
         assert!(skip["projectedObjects"].as_u64().unwrap() >= 2, "{skip}");
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// A page-db module whose database is mostly free pages: `rows` rows of
+    /// about one page each, all but the first `kept` deleted again, so their
+    /// pages sit on the freelist and are backed up as zeros. The returned
+    /// connection keeps the database's write-ahead log in place.
+    fn write_fleet_sparse_page_db_module(
+        data_home: &std::path::Path,
+        module_id: &str,
+        rows: i64,
+        kept: i64,
+    ) -> rusqlite::Connection {
+        let module_dir = data_home.join(module_id);
+        std::fs::create_dir_all(&module_dir).unwrap();
+        let connection = rusqlite::Connection::open(module_dir.join("store.db")).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB NOT NULL);",
+            )
+            .unwrap();
+        let transaction = connection.unchecked_transaction().unwrap();
+        for id in 1..=rows {
+            let blob: Vec<u8> = (0..3_000i64)
+                .map(|i| ((id * 7_919 + i * 31) % 251) as u8)
+                .collect();
+            transaction
+                .execute("INSERT INTO t(id, v) VALUES (?1, ?2)", (id, blob))
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        connection
+            .execute("DELETE FROM t WHERE id > ?1", [kept])
+            .unwrap();
+        std::fs::write(
+            module_dir.join("engram-catalog.json"),
+            format!(
+                r#"{{"schema_version":1,"module_id":"{module_id}","entries":[
+                    {{"entry_id":"{module_id}/store","class":"portable","mechanism":"page-db","path":"store.db","writer_interaction":"read-transaction-live"}}
+                ]}}"#
+            ),
+        )
+        .unwrap();
+        connection
+    }
+
+    /// A database that is mostly zeroed pages consolidates far below one slot
+    /// per page. Reserving one slot per page for it evicted repo folders that
+    /// fit; with reserves at their provable floor and estimates learned from
+    /// the previous capture's zeroed pages, every repo folder is kept, with no
+    /// restart, and the generation stays within the limit.
+    #[test]
+    fn repo_budget_content_estimates_keep_repos_that_geometric_reserves_evicted() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let _store = write_fleet_sparse_page_db_module(&data_home, "sparse", 3_000, 100);
+        let root = repos::tests::unlinked_dir(&data_home).join("repo");
+        repos::tests::init_repo(&root, "a\nb\n");
+        for name in ["a", "b"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("note"), name.as_bytes()).unwrap();
+        }
+        register_test_roots(&state, vec![root.clone()]);
+
+        // The generation the next capture builds on records how many pages it
+        // backed up as zeros, which is what the next estimate learns from.
+        let first = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap();
+        let status = run_journal(&state, &first).page_db["sparse/store"];
+        let pages = u64::from(status.page_count);
+        assert!(status.zeroed_pages > 2_500, "{status:?}");
+        let geometric = engram_core::capture_db::page_db_geometric_closure(pages, 4096);
+        assert!(
+            status.closure_objects + 4 < geometric,
+            "the fixture must consolidate well below one slot per page: {} vs {geometric}",
+            status.closure_objects
+        );
+        // Two index pieces: one for the module, one for the repo checkout. A
+        // reserve of one slot per page projected that, the geometric closure
+        // and one pack per repo folder: two over this limit, so both folders
+        // were omitted and the capture restarted. What the generation really
+        // takes fits with room to spare.
+        let limit = geometric + 2;
+
+        let params = json!({"captureOnly": true, "testGenerationClosureLimit": limit});
+        let mut attempts = 0;
+        let mut log = Vec::new();
+        let run = repo_budget::run(&mut log, |budget| {
+            attempts += 1;
+            state.backup_run_attempt(&params, &mut None, capture_manifest::UPLOAD_LIMIT, budget)
+        })
+        .unwrap();
+        let log = String::from_utf8(log).unwrap();
+        assert_eq!(attempts, 1, "{log}");
+        assert!(log.is_empty(), "no restart and no omission: {log}");
+        let journal = run_journal(&state, &run);
+        for name in ["a", "b"] {
+            assert!(
+                journal.entries.contains_key(&repos::entry_id(&root, name)),
+                "repo folder {name} must be kept"
+            );
+        }
+        let status = state.status(&json!({}));
+        let skips = status["repoBackup"]["skips"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            skips
+                .iter()
+                .all(|skip| skip["cause"] != "repo_over_backup_limit"),
+            "{skips:?}"
+        );
+        let used = status["generationClosure"]["used"].as_u64().unwrap();
+        assert!(
+            used <= limit,
+            "published closure {used} over the limit {limit}"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// When module data alone is over the limit, no repo entry can make room:
+    /// the capture fails typed at once, omits no repo and does not restart.
+    #[test]
+    fn repo_over_backup_limit_module_only_overflow_fails_typed_without_a_restart() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state) = fleet_backup_test_fixture();
+        write_fleet_module(&path, "critical", "critical/state", 0x42);
+        let root = repos::tests::unlinked_dir(&path).join("repo");
+        repos::tests::init_repo(&root, "docs\n");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/note"), b"optional repo bytes").unwrap();
+        register_test_roots(&state, vec![root.clone()]);
+        let params = json!({"captureOnly": true, "testGenerationClosureLimit": 1});
+        let mut attempts = 0;
+        let mut skipped = Vec::new();
+        let mut log = Vec::new();
+        let error = repo_budget::run(&mut log, |budget| {
+            attempts += 1;
+            let result = state.backup_run_attempt(
+                &params,
+                &mut None,
+                capture_manifest::UPLOAD_LIMIT,
+                budget,
+            );
+            skipped = budget.skipped.keys().cloned().collect::<Vec<_>>();
+            result
+        })
+        .unwrap_err();
+        assert_eq!(error.0, "generation_closure_over_cap", "{error:?}");
+        assert!(error.1.contains("critical/state"), "{error:?}");
+        let log = String::from_utf8(log).unwrap();
+        assert_eq!(attempts, 1, "{log}");
+        assert!(log.is_empty(), "{log}");
+        assert!(skipped.is_empty(), "no repo is eligible: {skipped:?}");
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(None)
+            .unwrap()
+            .is_none());
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// An object-cap overflow only the final gate can see (a refused table
+    /// exclusion carries a page-db entry's last good copy in after the capture
+    /// passes, unbudgeted) omits the repo entry in place, with no restart. The
+    /// omitted capture's objects are neither uploaded nor in the generation's
+    /// closure, and the omission is reported as `repo_over_backup_limit`
+    /// exactly as a restart's is. The folder's last good copy takes its place
+    /// when it fits, and is left out too when it does not.
+    #[test]
+    fn repo_over_backup_limit_at_the_final_gate_omits_in_place_without_a_restart() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+        let beta = write_fleet_excluding_page_db_module(&data_home, "beta");
+        // Enough distinct kept rows for the page-db entry to span several slabs.
+        beta.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2500)
+               INSERT INTO state(v) SELECT randomblob(2000) FROM n;",
+        )
+        .unwrap();
+        let root = repos::tests::unlinked_dir(&data_home).join("repo");
+        repos::tests::init_repo(&root, "docs\n");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/note"), b"generation one").unwrap();
+        register_test_roots(&state, vec![root.clone()]);
+        let id = repos::entry_id(&root, "docs");
+        let objects = |items: &[engram_core::staging::StagedItem]| {
+            engram_core::staging::entry_closure(items)
+                .map(|reference| reference.object_id)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+
+        let first = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap();
+        let base = run_journal(&state, &first);
+        let alpha = objects(&base.entries["alpha/state"]).len() as u64;
+        let carried_beta = objects(&base.entries["beta/store"]).len() as u64;
+        let last_good = objects(&base.entries[&id]);
+        assert!(
+            carried_beta >= 4,
+            "beta must span several slabs: {carried_beta}"
+        );
+
+        // From here on beta's exclusion is refused, so its last good copy is
+        // carried in after the capture passes; and the repo folder grows by one
+        // small file, which takes one more pack.
+        beta.execute_batch(
+            "CREATE TABLE pinned(id INTEGER PRIMARY KEY, log_id INTEGER REFERENCES log(id));",
+        )
+        .unwrap();
+        std::fs::write(root.join("docs/extra"), b"generation two").unwrap();
+        // The repo entry as each capture took it, before the final gate.
+        let fresh = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let fresh_for_hook = fresh.clone();
+        let hook_id = id.clone();
+        capture_pass_test_hook::set(move |pass, completed, journal| {
+            if completed && pass == engram_core::staging::CapturePass::FiletreeOnly {
+                if let Some(items) = journal.entries.get(&hook_id) {
+                    *fresh_for_hook.borrow_mut() = Some(items.clone());
+                }
+            }
+        });
+        let run_at = |limit: u64| {
+            let params = json!({"captureOnly": true, "testGenerationClosureLimit": limit});
+            let mut attempts = 0;
+            let mut log = Vec::new();
+            let run = repo_budget::run(&mut log, |budget| {
+                attempts += 1;
+                state.backup_run_attempt(&params, &mut None, capture_manifest::UPLOAD_LIMIT, budget)
+            })
+            .unwrap();
+            let log = String::from_utf8(log).unwrap();
+            assert_eq!(attempts, 1, "{log}");
+            assert!(!log.contains("restarting capture"), "{log}");
+            assert_eq!(log.lines().count(), 1, "{log}");
+            assert!(
+                log.contains("without restarting")
+                    && log.contains("dropped_entries=1")
+                    && log.contains("fragmentation_slack="),
+                "{log}"
+            );
+            let fresh = fresh
+                .borrow_mut()
+                .take()
+                .expect("the repo folder was captured");
+            (run, fresh)
+        };
+        // The fresh capture's own objects are neither uploaded nor anywhere in
+        // the generation's closure.
+        let assert_left_out =
+            |run: &serde_json::Value, fresh: &[engram_core::staging::StagedItem]| {
+                let journal = run_journal(&state, run);
+                let staged: Vec<[u8; 16]> = engram_core::staging::entry_closure(fresh)
+                    .filter(|reference| reference.staged_locally)
+                    .map(|reference| reference.object_id)
+                    .collect();
+                assert!(!staged.is_empty(), "the fresh capture staged objects");
+                let uploads = &journal
+                    .publication
+                    .as_ref()
+                    .expect("the generation has a publication plan")
+                    .upload_ids;
+                let closure: std::collections::BTreeSet<[u8; 16]> = journal
+                    .entries
+                    .values()
+                    .flat_map(|items| objects(items))
+                    .collect();
+                for object_id in staged {
+                    assert!(!uploads.contains(&object_id), "{}", hex16(&object_id));
+                    assert!(!closure.contains(&object_id), "{}", hex16(&object_id));
+                }
+                journal
+            };
+        let repo_skip = |limit: u64, carried: bool, projected: u64| {
+            let status = state.status(&json!({}));
+            let skip = status["repoBackup"]["skips"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|skip| skip["cause"] == "repo_over_backup_limit")
+                .cloned()
+                .expect("the omitted repo has a typed skip");
+            assert_eq!(skip["entryId"], json!(id));
+            assert_eq!(skip["limit"], json!(limit));
+            assert_eq!(skip["carried"], json!(carried));
+            assert_eq!(skip["projectedObjects"], json!(projected));
+            assert!(status["generationClosure"]["used"].as_u64().unwrap() <= limit);
+            state.refresh_health_cache();
+            let (_, _, metrics) = state.health_report();
+            assert_eq!(metrics["repoBackupSkips"][0]["entryId"], json!(id));
+            assert_eq!(
+                metrics["repoBackupSkips"][0]["cause"],
+                "repo_over_backup_limit"
+            );
+            assert_eq!(metrics["repoBackupSkips"][0]["carried"], json!(carried));
+        };
+
+        // Exactly room for the last good copy: the module, beta's carried copy,
+        // the repo folder's last good copy, and one index piece for each of
+        // the three packing groups. The grown folder is one object more.
+        let limit = alpha + carried_beta + last_good.len() as u64 + 3;
+        let (run, fresh) = run_at(limit);
+        let grown = objects(&fresh).len() as u64;
+        assert_eq!(grown, last_good.len() as u64 + 1, "one more pack");
+        let journal = assert_left_out(&run, &fresh);
+        assert_eq!(
+            objects(&journal.entries[&id]),
+            last_good,
+            "the last good copy is carried in place of the omitted capture"
+        );
+        repo_skip(limit, true, grown);
+
+        // One object less: the last good copy no longer fits either, so the
+        // folder is left out of the generation altogether.
+        let (run, fresh) = run_at(limit - 1);
+        let journal = assert_left_out(&run, &fresh);
+        assert!(!journal.entries.contains_key(&id));
+        let row = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(Some(run["generation"].as_u64().unwrap()))
+            .unwrap()
+            .unwrap();
+        let manifest = pieced_root_for_row(&state, &row);
+        assert!(
+            manifest.entries.iter().all(|entry| entry.entry_id != id),
+            "the generation's manifest omits the folder"
+        );
+        assert!(manifest
+            .entries
+            .iter()
+            .any(|entry| entry.entry_id == "alpha/state"));
+        repo_skip(limit - 1, false, objects(&fresh).len() as u64);
+
+        capture_pass_test_hook::clear();
+        drop(beta);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
     }
 
     #[cfg(unix)]

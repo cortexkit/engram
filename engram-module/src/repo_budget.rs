@@ -13,6 +13,13 @@ pub(crate) fn run<T>(
         attempt += 1;
         budget.changed = false;
         let result = capture(&mut budget);
+        for omitted in budget.in_place.drain(..) {
+            let _ = writeln!(
+                log,
+                "engram: omitted repo entries at the final object-cap gate without restarting: \
+                 attempt={attempt} {omitted}"
+            );
+        }
         if !budget.changed {
             return result;
         }
@@ -25,26 +32,95 @@ pub(crate) fn run<T>(
 /// diagnostic and still count as capture failures.
 #[derive(Default)]
 pub(crate) struct RepoBudget {
-    /// Original projected object count and permission to try a last-good copy.
+    /// Original projected object count and whether the entry's last good
+    /// copy is carried in its place.
     pub skipped: BTreeMap<String, (u64, bool)>,
+    /// Distinct closure objects of each repo entry's last good copy in the
+    /// generation this capture builds on: what carrying that copy forward
+    /// adds. `None` until the capture has read that generation; an entry with
+    /// no figure has no copy to carry. Read once per run and kept across
+    /// attempts.
+    pub carry_objects: Option<BTreeMap<String, u64>>,
     pub changed: bool,
     replan: Option<String>,
+    /// Diagnostics of omissions made in place, without a restart, written by
+    /// [`run`] once the attempt returns.
+    in_place: Vec<String>,
+}
+
+/// What one refusal decided: each omitted repo entry with whether its last
+/// good copy is carried instead, the projection left after those decisions,
+/// and a one-line summary for the log (`None` when nothing was omitted).
+struct Omissions {
+    entries: Vec<(String, bool)>,
+    remaining: u64,
+    summary: Option<String>,
 }
 
 impl RepoBudget {
-    /// Before capture, filetree packs and PageDb entries reserve their fully
-    /// consolidated object counts. Captured counts replace those estimates as
-    /// each pass completes.
+    /// Omit repo entries until `projection` fits `error.limit`, with a
+    /// restart: the capture is refused, and [`run`] captures again without
+    /// them. `projection` holds exact counts for captured entries and proven
+    /// floors for the rest, so a repo is omitted only for objects it really
+    /// adds; a repo whose count is zero (one not captured yet) can never make
+    /// room and is never omitted.
     pub fn refusal(
         &mut self,
         projection: &BTreeMap<String, u64>,
         captured: &BTreeMap<String, u64>,
         error: GenerationClosureOverCap,
     ) -> (String, String) {
-        let repos = projection.iter().filter(|(id, _)| {
-            id.starts_with("repo/") && self.skipped.get(*id).is_none_or(|(_, carry)| *carry)
+        let omissions = self.omit(projection, captured, &error);
+        if let Some(summary) = omissions.summary {
+            self.changed = true;
+            self.replan = Some(summary);
+        }
+        ("generation_closure_over_cap".into(), error.to_string())
+    }
+
+    /// Omit repo entries until `projection`, every count of it exact, fits
+    /// `error.limit`, without a restart: the caller removes the returned
+    /// entries from the journal it already captured and, for each one marked
+    /// `true`, puts the entry's last good copy in its place. `slack` is the
+    /// closure the captured PageDb entries kept beyond their content minimums,
+    /// logged so a later decision can tell whether a harder repack would have
+    /// kept the omitted entries. Refused, with nothing to apply, when omitting
+    /// every eligible repo entry still leaves the projection over the limit:
+    /// module entries are never omitted.
+    pub fn evict_in_place(
+        &mut self,
+        projection: &BTreeMap<String, u64>,
+        error: GenerationClosureOverCap,
+        slack: u64,
+    ) -> Result<Vec<(String, bool)>, (String, String)> {
+        let omissions = self.omit(projection, projection, &error);
+        match omissions.summary {
+            Some(summary) if omissions.remaining <= error.limit => {
+                self.in_place
+                    .push(format!("{summary} fragmentation_slack={slack}"));
+                Ok(omissions.entries)
+            }
+            _ => Err(("generation_closure_over_cap".into(), error.to_string())),
+        }
+    }
+
+    /// One pass over the repo entries of `projection` in a fixed order:
+    /// carried copies first (an optional old copy must never displace a fresh
+    /// entry that fits), then the largest fresh entries, ties by entry id.
+    /// Each omitted fresh entry's last good copy is carried in its place only
+    /// when it fits in what the omissions so far have freed, so the same pass
+    /// decides both and no later refusal has to take the copy back out.
+    fn omit(
+        &mut self,
+        projection: &BTreeMap<String, u64>,
+        captured: &BTreeMap<String, u64>,
+        error: &GenerationClosureOverCap,
+    ) -> Omissions {
+        let repos = projection.iter().filter(|(id, objects)| {
+            id.starts_with("repo/")
+                && **objects > 0
+                && self.skipped.get(*id).is_none_or(|(_, carry)| *carry)
         });
-        // An optional old copy must never displace a fresh entry that fits.
         let mut repos: Vec<_> = repos.collect();
         repos.sort_by(|(a_id, a_count), (b_id, b_count)| {
             self.skipped
@@ -54,28 +130,46 @@ impl RepoBudget {
                 .then_with(|| a_id.cmp(b_id))
         });
         let mut remaining = error.used;
-        let mut dropped_entries = 0;
+        let mut entries = Vec::new();
         let mut dropped_objects = 0u64;
+        let mut carried_entries = 0;
+        let mut carried_objects = 0u64;
         for (id, &objects) in repos {
             if remaining <= error.limit {
                 break;
             }
-            match self.skipped.get_mut(id) {
+            remaining = remaining.saturating_sub(objects);
+            dropped_objects = dropped_objects.saturating_add(objects);
+            let carry = match self.skipped.get_mut(id) {
                 Some((_, carry)) => {
                     // A carried copy is optional too: it must not consume room
                     // the remaining entries need in order to publish.
                     *carry = false;
+                    false
                 }
                 None => {
-                    self.skipped.insert(id.clone(), (objects, true));
+                    let copy = self
+                        .carry_objects
+                        .as_ref()
+                        .and_then(|copies| copies.get(id))
+                        .copied();
+                    let carry = copy.is_some_and(|copy| {
+                        remaining
+                            .checked_add(copy)
+                            .is_some_and(|total| total <= error.limit)
+                    });
+                    if let (true, Some(copy)) = (carry, copy) {
+                        remaining += copy;
+                        carried_entries += 1;
+                        carried_objects = carried_objects.saturating_add(copy);
+                    }
+                    self.skipped.insert(id.clone(), (objects, carry));
+                    carry
                 }
-            }
-            self.changed = true;
-            dropped_entries += 1;
-            dropped_objects = dropped_objects.saturating_add(objects);
-            remaining = remaining.saturating_sub(objects);
+            };
+            entries.push((id.clone(), carry));
         }
-        if dropped_entries > 0 {
+        let summary = (!entries.is_empty()).then(|| {
             let mut contributors: Vec<_> = projection.iter().collect();
             contributors.sort_by(|(a_id, a_count), (b_id, b_count)| {
                 b_count.cmp(a_count).then_with(|| a_id.cmp(b_id))
@@ -94,12 +188,16 @@ impl RepoBudget {
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
-            self.replan = Some(format!(
-                "projected={} limit={} dropped_entries={dropped_entries} dropped_objects={dropped_objects} contributors=[{contributors}] reason={}",
-                error.used, error.limit, error.detail,
-            ));
+            format!(
+                "projected={} limit={} dropped_entries={} dropped_objects={dropped_objects} carried_entries={carried_entries} carried_objects={carried_objects} contributors=[{contributors}] reason={}",
+                error.used, error.limit, entries.len(), error.detail,
+            )
+        });
+        Omissions {
+            entries,
+            remaining,
+            summary,
         }
-        ("generation_closure_over_cap".into(), error.to_string())
     }
 
     pub fn log_replan(&self, attempt: u64, log: &mut dyn std::io::Write) {
@@ -241,5 +339,119 @@ mod tests {
         );
         assert!(log.contains("module/db:captured=80,reserved=0"), "{log}");
         assert!(log.contains("module/tree:captured=0,reserved=10"), "{log}");
+    }
+
+    fn over(projection: &BTreeMap<String, u64>, limit: u64) -> GenerationClosureOverCap {
+        engram_core::staging::generation_closure_within(projection, limit).unwrap_err()
+    }
+
+    /// A dropped fresh entry's last good copy is carried only when the same
+    /// refusal can prove it fits, so the next attempt never has to take the
+    /// copy back out with a second restart.
+    #[test]
+    fn one_refusal_decides_the_fresh_drop_and_its_carry() {
+        let projection = BTreeMap::from([
+            ("module/state".to_string(), 100),
+            ("repo/big".to_string(), 80),
+            ("repo/small".to_string(), 10),
+        ]);
+        // 190 over 150: dropping repo/big frees 80, leaving 110.
+        let mut fits = RepoBudget {
+            carry_objects: Some(BTreeMap::from([("repo/big".to_string(), 30)])),
+            ..Default::default()
+        };
+        fits.refusal(&projection, &projection, over(&projection, 150));
+        assert_eq!(fits.skipped["repo/big"], (80, true), "110 + 30 fits 150");
+        assert!(!fits.skipped.contains_key("repo/small"));
+        let mut log = Vec::new();
+        fits.log_replan(1, &mut log);
+        let log = String::from_utf8(log).unwrap();
+        assert!(
+            log.contains(
+                "dropped_entries=1 dropped_objects=80 carried_entries=1 carried_objects=30"
+            ),
+            "{log}"
+        );
+
+        let mut too_big = RepoBudget {
+            carry_objects: Some(BTreeMap::from([("repo/big".to_string(), 50)])),
+            ..Default::default()
+        };
+        too_big.refusal(&projection, &projection, over(&projection, 150));
+        assert_eq!(
+            too_big.skipped["repo/big"],
+            (80, false),
+            "110 + 50 is over 150, so the copy is not carried"
+        );
+        assert!(!too_big.skipped.contains_key("repo/small"));
+
+        // The copy that was decided to fit is what the next attempt charges,
+        // and that attempt passes the same gate without another omission.
+        let next = BTreeMap::from([
+            ("module/state".to_string(), 100),
+            ("repo/big".to_string(), 30),
+            ("repo/small".to_string(), 10),
+        ]);
+        assert!(engram_core::staging::generation_closure_within(&next, 150).is_ok());
+    }
+
+    /// A repo the projection charges nothing for (one not captured yet, whose
+    /// floor is zero) cannot make room, so a module-only overflow omits no
+    /// repo and asks for no restart.
+    #[test]
+    fn repos_charged_nothing_are_never_omitted() {
+        let mut budget = RepoBudget::default();
+        let projection = BTreeMap::from([
+            ("module/db".to_string(), 120),
+            ("repo/a".to_string(), 0),
+            ("repo/b".to_string(), 0),
+        ]);
+        let (code, _) = budget.refusal(&projection, &BTreeMap::new(), over(&projection, 100));
+        assert_eq!(code, "generation_closure_over_cap");
+        assert!(budget.skipped.is_empty(), "{:?}", budget.skipped);
+        assert!(!budget.changed);
+    }
+
+    #[test]
+    fn in_place_omission_does_not_restart_and_logs_the_slack() {
+        let projection = BTreeMap::from([
+            ("module/db".to_string(), 100),
+            ("repo/a".to_string(), 40),
+            ("repo/b".to_string(), 30),
+        ]);
+        let mut attempts = 0;
+        let mut log = Vec::new();
+        let omitted = run(&mut log, |budget| {
+            attempts += 1;
+            budget.carry_objects = Some(BTreeMap::from([("repo/a".to_string(), 25)]));
+            budget.evict_in_place(&projection, over(&projection, 135), 7)
+        })
+        .unwrap();
+        assert_eq!(attempts, 1);
+        // 170 over 135: dropping repo/a leaves 130, and its 25-object copy
+        // would make 155, so it is not carried.
+        assert_eq!(omitted, [("repo/a".to_string(), false)]);
+        let log = String::from_utf8(log).unwrap();
+        assert!(!log.contains("restarting capture"), "{log}");
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(
+            log.contains("without restarting: attempt=1 projected=170 limit=135 dropped_entries=1"),
+            "{log}"
+        );
+        assert!(log.contains("fragmentation_slack=7"), "{log}");
+    }
+
+    #[test]
+    fn in_place_omission_refuses_a_module_only_overflow() {
+        let mut budget = RepoBudget::default();
+        let projection =
+            BTreeMap::from([("module/db".to_string(), 200), ("repo/a".to_string(), 10)]);
+        let refused = budget
+            .evict_in_place(&projection, over(&projection, 100), 0)
+            .unwrap_err();
+        assert_eq!(refused.0, "generation_closure_over_cap");
+        assert!(refused.1.contains("module/db"), "{}", refused.1);
+        assert!(budget.in_place.is_empty());
+        assert!(!budget.changed);
     }
 }

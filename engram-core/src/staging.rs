@@ -431,6 +431,12 @@ pub trait PageDbHeadMaps {
     /// Called after `entry_id` was captured with the closure objects it
     /// actually takes, so later shares are computed from what is left.
     fn record_closure(&mut self, _entry_id: &str, _objects: u64) {}
+
+    /// Called after the PageDb entry `entry_id` was captured, with the
+    /// closure it took and its content minimum: the smallest closure the same
+    /// pages could have had fully consolidated. The difference is the
+    /// fragmentation the capture kept. Kept in memory only, never journaled.
+    fn record_page_db_minimum(&mut self, _entry_id: &str, _closure: u64, _content_minimum: u64) {}
 }
 
 /// Without the capture-db feature there are no PageDb captures to feed, but
@@ -453,6 +459,28 @@ pub trait PageDbHeadMaps {
 pub struct BudgetedHeadMaps<'h> {
     pub head_maps: &'h mut dyn PageDbHeadMaps,
     pub budget: PageDbClosureBudget,
+    /// Per captured PageDb entry, its closure minus its content minimum: the
+    /// objects a full repack of that entry would have saved. Their sum is the
+    /// generation's fragmentation slack.
+    pub page_db_slack: BTreeMap<String, u64>,
+}
+
+impl<'h> BudgetedHeadMaps<'h> {
+    pub fn new(head_maps: &'h mut dyn PageDbHeadMaps, budget: PageDbClosureBudget) -> Self {
+        Self {
+            head_maps,
+            budget,
+            page_db_slack: BTreeMap::new(),
+        }
+    }
+
+    /// Objects every PageDb entry captured so far kept beyond its content
+    /// minimum, summed.
+    pub fn fragmentation_slack(&self) -> u64 {
+        self.page_db_slack
+            .values()
+            .fold(0u64, |sum, slack| sum.saturating_add(*slack))
+    }
 }
 
 impl PageDbHeadMaps for BudgetedHeadMaps<'_> {
@@ -480,6 +508,14 @@ impl PageDbHeadMaps for BudgetedHeadMaps<'_> {
 
     fn record_closure(&mut self, entry_id: &str, objects: u64) {
         self.budget.record(entry_id, objects);
+    }
+
+    #[cfg(feature = "capture-db")]
+    fn record_page_db_minimum(&mut self, entry_id: &str, closure: u64, content_minimum: u64) {
+        self.page_db_slack.insert(
+            entry_id.to_string(),
+            closure.saturating_sub(content_minimum),
+        );
     }
 }
 
@@ -799,6 +835,61 @@ pub use crate::reference_budget::{
     PageDbClosureNeed, GENERATION_CLOSURE_LIMIT, GENERATION_CLOSURE_TOP_CONSUMERS,
 };
 
+/// What the closure budget may assume about a PageDb entry of `pages` pages
+/// of `page_bytes` before it is captured.
+///
+/// - The floor is a map root plus, when there is any page, one slab: no
+///   capture of the entry can add less, whatever its content.
+/// - The estimate is the entry's content minimum as the last capture saw it:
+///   all zeroed pages share one slot, so the slabs hold the pages that were
+///   not zeroed plus that one slot, under a Base map of every page. The
+///   zeroed count drifts between snapshots (SQLite reuses free pages without
+///   growing the file) and duplicate non-zero pages are not counted, so this
+///   is a guess, not a bound. With no earlier status for the entry (a new or
+///   renamed entry) the estimate is the geometric closure, one slot per page.
+/// - The weight is the estimate's slab count.
+#[cfg(feature = "capture-db")]
+pub fn page_db_closure_need(
+    pages: u64,
+    page_bytes: u32,
+    previous: Option<&PageDbStatus>,
+) -> PageDbClosureNeed {
+    let slab_pages = crate::capture_db::slab_pages_for(page_bytes as usize) as u64;
+    let content_pages = match previous {
+        Some(status) if status.zeroed_pages > 0 => {
+            let zeroed = u64::from(status.zeroed_pages);
+            pages.saturating_sub(zeroed) + 1
+        }
+        _ => pages,
+    };
+    let slabs = content_pages.div_ceil(slab_pages);
+    PageDbClosureNeed {
+        floor: 1 + u64::from(pages > 0),
+        estimate: slabs + 1 + crate::capture_db::page_map_split_objects(pages),
+        weight: slabs,
+    }
+}
+
+/// The smallest closure the pages `capture` read could have had: one slot per
+/// distinct page digest under a Base map of every page. The page size is not
+/// in the capture status, but the staged item's length is exactly page count
+/// times page size.
+#[cfg(feature = "capture-db")]
+fn captured_content_minimum(capture: &crate::capture_db::PageDbCapture) -> u64 {
+    let page_count = u64::from(capture.status.page_count);
+    let page_bytes = capture
+        .items
+        .first()
+        .and_then(|item| item.raw_len.checked_div(page_count))
+        .unwrap_or(0) as u32;
+    let distinct = capture
+        .page_digests
+        .iter()
+        .collect::<std::collections::HashSet<_>>()
+        .len() as u64;
+    crate::capture_db::page_db_content_minimum(distinct, page_count, page_bytes)
+}
+
 impl<'a> CaptureRoots<'a> {
     pub fn new(data: &'a Path, config_home: Option<&'a Path>) -> Self {
         Self {
@@ -902,15 +993,16 @@ impl<'a> CaptureRoots<'a> {
         checks
     }
 
-    /// Every PageDb entry's minimum closure and weight for a
-    /// [`PageDbClosureBudget`], from the database's current page count and
-    /// page size. Two pragmas per database and no page reads, so a fleet whose
-    /// PageDb entries cannot fit even fully consolidated is refused before any
-    /// staging exists.
+    /// Every PageDb entry's floor, estimate and weight for a
+    /// [`PageDbClosureBudget`] ([`page_db_closure_need`]), from the database's
+    /// current page count and page size and from the entry's status in the
+    /// generation this capture builds on (`previous`, by entry id). Two
+    /// pragmas per database and no page reads.
     #[cfg(feature = "capture-db")]
     pub fn page_db_closure_needs(
         self,
         plan: &CapturePlan,
+        previous: &BTreeMap<String, PageDbStatus>,
     ) -> Result<BTreeMap<String, PageDbClosureNeed>, StageError> {
         let mut needs = BTreeMap::new();
         for entry in plan
@@ -926,30 +1018,22 @@ impl<'a> CaptureRoots<'a> {
                         entry.entry_id
                     )))
                 })?;
-            let slab_pages = crate::capture_db::slab_pages_for(page_bytes as usize) as u64;
-            // The reserve stays the geometric closure (one slot per page), not
-            // the content minimum, which is known only after the capture reads
-            // every page. A capture writes one slot per distinct digest, so it
-            // never needs more than this to consolidate fully: an upper bound is
-            // the safe reserve for an entry not yet captured.
             needs.insert(
                 entry.entry_id.clone(),
-                PageDbClosureNeed {
-                    minimum: crate::capture_db::page_db_geometric_closure(pages, page_bytes),
-                    weight: pages.div_ceil(slab_pages),
-                },
+                page_db_closure_need(pages, page_bytes, previous.get(&entry.entry_id)),
             );
         }
         Ok(needs)
     }
-
-    /// Every filetree entry's pack reserve for a [`PageDbClosureBudget`]: `C`,
-    /// the most packs full consolidation of its small files can need, summed
-    /// per temperature class (`FILETREE_PACKING.md`). A stat walk, no reads:
+    /// Every filetree entry's need for a [`PageDbClosureBudget`]. The estimate
+    /// and weight are `C`, the most packs full consolidation of its small
+    /// files can need, summed per temperature class (`FILETREE_PACKING.md`).
+    /// The floor is zero: its files may all be gone by the time it is walked.
+    /// A stat walk, no reads:
     /// the later capture walks again because sources can change after admission;
     /// caching this inventory would omit files created between those moments.
     /// the reserve depends only on the members' sizes and modification times.
-    /// Large-file chunks are not reserved; they are charged exactly as each
+    /// Large-file chunks are not estimated; they are charged exactly as each
     /// entry is captured.
     pub fn filetree_pack_reserves(
         self,
@@ -973,7 +1057,8 @@ impl<'a> CaptureRoots<'a> {
                     // capacity ahead of module data; filetree capture retries the
                     // source and either budgets its bytes or reports an entry skip.
                     PageDbClosureNeed {
-                        minimum: 0,
+                        floor: 0,
+                        estimate: 0,
                         weight: 0,
                     }
                 }
@@ -1011,7 +1096,8 @@ impl<'a> CaptureRoots<'a> {
         }
         let packs = pack_bound(bytes);
         Ok(PageDbClosureNeed {
-            minimum: packs,
+            floor: 0,
+            estimate: packs,
             weight: packs,
         })
     }
@@ -1597,6 +1683,11 @@ impl Staging<'_> {
                         .collect::<std::collections::BTreeSet<_>>()
                         .len() as u64;
                     head_maps.record_closure(&entry.entry_id, closure_objects);
+                    head_maps.record_page_db_minimum(
+                        &entry.entry_id,
+                        closure_objects,
+                        captured_content_minimum(&capture),
+                    );
                     journal.capture_cost.merge(capture.capture_cost);
                     let mut status = capture.status;
                     status.head_map_source = head.as_ref().map(|(_, source)| *source);
@@ -2874,10 +2965,10 @@ mod two_pass_tests {
         assert!(roots.absent_portable_sources(&plan).unwrap().is_empty());
         let needs = roots.filetree_pack_reserves(&plan).unwrap();
         let mut head = NoPublishedHead;
-        let mut budgeted = BudgetedHeadMaps {
-            head_maps: &mut head,
-            budget: PageDbClosureBudget::new(8, &BTreeMap::new(), needs).unwrap(),
-        };
+        let mut budgeted = BudgetedHeadMaps::new(
+            &mut head,
+            PageDbClosureBudget::new(8, &BTreeMap::new(), needs).unwrap(),
+        );
         let staging = Staging {
             bmk: &[7; 32],
             chunker_bmk_epoch0: &[7; 32],
@@ -2934,7 +3025,7 @@ mod two_pass_tests {
         assert_eq!(
             roots.filetree_pack_reserves(&plan).unwrap()
                 ["engram/workspace/Projects/repo/internal-docs"]
-                .minimum,
+                .estimate,
             0
         );
         fs::remove_dir_all(root).unwrap();
@@ -3066,11 +3157,12 @@ mod two_pass_tests {
         .unwrap();
         let roots = CaptureRoots::data(&root);
         let reserves = roots.filetree_pack_reserves(&plan).unwrap();
-        assert_eq!(reserves["m/tree"].minimum, 1);
-        let mut budgeted = BudgetedHeadMaps {
-            head_maps: &mut NoPublishedHead,
-            budget: PageDbClosureBudget::new(1, &BTreeMap::new(), reserves).unwrap(),
-        };
+        assert_eq!(reserves["m/tree"].estimate, 1);
+        let mut no_head = NoPublishedHead;
+        let mut budgeted = BudgetedHeadMaps::new(
+            &mut no_head,
+            PageDbClosureBudget::new(1, &BTreeMap::new(), reserves).unwrap(),
+        );
         let staging = Staging {
             bmk: &BMK,
             chunker_bmk_epoch0: &BMK,
@@ -5942,5 +6034,65 @@ mod regression_walk {
         );
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(outside).unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "capture-db"))]
+mod closure_need_tests {
+    use super::*;
+
+    fn status_with_zeroed(page_count: u32, zeroed_pages: u32) -> PageDbStatus {
+        PageDbStatus {
+            page_count,
+            seq: 1,
+            is_base: true,
+            slabs_written: 0,
+            slabs_reused: 0,
+            repacked_slabs: 0,
+            head_map_source: None,
+            closure_objects: 0,
+            cap_escalation: None,
+            selected_pages: 0,
+            selected_ranges: 0,
+            zeroed_pages,
+            read_transaction_hold: std::time::Duration::ZERO,
+            read_began: None,
+            read_ended: None,
+            age_repacked_slabs: 0,
+            oldest_dead_page_version_age_days: None,
+        }
+    }
+
+    /// The estimate learns the zeroed pages from the previous capture: they
+    /// all share one slot, so a database of 3,200 pages of which 3,000 were
+    /// zeroed needs one slab, not thirteen. The floor never depends on it.
+    #[test]
+    fn page_db_need_estimates_from_the_previous_zeroed_pages() {
+        let split = crate::capture_db::page_map_split_objects(3_200);
+        assert_eq!(
+            page_db_closure_need(3_200, 4096, Some(&status_with_zeroed(3_100, 3_000))),
+            PageDbClosureNeed {
+                floor: 2,
+                estimate: 1 + 1 + split,
+                weight: 1,
+            }
+        );
+        // With no earlier capture, or one that zeroed nothing, every page is
+        // assumed to need its own slot.
+        let geometric = PageDbClosureNeed {
+            floor: 2,
+            estimate: crate::capture_db::page_db_geometric_closure(3_200, 4096),
+            weight: 13,
+        };
+        assert_eq!(page_db_closure_need(3_200, 4096, None), geometric);
+        assert_eq!(
+            page_db_closure_need(3_200, 4096, Some(&status_with_zeroed(3_200, 0))),
+            geometric
+        );
+        // More zeroed pages last time than there are pages now still leaves
+        // the shared zero slot, and the estimate never drops below the floor.
+        let shrunk = page_db_closure_need(10, 4096, Some(&status_with_zeroed(3_200, 3_000)));
+        assert_eq!((shrunk.floor, shrunk.estimate, shrunk.weight), (2, 2, 1));
+        assert_eq!(page_db_closure_need(0, 4096, None).floor, 1);
     }
 }

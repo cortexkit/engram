@@ -316,23 +316,36 @@ pub fn generation_closure_within(
 ///
 /// The capture extends its repack selection past the usual rule until its
 /// projected closure is at most `target`. `limit` is the most it may take
-/// without making a later PageDb entry of the same generation infeasible; a
-/// capture whose fully consolidated closure still exceeds `limit` is refused
-/// before any page is sealed.
+/// while every later budgeted entry of the same generation can still reach
+/// its provable floor; a capture whose fully consolidated closure still
+/// exceeds `limit` is refused before any page is sealed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageDbClosureCap {
     pub target: u64,
     pub limit: u64,
 }
 
-/// What the budget knows about one PageDb entry before capturing it.
+/// What the budget knows about one budgeted entry (a filetree's packs or a
+/// PageDb entry) before capturing it.
+///
+/// The two figures have different jobs. `floor` is proven: the entry cannot
+/// add fewer objects, so it is the only figure allowed to make a capture
+/// infeasible or to shrink an earlier entry's hard limit. `estimate` is a
+/// guess of what the entry will add once consolidated; it only steers how the
+/// spare budget is shared out as escalation targets. An estimate can be high
+/// (a database full of duplicate or zeroed pages consolidates far below one
+/// slot per page), so treating it as a reserve would refuse entries, and evict
+/// repo folders, that actually fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageDbClosureNeed {
-    /// Closure of the entry fully consolidated: `C` slabs plus the objects of
-    /// a Base page map over all its pages. No selection can go lower.
-    pub minimum: u64,
-    /// Weight of the entry's share of the spare budget: its minimum slab count
-    /// `C`, the page count divided by pages per slab, rounded up.
+    /// The fewest closure objects the entry can add: two for a PageDb entry
+    /// with pages (a map root and one slab), none for a filetree (its files
+    /// may all be gone by the time it is walked).
+    pub floor: u64,
+    /// The closure the entry is expected to take fully consolidated.
+    pub estimate: u64,
+    /// Weight of the entry's share of the spare budget: the slab or pack count
+    /// behind `estimate`.
     pub weight: u64,
 }
 
@@ -340,28 +353,29 @@ pub struct PageDbClosureNeed {
 /// captured one after another: filetree entries (their packs,
 /// `FILETREE_PACKING.md`) and then PageDb entries.
 ///
-/// Every unbudgeted entry (whole databases, skipped mechanisms) is captured
-/// first, so its closure is known exactly and is charged up front. A filetree
-/// entry's reserve (`minimum`) is its pack bound `C`; its large-file chunks are
-/// not reserved but come out of the spare, charged exactly when the entry
-/// records what it took. A PageDb entry's reserve is its fully consolidated
-/// closure. At each entry's turn the spare is the limit, minus everything
-/// already captured, minus the minimum of every budgeted entry not yet
-/// captured (this one included). The entry's cap is:
+/// Every unbudgeted entry (whole databases, skipped mechanisms, carried
+/// copies) is known exactly and is charged up front. Each budgeted entry
+/// brings a [`PageDbClosureNeed`]: a proven `floor` and an `estimate`. At each
+/// entry's turn its cap is:
 ///
-/// - `target` = its minimum plus a share of the spare proportional to its
-///   minimum slab count `C` among the entries still to capture;
-/// - `limit` = its minimum plus the whole spare.
+/// - `limit` = the limit, minus everything already captured, minus the
+///   floor of every other budgeted entry not yet captured. Only floors are
+///   subtracted, so a refusal against `limit` proves the entry cannot fit
+///   beside what was captured exactly; a guess about a later entry never
+///   refuses an earlier one.
+/// - `target` = its estimate plus a share of the estimated spare (the limit,
+///   minus everything captured, minus the estimate of every entry still to
+///   capture, this one included), proportional to its weight, and never more
+///   than `limit`.
 ///
-/// Reserving only the minimum for later entries is what makes the rule
-/// refuse exactly when full consolidation of every PageDb entry cannot fit:
-/// no entry can take budget that a later one needs even fully consolidated.
-/// Sharing the spare by `C`, rather than letting each entry keep all of it,
-/// spreads the repack cost across the databases in proportion to their size
-/// instead of forcing whichever database happens to be captured last into a
-/// full rewrite. An entry that needs less than its target leaves the rest to
-/// the entries after it, because each target is recomputed from what is
-/// actually left.
+/// Sharing the spare by weight, rather than letting each entry keep all of
+/// it, spreads the repack cost across the databases in proportion to their
+/// size instead of forcing whichever database happens to be captured last
+/// into a full rewrite. An entry that needs less than its target leaves the
+/// rest to the entries after it, because each cap is recomputed from what is
+/// actually left. An entry may also take more than its target, up to its
+/// limit; the entries after it then get smaller targets, and the generation
+/// gate over the exact captured closure has the last word.
 #[derive(Debug, Clone)]
 pub struct PageDbClosureBudget {
     limit: u64,
@@ -371,9 +385,10 @@ pub struct PageDbClosureBudget {
 
 impl PageDbClosureBudget {
     /// Charge `fixed` (the exact closure of every unbudgeted entry, by entry)
-    /// and reserve every budgeted entry's minimum. Returns a
-    /// [`GenerationClosureOverCap`] when even that cannot fit: then no
+    /// and reserve every budgeted entry's floor. Returns a
+    /// [`GenerationClosureOverCap`] only when even that cannot fit: then no
     /// selection of any budgeted entry could make the generation publishable.
+    /// Estimates never refuse, because they are not bounds.
     pub fn new(
         limit: u64,
         fixed: &BTreeMap<String, u64>,
@@ -383,7 +398,7 @@ impl PageDbClosureBudget {
         for (entry_id, need) in &pending {
             let count = floor.entry(entry_id.clone()).or_insert(0);
             *count = count
-                .checked_add(need.minimum)
+                .checked_add(need.floor)
                 .ok_or_else(|| GenerationClosureOverCap {
                     used: u64::MAX,
                     limit,
@@ -393,7 +408,7 @@ impl PageDbClosureBudget {
         }
         generation_closure_within(&floor, limit).map_err(|mut refusal| {
             refusal.detail = format!(
-                "even with every filetree and page-db entry fully consolidated: {}",
+                "even with every filetree and page-db entry at its smallest provable closure: {}",
                 refusal.detail
             );
             refusal
@@ -405,21 +420,28 @@ impl PageDbClosureBudget {
         })
     }
 
-    /// The cap for `entry_id`, the next PageDb entry to capture. An entry the
-    /// budget was not told about has no reserved minimum; it may use whatever
-    /// is left after the other pending minimums, and its target is that too.
+    /// The cap for `entry_id`, the next budgeted entry to capture. An entry
+    /// the budget was not told about has no floor or estimate of its own; it
+    /// may use whatever the pending floors leave, and its target is that too.
     pub fn cap_for(&self, entry_id: &str) -> PageDbClosureCap {
-        let reserved: u64 = self.pending.values().map(|need| need.minimum).sum();
-        let spare = self
-            .limit
-            .saturating_sub(self.used)
-            .saturating_sub(reserved);
+        let left = self.limit.saturating_sub(self.used);
+        let other_floors = self
+            .pending
+            .iter()
+            .filter(|(id, _)| id.as_str() != entry_id)
+            .fold(0u64, |sum, (_, need)| sum.saturating_add(need.floor));
+        let limit = left.saturating_sub(other_floors);
         let Some(need) = self.pending.get(entry_id) else {
             return PageDbClosureCap {
-                target: spare,
-                limit: spare,
+                target: limit,
+                limit,
             };
         };
+        let estimated = self
+            .pending
+            .values()
+            .fold(0u64, |sum, need| sum.saturating_add(need.estimate));
+        let spare = left.saturating_sub(estimated);
         let total_weight: u128 = self
             .pending
             .values()
@@ -430,8 +452,8 @@ impl PageDbClosureBudget {
             .map(|share| share as u64)
             .unwrap_or(spare);
         PageDbClosureCap {
-            target: need.minimum + share,
-            limit: need.minimum + spare,
+            target: need.estimate.saturating_add(share).min(limit),
+            limit,
         }
     }
 
@@ -476,7 +498,8 @@ mod tests {
             BTreeMap::from([(
                 "a".into(),
                 PageDbClosureNeed {
-                    minimum: 1,
+                    floor: 1,
+                    estimate: 1,
                     weight: 1
                 }
             )])
@@ -493,14 +516,16 @@ mod tests {
                 (
                     "a".into(),
                     PageDbClosureNeed {
-                        minimum: 1,
+                        floor: 1,
+                        estimate: 1,
                         weight: u64::MAX,
                     },
                 ),
                 (
                     "b".into(),
                     PageDbClosureNeed {
-                        minimum: 1,
+                        floor: 1,
+                        estimate: 1,
                         weight: u64::MAX,
                     },
                 ),
@@ -742,22 +767,29 @@ mod tests {
         assert_eq!(report.top_consumers[0].objects, 32_000);
     }
 
-    fn need(minimum: u64, weight: u64) -> PageDbClosureNeed {
-        PageDbClosureNeed { minimum, weight }
+    fn need(floor: u64, estimate: u64, weight: u64) -> PageDbClosureNeed {
+        PageDbClosureNeed {
+            floor,
+            estimate,
+            weight,
+        }
     }
 
     #[test]
-    fn page_db_budget_refuses_only_when_every_minimum_cannot_fit() {
+    fn page_db_budget_refuses_only_when_the_floors_cannot_fit() {
         let fixed = BTreeMap::from([("files".to_string(), 600)]);
         let pending = BTreeMap::from([
-            ("a".to_string(), need(300, 250)),
-            ("b".to_string(), need(100, 90)),
+            ("a".to_string(), need(2, 300, 250)),
+            ("b".to_string(), need(2, 100, 90)),
         ]);
-        assert!(PageDbClosureBudget::new(1_000, &fixed, pending.clone()).is_ok());
-        let refusal = PageDbClosureBudget::new(999, &fixed, pending).unwrap_err();
-        assert_eq!((refusal.used, refusal.limit), (1_000, 999));
+        // The estimates (400 more) do not fit beside the fixed 600, but they
+        // are guesses: only the floors may make the generation infeasible.
+        assert!(PageDbClosureBudget::new(700, &fixed, pending.clone()).is_ok());
+        assert!(PageDbClosureBudget::new(604, &fixed, pending.clone()).is_ok());
+        let refusal = PageDbClosureBudget::new(603, &fixed, pending).unwrap_err();
+        assert_eq!((refusal.used, refusal.limit), (604, 603));
         assert!(
-            refusal.detail.contains("fully consolidated"),
+            refusal.detail.contains("smallest provable closure"),
             "{}",
             refusal.detail
         );
@@ -767,16 +799,17 @@ mod tests {
     fn page_db_budget_shares_the_spare_by_weight_and_rolls_the_unused_share_forward() {
         let fixed = BTreeMap::from([("files".to_string(), 500)]);
         let pending = BTreeMap::from([
-            ("a".to_string(), need(200, 300)),
-            ("b".to_string(), need(100, 100)),
+            ("a".to_string(), need(2, 200, 300)),
+            ("b".to_string(), need(2, 100, 100)),
         ]);
         let mut budget = PageDbClosureBudget::new(1_000, &fixed, pending).unwrap();
-        // Spare = 1000 - 500 - (200 + 100) = 200; a holds 3/4 of the weight.
+        // Estimated spare = 1000 - 500 - (200 + 100) = 200; a holds 3/4 of the
+        // weight. Its limit keeps back only b's floor.
         assert_eq!(
             budget.cap_for("a"),
             PageDbClosureCap {
                 target: 350,
-                limit: 400
+                limit: 498
             }
         );
         // a took less than its target; b may use everything that is left.
@@ -790,5 +823,46 @@ mod tests {
         );
         budget.record("b", 250);
         assert_eq!(budget.used(), 1_000);
+    }
+
+    /// An earlier entry's hard limit must not shrink by a later entry's
+    /// estimate: an overstated estimate would otherwise refuse the earlier
+    /// entry (a repo folder, in practice) although everything fits.
+    #[test]
+    fn page_db_budget_limit_reserves_later_floors_not_later_estimates() {
+        let pending = BTreeMap::from([
+            ("filetree".to_string(), need(0, 40, 40)),
+            ("page-db".to_string(), need(2, 900, 900)),
+        ]);
+        let budget = PageDbClosureBudget::new(1_000, &BTreeMap::new(), pending).unwrap();
+        // The page-db entry will take 900 if the estimate is right, 2 if the
+        // database is mostly zeroed pages. Only the 2 is certain.
+        assert_eq!(budget.cap_for("filetree").limit, 998);
+        assert_eq!(budget.cap_for("page-db").limit, 1_000);
+    }
+
+    #[test]
+    fn page_db_budget_target_never_exceeds_the_limit() {
+        let fixed = BTreeMap::from([("files".to_string(), 900)]);
+        let pending = BTreeMap::from([
+            ("a".to_string(), need(2, 300, 1)),
+            ("b".to_string(), need(2, 50, 1)),
+        ]);
+        let budget = PageDbClosureBudget::new(1_000, &fixed, pending).unwrap();
+        assert_eq!(
+            budget.cap_for("a"),
+            PageDbClosureCap {
+                target: 98,
+                limit: 98
+            }
+        );
+        // An entry the budget was not told about gets what the floors leave.
+        assert_eq!(
+            budget.cap_for("unknown"),
+            PageDbClosureCap {
+                target: 96,
+                limit: 96
+            }
+        );
     }
 }

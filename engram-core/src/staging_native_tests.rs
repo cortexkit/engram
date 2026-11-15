@@ -30,7 +30,7 @@ fn three_level_capture_reservation_and_manifest_use_protocol_components() {
     let roots = CaptureRoots::data(&source);
     let reserve = roots.filetree_pack_reserves(&plan).unwrap();
     assert_eq!(
-        reserve["m/tree"].minimum, 1,
+        reserve["m/tree"].estimate, 1,
         "all nested files must contribute to one pack"
     );
     assert_eq!(reserve["m/tree"].weight, 1);
@@ -120,13 +120,13 @@ mod windows {
         let plan = crate::catalog::plan(r#"{"schema_version":1,"module_id":"m","entries":[{"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap();
         let roots = CaptureRoots::data(&source);
         assert_eq!(
-            roots.filetree_pack_reserves(&plan).unwrap()["m/tree"].minimum,
+            roots.filetree_pack_reserves(&plan).unwrap()["m/tree"].estimate,
             0,
             "unsafe-only tree must reserve no objects"
         );
         fs::write(source.join("tree/a"), b"safe").unwrap();
         let reserve = roots.filetree_pack_reserves(&plan).unwrap();
-        assert_eq!(reserve["m/tree"].minimum, 1);
+        assert_eq!(reserve["m/tree"].estimate, 1);
         let staging = Staging {
             bmk: &[7; 32],
             chunker_bmk_epoch0: &[7; 32],
