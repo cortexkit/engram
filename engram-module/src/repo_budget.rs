@@ -48,6 +48,37 @@ pub(crate) struct RepoBudget {
     in_place: Vec<String>,
 }
 
+/// The gate whose refusal omitted repo entries, named in the diagnostic.
+/// Every gate charges captured entries their exact closure and entries not
+/// captured yet only their proven floor, never an estimate, so each omission
+/// and each restart it causes is backed by proof (`evidence=proof`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefusalGate {
+    /// Before staging: carried copies exactly, every budgeted entry at its floor.
+    Preflight,
+    /// After the whole databases and other unbudgeted entries were captured.
+    AfterUnbudgeted,
+    /// One entry's own capture could not fit beside the exact captures before
+    /// it and the floors of the entries after it.
+    EntryCapture,
+    /// The captured journal, every count exact.
+    FinalPayload,
+    /// The captured journal plus the index pieces actually sealed.
+    IndexPieces,
+}
+
+impl RefusalGate {
+    fn as_str(self) -> &'static str {
+        match self {
+            RefusalGate::Preflight => "preflight",
+            RefusalGate::AfterUnbudgeted => "after_unbudgeted",
+            RefusalGate::EntryCapture => "entry_capture",
+            RefusalGate::FinalPayload => "final_payload",
+            RefusalGate::IndexPieces => "index_pieces",
+        }
+    }
+}
+
 /// What one refusal decided: each omitted repo entry with whether its last
 /// good copy is carried instead, the projection left after those decisions,
 /// and a one-line summary for the log (`None` when nothing was omitted).
@@ -66,11 +97,12 @@ impl RepoBudget {
     /// room and is never omitted.
     pub fn refusal(
         &mut self,
+        gate: RefusalGate,
         projection: &BTreeMap<String, u64>,
         captured: &BTreeMap<String, u64>,
         error: GenerationClosureOverCap,
     ) -> (String, String) {
-        let omissions = self.omit(projection, captured, &error);
+        let omissions = self.omit(gate, projection, captured, &error);
         if let Some(summary) = omissions.summary {
             self.changed = true;
             self.replan = Some(summary);
@@ -93,7 +125,7 @@ impl RepoBudget {
         error: GenerationClosureOverCap,
         slack: u64,
     ) -> Result<Vec<(String, bool)>, (String, String)> {
-        let omissions = self.omit(projection, projection, &error);
+        let omissions = self.omit(RefusalGate::FinalPayload, projection, projection, &error);
         match omissions.summary {
             Some(summary) if omissions.remaining <= error.limit => {
                 self.in_place
@@ -112,6 +144,7 @@ impl RepoBudget {
     /// decides both and no later refusal has to take the copy back out.
     fn omit(
         &mut self,
+        gate: RefusalGate,
         projection: &BTreeMap<String, u64>,
         captured: &BTreeMap<String, u64>,
         error: &GenerationClosureOverCap,
@@ -189,8 +222,8 @@ impl RepoBudget {
                 .collect::<Vec<_>>()
                 .join("; ");
             format!(
-                "projected={} limit={} dropped_entries={} dropped_objects={dropped_objects} carried_entries={carried_entries} carried_objects={carried_objects} contributors=[{contributors}] reason={}",
-                error.used, error.limit, entries.len(), error.detail,
+                "projected={} limit={} dropped_entries={} dropped_objects={dropped_objects} carried_entries={carried_entries} carried_objects={carried_objects} gate={} evidence=proof contributors=[{contributors}] reason={}",
+                error.used, error.limit, entries.len(), gate.as_str(), error.detail,
             )
         });
         Omissions {
@@ -270,7 +303,7 @@ mod tests {
             ("repo/c".into(), 10),
         ]);
         let error = engram_core::staging::generation_closure_within(&projection, 130).unwrap_err();
-        budget.refusal(&projection, &BTreeMap::new(), error);
+        budget.refusal(RefusalGate::Preflight, &projection, &BTreeMap::new(), error);
         assert_eq!(
             budget
                 .skipped
@@ -283,7 +316,7 @@ mod tests {
         while engram_core::staging::generation_closure_within(&projection, 110).is_err() {
             let error =
                 engram_core::staging::generation_closure_within(&projection, 110).unwrap_err();
-            budget.refusal(&projection, &BTreeMap::new(), error);
+            budget.refusal(RefusalGate::Preflight, &projection, &BTreeMap::new(), error);
             projection.retain(|id, _| !budget.skipped.contains_key(id));
         }
         assert_eq!(
@@ -307,7 +340,7 @@ mod tests {
             ("repo/old".into(), 10),
         ]);
         let error = engram_core::staging::generation_closure_within(&projection, 95).unwrap_err();
-        budget.refusal(&projection, &BTreeMap::new(), error);
+        budget.refusal(RefusalGate::Preflight, &projection, &BTreeMap::new(), error);
         assert_eq!(budget.skipped["repo/old"], (200, false));
         assert!(!budget.skipped.contains_key("repo/fresh"));
     }
@@ -326,7 +359,7 @@ mod tests {
         ]);
         let captured = BTreeMap::from([("module/db".into(), 80)]);
         let error = engram_core::staging::generation_closure_within(&projection, 180).unwrap_err();
-        budget.refusal(&projection, &captured, error);
+        budget.refusal(RefusalGate::Preflight, &projection, &captured, error);
         assert_eq!(budget.skipped["repo/old-a"], (200, false));
         assert_eq!(budget.skipped["repo/old-b"], (200, false));
         assert!(!budget.skipped.contains_key("repo/fresh"));
@@ -360,7 +393,12 @@ mod tests {
             carry_objects: Some(BTreeMap::from([("repo/big".to_string(), 30)])),
             ..Default::default()
         };
-        fits.refusal(&projection, &projection, over(&projection, 150));
+        fits.refusal(
+            RefusalGate::EntryCapture,
+            &projection,
+            &projection,
+            over(&projection, 150),
+        );
         assert_eq!(fits.skipped["repo/big"], (80, true), "110 + 30 fits 150");
         assert!(!fits.skipped.contains_key("repo/small"));
         let mut log = Vec::new();
@@ -368,7 +406,8 @@ mod tests {
         let log = String::from_utf8(log).unwrap();
         assert!(
             log.contains(
-                "dropped_entries=1 dropped_objects=80 carried_entries=1 carried_objects=30"
+                "dropped_entries=1 dropped_objects=80 carried_entries=1 carried_objects=30 \
+                 gate=entry_capture evidence=proof"
             ),
             "{log}"
         );
@@ -377,7 +416,12 @@ mod tests {
             carry_objects: Some(BTreeMap::from([("repo/big".to_string(), 50)])),
             ..Default::default()
         };
-        too_big.refusal(&projection, &projection, over(&projection, 150));
+        too_big.refusal(
+            RefusalGate::EntryCapture,
+            &projection,
+            &projection,
+            over(&projection, 150),
+        );
         assert_eq!(
             too_big.skipped["repo/big"],
             (80, false),
@@ -406,7 +450,12 @@ mod tests {
             ("repo/a".to_string(), 0),
             ("repo/b".to_string(), 0),
         ]);
-        let (code, _) = budget.refusal(&projection, &BTreeMap::new(), over(&projection, 100));
+        let (code, _) = budget.refusal(
+            RefusalGate::Preflight,
+            &projection,
+            &BTreeMap::new(),
+            over(&projection, 100),
+        );
         assert_eq!(code, "generation_closure_over_cap");
         assert!(budget.skipped.is_empty(), "{:?}", budget.skipped);
         assert!(!budget.changed);
@@ -439,6 +488,7 @@ mod tests {
             "{log}"
         );
         assert!(log.contains("fragmentation_slack=7"), "{log}");
+        assert!(log.contains("gate=final_payload evidence=proof"), "{log}");
     }
 
     #[test]

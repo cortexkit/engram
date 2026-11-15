@@ -17483,6 +17483,7 @@ impl EngramState {
             error.used = error.used.saturating_add(piece_reserve);
             error.limit = closure_limit;
             repo_budget.refusal(
+                repo_budget::RefusalGate::Preflight,
                 &budget_projection,
                 &std::collections::BTreeMap::new(),
                 error,
@@ -17649,7 +17650,12 @@ impl EngramState {
                             refusal.used = closure_limit
                                 .saturating_add(refusal.used.saturating_sub(refusal.limit));
                             refusal.limit = closure_limit;
-                            repo_budget.refusal(&projection, &captured, refusal)
+                            repo_budget.refusal(
+                                repo_budget::RefusalGate::EntryCapture,
+                                &projection,
+                                &captured,
+                                refusal,
+                            )
                         }
                         e => (
                             "capture_failed".to_string(),
@@ -17710,7 +17716,12 @@ impl EngramState {
         .map_err(|mut error| {
             error.used = error.used.saturating_add(piece_reserve);
             error.limit = closure_limit;
-            repo_budget.refusal(&fixed_projection, &fixed_closure, error)
+            repo_budget.refusal(
+                repo_budget::RefusalGate::AfterUnbudgeted,
+                &fixed_projection,
+                &fixed_closure,
+                error,
+            )
         })?;
         let mut budgeted = engram_core::staging::BudgetedHeadMaps::new(&mut *head_maps, budget);
         // The named sequence's remaining passes include ordinary filetrees,
@@ -17909,8 +17920,16 @@ impl EngramState {
             // Should it not, a restart without the omitted entries is still
             // correct, only slower.
             let projection = final_projection(&journal);
-            engram_core::staging::generation_closure_within(&projection, closure_limit)
-                .map_err(|error| repo_budget.refusal(&projection, &projection, error))?;
+            engram_core::staging::generation_closure_within(&projection, closure_limit).map_err(
+                |error| {
+                    repo_budget.refusal(
+                        repo_budget::RefusalGate::FinalPayload,
+                        &projection,
+                        &projection,
+                        error,
+                    )
+                },
+            )?;
         }
         // A repo entry omitted above is not in this generation, so only its
         // object-limit skip describes it.
@@ -18240,7 +18259,12 @@ impl EngramState {
                             );
                         }
                     }
-                    repo_budget.refusal(&projection, &projection, error)
+                    repo_budget.refusal(
+                        repo_budget::RefusalGate::IndexPieces,
+                        &projection,
+                        &projection,
+                        error,
+                    )
                 })?;
         journal.publication = Some(engram_core::staging::PublicationPlan {
             declaration,
@@ -33140,8 +33164,14 @@ mod tests {
         std::fs::remove_dir_all(path).unwrap();
     }
 
+    /// Four 1-object repo folders and room for two. Repo folders are charged
+    /// nothing before they are captured (their floor is zero: an estimate is
+    /// not proof), so the overflow is found by each folder's own capture, from
+    /// exact counts: one restart per folder proven not to fit, never an
+    /// omission on a guess. Two folders are omitted, as when estimates were
+    /// charged up front, and each is reported.
     #[test]
-    fn repo_over_backup_limit_many_repos_replan_once_and_log() {
+    fn repo_over_backup_limit_many_repos_replan_per_proven_overflow_and_log() {
         let _kdf_slot = crate::test_support::kdf();
         let _serial = SESSION_FIX_TESTS
             .lock()
@@ -33168,25 +33198,53 @@ mod tests {
         })
         .unwrap();
         assert_eq!(response["published"], true);
-        assert_eq!(attempts, 2, "one refusal and one publishing attempt");
+        assert_eq!(
+            attempts, 3,
+            "two proven refusals, one per folder that does not fit, then one publishing attempt"
+        );
         let journal = run_journal(&state, &response);
         assert!(journal.entries.contains_key("critical/state"));
-        for name in ["a", "b"] {
-            assert!(!journal.entries.contains_key(&repos::entry_id(&root, name)));
-        }
-        for name in ["c", "d"] {
-            assert!(journal.entries.contains_key(&repos::entry_id(&root, name)));
-        }
+        // Which two go depends on the order the folders are captured in, since
+        // only a captured folder has an exact count to omit for; that two go,
+        // and that each is reported, does not.
+        let ids = ["a", "b", "c", "d"].map(|name| repos::entry_id(&root, name));
+        let omitted: std::collections::BTreeSet<String> = ids
+            .iter()
+            .filter(|id| !journal.entries.contains_key(*id))
+            .cloned()
+            .collect();
+        assert_eq!(omitted.len(), 2, "{omitted:?}");
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(Some(response["generation"].as_u64().unwrap()))
+            .unwrap()
+            .unwrap();
+        let reported: std::collections::BTreeSet<String> = generation
+            .capture_skips
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|skip| {
+                skip.cause == engram_store::GenerationCaptureSkipCause::RepoOverBackupLimit
+            })
+            .map(|skip| skip.entry_id)
+            .collect();
+        assert_eq!(reported, omitted);
         let log = String::from_utf8(log).unwrap();
-        assert_eq!(log.lines().count(), 1, "{log}");
-        for expected in [
-            "restarting capture",
-            "attempt=1",
-            "projected=7 limit=5",
-            "dropped_entries=2 dropped_objects=2",
-            "critical/state:captured=0,reserved=1",
-        ] {
-            assert!(log.contains(expected), "missing {expected}: {log}");
+        let lines = log.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2, "{log}");
+        for (line, attempt) in lines.iter().zip(["attempt=1", "attempt=2"]) {
+            for expected in [
+                "restarting capture",
+                attempt,
+                "limit=5",
+                "dropped_entries=1 dropped_objects=1",
+                "gate=entry_capture evidence=proof",
+                "critical/state:captured=",
+            ] {
+                assert!(line.contains(expected), "missing {expected}: {log}");
+            }
         }
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
@@ -33590,9 +33648,10 @@ mod tests {
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
         let beta = write_fleet_excluding_page_db_module(&data_home, "beta");
-        // Enough distinct kept rows for the page-db entry to span several slabs.
+        // Enough distinct kept rows for the page-db entry to span many slabs,
+        // so its carried copy leaves the repo folder room to grow.
         beta.execute_batch(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2500)
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 6000)
                INSERT INTO state(v) SELECT randomblob(2000) FROM n;",
         )
         .unwrap();
@@ -33616,18 +33675,18 @@ mod tests {
         let carried_beta = objects(&base.entries["beta/store"]).len() as u64;
         let last_good = objects(&base.entries[&id]);
         assert!(
-            carried_beta >= 4,
-            "beta must span several slabs: {carried_beta}"
+            carried_beta >= 14,
+            "beta must span many slabs: {carried_beta}"
         );
 
         // From here on beta's exclusion is refused, so its last good copy is
-        // carried in after the capture passes; and the repo folder grows by one
-        // small file, which takes one more pack.
+        // carried in after the capture passes; and the repo folder grows by a
+        // large file, which takes chunks of its own beside the folder's pack.
         beta.execute_batch(
             "CREATE TABLE pinned(id INTEGER PRIMARY KEY, log_id INTEGER REFERENCES log(id));",
         )
         .unwrap();
-        std::fs::write(root.join("docs/extra"), b"generation two").unwrap();
+        std::fs::write(root.join("docs/large"), vec![0u8; 2 * 1024 * 1024]).unwrap();
         // The repo entry as each capture took it, before the final gate.
         let fresh = std::rc::Rc::new(std::cell::RefCell::new(None));
         let fresh_for_hook = fresh.clone();
@@ -33648,21 +33707,24 @@ mod tests {
                 state.backup_run_attempt(&params, &mut None, capture_manifest::UPLOAD_LIMIT, budget)
             })
             .unwrap();
-            let log = String::from_utf8(log).unwrap();
-            assert_eq!(attempts, 1, "{log}");
-            assert!(!log.contains("restarting capture"), "{log}");
-            assert_eq!(log.lines().count(), 1, "{log}");
-            assert!(
-                log.contains("without restarting")
-                    && log.contains("dropped_entries=1")
-                    && log.contains("fragmentation_slack="),
-                "{log}"
-            );
             let fresh = fresh
                 .borrow_mut()
                 .take()
                 .expect("the repo folder was captured");
-            (run, fresh)
+            (run, fresh, attempts, String::from_utf8(log).unwrap())
+        };
+        let assert_in_place = |attempts: u32, log: &str| {
+            assert_eq!(attempts, 1, "{log}");
+            assert!(!log.contains("restarting capture"), "{log}");
+            assert_eq!(log.lines().count(), 1, "{log}");
+            for expected in [
+                "without restarting",
+                "dropped_entries=1",
+                "gate=final_payload evidence=proof",
+                "fragmentation_slack=",
+            ] {
+                assert!(log.contains(expected), "missing {expected}: {log}");
+            }
         };
         // The fresh capture's own objects are neither uploaded nor anywhere in
         // the generation's closure.
@@ -33716,11 +33778,20 @@ mod tests {
 
         // Exactly room for the last good copy: the module, beta's carried copy,
         // the repo folder's last good copy, and one index piece for each of
-        // the three packing groups. The grown folder is one object more.
+        // the three packing groups.
         let limit = alpha + carried_beta + last_good.len() as u64 + 3;
-        let (run, fresh) = run_at(limit);
+        let (run, fresh, attempts, log) = run_at(limit);
+        // The grown folder passes its own capture, whose limit holds back only
+        // beta's floor of two, but not the final gate once beta's whole copy
+        // is carried in.
         let grown = objects(&fresh).len() as u64;
-        assert_eq!(grown, last_good.len() as u64 + 1, "one more pack");
+        assert!(
+            grown > last_good.len() as u64 && grown + 3 <= last_good.len() as u64 + carried_beta,
+            "the fixture must overflow only at the final gate: grown {grown}, last good {}, \
+             beta {carried_beta}",
+            last_good.len()
+        );
+        assert_in_place(attempts, &log);
         let journal = assert_left_out(&run, &fresh);
         assert_eq!(
             objects(&journal.entries[&id]),
@@ -33731,7 +33802,8 @@ mod tests {
 
         // One object less: the last good copy no longer fits either, so the
         // folder is left out of the generation altogether.
-        let (run, fresh) = run_at(limit - 1);
+        let (run, fresh, attempts, log) = run_at(limit - 1);
+        assert_in_place(attempts, &log);
         let journal = assert_left_out(&run, &fresh);
         assert!(!journal.entries.contains_key(&id));
         let row = state
