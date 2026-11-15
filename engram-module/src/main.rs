@@ -28290,7 +28290,7 @@ mod tests {
         let store = state.store.as_ref().expect("fixture store");
         store
             .record_capture_attempt_with_cost(
-                Some("stale_dedup_plan"),
+                Some("capture_failed"),
                 Some("seeded loop failure"),
                 None,
                 None,
