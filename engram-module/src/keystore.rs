@@ -74,6 +74,15 @@ pub struct Keystore {
     /// Human-authorized initial cloud quota sent with v2 genesis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_quota_bytes: Option<u64>,
+    /// This enrollment belongs to an account the cloud holds. Only the device
+    /// that created the account records a quota, so a device that joined an
+    /// existing account (approval ceremony or recovery) is told apart from a
+    /// local-only enrollment by this field instead. It is set when such a
+    /// device joins, and on any device the first time the cloud mints it a
+    /// worker token, which the cloud does only for a device on an account it
+    /// holds. Read it through [`Keystore::is_cloud_enrollment`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cloud_account: bool,
     /// The GENESIS record's wire bytes — kept until the cloud half
     /// publishes it (engram.cloud-init), then retained as provenance.
     #[serde(default)]
@@ -166,6 +175,14 @@ impl Drop for Keystore {
 }
 
 impl Keystore {
+    /// Whether this enrollment backs up to a cloud account, as opposed to a
+    /// local-only enrollment. Reuse planning depends on it: a cloud device may
+    /// reuse only objects the cloud already holds for it, while a local-only
+    /// device reuses its own staged objects.
+    pub fn is_cloud_enrollment(&self) -> bool {
+        self.cloud_quota_bytes.is_some() || self.cloud_account
+    }
+
     /// The (epoch, BMK) pair to SEAL new objects under: always the
     /// current (highest) epoch and ITS BMK. Returns the pair together
     /// so a caller can never seal under one epoch's key while stamping
@@ -303,6 +320,7 @@ impl KeystoreFile {
             genesis_recovery_confirmed: false,
             account_generation: 0,
             cloud_quota_bytes,
+            cloud_account: false,
         };
         self.write_new(&ks)
     }
@@ -529,6 +547,24 @@ impl KeystoreFile {
         let _guard = mutation_guard();
         let mut ks = self.load_enrolled()?;
         ks.cloud_purged = true;
+        self.write_existing(&ks)
+    }
+
+    /// Record that the cloud holds this enrollment's account (see
+    /// `Keystore::cloud_account`). Idempotent; a keystore enrolled in another
+    /// account is refused rather than marked.
+    pub fn mark_cloud_account(&self, account_id: [u8; 16]) -> Result<(), KeystoreError> {
+        let _guard = mutation_guard();
+        let mut ks = self.load_enrolled()?;
+        if ks.account_id != account_id {
+            return Err(KeystoreError::Conflict(
+                "the keystore is enrolled in another account",
+            ));
+        }
+        if ks.cloud_account {
+            return Ok(());
+        }
+        ks.cloud_account = true;
         self.write_existing(&ks)
     }
 

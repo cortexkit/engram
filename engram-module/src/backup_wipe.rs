@@ -251,6 +251,82 @@ pub(crate) fn handle(
     Ok(result)
 }
 
+/// Clear this device's local backup state when another device of the account
+/// wiped the cloud's backup plane, the way this op clears it on the wiping
+/// device. Returns whether it cleared.
+///
+/// The evidence is durable and all of it must hold:
+/// - this device holds a published generation, so its local state claims a
+///   head in the cloud;
+/// - the account is v3-ready and not draining, so any wipe has finished, and
+///   `/state` names no head for this device although it published one;
+/// - the verified control chain carries a signed `BackupWipe` act this device
+///   has not recorded. Its own wipe journal records every wipe it ran or
+///   adopted, so an act already recorded clears nothing a second time.
+///
+/// A healthy device fails the second test: its head is in the cloud. A device
+/// that published after the wipe fails it too, which is the rule
+/// `keep_local_after_backup_wipe` applies on the wiping device: its head can
+/// only come from a publish after the wipe, and clearing would erase that
+/// backup's records. Nothing in the cloud and no source data is deleted, and
+/// the person already approved the wipe on the device that ran it, so this
+/// asks nothing.
+pub(crate) fn adopt_wipe_by_another_device(
+    state: &EngramState,
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+) -> Result<bool, (String, String)> {
+    let store = state
+        .store
+        .as_ref()
+        .ok_or(("no_storage".into(), "no managed storage".into()))?;
+    if store
+        .newest_published_generation()
+        .map_err(store_error)?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    let cloud = target
+        .get_state(&ks.account_id)
+        .map_err(cloud_route_error)?;
+    if cloud["backup_wipe_draining"]["ready_at_ms"].is_u64()
+        || !cloud["v3"].is_object()
+        || !cloud["calling_device_head"].is_null()
+    {
+        return Ok(false);
+    }
+    let wire = match joined_act(target, ks.account_id) {
+        Ok(wire) => wire,
+        Err((code, _)) if code == "backup_wipe_not_landed" => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if store
+        .backup_wipe_journal()
+        .map_err(store_error)?
+        .is_some_and(|journal| journal.record_wire == wire || journal.phase != "complete")
+    {
+        return Ok(false);
+    }
+    let result = json!({
+        "wiped": true,
+        "complete": true,
+        "resumed": false,
+        "adopted": true,
+        "detail": "another device of this account wiped the cloud backup plane; this device cleared its own copy to match",
+    });
+    let adopted = store
+        .adopt_backup_wipe(ks.account_id, &wire, &result.to_string())
+        .map_err(store_error)?;
+    if adopted {
+        let staging_removed = state.reclaim_unindexed_staging().len();
+        eprintln!(
+            "engram: another device wiped this account's cloud backups; cleared this device's local backup state to match ({staging_removed} staging directories removed); the next generation publishes fresh"
+        );
+    }
+    Ok(adopted)
+}
+
 /// The rank of this device's publication head on the account, or `None` when
 /// `/state` names no head for it (`calling_device_head` is null).
 fn own_head_rank(

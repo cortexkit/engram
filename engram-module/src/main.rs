@@ -3808,6 +3808,12 @@ fn capture_outcome_class(code: &str) -> &'static str {
         // A backup wipe is recorded but not finished; the capture staged
         // locally and publishes once the wipe completes.
         engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => "transient",
+        // The cloud refused reuse of objects it no longer holds; the plan was
+        // retired and its stale dedup rows evicted, so the next capture plans
+        // without them. It earns no strike, so it cannot close the capture
+        // failure gate on the re-capture that repairs it. A sequence that
+        // does not converge ends as stale_dedup_plan_degraded, which does.
+        engram_store::STALE_DEDUP_PLAN_CODE => "transient",
         // A caller sent a malformed request. Nothing about the box is wrong.
         "invalid_request" => "caller",
         // Configuration, not failure: the module cannot capture until an
@@ -4485,13 +4491,35 @@ fn evict_dedup_object_ids(
     ks: &keystore::Keystore,
     object_ids: &[[u8; 16]],
 ) -> Result<usize, String> {
+    evict_durable_dedup_rows(store, ks, |_| {
+        object_ids
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+    })
+}
+
+/// Evict every object the durable dedup map names. For a cloud device with no
+/// published head nothing in the cloud can be a reuse source, so each row in
+/// the map is an object the cloud will refuse to see reused.
+fn evict_every_dedup_row(
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+) -> Result<usize, String> {
+    evict_durable_dedup_rows(store, ks, |map| {
+        map.rows.values().map(|row| row.object_id).collect()
+    })
+}
+
+fn evict_durable_dedup_rows(
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+    select: impl FnOnce(&engram_core::dedup::DedupMap) -> std::collections::BTreeSet<[u8; 16]>,
+) -> Result<usize, String> {
     let mut map = read_dedup_map(store, ks)
         .map_err(|reason| format!("the durable dedup map is unreadable: {reason}"))?
         .ok_or_else(|| "the durable dedup map is absent".to_string())?;
-    let candidates = object_ids
-        .iter()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>();
+    let candidates = select(&map);
     // Chunk and page rows and filetree member rows alike. The durable map
     // holds no member rows (they are never persisted); the next capture
     // rebuilds them from the published head and then evicts these same ids
@@ -4631,7 +4659,21 @@ fn recover_stale_publish_plan(
         .map_err(|error| {
             repair_failed(format!("recording refused object ids failed: {error:?}"))
         })?;
-    let removed = evict_dedup_object_ids(store, ks, object_ids).map_err(repair_failed)?;
+    // With no published head the reservation names no reuse source, so the
+    // worker refuses every reused object, one per publish attempt. Evicting
+    // only the named id then costs a full re-capture per stale row, and the
+    // capture failure gate halts the device long before the map is clean.
+    // Every row is stale in that case, so all of them go at once.
+    let no_published_head = store
+        .newest_published_generation()
+        .map_err(|error| repair_failed(format!("reading the published head failed: {error:?}")))?
+        .is_none();
+    let removed = if no_published_head {
+        evict_every_dedup_row(store, ks)
+    } else {
+        evict_dedup_object_ids(store, ks, object_ids)
+    }
+    .map_err(repair_failed)?;
     let recovery_detail = if removed == 0 {
         eprintln!(
             "engram: stale object-id recovery: no map entry matched; the condemned id is staged-local; re-capture will mint fresh object ids"
@@ -5495,7 +5537,7 @@ impl EngramState {
         };
         let base = match published {
             Some(row) => Some(row.clone()),
-            None if ks.cloud_quota_bytes.is_none() => store
+            None if !ks.is_cloud_enrollment() => store
                 .generation(None)
                 .map_err(|error| unreadable("the newest local generation", format!("{error:?}")))?,
             None => None,
@@ -5531,7 +5573,7 @@ impl EngramState {
         kf: &keystore::KeystoreFile,
         ks: &keystore::Keystore,
     ) -> Result<(), (String, String)> {
-        if ks.cloud_quota_bytes.is_none()
+        if !ks.is_cloud_enrollment()
             || params["captureOnly"].as_bool() == Some(true)
             || params["stageOnly"].as_bool() == Some(true)
         {
@@ -5581,6 +5623,15 @@ impl EngramState {
             .find(|row| observed == (Some(row.manifest_object_id), Some(row.commit_hash)))
         {
             self.publish_generation(params, row)?;
+            return Ok(());
+        }
+        // The cloud names no head for a device whose ledger holds one: when
+        // another device wiped the account's backups, clear this device's
+        // copy to match, and the capture that follows publishes fresh.
+        if observed == (None, None)
+            && published.is_some()
+            && backup_wipe::adopt_wipe_by_another_device(self, &target, ks)?
+        {
             return Ok(());
         }
         Err((
@@ -7324,6 +7375,9 @@ impl EngramState {
             genesis_recovery_confirmed: true,
             account_generation: 0,
             cloud_quota_bytes: None,
+            // Joining through the cloud's roster is proof the account is a
+            // cloud account; only the creating device records a quota.
+            cloud_account: true,
         };
 
         // The approver is not a trust anchor for the control chain.  Fetch the
@@ -12124,6 +12178,7 @@ mod restore_origin_tests {
             control_seq: 0,
             account_generation: 0,
             cloud_quota_bytes: None,
+            cloud_account: false,
             genesis_wire: Vec::new(),
             wrapper_wire: Vec::new(),
             roster_devices: Vec::new(),
@@ -15261,6 +15316,29 @@ fn ensure_worker_token_resyncing(
     keystore: &keystore::Keystore,
     kf: Option<&keystore::KeystoreFile>,
 ) -> Result<String, cloud::CloudError> {
+    let token = mint_worker_token_resyncing(target, keystore, kf)?;
+    // A minted token is the cloud vouching that it holds this account and
+    // that this device is on its roster. Keystores written before
+    // `cloud_account` existed learn it here, so a device that joined an
+    // existing account stops planning reuse as if it were local-only.
+    if let Some(kf) = kf.filter(|_| !keystore.cloud_account) {
+        match kf.mark_cloud_account(keystore.account_id) {
+            // A ceremony checks its candidate keystore before writing it;
+            // the written keystore already carries the field.
+            Ok(()) | Err(keystore::KeystoreError::NotEnrolled) => {}
+            Err(error) => eprintln!(
+                "engram: recording that this enrollment is on a cloud account failed: {error:?}"
+            ),
+        }
+    }
+    Ok(token)
+}
+
+fn mint_worker_token_resyncing(
+    target: &cloud::CloudTarget,
+    keystore: &keystore::Keystore,
+    kf: Option<&keystore::KeystoreFile>,
+) -> Result<String, cloud::CloudError> {
     if let Some(kf) = kf {
         install_stale_head_resync(target, kf);
     }
@@ -16486,6 +16564,9 @@ impl EngramState {
             genesis_recovery_confirmed: true,
             account_generation: 0,
             cloud_quota_bytes: None,
+            // Recovery rebuilds this device from the cloud's own chain, so
+            // the account is a cloud account even though no quota is known.
+            cloud_account: true,
         };
         if let Some(existing) = existing_keystore {
             if existing.account_id != ks.account_id
@@ -17203,16 +17284,21 @@ impl EngramState {
                     ));
                 }
             }
-        } else if ks.cloud_quota_bytes.is_none() {
-            // A LOCAL-ONLY enrollment (no cloud quota because there is no cloud)
-            // is the opposite case: its reusable set is local staging, which is
-            // exactly what the stored map names, and no reuse can be refused.
-            // Dropping it would re-seal every unchanged byte on every capture.
+        } else if !ks.is_cloud_enrollment() {
+            // A LOCAL-ONLY enrollment (no cloud account at all) is the opposite
+            // case: its reusable set is local staging, which is exactly what
+            // the stored map names, and no reuse can be refused. Dropping it
+            // would re-seal every unchanged byte on every capture.
             //
             // The discriminator is the enrollment, not this run's flags: a
             // `captureOnly` run on a CLOUD device is still a cloud device, and
             // the objects its map names still have to exist in the cloud before
-            // a later publish may reuse them.
+            // a later publish may reuse them. The quota alone is not that
+            // discriminator: only the device that created the account records
+            // one, and a device that joined the account later, with staged
+            // captures and no publication yet, reused its own never-uploaded
+            // objects here until every publish was refused
+            // `reuse_not_in_source` (`Keystore::is_cloud_enrollment`).
             dedup = load_dedup_map(store, &ks).unwrap_or_default();
             // Filetree pack members are never persisted, so they come from the
             // head this capture builds on. A local-only device has no published
@@ -18692,6 +18778,19 @@ impl EngramState {
                     return Err((
                         "stale_publication_base".into(),
                         "a newer landed publication was reconciled; recapture from its head".into(),
+                    ));
+                }
+                // Another device's backup wipe removed this device's head and
+                // every object this staged plan reuses. Clearing local state
+                // deletes this staged generation too; the re-capture that
+                // stale_publication_base asks for publishes fresh.
+                if observed == (None, None)
+                    && newest.is_some()
+                    && backup_wipe::adopt_wipe_by_another_device(self, &target, &ks)?
+                {
+                    return Err((
+                        "stale_publication_base".into(),
+                        "another device wiped this account's cloud backups and this device cleared its local backup state to match; recapture to publish fresh".into(),
                     ));
                 }
                 return Err((
@@ -37265,6 +37364,7 @@ mod tests {
             genesis_recovery_confirmed: true,
             account_generation: 0,
             cloud_quota_bytes: None,
+            cloud_account: false,
         };
         let source = StagingSource {
             staging_dir: path.clone(),

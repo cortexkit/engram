@@ -2415,6 +2415,14 @@ pub const BACKUP_WIPE_PENDING_PUBLISH_CODE: &str = "publish_backup_wipe_pending"
 /// the proof that the loop is running) without counting a capture strike.
 pub const NOTHING_TO_CAPTURE_CODE: &str = "nothing_to_capture";
 
+/// The cloud refused to let the staged generation reuse an object it no
+/// longer holds for this device. The generation was retired and its dedup
+/// rows evicted, so the next capture plans without them; the capture itself
+/// did not fail. Like an idle tick, it neither adds a strike nor clears the
+/// strikes real failures earned. The module bounds a sequence of these that
+/// does not converge and reports it as a failure under its own code.
+pub const STALE_DEDUP_PLAN_CODE: &str = "stale_dedup_plan";
+
 /// Logical capture I/O measured without adding reads to the capture path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureAttemptCost {
@@ -3616,8 +3624,10 @@ impl EngramStore {
             // it adds no strike; it is not a success either, so it does not
             // clear the strikes real failures already earned. The streak and
             // its accumulated cost pass through it unchanged, and only the
-            // outcome, detail and time move.
-            let idle = outcome_code == Some(NOTHING_TO_CAPTURE_CODE);
+            // outcome, detail and time move. A stale dedup plan is recorded
+            // the same way (see `STALE_DEDUP_PLAN_CODE`).
+            let idle = outcome_code == Some(NOTHING_TO_CAPTURE_CODE)
+                || outcome_code == Some(STALE_DEDUP_PLAN_CODE);
             let failed = failed && !idle;
             let carry_streak = idle && previous_streak > 0;
             let streak = if failed {
@@ -6996,6 +7006,33 @@ impl EngramStore {
             let changed = conn.execute("UPDATE backup_wipe_journal SET phase='local_cleared' WHERE id=1 AND account_id=?1 AND record_wire=?2 AND phase='cloud_complete'", params![journal.account_id, journal.record_wire])?;
             if changed != 1 { return Err(store_conflict("backup_wipe_journal_changed")); }
             Ok(())
+        })
+    }
+
+    /// Adopt a backup wipe another device of this account ran: record its act
+    /// as a completed wipe and clear the local backup and session plane
+    /// (`wipe_backup_plane_rows`) in one transaction, as the wiping device's
+    /// own clear does. Returns false, changing nothing, when this act is
+    /// already recorded or this device's own wipe is unfinished (its op owns
+    /// the local clear). Recording the act is what makes the clear happen once
+    /// per wipe: a later look at the same chain finds it recorded.
+    pub fn adopt_backup_wipe(
+        &self,
+        account_id: [u8; 16],
+        record_wire: &[u8],
+        result_json: &str,
+    ) -> Result<bool, EngramStoreError> {
+        if record_wire.is_empty() {
+            return Err(EngramStoreError::InvalidData(
+                "an adopted backup wipe needs its signed act".into(),
+            ));
+        }
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute("INSERT INTO backup_wipe_journal(id,account_id,record_wire,phase,result_json) VALUES(1,?1,?2,'complete',?3) ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,record_wire=excluded.record_wire,phase='complete',result_json=excluded.result_json WHERE backup_wipe_journal.phase='complete' AND backup_wipe_journal.record_wire<>excluded.record_wire", params![account_id, record_wire, result_json])?;
+            if changed == 1 {
+                wipe_backup_plane_rows(conn)?;
+            }
+            Ok(changed == 1)
         })
     }
 

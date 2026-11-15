@@ -934,6 +934,7 @@ pub(crate) mod tests {
             control_seq: 0,
             account_generation: 1,
             cloud_quota_bytes: None,
+            cloud_account: false,
             genesis_wire: vec![],
             wrapper_wire: vec![],
             roster_devices: vec![(key.verifying_key().to_bytes(), [3; 16])],

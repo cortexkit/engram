@@ -6194,6 +6194,7 @@ mod tests {
             control_seq: 1,
             account_generation: 4,
             cloud_quota_bytes: None,
+            cloud_account: false,
             genesis_wire: Vec::new(),
             wrapper_wire: Vec::new(),
             roster_devices: Vec::new(),
