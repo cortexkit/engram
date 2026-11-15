@@ -45000,7 +45000,12 @@ mod tests {
         assert!(store.newest_published_generation().unwrap().is_none());
         let before = load_dedup_map(store, &keystore).expect("capture persisted dedup map");
         assert!(!before.rows.is_empty());
-        let refused = before.rows.values().next().unwrap().object_id;
+        // The worker names the first stale id it meets; here that id is not
+        // even in the map, so evicting only the named id would remove nothing.
+        let refused = (0u8..=u8::MAX)
+            .map(|byte| [byte; 16])
+            .find(|candidate| !before.rows.values().any(|row| row.object_id == *candidate))
+            .unwrap();
 
         let detail = recover_stale_publish_plan(
             store,

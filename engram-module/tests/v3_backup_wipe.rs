@@ -1037,13 +1037,29 @@ fn second_device_with_only_staged_captures_publishes_without_reusing_them() {
 
         let mut staged = b.backup.clone();
         staged["stageOnly"] = json!(true);
+        // Several distinct objects, as on a real machine: the worker names
+        // one stale object per refusal, so a single object would be cleared
+        // by the one in-request re-capture and hide the failure.
+        let tree = b.daemon.temp_dir.join("device-source/tree");
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for file in 0..4 {
+            let bytes: Vec<u8> = (0..1_500_000)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect();
+            std::fs::write(tree.join(format!("varied-{file}.bin")), bytes).unwrap();
+        }
         let mut reply = Value::Null;
         for _ in 0..2 {
             reply = b.run("backup.run", staged.clone(), true).await;
             assert_eq!(reply["result"]["published"], false, "{reply}");
         }
         assert!(
-            reply["result"]["pinnedObjects"].as_u64().unwrap() > 0,
+            reply["result"]["pinnedObjects"].as_u64().unwrap() > 2,
             "the old keystore plans reuse of its own staged objects, as the halted Mac did: {reply}"
         );
         assert_eq!(
