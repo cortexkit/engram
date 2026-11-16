@@ -1395,7 +1395,8 @@ fn surviving_head_rows(
     live_after
 }
 
-/// Every head slot holding each digest, one per slab, best first.
+/// Every head slot holding each digest, one per slab, best first: the holder
+/// inventory both the closure model and the capture resolve pages against.
 ///
 /// A page whose own slot is not kept (it changed, or its slab is repacked)
 /// takes the first holder whose slab is not selected. Slabs that keep pages
@@ -1403,6 +1404,119 @@ fn surviving_head_rows(
 /// page lands in a slab the new map names anyway rather than reviving a slab
 /// whose own pages are all gone. Ties keep head page order, and within a slab
 /// the first row in page order supplies the offset.
+///
+/// The holders sit in one flat vector sorted by digest, so the holders of a
+/// digest are one contiguous run found by binary search. A head of millions
+/// of mostly distinct pages then costs one record per distinct (digest, slab)
+/// pair, with no allocation per digest and no hash table over every page.
+/// The planner and the capture share one inventory, built once per capture.
+struct HeadSlotHolders {
+    /// Surviving rows per slab ([`surviving_head_rows`]): the density the
+    /// holders of each digest are ranked by.
+    live_after: BTreeMap<[u8; 16], usize>,
+    /// Sorted by digest; within a digest, best first.
+    holders: Vec<SlotHolder>,
+}
+
+struct SlotHolder {
+    digest: [u8; 32],
+    slab: Arc<SlabRef>,
+    /// Page index of the first head row naming this digest in this slab.
+    /// Equally dense slabs keep the order of these pages.
+    first_page: u32,
+    /// Offset of that first row.
+    offset: u16,
+}
+
+impl HeadSlotHolders {
+    fn new(head: &MaterializedPageMap, dirty_indices: &BTreeSet<u32>, new_page_count: u32) -> Self {
+        let live_after = surviving_head_rows(head, dirty_indices, new_page_count);
+        let mut holders = Vec::with_capacity(head.rows.len());
+        for (&page, row) in &head.rows {
+            if let Some(slab) = &row.slab {
+                holders.push(SlotHolder {
+                    digest: row.page_digest,
+                    slab: Arc::clone(slab),
+                    first_page: page,
+                    offset: row.offset,
+                });
+            }
+        }
+        // Rows naming one digest in one slab end up adjacent, earliest page
+        // first, so keeping the first of each pair keeps the row whose offset
+        // the capture uses. Duplicates can only occur within one digest's
+        // run, so no set over all pairs is needed. Page indexes are distinct,
+        // so the unstable sort has no ties to reorder.
+        holders.sort_unstable_by(|a, b| {
+            a.digest
+                .cmp(&b.digest)
+                .then_with(|| a.slab.object_id.cmp(&b.slab.object_id))
+                .then(a.first_page.cmp(&b.first_page))
+        });
+        holders.dedup_by(|later, earlier| {
+            later.digest == earlier.digest && later.slab.object_id == earlier.slab.object_id
+        });
+        if holders.len() < holders.capacity() / 2 {
+            holders.shrink_to_fit();
+        }
+        // Rank each digest's holders: densest slab first, then head page order.
+        let mut start = 0;
+        while start < holders.len() {
+            let digest = holders[start].digest;
+            let run = holders[start..]
+                .iter()
+                .take_while(|holder| holder.digest == digest)
+                .count();
+            if run > 1 {
+                holders[start..start + run].sort_unstable_by_key(|holder| {
+                    (
+                        Reverse(live_after.get(&holder.slab.object_id).copied().unwrap_or(0)),
+                        holder.first_page,
+                    )
+                });
+            }
+            start += run;
+        }
+        HeadSlotHolders {
+            live_after,
+            holders,
+        }
+    }
+
+    /// Positions in `holders` of the head slots holding `digest`, best first;
+    /// empty when the head holds no slot with it.
+    fn range_of(&self, digest: &[u8; 32]) -> std::ops::Range<usize> {
+        let start = self
+            .holders
+            .partition_point(|holder| holder.digest < *digest);
+        let run = self.holders[start..].partition_point(|holder| holder.digest == *digest);
+        start..start + run
+    }
+
+    /// The slab of the `chosen`-th holder in `candidates`, if there is one.
+    fn candidate(&self, candidates: &std::ops::Range<usize>, chosen: usize) -> Option<[u8; 16]> {
+        let position = candidates.start + chosen;
+        (position < candidates.end).then(|| self.holders[position].slab.object_id)
+    }
+
+    /// The head slot a page with `digest` reuses when it leaves its own slot:
+    /// the best holder whose slab is not selected.
+    fn first_unselected(
+        &self,
+        digest: &[u8; 32],
+        selected: &BTreeSet<[u8; 16]>,
+    ) -> Option<(Arc<SlabRef>, u16)> {
+        self.holders[self.range_of(digest)]
+            .iter()
+            .find(|holder| !selected.contains(&holder.slab.object_id))
+            .map(|holder| (Arc::clone(&holder.slab), holder.offset))
+    }
+}
+
+/// The holder inventory as a map from digest to holders, built row by row.
+/// Tests compare [`HeadSlotHolders`] against it: same holders, same order,
+/// same offsets and the same shared slab references.
+#[cfg(test)]
 fn head_slot_holders(
     head: &MaterializedPageMap,
     live_after: &BTreeMap<[u8; 16], usize>,
@@ -1433,13 +1547,15 @@ fn head_slot_holders(
 /// The pages of a capture that share one digest and are written somewhere
 /// other than their own head slot (changed pages, and pages moved out of a
 /// selected slab), and the head slabs that hold that digest, best first (see
-/// [`head_slot_holders`]).
+/// [`HeadSlotHolders`]).
 #[derive(Clone)]
 struct DigestGroup {
     pages: usize,
-    candidates: Vec<[u8; 16]>,
-    /// Index of the candidate currently chosen; `candidates.len()` when every
-    /// candidate is selected and the digest takes one slot in a new slab.
+    /// Where the digest's holders sit in the shared [`HeadSlotHolders`].
+    candidates: std::ops::Range<usize>,
+    /// Index of the candidate currently chosen, counted from the start of
+    /// `candidates`; `candidates.len()` when every candidate is selected and
+    /// the digest takes one slot in a new slab.
     chosen: usize,
 }
 
@@ -1477,7 +1593,8 @@ struct CaptureClosureModel<'a> {
     /// moves its pages without rescanning the head.
     survivor_digests: HashMap<[u8; 16], Vec<([u8; 32], usize)>>,
     /// Head slabs holding each digest, in the order the capture prefers them.
-    holders: HashMap<[u8; 32], Vec<[u8; 16]>>,
+    /// Shared, not owned, so a trial clone of the model does not copy it.
+    holders: &'a HeadSlotHolders,
     dirty: usize,
     tombstones: usize,
     groups: Vec<DigestGroup>,
@@ -1517,24 +1634,22 @@ impl ClosureProjection {
 }
 
 impl<'a> CaptureClosureModel<'a> {
+    /// `holders` must be built from the same head, dirty pages and page
+    /// count, so the model ranks holders exactly as the capture resolves them.
     fn new(
         head: &'a MaterializedPageMap,
+        holders: &'a HeadSlotHolders,
         dirty_indices: &BTreeSet<u32>,
         page_digests: Option<&[[u8; 32]]>,
         new_page_count: u32,
         page_bytes: u32,
         slab_pages: usize,
     ) -> Self {
-        let live_after = surviving_head_rows(head, dirty_indices, new_page_count);
-        let holders = head_slot_holders(head, &live_after)
-            .into_iter()
-            .map(|(digest, slabs)| {
-                (
-                    digest,
-                    slabs.into_iter().map(|(slab, _)| slab.object_id).collect(),
-                )
-            })
-            .collect();
+        let live_after = holders.live_after.clone();
+        debug_assert_eq!(
+            live_after,
+            surviving_head_rows(head, dirty_indices, new_page_count)
+        );
         let mut survivor_counts: HashMap<([u8; 16], [u8; 32]), usize> = HashMap::new();
         // One bit per offset of each slab named by a surviving row.
         let mut slot_bits: HashMap<[u8; 16], Vec<u64>> = HashMap::new();
@@ -1633,11 +1748,11 @@ impl<'a> CaptureClosureModel<'a> {
         if let Some(&group) = self.group_of.get(&digest) {
             let entry = &mut self.groups[group];
             entry.pages += pages;
-            match entry.candidates.get(entry.chosen) {
+            match self.holders.candidate(&entry.candidates, entry.chosen) {
                 Some(slab) => {
                     *self
                         .chosen_pages
-                        .get_mut(slab)
+                        .get_mut(&slab)
                         .expect("a group's chosen slab has its pages counted") += pages;
                 }
                 None => self.stream_pages += pages,
@@ -1647,7 +1762,7 @@ impl<'a> CaptureClosureModel<'a> {
         let group = self.groups.len();
         self.groups.push(DigestGroup {
             pages,
-            candidates: self.holders.get(&digest).cloned().unwrap_or_default(),
+            candidates: self.holders.range_of(&digest),
             chosen: 0,
         });
         self.group_of.insert(digest, group);
@@ -1659,14 +1774,16 @@ impl<'a> CaptureClosureModel<'a> {
     /// is created and again only after the slab it chose is selected, so each
     /// group is counted in exactly one place.
     fn choose(&mut self, group: usize) {
+        let holders = self.holders;
         let entry = &mut self.groups[group];
-        while entry.chosen < entry.candidates.len()
-            && self.selected.contains(&entry.candidates[entry.chosen])
+        while holders
+            .candidate(&entry.candidates, entry.chosen)
+            .is_some_and(|slab| self.selected.contains(&slab))
         {
             entry.chosen += 1;
         }
         let pages = entry.pages;
-        let Some(&slab) = entry.candidates.get(entry.chosen) else {
+        let Some(slab) = holders.candidate(&entry.candidates, entry.chosen) else {
             self.stream_slots += 1;
             self.stream_pages += pages;
             return;
@@ -1818,8 +1935,38 @@ pub fn plan_repack_selection_with_age(
     closure_target: Option<u64>,
     age: PageVersionAge<'_>,
 ) -> RepackSelection {
+    let holders = HeadSlotHolders::new(head_map, dirty_indices, new_page_count);
+    plan_repack_selection_with_holders(
+        head_map,
+        &holders,
+        dirty_indices,
+        page_digests,
+        new_page_count,
+        page_bytes,
+        slab_pages,
+        closure_target,
+        age,
+    )
+}
+
+/// [`plan_repack_selection_with_age`] over a holder inventory the caller
+/// built from the same head, dirty pages and page count, so a capture can
+/// keep the one inventory for resolving its pages afterwards.
+#[allow(clippy::too_many_arguments)]
+fn plan_repack_selection_with_holders(
+    head_map: &MaterializedPageMap,
+    holders: &HeadSlotHolders,
+    dirty_indices: &BTreeSet<u32>,
+    page_digests: Option<&[[u8; 32]]>,
+    new_page_count: u32,
+    page_bytes: u32,
+    slab_pages: usize,
+    closure_target: Option<u64>,
+    age: PageVersionAge<'_>,
+) -> RepackSelection {
     let mut model = CaptureClosureModel::new(
         head_map,
+        holders,
         dirty_indices,
         page_digests,
         new_page_count,
@@ -3338,9 +3485,15 @@ impl Staging<'_> {
             let (page_digests, dirty_indices) =
                 sweep_page_digests(&transaction, page_count, page_size, head_map, &overrides)?;
 
-            let repack = match head_map {
-                Some(head) => plan_repack_selection_with_age(
+            // One holder inventory serves both the planner and the page
+            // resolution below, so both rank head holders identically and the
+            // head is indexed once.
+            let head_holders =
+                head_map.map(|head| HeadSlotHolders::new(head, &dirty_indices, page_count as u32));
+            let repack = match (head_map, &head_holders) {
+                (Some(head), Some(holders)) => plan_repack_selection_with_holders(
                     head,
+                    holders,
                     &dirty_indices,
                     Some(&page_digests),
                     page_count as u32,
@@ -3349,7 +3502,7 @@ impl Staging<'_> {
                     cap.map(|cap| cap.target),
                     age,
                 ),
-                None => RepackSelection::default(),
+                _ => RepackSelection::default(),
             };
             if repack.redundancy.candidates > 0 {
                 eprintln!("{}", redundancy_log_line(entry_id, &repack.redundancy));
@@ -3429,23 +3582,12 @@ impl Staging<'_> {
             let read_ended = SystemTime::now();
 
             // Every page whose own head slot is not kept resolves, in order, to
-            // the first unselected head slab holding its digest (`head_index`,
-            // ranked as the closure model ranks it), then to a slot this
-            // capture already wrote for the digest (`stream_index`), and only
-            // then to a new slot. A digest with an unselected head holder
-            // never reaches the stream, so the two indexes never disagree.
-            let mut head_index: HashMap<[u8; 32], (Arc<SlabRef>, u16)> = HashMap::new();
-            if let Some(head) = head_map {
-                let live_after = surviving_head_rows(head, &dirty_indices, page_count as u32);
-                for (digest, holders) in head_slot_holders(head, &live_after) {
-                    if let Some(holder) = holders
-                        .into_iter()
-                        .find(|(slab, _)| !repack.selected_slabs.contains(&slab.object_id))
-                    {
-                        head_index.insert(digest, holder);
-                    }
-                }
-            }
+            // the first unselected head slab holding its digest
+            // (`head_holders`, the inventory the closure model ranked), then
+            // to a slot this capture already wrote for the digest
+            // (`stream_index`), and only then to a new slot. A digest with an
+            // unselected head holder never reaches the stream, so the two
+            // never disagree.
             let mut stream_index: HashMap<[u8; 32], StreamSlot> = HashMap::new();
 
             let mut final_rows: Vec<PageMapRow> = Vec::with_capacity(page_count);
@@ -3472,8 +3614,11 @@ impl Staging<'_> {
                                 .map(|slab| (slab.clone(), row.offset))
                         })
                 };
-                if let Some((slab, offset)) = own_slot.or_else(|| head_index.get(&digest).cloned())
-                {
+                if let Some((slab, offset)) = own_slot.or_else(|| {
+                    head_holders.as_ref().and_then(|holders| {
+                        holders.first_unselected(&digest, &repack.selected_slabs)
+                    })
+                }) {
                     reused_slabs_set.insert(slab.object_id);
                     final_rows.push(PageMapRow {
                         page_index: idx,
@@ -3553,6 +3698,9 @@ impl Staging<'_> {
                 &mut sealed_slabs,
                 mint_object_id,
             )?;
+            // Every page is resolved: release the holder inventory before
+            // the validation below builds its own head-sized indexes.
+            drop(head_holders);
 
             final_rows.sort_by_key(|r| r.page_index);
             check_new_slab_rows(&final_rows, &sealed_slabs, page_size)?;
@@ -8122,6 +8270,163 @@ mod tests {
         );
         drop(source);
         fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// The flat holder inventory names, for every digest, the same holders
+    /// in the same order, with the same offsets and the same shared slab
+    /// references, as the row-by-row map it replaced, and resolves a page to
+    /// the same head slot under any selection. The random heads repeat
+    /// digests within and across slabs, hold the zero page many times, carry
+    /// rows with no slab, rows past the new end and dirty rows, leave some
+    /// slabs with no surviving row, and give many slabs equal density, so
+    /// head page order decides between them. Slab ids are random, so their
+    /// order differs from page order. Rows of one slab sometimes carry their
+    /// own copy of its reference, so the test also sees which row supplied
+    /// the reference a holder keeps.
+    #[test]
+    fn head_slot_holders_match_row_by_row_inventory() {
+        let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15);
+        let zero = *blake3::hash(&[0u8; 4096]).as_bytes();
+        let tip = shape_map(1).rows[0].slab.as_ref().unwrap().to_obj_ref();
+        let (mut multi, mut ties, mut within_slab, mut unselected_differs) = (0, 0, 0, 0);
+        for case in 0..300u32 {
+            let pages = 1 + rng.below(600);
+            let slab_count = 1 + rng.below(12);
+            let pool = 1 + rng.below(pages);
+            let refs: Vec<Arc<SlabRef>> = (0..slab_count)
+                .map(|slab| {
+                    let mut object_id = [0x3C; 16];
+                    object_id[0] = rng.below(256) as u8;
+                    object_id[1] = slab as u8;
+                    Arc::new(SlabRef {
+                        object_id,
+                        digest: [0x5A; 32],
+                        encoding_id: 0,
+                        key_epoch: 0,
+                        raw_len: 256 * 4096,
+                        wire_len: 1,
+                        wire_b3: [0; 32],
+                    })
+                })
+                .collect();
+            let mut rows = BTreeMap::new();
+            let mut pairs: HashMap<([u8; 32], [u8; 16]), usize> = HashMap::new();
+            for index in 0..pages as u32 {
+                // Gaps in the head's page indexes.
+                if rng.below(20) == 0 {
+                    continue;
+                }
+                let page_digest = if rng.below(7) == 0 {
+                    zero
+                } else {
+                    let k = rng.below(pool) as u32;
+                    *blake3::hash(&[case.to_le_bytes(), k.to_le_bytes()].concat()).as_bytes()
+                };
+                let slab = (rng.below(30) != 0).then(|| {
+                    let shared = &refs[rng.below(slab_count)];
+                    if rng.below(2) == 0 {
+                        Arc::clone(shared)
+                    } else {
+                        Arc::new(SlabRef::clone(shared))
+                    }
+                });
+                if let Some(slab) = &slab {
+                    *pairs.entry((page_digest, slab.object_id)).or_insert(0) += 1;
+                }
+                rows.insert(
+                    index,
+                    PageMapRow {
+                        page_index: index,
+                        page_digest,
+                        slab,
+                        offset: rng.below(256) as u16,
+                    },
+                );
+            }
+            within_slab += pairs.values().filter(|&&rows| rows > 1).count();
+            let head = MaterializedPageMap {
+                header: PageMapHeader {
+                    format_version: PAGE_MAP_FORMAT_VERSION,
+                    kind: PageMapKind::Base,
+                    entry_id: "db".into(),
+                    page_bytes: 4096,
+                    page_count: pages as u32,
+                    seq: 0,
+                    prev: None,
+                    chunks: Vec::new(),
+                    slabs: Vec::new(),
+                },
+                rows,
+                tip_ref: tip.clone(),
+                map_objects: Vec::new(),
+                map_object_count: 1,
+            };
+            let dirty_share = rng.below(100);
+            let dirty: BTreeSet<u32> = (0..pages as u32)
+                .filter(|_| rng.below(100) < dirty_share)
+                .collect();
+            let new_page_count = (pages + rng.below(40)).saturating_sub(20) as u32;
+
+            let live_after = surviving_head_rows(&head, &dirty, new_page_count);
+            let expected = head_slot_holders(&head, &live_after);
+            let inventory = HeadSlotHolders::new(&head, &dirty, new_page_count);
+            assert_eq!(inventory.live_after, live_after, "case {case}");
+            assert_eq!(
+                inventory.holders.len(),
+                expected.values().map(Vec::len).sum::<usize>(),
+                "case {case}"
+            );
+            for (digest, holders) in &expected {
+                let got = &inventory.holders[inventory.range_of(digest)];
+                assert_eq!(got.len(), holders.len(), "case {case}");
+                for (got, (slab, offset)) in got.iter().zip(holders) {
+                    assert!(
+                        Arc::ptr_eq(&got.slab, slab),
+                        "case {case}: holder order or reference differs"
+                    );
+                    assert_eq!(got.offset, *offset, "case {case}");
+                }
+                if holders.len() > 1 {
+                    multi += 1;
+                    let density = |slab: &Arc<SlabRef>| live_after.get(&slab.object_id);
+                    ties += usize::from(
+                        holders
+                            .windows(2)
+                            .any(|pair| density(&pair[0].0) == density(&pair[1].0)),
+                    );
+                }
+            }
+            assert!(inventory.range_of(&[0xAB; 32]).is_empty());
+
+            for _ in 0..4 {
+                let selected: BTreeSet<[u8; 16]> = refs
+                    .iter()
+                    .filter(|_| rng.below(3) == 0)
+                    .map(|slab| slab.object_id)
+                    .collect();
+                for (digest, holders) in &expected {
+                    let want = holders
+                        .iter()
+                        .find(|(slab, _)| !selected.contains(&slab.object_id));
+                    let got = inventory.first_unselected(digest, &selected);
+                    match (want, &got) {
+                        (None, None) => {}
+                        (Some((slab, offset)), Some((got_slab, got_offset))) => {
+                            assert!(Arc::ptr_eq(slab, got_slab), "case {case}");
+                            assert_eq!(offset, got_offset, "case {case}");
+                            unselected_differs += usize::from(!Arc::ptr_eq(slab, &holders[0].0));
+                        }
+                        _ => panic!("case {case}: one inventory found a holder, the other none"),
+                    }
+                }
+            }
+        }
+        // The heads must exercise what the order depends on.
+        assert!(
+            multi > 0 && ties > 0 && within_slab > 0 && unselected_differs > 0,
+            "multi {multi}, ties {ties}, within slab {within_slab}, selection skips \
+             {unselected_differs}"
+        );
     }
 
     /// Lets the redundancy rule fire on any saving while the guard lives. The
