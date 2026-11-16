@@ -4,6 +4,8 @@
 
 Run only what proves your change, and keep it to minutes:
 
+- Run `scripts/check-file-sizes.sh`; run `scripts/check-file-sizes.selftest.sh` when changing the size gate.
+- Hand-written Rust files must stay under 5,000 lines; existing exceptions must not grow and should be split by area when next worked on.
 - `cargo fmt --check` and `cargo lint` (workspace clippy). Add `cargo wasm`
   when you touched `engram-core` or `engram-worker`, because a core change can
   fail only on wasm.

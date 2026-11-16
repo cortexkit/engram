@@ -12,8 +12,11 @@ not designed around an assumed 8-vCPU runner allocation.
 
 On every branch push and pull request:
 
-- Preflight: train/layout/path checks and their self-tests, formatting, tooling
+- Preflight: train-branch workflow preconditions, internal layout, Cargo path
+  dependencies and Rust file sizes, plus their self-tests, formatting, tooling
   regression tests, and locked Cargo metadata. It must pass before compilation.
+- Workers run `scripts/check-file-sizes.sh` before delivery and
+  `scripts/check-file-sizes.selftest.sh` when changing the file-size gate.
 - Parallel native Clippy (all workspace targets) and wasm build/Clippy.
 - Parallel tests: core (including database and integration tests), store,
   module units except `tests::fold_scale_worker::`, module integration smoke,

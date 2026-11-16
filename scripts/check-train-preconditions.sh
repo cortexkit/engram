@@ -19,6 +19,7 @@
 #      in-flight master run in a shared group.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+scripts/check-file-sizes.sh
 # This override exists for the self-test; normal runs keep checking ci.yml.
 workflow="${TRAIN_PRECONDITIONS_WORKFLOW:-.github/workflows/ci.yml}"
 python3 - "$workflow" <<'PY'
