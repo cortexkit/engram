@@ -294,11 +294,67 @@ fn seal_size_error(object_type: ObjectType, unpadded_ct: u64) -> EnvelopeError {
     }
 }
 
-/// The zstd level every Zstd-encoded object is sealed with. Writers that
-/// choose between Raw and Zstd by comparing compressed size compress at this
-/// level so their choice matches the payload the seal will carry.
+/// The zstd level for metadata objects.
 #[cfg(feature = "client")]
 pub const SEAL_ZSTD_LEVEL: i32 = 12;
+
+#[cfg(feature = "client")]
+fn seal_zstd_level(object_type: ObjectType) -> i32 {
+    match object_type {
+        // Data volume dominates capture CPU; about 3% more data wire bytes is
+        // an accepted trade for cheaper compression. Metadata stays at 12.
+        ObjectType::Chunk | ObjectType::Slab => 3,
+        _ => SEAL_ZSTD_LEVEL,
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+std::thread_local! {
+    static COMPRESSION_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "client"))]
+pub(crate) fn compression_count() -> usize {
+    COMPRESSION_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(feature = "client")]
+fn compress_payload(object_type: ObjectType, content: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
+    if content.len() as u64 > raw_len_cap(object_type) {
+        return Err(EnvelopeError::OverCap);
+    }
+    let wire_limit = match object_type {
+        ObjectType::StagingJournal | ObjectType::DedupMap => wire_cap(object_type),
+        _ => wire_cap(object_type).min(EDGE_OBJECT_WIRE_LIMIT),
+    };
+    let encoded_cap = (wire_limit
+        - fmt::OBJECT_HEADER_LEN as u64
+        - fmt::PLAINTEXT_PREFIX_LEN as u64
+        - fmt::TAG_LEN as u64) as usize;
+    // Compressibility cannot be inferred from raw length. A bounded
+    // destination lets zstd stop when output cannot fit, without first
+    // allocating compress_bound for a potentially 256 MiB input.
+    let capacity = zstd::zstd_safe::compress_bound(content.len()).min(encoded_cap);
+    let mut encoded = vec![0; capacity];
+    #[cfg(test)]
+    COMPRESSION_COUNT.with(|count| count.set(count.get() + 1));
+    let mut compressor = zstd::bulk::Compressor::new(seal_zstd_level(object_type))
+        .map_err(|_| EnvelopeError::Malformed)?;
+    let len = compressor
+        .compress_to_buffer(content, &mut encoded[..])
+        .map_err(|_| {
+            if capacity == encoded_cap {
+                seal_size_error(
+                    object_type,
+                    encoded_cap as u64 + fmt::PLAINTEXT_PREFIX_LEN as u64 + fmt::TAG_LEN as u64 + 1,
+                )
+            } else {
+                EnvelopeError::Malformed
+            }
+        })?;
+    encoded.truncate(len);
+    Ok(encoded)
+}
 
 /// Encode one object (§4.3): compress per encoding, build the canonical
 /// plaintext `encoded_len | raw_len | payload | padding`, pad the
@@ -319,41 +375,43 @@ pub fn seal(
 
     let payload: std::borrow::Cow<'_, [u8]> = match ctx.encoding {
         Encoding::Raw => std::borrow::Cow::Borrowed(content),
-        Encoding::Zstd => {
-            let wire_limit = match ctx.object_type {
-                ObjectType::StagingJournal | ObjectType::DedupMap => wire_cap(ctx.object_type),
-                _ => wire_cap(ctx.object_type).min(EDGE_OBJECT_WIRE_LIMIT),
-            };
-            let encoded_cap = (wire_limit
-                - fmt::OBJECT_HEADER_LEN as u64
-                - fmt::PLAINTEXT_PREFIX_LEN as u64
-                - fmt::TAG_LEN as u64) as usize;
-            // Compressibility cannot be inferred from raw length. A bounded
-            // destination lets zstd stop when output cannot fit, without first
-            // allocating compress_bound for a potentially 256 MiB input.
-            let capacity = zstd::zstd_safe::compress_bound(content.len()).min(encoded_cap);
-            let mut encoded = vec![0; capacity];
-            let mut compressor = zstd::bulk::Compressor::new(SEAL_ZSTD_LEVEL)
-                .map_err(|_| EnvelopeError::Malformed)?;
-            let len = compressor
-                .compress_to_buffer(content, &mut encoded[..])
-                .map_err(|_| {
-                    if capacity == encoded_cap {
-                        seal_size_error(
-                            ctx.object_type,
-                            encoded_cap as u64
-                                + fmt::PLAINTEXT_PREFIX_LEN as u64
-                                + fmt::TAG_LEN as u64
-                                + 1,
-                        )
-                    } else {
-                        EnvelopeError::Malformed
-                    }
-                })?;
-            encoded.truncate(len);
-            std::borrow::Cow::Owned(encoded)
-        }
+        Encoding::Zstd => std::borrow::Cow::Owned(compress_payload(ctx.object_type, content)?),
     };
+    seal_encoded(bmk, ctx, nonce, raw_len, &payload)
+}
+
+/// Choose Zstd on ties and reuse the trial compression when it wins, rather
+/// than compressing again after deciding how to encode an index piece.
+#[cfg(feature = "client")]
+pub(crate) fn seal_smallest(
+    bmk: &[u8; 32],
+    mut ctx: ObjectContext,
+    nonce: &[u8; 24],
+    content: &[u8],
+) -> Result<(Encoding, Vec<u8>), EnvelopeError> {
+    let compressed = compress_payload(ctx.object_type, content)?;
+    let payload = if compressed.len() <= content.len() {
+        ctx.encoding = Encoding::Zstd;
+        &compressed[..]
+    } else {
+        ctx.encoding = Encoding::Raw;
+        content
+    };
+    let wire = seal_encoded(bmk, &ctx, nonce, content.len() as u64, payload)?;
+    Ok((ctx.encoding, wire))
+}
+
+#[cfg(feature = "client")]
+fn seal_encoded(
+    bmk: &[u8; 32],
+    ctx: &ObjectContext,
+    nonce: &[u8; 24],
+    raw_len: u64,
+    payload: &[u8],
+) -> Result<Vec<u8>, EnvelopeError> {
+    if raw_len > raw_len_cap(ctx.object_type) {
+        return Err(EnvelopeError::OverCap);
+    }
     let encoded_len = payload.len() as u64;
 
     // Canonical plaintext: prefix + payload, then zero padding chosen so
@@ -380,7 +438,7 @@ pub fn seal(
     wire.extend_from_slice(&encode_header(ctx, nonce, target_ct));
     wire.extend_from_slice(&encoded_len.to_le_bytes());
     wire.extend_from_slice(&raw_len.to_le_bytes());
-    wire.extend_from_slice(&payload);
+    wire.extend_from_slice(payload);
     wire.resize(wire.len() + pad, 0);
     let key = object_key(bmk, ctx);
     let cipher = XChaCha20Poly1305::new(key.as_ref().into());
@@ -556,6 +614,64 @@ mod tests {
             object_type,
             object_id: [0xAB; 16],
             encoding,
+        }
+    }
+
+    #[test]
+    fn every_object_type_uses_its_compression_level_and_roundtrips() {
+        let content: Vec<u8> = (0..4096)
+            .flat_map(|i| {
+                format!(
+                    "record {i}: capture message kind={} payload={}\n",
+                    i % 17,
+                    i % 113
+                )
+                .into_bytes()
+            })
+            .collect();
+        let level3 = zstd::bulk::compress(&content, 3).unwrap();
+        let level12 = zstd::bulk::compress(&content, 12).unwrap();
+        assert_ne!(level3, level12, "fixture must distinguish the two levels");
+        for tag in 0..=10 {
+            let object_type = ObjectType::from_u8(tag).unwrap();
+            for encoding in [Encoding::Raw, Encoding::Zstd] {
+                let context = ctx(object_type, encoding);
+                let wire = seal(&[7; 32], &context, &[9; 24], &content).unwrap();
+                assert_eq!(open(&[7; 32], &context, &wire).unwrap(), content);
+                let cipher = XChaCha20Poly1305::new(object_key(&[7; 32], &context).as_ref().into());
+                let plaintext = cipher
+                    .decrypt(
+                        XNonce::from_slice(&[9; 24]),
+                        Payload {
+                            msg: &wire[fmt::OBJECT_HEADER_LEN..],
+                            aad: &wire[..fmt::OBJECT_HEADER_LEN],
+                        },
+                    )
+                    .unwrap();
+                let encoded_len = u64::from_le_bytes(plaintext[..8].try_into().unwrap()) as usize;
+                let expected = match (object_type, encoding) {
+                    (_, Encoding::Raw) => &content,
+                    (ObjectType::Chunk | ObjectType::Slab, Encoding::Zstd) => &level3,
+                    (_, Encoding::Zstd) => &level12,
+                };
+                assert_eq!(
+                    &plaintext[16..16 + encoded_len],
+                    expected,
+                    "{object_type:?} {encoding:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_level12_data_objects_still_open() {
+        let content = b"legacy capture data".repeat(4096);
+        let payload = zstd::bulk::compress(&content, 12).unwrap();
+        for object_type in [ObjectType::Chunk, ObjectType::Slab] {
+            let context = ctx(object_type, Encoding::Zstd);
+            let wire =
+                seal_encoded(&[7; 32], &context, &[9; 24], content.len() as u64, &payload).unwrap();
+            assert_eq!(open(&[7; 32], &context, &wire).unwrap(), content);
         }
     }
 

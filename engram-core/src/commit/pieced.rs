@@ -834,31 +834,23 @@ pub fn seal_index_piece(
     nonce: &[u8; 24],
     plaintext: &[u8],
 ) -> Result<SealedIndexPiece, PiecedIndexError> {
-    use crate::envelope::{Encoding, EnvelopeError, ObjectContext};
+    use crate::envelope::{Encoding, ObjectContext};
     if plaintext.len() > INDEX_PIECE_PLAINTEXT_BUDGET {
         return Err(PiecedIndexError::PieceOverWireBound {
             size: plaintext.len() as u64,
             limit: INDEX_PIECE_PLAINTEXT_BUDGET as u64,
         });
     }
-    let compressed = zstd::bulk::Compressor::new(crate::envelope::SEAL_ZSTD_LEVEL)
-        .and_then(|mut compressor| compressor.compress(plaintext))
-        .map_err(|_| PiecedIndexError::Seal(EnvelopeError::Malformed))?;
-    let encoding = if compressed.len() <= plaintext.len() {
-        Encoding::Zstd
-    } else {
-        Encoding::Raw
-    };
     let context = ObjectContext {
         account_id,
         keyset_id,
         key_epoch,
         object_type: ObjectType::IndexPiece,
         object_id,
-        encoding,
+        encoding: Encoding::Raw,
     };
-    let wire =
-        crate::envelope::seal(bmk, &context, nonce, plaintext).map_err(PiecedIndexError::Seal)?;
+    let (encoding, wire) = crate::envelope::seal_smallest(bmk, context, nonce, plaintext)
+        .map_err(PiecedIndexError::Seal)?;
     if wire.len() as u64 > INDEX_PIECE_WIRE_LIMIT {
         return Err(PiecedIndexError::PieceOverWireBound {
             size: wire.len() as u64,
@@ -1257,5 +1249,79 @@ pub fn load_entries(
                 piece_wires: wires,
             })
         }
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod sealing_tests {
+    use super::*;
+    use crate::envelope::{self, Encoding, ObjectContext};
+
+    #[test]
+    fn pieced_seal_compresses_once_and_matches_legacy_wire() {
+        let piece = include_bytes!("../../tests/vectors/pieced_index_piece_0.bin");
+        let mut noise = vec![0; INDEX_PIECE_PLAINTEXT_BUDGET];
+        blake3::Hasher::new()
+            .update(b"noise")
+            .finalize_xof()
+            .fill(&mut noise);
+        let tie = (1..64)
+            .map(|len| vec![b'a'; len])
+            .find(|raw| zstd::bulk::compress(raw, 12).unwrap().len() == raw.len())
+            .expect("a repeated short string has equal raw and encoded lengths");
+        for (raw, expected_encoding) in [
+            (&piece[..], Encoding::Zstd),
+            (&noise[..], Encoding::Raw),
+            (&tie[..], Encoding::Zstd),
+        ] {
+            // The former writer compressed at 12 to select an encoding, then
+            // sealed the original plaintext again with that encoding.
+            let compressed = zstd::bulk::compress(raw, 12).unwrap();
+            let encoding = if compressed.len() <= raw.len() {
+                Encoding::Zstd
+            } else {
+                Encoding::Raw
+            };
+            assert_eq!(encoding, expected_encoding);
+            let context = ObjectContext {
+                account_id: [7; 16],
+                keyset_id: [9; 16],
+                key_epoch: 4,
+                object_type: ObjectType::IndexPiece,
+                object_id: [0x31; 16],
+                encoding,
+            };
+            let legacy = envelope::seal(&[3; 32], &context, &[5; 24], raw).unwrap();
+            let before = envelope::compression_count();
+            let sealed =
+                seal_index_piece(&[3; 32], [7; 16], [9; 16], 4, [0x31; 16], &[5; 24], raw).unwrap();
+            assert_eq!(envelope::compression_count() - before, 1);
+            assert_eq!(sealed.wire, legacy);
+            assert_eq!(sealed.row.encoding_id, expected_encoding as u8);
+            assert_eq!(sealed.row.digest, piece_digest(raw));
+            assert_eq!(sealed.row.raw_len, raw.len() as u64);
+            assert_eq!(sealed.row.wire_len, legacy.len() as u64);
+            assert_eq!(sealed.row.wire_b3, *blake3::hash(&legacy).as_bytes());
+            assert_eq!(
+                envelope::open(&[3; 32], &context, &sealed.wire).unwrap(),
+                raw
+            );
+            assert!(sealed.row.wire_len <= INDEX_PIECE_WIRE_LIMIT);
+            if expected_encoding == Encoding::Raw {
+                assert_eq!(sealed.row.wire_len, INDEX_PIECE_WIRE_LIMIT);
+            }
+        }
+        assert!(matches!(
+            seal_index_piece(
+                &[3; 32],
+                [7; 16],
+                [9; 16],
+                4,
+                [0x31; 16],
+                &[5; 24],
+                &vec![0; INDEX_PIECE_PLAINTEXT_BUDGET + 1]
+            ),
+            Err(PiecedIndexError::PieceOverWireBound { .. })
+        ));
     }
 }

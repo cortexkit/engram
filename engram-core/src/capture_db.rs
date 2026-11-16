@@ -3253,6 +3253,25 @@ fn spool_page_ranges(
     ))
 }
 
+fn seek_spooled_page<R: Read + Seek>(
+    reader: &mut std::io::BufReader<R>,
+    file_offset: u64,
+    next_read_offset: u64,
+) -> std::io::Result<()> {
+    if file_offset == next_read_offset {
+        return Ok(());
+    }
+    // Keep read-ahead across forward gaps, including skipped duplicate or
+    // overridden pages. The first read and backward moves use absolute seeks.
+    match file_offset
+        .checked_sub(next_read_offset)
+        .and_then(|delta| i64::try_from(delta).ok())
+    {
+        Some(delta) => reader.seek_relative(delta),
+        None => reader.seek(SeekFrom::Start(file_offset)).map(|_| ()),
+    }
+}
+
 /// A slot this capture already wrote for a digest: in a sealed slab, or at an
 /// offset of the slab still being filled.
 enum StreamSlot {
@@ -3662,9 +3681,7 @@ impl Staging<'_> {
                     Some((bytes, _)) => current_slab_bytes.extend_from_slice(bytes),
                     None => {
                         let file_offset = idx as u64 * page_size as u64;
-                        if file_offset != next_read_offset {
-                            copied_pages.seek(SeekFrom::Start(file_offset))?;
-                        }
+                        seek_spooled_page(&mut copied_pages, file_offset, next_read_offset)?;
                         current_slab_bytes.resize(start + page_size, 0);
                         copied_pages.read_exact(&mut current_slab_bytes[start..])?;
                         next_read_offset = file_offset + page_size as u64;
@@ -4099,6 +4116,77 @@ mod tests {
         ));
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn sparse_spool_retains_read_ahead_and_page_bytes() {
+        struct CountedFile {
+            file: fs::File,
+            bytes: usize,
+            reads: usize,
+        }
+        impl Read for CountedFile {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                let len = self.file.read(bytes)?;
+                self.bytes += len;
+                self.reads += 1;
+                Ok(len)
+            }
+        }
+        impl Seek for CountedFile {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.file.seek(pos)
+            }
+        }
+
+        let dir = tempdir("sparse-read-ahead");
+        let path = dir.join("pages");
+        let page_size = 4096;
+        let capacity = 1024 * 1024;
+        // Holes stand for unselected pages. Both short and beyond-buffer gaps
+        // occur, and the second pass also checks backward and contiguous moves.
+        let selected = [1u64, 3, 7, 8, 31, 127, 257, 261, 511, 800];
+        let mut file = fs::File::create(&path).unwrap();
+        file.set_len(1024 * page_size).unwrap();
+        for index in selected {
+            file.seek(SeekFrom::Start(index * page_size)).unwrap();
+            file.write_all(&vec![index as u8; page_size as usize])
+                .unwrap();
+        }
+        drop(file);
+        let mut reader = std::io::BufReader::with_capacity(
+            capacity,
+            CountedFile {
+                file: fs::File::open(&path).unwrap(),
+                bytes: 0,
+                reads: 0,
+            },
+        );
+        let mut next = u64::MAX;
+        let mut page = vec![0; page_size as usize];
+        for index in selected {
+            let offset = index * page_size;
+            seek_spooled_page(&mut reader, offset, next).unwrap();
+            reader.read_exact(&mut page).unwrap();
+            next = offset + page_size;
+            assert_eq!(page, vec![index as u8; page_size as usize]);
+        }
+        assert!(reader.get_ref().bytes <= 4 * capacity);
+        assert!(reader.get_ref().reads <= 4);
+        for index in [7, 8, 1, 800] {
+            let offset = index * page_size;
+            seek_spooled_page(&mut reader, offset, next).unwrap();
+            reader.read_exact(&mut page).unwrap();
+            next = offset + page_size;
+            assert_eq!(page, vec![index as u8; page_size as usize]);
+        }
+        seek_spooled_page(&mut reader, 1024 * page_size, next).unwrap();
+        assert_eq!(
+            reader.read_exact(&mut page).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        drop(reader);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn make_db(path: &Path, rows: u32) {
