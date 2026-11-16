@@ -11234,8 +11234,13 @@ impl EngramState {
         }
         let mut recoveries = 0;
         let now = session_wall_now_ms();
+        // Snapshot once: collecting errors scans every session's fold journal.
+        // This is only a scheduling shortcut: drive_session_writer_in_store
+        // rereads the session's stop marker before publication and returns on
+        // new writer defects; idle release also checks the session's journal.
+        let history_errors = self.session_history_errors();
         for mut row in rows {
-            if self.session_history_errors().contains_key(&row.session_ref) {
+            if history_errors.contains_key(&row.session_ref) {
                 continue;
             }
             let lane = self.session_lane_for(row.session_ref);
@@ -13671,10 +13676,17 @@ fn session_trim_pending(
     Ok(false)
 }
 
+#[cfg(test)]
+thread_local! {
+    static FOLD_JOURNAL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn read_fold_journal(
     store: &engram_store::EngramStore,
     session_ref: [u8; 16],
 ) -> Result<FoldRecoveryJournal, String> {
+    #[cfg(test)]
+    FOLD_JOURNAL_READS.with(|reads| reads.set(reads.get() + 1));
     let bytes = store
         .writer_fold_recovery_journal(session_ref)
         .map_err(|e| e.to_string())?
@@ -40138,6 +40150,41 @@ mod tests {
         state.session_scheduler_tick_with_target(|| {
             panic!("idle renewal must do no configuration or network work")
         });
+    }
+
+    #[test]
+    fn session_writer_pass_reads_fold_journals_linearly_real_worker() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        const SESSIONS: usize = 20;
+        let Some((_worker, path, state, target, _params)) = session_v3_worker([0; 16]) else {
+            return;
+        };
+        for id in 1..SESSIONS {
+            state
+                .session_register(&json!({"sessionRef": hex16(&[id as u8; 16])}))
+                .unwrap();
+        }
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(store.lease_states().unwrap().len(), SESSIONS);
+        let mut scheduler = SessionWriterScheduler::default();
+        FOLD_JOURNAL_READS.with(|reads| reads.set(0));
+        state.session_writer_scheduler_tick(&target, &mut scheduler);
+        let reads = FOLD_JOURNAL_READS.with(|reads| reads.get());
+        assert_eq!(
+            scheduler.deferrals.len(),
+            SESSIONS,
+            "every registered session must be visited by the pass"
+        );
+        assert!(
+            (SESSIONS..=3 * SESSIONS).contains(&reads),
+            "one pass over {SESSIONS} sessions read {reads} fold journals; expected at most {}",
+            3 * SESSIONS
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
