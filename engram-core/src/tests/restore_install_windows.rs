@@ -293,7 +293,7 @@ fn prepared_payload_denies_nonowner_in_both_scratch_layouts() {
             retain_backup_dir: None,
             unconsented_backup_dir: None,
         };
-        let mut journal = MemJournal(BTreeMap::new());
+        let mut journal = MemJournal::default();
         run.prepare(&[entry("m", vec![item])], &mut journal)
             .unwrap();
         let root = run.temp_root("m").unwrap();
@@ -336,7 +336,7 @@ fn reconstructed_payload_inherits_but_original_dacl_survives_retention_and_rollb
         unconsented_backup_dir: None,
     };
     let entries = [entry("m", vec![item])];
-    let mut journal = MemJournal(BTreeMap::new());
+    let mut journal = MemJournal::default();
     run.prepare(&entries, &mut journal).unwrap();
     let plan = run.plan_entry("m").unwrap();
     run.install_entry("m", &plan, &mut journal, &|_| {
@@ -379,7 +379,7 @@ fn exclusive_descendant_handle_refuses_and_retry_reuses_prepared() {
         unconsented_backup_dir: None,
     };
     let entries = [entry("m", vec![item])];
-    let mut journal = MemJournal(BTreeMap::new());
+    let mut journal = MemJournal::default();
     run.prepare(&entries, &mut journal).unwrap();
     let plan = run.plan_entry("m").unwrap();
     let handle = ChildHolder::open(&held);
@@ -419,7 +419,7 @@ fn handle_opened_after_probe_rolls_back_before_target_in_use() {
         retain_backup_dir: None,
         unconsented_backup_dir: None,
     };
-    let mut journal = MemJournal(BTreeMap::new());
+    let mut journal = MemJournal::default();
     run.prepare(&[entry("m", vec![item])], &mut journal)
         .unwrap();
     let plan = run.plan_entry("m").unwrap();
@@ -514,7 +514,7 @@ fn junction_probe_never_opens_an_external_descendant() {
         retain_backup_dir: None,
         unconsented_backup_dir: None,
     };
-    let mut journal = MemJournal(BTreeMap::new());
+    let mut journal = MemJournal::default();
     run.prepare(&[entry("m", vec![item])], &mut journal)
         .unwrap();
     let plan = run.plan_entry("m").unwrap();
@@ -543,7 +543,7 @@ fn deny_delete_is_permission_failure_not_target_in_use() {
         retain_backup_dir: None,
         unconsented_backup_dir: None,
     };
-    let mut journal = MemJournal(BTreeMap::new());
+    let mut journal = MemJournal::default();
     run.prepare(&[entry("m", vec![item])], &mut journal)
         .unwrap();
     let plan = run.plan_entry("m").unwrap();
@@ -613,7 +613,7 @@ fn deny_parent_inherited_delete_is_permission_failure_before_installing() {
         retain_backup_dir: None,
         unconsented_backup_dir: None,
     };
-    let mut journal = MemJournal(BTreeMap::new());
+    let mut journal = MemJournal::default();
     run.prepare(&[entry("m", vec![item])], &mut journal)
         .unwrap();
     let plan = run.plan_entry("m").unwrap();
@@ -674,7 +674,7 @@ fn later_entry_refusal_keeps_private_temps_for_retry() {
         retain_backup_dir: None,
         unconsented_backup_dir: None,
     };
-    let mut journal = MemJournal(BTreeMap::new());
+    let mut journal = MemJournal::default();
     run.prepare(&entries, &mut journal).unwrap();
     let plans: BTreeMap<_, _> = ["first", "second", "third"]
         .into_iter()
