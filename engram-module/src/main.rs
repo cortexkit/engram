@@ -23014,6 +23014,11 @@ async fn handle_management_request(
     };
 
     if request.method == session_door::OFFSETS_WATCH {
+        // The watch serves session-door state, so it is gated like the door's
+        // own methods: an unrecovered restore refuses it at open.
+        if let Some((code, reason)) = state.recovery_request_refusal() {
+            return send_route_error(writer, ver, channel, epoch, corr, &code, &reason).await;
+        }
         return session_offsets_watch::start(frame, writer, state, request.params).await;
     }
     let forbidden = state
