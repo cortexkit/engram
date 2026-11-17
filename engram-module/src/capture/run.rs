@@ -840,7 +840,7 @@ impl EngramState {
         ))?;
         let head_map_cloud =
             || cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params));
-        let mut published_head_maps;
+        let mut published_head_maps = None;
         let mut no_published_head = engram_core::staging::NoPublishedHead;
         let head_maps: &mut dyn engram_core::staging::PageDbHeadMaps = match &publication_head {
             Some(head) => {
@@ -849,7 +849,7 @@ impl EngramState {
                 let head_staging_dir = published_head
                     .as_ref()
                     .map(|row| kf.data_dir().join("staging").join(hex16(&row.pub_id)));
-                published_head_maps = PublishedHeadMaps {
+                published_head_maps.insert(PublishedHeadMaps {
                     store,
                     capture_time_ms: page_db_capture_time_ms(),
                     reader: MapObjectReader {
@@ -869,8 +869,7 @@ impl EngramState {
                         encoding_id: head.encoding_id,
                     },
                     tips: None,
-                };
-                &mut published_head_maps
+                })
             }
             None => &mut no_published_head,
         };
@@ -1010,6 +1009,8 @@ impl EngramState {
             capture_pass(pass, &mut budgeted, &mut journal, repo_budget)?;
         }
         let fragmentation_slack = budgeted.fragmentation_slack();
+        drop(budgeted);
+        drop(published_head_maps);
         // A PageDb entry whose exclude_tables could not be emptied in this
         // snapshot was skipped by capture, alone: the rest of the fleet is
         // captured. Its last good copy is carried forward exactly as an absent
@@ -1140,6 +1141,9 @@ impl EngramState {
         capture_skips.extend(repo_discovery.skips);
         capture_skips.extend(carried.skips(&invalid_descriptors));
         capture_skips.extend(carried.absent_skips(&absent_sources));
+        // The journal owns the carried items now; do not retain their source
+        // copy while packing the full fleet index.
+        drop(carried);
         note_capture_phase(store, "sealing_manifest");
         // Object pressure may omit repo entries, never module entries. Every
         // count here is exact, so a repo entry that must go is omitted in
@@ -1297,10 +1301,13 @@ impl EngramState {
         // sealed index pieces, at least one per packing group. Pieces reuse
         // the newest published root's rows by piece digest with unchanged
         // bindings and no re-seal; an unpieced base seals every piece fresh.
-        let split_initial =
+        // Member reuse is capture-only and is not serialized in the dedup map.
+        // Release the previous head's per-file rows before index packing.
+        dedup.members.clear();
+        let mut split =
             engram_core::publish::journal_to_entries(&journal, &dedup, staging.key_epoch, ts)
                 .map_err(|error| ("publication_invalid".to_string(), error))?;
-        let packed = engram_core::commit::pack_index(&split_initial.entries).map_err(
+        let packed = engram_core::commit::pack_index(&split.entries).map_err(
             |error: engram_core::commit::PiecedIndexError| match error {
                 engram_core::commit::PiecedIndexError::BodyLimit(code) => {
                     ("publication_invalid".to_string(), code.to_string())
@@ -1323,7 +1330,7 @@ impl EngramState {
         let mut new_piece_ids: Vec<[u8; 16]> = Vec::new();
         let mut reused_piece_ids: Vec<[u8; 16]> = Vec::new();
         let mut new_piece_bytes: u64 = 0;
-        let mut seen_piece_ids: std::collections::BTreeSet<[u8; 16]> = split_initial
+        let mut seen_piece_ids: std::collections::BTreeSet<[u8; 16]> = split
             .closure
             .values()
             .flatten()
@@ -1380,21 +1387,22 @@ impl EngramState {
         let pieced_root = packed
             .into_root(piece_rows)
             .map_err(|error| ("capture_failed".to_string(), error.to_string()))?;
+        drop(base_rows);
+        drop(seen_piece_ids);
         let commit = engram_core::commit::SignedCommit::build_pieced(
             header.clone(),
-            &split_initial.entries,
+            &split.entries,
             &pieced_root,
             &device_key,
         )
         .map_err(|error| ("publication_invalid".to_string(), error.to_string()))?;
-        let mut extended_closure = split_initial.closure.clone();
         {
             let new_set: std::collections::BTreeSet<[u8; 16]> =
                 new_piece_ids.iter().copied().collect();
             let reused_set: std::collections::BTreeSet<[u8; 16]> =
                 reused_piece_ids.iter().copied().collect();
             for (entry_index, root_entry) in pieced_root.entries.iter().enumerate() {
-                let entry_id = &split_initial.entries[entry_index].entry_id;
+                let entry_id = &split.entries[entry_index].entry_id;
                 debug_assert_eq!(entry_id, &root_entry.entry_id);
                 let mut entry_pieces: std::collections::BTreeSet<[u8; 16]> =
                     std::collections::BTreeSet::new();
@@ -1402,12 +1410,15 @@ impl EngramState {
                     let row = &pieced_root.pieces[span.piece as usize];
                     entry_pieces.insert(row.object_id);
                 }
-                let slot = extended_closure.get_mut(entry_id).ok_or_else(|| {
+                let slot = split.closure.get_mut(entry_id).ok_or_else(|| {
                     (
                         "publication_invalid".to_string(),
                         "publication_entry_support_missing".to_string(),
                     )
                 })?;
+                // Reserve the final length without doubling the occurrence-level
+                // payload inventory just to append a few piece references.
+                slot.reserve_exact(entry_pieces.len());
                 for object_id in entry_pieces {
                     let row = pieced_root
                         .pieces
@@ -1437,20 +1448,12 @@ impl EngramState {
             }
             let _ = (new_set, reused_set);
         }
-        let mut extended_upload_ids = split_initial.upload_ids.clone();
-        extended_upload_ids.extend(new_piece_ids.iter().copied());
-        extended_upload_ids.sort();
-        extended_upload_ids.dedup();
-        let mut extended_pin_ids = split_initial.pin_ids.clone();
-        extended_pin_ids.extend(reused_piece_ids.iter().copied());
-        extended_pin_ids.sort();
-        extended_pin_ids.dedup();
-        let split = engram_core::publish::DedupSplit {
-            entries: split_initial.entries.clone(),
-            closure: extended_closure.clone(),
-            upload_ids: extended_upload_ids.clone(),
-            pin_ids: extended_pin_ids.clone(),
-        };
+        split.upload_ids.extend(new_piece_ids.iter().copied());
+        split.upload_ids.sort();
+        split.upload_ids.dedup();
+        split.pin_ids.extend(reused_piece_ids.iter().copied());
+        split.pin_ids.sort();
+        split.pin_ids.dedup();
         let bmk_epoch0 = ks.bmk_for_epoch(0).ok_or((
             "keystore_corrupt".into(),
             "epoch-zero BMK required for stable entry pseudonyms".into(),
@@ -1511,7 +1514,7 @@ impl EngramState {
             pieced_root.pieces.iter().map(|row| row.object_id).collect();
         let mut closure_by_entry: std::collections::BTreeMap<String, u64> =
             std::collections::BTreeMap::new();
-        for (entry_id, references) in &extended_closure {
+        for (entry_id, references) in &split.closure {
             let distinct: std::collections::BTreeSet<[u8; 16]> = references
                 .iter()
                 .map(|reference| reference.object_id)
@@ -1527,7 +1530,7 @@ impl EngramState {
                     // including index pieces. Empty-file trees can exhaust the
                     // object limit through metadata alone.
                     let mut projection = closure_by_entry.clone();
-                    for (id, references) in &extended_closure {
+                    for (id, references) in &split.closure {
                         if id.starts_with("repo/") {
                             projection.insert(
                                 id.clone(),
@@ -1546,14 +1549,30 @@ impl EngramState {
                         error,
                     )
                 })?;
+        let entry_count = split.entries.len() as u64;
+        // Keep only the scalar accounting and reusable map rows after finalizing
+        // the index, not a second manifest/closure during journal serialization.
+        let total_chunks = split
+            .closure
+            .values()
+            .flatten()
+            .filter(|reference| {
+                reference.object_type != engram_core::envelope::ObjectType::IndexPiece
+            })
+            .map(|reference| reference.object_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as u64;
+        let upload_objects = split.upload_ids.len() as u64 + 1; // + manifest
+        let pinned_objects = split.pin_ids.len() as u64;
+        dedup.warm_from_entries(&split.entries);
+        drop(split.entries);
+        drop(split.closure);
         journal.publication = Some(engram_core::staging::PublicationPlan {
             declaration,
-            upload_ids: extended_upload_ids.clone(),
-            pin_ids: extended_pin_ids.clone(),
+            upload_ids: split.upload_ids,
+            pin_ids: split.pin_ids,
             expected_head: planned_expected_head,
         });
-
-        let entry_count = split.entries.len() as u64;
         let commit_hash = commit.commit_hash();
 
         // Persist the exact projection that admitted capture; status consumes
@@ -1612,7 +1631,7 @@ impl EngramState {
         let closure_accounting = engram_store::GenerationClosureAccounting {
             objects: closure_projection.used,
             entry_objects: closure_by_entry.clone(),
-            reused_objects: split.pin_ids.len() as u64,
+            reused_objects: pinned_objects,
             entry_new: Some(entry_new.clone()),
             new_objects: Some(total_new_objects),
             new_bytes: Some(total_new_bytes),
@@ -1708,10 +1727,9 @@ impl EngramState {
                 })?;
         }
 
-        // Warm the dedup map with this generation's entries and seal it
-        // back (best-effort: a failed save costs future duplicate
-        // uploads, never this publication).
-        dedup.warm_from_entries(&split.entries);
+        // Persist the warmed map only after the generation is durable
+        // (best-effort: a failed save costs future duplicate uploads,
+        // never this publication).
         let map_body = serde_json::to_vec(&dedup).expect("map serializes");
         let mut map_object_id = [0u8; 16];
         fill_random(&mut map_object_id)?;
@@ -1748,23 +1766,13 @@ impl EngramState {
             }
         }
 
-        // Upload set = staged chunks that missed the map + the sealed
-        // manifest; pins = map hits (the cloud half consumes both).
-        // `totalChunks` stays the payload closure count so existing verify
-        // accounting (which plans payload objects) keeps matching; pieces ride
-        // in `uploadObjects`/`pinnedObjects` and `stagedBytes`.
-        let total_chunks = split
-            .closure
-            .values()
-            .flatten()
-            .filter(|reference| {
-                reference.object_type != engram_core::envelope::ObjectType::IndexPiece
-            })
-            .map(|reference| reference.object_id)
-            .collect::<std::collections::BTreeSet<_>>()
-            .len() as u64;
-        let upload_objects = split.upload_ids.len() as u64 + 1; // + manifest
-        let pinned_objects = split.pin_ids.len() as u64;
+        drop(dedup);
+        // Publication resumes its own journal. Retain only response metadata,
+        // not the captured file members, across uploads or a recursive retry.
+        let page_db_status = std::mem::take(&mut journal.page_db);
+        let page_db_exclusions = std::mem::take(&mut journal.page_db_exclusions);
+        let filetree_status = std::mem::take(&mut journal.filetree);
+        drop(journal);
 
         // Publication starts only after the generation and its complete resume
         // journal are durable. The helper reads the credential once, now.
@@ -1881,8 +1889,7 @@ impl EngramState {
                 })
             })
             .collect::<Vec<_>>();
-        let page_db = journal
-            .page_db
+        let page_db = page_db_status
             .iter()
             .map(|(entry_id, status)| {
                 json!({
@@ -1899,14 +1906,13 @@ impl EngramState {
                     "capEscalation": cap_escalation_json(status.cap_escalation),
                     "capture": if status.is_base { "base" } else { "patch" },
                     "headMapSource": status.head_map_source.map(|source| source.as_str()),
-                    "excludeTables": page_db_exclusion_json(journal.page_db_exclusions.get(entry_id)),
+                    "excludeTables": page_db_exclusion_json(page_db_exclusions.get(entry_id)),
                 })
             })
             .collect::<Vec<_>>();
         // What filetree packing did per entry (`FILETREE_PACKING.md`), so its
         // reuse and repack cost is visible per capture.
-        let filetree = journal
-            .filetree
+        let filetree = filetree_status
             .iter()
             .map(|(entry_id, status)| {
                 json!({

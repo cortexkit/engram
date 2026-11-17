@@ -1,6 +1,125 @@
 use crate::test_support::*;
 use crate::*;
 
+#[path = "finalization_reference.rs"]
+mod finalization_reference;
+
+fn assert_finalization_bytes_match_legacy(
+    state: &EngramState,
+    row: &engram_store::GenerationRow,
+    journal: &engram_core::staging::Journal,
+    entries: &[engram_core::commit::Entry],
+    manifest_wire: &[u8],
+    dir: &std::path::Path,
+) {
+    use engram_core::envelope::{open, Encoding, ObjectContext, ObjectType};
+    let ks = state.enrollment().unwrap();
+    let bmk = ks.bmk_for_epoch(row.key_epoch).unwrap();
+    let open_object = |object_id, object_type, wire: &[u8]| {
+        open(
+            &bmk,
+            &ObjectContext {
+                account_id: ks.account_id,
+                keyset_id: ks.keyset_id,
+                key_epoch: row.key_epoch,
+                object_id,
+                object_type,
+                encoding: Encoding::Zstd,
+            },
+            wire,
+        )
+        .unwrap()
+    };
+    // Replay the old path with the captured identities, not fresh randomness.
+    let split_initial = finalization_reference::journal_to_entries(
+        journal,
+        &engram_core::dedup::DedupMap::default(),
+        row.key_epoch,
+        entries[0].capture_stamp,
+    )
+    .unwrap();
+    let packed = engram_core::commit::pack_index(&split_initial.entries).unwrap();
+    let piece_rows = pieced_root_rows(state, row);
+    assert_eq!(packed.pieces.len(), piece_rows.len());
+    for (plaintext, piece) in packed.pieces.iter().zip(&piece_rows) {
+        let wire = std::fs::read(dir.join(hex16(&piece.object_id))).unwrap();
+        assert_eq!(
+            *plaintext,
+            open_object(piece.object_id, ObjectType::IndexPiece, &wire),
+            "index piece bytes differ from pre-change finalization"
+        );
+    }
+    let pieced_root = packed.into_root(piece_rows.clone()).unwrap();
+    let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+    let header = staged_manifest_commit(state, row).header;
+    let commit = engram_core::commit::SignedCommit::build_pieced(
+        header.clone(),
+        &split_initial.entries,
+        &pieced_root,
+        &device_key,
+    )
+    .unwrap();
+    assert_eq!(
+        commit.to_pieced_root_plaintext(&pieced_root).unwrap(),
+        open_object(row.manifest_object_id, ObjectType::Manifest, manifest_wire),
+        "manifest root bytes differ from pre-change finalization"
+    );
+    let new_piece_ids: Vec<_> = piece_rows.iter().map(|piece| piece.object_id).collect();
+    let split =
+        finalization_reference::extend_closure(split_initial, &pieced_root, &new_piece_ids, &[])
+            .unwrap();
+    let declaration =
+        engram_core::publish::publication_declaration(&split, &ks.bmk_for_epoch(0).unwrap())
+            .unwrap();
+    let plan = journal.publication.as_ref().unwrap();
+    assert_eq!(plan.declaration, declaration);
+    assert_eq!(plan.upload_ids, split.upload_ids);
+    assert_eq!(plan.pin_ids, split.pin_ids);
+    let mut expected_journal = journal.clone();
+    expected_journal.publication = Some(engram_core::staging::PublicationPlan {
+        declaration,
+        upload_ids: split.upload_ids,
+        pin_ids: split.pin_ids,
+        expected_head: plan.expected_head.clone(),
+    });
+    let actual_frame = std::fs::read(dir.join("journal.bin")).unwrap();
+    assert_eq!(&actual_frame[..4], b"EJ03");
+    let actual_plaintext = open_object(
+        actual_frame[4..20].try_into().unwrap(),
+        ObjectType::StagingJournal,
+        &actual_frame[20..],
+    );
+    // A separate staging directory prevents the reference writer from replacing
+    // the production journal that the rest of the capture test inspects.
+    let reference_dir = dir.join("reference");
+    std::fs::create_dir(&reference_dir).unwrap();
+    for object_id in &expected_journal.publication.as_ref().unwrap().upload_ids {
+        let name = hex16(object_id);
+        std::fs::hard_link(dir.join(&name), reference_dir.join(&name)).unwrap();
+    }
+    let staging = engram_core::staging::Staging {
+        bmk: &bmk,
+        chunker_bmk_epoch0: &ks.bmk_for_epoch(0).unwrap(),
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        key_epoch: row.key_epoch,
+        dir: reference_dir,
+    };
+    staging
+        .write_journal(&expected_journal, &mut || [0x97; 16], &new_piece_ids)
+        .unwrap();
+    let expected_frame = std::fs::read(staging.dir.join("journal.bin")).unwrap();
+    assert_eq!(
+        actual_plaintext,
+        open_object(
+            expected_frame[4..20].try_into().unwrap(),
+            ObjectType::StagingJournal,
+            &expected_frame[20..],
+        ),
+        "staging journal plaintext differs from pre-change finalization"
+    );
+}
+
 #[test]
 fn manifest_upload_limit_skip_cause_still_decodes_from_stored_history() {
     // The repo-dropping fallback is gone, but generations written by the
@@ -83,6 +202,7 @@ fn pieced_small_limit_keeps_all_entries_with_consistent_inventory() {
         .collect();
     entry_ids.sort();
     assert_eq!(entry_ids, expected_ids);
+    assert_finalization_bytes_match_legacy(&state, &row, &journal, &entries, &wire, &dir);
     let _commit = staged_manifest_commit(&state, &row);
     let split = engram_core::publish::journal_to_entries(
         &journal,

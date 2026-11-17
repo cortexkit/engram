@@ -131,13 +131,12 @@ pub fn journal_to_entries(
                 class: 2,
                 capture_stamp,
                 cursor_authority: 0,
-                items: items
-                    .iter()
-                    .map(|staged| {
-                        let data = staged
-                            .chunks
-                            .iter()
-                            .map(|reference| {
+                items: items.iter().try_fold(
+                    Vec::with_capacity(items.len()),
+                    |mut items, staged| {
+                        let data = staged.chunks.iter().try_fold(
+                            Vec::with_capacity(staged.chunks.len()),
+                            |mut refs, reference| {
                                 // Three routes, keyed on the reference itself and
                                 // mirroring `publication_closure`, so the manifest
                                 // and the closure always name the same ids:
@@ -203,10 +202,11 @@ pub fn journal_to_entries(
                                         obj: epoch_resolved,
                                     }
                                 };
-                                Ok(data)
-                            })
-                            .collect::<Result<Vec<_>, String>>()?;
-                        Ok(Item {
+                                refs.push(data);
+                                Ok::<_, String>(refs)
+                            },
+                        )?;
+                        items.push(Item {
                             path: staged.path.clone(),
                             kind: if staged.is_db {
                                 ItemKind::Db
@@ -218,9 +218,10 @@ pub fn journal_to_entries(
                             digest: staged.digest,
                             data,
                             symlink_target: String::new(),
-                        })
-                    })
-                    .collect::<Result<Vec<_>, String>>()?,
+                        });
+                        Ok::<_, String>(items)
+                    },
+                )?,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -611,6 +612,32 @@ mod tests {
             commit_hash: [fill; 32],
             key_epoch: 0,
             encoding_id: 1,
+        }
+    }
+
+    #[test]
+    fn journal_conversion_reserves_exact_item_and_data_capacity() {
+        for item_count in [1, 0, 7] {
+            for reference_count in [1, 0, 3] {
+                let mut journal = journal();
+                let items = journal.entries.get_mut("configs/tree").unwrap();
+                items[0]
+                    .chunks
+                    .resize(reference_count, member(9, 0, true, 0));
+                items.resize(item_count, items[0].clone());
+                let split = journal_to_entries(&journal, &DedupMap::default(), 0, 123).unwrap();
+                let items = &split.entries[0].items;
+                assert_eq!(items.len(), item_count);
+                for item in items {
+                    assert_eq!(item.data.len(), reference_count);
+                    assert_eq!(
+                        item.data.capacity(),
+                        reference_count,
+                        "Item.data spare capacity"
+                    );
+                }
+                assert_eq!(items.capacity(), item_count);
+            }
         }
     }
 
