@@ -330,6 +330,7 @@ then returns `{durableOffset, cloudOffset}` for the caller's stream. Its
 latency is cloud upload time, which can exceed a minute for a large backlog.
 The pass it drives continues from what the earlier pass uploaded and does not
 upload those records again.
+An unknown session returns `{durableOffset: 0, cloudOffset: 0}` with no cloud call.
 
 Door `session.offsets {sessionRef}` returns the same
 `{durableOffset, cloudOffset}` for the caller's stream from local store reads

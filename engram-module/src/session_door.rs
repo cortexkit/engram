@@ -916,6 +916,12 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
                     return offsets(state, session_ref, stream);
                 }
             }
+            if !store
+                .session_has_local_state(session_ref)
+                .map_err(storage)?
+            {
+                return offsets(state, session_ref, stream);
+            }
             let ks = state
                 .enrollment()
                 .ok_or_else(|| refusal("lease_unavailable"))?;
@@ -1377,6 +1383,58 @@ mod tests {
     }
     fn params(id: [u8; 16], from: u64, bytes: &[u8]) -> Value {
         json!({"sessionRef":crate::hex16(&id),"fromOffset":from,"bytes":crate::hex_bytes(bytes)})
+    }
+
+    #[test]
+    fn cover_fresh_session_needs_no_cloud_and_allows_admit_from_zero() {
+        let (dir, mut state) = fixture();
+        let id = [84; 16];
+        let request = json!({"sessionRef":crate::hex16(&id)});
+        // No enrollment means no cloud transport can be constructed. Cover must
+        // answer before attempting the writer's enrollment or target lookup.
+        assert!(state.enrollment().is_none());
+        assert!(plane_target(&state).is_none());
+        assert_eq!(
+            execute(&state, S, COVER, &request).unwrap(),
+            json!({"durableOffset":0,"cloudOffset":0})
+        );
+        assert!(!state
+            .store
+            .as_ref()
+            .unwrap()
+            .session_has_local_state(id)
+            .unwrap());
+
+        // Seed a successful lease grant so this cover-focused test can admit
+        // locally. Fresh acquisition on admit is covered by
+        // `session_door_holder_reads_back_after_fold_prunes_its_wal_from_real_worker`.
+        state.keystore = Some(crate::keystore::KeystoreFile::new(&dir.0));
+        crate::test_support::enroll_local_only(&state);
+        crate::test_support::activate_session_lease(&state, id);
+        assert_eq!(
+            execute(&state, S, ADMIT, &params(id, 0, b"abc")).unwrap(),
+            json!({"durableOffset":3,"cloudOffset":0})
+        );
+    }
+
+    #[test]
+    fn cover_with_admitted_bytes_still_requires_cloud() {
+        let (_dir, state) = fixture();
+        let id = [85; 16];
+        active(&state, id);
+        admit(&state, id, S, 0, b"abc");
+        let request = json!({"sessionRef":crate::hex16(&id)});
+        for stream in [S, T] {
+            assert_eq!(
+                execute(&state, stream, COVER, &request).unwrap_err()["error"],
+                "lease_unavailable",
+                "history in any stream still needs the writer's cloud target"
+            );
+        }
+        assert_eq!(
+            execute(&state, S, OFFSETS, &request).unwrap(),
+            json!({"durableOffset":3,"cloudOffset":0})
+        );
     }
 
     #[test]

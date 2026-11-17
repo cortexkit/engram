@@ -2753,8 +2753,8 @@ pub struct EngramStore {
 }
 
 mod session_changes;
+mod session_local_state;
 pub use session_changes::SessionChangeSubscription;
-
 /// A persisted dedup map read back from its chunk rows: the object id it was
 /// sealed under, the chunk bodies in sequence order, and the plaintext digest
 /// the writer recorded.

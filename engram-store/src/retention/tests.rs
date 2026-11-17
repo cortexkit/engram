@@ -4,6 +4,64 @@ use cortexkit_store_types::{Isolation, StorageBackend};
 const SESSION: [u8; 16] = [0x71; 16];
 const STREAM: &str = "reserved:mc";
 
+#[test]
+fn session_has_local_state_detects_each_table_independently() {
+    let f = Fixture::new();
+    let s = &f.store;
+    assert!(!s.session_has_local_state(SESSION).unwrap());
+    for (table, columns, values) in [
+        ("lease_state", "state,updated_at", "'inactive',0"),
+        ("session_wal_records", "seq,bytes", "1,X'00'"),
+        (
+            "session_record_index",
+            "seq,stream,start_offset,end_offset,sha_chaining,sha_tail",
+            "1,'S',0,1,zeroblob(32),X'00'",
+        ),
+        ("session_stream_offsets", "stream,end_offset", "'S',1"),
+        (
+            "session_roots",
+            "last_verified_token_hash,token_seq",
+            "zeroblob(32),1",
+        ),
+        (
+            "session_protected_unions",
+            "token_object_id,token_seq,roots",
+            "zeroblob(16),1,X''",
+        ),
+        ("session_confirmed_state", "data", "X'00'"),
+        ("session_watermarks", "durable_watermark,updated_at", "1,0"),
+        ("writer_upload_watermarks", "uploaded_through", "1"),
+        ("writer_fold_state", "barrier_count", "0"),
+        (
+            "writer_fold_watermarks",
+            "covered_through,retention_floor,completed_token_seq,completed_header_hash",
+            "1,1,1,zeroblob(32)",
+        ),
+    ] {
+        s.inner
+            .with_conn(|conn| {
+                conn.execute(
+                    &format!("INSERT INTO {table}(session_ref,{columns}) VALUES(?1,{values})"),
+                    [SESSION],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(s.session_has_local_state(SESSION).unwrap(), "{table}");
+        assert!(!s.session_has_local_state([0x72; 16]).unwrap(), "{table}");
+        s.inner
+            .with_conn(|conn| {
+                conn.execute(
+                    &format!("DELETE FROM {table} WHERE session_ref=?1"),
+                    [SESSION],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!s.session_has_local_state(SESSION).unwrap(), "{table}");
+    }
+}
+
 struct Fixture {
     dir: std::path::PathBuf,
     store: EngramStore,
