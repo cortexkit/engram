@@ -441,9 +441,14 @@ fn handle_opened_after_probe_rolls_back_before_target_in_use() {
             &|_| Ok(()),
         )
         .unwrap_err();
-    assert!(matches!(error, RestoreError::TargetInUse { path, .. } if path == live));
+    assert!(
+        matches!(&error, RestoreError::TargetInUse { path, source }
+            if path == &live && source.raw_os_error() == Some(32)),
+        "{error:?}"
+    );
     assert_eq!(journal.0["m"], RestoreState::RolledBack);
     assert_eq!(fs::read(&held).unwrap(), b"original");
+    assert!(!live.join("new").exists());
     assert!(!run.undo_root("m").unwrap().exists());
     assert!(run.temp_root("m").unwrap().exists());
     drop(handle);

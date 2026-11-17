@@ -1,6 +1,84 @@
 use super::{tests::*, *};
 
 #[test]
+fn failed_initial_rename_rolls_back_only_with_matching_live_preimage() {
+    for changed_preimage in [false, true] {
+        let work = tempdir("initial-rename-fault");
+        let live = work.join("live");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("original"), b"original").unwrap();
+        let (item, object) = item_for("new", b"replacement", [36; 16]);
+        let source = MemSource(std::collections::HashMap::from([object]));
+        let run = RestoreRun {
+            work_dir: work.clone(),
+            targets: BTreeMap::from([("m".into(), live.clone())]),
+            scratch_dirs: BTreeMap::new(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal::default();
+        run.prepare(&[entry("m", vec![item])], &mut journal)
+            .unwrap();
+        let plan = run.plan_entry("m").unwrap();
+        let undo = run.undo_root("m").unwrap();
+        let hook_live = live.clone();
+        let hook_undo = undo.clone();
+        let attempted = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = attempted.clone();
+        crate::restore_fs::set_fault(Some(Box::new(move |operation, path, destination| {
+            if operation == "rename"
+                && path == hook_live
+                && destination == Some(hook_undo.as_path())
+            {
+                observed.set(true);
+                if changed_preimage {
+                    fs::write(path.join("original"), b"owner write")?;
+                }
+                return Err(std::io::Error::other("initial rename refused"));
+            }
+            Ok(())
+        })));
+        let result = run.install_entry("m", &plan, &mut journal, &|_| Ok(()));
+        crate::restore_fs::set_fault(None);
+        let error = result.unwrap_err();
+        assert!(attempted.get());
+        assert_eq!(
+            fs::read(live.join("original")).unwrap(),
+            if changed_preimage {
+                b"owner write".as_slice()
+            } else {
+                b"original".as_slice()
+            }
+        );
+        assert!(!live.join("new").exists());
+        assert!(!undo.exists());
+        assert!(run.temp_root("m").unwrap().exists());
+        if changed_preimage {
+            assert!(
+                matches!(error, RestoreError::UndoUnavailable { entry_id, path }
+                if entry_id == "m" && path == undo)
+            );
+            assert_eq!(journal.0["m"], RestoreState::Installing);
+            assert!(matches!(
+                run.recover(&plan, &mut journal),
+                Err(RestoreError::UndoUnavailable { .. })
+            ));
+            assert_eq!(fs::read(live.join("original")).unwrap(), b"owner write");
+        } else {
+            assert!(matches!(error, RestoreError::Io(source)
+                if source.to_string() == "initial rename refused"));
+            assert_eq!(journal.0["m"], RestoreState::RolledBack);
+            run.install_entry("m", &plan, &mut journal, &|_| Ok(()))
+                .unwrap();
+            assert_eq!(fs::read(live.join("new")).unwrap(), b"replacement");
+            assert_eq!(journal.0["m"], RestoreState::Committed);
+        }
+        fs::remove_dir_all(work).unwrap();
+    }
+}
+
+#[test]
 fn rollback_failures_preserve_original_and_recovery_converges() {
     for fail_removal in [false, true] {
         let work = tempdir(if fail_removal {
