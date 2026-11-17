@@ -1,0 +1,912 @@
+pub(crate) mod recovery;
+pub(crate) mod retention;
+
+pub(crate) use recovery::*;
+
+use crate::*;
+
+/// Removes an owned scratch directory on scope exit until its caller reaches
+/// the durable handoff where later recovery must preserve it. Process
+/// termination bypasses `Drop`, so each use that can contain plaintext also
+/// needs a startup reclaim based on its durable state.
+pub(crate) struct ProvisionalDirectory {
+    pub(crate) path: PathBuf,
+    pub(crate) armed: bool,
+}
+
+impl ProvisionalDirectory {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProvisionalDirectory {
+    fn drop(&mut self) {
+        if self.armed {
+            // A drop cannot report. A directory this fails to remove is the
+            // same leftover a process kill leaves, which the startup reclaim
+            // for each use already removes.
+            if let Err(error) = std::fs::remove_dir_all(&self.path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "engram: scratch {} not removed ({error}); startup reclaim retries it",
+                        self.path.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn commit_generation_after_staging_barrier(
+    staging: &engram_core::staging::Staging<'_>,
+    journal: &engram_core::staging::Journal,
+    mint_object_id: &mut dyn FnMut() -> [u8; 16],
+    additional_object_ids: &[[u8; 16]],
+    record_generation: impl FnOnce() -> Result<u64, engram_store::EngramStoreError>,
+) -> Result<(u64, u64), (String, String)> {
+    let journal_bytes = staging
+        .write_journal(journal, mint_object_id, additional_object_ids)
+        .map_err(|error| {
+            (
+                "capture_failed".to_string(),
+                format!("staging barrier: {error:?}"),
+            )
+        })?;
+    let sequence =
+        record_generation().map_err(|error| ("store_failed".to_string(), format!("{error}")))?;
+    Ok((sequence, journal_bytes))
+}
+
+/// Log the account's cloud quota (usedBytes / quotaBytes) to stderr.
+/// Diagnostic for publishes refused at the account's storage safety ceiling
+/// (`storage_ceiling_exceeded`): surfaces the real
+/// numbers in the supervisor log instead of guessing whether the account
+/// is genuinely full or the reserve is inflated by duplicate objects from
+/// an empty-map capture.
+///
+/// Mints a worker token before reading. `/state` is bearer-gated, and under
+/// the collapsed device-auth profile the account JWT on disk is expired by
+/// design, so a target built without a token falls back to that dead JWT and
+/// the read fails 401 on every scheduler tick. Publishing is unaffected,
+/// because it mints first, so a 401 here once read as a credential outage
+/// while publishing was actually blocked by something else. A diagnostic that
+/// cannot read is worse than none: it reports a failure of itself in the
+/// vocabulary of the thing it was watching.
+pub(crate) fn log_cloud_quota(state: &EngramState) {
+    let Some(ks) = state.enrollment() else {
+        eprintln!("engram: quota diagnostic skipped (not enrolled)");
+        return;
+    };
+    let Some(target) = cloud_worker_target(&json!({}), &ks, state.keystore.as_ref()) else {
+        eprintln!("engram: quota diagnostic skipped (no cloud target or no worker token)");
+        return;
+    };
+    match target.get_state(&ks.account_id) {
+        Ok(st) => match (
+            st.get("used_bytes").and_then(serde_json::Value::as_u64),
+            st.get("quota_bytes").and_then(serde_json::Value::as_u64),
+        ) {
+            (Some(used), Some(quota)) => {
+                eprintln!("engram: cloud quota used_bytes={used} quota_bytes={quota}")
+            }
+            _ => eprintln!("engram: /state omitted or malformed used_bytes/quota_bytes"),
+        },
+        Err(e) => eprintln!("engram: quota diagnostic failed: {e:?}"),
+    }
+}
+
+/// Publish at most one healthy staged generation, preferring the freshest
+/// snapshot while continuing past plans that delete themselves as unpublishable.
+/// Keeping the walk here makes the queue progress rule directly testable without
+/// waiting for the five-minute ticker.
+pub(crate) async fn drain_staged_backlog(
+    state: Arc<EngramState>,
+    publish_params: serde_json::Value,
+) -> bool {
+    // The listing is a SQLite read, so it runs on the blocking pool like
+    // every other store access from this loop. A failed read is logged and
+    // drains nothing this tick; it is not an empty backlog.
+    let list_state = Arc::clone(&state);
+    let unpublished = match tokio::task::spawn_blocking(move || {
+        list_state
+            .store
+            .as_ref()
+            .map(engram_store::EngramStore::list_unpublished_generations)
+    })
+    .await
+    {
+        Ok(None) => Vec::new(),
+        Ok(Some(Ok(rows))) => rows,
+        Ok(Some(Err(error))) => {
+            eprintln!(
+                "engram scheduler: backlog drain skipped, staged generations unreadable: {error}"
+            );
+            return false;
+        }
+        Err(join) => {
+            eprintln!("engram scheduler: backlog drain skipped, listing panicked: {join}");
+            return false;
+        }
+    };
+    // The store API stays oldest-first for its sweep and inspection callers.
+    // Reverse only this recovery walk so a successful publish preserves the
+    // freshest sibling, while typed self-healing failures still expose older
+    // viable work instead of pinning the backpressure gate.
+    for row in unpublished.into_iter().rev() {
+        let drain_state = Arc::clone(&state);
+        let seq = row.device_seq;
+        let mut params = publish_params.clone();
+        params["generation"] = json!(seq);
+        let outcome = tokio::task::spawn_blocking(move || {
+            drain_state.backup_publish_for_caller(&params, engram_store::CaptureCaller::Scheduler)
+        })
+        .await;
+        match outcome {
+            Ok(Ok(response)) => {
+                eprintln!(
+                    "engram scheduler: drained backlog generation {} (published)",
+                    response["generation"]
+                );
+                return true;
+            }
+            Ok(Err((code, message))) => {
+                eprintln!("engram scheduler: backlog drain gen {seq} failed [{code}]: {message}");
+                // CloudTarget uses reqwest's blocking client. Keep its quota
+                // diagnostic on the blocking pool too; dropping that client's
+                // private runtime on this async task panics and kills the drain.
+                let quota_state = Arc::clone(&state);
+                if let Err(join) =
+                    tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await
+                {
+                    eprintln!("engram scheduler: quota diagnostic panicked: {join}");
+                }
+                if code != "stale_dedup_plan" {
+                    break;
+                }
+            }
+            Err(join) => {
+                eprintln!("engram scheduler: backlog drain panicked: {join}");
+                break;
+            }
+        }
+    }
+    false
+}
+
+impl EngramState {
+    pub(crate) fn export_generation(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let _guard = RunGuard::acquire(self, RunKind::Restore)?;
+        let generation_seq = params["generationSeq"].as_u64().ok_or((
+            "invalid_request".into(),
+            "generationSeq must be an unsigned integer".into(),
+        ))?;
+        let dir = params["dir"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or((
+                "invalid_request".into(),
+                "dir must be a non-empty path".into(),
+            ))?;
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let keystore_file = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let keystore = self
+            .enrollment_checked()?
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        refuse_other_device_generation(
+            params,
+            &keystore.device_pseudonym,
+            EXPORT_GENERATION_OP,
+            Some(generation_seq),
+        )?;
+        let target = cloud_target_for_publish(params)?.ok_or((
+            "export_cloud_not_configured".into(),
+            "configure workerUrl/accountJwt or jwtPath before export".into(),
+        ))?;
+        // No cloud-plane version preflight here: export only READS objects, and
+        // the cutover runbook runs it against the pre-v2 worker on purpose (RB-1
+        // precedes the worker deploy). The preflight guards mutating calls.
+        ensure_worker_token_resyncing(&target, &keystore, Some(keystore_file))
+            .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
+        let result = export::export_generation(
+            store,
+            keystore_file,
+            &keystore,
+            &target,
+            generation_seq,
+            std::path::Path::new(dir),
+        )
+        .map_err(|error| ("export_failed".into(), error.to_string()))?;
+        if !result.missing.is_empty() {
+            return Err((
+                "export_incomplete".into(),
+                format!(
+                    "export retained at {dir} for inspection, but {} objects are missing or invalid: {}",
+                    result.missing.len(),
+                    result.missing.join(", ")
+                ),
+            ));
+        }
+        serde_json::to_value(result).map_err(|error| ("export_failed".into(), error.to_string()))
+    }
+
+    /// Resume a staged publication, or recapture once when its source head has
+    /// been superseded and its immutable reuse inventory is no longer safe.
+    pub(crate) fn backup_publish(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        self.backup_publish_for_caller(params, engram_store::CaptureCaller::Management)
+    }
+
+    pub(crate) fn backup_publish_for_caller(
+        &self,
+        params: &serde_json::Value,
+        caller: engram_store::CaptureCaller,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let _guard = RunGuard::acquire(self, RunKind::Publish)?;
+        let mut result = self.backup_publish_inner(params);
+        if matches!(&result, Err((code, _)) if code == "stale_publication_base") {
+            let mut retry = params.clone();
+            retry["stalePublicationBaseRetry"] = json!(true);
+            let mut cost = None;
+            result = self.backup_run_inner(&retry, &mut cost);
+            if let Some(store) = &self.store {
+                let (code, detail) = match &result {
+                    Ok(_) => (None, None),
+                    Err((code, detail)) => (Some(code.as_str()), Some(detail.as_str())),
+                };
+                store
+                    .record_capture_attempt_with_cost(
+                        code,
+                        detail,
+                        cost.map(|cost| engram_store::CaptureAttemptCost {
+                            bytes_read: cost.source_bytes_read,
+                            bytes_written: cost.local_bytes_written,
+                        }),
+                        Some(capture_environment_token(self, &retry)),
+                        caller,
+                    )
+                    .map_err(store_error)?;
+            }
+        }
+        self.refresh_health_cache();
+        result
+    }
+
+    pub(crate) fn backup_publish_inner(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        if self.enrollment_checked()?.is_none() {
+            return Err(("not_enrolled".into(), "run engram.enroll first".into()));
+        }
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let requested = match params.get("generation") {
+            Some(value) if !value.is_null() => Some(value.as_u64().ok_or((
+                "invalid_request".into(),
+                "generation must be an unsigned integer".into(),
+            ))?),
+            _ => None,
+        };
+        let generation = store
+            .unpublished_generation(requested)
+            .map_err(store_error)?
+            .ok_or((
+                "nothing_to_publish".into(),
+                "no staged unpublished generation is available".into(),
+            ))?;
+        let cloud = self
+            .publish_generation(params, &generation)
+            .map_err(publish_phase_error)?
+            .ok_or((
+                "publish_cloud_not_configured".into(),
+                "configure workerUrl/accountJwt or jwtPath before backup.publish".into(),
+            ))?;
+        Ok(json!({
+            "generation": generation.device_seq,
+            "commitHash": hex32(&generation.commit_hash),
+            "published": true,
+            "cloud": cloud,
+            "detail": "published the existing staged generation without recapturing",
+        }))
+    }
+
+    /// Run the single cloud publication pipeline shared by backup.run and
+    /// backup.publish. The target (and therefore jwtPath) is constructed once,
+    /// after all local staging validation has completed.
+    pub(crate) fn publish_generation(
+        &self,
+        params: &serde_json::Value,
+        generation: &engram_store::GenerationRow,
+    ) -> Result<Option<serde_json::Value>, (String, String)> {
+        let mut quota = None;
+        let result = self.publish_generation_inner(params, generation, &mut quota);
+        self.record_publish_outcome(generation.device_seq, &result, quota);
+        result
+    }
+
+    pub(crate) fn publish_generation_inner(
+        &self,
+        params: &serde_json::Value,
+        generation: &engram_store::GenerationRow,
+        failure_quota: &mut Option<(u64, u64)>,
+    ) -> Result<Option<serde_json::Value>, (String, String)> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        // A recorded wipe that has not finished may still clear this device's
+        // local backup state when it resumes, which would orphan a generation
+        // published now. The capture stays staged and publishes after the
+        // wipe completes.
+        if store.backup_wipe_unfinished().map_err(store_error)? {
+            return Err((
+                BACKUP_WIPE_PENDING_CODE.into(),
+                "a backup wipe is recorded but not finished; this generation stays staged and publishes after engram.backup_wipe completes".into(),
+            ));
+        }
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let mut ks = self
+            .enrollment_checked()?
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).ok_or((
+            "keystore_corrupt".into(),
+            format!("generation {} BMK is unavailable", generation.device_seq),
+        ))?;
+        let staging_dir = kf
+            .data_dir()
+            .join("staging")
+            .join(hex16(&generation.pub_id));
+        if !staging_dir.is_dir() {
+            return Err((
+                "staging_missing".into(),
+                format!(
+                    "staging for generation {} is missing or was swept; re-run backup.run to capture it again",
+                    generation.device_seq
+                ),
+            ));
+        }
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            // Only `resume` runs on this staging, which reads the journal and
+            // never chunks, so the chunker key is not consulted.
+            chunker_bmk_epoch0: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: generation.key_epoch,
+            dir: staging_dir.clone(),
+        };
+        let journal = staging.resume().map_err(|error| {
+            (
+                "staging_missing".into(),
+                format!(
+                    "staging for generation {} cannot be resumed ({error:?}); re-run backup.run to capture it again",
+                    generation.device_seq
+                ),
+            )
+        })?;
+
+        // Journals written before resume-publish persisted no cloud plan.
+        // Uploading every local chunk is the safe compatibility fallback;
+        // current journals reuse their immutable split and expected CAS head.
+        let (declaration, reused_object_ids, expected_head) = match &journal.publication {
+            Some(plan) => (
+                plan.declaration.clone(),
+                plan.pin_ids.clone(),
+                plan.expected_head.as_ref().map(|head| cloud::WireRefOwned {
+                    object_id: head.object_id,
+                }),
+            ),
+            None => {
+                return Err((
+                    "staging_incompatible".into(),
+                    "staged generation predates the v2 durable publication declaration; re-run backup.run".into(),
+                ));
+            }
+        };
+        // Debug builds only: grow the binary declaration with entries sharing
+        // the real closure, so a test can push the declaration across the
+        // cloud's per-page byte limit and force a multi-page commit. Shared
+        // members add declaration bytes but no new uploads, so the cloud
+        // reserves and receives nothing extra. Skipped-entry reasons are not
+        // sent in the binary declaration pages, so inflating them would leave
+        // the page count unchanged.
+        let declaration = match params["testInflateDeclarationBytes"].as_u64() {
+            Some(padding) if cfg!(debug_assertions) => {
+                let mut declaration = declaration;
+                let objects: Vec<_> = declaration.closure.iter().map(|c| c.object_id).collect();
+                let entry_bytes = 21 + 16 * objects.len() as u64;
+                let mut remaining = padding;
+                let mut index = 0u32;
+                while remaining > 0 {
+                    if declaration.entries.len() == engram_core::client_ops::PUBLICATION_ENTRY_CAP {
+                        return Err((
+                            "capture_failed".into(),
+                            "test declaration padding exceeds the entry cap".into(),
+                        ));
+                    }
+                    let mut entry_pseudonym = [0xFD; 16];
+                    entry_pseudonym[12..].copy_from_slice(&(u32::MAX - index).to_be_bytes());
+                    declaration
+                        .entries
+                        .push(engram_core::client_ops::PublicationEntry {
+                            entry_pseudonym,
+                            disposition: engram_core::client_ops::PublicationDisposition::Captured,
+                            object_count: objects.len() as u64,
+                        });
+                    declaration.support.extend(objects.iter().map(|object_id| {
+                        engram_core::client_ops::PublicationSupport {
+                            entry_pseudonym,
+                            object_id: *object_id,
+                        }
+                    }));
+                    remaining = remaining.saturating_sub(entry_bytes);
+                    index += 1;
+                }
+                declaration
+            }
+            _ => declaration,
+        };
+
+        // This is the credential cutover point. Everything above is local;
+        // the attestation below is the first possible HTTP request.
+        let Some(target) = cloud_target_for_publish(params)? else {
+            return Ok(None);
+        };
+        if ks.cloud_purged {
+            return Err((
+                "cloud_purged".into(),
+                "cloud backups were purged; captureOnly remains available for local staging".into(),
+            ));
+        }
+        let newest = store.newest_publication_head().map_err(store_error)?;
+        if Self::generation_is_stale(Some(&journal), newest.as_ref()) {
+            // The retention floor protects the newest head's complete support
+            // closure, so one recapture from that head replaces every obsolete
+            // reuse source without discovering condemned ids one at a time.
+            store
+                .delete_generation(generation.device_seq, "stale_publication_base")
+                .map_err(store_error)?;
+            finish_staged_plan_retirement(
+                kf,
+                generation.device_seq,
+                generation.pub_id,
+                "publication base is no longer the newest head",
+            );
+            return Err(("stale_publication_base".into(), "staged publication was based on an older head; recapture from the newest published generation".into()));
+        }
+        ensure_cloud_plane_version(&target)?;
+        // `/sync` proves the current control head with the enrolled device key
+        // and no bearer. A brand-new account has no server roster yet, so only
+        // that bootstrap case uses the account JWT to land wrapper + genesis.
+        let first_sync = sync_chain(&target, &ks, kf);
+        if let Err(sync_error) = first_sync {
+            if ks.genesis_wire.is_empty() {
+                return Err(sync_error);
+            }
+            if !ks.wrapper_wire.is_empty() {
+                target
+                    .put_wrapper(&ks.wrapper_locator, &ks.wrapper_wire)
+                    .map_err(|error| {
+                        if error.is_purge_followup_pending() {
+                            return cloud_route_error(error);
+                        }
+                        let code = if matches!(error, cloud::CloudError::UploadTransport { .. }) {
+                            engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE
+                        } else {
+                            "cloud_wrapper_failed"
+                        };
+                        (code.into(), format!("{error:?}"))
+                    })?;
+            }
+            let quota_bytes = ks.cloud_quota_bytes.ok_or((
+                "quota_bytes_required".into(),
+                "cloud genesis requires the quotaBytes recorded at enrollment".into(),
+            ))?;
+            cloud::publish_genesis_blocking(
+                &target,
+                ks.account_id,
+                ks.device_seed,
+                ks.genesis_wire.clone(),
+                quota_bytes,
+            )
+            .map_err(|error| {
+                if error.is_purge_followup_pending() {
+                    cloud_route_error(error)
+                } else {
+                    ("cloud_genesis_failed".into(), format!("{error:?}"))
+                }
+            })?;
+            sync_chain(&target, &ks, kf)?;
+        }
+        ks = self.enrollment_checked()?.ok_or((
+            "keystore_corrupt".into(),
+            "keystore vanished during v3 cloud sync".into(),
+        ))?;
+
+        if newest.is_some()
+            || store
+                .publication_attempt(generation.device_seq)
+                .map_err(store_error)?
+                .is_some()
+        {
+            let observed = target
+                .read_publish_head(&ks.account_id, &ks.device_pseudonym)
+                .map_err(|error| ("cloud_head_read_failed".into(), format!("{error:?}")))?;
+            let local = newest
+                .as_ref()
+                .map(|head| (head.object_id, head.commit_hash));
+            let landed = observed
+                == (
+                    Some(generation.manifest_object_id),
+                    Some(generation.commit_hash),
+                );
+            if !landed && observed != (local.map(|head| head.0), local.map(|head| head.1)) {
+                let pending = store.list_unpublished_generations().map_err(store_error)?;
+                if let Some(known) = pending
+                    .iter()
+                    .find(|row| observed == (Some(row.manifest_object_id), Some(row.commit_hash)))
+                {
+                    self.publish_generation(params, known)?;
+                    // Publishing the known landed head sweeps the older
+                    // generation that this call was originally asked to publish.
+                    return Err((
+                        "stale_publication_base".into(),
+                        "a newer landed publication was reconciled; recapture from its head".into(),
+                    ));
+                }
+                // Another device's backup wipe removed this device's head and
+                // every object this staged plan reuses. Clearing local state
+                // deletes this staged generation too; the re-capture that
+                // stale_publication_base asks for publishes fresh.
+                if observed == (None, None)
+                    && newest.is_some()
+                    && backup_wipe::adopt_wipe_by_another_device(self, &target, &ks)?
+                {
+                    return Err((
+                        "stale_publication_base".into(),
+                        "another device wiped this account's cloud backups and this device cleared its local backup state to match; recapture to publish fresh".into(),
+                    ));
+                }
+                return Err((
+                    "cloud_equivocation_detected".into(),
+                    "calling device head is not a known local publication".into(),
+                ));
+            }
+        }
+
+        let journal_cursor = store.journal_cursor().map_err(store_error)?;
+        let mut attempt = match store
+            .publication_attempt(generation.device_seq)
+            .map_err(store_error)?
+        {
+            Some(attempt) => attempt,
+            None => {
+                let attempt = engram_store::PublicationAttemptRow {
+                    generation_seq: generation.device_seq,
+                    pub_id: generation.pub_id,
+                    attempt: 0,
+                };
+                store
+                    .put_publication_attempt(&attempt)
+                    .map_err(store_error)?;
+                attempt
+            }
+        };
+        let mut reservation_refreshes = 0u32;
+        // Keep local staged rows until reading the cloud head confirms whether
+        // this exact publication succeeded or was superseded. Retire stale
+        // plans only after that confirmation.
+        let result = loop {
+            let expire_initial_reservation = cfg!(debug_assertions)
+                && params["testExpireFirstReservation"].as_bool() == Some(true)
+                && attempt.attempt == 0;
+            let lapse_stored_reservation = cfg!(debug_assertions)
+                && params["testLapseStoredReservation"].as_bool() == Some(true)
+                && attempt.attempt == 0;
+            // Read BEFORE this attempt touches the publication id: a
+            // reservation row already in the store was written by an earlier
+            // attempt, before that attempt told the worker the id exists, so
+            // finding one means the worker may already hold claims under it.
+            // The lapse arm simulates a restart onto a stored reservation and
+            // therefore stands for the same history.
+            let reservation_predates_attempt = lapse_stored_reservation
+                || store
+                    .publication_reservation(attempt.pub_id)
+                    .map_err(store_error)?
+                    .is_some();
+            // Test reuse without a reserved source through the real Worker,
+            // without corrupting its generation sets or encrypted manifest.
+            if cfg!(debug_assertions)
+                && params["testPublishWithoutSources"].as_bool() == Some(true)
+                && (stale_dedup_retry_available(params)
+                    || params["testRepeatPublishWithoutSources"].as_bool() == Some(true))
+            {
+                store
+                    .put_publication_sources(attempt.pub_id, b"[]")
+                    .map_err(store_error)?;
+            }
+            let result = cloud::publish_blocking(
+                &target,
+                cloud::PublishArgs {
+                    account_id: ks.account_id,
+                    journal_cursor,
+                    commit_hash: generation.commit_hash,
+                    control_head: ks.control_head,
+                    device_pseudonym: ks.device_pseudonym,
+                    pub_id: attempt.pub_id,
+                    rank: generation.device_seq,
+                    declaration: declaration.clone(),
+                    reused_object_ids: reused_object_ids.clone(),
+                    store,
+                    staging_dir: staging_dir.clone(),
+                    expected_head: expected_head.clone(),
+                    new_head: cloud::WireRefOwned {
+                        object_id: generation.manifest_object_id,
+                    },
+                    test_expire_after_reserve: expire_initial_reservation,
+                    test_lapse_stored_reservation: lapse_stored_reservation,
+                    test_stop_after_first_upload: cfg!(debug_assertions)
+                        && params["testStopAfterFirstUpload"].as_bool() == Some(true),
+                    // The health lane learns the publish's durable progress
+                    // from the loop itself; the probe never reads the store.
+                    progress: Some(&|event| self.record_publish_progress(event)),
+                },
+            );
+            let recovery = result
+                .as_ref()
+                .err()
+                .map(|error| classify_publish_recovery(error, reservation_refreshes));
+            if recovery == Some(PublishRecoveryAction::RefreshReservation) {
+                let lapse_recovery = lapsed_reservation_recovery(
+                    store,
+                    attempt.pub_id,
+                    reservation_predates_attempt,
+                )
+                .map_err(|detail| {
+                    (
+                        "stale_dedup_repair_failed".to_string(),
+                        format!("reservation_expired: {detail}"),
+                    )
+                })?;
+                if let LapsedReservationRecovery::RecaptureGeneration {
+                    code,
+                    condemned_object_ids,
+                } = lapse_recovery
+                {
+                    eprintln!(
+                        "engram: lapsed reservation on pub_id {} ({code}); a fresh publication id cannot re-claim objects the previous one may still hold, so re-capturing directly ({} condemned object ids are known locally)",
+                        hex16(&attempt.pub_id),
+                        condemned_object_ids.len()
+                    );
+                    let detail = recover_stale_publish_plan(
+                        store,
+                        kf,
+                        &ks,
+                        generation,
+                        code,
+                        &condemned_object_ids,
+                    )?;
+                    return Err(("stale_dedup_plan".into(), detail));
+                }
+                let mut next_pub_id = [0u8; 16];
+                getrandom::getrandom(&mut next_pub_id).map_err(|error| {
+                    ("publication_attempt_failed".to_string(), error.to_string())
+                })?;
+                attempt = store
+                    .rotate_publication_attempt(generation.device_seq, attempt.pub_id, next_pub_id)
+                    .map_err(store_error)?;
+                reservation_refreshes = reservation_refreshes.saturating_add(1);
+                continue;
+            }
+            break result;
+        };
+
+        if result.is_err() {
+            match target.get_state(&ks.account_id) {
+                Ok(st) => match (
+                    st.get("used_bytes").and_then(serde_json::Value::as_u64),
+                    st.get("quota_bytes").and_then(serde_json::Value::as_u64),
+                ) {
+                    (Some(used), Some(quota)) => {
+                        *failure_quota = Some((used, quota));
+                        eprintln!(
+                            "engram: publish-failure cloud quota used_bytes={used} quota_bytes={quota}"
+                        );
+                    }
+                    _ => eprintln!(
+                        "engram: publish-failure /state omitted or malformed used_bytes/quota_bytes"
+                    ),
+                },
+                Err(e) => eprintln!("engram: publish-failure quota read failed: {e:?}"),
+            }
+        }
+        let (mut response, advanced_cursor) = match result {
+            Ok(result) => result,
+            Err(cloud::CloudError::StagingMissing(detail)) => {
+                return Err(("staging_missing".into(), detail));
+            }
+            Err(cloud::CloudError::Equivocation(detail)) => {
+                return Err((
+                    "cloud_equivocation_detected".into(),
+                    format!("device head anomaly (possible rollback/equivocation): {detail}"),
+                ));
+            }
+            Err(error) => match classify_publish_recovery(&error, reservation_refreshes) {
+                PublishRecoveryAction::ReplanObjectIds { code, object_ids } => {
+                    let detail =
+                        recover_stale_publish_plan(store, kf, &ks, generation, &code, &object_ids)?;
+                    return Err(("stale_dedup_plan".into(), detail));
+                }
+                PublishRecoveryAction::Terminal { code, detail } => {
+                    return Err((code, detail));
+                }
+                PublishRecoveryAction::TransientUpload { detail } => {
+                    // Keep the reservation and batch markers intact. The next
+                    // scheduler tick drains the same staged generation, even
+                    // when the separate gate for new captures is closed.
+                    return Err((engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE.into(), detail));
+                }
+                PublishRecoveryAction::RefreshReservation => {
+                    return Err((
+                        "reservation_refresh_failed".into(),
+                        "reservation refresh escaped the bounded retry loop".into(),
+                    ));
+                }
+            },
+        };
+        response
+            .as_object_mut()
+            .ok_or((
+                "cloud_publish_failed".into(),
+                "v3 publish reply is not an object".into(),
+            ))?
+            .insert("reservationRetries".into(), json!(reservation_refreshes));
+        let uploaded_bytes = response
+            .get("uploadedBytes")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or((
+                "cloud_publish_failed".into(),
+                "v3 publish reply omitted uploadedBytes".into(),
+            ))?;
+        let uploaded_objects = response
+            .get("uploadedObjects")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or((
+                "cloud_publish_failed".into(),
+                "v3 publish reply omitted uploadedObjects".into(),
+            ))?;
+        store
+            .complete_publication_with_page_db_deaths(
+                generation.device_seq,
+                uploaded_bytes,
+                uploaded_objects,
+                advanced_cursor.0,
+                advanced_cursor.1,
+                Some(&page_db_head_deaths(&journal)),
+            )
+            .map_err(store_error)?;
+        // A successful publish proves the dedup plan was sound, so clear the
+        // consecutive-self-heal count; any degraded state lifts and the next
+        // stale plan starts its bound from zero.
+        self.consecutive_stale_dedup_self_heals
+            .store(0, std::sync::atomic::Ordering::Release);
+
+        // The head has LANDED (the publish's readback confirmed it), so its page
+        // maps may now be cached. Done before the predecessors' staging below is
+        // swept, while the older links of each chain are still on disk.
+        refresh_page_map_cache_after_landing(kf, &ks, generation, &target);
+
+        // A published predecessor no longer needs its local cache. The newest
+        // published generation remains warm for restore.
+        // The publish has landed, so a cleanup failure here costs disk, not
+        // correctness: it is logged, and the next publish retries the sweep.
+        match store.published_pub_ids_before(generation.device_seq) {
+            Ok(old) => {
+                for pub_id in old {
+                    let dir = kf.data_dir().join("staging").join(hex16(&pub_id));
+                    if let Err(error) = std::fs::remove_dir_all(&dir) {
+                        if error.kind() != std::io::ErrorKind::NotFound {
+                            eprintln!(
+                                "engram: published staging {} not removed: {error}",
+                                dir.display()
+                            );
+                        }
+                    }
+                }
+            }
+            Err(error) => eprintln!(
+                "engram: published predecessors not listed, their staging is kept: {error}"
+            ),
+        }
+
+        // Post-publish hygiene (Bug 1): every OTHER unpublished generation is
+        // re-evaluated against the new head. Captures and publishes are
+        // RunGuard-serialized, so anything staged before this publish that
+        // does not chain onto the new head is dead — its expected_head no
+        // longer matches (head CAS would refuse) and its pins may reference
+        // objects that never reached the cloud. Sweep those rows + dirs now.
+        self.sweep_stale_generations(store, kf);
+
+        // Post-publish dedup truth (Bug 2a): rebuild the dedup map from
+        // EXACTLY the just-published generation's manifest entries. Manifests
+        // are full snapshots, so the newest published generation's entries are
+        // the complete cloud-live reusable set. This REPLACES (not merges) the
+        // previous map, which was warmed at capture time from every staged
+        // generation — including ones that never publish.
+        // The publish has landed, so a failed rebuild does not fail it: the
+        // next capture rebuilds from the published head itself. The reason is
+        // logged so a rebuild that keeps failing is visible before then.
+        if let DedupRebuildOutcome::Unreadable(failure) =
+            self.rebuild_dedup_map_from_published(store, kf, &ks, generation, Some(&target), true)
+        {
+            eprintln!(
+                "engram: dedup map not rebuilt after publishing generation {}: {}",
+                generation.device_seq,
+                failure.describe()
+            );
+        }
+
+        Ok(Some(response))
+    }
+
+    /// The staleness predicate (Bug 1). A staged UNPUBLISHED generation is
+    /// STALE iff its sealed journal's planned `expected_head` does not match
+    /// the CURRENT locally reconciled cloud head:
+    /// - `plan.expected_head = None` matches "no reconciled head exists";
+    /// - `plan.expected_head = Some(ref)` matches the newest published row or
+    ///   observed-landed tombstone's object id;
+    /// - a legacy journal with NO plan (`publication: None`) is not classified
+    ///   by this predicate; publication refuses it as `staging_incompatible`;
+    /// - a journal that is definitively absent, incomplete, or corrupt counts
+    ///   as STALE — it can never publish anyway (publish would fail with
+    ///   `staging_missing`) — but ONLY when at least one published generation
+    ///   exists; the sweep does not call this predicate when an I/O failure
+    ///   leaves the published-head or journal state unknown.
+    ///
+    /// Returns true when the generation should be swept.
+    pub(crate) fn generation_is_stale(
+        journal: Option<&engram_core::staging::Journal>,
+        newest_published: Option<&engram_store::PublicationHead>,
+    ) -> bool {
+        match journal {
+            None => {
+                // Definitively unusable journal: stale only if something has published
+                // (fail-safe: never destroy on a never-published account).
+                newest_published.is_some()
+            }
+            Some(journal) => match &journal.publication {
+                None => false, // legacy journal: never stale by this predicate
+                Some(plan) => match (&plan.expected_head, newest_published) {
+                    (None, None) => false,   // planned against empty head, still empty → matches
+                    (None, Some(_)) => true, // planned against empty head, now a head exists → stale
+                    (Some(_), None) => true, // planned against a head, none exists now → stale
+                    (Some(planned), Some(pub_row)) => planned.object_id != pub_row.object_id,
+                },
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

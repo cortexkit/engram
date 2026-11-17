@@ -1,0 +1,372 @@
+use crate::*;
+
+impl EngramState {
+    pub(crate) fn session_ref(params: &serde_json::Value) -> Result<[u8; 16], (String, String)> {
+        params
+            .get("sessionRef")
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_16)
+            .ok_or((
+                "invalid_request".into(),
+                "sessionRef must be a 16-byte hex value".into(),
+            ))
+    }
+
+    pub(crate) fn session_admit(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session admission requires the module store".into(),
+        ))?;
+        if let Some((ks, target)) = self.enrollment().zip(cloud_target(params)) {
+            target.ensure_worker_token(&ks).map_err(cloud_route_error)?;
+            session_door::writable_using(self, session_ref, Some(target)).map_err(|error| {
+                (
+                    error["error"].as_str().unwrap_or("unavailable").into(),
+                    error.to_string(),
+                )
+            })?;
+        } else if self.enrollment().is_some_and(|ks| {
+            !session::device_lease::admits(ks.account_id, ks.device_pseudonym, session_ref)
+        }) {
+            return Err((
+                "lease_acquiring".into(),
+                "a current-term cloud bind is required before admission".into(),
+            ));
+        }
+        let row = store.get_lease_state(session_ref).map_err(store_error)?;
+        let mut row = match row {
+            Some(row) => row,
+            None => {
+                let row = engram_store::LeaseRow {
+                    session_ref,
+                    state: engram_store::LeaseState::Inactive,
+                    classification_term: Some(0),
+                    classification_token_hash: Some([0; 32]),
+                    classification_cloud_durable: Some(false),
+                    pub_ok: engram_store::LeasePubOk::QuotaBlocked,
+                    last_token_hash: Some([0; 32]),
+                    acquire_id: None,
+                    ack_through_seq: 0,
+                    renewal_deadline_unix_ms: None,
+                };
+                store.put_lease_state(&row).map_err(store_error)?;
+                row
+            }
+        };
+        if idle_released(store, &row).map_err(|error| ("writer_fold_failed".into(), error))? {
+            let (ks, target) = self.enrollment().zip(cloud_target(params)).ok_or((
+                "lease_unavailable".into(),
+                "the idle writer lease must be acquired before admission".into(),
+            ))?;
+            ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
+                .map_err(|error| ("lease_unavailable".into(), format!("{error:?}")))?;
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target: target.clone(),
+                account_id: ks.account_id,
+                session_ref,
+                holder: ks.device_pseudonym,
+            };
+            let mut driver =
+                session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+                    .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            driver.acquire(false).map_err(|error| {
+                (
+                    if matches!(error, session::lease_driver::DriverError::ForeignHolder) {
+                        "lease_held_elsewhere".into()
+                    } else {
+                        "lease_unavailable".into()
+                    },
+                    format!("{error:?}"),
+                )
+            })?;
+            self.complete_takeover_verify(&target, &ks, session_ref)?;
+            row = store
+                .get_lease_state(session_ref)
+                .map_err(store_error)?
+                .ok_or((
+                    "not_found".into(),
+                    "session lease missing after acquisition".into(),
+                ))?;
+        }
+        // Producer records are length-framed by engram; opaque payloads need
+        // not be self-delimiting for another device to replay them exactly.
+        let stream = params.get("stream").map_or(Ok("host"), |value| {
+            value
+                .as_str()
+                .ok_or(("invalid_request".into(), "stream must be a string".into()))
+        })?;
+        if stream.starts_with("reserved:") {
+            return Err((
+                "invalid_request".into(),
+                format!("operator admission refuses stream label {stream}"),
+            ));
+        }
+        let local_end = store
+            .session_wal_watermark(session_ref)
+            .map_err(store_error)?;
+        let ends = store
+            .session_stream_offsets(session_ref)
+            .map_err(store_error)?;
+        let offset = ends.get(stream).copied().unwrap_or(0);
+        if let Some(from) = params.get("fromOffset") {
+            if from.as_u64() != Some(offset) {
+                return Err((
+                    "offset_mismatch".into(),
+                    json!({"expectedOffset": offset, "stream": stream}).to_string(),
+                ));
+            }
+        }
+        let mut durable_offset = offset;
+        let admitted_wal_seq = params
+            .get("walBytes")
+            .and_then(serde_json::Value::as_str)
+            .map(|encoded| {
+                let bytes = hex_decode(encoded).ok_or((
+                    "invalid_request".to_string(),
+                    "walBytes must be hexadecimal".to_string(),
+                ))?;
+                let record = session::records::Record {
+                    stream: stream.into(),
+                    offset,
+                    bytes,
+                };
+                let encoded = session::records::encode(&record)
+                    .map_err(|error| ("invalid_request".into(), error))?;
+                if encoded.len() > session::writer::MAX_RECORD_BYTES {
+                    return Err((
+                        "record_too_large".into(),
+                        "record exceeds the slab plaintext ceiling".into(),
+                    ));
+                }
+                match store
+                    .append_session_record(
+                        session_ref,
+                        stream,
+                        params.get("fromOffset").and_then(serde_json::Value::as_u64),
+                        record.bytes.len() as u64,
+                        |offset| {
+                            session::records::encode(&session::records::Record {
+                                offset,
+                                ..record.clone()
+                            })
+                        },
+                    )
+                    .map_err(store_error)?
+                {
+                    engram_store::SessionRecordAppend::Appended {
+                        seq, end_offset, ..
+                    } => {
+                        durable_offset = end_offset;
+                        Ok(seq)
+                    }
+                    engram_store::SessionRecordAppend::OffsetMismatch { expected_offset } => Err((
+                        "offset_mismatch".into(),
+                        json!({"expectedOffset": expected_offset, "stream": stream}).to_string(),
+                    )),
+                }
+            })
+            .transpose()?;
+        let token_seq = store
+            .session_root(session_ref)
+            .map_err(store_error)?
+            .map(|root| root.token_seq)
+            .unwrap_or(0);
+        let cloud = self.enrollment().zip(cloud_target(params));
+        let worker_token = cloud
+            .as_ref()
+            .map(|(ks, target)| ensure_worker_token_resyncing(target, ks, self.keystore.as_ref()));
+        let token_last_seq = cloud
+            .as_ref()
+            .and_then(|(ks, target)| read_session_token_fields(target, ks, session_ref).ok())
+            .map(|(_, last_seq)| last_seq);
+        // token_seq is a chain counter and is not comparable to the local
+        // write-ahead log's sequence. Only the decrypted token's last_seq is
+        // in that domain.
+        let required_seq = admitted_wal_seq.unwrap_or(local_end);
+        let covered =
+            required_seq == 0 || token_last_seq.is_some_and(|last_seq| last_seq >= required_seq);
+        let lease_is_current = cloud.as_ref().is_some_and(|(ks, target)| {
+            target
+                .session_status(ks.account_id, session_ref)
+                .is_ok_and(|view| {
+                    view["unexpired"] == true
+                        && view["holder"].as_str() == Some(hex16(&ks.device_pseudonym).as_str())
+                })
+        });
+        let cloud_durable = row.state == engram_store::LeaseState::Active
+            && row.pub_ok == engram_store::LeasePubOk::Ok
+            && covered
+            && lease_is_current;
+        let term = row.classification_term.unwrap_or(0);
+        let base_token_hash = row
+            .classification_token_hash
+            .or(row.last_token_hash)
+            .unwrap_or([0; 32]);
+        let pub_ok = if row.pub_ok == engram_store::LeasePubOk::EntitlementBlocked {
+            // Preserve the existing admission transition: an entitlement lapse
+            // clears here, while quota and corruption blocks remain durable.
+            engram_store::LeasePubOk::Ok
+        } else {
+            row.pub_ok
+        };
+        store
+            .put_classification_axis(session_ref, term, base_token_hash, pub_ok, cloud_durable)
+            .map_err(store_error)?;
+        let writer_upload = match (cloud, worker_token) {
+            (Some((ks, target)), Some(Ok(_))) => {
+                let due = read_fold_journal(store, session_ref)
+                    .map(|journal| session_flush_due(&journal, true, session_wall_now_ms()))
+                    .map_err(|e| ("writer_fold_failed".into(), e))?;
+                match if due {
+                    self.drive_session_writer(&target, &ks, session_ref, false)
+                } else if let Some(reason) =
+                    session::WriterDeferral::for_row(&engram_store::LeaseRow {
+                        pub_ok,
+                        ..row.clone()
+                    })
+                {
+                    Ok(session::WriterOutcome::Deferred(reason))
+                } else {
+                    Ok(session::WriterOutcome::Uploaded(0))
+                } {
+                    Ok(outcome) => outcome.json(),
+                    Err((code, detail)) => json!({"error": code, "detail": detail}),
+                }
+            }
+            (Some(_), Some(Err(error))) => {
+                json!({"error": "cloud_credential_failed", "detail": format!("{error:?}")})
+            }
+            _ => json!({"uploaded": 0, "deferred": "cloud_unconfigured"}),
+        };
+        let durable_watermark = store.durable_watermark(session_ref).map_err(store_error)?;
+        let token_seq = store
+            .session_root(session_ref)
+            .map_err(store_error)?
+            .map(|root| root.token_seq)
+            .unwrap_or(token_seq);
+        Ok(json!({
+            "sessionRef": hex16(&session_ref),
+            "classification": { "term": term, "baseTokenHash": hex32(&base_token_hash), "cloudDurable": cloud_durable },
+            "durableWatermark": durable_watermark,
+            "tokenSeq": token_seq,
+            "admittedWalSeq": admitted_wal_seq,
+            "stream": stream,
+            "durableOffset": durable_offset,
+            "writerUpload": writer_upload,
+        }))
+    }
+
+    pub(crate) fn session_read(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
+        let ks = self.enrollment().ok_or((
+            "not_enrolled".into(),
+            "session read requires enrollment".into(),
+        ))?;
+        let target = cloud_worker_target(params, &ks, self.keystore.as_ref()).ok_or((
+            "cloud_target_required".into(),
+            "session read requires cloud credentials".into(),
+        ))?;
+        let (records, offsets) = match read_current_session_token(&target, &ks, session_ref)
+            .map_err(|error| ("session_read_failed".into(), error))?
+        {
+            None => (Vec::new(), Default::default()),
+            Some((_, token)) => {
+                if !ks.roster_devices.iter().any(|(key, _)| {
+                    ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| token.verify(&key))
+                }) {
+                    return Err((
+                        "session_read_failed".into(),
+                        "session token signature is invalid".into(),
+                    ));
+                }
+                session::state::read_records(&target, &ks, &token.body)
+                    .map_err(|error| ("session_read_failed".into(), error))?
+            }
+        };
+        let filter = params.get("stream").and_then(serde_json::Value::as_str);
+        Ok(
+            json!({"sessionRef": hex16(&session_ref), "durableOffsets": offsets,
+            "records": records.into_iter().filter(|record| filter.is_none_or(|stream| stream == record.stream)).map(|record| json!({"stream": record.stream, "offset": record.offset, "walBytes": record.bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()})).collect::<Vec<_>>() }),
+        )
+    }
+
+    pub(crate) fn session_status(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session status requires the module store".into(),
+        ))?;
+        let requested = params
+            .get("sessionRef")
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_16);
+        let rows = store.lease_states().map_err(store_error)?;
+        let mut sessions = Vec::new();
+        for row in rows
+            .into_iter()
+            .filter(|row| requested.is_none_or(|value| value == row.session_ref))
+        {
+            let history_error = read_fold_journal(store, row.session_ref)
+                .map_err(|error| ("writer_fold_failed".into(), error))?
+                .history_unrepairable;
+            let root = store.session_root(row.session_ref).map_err(store_error)?;
+            let watermark = store
+                .durable_watermark(row.session_ref)
+                .map_err(store_error)?;
+            sessions.push(json!({
+                "sessionRef": hex16(&row.session_ref),
+                "leaseState": row.state.as_str(),
+                "pubOk": row.pub_ok.as_str(),
+                "writerUpload": session::WriterDeferral::for_row(&row).map(|reason| reason.json()),
+                "writerError": history_error.as_ref().map(|message| json!({"code":session_writer_stop_code(message),"message":message})),
+                "leaseLossCause": store.lease_loss_cause(row.session_ref).map_err(store_error)?.map(|cause| cause.as_str()),
+                "term": row.classification_term.unwrap_or(0),
+                "tokenLastSeq": root.as_ref().map(|root| root.token_seq).unwrap_or(0),
+                "tokenLastHash": root.as_ref().map(|root| hex32(&root.last_verified_token_hash)),
+                "durableWatermark": watermark,
+                "ackThroughSeq": row.ack_through_seq,
+                "acquireId": row.acquire_id.map(|value| hex16(&value)),
+            }));
+            // Cloud archive inspection is opt-in: normal local status reads
+            // must not walk a long session's index metadata or need a network.
+            if params["includeCloudArchives"].as_bool() == Some(true) {
+                let ks = self.enrollment().ok_or((
+                    "not_enrolled".into(),
+                    "cloud archive inspection requires enrollment".into(),
+                ))?;
+                let target = cloud_target(params).ok_or((
+                    "cloud_target_required".into(),
+                    "cloud archive inspection requires a Worker target".into(),
+                ))?;
+                target.ensure_worker_token(&ks).map_err(cloud_route_error)?;
+                let status = target
+                    .session_status(ks.account_id, row.session_ref)
+                    .map_err(cloud_route_error)?;
+                let direct = session_archive_ids(&status)
+                    .map_err(|e| ("session_archive_failed".into(), e))?;
+                let current = read_current_session_token(&target, &ks, row.session_ref)
+                    .map_err(|e| ("session_archive_failed".into(), e))?;
+                let indexed = current
+                    .and_then(|(_, token)| token.body.folded_commit)
+                    .map(|reference| session::state::archive_refs(&target, &ks, &reference))
+                    .transpose()
+                    .map_err(|e| ("session_archive_failed".into(), e))?
+                    .unwrap_or_default();
+                sessions.last_mut().unwrap()["cloudArchives"] = json!({
+                    "direct": direct.iter().map(hex16).collect::<Vec<_>>(),
+                    "indexed": indexed.iter().map(|reference| hex16(&reference.object_id)).collect::<Vec<_>>(),
+                });
+            }
+        }
+        Ok(json!({ "sessions": sessions }))
+    }
+}

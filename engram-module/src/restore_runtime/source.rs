@@ -1,0 +1,531 @@
+use crate::*;
+
+/// Restore chunk source: locally staged objects first, cloud GETs as
+/// fallback. Primary lookup is the generation's own staging dir; DEDUP
+/// means a manifest may reference objects first staged by an EARLIER
+/// publication, so misses walk the sibling staging dirs; a configured
+/// cloud target then serves anything local staging no longer holds —
+/// which is the entire inventory on a fresh machine.
+pub(crate) struct StagingSource {
+    pub(crate) staging_dir: std::path::PathBuf,
+    pub(crate) staging_root: SiblingDirs,
+    pub(crate) cloud: Option<cloud::CloudTarget>,
+    pub(crate) restore_pin: Option<cloud::CloudRestorePin>,
+    pub(crate) keystore: Arc<keystore::Keystore>,
+    pub(crate) missing_cloud_objects: Arc<std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>>,
+}
+
+/// The staging root and, listed once on first use, the generation
+/// directories under it. Object lookups that miss the preferred directory
+/// walk these; listing the root again for every missing object made a
+/// restore or verify cost a directory read per object.
+pub(crate) struct SiblingDirs {
+    pub(crate) root: std::path::PathBuf,
+    pub(crate) dirs: std::sync::OnceLock<Result<Vec<std::path::PathBuf>, String>>,
+}
+
+impl From<std::path::PathBuf> for SiblingDirs {
+    fn from(root: std::path::PathBuf) -> Self {
+        Self {
+            root,
+            dirs: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl SiblingDirs {
+    pub(crate) fn try_dirs(&self) -> Result<&[std::path::PathBuf], String> {
+        self.dirs
+            .get_or_init(|| match std::fs::read_dir(&self.root) {
+                Ok(entries) => entries
+                    .map(|entry| entry.map(|entry| entry.path()))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| format!("listing staging {}: {error}", self.root.display())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(error) => {
+                    let problem = format!("listing staging {}: {error}", self.root.display());
+                    eprintln!("engram: {problem}");
+                    Err(problem)
+                }
+            })
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
+    /// The directories under the root. An unlistable root yields none, so a
+    /// lookup falls through to the cloud or reports the object missing; the
+    /// listing error is logged once.
+    pub(crate) fn dirs(&self) -> &[std::path::PathBuf] {
+        self.try_dirs().unwrap_or(&[])
+    }
+
+    /// Only absence permits a fallback. An unreadable staged object must not
+    /// be hidden by a readable sibling or cloud copy.
+    pub(crate) fn read_optional(
+        &self,
+        preferred: Option<&std::path::Path>,
+        name: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if let Some(dir) = preferred {
+            if let Some(wire) = read_staged_file_optional(&dir.join(name))? {
+                return Ok(Some(wire));
+            }
+        }
+        for dir in self.try_dirs()? {
+            if Some(dir.as_path()) != preferred {
+                if let Some(wire) = read_staged_file_optional(&dir.join(name))? {
+                    return Ok(Some(wire));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The first `name` found in `preferred`, then in any sibling directory.
+    pub(crate) fn read(&self, preferred: Option<&std::path::Path>, name: &str) -> Option<Vec<u8>> {
+        if let Some(wire) = preferred.and_then(|dir| std::fs::read(dir.join(name)).ok()) {
+            return Some(wire);
+        }
+        self.dirs()
+            .iter()
+            .find_map(|dir| std::fs::read(dir.join(name)).ok())
+    }
+}
+
+/// A generation manifest's sealed bytes: the staged copy, else the cloud's.
+/// Both failures are named, so a cloud that refused or could not be reached
+/// does not read as a manifest that simply does not exist.
+pub(crate) fn read_manifest_wire(
+    staged: &std::path::Path,
+    cloud: Option<&cloud::CloudTarget>,
+    manifest_object_id: &[u8; 16],
+) -> Result<Vec<u8>, (String, String)> {
+    read_manifest_wire_pinned(staged, cloud, manifest_object_id, None)
+}
+
+pub(crate) fn read_manifest_wire_pinned(
+    staged: &std::path::Path,
+    cloud: Option<&cloud::CloudTarget>,
+    manifest_object_id: &[u8; 16],
+    pin: Option<&cloud::CloudRestorePin>,
+) -> Result<Vec<u8>, (String, String)> {
+    let local_problem = match std::fs::read(staged) {
+        Ok(wire) => return Ok(wire),
+        Err(error) => format!("staged copy {}: {error}", staged.display()),
+    };
+    let cloud_problem =
+        match cloud.map(|cloud| cloud.get_object_with_restore_pin(manifest_object_id, pin)) {
+            Some(Ok(Some(wire))) => return Ok(wire),
+            Some(Ok(None)) => "the cloud has no such object".to_string(),
+            Some(Err(error)) => format!("cloud read failed: {error:?}"),
+            None => "no cloud target is configured".to_string(),
+        };
+    Err((
+        "objects_unavailable".to_string(),
+        format!(
+            "manifest {} is unavailable ({local_problem}; {cloud_problem})",
+            hex16(manifest_object_id)
+        ),
+    ))
+}
+
+/// Open one sealed object under the context its reference and envelope type
+/// imply. The type is bound into the AEAD, so an object opened under the wrong
+/// type fails here exactly as a corrupted one does.
+pub(crate) fn open_object_wire(
+    keystore: &keystore::Keystore,
+    object: &engram_core::commit::ObjRef,
+    object_type: engram_core::envelope::ObjectType,
+    wire: &[u8],
+) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
+    let bmk = keystore.bmk_for_epoch(object.key_epoch).ok_or(
+        engram_core::restore::RestoreError::KeyUnavailable(object.key_epoch),
+    )?;
+    let encoding = engram_core::envelope::Encoding::from_u8(object.encoding_id).ok_or(
+        engram_core::restore::RestoreError::ObjectCorrupt(object.object_id),
+    )?;
+    let ctx = engram_core::envelope::ObjectContext {
+        account_id: keystore.account_id,
+        keyset_id: keystore.keyset_id,
+        object_id: object.object_id,
+        object_type,
+        key_epoch: object.key_epoch,
+        encoding,
+    };
+    engram_core::envelope::open(&bmk, &ctx, wire)
+        .map_err(|_| engram_core::restore::RestoreError::ObjectCorrupt(object.object_id))
+}
+
+impl StagingSource {
+    /// `Ok(None)` when no source holds the object; local I/O, cloud and pin
+    /// failures are errors, not evidence that the object is missing.
+    pub(crate) fn find(&self, object_id: &[u8; 16], name: &str) -> Result<Option<Vec<u8>>, String> {
+        if let Some(pin) = &self.restore_pin {
+            pin.ensure_valid()
+                .map_err(|error| format!("restore pin renewal failed: {error:?}"))?;
+        }
+        if let Some(wire) = self
+            .staging_root
+            .read_optional(Some(&self.staging_dir), name)?
+        {
+            return Ok(Some(wire));
+        }
+        let Some(cloud) = self.cloud.as_ref() else {
+            return Ok(None);
+        };
+        // Cloud fallback — the AEAD open below authenticates; a
+        // malicious/corrupt response cannot slip past it (the object
+        // key binds account/keyset/object_id/type, design §4.2).
+        match cloud.get_object_with_restore_pin(object_id, self.restore_pin.as_ref()) {
+            Ok(Some(wire)) => Ok(Some(wire)),
+            Ok(None) => {
+                if let Ok(mut missing) = self.missing_cloud_objects.lock() {
+                    missing.insert(*object_id);
+                }
+                Ok(None)
+            }
+            Err(error) => Err(format!("cloud read failed: {error:?}")),
+        }
+    }
+}
+
+/// The optional `device` selector of an op that addresses a generation.
+///
+/// Generation numbers are counted per device, so every device on an account
+/// has its own generation 1. A generation number therefore means nothing until
+/// the device is fixed: `None` (selector omitted) means this device, and a
+/// selector that is present but not a 32-character hex pseudonym is refused
+/// rather than ignored, because ignoring it would silently pick this device.
+pub(crate) fn requested_generation_device(
+    params: &serde_json::Value,
+) -> Result<Option<[u8; 16]>, (String, String)> {
+    match params.get("device") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value.as_str().and_then(hex_to_16).map(Some).ok_or((
+            "invalid_params".to_string(),
+            "device must be 32 lowercase hexadecimal characters".to_string(),
+        )),
+    }
+}
+
+/// Refuse an op that can only read this device's own generation ledger when
+/// the caller named a different device.
+///
+/// The local `generations` table records only the generations this device
+/// captured and has no device column, so its row N is this device's
+/// generation N. Answering a request for another device's generation N from
+/// it would hand back the wrong backup while reporting success.
+pub(crate) fn refuse_other_device_generation(
+    params: &serde_json::Value,
+    this_device: &[u8; 16],
+    op: &str,
+    generation: Option<u64>,
+) -> Result<(), (String, String)> {
+    match requested_generation_device(params)? {
+        Some(device) if device != *this_device => Err((
+            "device_not_local".to_string(),
+            format!(
+                "{op} reads only this device's generations; generation {} of device {} \
+                 cannot be served here",
+                generation.map_or_else(|| "latest".to_string(), |seq| seq.to_string()),
+                hex16(&device),
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn parse_restore_paths(
+    params: &serde_json::Value,
+) -> Result<Option<Vec<String>>, (String, String)> {
+    let Some(value) = params.get("paths") else {
+        return Ok(None);
+    };
+    let paths = value.as_array().ok_or((
+        "invalid_request".to_string(),
+        "paths must be an array of strings".to_string(),
+    ))?;
+    paths
+        .iter()
+        .map(|path| {
+            path.as_str().map(ToOwned::to_owned).ok_or((
+                "invalid_request".to_string(),
+                "paths must be an array of strings".to_string(),
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+pub(crate) fn select_restore_entry_ids(
+    entry_ids: impl IntoIterator<Item = String>,
+    requested_paths: Option<&[String]>,
+    entry_filter: Option<&str>,
+) -> Result<std::collections::BTreeSet<String>, (String, String)> {
+    let mut entry_ids: std::collections::BTreeSet<String> = entry_ids.into_iter().collect();
+    if let Some(paths) = requested_paths {
+        let unmatched: Vec<&String> = paths
+            .iter()
+            .filter(|path| !entry_ids.contains(path.as_str()))
+            .collect();
+        if paths.is_empty() || !unmatched.is_empty() {
+            return Err((
+                "restore_paths_unmatched".to_string(),
+                format!(
+                    "requested paths matched no manifest entries: {}",
+                    serde_json::to_string(&unmatched).expect("path list must serialize")
+                ),
+            ));
+        }
+        entry_ids.retain(|entry_id| paths.contains(entry_id));
+    }
+    if let Some(filter) = entry_filter {
+        entry_ids.retain(|entry_id| entry_id == filter);
+    }
+    if entry_ids.is_empty() {
+        return Err(("not_found".to_string(), "no entries match".to_string()));
+    }
+    Ok(entry_ids)
+}
+
+#[cfg(test)]
+pub(crate) fn select_restore_entries(
+    entries: Vec<engram_core::commit::Entry>,
+    requested_paths: Option<&[String]>,
+    entry_filter: Option<&str>,
+) -> Result<Vec<engram_core::commit::Entry>, (String, String)> {
+    let selected = select_restore_entry_ids(
+        entries.iter().map(|entry| entry.entry_id.clone()),
+        requested_paths,
+        entry_filter,
+    )?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| selected.contains(&entry.entry_id))
+        .collect())
+}
+
+pub(crate) fn echo_restore_paths(
+    mut result: serde_json::Value,
+    requested_paths: Option<&[String]>,
+) -> serde_json::Value {
+    if let Some(paths) = requested_paths {
+        result["paths"] = json!(paths);
+    }
+    result
+}
+
+impl engram_core::restore::ChunkSource for StagingSource {
+    fn fetch(
+        &self,
+        object: &engram_core::commit::ObjRef,
+        object_type: engram_core::envelope::ObjectType,
+    ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
+        if let Some(pin) = &self.restore_pin {
+            pin.ensure_valid().map_err(|error| {
+                std::io::Error::other(format!("restore pin renewal failed: {error:?}"))
+            })?;
+        }
+        let wire = self
+            .find(&object.object_id, &hex16(&object.object_id))
+            .map_err(|problem| {
+                std::io::Error::other(format!("object {}: {problem}", hex16(&object.object_id)))
+            })?
+            .ok_or(engram_core::restore::RestoreError::ObjectCorrupt(
+                object.object_id,
+            ))?;
+        open_object_wire(&self.keystore, object, object_type, &wire)
+    }
+}
+
+/// One verified control chain, folded once into the historical roster at every
+/// control head, so any number of manifests can be authorized against it
+/// without verifying the chain again for each one.
+pub(crate) type ManifestVerifier = engram_core::commit::ManifestVerifier;
+
+/// Build the manifest verifier for a chain that `decode_verified_chain` has
+/// already accepted.
+pub(crate) fn manifest_verifier(
+    chain: &[engram_core::control::ControlRecord],
+) -> Result<ManifestVerifier, (String, String)> {
+    ManifestVerifier::new(chain).map_err(|error| ("chain_invalid".into(), format!("{error:?}")))
+}
+
+/// Fetch, verify and index the account's control chain. `None` without a
+/// cloud target.
+pub(crate) fn fetch_manifest_verifier(
+    target: Option<&cloud::CloudTarget>,
+    account_id: &[u8; 16],
+) -> Result<Option<ManifestVerifier>, (String, String)> {
+    target
+        .map(|target| {
+            let wires = target
+                .get_chain(account_id, 0)
+                .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?;
+            manifest_verifier(&decode_verified_chain(&wires)?)
+        })
+        .transpose()
+}
+
+/// The manifest verifier for a read that local staging can serve by itself:
+/// a local-source verify, or a restore of a generation this device still has
+/// staged. A configured cloud that cannot be reached does not fail the read;
+/// it continues offline against the current roster, where a signer outside
+/// that roster is refused as `authorization_unavailable_offline` rather than
+/// accepted. A chain that was read and does not verify is never tolerated:
+/// that is evidence of tampering, not of an outage.
+pub(crate) fn manifest_verifier_for_local_read(
+    target: Option<&cloud::CloudTarget>,
+    account_id: &[u8; 16],
+    context: &str,
+) -> Result<Option<ManifestVerifier>, (String, String)> {
+    match fetch_manifest_verifier(target, account_id) {
+        Err((code, detail)) if code == "cloud_unreachable" => {
+            eprintln!(
+                "engram: {context}: the control chain is unreachable ({detail}); verifying \
+                 against the current roster instead"
+            );
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RestoreOrigin {
+    pub(crate) author: [u8; 16],
+    pub(crate) this_machine: Option<bool>,
+}
+
+pub(crate) struct VerifiedRestoreUnit {
+    pub(crate) generation: engram_store::GenerationRow,
+    pub(crate) entries: Vec<engram_core::commit::Entry>,
+    pub(crate) source: StagingSource,
+    pub(crate) origin: RestoreOrigin,
+}
+
+impl RestoreOrigin {
+    pub(crate) fn json(self) -> serde_json::Value {
+        json!({
+            "author": hex16(&self.author),
+            "thisMachine": self.this_machine,
+        })
+    }
+
+    pub(crate) fn warning(self) -> Option<serde_json::Value> {
+        match self.this_machine {
+            Some(true) => None,
+            Some(false) => Some(json!({
+                "code": "restore_from_another_machine",
+                "author": hex16(&self.author),
+            })),
+            None => Some(json!({
+                "code": "restore_origin_unknown",
+                "author": hex16(&self.author),
+            })),
+        }
+    }
+}
+
+/// Resolve the manifest signer's roster pseudonym without comparing device
+/// keys to identify this machine. When the verified historical chain is
+/// available it is authoritative; offline reads use the pseudonym bindings
+/// persisted in the enrolled keystore.
+pub(crate) fn restore_origin(
+    commit: &engram_core::commit::SignedCommit,
+    commit_hash: &[u8; 32],
+    verifier: Option<&ManifestVerifier>,
+    keystore: &keystore::Keystore,
+) -> RestoreOrigin {
+    let resolved_author = match verifier {
+        Some(verifier) => verifier.signer_pseudonym(commit, commit_hash),
+        None => {
+            let signature = ed25519_dalek::Signature::from_bytes(&commit.sig);
+            let own_key = ed25519_dalek::SigningKey::from_bytes(&keystore.device_seed)
+                .verifying_key()
+                .to_bytes();
+            keystore
+                .roster_devices
+                .iter()
+                .copied()
+                .chain(std::iter::once((own_key, keystore.device_pseudonym)))
+                .find_map(|(key_bytes, pseudonym)| {
+                    let key = ed25519_dalek::VerifyingKey::from_bytes(&key_bytes).ok()?;
+                    key.verify_strict(commit_hash, &signature)
+                        .ok()
+                        .map(|()| pseudonym)
+                })
+        }
+    };
+    let author = resolved_author.unwrap_or(commit.header.writer_device_id);
+    RestoreOrigin {
+        author,
+        this_machine: resolved_author.map(|author| author == keystore.device_pseudonym),
+    }
+}
+
+pub(crate) fn restore_origin_warnings(origin: RestoreOrigin) -> Vec<serde_json::Value> {
+    origin.warning().into_iter().collect()
+}
+
+pub(crate) fn log_restore_origin(
+    origin: RestoreOrigin,
+    operation: &str,
+    entries: &[engram_core::commit::Entry],
+) {
+    if origin.this_machine == Some(true) {
+        return;
+    }
+    let selected = entries
+        .iter()
+        .map(|entry| entry.entry_id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if origin.this_machine == Some(false) {
+        eprintln!(
+            "engram: {operation}: generation signer {} is another machine; selected entries: {selected}",
+            hex16(&origin.author)
+        );
+    } else {
+        eprintln!(
+            "engram: {operation}: generation origin is unknown (claimed author {}); selected entries: {selected}",
+            hex16(&origin.author)
+        );
+    }
+}
+
+/// A manifest verifier fetched at most once, however many manifests a sweep
+/// verifies through it. A failed fetch is remembered too, so a sweep does not
+/// retry an unreachable cloud once per manifest.
+pub(crate) type VerifierCell =
+    std::cell::OnceCell<Result<Option<ManifestVerifier>, (String, String)>>;
+
+pub(crate) fn cached_verifier(
+    cell: &VerifierCell,
+    fetch: impl FnOnce() -> Result<Option<ManifestVerifier>, (String, String)>,
+) -> Result<Option<&ManifestVerifier>, (String, String)> {
+    match cell.get_or_init(fetch) {
+        Ok(verifier) => Ok(verifier.as_ref()),
+        Err(error) => Err(error.clone()),
+    }
+}
+
+/// Authenticate a manifest this account published, named by the CommitRef its
+/// ledger row or publication head records. The current roster and this
+/// device's own key are tried first, because that needs no network and covers
+/// every manifest signed since the last device key change. A signer outside
+/// them (a manifest signed before this device's key rotated, or by a device
+/// since revoked) is checked against the verified control chain at the
+/// manifest's own control head, which `verifier` supplies only in that case.
+/// The CommitRef a local generation row names for its manifest. Every
+/// generation manifest is sealed zstd.
+pub(crate) fn generation_commit_ref(
+    row: &engram_store::GenerationRow,
+) -> engram_core::commit::CommitRef {
+    engram_core::commit::CommitRef {
+        object_id: row.manifest_object_id,
+        commit_hash: row.commit_hash,
+        key_epoch: row.key_epoch,
+        encoding_id: engram_core::envelope::Encoding::Zstd as u8,
+    }
+}

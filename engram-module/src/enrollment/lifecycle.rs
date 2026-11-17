@@ -1,0 +1,799 @@
+use crate::*;
+
+/// `backup.status.roster`: how many devices are enrolled on the account, read
+/// from the roster the keystore saved from the last verified control chain this
+/// device read. It makes no cloud call, so it can lag a change another device
+/// made since; `controlSeq` names the chain position it describes.
+///
+/// `onlyDevice` is true when this device is the sole enrolled one. After a
+/// total-loss recovery it stays false until every lost device is revoked,
+/// which is the signal an app uses to keep prompting for that.
+pub(crate) fn roster_status(ks: &keystore::Keystore) -> serde_json::Value {
+    let pseudonyms: std::collections::BTreeSet<[u8; 16]> = ks
+        .roster_devices
+        .iter()
+        .map(|(_, pseudonym)| *pseudonym)
+        .collect();
+    json!({
+        "enrolledDevices": pseudonyms.len(),
+        "onlyDevice": pseudonyms.len() == 1 && pseudonyms.contains(&ks.device_pseudonym),
+        "controlSeq": ks.control_seq,
+    })
+}
+
+/// The plain-language warning that accompanies [`other_enrolled_devices`] in a
+/// recovery reply. It is part of the reply contract, so an app can show it
+/// verbatim next to the device list.
+pub(crate) const OTHER_DEVICES_NOTICE: &str = "these devices are still enrolled on the account and can still back up, restore and change it until they are revoked with engram.revoke; revoke every device you no longer control";
+
+/// Every device OTHER than `own_pseudonym` that the verified chain still
+/// authorises, for the reply of total-loss recovery (`engram.recover` and the
+/// `engram.recovery_confirm` that completes it).
+///
+/// Recovery adds the recovering machine and leaves every earlier device
+/// enrolled. Which of those were destroyed and which were stolen is the user's
+/// call, so nothing is revoked automatically; the reply lists them so a desktop
+/// or phone app can ask. The wire shape is a stable contract, one object per
+/// device, sorted by pseudonym:
+///
+/// - `devicePseudonym`: 32 hex chars, the value `engram.revoke` takes.
+/// - `addedSeq`: the control-chain sequence of the record that enrolled the
+///   pseudonym (GENESIS, ROSTER_ADD or RECOVERY_RESET), or null if the chain
+///   has no such record.
+/// - `addedAtMicros`: that record's signed timestamp, in microseconds since the
+///   Unix epoch, or null alongside a null `addedSeq`.
+/// - `addedBy`: `"genesis"`, `"roster_add"` or `"recovery_reset"`, or null.
+///
+/// A device whose key was replaced by ROSTER_REKEY keeps its original
+/// enrolment record: the rekey changes its key, not when it joined.
+pub(crate) fn other_enrolled_devices(
+    chain: &[engram_core::control::ControlRecord],
+    roster: &engram_core::control::RosterState,
+    own_pseudonym: &[u8; 16],
+) -> serde_json::Value {
+    let pseudonyms: std::collections::BTreeSet<[u8; 16]> = roster
+        .devices
+        .values()
+        .filter(|pseudonym| *pseudonym != own_pseudonym)
+        .copied()
+        .collect();
+    let devices = pseudonyms
+        .iter()
+        .map(|pseudonym| {
+            let added = chain.iter().find_map(|record| {
+                use engram_core::control::RecordBody;
+                match &record.body {
+                    RecordBody::Genesis {
+                        device_pseudonym,
+                        ts,
+                        ..
+                    } if device_pseudonym == pseudonym => Some((record.seq, *ts, "genesis")),
+                    RecordBody::RosterAdd {
+                        device_pseudonym,
+                        ts,
+                        ..
+                    } if device_pseudonym == pseudonym => Some((record.seq, *ts, "roster_add")),
+                    RecordBody::RecoveryReset {
+                        device_pseudonym,
+                        ts,
+                        ..
+                    } if device_pseudonym == pseudonym => Some((record.seq, *ts, "recovery_reset")),
+                    _ => None,
+                }
+            });
+            json!({
+                "devicePseudonym": hex16(pseudonym),
+                "addedSeq": added.map(|(seq, _, _)| seq),
+                "addedAtMicros": added.map(|(_, ts, _)| ts),
+                "addedBy": added.map(|(_, _, kind)| kind),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!(devices)
+}
+
+/// Delay before re-sending `DELETE /purge` after the cloud reports the purge
+/// incomplete for the `incomplete_slices`-th time in a row. An incomplete
+/// answer does not always mean another page of objects is ready: the account
+/// may be waiting for the billing service to acknowledge its final usage, so
+/// re-sending at once only spins. Doubles from 250 ms, capped at 5 s.
+pub(crate) fn purge_slice_backoff(incomplete_slices: u32) -> std::time::Duration {
+    std::time::Duration::from_millis((250u64 << incomplete_slices.min(5)).min(5000))
+}
+
+/// Is this device's enrollment gone from the cloud?
+///
+/// Not "does the account exist": a purged account and a never-used one are
+/// indistinguishable, because purge deletes the rows rather than marking them.
+/// The answerable question is whether the cloud still lists THIS device, and
+/// the local keystore supplies the subject. `/state` is also the only account
+/// read an account JWT may make -- `/chain` and `/roster` require a device
+/// token, which an account with an empty roster cannot mint, so a 404 there is
+/// unobservable by construction.
+///
+/// Fails closed in both directions that matter: a transport failure returns
+/// Err rather than "absent", and a response with NO roster field returns Err
+/// rather than reading a missing field as an empty roster. The caller deletes
+/// the only copy of a device key on the strength of this answer.
+pub(crate) fn purge_account_absent(
+    target: &cloud::CloudTarget,
+    account_id: [u8; 16],
+    device_pseudonym: [u8; 16],
+) -> Result<bool, cloud::CloudError> {
+    match target.get_state(&account_id) {
+        Ok(state) => {
+            let roster = state.get("roster").and_then(|value| value.as_array()).ok_or(
+                cloud::CloudError::Http(
+                    "account state has no roster field; refusing to read an absent field as an empty roster".into(),
+                ),
+            )?;
+            let mine = hex16(&device_pseudonym);
+            Ok(!roster
+                .iter()
+                .any(|device| device.as_str() == Some(mine.as_str())))
+        }
+        Err(cloud::CloudError::Rejected(404, _)) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn complete_local_purge(
+    keystore: &keystore::KeystoreFile,
+    store: &engram_store::EngramStore,
+    account_id: [u8; 16],
+    result: serde_json::Value,
+) -> Result<serde_json::Value, (String, String)> {
+    keystore
+        .mark_cloud_purged()
+        .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+    store
+        .complete_pending_purge(account_id)
+        .map_err(store_error)?;
+    // The cached session objects are ciphertext of the account the purge just
+    // deleted. They go after the purge is recorded, so a failure here leaves a
+    // finished purge plus files nothing refers to; re-running engram.purge
+    // finds the account absent, records the purge again and retries this.
+    session::read_cache::remove_all(&session_door::read_cache_dir(&keystore.data_dir())).map_err(
+        |error| {
+            (
+                "local_cleanup_failed".into(),
+                format!(
+                    "the cloud purge is recorded, but removing the session read cache failed: \
+                     {error}; re-run engram.purge or engram.unenroll to finish"
+                ),
+            )
+        },
+    )?;
+    let cleanup = cloud::purge_cleanup_message(result["cleanupUntilMs"].as_u64());
+    Ok(
+        json!({ "purged": true, "complete": true, "status": "purged", "detail": "cloud account state deleted; local staged data remains available in local-only mode", "cloudCleanup": cleanup, "job": result }),
+    )
+}
+
+pub(crate) fn fresh_pseudonym(
+    devices: &std::collections::BTreeMap<[u8; 32], [u8; 16]>,
+) -> [u8; 16] {
+    loop {
+        let mut candidate = [0u8; 16];
+        // Called mid-ceremony after the ceremony's own draws succeeded; a
+        // failure here is answered as an internal_error by the dispatcher.
+        getrandom::getrandom(&mut candidate).expect("OS CSPRNG");
+        if !devices.values().any(|value| value == &candidate) {
+            return candidate;
+        }
+    }
+}
+
+pub(crate) fn retention_policy_params(
+    params: &serde_json::Value,
+) -> Result<(u64, Option<u32>), (String, String)> {
+    let keep_generations = params["keepGenerations"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or((
+            "invalid_request".into(),
+            "keepGenerations must be an integer >= 1".into(),
+        ))?;
+    let keep_days = match params.get("keepDays") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or((
+                    "invalid_request".into(),
+                    "keepDays must be an integer in the range 1..=4294967295".into(),
+                ))?,
+        ),
+    };
+    Ok((keep_generations, keep_days))
+}
+
+impl EngramState {
+    pub(crate) fn retention_set(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let _guard = RunGuard::acquire(self, RunKind::GarbageCollection)?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let (keep_generations, keep_days) = retention_policy_params(params)?;
+        let target = cloud_target(params).ok_or((
+            "cloud_unconfigured".into(),
+            "a cloud worker URL is required to set retention policy".into(),
+        ))?;
+        // The act is device-signed and sent under this device's worker token,
+        // so no account JWT is needed.
+        signed_op_fresh(self, &target, kf, |target, current| {
+            target.retention_set(
+                current.account_id,
+                current.device_seed,
+                keep_generations,
+                keep_days,
+            )
+        })
+    }
+
+    pub(crate) fn purge(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        const REQUIRED: &str = "delete my cloud backups permanently";
+        if params["confirmPhrase"].as_str() != Some(REQUIRED) {
+            return Err((
+                "confirmation_required".into(),
+                format!("confirmPhrase must exactly equal {REQUIRED:?}"),
+            ));
+        }
+        // Held for the whole sweep: a publish in flight would keep uploading
+        // objects into the account the sweep is deleting.
+        let _guard = RunGuard::acquire(self, RunKind::Lifecycle)?;
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let mut ks = self
+            .enrollment_checked()?
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let target = cloud_target(params).ok_or((
+            "cloud_required".into(),
+            "purge requires the cloud control plane".into(),
+        ))?;
+        // The sweep and the signed request both run on self-minted device
+        // credentials. Deleting this account's objects takes ~250 slices of
+        // 1000 keys, far longer than an account JWT's 900s lifetime, and the
+        // `PurgeRequest` act is authorized by this device's signature, so no
+        // human login is needed at any step. The edge admits worker tokens on
+        // DELETE /purge because that route carries no authority of its own:
+        // only the signed ACCOUNT_PURGE_REQUEST sets the flag it obeys.
+        // Minting is best-effort here so that a device that cannot mint still
+        // reaches the cloud's own refusal (or uses a configured account JWT).
+        // The outcome is logged rather than discarded: without it, a mint
+        // refusal is invisible and the caller sees only the fallback
+        // credential's error instead of the refusal that decided the request.
+        let mint_outcome = match ensure_worker_token_resyncing(&target, &ks, Some(kf)) {
+            Ok(_) => "ok".to_string(),
+            Err(error) => {
+                let detail = format!("{error:?}");
+                eprintln!(
+                    "engram purge: worker token mint failed [{detail}] \
+                     — the sweep will fall back to the account JWT"
+                );
+                detail
+            }
+        };
+
+        let pending = store.pending_purge().map_err(store_error)?;
+        if let Some(pending) = pending {
+            if pending.account_id != ks.account_id {
+                return Err((
+                    "store_failed".into(),
+                    "pending purge belongs to another account".into(),
+                ));
+            }
+            // With a dispatched intent, an absent account means PURGED. Without
+            // that intent, the same observation means NOT ENROLLED. The local
+            // intent is the only witness because successful deletion destroys
+            // the server-side purge flag and roster.
+            if purge_account_absent(&target, ks.account_id, ks.device_pseudonym)
+                .map_err(cloud_route_error)?
+            {
+                return complete_local_purge(
+                    kf,
+                    store,
+                    ks.account_id,
+                    json!({"ok":"purged","reconciled":true}),
+                );
+            }
+        } else {
+            // A purge completed by any route other than this method leaves the
+            // module holding keys for an account that no longer exists, and the
+            // unenroll gate reads a LOCAL flag only this method sets -- so
+            // without this branch the enrollment can never be deleted and there
+            // is deliberately no force flag. The v1->v2 cutover produces
+            // exactly that state: the pre-cutover account's device is not in
+            // the new roster, so the sweep had to be driven by a bootstrap
+            // identity outside the module.
+            //
+            // The ambiguity the pending-intent witness exists to resolve
+            // (absent means purged, or absent means never enrolled) cannot
+            // arise here: a keystore naming this account IS the witness that we
+            // were enrolled to it. A transport failure still returns Err and is
+            // propagated, so nothing is recorded on a network outage -- only a
+            // definitive answer that the account is gone.
+            if purge_account_absent(&target, ks.account_id, ks.device_pseudonym)
+                .map_err(cloud_route_error)?
+            {
+                // Completion is only recordable against a dispatched intent, so
+                // write the intent first rather than adding a second way to set
+                // the purged flag. The ordering invariant is unchanged (intent,
+                // then completion) and both rows describe what is now true.
+                store
+                    .put_pending_purge(engram_store::PendingPurge {
+                        account_id: ks.account_id,
+                    })
+                    .map_err(store_error)?;
+                return complete_local_purge(
+                    kf,
+                    store,
+                    ks.account_id,
+                    json!({"ok":"purged","reconciled":true,"detail":"the account was already absent; recorded the purge that another route completed"}),
+                );
+            }
+            sync_chain(&target, &ks, kf)?;
+            ks = self.enrollment_checked()?.ok_or((
+                "keystore_failed".into(),
+                "keystore disappeared during purge preflight".into(),
+            ))?;
+            let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+            target
+                .purge_request(ks.account_id, &signer)
+                .map_err(cloud_route_error)?;
+            store
+                .put_pending_purge(engram_store::PendingPurge {
+                    account_id: ks.account_id,
+                })
+                .map_err(store_error)?;
+            // The request appended a signed `PurgeRequest`, moving the cloud's
+            // control head. The sweep below outlives one worker token, and its
+            // re-mints sign at the head the last sync learned, which the
+            // Worker refuses for any head but its current one. Syncing here
+            // moves both the persisted head and the re-mint credentials past
+            // the new record. The local intent is recorded first, so a failed
+            // sync leaves a re-run on the resume branch above.
+            sync_chain(&target, &ks, kf).map_err(|failure| {
+                let (code, message) = landed_but_unreconciled("the purge request", failure);
+                (
+                    code,
+                    format!("{message}; re-run engram.purge with the same confirmation phrase to resume the sweep"),
+                )
+            })?;
+        }
+
+        // Drive slices until the Worker acknowledges the account wipe. Its
+        // durable alarm owns the later sweep for still-valid upload receipts;
+        // waiting for that sweep here can outlive the management request by hours.
+        // The wall-clock cap bounds paging and usage acknowledgement, not the
+        // receipt window. A re-run resumes the same idempotent wipe.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let mut incomplete_slices = 0;
+        loop {
+            let result = match target.purge_execute(ks.account_id) {
+                Ok(result) => result,
+                Err(cloud::CloudError::Rejected(412, _)) => {
+                    return complete_local_purge(
+                        kf,
+                        store,
+                        ks.account_id,
+                        json!({"ok":"purged","reconciled":true,"evidence":"purge_fence"}),
+                    );
+                }
+                Err(error) => {
+                    match purge_account_absent(&target, ks.account_id, ks.device_pseudonym) {
+                        Ok(true) => {
+                            return complete_local_purge(
+                                kf,
+                                store,
+                                ks.account_id,
+                                json!({"ok":"purged","reconciled":true}),
+                            );
+                        }
+                        // Name the mint outcome alongside the sweep error. A bare
+                        // fallback error reports the expired account JWT and hides
+                        // whichever refusal actually stopped the sweep.
+                        Ok(false) | Err(_) => {
+                            return Err((
+                                "cloud_unreachable".into(),
+                                format!(
+                                "purge sweep failed ({error:?}); worker token mint: {mint_outcome}"
+                            ),
+                            ))
+                        }
+                    }
+                }
+            };
+            let terminal = result["ok"].as_str() == Some("purged")
+                || result["status"].as_str() == Some("purged")
+                || result["terminal"].as_bool() == Some(true)
+                || result["complete"].as_bool() == Some(true);
+            if terminal {
+                return complete_local_purge(kf, store, ks.account_id, result);
+            }
+            let status = match target.purge_status(ks.account_id) {
+                Ok(status) => status,
+                Err(cloud::CloudError::Rejected(404, _)) => result.clone(),
+                Err(error) => return Err(cloud_route_error(error)),
+            };
+            if std::time::Instant::now() >= deadline {
+                return Ok(
+                    json!({ "purged": false, "complete": false, "status": "in_progress", "resume": "re-run engram.purge with the same confirmation phrase to resume polling", "job": status }),
+                );
+            }
+            std::thread::sleep(purge_slice_backoff(incomplete_slices));
+            incomplete_slices = incomplete_slices.saturating_add(1);
+        }
+    }
+
+    /// `engram.unenroll` removes only this device's local enrollment after a
+    /// completed cloud purge has made every account-bound artifact unusable.
+    pub(crate) fn unenroll(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        const REQUIRED: &str = "delete my local engram enrollment";
+        if params["confirmPhrase"].as_str() != Some(REQUIRED) {
+            return Err((
+                "confirmation_required".into(),
+                format!("confirmPhrase must exactly equal {REQUIRED:?}"),
+            ));
+        }
+
+        let _run_guard = RunGuard::acquire(self, RunKind::Backup)?;
+        let _ceremony_guard = GENESIS_CEREMONY_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let ks = kf
+            .load()
+            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        if !ks.cloud_purged {
+            return Err((
+                "account_still_live".into(),
+                "local enrollment can only be deleted after a completed cloud purge".into(),
+            ));
+        }
+
+        let account_id = ks.account_id;
+        // The store clear also abandons any persisted cut coverage or movement
+        // job: the rows are deleted without waiting for the background cut
+        // driver. Its enrolment-scoped store handle refuses subsequent writes
+        // in their transactions, including lease registration after this clear.
+        store.clear_for_unenroll().map_err(store_error)?;
+        let staging_root = kf.data_dir().join("staging");
+        if staging_root.exists() {
+            std::fs::remove_dir_all(&staging_root).map_err(|error| {
+                (
+                    "local_cleanup_failed".into(),
+                    format!("removing staged backup data: {error}"),
+                )
+            })?;
+        }
+        // Deleted after the store transaction commits: a crash in between
+        // leaves at most orphaned ciphertext that no row refers to, never a
+        // store that still names an account whose cache is gone.
+        session::read_cache::remove_all(&session_door::read_cache_dir(&kf.data_dir())).map_err(
+            |error| {
+                (
+                    "local_cleanup_failed".into(),
+                    format!("removing the session read cache: {error}"),
+                )
+            },
+        )?;
+        // Removing the keystore ends with the shared directory barrier on the
+        // data directory, which also persists the staging and read-cache
+        // removals above. A failed or unconfirmed barrier reports no success.
+        kf.remove()
+            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+
+        Ok(json!({
+            "unenrolled": true,
+            "account": hex16(&account_id),
+            "stagedDataRemoved": true,
+            "detail": "deleted the purged account's local enrollment, staged backup data, session read cache, and account-bound Engram state",
+        }))
+    }
+
+    /// `engram.quota_set` — set the account's data quota (arm-(a) bridge
+    /// primitive). Params: `{quotaBytes: <u64>}`. Sent as a device-signed
+    /// `QuotaLower` or `QuotaRaise` act under this device's worker token, so
+    /// no account JWT is needed. The gateway enforces the monotonic floor: a
+    /// lower below current `used_bytes` is refused, so this can never strand
+    /// the account over-quota.
+    pub(crate) fn quota_set(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let new_quota = params["quotaBytes"].as_u64().ok_or((
+            "invalid_request".into(),
+            "quotaBytes must be a non-negative integer byte count".into(),
+        ))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let ks = self
+            .enrollment_checked()?
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let target = cloud_target(params).ok_or((
+            "cloud_required".into(),
+            "quota_set requires the cloud control plane".into(),
+        ))?;
+        sync_chain(&target, &ks, kf)?;
+        let ks = self.enrollment_checked()?.ok_or((
+            "keystore_failed".into(),
+            "keystore disappeared during quota_set preflight".into(),
+        ))?;
+        let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let result = target
+            .quota_adjust(ks.account_id, &signer, new_quota)
+            .map_err(cloud_route_error)?;
+        // Either act appends a signed record, which moves the cloud's control
+        // head; the Worker refuses to mint a worker token for any other head,
+        // so sync before reporting success.
+        sync_chain(&target, &ks, kf)
+            .map_err(|failure| landed_but_unreconciled("the quota change", failure))?;
+        Ok(json!({
+            "ok": true,
+            "quotaBytes": result["quotaBytes"],
+            "detail": "account data quota updated",
+        }))
+    }
+
+    /// `engram.recover` — total-loss recovery (§2.6). The bootstrap device
+    /// identity is derived from the wrapper's recovery seed and public chain
+    /// position, so response-loss retries and fresh machines reproduce it.
+    pub(crate) fn recover(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let _ceremony_guard = GENESIS_CEREMONY_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self.keystore.as_ref().ok_or((
+            "no_storage".into(),
+            "no managed storage: keystore has no home".into(),
+        ))?;
+        let existing_keystore = kf
+            .load()
+            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+        let target = cloud_target(params).ok_or((
+            "invalid_request".into(),
+            "workerUrl and accountJwt required".into(),
+        ))?;
+        let account_hex = params["accountId"].as_str().ok_or((
+            "invalid_request".to_string(),
+            "accountId (hex) required".to_string(),
+        ))?;
+        let code = params["recoveryCode"].as_str().ok_or((
+            "invalid_request".to_string(),
+            "recoveryCode required".to_string(),
+        ))?;
+        let account_id = hex_to_16(account_hex).ok_or((
+            "invalid_request".to_string(),
+            "accountId must be 32 hex chars".to_string(),
+        ))?;
+
+        let pending_confirmation = store.pending_recovery_confirm().map_err(store_error)?;
+        let pending_reset = pending_confirmation
+            .as_ref()
+            .and_then(|pending| pending.reset_record.as_ref())
+            .and_then(|wire| {
+                engram_core::control::record_from_bytes(wire).map(|record| (record, wire.clone()))
+            });
+        if existing_keystore.is_some()
+            && (pending_reset.is_none()
+                || pending_confirmation
+                    .as_ref()
+                    .is_none_or(|pending| pending.account_id != account_id))
+        {
+            return Err((
+                "already_enrolled".into(),
+                "this device already holds an enrollment; total-loss recovery is for empty machines"
+                    .into(),
+            ));
+        }
+
+        // This machine is not on the roster, so it has no device key to mint a
+        // worker token with. Until its RECOVERY_RESET lands, the account JWT is
+        // its only credential: the chain read and the reset append use it.
+        let mut chain = decode_verified_chain(
+            &target
+                .get_chain_with_account_jwt(&account_id, 0)
+                .map_err(cloud_route_error)?,
+        )?;
+        let mut roster = engram_core::control::verify_chain(&chain)
+            .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
+        let wrapper_wire = target
+            .get_wrapper(&roster.wrapper_locator)
+            .map_err(cloud_route_error)?
+            .ok_or((
+                "wrapper_missing".into(),
+                "the chain-named wrapper is not stored cloud-side".into(),
+            ))?;
+        let mut recovered = engram_core::account::recover_account(
+            &chain,
+            &wrapper_wire,
+            code,
+            account_id,
+            pending_reset.as_ref().map(|(record, _)| record),
+            now_micros(),
+        )
+        .map_err(|error| ("recovery_rejected".into(), format!("{error:?}")))?;
+        let reset_wire = engram_core::control::record_to_bytes(&recovered.reset_record);
+        // A reset that no longer extends the served head is not this check's
+        // to judge: the append below is refused and reconciled as a conflict.
+        let extends_head = chain.last().is_some_and(|tip| {
+            recovered.reset_record.parent == engram_core::control::record_hash(tip)
+                && recovered.reset_record.seq == tip.seq + 1
+        });
+        if !recovered.reset_already_landed && extends_head {
+            admit_control_record(
+                &chain,
+                &recovered.reset_record,
+                "recovery_key_refused",
+                "the RECOVERY_RESET device key",
+            )?;
+        }
+
+        if pending_reset.is_none() {
+            let normalized = engram_core::wrapper::normalize_code(code)
+                .map_err(|error| ("recovery_rejected".into(), format!("{error:?}")))?;
+            store
+                .put_pending_recovery_confirm(&engram_store::PendingRecoveryConfirm {
+                    account_id,
+                    code_hash: *blake3::hash(normalized.as_bytes()).as_bytes(),
+                    key_epoch: recovered.roster_after.key_epoch,
+                    derivation_seed: None,
+                    reset_record: Some(reset_wire.clone()),
+                    rekey_record: None,
+                })
+                .map_err(store_error)?;
+        }
+        if !recovered.reset_already_landed {
+            let append_error = target
+                .recovery_reset_append(&account_id, &reset_wire)
+                .err()
+                .map(|error| format!("{error:?}"));
+
+            let readback = target
+                .get_chain_with_account_jwt(&account_id, 0)
+                .map_err(|error| {
+                (
+                    "recovery_reset_reconcile_failed".into(),
+                    match append_error.as_deref() {
+                        Some(append) => format!(
+                            "RECOVERY_RESET send was uncertain ({append}) and chain readback failed: {error:?}"
+                        ),
+                        None => format!(
+                            "RECOVERY_RESET send succeeded but chain readback failed: {error:?}"
+                        ),
+                    },
+                )
+            })?;
+            chain = decode_verified_chain(&readback)?;
+            roster = engram_core::control::verify_chain(&chain)
+                .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
+            let exact_landed = chain
+                .iter()
+                .any(|record| engram_core::control::record_to_bytes(record) == reset_wire);
+            if !exact_landed {
+                let foreign_at_position = chain
+                    .iter()
+                    .any(|record| record.seq == recovered.reset_record.seq);
+                return Err((
+                    if foreign_at_position {
+                        "recovery_reset_conflict"
+                    } else {
+                        "recovery_reset_not_committed"
+                    }
+                    .into(),
+                    if foreign_at_position {
+                        "a different control record occupies the witnessed RECOVERY_RESET sequence"
+                            .into()
+                    } else {
+                        append_error.unwrap_or_else(|| {
+                            "the server acknowledged RECOVERY_RESET but exact readback did not contain it"
+                                .into()
+                        })
+                    },
+                ));
+            }
+            recovered.roster_after = roster.clone();
+            recovered.reset_already_landed = true;
+        }
+
+        let recovered_pubkey = recovered.device_key.verifying_key().to_bytes();
+        if recovered.roster_after.devices.get(&recovered_pubkey)
+            != Some(&recovered.device_pseudonym)
+        {
+            return Err((
+                "recovery_reset_conflict".into(),
+                "the exact RECOVERY_RESET landed but its bootstrap device is no longer active"
+                    .into(),
+            ));
+        }
+        let ks = keystore::Keystore {
+            unknown: Default::default(),
+            account_id,
+            keyset_id: recovered.roster_after.keyset_id,
+            device_pseudonym: recovered.device_pseudonym,
+            device_seed: recovered.device_key.to_bytes(),
+            pending_device_seed: None,
+            bmks: recovered.bmks.clone(),
+            wrapper_locator: recovered.roster_after.wrapper_locator,
+            control_head: recovered.roster_after.head,
+            control_seq: recovered.roster_after.head_seq,
+            genesis_wire: Vec::new(),
+            wrapper_wire,
+            roster_devices: recovered
+                .roster_after
+                .devices
+                .iter()
+                .map(|(pubkey, pseudonym)| (*pubkey, *pseudonym))
+                .collect(),
+            cloud_purged: false,
+            genesis_recovery_confirmed: true,
+            account_generation: 0,
+            cloud_quota_bytes: None,
+            // Recovery rebuilds this device from the cloud's own chain, so
+            // the account is a cloud account even though no quota is known.
+            cloud_account: true,
+        };
+        if let Some(existing) = existing_keystore {
+            if existing.account_id != ks.account_id
+                || existing.keyset_id != ks.keyset_id
+                || existing.device_seed != ks.device_seed
+                || existing.device_pseudonym != ks.device_pseudonym
+            {
+                return Err((
+                    "already_enrolled".into(),
+                    "the existing enrollment is not the witnessed recovery identity".into(),
+                ));
+            }
+        } else {
+            kf.store_recovered(&ks)
+                .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+        }
+
+        Ok(json!({
+            "account": account_hex,
+            "devicePseudonym": hex16(&recovered.device_pseudonym),
+            "recoveredEpochs": recovered.bmks.iter().map(|(epoch, _)| *epoch).collect::<Vec<u32>>(),
+            "controlSeq": recovered.roster_after.head_seq,
+            "complete": false,
+            "recoveryConfirmationRequired": true,
+            "detail": "recovered with a derived bootstrap key; re-enter the recovery code with cloud parameters in engram.recovery_confirm to install a fresh operational key",
+            "otherDevices": other_enrolled_devices(&chain, &recovered.roster_after, &recovered.device_pseudonym),
+            "otherDevicesNotice": OTHER_DEVICES_NOTICE,
+        }))
+    }
+}

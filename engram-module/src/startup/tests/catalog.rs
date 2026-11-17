@@ -1,0 +1,128 @@
+use crate::test_support::*;
+use crate::*;
+
+#[test]
+fn startup_writes_catalog_accepted_by_parser_and_preflight() {
+    let root = ceremony_test_dir();
+    let fleet_root = root.join("cortexkit");
+    let data_dir = fleet_root.join("engram");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    assert_eq!(initialize_catalog(&data_dir), None);
+    let catalog_path = data_dir.join(engram_core::catalog_placement::DESCRIPTOR_FILENAME);
+    let contents = std::fs::read(&catalog_path).unwrap();
+    assert_eq!(contents, ENGRAM_CATALOG_JSON);
+    let parsed = engram_core::catalog::plan(std::str::from_utf8(&contents).unwrap()).unwrap();
+    assert_eq!(parsed.module_id, "engram");
+
+    let preflight = engram_core::catalog_placement::preflight_with_config_home(
+        &fleet_root,
+        engram_core::catalog_placement::ScanCoverage::WholeFleet,
+        None,
+    )
+    .unwrap();
+    let counts = preflight.counts();
+    assert_eq!(counts.with_descriptor, 1);
+    assert_eq!(counts.rejected, 0);
+    assert_eq!(preflight.exit_code(), 0);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn second_catalog_startup_preserves_the_file_mtime() {
+    let data_dir = ceremony_test_dir();
+    assert_eq!(initialize_catalog(&data_dir), None);
+    let catalog_path = data_dir.join(engram_core::catalog_placement::DESCRIPTOR_FILENAME);
+    let first = std::fs::metadata(&catalog_path).unwrap();
+    let first_modified = first.modified().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(first.permissions().mode() & 0o777, 0o600);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    assert_eq!(initialize_catalog(&data_dir), None);
+    assert_eq!(
+        std::fs::metadata(&catalog_path)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        first_modified
+    );
+
+    std::fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[test]
+fn startup_replaces_a_different_catalog_file() {
+    let data_dir = ceremony_test_dir();
+    let catalog_path = data_dir.join(engram_core::catalog_placement::DESCRIPTOR_FILENAME);
+    std::fs::write(&catalog_path, b"stale catalog").unwrap();
+
+    assert_eq!(initialize_catalog(&data_dir), None);
+    assert_eq!(
+        std::fs::read(&catalog_path).unwrap(),
+        ENGRAM_CATALOG_JSON,
+        "catalog must replace stale bytes"
+    );
+
+    std::fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[tokio::test]
+async fn catalog_write_failure_degrades_health_without_aborting_startup() {
+    use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+
+    let data_dir = ceremony_test_dir();
+    std::fs::create_dir(data_dir.join(engram_core::catalog_placement::DESCRIPTOR_FILENAME))
+        .unwrap();
+    let descriptor = StorageDescriptor {
+        module_id: "engram-catalog-write-test".into(),
+        storage_namespace: "engram".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: data_dir.join("store.db").to_string_lossy().into_owned(),
+        },
+    };
+
+    assert!(production_startup_result(&descriptor).await.is_ok());
+    let reason = initialize_catalog(&data_dir).expect("the catalog directory blocks rename");
+    assert!(reason.starts_with("catalog_write_failed:"));
+
+    let state = EngramState {
+        catalog_write_error: Some(reason.clone()),
+        ..Default::default()
+    };
+    *state.capture_failure_gate.write().unwrap() = CaptureFailureGateEvaluation::evaluated(false);
+    state.refresh_health_cache();
+    let (status, detail, metrics) = state.health_report();
+    assert_eq!(status, HealthStatus::Degraded);
+    assert_eq!(detail, "The backup catalog could not be written.");
+    assert_eq!(metrics["catalogWriteError"], reason);
+
+    let healthy = EngramState::default();
+    *healthy.capture_failure_gate.write().unwrap() = CaptureFailureGateEvaluation::evaluated(false);
+    healthy.refresh_health_cache();
+    assert_eq!(healthy.health_report().0, HealthStatus::Ok);
+
+    std::fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[test]
+fn startup_removes_retired_claim_cache() {
+    let root = std::env::temp_dir().join(format!(
+        "engram-retired-claims-{}-{}",
+        std::process::id(),
+        hex_bytes(&engram_core::agent_sync::fresh_nonce().unwrap())
+    ));
+    let cache = root.join("claims");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("old-private-row.json"), b"private").unwrap();
+
+    remove_retired_claim_cache(&root).unwrap();
+    assert!(!cache.exists(), "retired private rows must be removed");
+    remove_retired_claim_cache(&root).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

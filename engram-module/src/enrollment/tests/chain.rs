@@ -1,0 +1,239 @@
+use crate::test_support::*;
+use crate::*;
+
+#[test]
+fn the_persisted_root_is_accepted_at_its_own_sequence_number() {
+    let _kdf_slot = crate::test_support::kdf();
+    assert!(check_persisted_root(&chain_hashes(5), 3, [3; 32]).is_ok());
+    assert!(check_persisted_root(&chain_hashes(5), 4, [4; 32]).is_ok());
+}
+
+#[test]
+fn a_head_saved_ahead_of_its_sequence_number_is_repaired_not_refused() {
+    let _kdf_slot = crate::test_support::kdf();
+    // A sync stored the head of record 4, then failed before storing that
+    // record's sequence number, so the stored sequence number is still 2.
+    assert!(check_persisted_root(&chain_hashes(5), 2, [4; 32]).is_ok());
+    assert!(check_persisted_root(&chain_hashes(5), 0, [1; 32]).is_ok());
+}
+
+#[test]
+fn a_served_chain_that_rolled_back_past_the_persisted_root_is_refused() {
+    let _kdf_slot = crate::test_support::kdf();
+    let refused = |chain: &[[u8; 32]], seq, head| {
+        check_persisted_root(chain, seq, head)
+            .expect_err("rollback evidence must be refused")
+            .0
+    };
+    // Shorter than what this device verified: the head is not served.
+    assert_eq!(
+        refused(&chain_hashes(3), 4, [4; 32]),
+        "chain_rollback_detected"
+    );
+    // The head and its sequence number agree, but neither is served.
+    assert_eq!(
+        refused(&chain_hashes(4), 4, [4; 32]),
+        "chain_rollback_detected"
+    );
+    // A fork: the sequence number is served, under a different record.
+    assert_eq!(
+        refused(&chain_hashes(5), 3, [0xEE; 32]),
+        "chain_rollback_detected"
+    );
+    // The head is served, but earlier than this device recorded it.
+    assert_eq!(
+        refused(&chain_hashes(5), 3, [1; 32]),
+        "chain_rollback_detected"
+    );
+    // A sequence number too large to index any chain held in memory.
+    assert_eq!(
+        refused(&chain_hashes(5), u64::MAX, [4; 32]),
+        "chain_rollback_detected"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_io_uncertainty_preserves_generation_and_does_not_block_module() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, ks, generation) = staged_successor_after_published_head();
+    let descriptor = ceremony_test_storage_descriptor(&path);
+    let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+    let expected_journal = make_staged_generation_stale(&path, &state, &ks, &generation);
+    drop(state);
+    let mut unreadable = UnreadablePathGuard::new(&staging_dir);
+    let fault = std::fs::read_dir(&staging_dir)
+        .expect_err("mode 000 must make the staging directory unreadable");
+    assert_eq!(fault.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let startup = production_startup_result_blocking(&descriptor);
+
+    assert!(
+        startup.is_ok(),
+        "an uncertain staging read must not prevent module startup: {startup:?}"
+    );
+    let store = engram_store::EngramStore::open(&descriptor).unwrap();
+    assert!(
+        store
+            .generation(Some(generation.device_seq))
+            .unwrap()
+            .is_some(),
+        "I/O uncertainty must not authorize durable row deletion at startup"
+    );
+    unreadable.restore();
+    let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+    let staging = engram_core::staging::Staging {
+        bmk: &bmk,
+        chunker_bmk_epoch0: &bmk,
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        key_epoch: generation.key_epoch,
+        dir: staging_dir,
+    };
+    assert_eq!(
+        staging.resume().unwrap(),
+        expected_journal,
+        "startup deferral must preserve the exact staged journal"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn fork_registration_retry_preserves_advanced_lease() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state) = ceremony_test_state();
+    let params = json!({"sessionRef": hex16(&[7;16]), "baseTokenHash": hex32(&[8;32])});
+    let first = state.session_fork_publish(&params).unwrap();
+    let id = hex_to_16(first["forkSessionRef"].as_str().unwrap()).unwrap();
+    let store = state.store.as_ref().unwrap();
+    let mut row = store.get_lease_state(id).unwrap().unwrap();
+    row.state = engram_store::LeaseState::Active;
+    row.classification_term = Some(5);
+    store.put_lease_state(&row).unwrap();
+    assert_eq!(state.session_fork_publish(&params).unwrap(), first);
+    assert_eq!(store.get_lease_state(id).unwrap().unwrap(), row);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn takeover_import_guard_names_changed_fields_and_values() {
+    let status = json!({
+        "term": 7,
+        "holder": hex16(&[1; 16]),
+        "expiryDoMs": 200,
+        "nowDoMs": 100,
+        "tokenSeq": 9,
+        "currentObjectId": hex16(&[2; 16]),
+        "currentBlobB3": hex32(&[3; 32]),
+    });
+    let changes = |status: &serde_json::Value| {
+        takeover_import_status_changes(status, 7, [1; 16], 9, [2; 16], [3; 32])
+    };
+    assert!(changes(&status).is_empty());
+    for field in [
+        "term",
+        "holder",
+        "tokenSeq",
+        "currentObjectId",
+        "currentBlobB3",
+    ] {
+        let mut changed = status.clone();
+        changed[field] = serde_json::Value::Null;
+        assert_eq!(
+            changes(&changed),
+            [format!("{field} expected={} observed=null", status[field])]
+        );
+    }
+    for (expiry, now) in [
+        (json!(100), json!(100)),
+        (json!(200), json!(null)),
+        (json!(null), json!(100)),
+    ] {
+        let mut changed = status.clone();
+        changed["expiryDoMs"] = expiry.clone();
+        changed["nowDoMs"] = now.clone();
+        assert_eq!(changes(&changed), [format!(
+                "expiryDoMs expected=>nowDoMs (unsigned clock) observed={expiry}; nowDoMs observed={now}"
+            )]);
+    }
+}
+
+#[test]
+fn incomplete_staging_with_absent_journal_bin_is_still_swept() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, keystore, generation) = staged_successor_after_published_head();
+    make_staged_generation_stale(&path, &state, &keystore, &generation);
+    let journal = path
+        .join("staging")
+        .join(hex16(&generation.pub_id))
+        .join("journal.bin");
+    std::fs::remove_file(journal).unwrap();
+    state.sweep_stale_generations(
+        state.store.as_ref().unwrap(),
+        state.keystore.as_ref().unwrap(),
+    );
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .generation(Some(generation.device_seq))
+        .unwrap()
+        .is_none());
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_staging_defers_sweep_and_resumes_same_journal_after_permissions_return() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, keystore, generation) = staged_successor_after_published_head();
+    make_staged_generation_stale(&path, &state, &keystore, &generation);
+    let staging = path.join("staging").join(hex16(&generation.pub_id));
+    let mut unreadable = UnreadablePathGuard::new(&staging);
+    state.sweep_stale_generations(
+        state.store.as_ref().unwrap(),
+        state.keystore.as_ref().unwrap(),
+    );
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .generation(Some(generation.device_seq))
+        .unwrap()
+        .is_some());
+    unreadable.restore();
+    state.sweep_stale_generations(
+        state.store.as_ref().unwrap(),
+        state.keystore.as_ref().unwrap(),
+    );
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .generation(Some(generation.device_seq))
+        .unwrap()
+        .is_none());
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn only_a_typed_stale_head_refusal_is_retried_by_a_signed_op() {
+    let _kdf_slot = crate::test_support::kdf();
+    assert!(is_stale_control_head_refusal(
+        r#"{"code":"control_head_mismatch"}"#
+    ));
+    assert!(is_stale_control_head_refusal(
+        r#"{"error":"control_head_stale"}"#
+    ));
+    assert!(is_stale_control_head_refusal("control_head_mismatch"));
+    // Free text that mentions a head or staleness is not the typed code.
+    assert!(!is_stale_control_head_refusal(
+        r#"{"code":"quota_below_used","detail":"stale usage head"}"#
+    ));
+    assert!(!is_stale_control_head_refusal("header too large"));
+}

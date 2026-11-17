@@ -1,0 +1,1319 @@
+pub(crate) mod repos;
+pub(crate) mod status;
+
+pub(crate) use repos::*;
+pub(crate) use status::*;
+
+use crate::*;
+
+/// Last-known publication progress, served on the health lane and
+/// `backup.status`. `in_flight` means exactly one thing: a durable
+/// reservation exists for a staged generation that has not published and
+/// that reservation has not lapsed — the state a supervisor cut would
+/// interrupt, and the state a restarted publish resumes from. The batch
+/// counts come from the publish loop's durable transition events (claim
+/// batch persisted, per-batch upload marker recorded) and from the
+/// scheduler/store refresh re-reading those same rows, so a crashed publish
+/// is re-derived after restart instead of frozen at its last event.
+/// `total_batches` is knowable only to the running loop (the declaration is
+/// not in SQLite), so a refresh-derived value leaves it `None` rather than
+/// inventing a denominator.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PublishHealth {
+    pub(crate) in_flight: bool,
+    pub(crate) generation: Option<u64>,
+    pub(crate) claimed_batches: u64,
+    pub(crate) uploaded_batches: u64,
+    pub(crate) total_batches: Option<u64>,
+    /// Unix milliseconds, the same clock the reservation row stores.
+    pub(crate) reservation_expires_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PublishFailure {
+    #[serde(skip)]
+    pub(crate) generation_seq: u64,
+    pub(crate) code: String,
+    /// Unix seconds when the attempt returned a failure.
+    pub(crate) at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) used_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) quota_bytes: Option<u64>,
+    /// When a draining backup wipe reopens backups, in Unix milliseconds.
+    /// Held only in memory: the next attempt reports it again after restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ready_at_ms: Option<u64>,
+}
+
+/// Last-known module state served on the health lane. The supervisor's
+/// health probe has a 5s deadline and runs while long operations hold the
+/// store, so the health path must NEVER touch SQLite, the keystore file,
+/// or config on disk (Health-Path-Rule v2: a busy-but-alive module reads
+/// degraded-at-worst, never unresponsive). The cache refreshes at startup,
+/// after every run, and on scheduler ticks — all off the probe path.
+#[derive(Default, Clone)]
+pub(crate) struct HealthSnapshot {
+    pub(crate) account_id: Option<[u8; 16]>,
+    pub(crate) last_journal: Option<LastJournal>,
+    pub(crate) session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
+    pub(crate) session_backup_blocked: bool,
+    pub(crate) enrolled: bool,
+    /// Set when a keystore file exists but could not be read at the last
+    /// refresh. `enrolled` is then false only because no enrollment could be
+    /// loaded, and health reports an unreadable keystore rather than no setup.
+    pub(crate) keystore_error: Option<String>,
+    pub(crate) staged: u64,
+    pub(crate) staged_unpublished: u64,
+    pub(crate) last_published: Option<u64>,
+    /// Unix seconds of the last COMPLETED publication, from the same store
+    /// read as the counts above. `None` means no generation has ever reached
+    /// the cloud — absence, not a very large age. Capture freshness and
+    /// publish freshness diverge exactly when publication is broken while
+    /// captures keep running, so the health lane tracks both.
+    pub(crate) last_publish_unix: Option<u64>,
+    pub(crate) cloud_configured: bool,
+    /// Whether staged-generation backpressure is holding captures. Derived at
+    /// refresh time so the probe can report it without a store read.
+    pub(crate) capture_halted: bool,
+    /// The durable streak is diagnostic only. Whether it actually closes the
+    /// capture gate comes from CaptureFailureGateEvaluation.
+    pub(crate) capture_failure_count: u64,
+    /// The latest capture attempt's outcome code (`None` for a success or no
+    /// attempt yet). The health probe needs it to tell whether the streak above
+    /// can close the gate at all, and to say when the loop is idle.
+    pub(crate) capture_outcome_code: Option<String>,
+    /// When this snapshot was computed. Because the cache refreshes only
+    /// when a run RETURNS, every field above is frozen for the whole
+    /// duration of a long publish — a multi-hour upload leaves
+    /// `last_published` and `staged_unpublished` reading their pre-run
+    /// values. Reporting the age lets a reader see that the numbers are
+    /// old instead of mistaking them for current, without the probe
+    /// touching the store. `None` before the first refresh.
+    pub(crate) computed_at: Option<std::time::Instant>,
+    /// Publish progress. Unlike the counters above this one DOES advance
+    /// during a run: the publish loop folds each durable transition in as
+    /// it happens, which is precisely when the pre-run counters are frozen
+    /// and the operator asking "is a restart safe" has no other answer.
+    pub(crate) publish: PublishHealth,
+    /// A failed attempt can leave a live reservation without an active upload.
+    /// Cleared by later loop progress or a completed publication, not by refresh.
+    pub(crate) last_publish_failure: Option<PublishFailure>,
+    /// The newest scheduled cloud restorability check, of any outcome.
+    pub(crate) last_verify: Option<engram_store::ScheduledVerifyRow>,
+    /// The newest scheduled check that actually ran (not skipped).
+    pub(crate) last_verify_run: Option<engram_store::ScheduledVerifyRow>,
+    /// Modules (id, rejection reason) whose descriptor was rejected and that
+    /// are being carried forward instead of captured. Empty unless the durable
+    /// descriptor rejection is active; any entry degrades health.
+    pub(crate) descriptor_rejections: Vec<(String, String)>,
+    /// Portable entries the newest generation did not capture because their
+    /// source was absent. A missing source degrades health when the newest
+    /// generation must carry forward an earlier good copy.
+    pub(crate) absent_sources: Vec<AbsentPortableSourceMetric>,
+    /// Page-db entries (id, reason) the newest generation did not capture
+    /// because their `exclude_tables` could not be emptied in the snapshot;
+    /// their last good copy stands in, so new writes are not backed up. Any
+    /// entry degrades health.
+    pub(crate) refused_exclusions: Vec<(String, String)>,
+    pub(crate) repo_limit_skips: Vec<engram_store::GenerationCaptureSkip>,
+}
+
+#[derive(Clone)]
+pub(crate) struct AbsentPortableSourceMetric {
+    pub(crate) entry_id: String,
+    pub(crate) reason: String,
+    pub(crate) ever_captured: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct LastJournal {
+    pub(crate) generation: u64,
+    pub(crate) pub_id: [u8; 16],
+    pub(crate) sizes: Option<engram_core::staging::JournalSizes>,
+    pub(crate) error: Option<String>,
+}
+
+pub(crate) fn journal_size_warning(sizes: Option<engram_core::staging::JournalSizes>) -> bool {
+    sizes.is_some_and(|sizes| {
+        sizes.plaintext_bytes > engram_core::envelope::STAGING_JOURNAL_PLAINTEXT_CAP / 2
+    })
+}
+
+/// `backup.status.descriptorRejection`: the durable record of captures that
+/// met a rejected module descriptor. `active` while the newest generation was
+/// captured with those modules carried forward (or none has been captured
+/// since the rejection); `resolved` once a capture ran with every descriptor
+/// valid. The record is kept after resolution so the history stays readable.
+pub(crate) fn descriptor_rejection_json(
+    rejection: &engram_store::DescriptorRejectionStatus,
+) -> serde_json::Value {
+    json!({
+        "state": if rejection.active() { "active" } else { "resolved" },
+        "count": rejection.count,
+        "lastRejectedUnix": rejection.last_rejected_at,
+        "lastRejectedGeneration": rejection.rejected_generation,
+        "newestGeneration": rejection.newest_generation,
+        "modules": rejection.modules.iter().map(|module| json!({
+            "module": module.module_id,
+            "reason": module.reason,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The newest generation's `portable_source_absent` skips as
+/// `[{entryId, reason}]`, or null when the generation records no skips.
+pub(crate) fn absent_portable_sources_json(
+    row: Option<&engram_store::GenerationRow>,
+) -> serde_json::Value {
+    match row.and_then(|row| row.capture_skips.as_ref()) {
+        None => serde_json::Value::Null,
+        Some(skips) => json!(absent_portable_sources(skips)
+            .into_iter()
+            .map(|source| json!({
+                "entryId": source.entry_id,
+                "reason": source.reason,
+                "everCaptured": source.ever_captured,
+            }))
+            .collect::<Vec<_>>()),
+    }
+}
+
+/// The reason distinguishes a source with no earlier captured copy from one
+/// whose last captured copy is being carried forward.
+pub(crate) fn absent_source_ever_captured(reason: &str) -> bool {
+    !reason.contains("holds no copy") && !reason.contains("no earlier generation holds a copy")
+}
+
+/// Returns each skip caused by an absent portable source, including whether an
+/// earlier generation captured a copy.
+pub(crate) fn absent_portable_sources(
+    skips: &[engram_store::GenerationCaptureSkip],
+) -> Vec<AbsentPortableSourceMetric> {
+    skips_with_cause(
+        skips,
+        engram_store::GenerationCaptureSkipCause::PortableSourceAbsent,
+    )
+    .into_iter()
+    .map(|(entry_id, reason)| AbsentPortableSourceMetric {
+        entry_id,
+        ever_captured: absent_source_ever_captured(&reason),
+        reason,
+    })
+    .collect()
+}
+
+pub(crate) fn absent_sources_degrade_health(sources: &[AbsentPortableSourceMetric]) -> bool {
+    sources.iter().any(|source| source.ever_captured)
+}
+
+/// The newest generation's `page_db_exclusion_refused` skips as
+/// `[{entryId, reason}]`, or null when the generation records no skips.
+pub(crate) fn refused_table_exclusions_json(
+    row: Option<&engram_store::GenerationRow>,
+) -> serde_json::Value {
+    match row.and_then(|row| row.capture_skips.as_ref()) {
+        None => serde_json::Value::Null,
+        Some(skips) => json!(refused_table_exclusions(skips)
+            .into_iter()
+            .map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason}))
+            .collect::<Vec<_>>()),
+    }
+}
+
+/// (entry id, reason) for every skip that records a page-db entry whose
+/// `exclude_tables` could not be emptied in the captured snapshot.
+pub(crate) fn refused_table_exclusions(
+    skips: &[engram_store::GenerationCaptureSkip],
+) -> Vec<(String, String)> {
+    skips_with_cause(
+        skips,
+        engram_store::GenerationCaptureSkipCause::PageDbExclusionRefused,
+    )
+}
+
+pub(crate) fn skips_with_cause(
+    skips: &[engram_store::GenerationCaptureSkip],
+    cause: engram_store::GenerationCaptureSkipCause,
+) -> Vec<(String, String)> {
+    skips
+        .iter()
+        .filter(|skip| skip.cause == cause)
+        .map(|skip| (skip.entry_id.clone(), skip.reason.clone()))
+        .collect()
+}
+
+pub(crate) fn last_journal_json(observation: Option<&LastJournal>) -> serde_json::Value {
+    observation
+        .map(|last| {
+            json!({
+                "generation": last.generation,
+                "state": if last.sizes.is_some() { "observed" } else { "unknown" },
+                "plaintextBytes": last.sizes.map(|sizes| sizes.plaintext_bytes),
+                "sealedBytes": last.sizes.map(|sizes| sizes.sealed_bytes),
+                "plaintextCapBytes": engram_core::envelope::STAGING_JOURNAL_PLAINTEXT_CAP,
+                "warning": last.sizes.map(|sizes| journal_size_warning(Some(sizes))),
+                "error": last.error,
+            })
+        })
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// A recorded scheduled check as `backup.status` and the health metrics show it.
+pub(crate) fn scheduled_verify_json(row: &engram_store::ScheduledVerifyRow) -> serde_json::Value {
+    json!({
+        "attemptedUnix": row.attempted_at,
+        "outcome": row.outcome.as_str(),
+        "generation": row.generation,
+        "source": row.source,
+        "scope": row.scope,
+        "objectsChecked": row.objects_checked,
+        "encodings": row.encodings_json.as_deref()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok()),
+        "failureCount": row.failure_count,
+        "failures": row
+            .failures_json
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok()),
+        "skipReason": row.skip_reason,
+    })
+}
+
+/// `lastVerify`: the newest scheduled check. When that attempt was skipped,
+/// the newest check that actually ran rides along as `lastRun`, so a skip
+/// never hides an earlier failure.
+pub(crate) fn last_verify_json(
+    last_attempt: Option<&engram_store::ScheduledVerifyRow>,
+    last_run: Option<&engram_store::ScheduledVerifyRow>,
+) -> serde_json::Value {
+    let Some(last_attempt) = last_attempt else {
+        return serde_json::Value::Null;
+    };
+    let mut rendered = scheduled_verify_json(last_attempt);
+    if last_attempt.outcome == engram_store::ScheduledVerifyOutcome::Skipped {
+        rendered["lastRun"] = last_run.map_or(serde_json::Value::Null, scheduled_verify_json);
+    }
+    rendered
+}
+
+/// An inconclusive check still needs attention, but a skipped check does not
+/// clear a previous failure or make an offline laptop degraded.
+pub(crate) fn scheduled_verify_degraded(
+    last_run: Option<&engram_store::ScheduledVerifyRow>,
+) -> bool {
+    use engram_store::ScheduledVerifyOutcome as Outcome;
+    last_run.is_some_and(|row| {
+        matches!(
+            row.outcome,
+            Outcome::Failed | Outcome::Inconclusive | Outcome::Unknown
+        )
+    })
+}
+
+/// One whole, human-readable unit keeps the fleet summary easy to scan.
+pub(crate) fn health_age_short(age_secs: u64) -> String {
+    const DAY_SECS: u64 = 24 * 60 * 60;
+    const HOUR_SECS: u64 = 60 * 60;
+    let (count, unit) = if age_secs >= DAY_SECS {
+        (age_secs / DAY_SECS, "day")
+    } else if age_secs >= HOUR_SECS {
+        (age_secs / HOUR_SECS, "hour")
+    } else if age_secs >= 60 {
+        (age_secs / 60, "minute")
+    } else {
+        return "less than a minute".into();
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
+/// Probe-time observations enrich the cached backup snapshot without any I/O.
+pub(crate) struct HealthDetailSnapshot<'a> {
+    pub(crate) backup: &'a HealthSnapshot,
+    pub(crate) now_unix: u64,
+    pub(crate) readiness_refused: bool,
+    pub(crate) catalog_write_failed: bool,
+    pub(crate) capture_failure_halted: Option<bool>,
+}
+
+/// Keep the most consequential conditions on the terminal's single summary
+/// line. Full diagnoses and progress remain available in health metrics.
+pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
+    use engram_core::scheduler::PublishStaleness;
+    let snap = snapshot.backup;
+    let mut conditions = Vec::new();
+    if snapshot.readiness_refused {
+        conditions.push("Readiness was refused".to_string());
+    }
+    if snap.keystore_error.is_some() {
+        conditions.push("The backup keystore could not be read".into());
+    }
+    if snap.capture_halted || snapshot.capture_failure_halted == Some(true) {
+        let reason = match (snap.capture_halted, snapshot.capture_failure_halted) {
+            (true, Some(true)) => {
+                "because uploads are backed up and captures keep failing".to_string()
+            }
+            (true, _) => format!("while {} backups await upload", snap.staged_unpublished),
+            _ => format!(
+                "after {} consecutive capture failures",
+                snap.capture_failure_count
+            ),
+        };
+        conditions.push(format!("Capture halted {reason}"));
+    }
+    let age = snap
+        .last_publish_unix
+        .map(|unix| health_age_short(snapshot.now_unix.saturating_sub(unix)));
+    if let Some(failure) = &snap.last_publish_failure {
+        let mut reason = match failure.code.as_str() {
+            "publish_storage_ceiling_exceeded" => {
+                "Cloud backup paused: account storage limit reached".to_string()
+            }
+            engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => match failure.ready_at_ms {
+                Some(at) => format!(
+                    "Cloud backup paused: a backup wipe is finishing; backups resume in {}",
+                    health_age_short((at / 1000).saturating_sub(snapshot.now_unix))
+                ),
+                None => "Cloud backup paused: a backup wipe is finishing".into(),
+            },
+            engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => {
+                "Cloud backup paused: waiting for a backup wipe to finish; run engram.backup_wipe to complete it".into()
+            }
+            engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => {
+                "Cloud backup retrying after an upload failed".into()
+            }
+            "publish_cloud_unreachable" | "publish_cloud_head_read_failed" => {
+                "Cloud backup failing: the cloud could not be reached".into()
+            }
+            "publish_cloud_token_missing" | "publish_cloud_token_expired" => {
+                "Cloud backup paused: sign-in is required".into()
+            }
+            "publish_cloud_publish_terminal" => {
+                "Cloud backup failing: the cloud refused the backup".into()
+            }
+            "staging_missing" => "Cloud backup failing: local backup files are missing".into(),
+            "stale_dedup_plan" | "stale_publication_base" | "publish_staging_incompatible" => {
+                "Cloud backup retrying: a fresh backup is needed".into()
+            }
+            "publish_reservation_expired" | "publish_reservation_refresh_failed" => {
+                "Cloud backup retrying: the upload reservation expired".into()
+            }
+            code if code.ends_with("_version_mismatch") => {
+                "Cloud backup paused: the backup software needs an update".into()
+            }
+            _ => "Cloud backup failing: the latest attempt did not complete".into(),
+        };
+        if failure.code == "publish_storage_ceiling_exceeded" {
+            if let (Some(used), Some(quota)) = (failure.used_bytes, failure.quota_bytes) {
+                reason.push_str(&format!(
+                    " ({:.1} of {:.1} GB)",
+                    used as f64 / 1_000_000_000.0,
+                    quota as f64 / 1_000_000_000.0
+                ));
+            }
+        }
+        conditions.push(reason);
+    }
+    let staleness = engram_core::scheduler::publish_staleness(
+        snapshot.now_unix * 1000,
+        snap.last_publish_unix.map(|unix| unix * 1000),
+    );
+    if snap.enrolled {
+        match staleness {
+            PublishStaleness::Behind | PublishStaleness::StaleLoud
+                if snap.last_publish_failure.is_some() =>
+            {
+                conditions.push(format!("{} behind", age.as_deref().unwrap_or("falling")));
+            }
+            PublishStaleness::Behind => conditions.push(format!(
+                "Cloud backup {} behind",
+                age.as_deref().unwrap_or("is falling")
+            )),
+            PublishStaleness::StaleLoud => conditions.push(format!(
+                "Cloud backup is stale (last backed up {} ago)",
+                age.as_deref().unwrap_or("an unknown time")
+            )),
+            _ => {}
+        }
+    }
+    let mut uploading =
+        (snap.publish.in_flight && snap.last_publish_failure.is_none()).then(|| {
+            let mut progress = snap.publish.generation.map_or_else(
+                || "uploading a backup".to_string(),
+                |generation| format!("uploading generation {generation}"),
+            );
+            if let Some(total) = snap.publish.total_batches {
+                progress.push_str(&format!(
+                    " ({} of {total} batches)",
+                    snap.publish.uploaded_batches
+                ));
+            }
+            progress
+        });
+    if matches!(
+        staleness,
+        PublishStaleness::Behind | PublishStaleness::StaleLoud
+    ) {
+        if let Some(progress) = uploading.take() {
+            conditions.push(progress);
+        }
+    }
+    if scheduled_verify_degraded(snap.last_verify_run.as_ref()) {
+        let row = snap.last_verify_run.as_ref().unwrap();
+        conditions.push(match row.outcome {
+            engram_store::ScheduledVerifyOutcome::Failed => "Backup verification failed".into(),
+            engram_store::ScheduledVerifyOutcome::Inconclusive
+                if row.scope.as_deref().is_some_and(|scope| {
+                    scope.starts_with("INCONCLUSIVE: cloud_read_error:")
+                        || scope.starts_with("ERROR: cloud_read_error:")
+                }) =>
+            {
+                format!(
+                    "Daily backup check could not read the cloud ({} ago)",
+                    health_age_short(snapshot.now_unix.saturating_sub(row.attempted_at))
+                )
+            }
+            _ => "Backup verification was inconclusive".into(),
+        });
+    }
+    for (module, _) in &snap.descriptor_rejections {
+        conditions.push(format!("{module}'s backup list was rejected"));
+    }
+    if absent_sources_degrade_health(&snap.absent_sources) {
+        conditions.push("Portable backup sources are missing".into());
+    }
+    if !snap.refused_exclusions.is_empty() {
+        conditions.push("Table exclusions were refused".into());
+    }
+    for skip in &snap.repo_limit_skips {
+        conditions.push(skip.reason.clone());
+    }
+    if snapshot.catalog_write_failed {
+        conditions.push("The backup catalog could not be written".into());
+    }
+    if snap.session_backup_blocked {
+        conditions.push("Session backup is waiting for lease recovery or upload".into());
+    } else if !snap.session_history_errors.is_empty() {
+        conditions.push("Session backup is blocked".into());
+    }
+    if journal_size_warning(snap.last_journal.as_ref().and_then(|last| last.sizes)) {
+        conditions.push("The backup journal is nearing its size limit".into());
+    }
+    if snap.enrolled && snapshot.capture_failure_halted.is_none() {
+        conditions.push("Capture safety checks have not run yet".into());
+    }
+    // A live upload is useful alongside a recency warning, but must not hide
+    // a higher-priority fault such as an unreadable keystore.
+    if let Some(progress) = uploading {
+        conditions.push(progress);
+    }
+    if conditions.is_empty()
+        || (conditions.len() == 1 && snap.publish.in_flight && snap.last_publish_failure.is_none())
+    {
+        let baseline = if !snap.enrolled {
+            "Not set up for cloud backup".to_string()
+        } else if let Some(age) = age {
+            format!("Backed up {age} ago")
+        } else {
+            "No cloud backup has completed yet".into()
+        };
+        conditions.insert(0, baseline);
+    }
+
+    let mut shown = conditions.len().min(2);
+    loop {
+        let hidden = conditions.len() - shown;
+        let suffix = if hidden > 0 {
+            format!(", and {hidden} more.")
+        } else {
+            ".".into()
+        };
+        let summary = conditions[..shown].join("; ");
+        if summary.chars().count() + suffix.len() <= 160 {
+            return summary + &suffix;
+        }
+        if shown > 1 {
+            shown -= 1;
+        } else {
+            let shortened: String = summary.chars().take(160 - suffix.len()).collect();
+            let end = shortened.rfind(' ').unwrap_or(shortened.len());
+            return shortened[..end].to_string() + &suffix;
+        }
+    }
+}
+
+/// Render the failure loop's durable cost and cadence.
+///
+/// Averages use only attempts whose cost was measured; `measuredAttempts` makes
+/// partial coverage explicit. Cadence spans every failure in the streak because
+/// it is a property of the scheduler loop. With fewer than two failures, cadence
+/// and hourly rates remain absent rather than inventing a configured interval.
+pub(crate) fn capture_standing_cost(
+    row: &engram_store::CaptureAttemptRow,
+    gate: CaptureFailureGateEvaluation,
+) -> serde_json::Value {
+    let cadence_seconds = row.streak_started_at.and_then(|started_at| {
+        let intervals = row.consecutive_failures.checked_sub(1)?;
+        (intervals > 0).then(|| row.attempted_at.saturating_sub(started_at) / intervals)
+    });
+    let average = |total: Option<u64>| {
+        total.and_then(|total| (row.measured_attempts > 0).then(|| total / row.measured_attempts))
+    };
+    let bytes_read_per_attempt = average(row.streak_bytes_read);
+    let bytes_written_per_attempt = average(row.streak_bytes_written);
+    let hourly_rate = |bytes: Option<u64>| {
+        bytes.zip(cadence_seconds).and_then(|(bytes, cadence)| {
+            (cadence > 0).then(|| {
+                let per_hour = (u128::from(bytes) * 60 * 60) / u128::from(cadence);
+                u64::try_from(per_hour).unwrap_or(u64::MAX)
+            })
+        })
+    };
+    let state = if row.consecutive_failures >= CAPTURE_FAILURE_CEILING {
+        match gate.halted() {
+            Some(true) => "halted",
+            Some(false) => "retrying",
+            None => "not_evaluated",
+        }
+    } else if row.consecutive_failures > 0 {
+        "retrying"
+    } else if row.recovered_at.is_some() {
+        "recovered"
+    } else {
+        "idle"
+    };
+    json!({
+        "state": state,
+        "failureCeiling": CAPTURE_FAILURE_CEILING,
+        "failureGateState": gate.state_name(),
+        "failureGateAgeMs": gate.age().map(|age| age.as_millis() as u64),
+        "attemptsSinceSuccess": row.consecutive_failures,
+        "firstFailureAt": row.streak_started_at,
+        "cadenceSeconds": cadence_seconds,
+        "measuredAttempts": row.measured_attempts,
+        "bytesReadPerAttempt": bytes_read_per_attempt,
+        "bytesWrittenPerAttempt": bytes_written_per_attempt,
+        "bytesReadPerHour": hourly_rate(bytes_read_per_attempt),
+        "bytesWrittenPerHour": hourly_rate(bytes_written_per_attempt),
+        "lastAttemptBytesRead": row.last_bytes_read,
+        "lastAttemptBytesWritten": row.last_bytes_written,
+    })
+}
+
+/// How a capture outcome should read on the status surface.
+///
+/// The default arm fails toward alarm. An unclassified code renders as halted,
+/// never as routine: an unknown code reading as routine is precisely the silent
+/// failure this classification exists to prevent.
+pub(crate) fn capture_outcome_class(code: &str) -> &'static str {
+    match code {
+        "running" => "running",
+        // The loop ran and had nothing to do. Not a refusal; its TIMESTAMP is
+        // the live-producer proof that the capture loop is reaching the funnel.
+        engram_store::NOTHING_TO_CAPTURE_CODE => "routine",
+        engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => "transient",
+        // The account is finishing a backup wipe; the capture staged locally
+        // and publishes once the cloud reopens backups.
+        engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => "transient",
+        // A backup wipe is recorded but not finished; the capture staged
+        // locally and publishes once the wipe completes.
+        engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => "transient",
+        // The cloud refused reuse of objects it no longer holds; the plan was
+        // retired and its stale dedup rows evicted, so the next capture plans
+        // without them. It earns no strike, so it cannot close the capture
+        // failure gate on the re-capture that repairs it. A sequence that
+        // does not converge ends as stale_dedup_plan_degraded, which does.
+        engram_store::STALE_DEDUP_PLAN_CODE => "transient",
+        // A caller sent a malformed request. Nothing about the box is wrong.
+        "invalid_request" => "caller",
+        // Configuration, not failure: the module cannot capture until an
+        // operator acts, and it will not start on its own.
+        "not_enrolled" | "no_storage" => "unconfigured",
+        // Real failures (capture_failed, dedup_map_unreadable,
+        // store_unreadable, keystore_unreadable, stale_dedup_plan_degraded and
+        // any code not named above): repeated scheduler attempts are bounded
+        // and reported as halted until a successful capture or recovery
+        // witness clears the circuit.
+        _ => "halted",
+    }
+}
+
+/// Install a refreshed health snapshot without losing publish progress
+/// events that arrived while the refresh was reading the store.
+pub(crate) fn install_health_refresh(
+    cache: &std::sync::RwLock<HealthSnapshot>,
+    prior_publish: PublishHealth,
+    prior_publish_failure: Option<PublishFailure>,
+    mut snapshot: HealthSnapshot,
+) {
+    if let Ok(mut guard) = cache.write() {
+        // Publish events can arrive while SQLite is being read. Keep those newer
+        // events rather than replacing them with the earlier durable observation.
+        if guard.publish != prior_publish {
+            snapshot.publish = guard.publish;
+        }
+        if guard.last_publish_failure != prior_publish_failure {
+            snapshot.last_publish_failure = guard.last_publish_failure.clone();
+        }
+        snapshot
+            .session_history_errors
+            .extend(guard.session_history_errors.clone());
+        *guard = snapshot;
+    }
+}
+
+impl EngramState {
+    /// Health answers from the cached snapshot and atomics only: no store,
+    /// keystore, or config I/O. Degraded service is reported without asking
+    /// the supervisor to restart a responsive module or interrupt an upload.
+    pub(crate) fn health_report(&self) -> (HealthStatus, String, serde_json::Value) {
+        let mut snap = self
+            .health_cache
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        if let Ok(progress) = self.session_progress_health.lock() {
+            snap.session_backup_blocked |=
+                !progress.renewal_errors.is_empty() || !progress.upload_errors.is_empty();
+        }
+        let capture_failure_gate = self.capture_failure_gate_evaluation();
+        // A refreshed snapshot below the failure ceiling proves the gate open:
+        // the gate can only hold at the ceiling. That proof wins over the
+        // scheduler's cached verdict, which is only re-evaluated when a capture
+        // is due. A manual `backup.run` that succeeds resets the streak, and
+        // without this the cached "halted" verdict would stay on health until
+        // the next due capture, about a day later. A real failure streak at the
+        // ceiling keeps the cached verdict, or unknown before the first one.
+        let streak_below_ceiling = snap.computed_at.is_some()
+            && !failure_streak_can_close_capture_gate(
+                snap.capture_outcome_code.as_deref(),
+                snap.capture_failure_count,
+            );
+        let capture_failure_halted = if streak_below_ceiling {
+            Some(false)
+        } else {
+            capture_failure_gate.halted()
+        };
+        let active_run = self.active_run.load(std::sync::atomic::Ordering::Acquire);
+        let captures_running = (active_run == RunKind::Backup.metric_code()) as u8;
+        let oldest_op = self.in_flight_ops.lock().ok().and_then(|ops| {
+            ops.values()
+                .max_by_key(|(_, started)| started.elapsed())
+                .map(|(method, started)| (method.clone(), started.elapsed().as_millis() as u64))
+        });
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let publish_state = engram_core::scheduler::publish_staleness(
+            now_unix * 1000,
+            snap.last_publish_unix.map(|unix| unix * 1000),
+        );
+        let publish_age_secs = snap
+            .last_publish_unix
+            .map(|unix| now_unix.saturating_sub(unix));
+        // Never published is informational during a fresh enrollment. A stale
+        // publication is degraded even while an upload is working to catch up.
+        let publish_loud = matches!(
+            publish_state,
+            engram_core::scheduler::PublishStaleness::Behind
+                | engram_core::scheduler::PublishStaleness::StaleLoud
+        );
+        let verify_degraded = scheduled_verify_degraded(snap.last_verify_run.as_ref());
+        let keystore_unreadable = snap.keystore_error.is_some();
+        let journal_large =
+            journal_size_warning(snap.last_journal.as_ref().and_then(|last| last.sizes));
+        let readiness_refusal = self
+            .readiness_refusal
+            .read()
+            .map(|refusal| refusal.clone())
+            .unwrap_or_default();
+        let sweep_halted = cloud::sweep_halted(snap.account_id);
+        let recovery_pending = self.restore_recovery_refusal();
+        let status = if recovery_pending.is_none()
+            && sweep_halted.is_none()
+            && !snap.capture_halted
+            && capture_failure_halted == Some(false)
+            && !publish_loud
+            // A draining backup wipe is an operator's clean start, not a
+            // failure: captures stage and publish once the cloud reopens.
+            && snap.last_publish_failure.as_ref().is_none_or(|failure| {
+                failure.code == engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE
+                    || failure.code == engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE
+            })
+            && !verify_degraded
+            && !keystore_unreadable
+            && !journal_large
+            && snap.session_history_errors.is_empty()
+            && !snap.session_backup_blocked
+            && snap.descriptor_rejections.is_empty()
+            && !absent_sources_degrade_health(&snap.absent_sources)
+            && snap.refused_exclusions.is_empty()
+            && snap.repo_limit_skips.is_empty()
+            && readiness_refusal.is_none()
+            && self.catalog_write_error.is_none()
+        {
+            HealthStatus::Ok
+        } else {
+            HealthStatus::Degraded
+        };
+        let mut detail = health_detail(&HealthDetailSnapshot {
+            backup: &snap,
+            now_unix,
+            readiness_refused: readiness_refusal.is_some(),
+            catalog_write_failed: self.catalog_write_error.is_some(),
+            capture_failure_halted,
+        });
+        if let Some((_, reason)) = recovery_pending {
+            detail = format!("{reason}. {detail}");
+        }
+        if let Some(halt) = &sweep_halted {
+            detail = format!(
+                "Cloud cleanup stopped: {}; it needs an operator. {detail}",
+                halt.reason
+            );
+        }
+        let capture_halted = if snap.capture_halted {
+            Some(true)
+        } else {
+            capture_failure_halted
+        };
+        let capture_idle =
+            snap.capture_outcome_code.as_deref() == Some(engram_store::NOTHING_TO_CAPTURE_CODE);
+        let mut metrics = json!({
+            "sweepHalted": sweep_halted,
+            "lastJournal": last_journal_json(snap.last_journal.as_ref()),
+            "journalWarningReason": if journal_large { Some("journal_plaintext_above_half_cap") } else { None },
+            // Enrollment is unknown, not false, when the keystore is unreadable.
+            "enrolled": if keystore_unreadable { serde_json::Value::Null } else { json!(snap.enrolled) },
+            "staged": snap.staged,
+            "lastPublished": snap.last_published,
+            "cloudConfigured": snap.cloud_configured,
+            "captureBackpressureLimit": BACKPRESSURE_CAPTURE_LIMIT,
+            "captureFailureCeiling": CAPTURE_FAILURE_CEILING,
+            "keystoreError": snap.keystore_error,
+            "catalogWriteError": self.catalog_write_error,
+            "descriptorRejections": snap.descriptor_rejections.iter().map(|(module_id, reason)| json!({"module": module_id, "reason": reason})).collect::<Vec<_>>(),
+            "absentPortableSources": snap.absent_sources.iter().map(|source| json!({"entryId": source.entry_id, "reason": source.reason, "everCaptured": source.ever_captured})).collect::<Vec<_>>(),
+            "refusedTableExclusions": snap.refused_exclusions.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
+            "repoBackupSkips": snap.repo_limit_skips.iter().map(repo_budget::skip_json).collect::<Vec<_>>(),
+            "sessionHistoryErrors": snap.session_history_errors.iter().map(|(session, message)| json!({"sessionRef":hex16(session),"code":session_writer_stop_code(message),"message":message})).collect::<Vec<_>>(),
+            "sessionBackupBlocked": snap.session_backup_blocked,
+            "capturesRunning": captures_running,
+            "stagedUnpublished": snap.staged_unpublished,
+            "captureHalted": capture_halted,
+            "captureBackpressureHalted": snap.capture_halted,
+            "captureFailureCeilingReached": capture_failure_halted,
+            "captureFailureGateState": capture_failure_gate.state_name(),
+            "captureFailureGateAgeMs": capture_failure_gate
+                .age()
+                .map(|age| age.as_millis() as u64),
+            "captureConsecutiveFailures": snap.capture_failure_count,
+            "captureIdle": capture_idle,
+            // Null ages mean no completed cloud backup, not a very old backup.
+            "lastPublishUnix": snap.last_publish_unix,
+            "publishAgeSeconds": publish_age_secs,
+            "publishing": publish_metrics_json(&snap.publish, now_unix),
+            "lastPublishFailure": snap.last_publish_failure,
+            "publishStaleness": match publish_state {
+                engram_core::scheduler::PublishStaleness::NeverPublished => "never_published",
+                engram_core::scheduler::PublishStaleness::Fresh => "fresh",
+                engram_core::scheduler::PublishStaleness::Behind => "behind",
+                engram_core::scheduler::PublishStaleness::StaleLoud => "stale",
+            },
+            // Publish progress and activeRunKind show what continued while
+            // a long run froze the cached counters.
+            "snapshotAgeMs": snap
+                .computed_at
+                .map(|at| at.elapsed().as_millis() as u64)
+                .unwrap_or(0),
+            "activeRunKind": match active_run {
+                0 => serde_json::Value::Null,
+                code => json!(RunKind::name_for_metric_code(code)),
+            },
+            "activeRunCode": (active_run != 0).then_some(active_run),
+            "unrecoveredRestoreRuns": self.unrecovered_restore_runs.load(std::sync::atomic::Ordering::Relaxed),
+            "lastVerify": last_verify_json(
+                snap.last_verify.as_ref(),
+                snap.last_verify_run.as_ref(),
+            ),
+        });
+        if let Some((method, age_ms)) = oldest_op {
+            metrics["oldestOpMethod"] = json!(method);
+            metrics["oldestOpAgeMs"] = json!(age_ms);
+        }
+        metrics["readinessRefused"] = json!(readiness_refusal);
+        metrics["restoreRecoveryFailures"] = self.restore_recovery_failures_json();
+        (status, detail, metrics)
+    }
+
+    /// Fold one durable publish transition into the health snapshot. The publish
+    /// loop calls this after its store write, so the probe stays free of I/O and
+    /// reported progress never runs ahead of the persisted rows.
+    pub(crate) fn record_publish_progress(&self, event: cloud::PublishProgress) {
+        use cloud::PublishProgress as P;
+        let mut clear_failure = false;
+        {
+            let Ok(mut snap) = self.health_cache.write() else {
+                return;
+            };
+            match event {
+                // A fresh reservation (initial, replayed, or rotated) restarts
+                // the batch counters; the loop re-emits every already-durable
+                // batch as it walks, so the prefix counts rebuild immediately.
+                P::Reserved {
+                    generation,
+                    expires_at_ms,
+                    total_batches,
+                } => {
+                    clear_failure = true;
+                    snap.last_publish_failure = None;
+                    snap.publish = PublishHealth {
+                        in_flight: true,
+                        generation: Some(generation),
+                        claimed_batches: 0,
+                        uploaded_batches: 0,
+                        total_batches: Some(total_batches),
+                        reservation_expires_at_ms: Some(expires_at_ms),
+                    };
+                }
+                // Events from a superseded publication (an older generation
+                // resumed late) must not scribble over the current one.
+                P::Claimed {
+                    generation,
+                    claimed,
+                } if snap.publish.generation == Some(generation) => {
+                    clear_failure = true;
+                    snap.last_publish_failure = None;
+                    snap.publish.claimed_batches = claimed;
+                }
+                P::Uploaded {
+                    generation,
+                    uploaded,
+                } if snap.publish.generation == Some(generation) => {
+                    clear_failure = true;
+                    snap.last_publish_failure = None;
+                    snap.publish.uploaded_batches = uploaded;
+                }
+                _ => {}
+            }
+        }
+        if clear_failure {
+            self.persist_last_publish_failure(None);
+        }
+    }
+
+    pub(crate) fn persist_last_publish_failure(&self, failure: Option<&PublishFailure>) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let result = match failure {
+            Some(failure) => store.put_last_publish_failure(&engram_store::LastPublishFailureRow {
+                generation_seq: failure.generation_seq,
+                code: failure.code.clone(),
+                at: failure.at,
+                used_bytes: failure.used_bytes,
+                quota_bytes: failure.quota_bytes,
+            }),
+            None => store.clear_last_publish_failure(),
+        };
+        if let Err(error) = result {
+            eprintln!("engram: could not persist last publish failure: {error}");
+        }
+    }
+
+    pub(crate) fn update_last_publish_failure(&self, failure: Option<PublishFailure>) {
+        if let Ok(mut snap) = self.health_cache.write() {
+            snap.last_publish_failure = failure.clone();
+        }
+        self.persist_last_publish_failure(failure.as_ref());
+    }
+
+    pub(crate) fn load_last_publish_failure(&self) -> Option<PublishFailure> {
+        let store = self.store.as_ref()?;
+        let failure = match store.last_publish_failure() {
+            Ok(Some(failure)) => failure,
+            Ok(None) => return None,
+            Err(error) => {
+                eprintln!("engram: startup could not read last publish failure: {error}");
+                return None;
+            }
+        };
+        match store.unpublished_generation(Some(failure.generation_seq)) {
+            Ok(Some(_)) => Some(PublishFailure {
+                generation_seq: failure.generation_seq,
+                code: failure.code,
+                at: failure.at,
+                used_bytes: failure.used_bytes,
+                quota_bytes: failure.quota_bytes,
+                ready_at_ms: None,
+            }),
+            Ok(None) => {
+                if let Err(error) = store.clear_last_publish_failure() {
+                    eprintln!("engram: could not clear obsolete last publish failure: {error}");
+                }
+                None
+            }
+            Err(error) => {
+                eprintln!("engram: startup could not validate last publish failure: {error}");
+                Some(PublishFailure {
+                    generation_seq: failure.generation_seq,
+                    code: failure.code,
+                    at: failure.at,
+                    used_bytes: failure.used_bytes,
+                    quota_bytes: failure.quota_bytes,
+                    ready_at_ms: None,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn record_publish_outcome(
+        &self,
+        generation_seq: u64,
+        result: &Result<Option<serde_json::Value>, (String, String)>,
+        quota: Option<(u64, u64)>,
+    ) {
+        match result {
+            Err(error) => {
+                let code = publish_phase_error(error.clone()).0;
+                let ready_at_ms = (code == engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE)
+                    .then(|| cloud::backup_wipe_ready_at_ms(&error.1))
+                    .flatten();
+                self.update_last_publish_failure(Some(PublishFailure {
+                    generation_seq,
+                    code,
+                    at: unix_now_secs().max(0) as u64,
+                    used_bytes: quota.map(|(used, _)| used),
+                    quota_bytes: quota.map(|(_, quota)| quota),
+                    ready_at_ms,
+                }));
+            }
+            Ok(Some(_)) => self.update_last_publish_failure(None),
+            Ok(None) => {}
+        }
+    }
+
+    /// Read the durable publication progress: the live reservation and its
+    /// claim-batch tallies. Runs on the status op and the snapshot refresh —
+    /// both allowed store I/O — never on the health probe path.
+    ///
+    /// The derivation starts from the RESERVATIONS, not from the newest
+    /// staged generation: with several generations staged, the one holding
+    /// the live reservation is whichever a publish is (or was last) working
+    /// on — a resumed or drained older generation, not necessarily the
+    /// newest. Answering idle because the newest staged row has no
+    /// reservation while an older one's reservation is live would be a false
+    /// all-clear on exactly the restart-safety question this field answers.
+    ///
+    /// A reservation whose expiry has passed reports as idle: it cannot be
+    /// replayed (the publish path rotates or recaptures it), so calling it
+    /// IN_FLIGHT would pin the health line on a publish that is not running
+    /// and cannot resume. This expiry check, not a timer, is what bounds a
+    /// stale IN_FLIGHT after a crash.
+    ///
+    /// Several live reservations on DIFFERENT generations can coexist only
+    /// when an abandoned publish's generation escaped the post-publish
+    /// sweep (runs are RunGuard-serialized, and a successful publish sweeps
+    /// the other staged rows). The one with claim batches — and among
+    /// those the most progressed — is the one uploads ran under, so it is
+    /// the honest answer to "what would a restart interrupt".
+    pub(crate) fn durable_publish_progress(&self) -> Result<Option<PublishHealth>, String> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(None);
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        let progress = store
+            .publication_progress(now_ms)
+            .map_err(|error| format!("reading publication progress: {error}"))?;
+        let mut best: Option<PublishHealth> = None;
+        for row in progress {
+            let candidate = PublishHealth {
+                in_flight: true,
+                generation: Some(row.generation_seq),
+                claimed_batches: row.claimed_batches,
+                uploaded_batches: row.uploaded_batches,
+                total_batches: None,
+                reservation_expires_at_ms: Some(row.expires_at),
+            };
+            let better = match &best {
+                None => true,
+                Some(current) => {
+                    (
+                        candidate.claimed_batches,
+                        candidate.reservation_expires_at_ms,
+                    ) > (current.claimed_batches, current.reservation_expires_at_ms)
+                }
+            };
+            if better {
+                best = Some(candidate);
+            }
+        }
+        Ok(best)
+    }
+
+    /// Recompute the health snapshot from real state. Runs at startup,
+    /// after every run completes, and on every scheduler tick — never on
+    /// the health probe path.
+    ///
+    /// The tick refresh is load-bearing, not belt-and-braces: the other two
+    /// sites fire only when a run RETURNS, so a module that has stopped
+    /// starting runs stops refreshing entirely. That is precisely the
+    /// backpressure state, where the gauge would otherwise freeze at the
+    /// moment the stall began and report it forever as current.
+    ///
+    /// The publish field is re-derived from the durable reservation and
+    /// claim-batch rows here, which is also what reports a publish resumed
+    /// (or orphaned) across a process restart: the rows survive, so the
+    /// derivation does.
+    pub(crate) fn refresh_health_cache(&self) {
+        let (prior_publish, prior_publish_failure, startup_refresh) = self
+            .health_cache
+            .read()
+            .map(|cache| {
+                (
+                    cache.publish,
+                    cache.last_publish_failure.clone(),
+                    cache.computed_at.is_none(),
+                )
+            })
+            .unwrap_or_default();
+        let (enrolled, keystore_error, account_id) = match self.enrollment_checked() {
+            Ok(enrollment) => (
+                enrollment.is_some(),
+                None,
+                enrollment.map(|ks| ks.account_id),
+            ),
+            Err((_, detail)) => (false, Some(detail), None),
+        };
+        // A store that cannot be read must not become a snapshot that reads
+        // as "never published, nothing staged, nothing halted". Every one of
+        // those defaults is also a legitimate value on a fresh account, so a
+        // fabricated snapshot is indistinguishable from a true one -- and it
+        // would stamp computed_at, so the age gauge would call it fresh. On
+        // a read failure the previous snapshot stands and its age keeps
+        // growing, which is the one signal that says "refresh is failing"
+        // rather than "nothing is happening".
+        let (stats, capture_failure_count, capture_outcome_code) = match self.store.as_ref() {
+            None => (engram_store::GenerationStats::default(), 0, None),
+            Some(store) => {
+                let stats = match store.generation_stats() {
+                    Ok(stats) => stats,
+                    Err(error) => {
+                        eprintln!(
+                            "engram: health refresh skipped, generation stats unreadable: {error}"
+                        );
+                        return;
+                    }
+                };
+                let (failures, outcome_code) = match store.capture_attempt() {
+                    Ok(attempt) => attempt
+                        .map(|a| (a.consecutive_failures, a.outcome_code))
+                        .unwrap_or((0, None)),
+                    Err(error) => {
+                        eprintln!(
+                            "engram: health refresh skipped, capture attempt unreadable: {error}"
+                        );
+                        return;
+                    }
+                };
+                (stats, failures, outcome_code)
+            }
+        };
+        // Publish progress from the durable rows, so a publish orphaned by
+        // a crash or panic is re-derived rather than frozen at its last
+        // event (and one that completed or was abandoned reads idle). A read
+        // failure keeps the PREVIOUS publish field for the same reason the
+        // whole refresh keeps the previous snapshot on failure: a fabricated
+        // idle would be indistinguishable from a true one.
+        let publish = match self.durable_publish_progress() {
+            Ok(Some(mut progress)) => {
+                // Only the running loop knows the declaration's batch count;
+                // carry it across refreshes while the same generation is
+                // still the one in flight.
+                if let Ok(previous) = self.health_cache.read() {
+                    if previous.publish.in_flight
+                        && previous.publish.generation == progress.generation
+                    {
+                        progress.total_batches = previous.publish.total_batches;
+                    }
+                }
+                progress
+            }
+            Ok(None) => PublishHealth::default(),
+            Err(error) => {
+                eprintln!("engram: health refresh kept prior publish progress: {error}");
+                self.health_cache
+                    .read()
+                    .map(|previous| previous.publish)
+                    .unwrap_or_default()
+            }
+        };
+        // A failed read keeps the previous values for the reason the publish
+        // field does: an absent verdict would read as "never checked".
+        let (last_verify, last_verify_run) = match self.store.as_ref() {
+            None => (None, None),
+            Some(store) => match (
+                store.last_scheduled_verify(),
+                store.last_run_scheduled_verify(),
+            ) {
+                (Ok(last), Ok(run)) => (last, run),
+                (Err(error), _) | (_, Err(error)) => {
+                    eprintln!("engram: health refresh kept prior scheduled verify: {error}");
+                    self.health_cache
+                        .read()
+                        .map(|previous| {
+                            (
+                                previous.last_verify.clone(),
+                                previous.last_verify_run.clone(),
+                            )
+                        })
+                        .unwrap_or_default()
+                }
+            },
+        };
+        let prior_journal = self
+            .health_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.last_journal.clone());
+        let last_journal = match self.store.as_ref().map(|store| store.generation(None)) {
+            Some(Ok(Some(row))) => {
+                // Committed generation journals are immutable. Reuse their measured
+                // sizes on ticks instead of decrypting a large journal repeatedly.
+                if prior_journal
+                    .as_ref()
+                    .is_some_and(|last| last.pub_id == row.pub_id && last.sizes.is_some())
+                {
+                    prior_journal
+                } else {
+                    let read = self
+                        .enrollment_checked()
+                        .map_err(|(_, error)| error)
+                        .and_then(|ks| ks.ok_or_else(|| "not enrolled".to_string()))
+                        .and_then(|ks| self.resume_generation_journal(&row, &ks));
+                    let (sizes, error) = match read {
+                        Ok((_, sizes)) => (Some(sizes), None),
+                        Err(error) => (None, Some(error)),
+                    };
+                    Some(LastJournal {
+                        generation: row.device_seq,
+                        pub_id: row.pub_id,
+                        sizes,
+                        error,
+                    })
+                }
+            }
+            Some(Err(error)) => {
+                eprintln!("engram: health refresh kept prior journal sizes: {error}");
+                prior_journal
+            }
+            _ => None,
+        };
+        // A read failure keeps the previous value: an empty list would read as
+        // "every descriptor is valid".
+        let descriptor_rejections = match self
+            .store
+            .as_ref()
+            .map(engram_store::EngramStore::descriptor_rejection_status)
+        {
+            None | Some(Ok(None)) => Vec::new(),
+            Some(Ok(Some(rejection))) if rejection.active() => rejection
+                .modules
+                .into_iter()
+                .map(|module| (module.module_id, module.reason))
+                .collect(),
+            Some(Ok(Some(_))) => Vec::new(),
+            Some(Err(error)) => {
+                eprintln!("engram: health refresh kept prior descriptor rejection: {error}");
+                self.health_cache
+                    .read()
+                    .map(|previous| previous.descriptor_rejections.clone())
+                    .unwrap_or_default()
+            }
+        };
+        // A failed read keeps the previous list: an empty one would read as
+        // "every portable source is present".
+        let (absent_sources, refused_exclusions, repo_limit_skips) =
+            match self.store.as_ref().map(|store| store.generation(None)) {
+                None | Some(Ok(None)) => (Vec::new(), Vec::new(), Vec::new()),
+                Some(Ok(Some(row))) => {
+                    let skips = row.capture_skips.as_deref().unwrap_or_default();
+                    (
+                        absent_portable_sources(skips),
+                        refused_table_exclusions(skips),
+                        skips
+                            .iter()
+                            .filter(|skip| {
+                                skip.cause
+                                    == engram_store::GenerationCaptureSkipCause::RepoOverBackupLimit
+                            })
+                            .cloned()
+                            .collect(),
+                    )
+                }
+                Some(Err(error)) => {
+                    eprintln!(
+                        "engram: health refresh kept prior absent sources and refused \
+                         exclusions: {error}"
+                    );
+                    self.health_cache
+                        .read()
+                        .map(|previous| {
+                            (
+                                previous.absent_sources.clone(),
+                                previous.refused_exclusions.clone(),
+                                previous.repo_limit_skips.clone(),
+                            )
+                        })
+                        .unwrap_or_default()
+                }
+            };
+        let last_publish_failure = if startup_refresh {
+            self.load_last_publish_failure()
+        } else {
+            prior_publish_failure.clone()
+        };
+        let snapshot = HealthSnapshot {
+            account_id,
+            last_journal,
+            session_history_errors: self.session_history_errors(),
+            session_backup_blocked: self.session_backup_blocked(),
+            enrolled,
+            keystore_error,
+            staged: stats.staged,
+            staged_unpublished: stats.staged_unpublished,
+            last_published: stats.last_published,
+            last_publish_unix: stats.last_publish_unix,
+            cloud_configured: cloud_configured(&json!({})),
+            // Store-backed values are read here, off the health lane. The probe
+            // itself remains a cache/atomic-only operation under its five-second
+            // bound; the environment-dependent failure verdict lives in its own
+            // scheduler-written in-memory cache.
+            capture_halted: stats.staged_unpublished >= BACKPRESSURE_CAPTURE_LIMIT,
+            capture_failure_count,
+            capture_outcome_code,
+            computed_at: Some(std::time::Instant::now()),
+            publish,
+            last_publish_failure,
+            last_verify,
+            last_verify_run,
+            descriptor_rejections,
+            absent_sources,
+            refused_exclusions,
+            repo_limit_skips,
+        };
+        install_health_refresh(
+            &self.health_cache,
+            prior_publish,
+            prior_publish_failure,
+            snapshot,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests;

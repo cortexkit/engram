@@ -1,0 +1,522 @@
+use crate::*;
+
+pub(crate) const DEFAULT_MODULE_ID: &str = "engram";
+
+pub(crate) const BACKUP_STATUS_OP: &str = "backup.status";
+
+pub(crate) const BACKUP_RUN_OP: &str = "backup.run";
+
+pub(crate) const BACKUP_PUBLISH_OP: &str = "backup.publish";
+
+pub(crate) const BACKUP_STATUS_REUSED_OBJECTS_PATH: [&str; 2] = ["lastGeneration", "reusedObjects"];
+
+pub(crate) const EXPORT_GENERATION_OP: &str = "engram.export_generation";
+
+pub(crate) const GENERATION_RETIREMENT_BACKFILL_OP: &str = "engram.generation_retirement_backfill";
+
+pub(crate) const RESTORE_RUN_OP: &str = "restore.run";
+
+pub(crate) const RESTORE_UNIT_OP: &str = "restore.unit";
+
+pub(crate) const RETENTION_SET_OP: &str = "engram.retention_set";
+
+pub(crate) const ENROLL_OP: &str = "engram.enroll";
+
+pub(crate) const VERIFY_OP: &str = "backup.verify";
+
+pub(crate) const RECOVER_OP: &str = "engram.recover";
+
+pub(crate) const ENROLL_REQUEST_OP: &str = "engram.enroll_request";
+
+pub(crate) const ENROLL_CHALLENGE_OP: &str = "engram.enroll_challenge";
+
+pub(crate) const ENROLL_APPROVE_OP: &str = "engram.enroll_approve";
+
+pub(crate) const ENROLL_COMPLETE_OP: &str = "engram.enroll_complete";
+
+pub(crate) const REVOKE_OP: &str = "engram.revoke";
+
+pub(crate) const RECOVERY_CONFIRM_OP: &str = "engram.recovery_confirm";
+
+pub(crate) const PURGE_OP: &str = "engram.purge";
+
+pub(crate) const BACKUP_WIPE_OP: &str = "engram.backup_wipe";
+
+pub(crate) const UNENROLL_OP: &str = "engram.unenroll";
+
+pub(crate) const QUOTA_SET_OP: &str = "engram.quota_set";
+
+pub(crate) const SESSION_ADMIT_OP: &str = "session.admit";
+
+pub(crate) const SESSION_READ_OP: &str = "session.read";
+
+pub(crate) const SESSION_STOP_EVAL_OP: &str = "session.stop_eval";
+
+pub(crate) const SESSION_SEED_FENCE_OP: &str = "session.seed_fence";
+
+pub(crate) const SESSION_STATUS_OP: &str = "session.status";
+
+pub(crate) const SESSION_REGISTER_OP: &str = "session.register";
+
+pub(crate) const SESSION_HANDOFF_OP: &str = "session.handoff";
+
+pub(crate) const SESSION_FORCE_TAKE_OP: &str = "session.force_take";
+
+pub(crate) const SESSION_PARK_REPAIR_OP: &str = "session.park_repair";
+
+pub(crate) const SESSION_FORK_PUBLISH_OP: &str = "session.fork_publish";
+
+pub(crate) const ROOTS_OP: &str = "engram.roots";
+
+pub(crate) async fn handle_control_request(
+    frame: Frame,
+    writer: &mpsc::Sender<Frame>,
+    state: &Arc<EngramState>,
+) -> Result<(), ModuleError> {
+    // A control request this build cannot decode (an op or field from a newer
+    // daemon) is refused on its own correlation id. Returning the decode error
+    // instead would end the frame loop and stop the module, and the daemon's
+    // retry after the restart would stop it again.
+    let request = match serde_json::from_slice::<ModuleControlRequest>(&frame.body) {
+        Ok(request) => request,
+        Err(error) => {
+            let body = serde_json::to_vec(&ErrorBody::new(
+                subc_protocol::error_codes::INVALID_REQUEST,
+                format!("control request could not be decoded by engram: {error}"),
+            ))
+            .map_err(ModuleError::Json)?;
+            let refusal = Frame::build_with_version(
+                frame.header.ver,
+                FrameType::Error,
+                control_flags(),
+                0,
+                0,
+                frame.header.corr,
+                body,
+            )
+            .map_err(|e| ModuleError::Message(e.to_string()))?;
+            return send(writer, refusal).await;
+        }
+    };
+    let response_body = match request {
+        ModuleControlRequest::RouteBind {
+            route_channel,
+            epoch,
+            target,
+            scope,
+            principal,
+            ..
+        } => {
+            state.offsets_watches.close_route(route_channel, None);
+            state
+                .management_routes
+                .lock()
+                .unwrap()
+                .remove(&route_channel);
+            if let Ok(mut routes) = state.agent_routes.lock() {
+                routes.remove(&route_channel);
+            }
+            if agent_sync::is_target(&target)
+                || session_door::is_target(&target)
+                || device_streams::is_target(&target)
+            {
+                if let Some((code, reason)) = state.recovery_request_refusal() {
+                    let refusal = Frame::build_with_version(
+                        frame.header.ver,
+                        FrameType::Error,
+                        control_flags(),
+                        0,
+                        0,
+                        frame.header.corr,
+                        serde_json::to_vec(&ErrorBody::new(code, reason))
+                            .map_err(ModuleError::Json)?,
+                    )
+                    .map_err(|error| ModuleError::Message(error.to_string()))?;
+                    return send(writer, refusal).await;
+                }
+                state
+                    .agent_routes
+                    .lock()
+                    .map_err(|_| ModuleError::Message("agent-sync route lock poisoned".into()))?
+                    .insert(
+                        route_channel,
+                        agent_sync::Binding {
+                            kind: if session_door::is_target(&target) {
+                                agent_sync::BindingKind::SessionDoor
+                            } else if device_streams::is_target(&target) {
+                                agent_sync::BindingKind::DeviceStreams
+                            } else {
+                                agent_sync::BindingKind::AgentSync
+                            },
+                            epoch,
+                            principal,
+                            scoped: scope.is_some(),
+                        },
+                    );
+                let body = serde_json::to_vec(&ModuleControlResponse::RouteBindAck {})
+                    .map_err(ModuleError::Json)?;
+                let reply = Frame::build_with_version(
+                    frame.header.ver,
+                    FrameType::Response,
+                    control_flags(),
+                    0,
+                    0,
+                    frame.header.corr,
+                    body,
+                )
+                .map_err(|e| ModuleError::Message(e.to_string()))?;
+                return send(writer, reply).await;
+            }
+            // Accept unscoped direct binds because the operator CLI has no way to
+            // attest a human operator yet. Direct proves only possession of the
+            // connection key; another local process can hold it too.
+            let reason = if scope.is_some() {
+                Some("engram management refuses scoped binds".to_string())
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                eprintln!("engram: route.bind refused: {reason}");
+                let body = serde_json::to_vec(&ErrorBody::new("management_bind_forbidden", reason))
+                    .map_err(ModuleError::Json)?;
+                let refusal = Frame::build_with_version(
+                    frame.header.ver,
+                    FrameType::Error,
+                    control_flags(),
+                    0,
+                    0,
+                    frame.header.corr,
+                    body,
+                )
+                .map_err(|e| ModuleError::Message(e.to_string()))?;
+                return send(writer, refusal).await;
+            }
+            // Reserved callers may bind for offsets watches only. Other
+            // management methods retain their operator-only admission below.
+            state.management_routes.lock().unwrap().insert(
+                route_channel,
+                session_offsets_watch::Binding {
+                    epoch,
+                    principal,
+                    scoped: scope.is_some(),
+                },
+            );
+            ModuleControlResponse::RouteBindAck {}
+        }
+        ModuleControlRequest::HealthCheck {} => {
+            let (status, detail, metrics) = state.health_report();
+            ModuleControlResponse::HealthCheck {
+                status,
+                detail: Some(detail),
+                metrics: Some(metrics),
+            }
+        }
+    };
+    let body = serde_json::to_vec(&response_body).map_err(ModuleError::Json)?;
+    let response = Frame::build_with_version(
+        frame.header.ver,
+        FrameType::Response,
+        control_flags(),
+        0,
+        0,
+        frame.header.corr,
+        body,
+    )
+    .map_err(|e| ModuleError::Message(e.to_string()))?;
+    send(writer, response).await
+}
+
+/// A management request body: `{ "method": "...", "params": {...} }`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ManagementRequest {
+    pub(crate) method: String,
+    #[serde(default)]
+    pub(crate) params: serde_json::Value,
+}
+
+/// RAII registration of an in-flight management op in the health
+/// metrics. Keyed by corr id (unique per outstanding request on the
+/// wire); removal on drop covers every exit path.
+pub(crate) struct InFlightOp<'a> {
+    pub(crate) state: &'a EngramState,
+    pub(crate) corr: u64,
+}
+
+impl<'a> InFlightOp<'a> {
+    pub(crate) fn track(state: &'a Arc<EngramState>, corr: u64, method: &str) -> Self {
+        if let Ok(mut ops) = state.in_flight_ops.lock() {
+            ops.insert(corr, (method.to_string(), std::time::Instant::now()));
+        }
+        Self { state, corr }
+    }
+}
+
+impl Drop for InFlightOp<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut ops) = self.state.in_flight_ops.lock() {
+            ops.remove(&self.corr);
+        }
+    }
+}
+
+pub(crate) async fn handle_management_request(
+    frame: Frame,
+    writer: &mpsc::Sender<Frame>,
+    state: &Arc<EngramState>,
+) -> Result<(), ModuleError> {
+    let channel = frame.header.channel;
+    let corr = frame.header.corr;
+    // The route's binding epoch must echo on every reply, or the daemon
+    // drops the frame as belonging to a stale binding of the slot.
+    let epoch = frame.header.epoch;
+    let ver = frame.header.ver;
+
+    let request: ManagementRequest = match serde_json::from_slice(&frame.body) {
+        Ok(r) => r,
+        Err(e) => {
+            return send_route_error(
+                writer,
+                ver,
+                channel,
+                epoch,
+                corr,
+                "invalid_request",
+                &format!("management request body not decodable: {e}"),
+            )
+            .await;
+        }
+    };
+
+    if request.method == session_door::OFFSETS_WATCH {
+        // The watch serves session-door state, so it is gated like the door's
+        // own methods: an unrecovered restore refuses it at open.
+        if let Some((code, reason)) = state.recovery_request_refusal() {
+            return send_route_error(writer, ver, channel, epoch, corr, &code, &reason).await;
+        }
+        return session_offsets_watch::start(frame, writer, state, request.params).await;
+    }
+    let forbidden = state
+        .management_routes
+        .lock()
+        .unwrap()
+        .get(&channel)
+        .is_some_and(|binding| {
+            binding.epoch != epoch
+                || binding.scoped
+                || matches!(
+                    binding.principal,
+                    Some(subc_protocol::Principal::Reserved { .. })
+                )
+        });
+    if forbidden {
+        return send_route_error(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            "caller_forbidden",
+            "management operation requires an operator connection",
+        )
+        .await;
+    }
+
+    if request.method != BACKUP_STATUS_OP {
+        if let Some((code, reason)) = state.recovery_request_refusal() {
+            return send_route_error(writer, ver, channel, epoch, corr, &code, &reason).await;
+        }
+    }
+
+    if agent_sync::METHODS.contains(&request.method.as_str()) {
+        return send_route_error(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            "caller_forbidden",
+            "caller_forbidden",
+        )
+        .await;
+    }
+
+    // Track this op for the health lane's oldest-in-flight metric; the
+    // guard drops on every return path (including early errors).
+    let _in_flight = InFlightOp::track(state, corr, &request.method);
+
+    let result = if MANAGEMENT_OPS.contains(&request.method.as_str()) {
+        // Validation reads the keystore, SQLite and credential files. Keep it
+        // off the async workers just like execution, so slow local I/O cannot
+        // prevent the module connection from answering health probes.
+        let validation_state = Arc::clone(state);
+        let prepared = tokio::task::spawn_blocking(move || {
+            approval::prepare(&validation_state, &request.method, &request.params)
+                .map(|summary| (request, summary))
+        })
+        .await
+        .unwrap_or_else(|error| {
+            Err((
+                "internal_error".into(),
+                format!("management approval preparation failed: {error}"),
+            ))
+        });
+        match prepared {
+            Err(refusal) => Err(refusal),
+            Ok((request, summary)) => {
+                let permission = match summary {
+                    Some(summary) => state.operator.confirm(writer, &frame, summary).await,
+                    None => Ok(()),
+                };
+                match permission {
+                    Err(refusal) => Err(refusal),
+                    Ok(()) => {
+                        run_management_op(Arc::clone(state), request.method, request.params).await
+                    }
+                }
+            }
+        }
+    } else {
+        Err((
+            "unknown_method".to_string(),
+            format!(
+                "unknown method '{}', expected one of {}",
+                request.method,
+                MANAGEMENT_OPS
+                    .iter()
+                    .map(|op| format!("'{op}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ))
+    };
+    send_route_result(writer, ver, channel, epoch, corr, result).await
+}
+
+/// Every method `handle_management_request` serves. The manifest declares
+/// exactly these (a test holds the two together), and the unknown-method
+/// refusal lists them.
+pub(crate) const MANAGEMENT_OPS: &[&str] = &[
+    session_door::OFFSETS_WATCH,
+    BACKUP_STATUS_OP,
+    BACKUP_RUN_OP,
+    BACKUP_PUBLISH_OP,
+    EXPORT_GENERATION_OP,
+    GENERATION_RETIREMENT_BACKFILL_OP,
+    RESTORE_RUN_OP,
+    RESTORE_UNIT_OP,
+    RETENTION_SET_OP,
+    ENROLL_OP,
+    RECOVER_OP,
+    ENROLL_REQUEST_OP,
+    ENROLL_CHALLENGE_OP,
+    ENROLL_APPROVE_OP,
+    ENROLL_COMPLETE_OP,
+    REVOKE_OP,
+    RECOVERY_CONFIRM_OP,
+    PURGE_OP,
+    BACKUP_WIPE_OP,
+    UNENROLL_OP,
+    QUOTA_SET_OP,
+    VERIFY_OP,
+    SESSION_ADMIT_OP,
+    SESSION_READ_OP,
+    SESSION_STOP_EVAL_OP,
+    SESSION_SEED_FENCE_OP,
+    SESSION_STATUS_OP,
+    SESSION_REGISTER_OP,
+    SESSION_HANDOFF_OP,
+    SESSION_FORCE_TAKE_OP,
+    SESSION_PARK_REPAIR_OP,
+    SESSION_FORK_PUBLISH_OP,
+    ROOTS_OP,
+];
+
+/// Run one management op on the blocking pool and turn every outcome into
+/// a reply. Every op here does blocking file, SQLite or HTTP work, and the
+/// long ones (capture, publish, restore, the Argon2id ceremonies) would park
+/// the frame loop and its health probes if run on the async runtime.
+///
+/// A panic in the op (a deliberate `expect` on a broken invariant included)
+/// becomes an `internal_error` reply naming the op and the panic message. The
+/// task's panic used to surface as a join error that ended the request with
+/// no frame at all, so the caller waited out its own timeout with no reason.
+pub(crate) async fn run_management_op(
+    state: Arc<EngramState>,
+    method: String,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, (String, String)> {
+    let op = method.clone();
+    match tokio::task::spawn_blocking(move || dispatch_management_op(&state, &op, &params)).await {
+        Ok(result) => result,
+        Err(join) => {
+            let reason = if join.is_panic() {
+                let payload = join.into_panic();
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|message| (*message).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "a panic with a non-text payload".to_string())
+            } else {
+                format!("the task was cancelled: {join}")
+            };
+            eprintln!("engram: management op {method} panicked: {reason}");
+            Err((
+                "internal_error".to_string(),
+                format!("{method} stopped on an internal failure: {reason}"),
+            ))
+        }
+    }
+}
+
+/// The synchronous body of one management op, by method name.
+pub(crate) fn dispatch_management_op(
+    state: &EngramState,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (String, String)> {
+    match method {
+        BACKUP_STATUS_OP => Ok(state.status(params)),
+        // A request arriving on the management surface: a human or a tool
+        // asked for this capture, and such a run is exempt from the capture
+        // ceiling. Recording that is what lets a streak past the ceiling be
+        // read as operator traffic instead of a broken gate.
+        BACKUP_RUN_OP => state.backup_run_management(params),
+        BACKUP_PUBLISH_OP => state.backup_publish(params),
+        EXPORT_GENERATION_OP => state.export_generation(params),
+        GENERATION_RETIREMENT_BACKFILL_OP => state.generation_retirement_backfill(params),
+        RESTORE_RUN_OP => state.restore_run(params),
+        RESTORE_UNIT_OP => state.restore_unit(params),
+        RETENTION_SET_OP => state.retention_set(params),
+        ENROLL_OP => state.enroll(params),
+        RECOVER_OP => state.recover(params),
+        ENROLL_REQUEST_OP => state.enroll_request(params),
+        ENROLL_CHALLENGE_OP => state.enroll_challenge(params),
+        ENROLL_APPROVE_OP => state.enroll_approve(params),
+        ENROLL_COMPLETE_OP => state.enroll_complete(params),
+        REVOKE_OP => state.revoke(params),
+        RECOVERY_CONFIRM_OP => state.recovery_confirm(params),
+        PURGE_OP => state.purge(params),
+        BACKUP_WIPE_OP => backup_wipe::handle(state, params),
+        UNENROLL_OP => state.unenroll(params),
+        QUOTA_SET_OP => state.quota_set(params),
+        VERIFY_OP => state.backup_verify(params),
+        SESSION_STATUS_OP => state.session_status(params),
+        ROOTS_OP => state.roots(params),
+        SESSION_ADMIT_OP
+        | SESSION_READ_OP
+        | SESSION_STOP_EVAL_OP
+        | SESSION_SEED_FENCE_OP
+        | SESSION_REGISTER_OP
+        | SESSION_HANDOFF_OP
+        | SESSION_FORCE_TAKE_OP
+        | SESSION_PARK_REPAIR_OP
+        | SESSION_FORK_PUBLISH_OP => session_mutation(state, method, params),
+        other => Err((
+            "unknown_method".to_string(),
+            format!("no handler for '{other}'"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests;

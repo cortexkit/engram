@@ -1,0 +1,504 @@
+use crate::*;
+
+pub(crate) fn decode_blob(
+    params: &serde_json::Value,
+    field: &str,
+) -> Result<Vec<u8>, (String, String)> {
+    let value = params[field].as_str().ok_or((
+        "invalid_request".into(),
+        format!("{field} must be base64url"),
+    ))?;
+    engram_core::jwt::b64url_decode(value).ok_or((
+        "invalid_request".into(),
+        format!("{field} is not valid base64url"),
+    ))
+}
+
+pub(crate) fn decode_fixed_blob(
+    params: &serde_json::Value,
+    field: &str,
+) -> Result<[u8; 32], (String, String)> {
+    let value = decode_blob(params, field)?;
+    value.try_into().map_err(|_| {
+        (
+            "invalid_request".into(),
+            format!("{field} must decode to 32 bytes"),
+        )
+    })
+}
+
+pub(crate) fn decode_verified_chain(
+    wires: &[Vec<u8>],
+) -> Result<Vec<engram_core::control::ControlRecord>, (String, String)> {
+    let chain = wires
+        .iter()
+        .map(|wire| engram_core::control::record_from_bytes(wire))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(("chain_invalid".into(), "undecodable control record".into()))?;
+    engram_core::control::verify_chain(&chain)
+        .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
+    Ok(chain)
+}
+
+/// New-key admission for a control record this device is about to persist or
+/// send. Replaying accepted history is deliberately lenient about key
+/// strength so old records stay readable; a NEW record must name only
+/// non-weak, valid Ed25519 keys and extend `chain` exactly. Refusing here,
+/// before the record is written to a durable intent or sent, means a weak key
+/// never reaches the cloud chain where history replay would have to accept it.
+pub(crate) fn admit_control_record(
+    chain: &[engram_core::control::ControlRecord],
+    candidate: &engram_core::control::ControlRecord,
+    refused_code: &str,
+    what: &str,
+) -> Result<(), (String, String)> {
+    engram_core::control::verify_append(chain, candidate)
+        .map(|_| ())
+        .map_err(|error| {
+            (
+                refused_code.to_string(),
+                format!("{what} was refused before it was persisted or sent: {error:?}"),
+            )
+        })
+}
+
+pub(crate) fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
+    if error.is_purge_followup_pending() {
+        return (
+            "purge_followup_pending".into(),
+            cloud::purge_cleanup_message(error.purge_cleanup_until_ms()),
+        );
+    }
+    if error.is_storage_ceiling_refusal() {
+        return (
+            engram_core::cloud::rows::STORAGE_CEILING_EXCEEDED.into(),
+            format!(
+                "{}: {error:?}",
+                engram_core::cloud::rows::STORAGE_CEILING_MESSAGE
+            ),
+        );
+    }
+    match error {
+        cloud::CloudError::Rejected(status, detail) => (
+            "gateway_refused".into(),
+            format!("gateway rejected operation ({status}): {detail}"),
+        ),
+        other => ("cloud_unreachable".into(), format!("{other:?}")),
+    }
+}
+
+/// Save a verified roster as the keystore's control root: head, sequence and
+/// devices in one keystore write, so they never disagree on disk.
+pub(crate) fn persist_verified_roster(
+    kf: &keystore::KeystoreFile,
+    roster: &engram_core::control::RosterState,
+) -> Result<(), (String, String)> {
+    kf.advance_control_root_with_roster(
+        roster.head,
+        roster.head_seq,
+        roster
+            .devices
+            .iter()
+            .map(|(pubkey, pseudonym)| (*pubkey, *pseudonym))
+            .collect(),
+    )
+    .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))
+}
+
+/// Fill `bytes` from the OS CSPRNG, or refuse with `entropy_failed`. An op
+/// that cannot get randomness stops with that reason instead of panicking.
+pub(crate) fn fill_random(bytes: &mut [u8]) -> Result<(), (String, String)> {
+    getrandom::getrandom(bytes).map_err(|error| ("entropy_failed".into(), error.to_string()))
+}
+
+pub(crate) fn hex16(b: &[u8; 16]) -> String {
+    hex_bytes(b)
+}
+
+pub(crate) fn hex32(b: &[u8; 32]) -> String {
+    hex_bytes(b)
+}
+
+pub(crate) fn hex_bytes(b: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(b.len() * 2);
+    for &byte in b {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+    out
+}
+
+pub(crate) fn hex_decode(value: &str) -> Option<Vec<u8>> {
+    cloud::hex_decode_public(value)
+}
+
+/// Sync the control chain from the cloud before any signed operation
+/// (design §2 discipline): fetch, re-verify from genesis, prove our
+/// persisted root APPEARS at its seq (a served chain that does not
+/// descend from what this device once verified is rollback evidence —
+/// hard stop, never adoption), then advance the persisted root and
+/// roster snapshot. Returns the verified current head for the ops.
+pub(crate) fn sync_chain(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    kf: &keystore::KeystoreFile,
+) -> Result<[u8; 32], (String, String)> {
+    sync_chain_settling(target, ks, kf)
+}
+
+pub(crate) fn sync_chain_settling(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    kf: &keystore::KeystoreFile,
+) -> Result<[u8; 32], (String, String)> {
+    sync_chain_settling_with_cause(target, ks, kf).map_err(|failure| failure.reason)
+}
+
+pub(crate) struct SyncChainFailure {
+    pub(crate) reason: (String, String),
+    pub(crate) cloud: Option<Box<cloud::CloudError>>,
+}
+
+impl From<(String, String)> for SyncChainFailure {
+    fn from(reason: (String, String)) -> Self {
+        Self {
+            reason,
+            cloud: None,
+        }
+    }
+}
+
+impl SyncChainFailure {
+    pub(crate) fn cloud(code: &str, error: cloud::CloudError) -> Self {
+        Self {
+            reason: (code.into(), format!("{error:?}")),
+            cloud: Some(Box::new(error)),
+        }
+    }
+}
+
+// Token recovery must retain the HTTP refusal: a removed device cannot sync
+// its stale control head, and treating that refusal as a network error retries forever.
+pub(crate) fn sync_chain_settling_with_cause(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    kf: &keystore::KeystoreFile,
+) -> Result<[u8; 32], SyncChainFailure> {
+    let synced = target
+        .sync_state(ks)
+        .map_err(|error| SyncChainFailure::cloud("cloud_sync_failed", error))?;
+    if synced.chain_tail.last().map(Vec::as_slice) != Some(synced.current_head.as_slice()) {
+        return Err((
+            "chain_invalid".into(),
+            "sealed sync reply did not end at its declared control head".into(),
+        )
+            .into());
+    }
+    let synced_generation = u32::try_from(synced.account_generation).map_err(|_| {
+        (
+            "cloud_sync_failed".into(),
+            "sealed sync account generation exceeds the client range".into(),
+        )
+    })?;
+    // Nothing is persisted until the chain and roster below verify. The mint
+    // uses the synced head and generation in memory only: writing the head
+    // here, before the chain read that also yields its sequence number, would
+    // leave a keystore whose head and sequence disagree whenever a later step
+    // fails, and that is what the rollback check below reads as a rollback.
+    target
+        .mint_with_synced_head(ks, synced.current_head, synced_generation)
+        .map_err(|error| SyncChainFailure::cloud("cloud_credential_failed", error))?;
+
+    let wires = target.get_chain(&ks.account_id, 0).map_err(|error| {
+        (
+            "cloud_unreachable".to_string(),
+            format!("GET /chain failed: {error:?}"),
+        )
+    })?;
+    let chain: Vec<engram_core::control::ControlRecord> = wires
+        .iter()
+        .map(|wire| engram_core::control::record_from_bytes(wire))
+        .collect::<Option<_>>()
+        .ok_or((
+            "chain_invalid".to_string(),
+            "undecodable control record".to_string(),
+        ))?;
+    let roster = engram_core::control::verify_chain(&chain)
+        .map_err(|error| ("chain_invalid".to_string(), format!("{error:?}")))?;
+    if roster.head != synced.current_head {
+        return Err((
+            "chain_equivocation_detected".into(),
+            "paged chain head disagrees with the sealed sync response".into(),
+        )
+            .into());
+    }
+    let roster_read = target.get_roster(&ks.account_id).map_err(|error| {
+        (
+            "cloud_unreachable".into(),
+            format!("GET /roster failed: {error:?}"),
+        )
+    })?;
+    let roster_head = roster_read
+        .get("head")
+        .and_then(serde_json::Value::as_str)
+        .and_then(hex_to_32)
+        .ok_or((
+            "roster_invalid".into(),
+            "v2 /roster omitted or malformed its head".into(),
+        ))?;
+    let roster_generation = roster_read
+        .get("generation")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or((
+            "roster_invalid".into(),
+            "v2 /roster omitted or malformed its generation".into(),
+        ))?;
+    if roster_head != synced.current_head || roster_generation != synced.account_generation {
+        return Err((
+            "roster_equivocation_detected".into(),
+            "sealed sync and /roster authority fences disagree".into(),
+        )
+            .into());
+    }
+    let mut observed_devices = roster_read
+        .get("devices")
+        .and_then(serde_json::Value::as_array)
+        .ok_or((
+            "roster_invalid".into(),
+            "v2 /roster omitted the devices array".into(),
+        ))?
+        .iter()
+        .map(|value| {
+            value.as_str().and_then(hex_to_16).ok_or((
+                "roster_invalid".into(),
+                "v2 /roster device is malformed".into(),
+            ))
+        })
+        .collect::<Result<Vec<_>, (String, String)>>()?;
+    observed_devices.sort_unstable();
+    let mut projected_devices: Vec<[u8; 16]> = roster.devices.values().copied().collect();
+    projected_devices.sort_unstable();
+    if observed_devices != projected_devices {
+        return Err((
+            "roster_equivocation_detected".into(),
+            "paged control chain and /roster disagree".into(),
+        )
+            .into());
+    }
+    let hashes: Vec<[u8; 32]> = chain
+        .iter()
+        .map(engram_core::control::record_hash)
+        .collect();
+    check_persisted_root(&hashes, ks.control_seq, ks.control_head)?;
+    if roster.head_seq > ks.control_seq || synced_generation != ks.account_generation {
+        // One write for head, sequence, generation and roster, so no failure
+        // can leave them describing different chain positions.
+        kf.advance_synced_root(
+            roster.head,
+            roster.head_seq,
+            synced_generation,
+            roster
+                .devices
+                .iter()
+                .map(|(key, pseudonym)| (*key, *pseudonym))
+                .collect(),
+        )
+        .map_err(|error| ("keystore_failed".to_string(), format!("{error:?}")))?;
+    }
+    Ok(roster.head)
+}
+
+/// Check that a served chain, already verified from genesis, still holds the
+/// control root this device persisted (`persisted_head` at `persisted_seq`).
+/// `chain_hashes[i]` is the record hash at sequence number `i`.
+///
+/// The rule, exactly (the check passes in the first two cases):
+/// - Accepted: the hash at `persisted_seq` is `persisted_head`. This is the
+///   ordinary case.
+/// - Accepted: `persisted_head` is the hash at some sequence number GREATER
+///   than `persisted_seq`. Older builds wrote a synced head to the keystore
+///   before reading the chain, and a failure after that write left the new
+///   head next to the old sequence number. The head is genuine (it is on this
+///   verified chain, whose every record commits to all the records before it)
+///   and only its sequence number lags, so this is a half-finished forward
+///   sync. The caller's normal advance writes the served head and sequence
+///   number and so repairs it. Refusing it instead would fail every later
+///   sync, with nothing able to clear it.
+/// - Refused as `chain_rollback_detected`, anything else: the served chain
+///   does not contain `persisted_head` at all (it is shorter than what this
+///   device verified, or it forked), or contains `persisted_head` only at a
+///   sequence number BELOW `persisted_seq` (this device recorded that head
+///   further along than the served chain has it).
+pub(crate) fn check_persisted_root(
+    chain_hashes: &[[u8; 32]],
+    persisted_seq: u64,
+    persisted_head: [u8; 32],
+) -> Result<(), (String, String)> {
+    let held_at_or_after = usize::try_from(persisted_seq)
+        .ok()
+        .and_then(|seq| chain_hashes.get(seq..))
+        .is_some_and(|tail| tail.contains(&persisted_head));
+    if held_at_or_after {
+        return Ok(());
+    }
+    Err((
+        "chain_rollback_detected".to_string(),
+        format!(
+            "the served chain does not contain this device's verified root at or after seq {persisted_seq}"
+        ),
+    ))
+}
+
+pub(crate) fn hex_to_16(s: &str) -> Option<[u8; 16]> {
+    cloud::hex_array(s)
+}
+
+pub(crate) fn hex_to_32(s: &str) -> Option<[u8; 32]> {
+    cloud::hex_array(s)
+}
+
+pub(crate) fn sync_cloud(
+    state: &EngramState,
+    target: &cloud::CloudTarget,
+    kf: &keystore::KeystoreFile,
+) -> Result<keystore::Keystore, (String, String)> {
+    let ks = state
+        .enrollment_checked()?
+        .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+    sync_chain_settling(target, &ks, kf)?;
+    state.enrollment_checked()?.ok_or((
+        "keystore_failed".into(),
+        "keystore disappeared during v3 cloud sync".into(),
+    ))
+}
+
+#[derive(Debug)]
+pub(crate) enum SignedOperationError {
+    Preparation {
+        code: String,
+        message: String,
+    },
+    Cloud(cloud::CloudError),
+    Stale,
+    /// The operation landed in the cloud, but the sync that follows it failed,
+    /// so this device's persisted control head may still be behind the cloud's.
+    LandedUnreconciled {
+        code: String,
+        message: String,
+    },
+}
+
+impl SignedOperationError {
+    pub(crate) fn into_route_error(self) -> (String, String) {
+        match self {
+            Self::Preparation { code, message } => (code, message),
+            Self::Cloud(error) => ("signed_operation_failed".into(), format!("{error:?}")),
+            Self::Stale => (
+                "signed_operation_stale".into(),
+                "operation remained stale after one fresh-head retry".into(),
+            ),
+            Self::LandedUnreconciled { code, message } => {
+                landed_but_unreconciled("the signed operation", (code, message))
+            }
+        }
+    }
+}
+
+/// The route error for a cloud mutation that landed when the sync after it
+/// failed. It names both outcomes, so a caller neither repeats a mutation that
+/// already applied nor trusts a local control head that is still behind the
+/// cloud's. The next signed operation syncs before it acts, and a worker-token
+/// mint refused for a stale head re-syncs once
+/// (`ensure_worker_token_resyncing`), so the gap closes on the next cloud call
+/// that reaches the Worker.
+pub(crate) fn landed_but_unreconciled(
+    operation: &str,
+    (code, message): (String, String),
+) -> (String, String) {
+    (
+        "landed_unreconciled".into(),
+        format!(
+            "{operation} landed in the cloud, but syncing this device's control head \
+             afterwards failed [{code}]: {message}"
+        ),
+    )
+}
+
+/// The worker's typed refusal codes for an operation signed at a control head
+/// that is no longer the account's: the only refusals one fresh sync and one
+/// retry can fix.
+pub(crate) const STALE_CONTROL_HEAD_CODES: &[&str] =
+    &["control_head_mismatch", "control_head_stale"];
+
+/// Whether a 409 body carries a stale-control-head code. Bodies are either a
+/// typed JSON refusal (`{"code": ...}` or `{"error": ...}`) or the bare code;
+/// the decision reads the code itself, never a substring of free text, so a
+/// refusal that merely mentions a head is not retried.
+pub(crate) fn is_stale_control_head_refusal(detail: &str) -> bool {
+    let code = serde_json::from_str::<serde_json::Value>(detail)
+        .ok()
+        .and_then(|body| {
+            body.get("code")
+                .or_else(|| body.get("error"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| detail.trim().to_owned());
+    STALE_CONTROL_HEAD_CODES.contains(&code.as_str())
+}
+
+/// Build and submit a normal signed operation from a verified current chain
+/// and generation while retaining the concrete cloud refusal for callers that
+/// must distinguish policy failures from state-integrity failures.
+///
+/// Signed operations here append a control record, which moves the cloud's
+/// control head. The Worker mints a worker token only for a request signed at
+/// its current head, so after a success this syncs again: without it the
+/// persisted head stays one record behind and every worker-token read that
+/// follows (status, verify, restore, sessions) is refused
+/// `device_auth_account_mismatch` until something else syncs.
+pub(crate) fn signed_op_fresh_detailed<T, F>(
+    state: &EngramState,
+    target: &cloud::CloudTarget,
+    kf: &keystore::KeystoreFile,
+    mut build: F,
+) -> Result<T, SignedOperationError>
+where
+    F: FnMut(&cloud::CloudTarget, &keystore::Keystore) -> Result<T, cloud::CloudError>,
+{
+    for attempt in 0..=1 {
+        let current = sync_cloud(state, target, kf)
+            .map_err(|(code, message)| SignedOperationError::Preparation { code, message })?;
+        match build(target, &current) {
+            Ok(value) => {
+                return match sync_cloud(state, target, kf) {
+                    Ok(_) => Ok(value),
+                    Err((code, message)) => {
+                        Err(SignedOperationError::LandedUnreconciled { code, message })
+                    }
+                };
+            }
+            Err(cloud::CloudError::Rejected(409, detail))
+                if attempt == 0 && is_stale_control_head_refusal(&detail) => {}
+            Err(error) => return Err(SignedOperationError::Cloud(error)),
+        }
+    }
+    Err(SignedOperationError::Stale)
+}
+
+/// Build and submit a normal signed operation from a verified current chain
+/// and generation. Only a HeadStale response is retried, and only once;
+/// chain-position-bound GC-plan records intentionally do not use this helper.
+pub(crate) fn signed_op_fresh<T, F>(
+    state: &EngramState,
+    target: &cloud::CloudTarget,
+    kf: &keystore::KeystoreFile,
+    build: F,
+) -> Result<T, (String, String)>
+where
+    F: FnMut(&cloud::CloudTarget, &keystore::Keystore) -> Result<T, cloud::CloudError>,
+{
+    signed_op_fresh_detailed(state, target, kf, build)
+        .map_err(SignedOperationError::into_route_error)
+}

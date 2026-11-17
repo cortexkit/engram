@@ -1,0 +1,362 @@
+use crate::*;
+
+/// How many consecutive stale-dedup-plan self-heal recaptures backup.run may
+/// take before it stops recapturing and reports a degraded state. Three rides
+/// out a transient reserve race (a pin momentarily delete-pending) while still
+/// halting a genuinely stale map within a handful of cadence ticks instead of
+/// recapturing forever — a backup that quietly recaptures on every attempt is
+/// indistinguishable from one that is working, which is the failure this bound
+/// exists to prevent.
+pub(crate) const MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS: u32 = 3;
+
+pub(crate) fn evict_dedup_object_ids(
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+    object_ids: &[[u8; 16]],
+) -> Result<usize, String> {
+    evict_durable_dedup_rows(store, ks, |_| {
+        object_ids
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+    })
+}
+
+/// Evict every object the durable dedup map names. For a cloud device with no
+/// published head nothing in the cloud can be a reuse source, so each row in
+/// the map is an object the cloud will refuse to see reused.
+pub(crate) fn evict_every_dedup_row(
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+) -> Result<usize, String> {
+    evict_durable_dedup_rows(store, ks, |map| {
+        map.rows.values().map(|row| row.object_id).collect()
+    })
+}
+
+pub(crate) fn evict_durable_dedup_rows(
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+    select: impl FnOnce(&engram_core::dedup::DedupMap) -> std::collections::BTreeSet<[u8; 16]>,
+) -> Result<usize, String> {
+    let mut map = read_dedup_map(store, ks)
+        .map_err(|reason| format!("the durable dedup map is unreadable: {reason}"))?
+        .ok_or_else(|| "the durable dedup map is absent".to_string())?;
+    let candidates = select(&map);
+    // Chunk and page rows and filetree member rows alike. The durable map
+    // holds no member rows (they are never persisted); the next capture
+    // rebuilds them from the published head and then evicts these same ids
+    // again, because the caller also records them as re-plan exclusions.
+    let removed = map.evict_object_ids(&candidates);
+    if removed == 0 {
+        return Ok(0);
+    }
+
+    let mut object_id = [0u8; 16];
+    let mut nonce = [0u8; 24];
+    getrandom::getrandom(&mut object_id).map_err(|error| error.to_string())?;
+    getrandom::getrandom(&mut nonce).map_err(|error| error.to_string())?;
+    let context = engram_core::envelope::ObjectContext {
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        object_id,
+        object_type: engram_core::envelope::ObjectType::DedupMap,
+        key_epoch: 0,
+        encoding: engram_core::envelope::Encoding::Zstd,
+    };
+    let body = serde_json::to_vec(&map).map_err(|error| error.to_string())?;
+    persist_dedup_map(store, ks, object_id, &context, &nonce, Some(body))
+        .ok_or_else(|| "persisting the repaired dedup map failed".to_string())?;
+    Ok(removed)
+}
+
+pub(crate) fn publication_upload_object_ids(
+    store: &engram_store::EngramStore,
+    pub_id: [u8; 16],
+) -> Result<Vec<[u8; 16]>, String> {
+    let batches = store
+        .publication_claim_batches(pub_id)
+        .map_err(|e| e.to_string())?;
+    let mut ids = std::collections::BTreeSet::new();
+    for batch in batches {
+        let claims: Vec<engram_core::client_ops::PublishClaim> =
+            serde_json::from_slice(&batch.claims_json).map_err(|e| e.to_string())?;
+        let reply: engram_core::cloud::v3::publish_wire::Reply =
+            serde_json::from_slice(&batch.reply_json).map_err(|e| e.to_string())?;
+        let engram_core::cloud::v3::publish_wire::Reply::Claimed { receipts, .. } = reply else {
+            return Err("durable claim batch does not contain a Claimed reply".into());
+        };
+        if receipts.len() != claims.len() {
+            return Err("durable claim receipts do not match their claims".into());
+        }
+        ids.extend(claims.into_iter().map(|c| c.object_id));
+    }
+    Ok(ids.into_iter().collect())
+}
+
+/// How a publication whose reservation has lapsed can go forward.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LapsedReservationRecovery {
+    /// The worker cannot be holding a claim bound to this publication id, so a
+    /// fresh id may claim the same staged objects and the publish continues.
+    RotatePublicationId,
+    /// The worker may already hold claims bound to this publication id. Delete
+    /// the staged plan and re-capture, naming whichever object ids are known
+    /// locally to be condemned so the re-capture mints fresh ones for them.
+    RecaptureGeneration {
+        code: &'static str,
+        condemned_object_ids: Vec<[u8; 16]>,
+    },
+}
+
+/// Decide whether a lapsed publication reservation may be recovered by rotating
+/// to a fresh publication id.
+///
+/// The worker binds every Upload claim to one publication id and condemns the
+/// uncommitted ones when the reservation expires, so a second publication id
+/// can never adopt them: claiming such an object is refused while its pending
+/// binding names the first id. Rotation is therefore safe only when the worker
+/// holds no claim bound to the previous id, and the question this answers is
+/// the pessimistic one - can it be holding one - not the optimistic one.
+///
+/// The durable claim-batch rows answer the optimistic question only. They are
+/// written AFTER the worker has already claimed, and they are deleted whenever
+/// a publication is retired or superseded, so an empty table means "this device
+/// recorded no claim", never "no claim exists". Reading it as the latter is how
+/// a publication with live cloud claims rotated into an id that could not
+/// re-adopt them and wedged the generation.
+///
+/// `reservation_predates_attempt` is the evidence that survives that table
+/// being cleared. The local reservation row is written BEFORE the reserve
+/// request that first tells the worker a publication id exists, and it lives
+/// until the publication is finished or retired. So a reservation row this
+/// attempt did not mint means an earlier attempt had already announced the id
+/// to the worker and may have gone on to claim under it, whatever the batch
+/// table now says. Only when this attempt minted the reservation itself is the
+/// batch table a complete account of that id's claims: within a single attempt
+/// a claim the worker accepted is recorded before anything else runs, and a
+/// failure to record it aborts the publish rather than reaching this decision.
+pub(crate) fn lapsed_reservation_recovery(
+    store: &engram_store::EngramStore,
+    pub_id: [u8; 16],
+    reservation_predates_attempt: bool,
+) -> Result<LapsedReservationRecovery, String> {
+    let upload_ids = publication_upload_object_ids(store, pub_id)?;
+    if !upload_ids.is_empty() {
+        return Ok(LapsedReservationRecovery::RecaptureGeneration {
+            code: "reservation_expired_after_upload",
+            condemned_object_ids: upload_ids,
+        });
+    }
+    if reservation_predates_attempt {
+        // Which object ids that earlier attempt claimed is exactly what is not
+        // knowable here, so the re-capture is told none of them. It still makes
+        // progress: every object the worker still holds is named one refusal at
+        // a time by reuse_not_in_source or object_being_deleted, both of which
+        // re-plan the named id, and the consecutive-self-heal bound stops the
+        // sequence if it does not converge.
+        return Ok(LapsedReservationRecovery::RecaptureGeneration {
+            code: "reservation_expired_after_reserve",
+            condemned_object_ids: Vec::new(),
+        });
+    }
+    Ok(LapsedReservationRecovery::RotatePublicationId)
+}
+
+pub(crate) fn recover_stale_publish_plan(
+    store: &engram_store::EngramStore,
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+    generation: &engram_store::GenerationRow,
+    code: &str,
+    object_ids: &[[u8; 16]],
+) -> Result<String, (String, String)> {
+    let repair_failed = |detail: String| {
+        (
+            "stale_dedup_repair_failed".to_string(),
+            format!("{code}: {detail}"),
+        )
+    };
+    store
+        .put_publication_replan_exclusions(object_ids)
+        .map_err(|error| {
+            repair_failed(format!("recording refused object ids failed: {error:?}"))
+        })?;
+    // A cloud device with no published head reserves with no reuse source,
+    // so the worker refuses every reused object, one per publish attempt.
+    // Evicting only the named id then costs a full re-capture per stale row,
+    // and the capture failure gate halts the device long before the map is
+    // clean. Every row is stale in that case, so all of them go at once. A
+    // local-only device's rows name its own staging, which stays reusable.
+    let no_reuse_source = ks.is_cloud_enrollment()
+        && store
+            .newest_published_generation()
+            .map_err(|error| {
+                repair_failed(format!("reading the published head failed: {error:?}"))
+            })?
+            .is_none();
+    let removed = if no_reuse_source {
+        evict_every_dedup_row(store, ks)
+    } else {
+        evict_dedup_object_ids(store, ks, object_ids)
+    }
+    .map_err(repair_failed)?;
+    let recovery_detail = if removed == 0 {
+        eprintln!(
+            "engram: stale object-id recovery: no map entry matched; the condemned id is staged-local; re-capture will mint fresh object ids"
+        );
+        "no dedup-map entry matched because the condemned id is staged-local".to_string()
+    } else {
+        eprintln!(
+            "engram: stale object-id recovery: evicted {removed} matching dedup-map entries; re-capture will mint fresh object ids"
+        );
+        format!("evicted {removed} matching dedup-map entries")
+    };
+
+    store
+        .delete_generation(generation.device_seq, "stale_dedup_plan")
+        .map_err(|error| repair_failed(format!("deleting staged generation failed: {error:?}")))?;
+    finish_staged_plan_retirement(
+        kf,
+        generation.device_seq,
+        generation.pub_id,
+        &format!("{code}; {recovery_detail}; re-capture will mint fresh object ids"),
+    );
+
+    Ok(format!(
+        "the worker refused {code} for ids {}; {recovery_detail}, and the broken staged generation was deleted. Re-run backup.run to seal the same bytes under fresh object ids",
+        object_ids.iter().map(hex16).collect::<Vec<_>>().join(",")
+    ))
+}
+
+pub(crate) fn publish_phase_error(error: (String, String)) -> (String, String) {
+    let (code, detail) = error;
+    if code == "nothing_to_publish"
+        || code == "staging_missing"
+        || code == "stale_dedup_plan"
+        || code == "stale_publication_base"
+        || code.ends_with("_version_mismatch")
+        || code.starts_with("publish_")
+    {
+        (code, detail)
+    } else {
+        (format!("publish_{code}"), detail)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PublishRecoveryAction {
+    RefreshReservation,
+    TransientUpload {
+        detail: String,
+    },
+    ReplanObjectIds {
+        code: String,
+        object_ids: Vec<[u8; 16]>,
+    },
+    Terminal {
+        code: String,
+        detail: String,
+    },
+}
+
+pub(crate) fn stale_dedup_retry_available(params: &serde_json::Value) -> bool {
+    params["staleDedupRetry"].as_bool() != Some(true)
+}
+
+pub(crate) fn next_stale_dedup_self_heal(
+    counter: &std::sync::atomic::AtomicU32,
+) -> Result<u32, u32> {
+    let attempt = counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    if attempt > MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS {
+        Err(attempt)
+    } else {
+        Ok(attempt)
+    }
+}
+
+pub(crate) fn classify_publish_recovery(
+    error: &cloud::CloudError,
+    reservation_refreshes: u32,
+) -> PublishRecoveryAction {
+    if matches!(error, cloud::CloudError::UploadTransport { .. }) {
+        return PublishRecoveryAction::TransientUpload {
+            detail: format!("{error:?}"),
+        };
+    }
+    let cloud::CloudError::PublishRefusal(refusal) = error else {
+        return PublishRecoveryAction::Terminal {
+            code: "cloud_publish_failed".into(),
+            detail: format!("{error:?}"),
+        };
+    };
+    match refusal.kind {
+        cloud::PublishRefusalKind::ReservationExpired if reservation_refreshes == 0 => {
+            PublishRecoveryAction::RefreshReservation
+        }
+        cloud::PublishRefusalKind::ReservationExpired => PublishRecoveryAction::Terminal {
+            code: "reservation_expired".into(),
+            detail: format!(
+                "fresh publication reservation also expired: {}",
+                refusal.detail
+            ),
+        },
+        cloud::PublishRefusalKind::StaleObjectId => PublishRecoveryAction::ReplanObjectIds {
+            code: refusal.code.clone(),
+            object_ids: refusal.candidate_object_ids.clone(),
+        },
+        cloud::PublishRefusalKind::BackupWipeDraining => PublishRecoveryAction::Terminal {
+            code: "backup_wipe_draining".into(),
+            detail: format!(
+                "the cloud is finishing a backup wipe and reopens backups later; the staged generation publishes then (HTTP {}): {}",
+                refusal.status, refusal.detail
+            ),
+        },
+        cloud::PublishRefusalKind::BackupWipePending => PublishRecoveryAction::Terminal {
+            code: "backup_wipe_pending".into(),
+            detail: format!(
+                "the cloud refuses backups until a backup wipe finishes; the staged generation publishes after engram.backup_wipe completes (HTTP {}): {}",
+                refusal.status, refusal.detail
+            ),
+        },
+        cloud::PublishRefusalKind::StorageCeiling => PublishRecoveryAction::Terminal {
+            code: engram_core::cloud::rows::STORAGE_CEILING_EXCEEDED.into(),
+            detail: format!(
+                "{} (HTTP {}): {}",
+                engram_core::cloud::rows::STORAGE_CEILING_MESSAGE,
+                refusal.status,
+                refusal.detail
+            ),
+        },
+        cloud::PublishRefusalKind::Terminal => PublishRecoveryAction::Terminal {
+            code: "cloud_publish_terminal".into(),
+            detail: format!(
+                "unclassified publish refusal {} (HTTP {}): {}",
+                refusal.code, refusal.status, refusal.detail
+            ),
+        },
+    }
+}
+
+pub(crate) fn finish_staged_plan_retirement(
+    kf: &keystore::KeystoreFile,
+    device_seq: u64,
+    pub_id: [u8; 16],
+    reason: &str,
+) {
+    let staging_dir = kf.data_dir().join("staging").join(hex16(&pub_id));
+    match std::fs::remove_dir_all(&staging_dir) {
+        Ok(()) => eprintln!(
+            "engram: retired stale staged generation {device_seq} (pub_id {}) ({reason})",
+            hex16(&pub_id)
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => eprintln!(
+            "engram: retired stale staged generation {device_seq} (pub_id {}) ({reason}; staging was already absent)",
+            hex16(&pub_id)
+        ),
+        Err(error) => eprintln!(
+            "engram: retired stale staged generation {device_seq} (pub_id {}) ({reason}; staging cleanup failed: {error})",
+            hex16(&pub_id)
+        ),
+    }
+}

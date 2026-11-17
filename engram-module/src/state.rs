@@ -1,0 +1,334 @@
+use crate::*;
+
+/// Which kind of run holds the run guard. Every flow that reads or rewrites
+/// staging, the restore journal, the keystore's epochs or the cloud account
+/// takes the guard under one of these, and a refused caller is told which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunKind {
+    Backup,
+    Publish,
+    Restore,
+    GarbageCollection,
+    /// Boot-time restore-journal recovery and staging sweeps. It holds the
+    /// guard while the frame loop already answers health probes, so any run
+    /// requested meanwhile is refused as busy instead of racing the recovery.
+    BootRecovery,
+    /// A cloud restorability check, scheduled or requested.
+    Verify,
+    /// Account lifecycle operations that rotate keys or delete cloud data
+    /// (revoke, purge). A publish or capture running beside them would keep
+    /// sealing under a retiring epoch or uploading into a purge sweep.
+    Lifecycle,
+}
+
+impl RunKind {
+    pub(crate) fn metric_code(self) -> u8 {
+        match self {
+            Self::Backup => 1,
+            Self::Publish => 2,
+            Self::Restore => 3,
+            Self::GarbageCollection => 4,
+            // 5 belonged to a rescue run that never shipped; it stays unused
+            // so a code read from an older build is never renamed.
+            Self::BootRecovery => 6,
+            Self::Verify => 7,
+            Self::Lifecycle => 8,
+        }
+    }
+
+    /// Names a code read back from the health gauge. Reported on `backup.status`
+    /// so an operator seeing a `busy` refusal learns WHICH run holds the guard
+    /// rather than only that something does. An unknown code is reported as such
+    /// instead of guessed: a wrong name is worse than an honest gap, because it
+    /// sends a reader after the wrong subsystem.
+    pub(crate) fn name_for_metric_code(code: u8) -> &'static str {
+        match code {
+            1 => "backup",
+            2 => "publish",
+            3 => "restore",
+            4 => "garbage-collection",
+            6 => "boot-recovery",
+            7 => "verify",
+            8 => "lifecycle",
+            _ => "unknown",
+        }
+    }
+}
+
+/// One module-level guard covers every flow that can change the local or
+/// remote restore surface, so scheduler work never interleaves with a
+/// manual restore. It serializes engram runs by SLOT VALUE, never by a held
+/// lock. The mutex is
+/// locked only for microseconds inside acquire/set_kind/drop — holding the
+/// MutexGuard across a minutes-long run (the original shape) turned every
+/// other `.lock()` caller into a thread parked for the run's duration: the
+/// 30s session tick blocked a tokio WORKER THREAD that way, and with upload
+/// traffic churning task placement this stranded the frame loop — health
+/// probes went unanswered and the supervisor tore the module down mid-run
+/// (three production kills with the same ~100s signature: first tick ≤30s
+/// in + three ~35s probe deadlines).
+pub(crate) struct RunGuard<'a> {
+    pub(crate) run_slot: &'a std::sync::Mutex<Option<RunKind>>,
+    pub(crate) active_run: &'a std::sync::atomic::AtomicU8,
+}
+
+impl<'a> RunGuard<'a> {
+    pub(crate) fn acquire(state: &'a EngramState, kind: RunKind) -> Result<Self, (String, String)> {
+        let guard = {
+            let mut slot = state
+                .run_slot
+                .lock()
+                .map_err(|_| ("busy".into(), "run guard is poisoned".into()))?;
+            if let Some(holder) = *slot {
+                // Name the holder. A bare "busy" left every refusal in the
+                // log unattributable, so a scheduler drain that lost two
+                // ticks in a row after a restart could only be blamed on a
+                // guess.
+                return Err((
+                    "busy".into(),
+                    format!(
+                        "another engram run is already active: {}",
+                        RunKind::name_for_metric_code(holder.metric_code())
+                    ),
+                ));
+            }
+            *slot = Some(kind);
+            Self {
+                run_slot: &state.run_slot,
+                active_run: &state.active_run,
+            }
+            // Lock released here: the slot VALUE carries the claim, and `guard`
+            // already owns its release.
+        };
+        state
+            .active_run
+            .store(kind.metric_code(), std::sync::atomic::Ordering::Release);
+        #[cfg(test)]
+        if let Ok(mut acquisitions) = state.run_acquisitions.lock() {
+            acquisitions.push(kind);
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.run_slot.lock() {
+            *slot = None;
+        }
+        self.active_run
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SessionProgressHealth {
+    pub(crate) renewal_errors: std::collections::BTreeSet<[u8; 16]>,
+    pub(crate) upload_errors: std::collections::BTreeSet<[u8; 16]>,
+    pub(crate) skip_logged_at: std::collections::BTreeMap<[u8; 16], std::time::Instant>,
+    pub(crate) recovery_logged_at: std::collections::BTreeMap<[u8; 16], std::time::Instant>,
+}
+
+pub(crate) struct EngramState {
+    pub(crate) operator: operator_confirm::Connection,
+    /// The scheduler's most recent power and network-cost sample, reported by
+    /// `backup.status`. Shared so a status read never probes: the sample is
+    /// taken once per scheduler tick, and a probe can block for its timeout.
+    pub(crate) signals: Arc<SignalsSnapshot>,
+    pub(crate) store: Option<engram_store::EngramStore>,
+    pub(crate) keystore: Option<keystore::KeystoreFile>,
+    pub(crate) connection_file_path: PathBuf,
+    #[cfg(test)]
+    pub(crate) repo_roots_override: std::sync::Mutex<Option<repos::RootReply>>,
+    pub(crate) run_slot: std::sync::Mutex<Option<RunKind>>,
+    pub(crate) active_run: std::sync::atomic::AtomicU8,
+    /// Pending runs left unresolved by the latest boot recovery pass.
+    pub(crate) unrecovered_restore_runs: std::sync::atomic::AtomicUsize,
+    /// Bounded diagnostic samples; the count above includes every unresolved run.
+    pub(crate) restore_recovery_failures: std::sync::Mutex<Vec<(String, String)>>,
+    #[cfg(test)]
+    pub(crate) run_acquisitions: std::sync::Mutex<Vec<RunKind>>,
+    /// How many times `capture_environment_token` has run against this state.
+    /// Deriving the token walks the fleet, so the count is the only thing that
+    /// separates one derivation per capture attempt from two: both derivations
+    /// return the same bytes, so no assertion on the VALUE can tell them apart.
+    #[cfg(test)]
+    pub(crate) capture_environment_derivations: std::sync::atomic::AtomicUsize,
+    /// Stands in for the cloud in `backup.verify`, so a cloud-source check can
+    /// run against (and be corrupted in) a copy of the objects without a Worker.
+    #[cfg(test)]
+    pub(crate) verify_cloud_override: std::sync::Mutex<Option<Arc<dyn CloudObjectReader>>>,
+    pub(crate) health_cache: std::sync::RwLock<HealthSnapshot>,
+    /// Authoritative scheduler evaluation of the capture-failure gate. This is
+    /// separate from HealthSnapshot so a just-computed verdict is visible before
+    /// any later store-backed health refresh, while the probe still performs no I/O.
+    pub(crate) capture_failure_gate: std::sync::RwLock<CaptureFailureGateEvaluation>,
+    /// Consecutive stale-dedup-plan self-heal recaptures taken without an
+    /// intervening successful publish, bounded by
+    /// MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS. Past the bound backup.run stops
+    /// recapturing and surfaces a loud degraded state instead of livelocking.
+    /// Resets to zero on any successful publish. In-memory only: a restart
+    /// re-derives the map from the published head, clearing the stale condition
+    /// in every case except a published head that itself references dead cloud
+    /// objects — and that deeper fault re-trips the bound within a few ticks of
+    /// any restart, so it still surfaces rather than looping silently.
+    pub(crate) consecutive_stale_dedup_self_heals: std::sync::atomic::AtomicU32,
+    /// In-flight management ops (corr → method + start instant). Health
+    /// reports the oldest entry's age so a wedged op-serving path (e.g.
+    /// the 30-minute reqwest connect hang) is visible in `ck health`
+    /// instead of being discovered by a waiting client. Microsecond
+    /// lock discipline: insert/remove/scan only, never held across work.
+    pub(crate) in_flight_ops:
+        std::sync::Mutex<std::collections::HashMap<u64, (String, std::time::Instant)>>,
+    /// Per-session upload lane (`session_lane_for`). It serializes the
+    /// session's cloud-facing work: writer passes (the scheduler, door
+    /// `session.cover`, cut coverage), lease drivers that acquire, recover,
+    /// verify or release (operator `session.*` mutations, the door admit's
+    /// slow acquire path, cut handoff and takeover), and takeover
+    /// verification's import of cloud records. Holders keep it across network
+    /// I/O, often for longer than a minute while a writer uploads.
+    ///
+    /// A door `session.admit` on an `Active` or `Uncertain` lease does not
+    /// take it, and `session.offsets` never does. Admission is local work:
+    /// the cut fence, the stream offset and the writable lease state are all
+    /// checked inside the store transaction that appends
+    /// (`append_session_door_record`). A writer pass that is mid-upload
+    /// therefore never delays an admit. The writer cannot miss or repeat
+    /// records appended under it, because it uploads and folds only through
+    /// the WAL watermark it read at its barrier; later records get higher
+    /// sequence numbers and go in the next pass.
+    pub(crate) session_lane:
+        std::sync::Mutex<std::collections::HashMap<[u8; 16], Arc<std::sync::Mutex<()>>>>,
+    /// Per-session handoff fence (`session_handoff_fence_for`). It keeps door
+    /// admits and new trim requests out of a lease release's final window: from
+    /// the handoff's last read of the local WAL end, which it compares with
+    /// the cloud token's coverage, until its lease release has persisted
+    /// `Handoff`. On a first handoff attempt the lease is still `Active`
+    /// during that window, so the store's transaction check alone would
+    /// accept an admit that the released head never covers. (A retried
+    /// handoff already starts in `Handoff` or `Ambiguous`, which the store
+    /// refuses.) Idle release uses the same fence after checking its settled
+    /// writer state. A door admit holds it only for local checks and append.
+    /// See `session_handoff_in_store` for how long a handoff can hold it.
+    pub(crate) session_handoff_fence:
+        std::sync::Mutex<std::collections::HashMap<[u8; 16], Arc<std::sync::Mutex<()>>>>,
+    pub(crate) session_progress_health: std::sync::Mutex<SessionProgressHealth>,
+    pub(crate) agent_sync_chain: agent_sync::ChainCache,
+    pub(crate) agent_records: agent_sync::LocalRecords,
+    pub(crate) agent_routes: std::sync::Mutex<std::collections::HashMap<u16, agent_sync::Binding>>,
+    pub(crate) management_routes:
+        std::sync::Mutex<std::collections::HashMap<u16, session_offsets_watch::Binding>>,
+    pub(crate) offsets_watches: session_offsets_watch::Watches,
+    /// The last computed readable repo listing, keyed by newest generation
+    /// identity. Status reuses the cached rows while the generation is
+    /// unchanged instead of reopening the manifest root and index pieces on
+    /// every call.
+    pub(crate) repo_listing_cache: std::sync::Mutex<Option<RepoListingCache>>,
+    /// Counts repo listing recomputations from the manifest and pieces.
+    /// Test-only: two status calls on one generation must not increment the
+    /// counter a second time, while a new generation must.
+    #[cfg(test)]
+    pub(crate) repo_piece_decode_count: std::sync::atomic::AtomicUsize,
+    /// Why the daemon refused this module's readiness declaration, as
+    /// `code: message`, or `None` when it has not. While set, the daemon
+    /// refuses every route.open to engram as warming, so health reports
+    /// degraded and names it.
+    pub(crate) readiness_refusal: std::sync::RwLock<Option<String>>,
+    /// A startup failure to create the module's catalog must not stop service,
+    /// but it means new store data is not discoverable by fleet capture.
+    pub(crate) catalog_write_error: Option<String>,
+}
+
+#[cfg(test)]
+impl Default for EngramState {
+    fn default() -> Self {
+        Self {
+            operator: Default::default(),
+            signals: Default::default(),
+            store: None,
+            keystore: None,
+            connection_file_path: PathBuf::new(),
+            repo_roots_override: Default::default(),
+            run_slot: std::sync::Mutex::new(None),
+            active_run: std::sync::atomic::AtomicU8::new(0),
+            unrecovered_restore_runs: Default::default(),
+            restore_recovery_failures: Default::default(),
+            run_acquisitions: std::sync::Mutex::new(Vec::new()),
+            capture_environment_derivations: std::sync::atomic::AtomicUsize::new(0),
+            verify_cloud_override: Default::default(),
+            health_cache: std::sync::RwLock::new(HealthSnapshot::default()),
+            capture_failure_gate: std::sync::RwLock::new(
+                CaptureFailureGateEvaluation::NotEvaluated,
+            ),
+            consecutive_stale_dedup_self_heals: std::sync::atomic::AtomicU32::new(0),
+            in_flight_ops: std::sync::Mutex::new(std::collections::HashMap::new()),
+            session_lane: Default::default(),
+            session_handoff_fence: Default::default(),
+            session_progress_health: Default::default(),
+            agent_sync_chain: Default::default(),
+            agent_records: Default::default(),
+            agent_routes: Default::default(),
+            management_routes: Default::default(),
+            offsets_watches: Default::default(),
+            repo_listing_cache: Default::default(),
+            repo_piece_decode_count: std::sync::atomic::AtomicUsize::new(0),
+            readiness_refusal: Default::default(),
+            catalog_write_error: None,
+        }
+    }
+}
+
+pub(crate) fn store_error(error: engram_store::EngramStoreError) -> (String, String) {
+    ("store_error".into(), format!("{error:?}"))
+}
+
+/// A keystore file that exists but cannot be loaded. The detail says that the
+/// device is not being treated as unenrolled, because that is the reading a
+/// caller would otherwise reach for.
+pub(crate) fn keystore_unreadable(error: keystore::KeystoreError) -> (String, String) {
+    (
+        "keystore_unreadable".into(),
+        format!(
+            "the keystore exists but cannot be read ({error:?}); this device is not \
+             treated as unenrolled"
+        ),
+    )
+}
+
+impl EngramState {
+    /// The enrollment on disk. `Ok(None)` means this device holds no
+    /// enrollment; `Err` means a keystore file exists and cannot be read
+    /// (loosened permissions, malformed body, I/O failure). The two must never
+    /// be merged: reading an unreadable keystore as "not enrolled" stops
+    /// backups while every surface says the device was simply never set up,
+    /// and lets an enrollment ceremony write over keys that still exist.
+    pub(crate) fn enrollment_checked(
+        &self,
+    ) -> Result<Option<keystore::Keystore>, (String, String)> {
+        let Some(kf) = self.keystore.as_ref() else {
+            return Ok(None);
+        };
+        // Read per call rather than cached: ceremonies, syncs and rotations
+        // rewrite this file, and a cached copy would serve a superseded
+        // control head or key epoch.
+        kf.load().map_err(keystore_unreadable)
+    }
+
+    /// `enrollment_checked` for callers whose only response to "no usable
+    /// enrollment" is to skip their work (the session lanes and their tests).
+    /// An unreadable keystore is logged here, and health and `backup.status`
+    /// report it by name from their own read, so skipping cannot hide it.
+    pub(crate) fn enrollment(&self) -> Option<keystore::Keystore> {
+        match self.enrollment_checked() {
+            Ok(enrollment) => enrollment,
+            Err((code, detail)) => {
+                eprintln!("engram: [{code}] {detail}");
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "state/tests.rs"]
+mod tests;

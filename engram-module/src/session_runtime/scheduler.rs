@@ -1,0 +1,780 @@
+use crate::*;
+
+pub(crate) fn session_wall_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Default)]
+pub(crate) struct SessionWriterScheduler {
+    pub(crate) target: Option<cloud::CloudTarget>,
+    pub(crate) recovery_cursor: Option<[u8; 16]>,
+    pub(crate) deferrals: std::collections::HashMap<[u8; 16], Option<session::WriterDeferral>>,
+    pub(crate) retry_after: std::collections::HashMap<[u8; 16], u64>,
+}
+
+pub(crate) async fn session_scheduler_loop(state: Arc<EngramState>) {
+    let renewal_state = Arc::clone(&state);
+    let mut refused_identity = None;
+    let renewal =
+        session::renewal::run(move || renewal_state.session_scheduler_tick(&mut refused_identity));
+    // Renewal owns its timer and blocking job. The writer cadence is only a
+    // backstop for uploads/recovery and cannot hold the lease timer asleep.
+    tokio::join!(renewal, session_writer_scheduler_loop(state));
+}
+
+pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+    let mut writer_job: Option<tokio::task::JoinHandle<()>> = None;
+    let scheduler = Arc::new(std::sync::Mutex::new(SessionWriterScheduler::default()));
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {},
+            _ = SESSION_WRITER_WAKE.notified() => {},
+        }
+        if let Some(job) = writer_job.take() {
+            let _ = job.await;
+        }
+        {
+            let writer_state = Arc::clone(&state);
+            let scheduler = Arc::clone(&scheduler);
+            writer_job = Some(tokio::task::spawn_blocking(move || {
+                let Some(target) = cloud_target(&json!({})) else {
+                    return;
+                };
+                let mut scheduler = scheduler.lock().unwrap_or_else(|error| {
+                    eprintln!("engram: recovering poisoned session writer scheduler");
+                    scheduler.clear_poison();
+                    error.into_inner()
+                });
+                let target = match &scheduler.target {
+                    Some(cached)
+                        if cached.base_url == target.base_url && cached.jwt == target.jwt =>
+                    {
+                        cached.clone()
+                    }
+                    _ => {
+                        scheduler.target = Some(target.clone());
+                        target
+                    }
+                };
+                writer_state.session_writer_scheduler_tick(&target, &mut scheduler);
+            }));
+        }
+    }
+}
+
+impl EngramState {
+    pub(crate) fn session_scheduler_tick(
+        &self,
+        refused_identity: &mut Option<[u8; 32]>,
+    ) -> session::renewal::Outcome {
+        self.session_renewal_tick_with_target(refused_identity, || {
+            let path = config::default_path()?;
+            let cfg = config::load(&path).ok()??;
+            let (Some(worker_url), Some(jwt_path)) = (cfg.worker_url, cfg.jwt_path) else {
+                return None;
+            };
+            let jwt = config::read_jwt(&jwt_path).ok()?;
+            Some(cloud::CloudTarget::new(worker_url, jwt, None))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_scheduler_tick_with_target(
+        &self,
+        target: impl FnOnce() -> Option<cloud::CloudTarget>,
+    ) {
+        self.session_renewal_tick_with_target(&mut None, target);
+    }
+
+    pub(crate) fn session_renewal_tick_with_target(
+        &self,
+        refused_identity: &mut Option<[u8; 32]>,
+        target: impl FnOnce() -> Option<cloud::CloudTarget>,
+    ) -> session::renewal::Outcome {
+        use session::renewal::Outcome;
+        let Some(store) = self.store.as_ref() else {
+            return Outcome::Idle;
+        };
+        let rows = match store.lease_states() {
+            Ok(rows) => rows,
+            Err(_) => return Outcome::RetrySetup,
+        };
+        if !rows.iter().any(|row| {
+            matches!(
+                row.state,
+                engram_store::LeaseState::Active
+                    | engram_store::LeaseState::Uncertain
+                    | engram_store::LeaseState::TakeoverVerify
+            ) && session::device_lease::busy(
+                store
+                    .session_wal_watermark(row.session_ref)
+                    .unwrap_or(u64::MAX)
+                    .saturating_sub(row.ack_through_seq),
+                store.session_written_at_v3(row.session_ref).ok().flatten(),
+                session_wall_now_ms(),
+            )
+        }) {
+            return Outcome::Idle;
+        }
+        // Do not acquire RunGuard here: a backup may hold it for minutes,
+        // while the cloud lease expires after sixty seconds without renewal.
+        let Some(target) = target() else {
+            return Outcome::RetrySetup;
+        };
+        self.drive_session_scheduler_tick(store, rows, &target, refused_identity)
+    }
+
+    pub(crate) fn drive_session_scheduler_tick(
+        &self,
+        store: &engram_store::EngramStore,
+        rows: Vec<engram_store::LeaseRow>,
+        target: &cloud::CloudTarget,
+        refused_identity: &mut Option<[u8; 32]>,
+    ) -> session::renewal::Outcome {
+        use session::renewal::Outcome;
+        let Some(ks) = self.enrollment() else {
+            return Outcome::RetrySetup;
+        };
+        // A definite mint refusal cannot be repaired by sending the same
+        // credentials again. Reconsider only after enrollment or target changes.
+        let mut identity = blake3::Hasher::new();
+        identity.update(target.base_url.as_bytes());
+        identity.update(&ks.account_id);
+        identity.update(&ks.device_pseudonym);
+        identity.update(&ks.control_head);
+        identity.update(&ks.account_generation.to_le_bytes());
+        let identity = *identity.finalize().as_bytes();
+        if *refused_identity == Some(identity) {
+            return Outcome::Refused;
+        }
+        // Mint a device token using this machine's enrolled signing key, then
+        // extend only its existing leases. Replaying all control records and
+        // checking every protected object could exceed the lease's lifetime.
+        let renewal_target = match target.session_renewal_target(&ks) {
+            Ok(target) => target,
+            Err(error) => {
+                eprintln!(
+                    "session lease renewal target unavailable at {}: {error:?}",
+                    session_wall_now_ms()
+                );
+                for row in &rows {
+                    if matches!(
+                        row.state,
+                        engram_store::LeaseState::Active
+                            | engram_store::LeaseState::Uncertain
+                            | engram_store::LeaseState::TakeoverVerify
+                    ) {
+                        self.log_session_renewal_skip(
+                            row.session_ref,
+                            &format!("renewal target unavailable: {error:?}"),
+                        );
+                    }
+                }
+                if matches!(error, cloud::CloudError::Rejected(_, _)) {
+                    *refused_identity = Some(identity);
+                    return Outcome::Refused;
+                }
+                return Outcome::RetrySetup;
+            }
+        };
+        *refused_identity = None;
+        let target = &renewal_target;
+        {
+            let runtime = match target.session_runtime(ks.account_id) {
+                Ok(runtime) => runtime,
+                Err(_) => return Outcome::RetrySetup,
+            };
+            let renewal = runtime
+                .lock()
+                .expect("device lease")
+                .renew(target, ks.account_id);
+            let remaining = match renewal {
+                Ok(remaining) => remaining,
+                Err(_) => {
+                    // A failed renewal alone does not prove expiry or takeover.
+                    // Read the native container authority before changing the
+                    // local lease mirror, so pending WAL can recover on a later
+                    // writer tick without waiting for another participant admit.
+                    use session::lease_driver::LeaseTransport;
+                    for row in &rows {
+                        if !matches!(
+                            row.state,
+                            engram_store::LeaseState::Active
+                                | engram_store::LeaseState::Uncertain
+                                | engram_store::LeaseState::TakeoverVerify
+                        ) {
+                            continue;
+                        }
+                        let mut transport = session::lease_driver::CloudLeaseTransport {
+                            target: target.clone(),
+                            account_id: ks.account_id,
+                            session_ref: row.session_ref,
+                            holder: ks.device_pseudonym,
+                        };
+                        if let Ok(read) = transport.signed_read(row.session_ref) {
+                            if !read.unexpired || read.holder != ks.device_pseudonym {
+                                let _ = store.record_cut_lease_loss(
+                                    row,
+                                    read.term,
+                                    read.token_hash,
+                                    read.unexpired && read.holder != ks.device_pseudonym,
+                                );
+                            }
+                        }
+                    }
+                    return Outcome::RetrySetup;
+                }
+            };
+            let deadline = session_wall_now_ms().saturating_add(remaining.as_millis() as u64);
+            for row in rows {
+                let mut renewed = row.clone();
+                renewed.renewal_deadline_unix_ms = Some(deadline);
+                if store.compare_lease_state(&row, &renewed).is_err() {
+                    return Outcome::RetrySetup;
+                }
+            }
+            let after = runtime.lock().expect("device lease").next_renewal();
+            Outcome::Scheduled { remaining, after }
+        }
+    }
+
+    pub(crate) fn session_lane_for(&self, session_ref: [u8; 16]) -> Arc<std::sync::Mutex<()>> {
+        let mut lanes = self.session_lane.lock().unwrap_or_else(|error| {
+            eprintln!("engram: recovering poisoned session lane registry");
+            self.session_lane.clear_poison();
+            error.into_inner()
+        });
+        Arc::clone(lanes.entry(session_ref).or_default())
+    }
+
+    /// The session's handoff fence; see the `session_handoff_fence` field for
+    /// the window it protects. Lock order: a caller that also holds the
+    /// session's upload lane takes that lane first.
+    pub(crate) fn session_handoff_fence_for(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Arc<std::sync::Mutex<()>> {
+        let mut fences = self.session_handoff_fence.lock().unwrap_or_else(|error| {
+            eprintln!("engram: recovering poisoned session handoff fence registry");
+            self.session_handoff_fence.clear_poison();
+            error.into_inner()
+        });
+        Arc::clone(fences.entry(session_ref).or_default())
+    }
+
+    /// Called with the upload lane and handoff fence held. An unchanged WAL
+    /// for the fold idle window proves quiet even across restarts; a fold timer
+    /// alone cannot, because busy streams also fold on size and barriers.
+    pub(crate) fn idle_session_release_candidate(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<(engram_store::LeaseRow, u64)>, String> {
+        use engram_store::LeaseState;
+        let store = self.store.as_ref().ok_or("session store unavailable")?;
+        let row = store
+            .get_lease_state(session_ref)
+            .map_err(|e| e.to_string())?
+            .ok_or("session lease missing")?;
+        let term = row.classification_term.unwrap_or(0);
+        let end = store
+            .session_wal_watermark(session_ref)
+            .map_err(|e| e.to_string())?;
+        // A busy scheduler may reach this session long after its tick began.
+        // Stamp quiet time only after the fence excludes later admissions.
+        let now = session_wall_now_ms();
+        let _journal = FOLD_RECOVERY_LANE.lock().map_err(|e| e.to_string())?;
+        let mut journal = read_fold_journal(store, session_ref)?;
+        if journal.idle_release_term == Some(term)
+            && matches!(
+                row.state,
+                LeaseState::Inactive | LeaseState::Handoff | LeaseState::Ambiguous
+            )
+        {
+            return Ok(Some((row, end)));
+        }
+        if row.state != LeaseState::Active {
+            return Ok(None);
+        }
+        if journal.idle_observation.as_ref().is_none_or(|observation| {
+            observation.term != term
+                || observation.last_seq != end
+                || now < observation.since_unix_ms
+        }) {
+            journal.idle_observation = Some(IdleSessionObservation {
+                term,
+                last_seq: end,
+                since_unix_ms: now,
+            });
+            journal.idle_release_term = None;
+            write_fold_journal(store, session_ref, &journal)?;
+            return Ok(None);
+        }
+        let quiet_ms = session::writer::FOLD_IDLE.as_millis() as u64;
+        if now.saturating_sub(journal.idle_observation.as_ref().unwrap().since_unix_ms) < quiet_ms
+            || row.pub_ok != engram_store::LeasePubOk::Ok
+            || row.acquire_id.is_some()
+            || journal.history_unrepairable.is_some()
+            || !journal.publications.is_empty()
+            || !journal.expiries.is_empty()
+            || journal.confirmed_last_seq != end
+            || store
+                .durable_watermark(session_ref)
+                .map_err(|e| e.to_string())?
+                != Some(end)
+            || store
+                .writer_uploaded_through(session_ref)
+                .map_err(|e| e.to_string())?
+                != Some(end)
+            || store
+                .pending_writer_fold_plan(session_ref)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            || store
+                .pending_tail_claim(session_ref)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            || !store
+                .completed_tail_uploads(session_ref)
+                .map_err(|e| e.to_string())?
+                .is_empty()
+            || store
+                .compaction_cursor(session_ref)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            || store
+                .session_cut_fence(session_ref)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            || !store
+                .session_reserving_cuts(session_ref)
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        {
+            return Ok(None);
+        }
+        for stream in store
+            .session_stream_offsets(session_ref)
+            .map_err(|e| e.to_string())?
+            .keys()
+        {
+            let trim = store
+                .session_trim_status(session_ref, stream)
+                .map_err(|e| e.to_string())?;
+            if trim.requested_floor != trim.committed_floor {
+                return Ok(None);
+            }
+        }
+        Ok(Some((row, end)))
+    }
+
+    pub(crate) fn restart_session_idle_observation(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<(), String> {
+        let store = self.store.as_ref().ok_or("session store unavailable")?;
+        let fence = self.session_handoff_fence_for(session_ref);
+        let _fence = fence.lock().map_err(|e| e.to_string())?;
+        let row = store
+            .get_lease_state(session_ref)
+            .map_err(|e| e.to_string())?
+            .ok_or("session lease missing")?;
+        let end = store
+            .session_wal_watermark(session_ref)
+            .map_err(|e| e.to_string())?;
+        let _journal = FOLD_RECOVERY_LANE.lock().map_err(|e| e.to_string())?;
+        let mut journal = read_fold_journal(store, session_ref)?;
+        journal.idle_observation = Some(IdleSessionObservation {
+            term: row.classification_term.unwrap_or(0),
+            last_seq: end,
+            since_unix_ms: session_wall_now_ms(),
+        });
+        write_fold_journal(store, session_ref, &journal)
+    }
+
+    /// Called with the upload lane held. Cloud preflight and the demanded
+    /// final fold do not hold the global lease lane or the admission fence.
+    pub(crate) fn release_idle_session(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+    ) -> Result<IdleSessionRelease, String> {
+        use engram_store::LeaseState;
+        let store = self.store.as_ref().ok_or("session store unavailable")?;
+        let fence = self.session_handoff_fence_for(session_ref);
+        let candidate = {
+            let _fence = fence.lock().map_err(|e| e.to_string())?;
+            self.idle_session_release_candidate(session_ref)?
+        };
+        let Some((row, end)) = candidate else {
+            return Ok(IdleSessionRelease::NotReady);
+        };
+        let term = row.classification_term.unwrap_or(0);
+        if row.state == LeaseState::Active {
+            let preflight = (|| -> Result<(bool, bool), String> {
+                let status = target
+                    .session_status(ks.account_id, session_ref)
+                    .map_err(|e| format!("{e:?}"))?;
+                let covered = read_session_token_fields(target, ks, session_ref)?.1 == end;
+                let held = status["term"].as_u64() == Some(term)
+                    && status["holder"].as_str().and_then(hex_to_16) == Some(ks.device_pseudonym)
+                    && status["unexpired"] == true;
+                // `term` is this device's own term, so comparing it with the
+                // row's holder term is meaningful once the holder is this
+                // device. The row can still be bound at a term from an
+                // earlier daemon process, which this process cannot release;
+                // persisting Handoff for it would only fail the release.
+                let releasable = target
+                    .session_runtime(ks.account_id)
+                    .map_err(|e| format!("{e:?}"))?
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .can_release(session_ref, term);
+                Ok((
+                    held && covered && releasable,
+                    status["lastCasWasFold"] == true,
+                ))
+            })();
+            match preflight {
+                Ok((true, true)) => {}
+                Ok((true, false)) => {
+                    // A byte-free head may never trigger an ordinary fold.
+                    // Demand the same final fold as handoff, then let a later
+                    // scheduler tick confirm its publication and settlement.
+                    if let Err((code, detail)) =
+                        self.drive_session_writer_in_store(target, ks, session_ref, true, store)
+                    {
+                        self.restart_session_idle_observation(session_ref)?;
+                        return Err(format!("idle final fold: {code}: {detail}"));
+                    }
+                    return Ok(IdleSessionRelease::Deferred);
+                }
+                Ok((false, _)) => {
+                    self.restart_session_idle_observation(session_ref)?;
+                    return Ok(IdleSessionRelease::Deferred);
+                }
+                Err(reason) => {
+                    self.restart_session_idle_observation(session_ref)?;
+                    return Err(reason);
+                }
+            }
+        }
+        let _fence = fence.lock().map_err(|e| e.to_string())?;
+        let _lease = session_door::VERIFY_LEASE_LANE
+            .lock()
+            .map_err(|e| e.to_string())?;
+        // Admission and renewal could change local state during preflight.
+        // Recheck every local guard and the term before persisting Handoff.
+        let Some((current, current_end)) = self.idle_session_release_candidate(session_ref)? else {
+            return Ok(IdleSessionRelease::NotReady);
+        };
+        if current.classification_term != row.classification_term || current_end != end {
+            return Ok(IdleSessionRelease::NotReady);
+        }
+        if current.state != LeaseState::Inactive {
+            if current.state == LeaseState::Active {
+                // Persist purpose before entering Handoff. Only this term may
+                // resume the release after a lost response or daemon restart.
+                let _journal = FOLD_RECOVERY_LANE.lock().map_err(|e| e.to_string())?;
+                let mut journal = read_fold_journal(store, session_ref)?;
+                journal.idle_release_term = Some(term);
+                write_fold_journal(store, session_ref, &journal)?;
+            }
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target: target.clone(),
+                account_id: ks.account_id,
+                session_ref,
+                holder: ks.device_pseudonym,
+            };
+            let mut driver =
+                session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+                    .map_err(|e| format!("idle release driver: {e:?}"))?;
+            driver
+                .release()
+                .map_err(|e| format!("idle release: {e:?}"))?;
+        }
+        if let Ok(mut progress) = self.session_progress_health.lock() {
+            progress.renewal_errors.remove(&session_ref);
+            progress.upload_errors.remove(&session_ref);
+        }
+        Ok(IdleSessionRelease::Released)
+    }
+
+    pub(crate) fn session_writer_scheduler_tick(
+        &self,
+        target: &cloud::CloudTarget,
+        scheduler: &mut SessionWriterScheduler,
+    ) {
+        let Some(ks) = self.enrollment() else {
+            return;
+        };
+        if ensure_worker_token_resyncing(target, &ks, self.keystore.as_ref()).is_err() {
+            return;
+        }
+        let Some(ks) = self.enrollment() else {
+            return;
+        };
+        if let Some(kf) = self.keystore.as_ref() {
+            install_stale_head_resync(target, kf);
+        }
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        cut_ops::tick(self, target, &ks);
+        let Ok(mut rows) = store.lease_states() else {
+            return;
+        };
+        if let Some(cursor) = scheduler.recovery_cursor {
+            let start = rows
+                .iter()
+                .position(|row| row.session_ref > cursor)
+                .unwrap_or(0);
+            rows.rotate_left(start);
+        }
+        let mut recoveries = 0;
+        let now = session_wall_now_ms();
+        // Snapshot once: collecting errors scans every session's fold journal.
+        // This is only a scheduling shortcut: drive_session_writer_in_store
+        // rereads the session's stop marker before publication and returns on
+        // new writer defects; idle release also checks the session's journal.
+        let history_errors = self.session_history_errors();
+        for mut row in rows {
+            if history_errors.contains_key(&row.session_ref) {
+                continue;
+            }
+            let lane = self.session_lane_for(row.session_ref);
+            let _lane = match lane.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+                Err(std::sync::TryLockError::Poisoned(error)) => {
+                    eprintln!("engram: recovering poisoned per-session upload lane");
+                    lane.clear_poison();
+                    error.into_inner()
+                }
+            };
+            match self.release_idle_session(target, &ks, row.session_ref) {
+                Ok(IdleSessionRelease::Released | IdleSessionRelease::Deferred) => continue,
+                Ok(IdleSessionRelease::NotReady) => {}
+                Err(reason) => {
+                    self.log_session_recovery_failure(row.session_ref, &reason);
+                    continue;
+                }
+            }
+            row = match store.get_lease_state(row.session_ref) {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(error) => {
+                    self.log_session_recovery_failure(
+                        row.session_ref,
+                        &format!("lease state read: {error}"),
+                    );
+                    continue;
+                }
+            };
+            if row.state == engram_store::LeaseState::TakeoverVerify {
+                if row.acquire_id.is_some() {
+                    continue;
+                }
+                let acquisition = (|| -> Result<bool, String> {
+                    let _lease = session_door::VERIFY_LEASE_LANE
+                        .lock()
+                        .map_err(|error| format!("acquire takeover lease lane: {error:?}"))?;
+                    let transport = session::lease_driver::CloudLeaseTransport {
+                        target: target.clone(),
+                        account_id: ks.account_id,
+                        session_ref: row.session_ref,
+                        holder: ks.device_pseudonym,
+                    };
+                    let mut driver =
+                        session::lease_driver::LeaseDriver::load(store, row.session_ref, transport)
+                            .map_err(|error| format!("acquire takeover driver: {error:?}"))?;
+                    if !driver
+                        .takeover_lease_is_live()
+                        .map_err(|error| format!("acquire takeover read: {error:?}"))?
+                    {
+                        if recoveries >= 4
+                            || scheduler
+                                .retry_after
+                                .get(&row.session_ref)
+                                .is_some_and(|deadline| now < *deadline)
+                        {
+                            return Ok(false);
+                        }
+                        recoveries += 1;
+                        scheduler.recovery_cursor = Some(row.session_ref);
+                        scheduler
+                            .retry_after
+                            .insert(row.session_ref, now.saturating_add(30_000));
+                        // Verification cannot renew a lapsed acquisition. Use a
+                        // fresh id and term rather than replaying its old grant.
+                        driver
+                            .acquire_takeover(false)
+                            .map_err(|error| format!("acquire takeover: {error:?}"))?;
+                    }
+                    Ok(true)
+                })();
+                match acquisition {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(reason) => {
+                        self.log_session_recovery_failure(row.session_ref, &reason);
+                        continue;
+                    }
+                }
+                if let Err((code, detail)) =
+                    self.complete_takeover_verify(target, &ks, row.session_ref)
+                {
+                    self.log_session_recovery_failure(
+                        row.session_ref,
+                        &format!("verification: {code}: {detail}"),
+                    );
+                    continue;
+                }
+                row = match store.get_lease_state(row.session_ref) {
+                    Ok(Some(row)) => row,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        self.log_session_recovery_failure(
+                            row.session_ref,
+                            &format!("verified lease state read: {error}"),
+                        );
+                        continue;
+                    }
+                };
+                if store.session_wal_watermark(row.session_ref).unwrap_or(0)
+                    <= store
+                        .writer_uploaded_through(row.session_ref)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0)
+                {
+                    continue;
+                }
+            }
+            if matches!(
+                row.state,
+                engram_store::LeaseState::LocalOnly
+                    | engram_store::LeaseState::AcquireAmbiguous
+                    | engram_store::LeaseState::TakeoverVerify
+            ) && store.lease_loss_cause(row.session_ref).ok().flatten()
+                == Some(engram_store::LeaseLossCause::Expired)
+                && store.session_wal_watermark(row.session_ref).unwrap_or(0)
+                    > store
+                        .writer_uploaded_through(row.session_ref)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0)
+                && recoveries < 4
+                && scheduler
+                    .retry_after
+                    .get(&row.session_ref)
+                    .is_none_or(|deadline| now >= *deadline)
+            {
+                recoveries += 1;
+                scheduler.recovery_cursor = Some(row.session_ref);
+                // Bound recovery work and back off between ticks. Renewal stays
+                // in its independent job and never waits for backlog uploads.
+                scheduler
+                    .retry_after
+                    .insert(row.session_ref, now.saturating_add(30_000));
+                let transport = session::lease_driver::CloudLeaseTransport {
+                    target: target.clone(),
+                    account_id: ks.account_id,
+                    session_ref: row.session_ref,
+                    holder: ks.device_pseudonym,
+                };
+                let recovery = (|| -> Result<(), (String, String)> {
+                    {
+                        let _lease = session_door::VERIFY_LEASE_LANE.lock().map_err(|error| {
+                            ("lease_driver_failed".into(), format!("{error:?}"))
+                        })?;
+                        let mut driver = session::lease_driver::LeaseDriver::load(
+                            store,
+                            row.session_ref,
+                            transport,
+                        )
+                        .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+                        if row.state != engram_store::LeaseState::TakeoverVerify {
+                            driver.recover_expired().map_err(|error| {
+                                ("lease_reacquire_failed".into(), format!("{error:?}"))
+                            })?;
+                        }
+                    }
+                    self.complete_takeover_verify(target, &ks, row.session_ref)
+                })();
+                if let Err((code, detail)) = recovery {
+                    self.log_session_recovery_failure(
+                        row.session_ref,
+                        &format!("{code}: {detail}"),
+                    );
+                }
+                if let Ok(Some(refreshed)) = store.get_lease_state(row.session_ref) {
+                    row = refreshed;
+                }
+            }
+            let reason = session::WriterDeferral::for_row(&row);
+            if scheduler.deferrals.insert(row.session_ref, reason) != Some(reason) {
+                eprintln!(
+                    "engram: session {} writer deferral: {reason:?}",
+                    hex16(&row.session_ref)
+                );
+            }
+            if reason.is_none() {
+                let mut force_fold;
+                let Ok(journal) = read_fold_journal(store, row.session_ref) else {
+                    continue;
+                };
+                force_fold = journal.flush_requested || journal.replan_pending;
+                if journal.replan_pending
+                    && store
+                        .writer_schedule(row.session_ref)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(retry_at, _)| now < retry_at)
+                {
+                    continue;
+                }
+                if session_trim_pending(store, row.session_ref).unwrap_or(false) {
+                    force_fold = false;
+                }
+                let pending = store.session_wal_watermark(row.session_ref).unwrap_or(0)
+                    > journal.confirmed_last_seq;
+                let recovering = store
+                    .pending_writer_fold_plan(row.session_ref)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                    || store
+                        .session_cas_intent_v3(row.session_ref)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                if !recovering
+                    && !journal.replan_pending
+                    && !session_flush_due(&journal, pending, now)
+                {
+                    continue;
+                }
+                if let Err((code, detail)) =
+                    self.drive_session_writer(target, &ks, row.session_ref, force_fold)
+                {
+                    self.log_session_recovery_failure(
+                        row.session_ref,
+                        &format!("writer: {code}: {detail}"),
+                    );
+                } else if let Err(reason) = self.release_idle_session(target, &ks, row.session_ref)
+                {
+                    self.log_session_recovery_failure(row.session_ref, &reason);
+                }
+            }
+        }
+        let blocked = self.session_backup_blocked();
+        if let Ok(mut cache) = self.health_cache.write() {
+            cache.session_backup_blocked = blocked;
+        }
+    }
+}
