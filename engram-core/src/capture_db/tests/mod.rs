@@ -3562,5 +3562,5 @@ fn a_refused_exclusion_stages_nothing_and_names_the_refusal() {
     fs::remove_dir_all(tmp).unwrap();
 }
 
-include!("tests_dedup.rs");
-include!("tests_slab_target.rs");
+include!("dedup.rs");
+include!("slab_target.rs");

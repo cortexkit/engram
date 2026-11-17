@@ -7186,7 +7186,7 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         std::fs::write(source.join("files/payload"), &original).unwrap();
         std::fs::write(source.join("engram-catalog.json"), r#"{"schema_version":1,"module_id":"reuseproof","entries":[{"entry_id":"reuseproof/pages","class":"portable","mechanism":"page-db","path":"pages.db","writer_interaction":"read-transaction-live"},{"entry_id":"reuseproof/files","class":"portable","mechanism":"filetree","path":"files"}]}"#).unwrap();
         let db = rusqlite::Connection::open(source.join("pages.db")).unwrap();
-        db.execute_batch("PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY,v BLOB); WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<600) INSERT INTO t SELECT x,zeroblob(400) FROM n; PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        db.execute_batch("PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY,v BLOB); WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<2400) INSERT INTO t SELECT x,zeroblob(400) FROM n; PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         let params = json!({"workerUrl":proxy.url(),"accountJwt":jwt});
         rpc(&mut consumer, route, 12, "backup.run", params.clone()).await;
         let home = daemon.temp_dir.join("data/cortexkit/engram");
@@ -7222,9 +7222,10 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         std::fs::write(source.join("files/payload"), vec![0x72;90_000]).unwrap();
         // Repack unchanged SQLite metadata pages too, so no A slab is kept
         // alive only for a few internal pages while its file data is replaced.
-        // The old payload minimum after repack is 5 objects. B also seals as
-        // many fresh pieces as S did for the same group, counted from S's
-        // journal rather than hard-coded.
+        // The payload minimum after repack is 7 objects: three 1,024-page slabs
+        // and three page-map objects for the 2,400-row table, and the file
+        // pack. B also seals as many fresh pieces as S did for the same
+        // group, counted from S's journal rather than hard-coded.
         let s_piece_count_for_limit: usize = s_journal
             .publication
             .as_ref()
@@ -7237,7 +7238,7 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
             })
             .count();
         let mut b_params = params.clone();
-        b_params["testGenerationClosureLimit"] = json!(5 + s_piece_count_for_limit);
+        b_params["testGenerationClosureLimit"] = json!(7 + s_piece_count_for_limit);
         let b_reply = rpc(&mut consumer, route, 14, "backup.run", b_params).await;
         assert_eq!(b_reply["result"]["published"], true);
         let b = only_staged_journal(&home.join("staging"), &keys, account);

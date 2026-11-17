@@ -6065,8 +6065,7 @@ mod closure_need_tests {
 
     /// The estimate learns the zeroed pages from the previous capture: they
     /// all share one slot, so a database of 3,200 pages of which 3,000 were
-    /// zeroed needs one slab, not one per slab's worth of pages. The floor
-    /// never depends on it.
+    /// zeroed needs one slab, not one per 1,024 pages. The floor ignores it.
     #[test]
     fn page_db_need_estimates_from_the_previous_zeroed_pages() {
         let split = crate::capture_db::page_map_split_objects(3_200);

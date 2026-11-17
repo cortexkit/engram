@@ -4096,5 +4096,5 @@ impl Staging<'_> {
 }
 
 #[cfg(test)]
-#[path = "capture_db/tests.rs"]
+#[path = "capture_db/tests/mod.rs"]
 mod tests;
