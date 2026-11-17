@@ -121,6 +121,33 @@ fn completed_purge_clears_cut_coordination_and_read_cache_but_keeps_session_byte
 }
 
 #[test]
+fn session_renewal_tick_with_worker_url_and_no_jwt_file_builds_target() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state) = ceremony_test_state();
+    enroll_local_only(&state);
+    let session_ref = [0x76; 16];
+    activate_session_lease(&state, session_ref);
+    door_admit(&state, session_ref, 0, b"pending upload").unwrap();
+    let (url, requests) = health_double(vec![(403, "device refused".into())]);
+    let config_path = config::default_path().unwrap();
+    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    std::fs::write(&config_path, json!({"workerUrl": url}).to_string()).unwrap();
+
+    let outcome = state.session_scheduler_tick(&mut None);
+    std::fs::remove_file(config_path).unwrap();
+    // A mint refusal proves renewal built a target and contacted the worker.
+    // If a missing account token file stopped target construction, the tick
+    // would retry setup without making any request.
+    assert!(
+        matches!(outcome, session::renewal::Outcome::Refused),
+        "renewal must reach worker-token mint rather than stop at target setup"
+    );
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn session_scheduler_tick_with_no_renewable_leases_skips_guard_config_and_cloud() {
     let _kdf_slot = crate::test_support::kdf();
     let (path, state) = ceremony_test_state();

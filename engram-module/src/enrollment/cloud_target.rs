@@ -139,31 +139,15 @@ pub(crate) enum WorkerTargetUnavailable {
     MintFailed(cloud::CloudError),
 }
 
-/// Read a configured account JWT file. `Ok(None)` when the file does not
-/// exist (a worker-token deployment need not have one); an existing file that
-/// cannot be read is an error naming the path, not an empty token.
-pub(crate) fn read_configured_jwt(
-    path: &std::path::Path,
-) -> Result<Option<String>, (String, String)> {
-    match config::read_jwt(path) {
-        Ok(jwt) => Ok(Some(jwt)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err((
-            "cloud_config_invalid".into(),
-            format!("jwtPath {} cannot be read: {error}", path.display()),
-        )),
-    }
-}
-
 /// Cloud target resolution: explicit params first (tests, targeted
-/// runs), else ~/.config/cortexkit/engram.jsonc {workerUrl, jwtPath}.
+/// runs), else ~/.config/cortexkit/engram.jsonc {workerUrl}.
 /// Config errors are LOUD (an error here fails the cloud half, never
 /// silently degrades to local-only); a genuinely absent config is
 /// honest local-only mode.
 ///
-/// Construct a cloud target at the point a cloud operation starts. In
-/// particular, this is the only backup-publication path that reads jwtPath;
-/// capture never mints or caches a credential that can expire while staging.
+/// Construct a cloud target at the point a cloud operation starts. Account
+/// JWTs are supplied per call for human-present operations; routine operations
+/// mint worker tokens from the device key instead of reading a credential file.
 pub(crate) fn cloud_target_for_publish(
     params: &serde_json::Value,
 ) -> Result<Option<cloud::CloudTarget>, (String, String)> {
@@ -173,46 +157,19 @@ pub(crate) fn cloud_target_for_publish(
     {
         return Ok(None);
     }
-    match (
-        params["workerUrl"].as_str(),
-        params["accountJwt"].as_str(),
-        params["jwtPath"].as_str(),
-    ) {
-        (Some(base_url), Some(jwt), None) => {
+    match (params["workerUrl"].as_str(), params["accountJwt"].as_str()) {
+        (Some(base_url), jwt) => {
             return Ok(Some(cloud::CloudTarget::new(
                 base_url.trim_end_matches('/').to_string(),
-                jwt.to_string(),
+                jwt.unwrap_or_default().to_string(),
                 params["enableAttestation"].as_str().map(str::to_string),
             )));
         }
-        (Some(base_url), None, Some(jwt_path)) => {
-            // A missing JWT file is NOT fatal: the device-auth mint covers
-            // every non-bootstrap op, so the target starts with an empty
-            // bearer and only bootstrap-class calls (which read the jwt
-            // field directly) fail — typed, at their call site. One that
-            // exists and cannot be read is a misconfiguration and is refused
-            // by name, rather than becoming an empty bearer and an opaque 401.
-            let jwt = read_configured_jwt(std::path::Path::new(jwt_path))?.unwrap_or_default();
-            return Ok(Some(cloud::CloudTarget::new(
-                base_url.trim_end_matches('/').to_string(),
-                jwt,
-                params["enableAttestation"].as_str().map(str::to_string),
-            )));
-        }
-        // Worker-token-only deployments have no account JWT path at all.
-        // The caller must mint before its first bearer-authenticated read.
-        (Some(base_url), None, None) => {
-            return Ok(Some(cloud::CloudTarget::new(
-                base_url.trim_end_matches('/').to_string(),
-                String::new(),
-                params["enableAttestation"].as_str().map(str::to_string),
-            )));
-        }
-        (None, None, None) => {}
+        (None, None) => {}
         _ => {
             return Err((
                 "cloud_config_invalid".into(),
-                "workerUrl accepts at most one of accountJwt or jwtPath".into(),
+                "accountJwt requires workerUrl".into(),
             ));
         }
     }
@@ -228,15 +185,9 @@ pub(crate) fn cloud_target_for_publish(
         return Ok(None);
     };
     // A configured worker URL is sufficient for standing worker-token auth.
-    // If a JWT path is present, use it only for the bootstrap paths that need
-    // an account JWT.
-    let jwt = match cfg.jwt_path.as_deref() {
-        Some(jwt_path) => read_configured_jwt(jwt_path)?.unwrap_or_default(),
-        None => String::new(),
-    };
     Ok(Some(cloud::CloudTarget::new(
         base_url.trim_end_matches('/').to_string(),
-        jwt,
+        String::new(),
         params["enableAttestation"].as_str().map(str::to_string),
     )))
 }
@@ -304,12 +255,8 @@ pub(crate) fn cloud_configured(params: &serde_json::Value) -> bool {
     {
         return false;
     }
-    if params["workerUrl"].as_str().is_some()
-        || params["accountJwt"].as_str().is_some()
-        || params["jwtPath"].as_str().is_some()
-    {
-        return params["workerUrl"].as_str().is_some()
-            && !(params["accountJwt"].as_str().is_some() && params["jwtPath"].as_str().is_some());
+    if params["workerUrl"].as_str().is_some() || params["accountJwt"].as_str().is_some() {
+        return params["workerUrl"].as_str().is_some();
     }
     // A config file that exists but does not parse counts as configured: the
     // operator asked for a cloud, and every cloud operation then fails with

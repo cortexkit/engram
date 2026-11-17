@@ -2,6 +2,37 @@ use crate::test_support::*;
 use crate::*;
 
 #[test]
+fn configured_worker_url_builds_an_empty_bearer_target() {
+    let config_path = config::default_path().unwrap();
+    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config_path,
+        json!({"workerUrl": "https://worker.example/", "jwtPath": "/missing/account.jwt"})
+            .to_string(),
+    )
+    .unwrap();
+    let target = cloud_target_for_publish(&json!({})).unwrap().unwrap();
+    std::fs::remove_file(config_path).unwrap();
+    assert_eq!(target.base_url, "https://worker.example");
+    assert!(target.jwt.is_empty());
+}
+
+#[test]
+fn account_jwt_is_supplied_per_call_with_worker_url() {
+    let target = cloud_target_for_publish(&json!({
+        "workerUrl": "https://worker.example/", "accountJwt": "fresh-account-token"
+    }))
+    .unwrap()
+    .unwrap();
+    assert_eq!(target.base_url, "https://worker.example");
+    assert_eq!(target.jwt, "fresh-account-token");
+    let error = cloud_target_for_publish(&json!({"accountJwt": "fresh-account-token"}))
+        .err()
+        .expect("accountJwt without workerUrl must refuse");
+    assert_eq!(error.0, "cloud_config_invalid");
+}
+
+#[test]
 fn an_unanswered_version_preflight_is_re_asked_and_a_refusal_is_not() {
     let _kdf_slot = crate::test_support::kdf();
     // Arm 1: two transport-level failures then a good answer. The publish

@@ -214,7 +214,7 @@ impl EngramState {
         )?;
         let target = cloud_target_for_publish(params)?.ok_or((
             "export_cloud_not_configured".into(),
-            "configure workerUrl/accountJwt or jwtPath before export".into(),
+            "configure workerUrl before export".into(),
         ))?;
         // No cloud-plane version preflight here: export only READS objects, and
         // the cutover runbook runs it against the pre-v2 worker on purpose (RB-1
@@ -317,7 +317,7 @@ impl EngramState {
             .map_err(publish_phase_error)?
             .ok_or((
                 "publish_cloud_not_configured".into(),
-                "configure workerUrl/accountJwt or jwtPath before backup.publish".into(),
+                "configure workerUrl before backup.publish".into(),
             ))?;
         Ok(json!({
             "generation": generation.device_seq,
@@ -329,7 +329,7 @@ impl EngramState {
     }
 
     /// Run the single cloud publication pipeline shared by backup.run and
-    /// backup.publish. The target (and therefore jwtPath) is constructed once,
+    /// backup.publish. The cloud target is constructed once,
     /// after all local staging validation has completed.
     pub(crate) fn publish_generation(
         &self,

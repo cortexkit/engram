@@ -71,15 +71,7 @@ impl EngramState {
         &self,
         refused_identity: &mut Option<[u8; 32]>,
     ) -> session::renewal::Outcome {
-        self.session_renewal_tick_with_target(refused_identity, || {
-            let path = config::default_path()?;
-            let cfg = config::load(&path).ok()??;
-            let (Some(worker_url), Some(jwt_path)) = (cfg.worker_url, cfg.jwt_path) else {
-                return None;
-            };
-            let jwt = config::read_jwt(&jwt_path).ok()?;
-            Some(cloud::CloudTarget::new(worker_url, jwt, None))
-        })
+        self.session_renewal_tick_with_target(refused_identity, || cloud_target(&json!({})))
     }
 
     #[cfg(test)]

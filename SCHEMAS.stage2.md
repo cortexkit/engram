@@ -67,10 +67,14 @@ uploads wait (`publish_backup_wipe_pending`, not a capture failure).
 An enrolled device needs no account JWT for `engram.backup_wipe`,
 `engram.purge`, `engram.retention_set` or `engram.quota_set` (raising or
 lowering): each sends a record signed by this device, under this device's
-own worker token, and reads `/chain` with that token. A configured
-`accountJwt` or `jwtPath` is used only when no worker token can be minted.
-Enrollment (`engram.enroll`) and total-loss recovery (`engram.recover`) still
-need the account JWT.
+own worker token, and reads `/chain` with that token. Account credentials are
+never read from disk: config supplies `workerUrl` alone, including for session
+renewal and uploads. The legacy `jwtPath` config field loads with a warning
+that it is ignored and the token file can be deleted. Enrollment
+(`engram.enroll`), unsigned quota changes and total-loss recovery
+(`engram.recover`) take a fresh `accountJwt` in the call. Cloud enrollment
+without it refuses with `account_jwt_required`; `localOnly:true` enrolls
+without an account token.
 
 | Refusal code | Meaning |
 | --- | --- |

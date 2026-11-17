@@ -8,9 +8,6 @@
 //! Knobs are deliberately minimal (§14 cadence is fixed policy, not
 //! configuration):
 //! - workerUrl: the cloud plane endpoint (until CKCRED discovery).
-//! - jwtPath: file holding the account JWT (user-managed until
-//!   account.cortexkit.io issues tokens; the file, not the token,
-//!   lives in config — credentials never sit in config files).
 //! - meteredUploadOptin: §14 metered-network upload opt-in. OS path
 //!   signals are the primary truth; this only loosens, never tightens.
 //! - restoreKinds: ordered owner participants and artifact path templates for
@@ -26,7 +23,6 @@ use std::{
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EngramConfig {
     pub worker_url: Option<String>,
-    pub jwt_path: Option<PathBuf>,
     pub metered_upload_optin: bool,
     pub restore_kinds: BTreeMap<String, Vec<RestoreParticipant>>,
 }
@@ -53,6 +49,13 @@ pub enum ConfigError {
 /// Strip // and /* */ comments (JSONC per fleet convention) outside
 /// strings, then parse strictly — unknown keys fail loud.
 pub fn load(path: &Path) -> Result<Option<EngramConfig>, ConfigError> {
+    load_with_warning(path, |message| eprintln!("engram: warning: {message}"))
+}
+
+fn load_with_warning(
+    path: &Path,
+    mut warn: impl FnMut(&str),
+) -> Result<Option<EngramConfig>, ConfigError> {
     // Only a file that is genuinely absent means defaults. `Path::exists`
     // answers false for ANY stat failure, so a config behind a directory this
     // process cannot search read as absent and silently became defaults.
@@ -102,10 +105,7 @@ pub fn load(path: &Path) -> Result<Option<EngramConfig>, ConfigError> {
                 cfg.worker_url = Some(s.trim_end_matches('/').to_string());
             }
             "jwtPath" => {
-                let s = val
-                    .as_str()
-                    .ok_or_else(|| ConfigError::Malformed("jwtPath must be a string".into()))?;
-                cfg.jwt_path = Some(PathBuf::from(s));
+                warn("jwtPath is ignored; the account token file can be deleted");
             }
             "meteredUploadOptin" => {
                 cfg.metered_upload_optin = val.as_bool().ok_or_else(|| {
@@ -286,12 +286,6 @@ pub fn default_path() -> Option<PathBuf> {
     Some(config_home()?.join("cortexkit/engram.jsonc"))
 }
 
-/// Read the JWT from the configured file (trimmed). The token is read
-/// per use, never cached — the user (or CKCRED later) rotates the file.
-pub fn read_jwt(path: &Path) -> Result<String, std::io::Error> {
-    Ok(std::fs::read_to_string(path)?.trim().to_string())
-}
-
 /// Walks a JSON document only to refuse an object that names a key twice, at
 /// any depth.
 struct DuplicateKeyCheck;
@@ -405,10 +399,10 @@ mod tests {
 
     #[test]
     fn comments_preserve_unicode_and_escapes() {
-        let input = "{ /* café */ \"jwtPath\": \"/home/jörg/日本\\\\jwt\" // résumé\n}";
+        let input = "{ /* café */ \"path\": \"/home/jörg/日本\\\\wal\" // résumé\n}";
         let value: serde_json::Value =
             serde_json::from_str(&strip_comments(input).unwrap()).unwrap();
-        assert_eq!(value["jwtPath"], "/home/jörg/日本\\jwt");
+        assert_eq!(value["path"], "/home/jörg/日本\\wal");
     }
 
     #[test]
@@ -506,8 +500,6 @@ mod tests {
             r#"{
                 // the deployed worker
                 "workerUrl": "https://engram-worker.example.workers.dev/",
-                /* dev JWT file */
-                "jwtPath": "/home/u/.config/cortexkit/engram-jwt",
                 "meteredUploadOptin": true
             }"#,
         );
@@ -517,6 +509,30 @@ mod tests {
             Some("https://engram-worker.example.workers.dev")
         );
         assert!(cfg.metered_upload_optin);
+    }
+
+    #[test]
+    fn deprecated_jwt_path_loads_with_one_warning_and_is_ignored() {
+        let p = tmp(
+            "deprecated-jwt.jsonc",
+            r#"{"workerUrl":"https://worker.example", "jwtPath":"/missing/account.jwt"}"#,
+        );
+        let mut warnings = Vec::new();
+        let cfg = load_with_warning(&p, |message| warnings.push(message.to_string()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cfg,
+            EngramConfig {
+                worker_url: Some("https://worker.example".into()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            warnings,
+            ["jwtPath is ignored; the account token file can be deleted"]
+        );
+        std::fs::remove_file(p).unwrap();
     }
 
     #[test]
@@ -599,7 +615,7 @@ mod tests {
     fn an_unterminated_block_comment_is_malformed() {
         let p = tmp(
             "comment.jsonc",
-            "{\"jwtPath\": \"/j\"} /* \"meteredUploadOptin\": true }",
+            "{\"meteredUploadOptin\": false} /* \"meteredUploadOptin\": true }",
         );
         assert!(matches!(load(&p), Err(ConfigError::Malformed(_))));
         std::fs::remove_file(p).unwrap();

@@ -383,7 +383,7 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
     }
     // Validate shared cloud argument types, even if a local retry will not use
     // them. A malformed value must not cause a presence prompt.
-    for field in ["workerUrl", "accountJwt", "jwtPath", "enableAttestation"] {
+    for field in ["workerUrl", "accountJwt", "enableAttestation"] {
         if params.get(field).is_some() {
             text(params, field)?;
         }

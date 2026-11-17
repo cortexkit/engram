@@ -642,16 +642,14 @@ async fn open_service_route(
     )
 }
 
-fn configure_door_cloud(daemon: &support::TestDaemon, url: &str, jwt: &str) {
+fn configure_door_cloud(daemon: &support::TestDaemon, url: &str) {
     let dir = daemon.temp_dir.join("config/cortexkit");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("account.jwt");
-    std::fs::write(&path, jwt).unwrap();
     // Device authority is cached by exact endpoint as well as account and
     // device. The scheduler and foreground RPCs must use the same URL spelling.
     std::fs::write(
         dir.join("engram.jsonc"),
-        serde_json::to_vec(&json!({"workerUrl":url,"jwtPath":path})).unwrap(),
+        serde_json::to_vec(&json!({"workerUrl":url})).unwrap(),
     )
     .unwrap();
 }
@@ -842,7 +840,7 @@ fn session_door_holder_reads_back_after_fold_prunes_its_wal_from_real_worker() {
     tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
         let (a,a_module,mut operator,a_route,a_handle) = open_supervised_engram_for_door().await;
         enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
-        configure_door_cloud(&a,&url,&jwt);
+        configure_door_cloud(&a, &url);
         let (mc,mut mc_stream,mc_route) = open_door_participant(&a,&a_handle,"mc").await;
         let (ent,mut cut_stream,cut_route) = open_door_participant(&a,&a_handle,"entorhinal").await;
         let session = [0x6a;16]; let id = hex(&session);
@@ -1267,7 +1265,7 @@ fn session_first_copy_backlogs(sizes: &[usize]) {
     tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
         let (daemon, _module, mut stream, route, _log) = open_engram_route_with_storage_logged().await;
         let (_, keys) = enroll_and_publish_for_recovery(&mut stream, route, &daemon.temp_dir, &url, &jwt).await;
-        configure_door_cloud(&daemon, &url, &jwt);
+        configure_door_cloud(&daemon, &url);
         let db = rusqlite::Connection::open(daemon.temp_dir.join("data/cortexkit/engram/store.db")).unwrap();
         for (case, &size) in sizes.iter().enumerate() {
             let id = [0xa0 + case as u8; 16];
@@ -1379,8 +1377,7 @@ fn session_full_wal_fold_transfer(baseline_mib: &[u64]) {
         // as a long-lived shipped module does, while the fixture admits its WAL.
         let config_dir = a.temp_dir.join("config/cortexkit");
         std::fs::create_dir_all(&config_dir).unwrap();
-        let jwt_path = config_dir.join("account.jwt"); std::fs::write(&jwt_path, &jwt).unwrap();
-        std::fs::write(config_dir.join("engram.jsonc"), serde_json::to_vec(&json!({"workerUrl": url, "jwtPath": jwt_path})).unwrap()).unwrap();
+        std::fs::write(config_dir.join("engram.jsonc"), serde_json::to_vec(&json!({"workerUrl": url})).unwrap()).unwrap();
         let id = [0x74; 16]; let params = json!({"sessionRef": hex(&id), "workerUrl": url, "accountJwt": jwt});
         rpc(&mut stream, route, 40, "session.register", params.clone()).await;
         let mut take = params.clone(); take["confirm"] = true.into();
@@ -1460,7 +1457,7 @@ fn session_door_two_principals_replay_and_cache_from_real_worker() {
     tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
         let (a,a_module,mut operator,a_route,a_handle) = open_supervised_engram_for_door().await;
         let (code,a_keys) = enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
-        configure_door_cloud(&a,&url,&jwt);
+        configure_door_cloud(&a, &url);
         let (mc,mut mc_stream,mc_route) = open_door_participant(&a,&a_handle,"mc").await;
         let (broca,mut broca_stream,broca_route) = open_door_participant(&a,&a_handle,"broca").await;
         let id = hex(&[0x68;16]); let mut expected_mc = Vec::new(); let mut expected_broca = Vec::new();
@@ -1514,7 +1511,7 @@ fn session_door_two_principals_replay_and_cache_from_real_worker() {
         assert_eq!(slab_paths.len(),3,"the token must reference exactly three record-bearing slabs");
         let (b,b_module,mut b_operator,b_route,b_handle) = open_supervised_engram_for_door().await;
         recover_on_fresh_machine(&mut b_operator,b_route,&url,&jwt,account,&code).await;
-        configure_door_cloud(&b,&url,&jwt);
+        configure_door_cloud(&b, &url);
         let (b_mc,mut b_mc_stream,b_mc_route) = open_door_participant(&b,&b_handle,"mc").await;
         let (b_broca,mut b_broca_stream,b_broca_route) = open_door_participant(&b,&b_handle,"broca").await;
         proxy.take_requests();
@@ -1572,7 +1569,7 @@ fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
     tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
         let (a,a_module,mut operator,a_route,a_handle)=open_supervised_engram_for_door().await;
         let (code,a_keys)=enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
-        configure_door_cloud(&a,&url,&jwt);
+        configure_door_cloud(&a, &url);
         let (a_mc,mut a_stream,a_stream_route)=open_door_participant(&a,&a_handle,"mc").await;
         let (a_ent,mut a_cut,a_cut_route)=open_door_participant(&a,&a_handle,"entorhinal").await;
         let session=[0x71;16];let cut_id=[0x72;16];let mut payload=Vec::new();
@@ -1598,7 +1595,7 @@ fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
         let (b,b_module,mut b_operator,b_route,b_handle)=open_supervised_engram_for_door().await;
         let _diagnostics=CutModuleDiagnostics(vec![a_module.clone(),b_module.clone()]);
         recover_on_fresh_machine(&mut b_operator,b_route,&b_url,&jwt,account,&code).await;
-        configure_door_cloud(&b,&b_url,&jwt);
+        configure_door_cloud(&b, &b_url);
         let (b_mc,mut b_stream,b_stream_route)=open_door_participant(&b,&b_handle,"mc").await;
         let (b_ent,mut b_cut,b_cut_route)=open_door_participant(&b,&b_handle,"entorhinal").await;
         let read=rpc(&mut b_cut,b_cut_route,30,"cut.read",json!({"cutId":hex(&cut_id)})).await;
@@ -1737,7 +1734,7 @@ fn cut_abort_delayed_put_and_lost_receipts_restart_real_worker() {
             let (code, _) =
                 enroll_and_publish_for_recovery(&mut operator, a_route, &a.temp_dir, &url, &jwt)
                     .await;
-            configure_door_cloud(&a, &url, &jwt);
+            configure_door_cloud(&a, &url);
             let (a_mc, _, _) = open_door_participant(&a, &a_handle, "mc").await;
             let (a_ent, mut a_cut, mut a_cut_route) =
                 open_door_participant(&a, &a_handle, "entorhinal").await;
@@ -1753,7 +1750,7 @@ fn cut_abort_delayed_put_and_lost_receipts_restart_real_worker() {
                 &code,
             )
             .await;
-            configure_door_cloud(&b, &worker.base_url(), &jwt);
+            configure_door_cloud(&b, &worker.base_url());
             let (b_ent, _, _) = open_door_participant(&b, &b_handle, "entorhinal").await;
             for scenario in 0..4u8 {
                 let session = [0x80 + scenario; 16];
@@ -2033,12 +2030,12 @@ fn cut_reads_use_published_bytes_after_two_device_divergence_real_worker() {
     tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
         let (a,a_module,mut operator,a_route,a_handle)=open_supervised_engram_for_door().await;
         let (code,_)=enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
-        configure_door_cloud(&a,&url,&jwt);
+        configure_door_cloud(&a, &url);
         let (a_mc,mut a_stream,a_stream_route)=open_door_participant(&a,&a_handle,"mc").await;
         let (b,b_module,mut b_operator,b_route,b_handle)=open_supervised_engram_for_door().await;
         let b_url=worker.base_url().to_owned();
         recover_on_fresh_machine(&mut b_operator,b_route,&b_url,&jwt,account,&code).await;
-        configure_door_cloud(&b,&b_url,&jwt);
+        configure_door_cloud(&b, &b_url);
         let (b_mc,mut b_stream,b_stream_route)=open_door_participant(&b,&b_handle,"mc").await;
         let (b_ent,mut b_cut,b_cut_route)=open_door_participant(&b,&b_handle,"entorhinal").await;
         let _diagnostics=CutModuleDiagnostics(vec![a_module.clone(),b_module.clone()]);
@@ -2154,7 +2151,7 @@ impl<'a> RetentionDevice<'a> {
             jwt,
         )
         .await;
-        configure_door_cloud(&daemon, url, jwt);
+        configure_door_cloud(&daemon, url);
         let (mc, stream, stream_route) = open_door_participant(&daemon, &handle, "mc").await;
         let (entorhinal, cuts, cut_route) =
             open_door_participant(&daemon, &handle, "entorhinal").await;
@@ -2188,7 +2185,7 @@ impl<'a> RetentionDevice<'a> {
             code,
         )
         .await;
-        configure_door_cloud(&daemon, &worker.base_url(), jwt);
+        configure_door_cloud(&daemon, &worker.base_url());
         let (mc, stream, stream_route) = open_door_participant(&daemon, &handle, "mc").await;
         let (entorhinal, cuts, cut_route) =
             open_door_participant(&daemon, &handle, "entorhinal").await;
@@ -3022,7 +3019,7 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
     tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
         let (a,a_module,mut operator,a_route,handle)=open_supervised_engram_for_door().await;
         let (code,a_keys)=enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
-        configure_door_cloud(&a,&url,&jwt);
+        configure_door_cloud(&a, &url);
         let (mc,mut mc_stream,mc_route)=open_door_participant(&a,&handle,"mc").await;
         let (broca,mut broca_stream,broca_route)=open_door_participant(&a,&handle,"broca").await;
         let session=[0x73;16];
@@ -3081,7 +3078,7 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
         assert_eq!(rpc(&mut operator,a_route,402,"session.handoff",params.clone()).await["result"]["leaseState"],"inactive");
         let (b,b_module,mut b_operator,b_route,b_handle)=open_supervised_engram_for_door().await;
         recover_on_fresh_machine(&mut b_operator,b_route,&url,&jwt,account,&code).await;
-        configure_door_cloud(&b,&url,&jwt);
+        configure_door_cloud(&b, &url);
         let b_keys=read_keystore(&b.temp_dir);
         assert_ne!(bytes::<16>(&a_keys,"device_pseudonym"),bytes::<16>(&b_keys,"device_pseudonym"));
         rpc(&mut b_operator,b_route,403,"session.register",params.clone()).await;

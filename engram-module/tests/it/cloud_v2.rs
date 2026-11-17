@@ -6139,17 +6139,12 @@ async fn open_service_route(
     )
 }
 
-fn configure_door_cloud(daemon: &support::TestDaemon, url: &str, jwt: &str) {
+fn configure_door_cloud(daemon: &support::TestDaemon, url: &str) {
     let dir = daemon.temp_dir.join("config/cortexkit");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("account.jwt");
-    std::fs::write(&path, jwt).unwrap();
     std::fs::write(
         dir.join("engram.jsonc"),
-        serde_json::to_vec(
-            &json!({"workerUrl":url.replace("127.0.0.1","localhost"),"jwtPath":path}),
-        )
-        .unwrap(),
+        serde_json::to_vec(&json!({"workerUrl":url.replace("127.0.0.1","localhost")})).unwrap(),
     )
     .unwrap();
 }
@@ -6289,7 +6284,7 @@ fn cut_zero_item_move_two_device_real_worker() {
             let (code, a_keys) =
                 enroll_and_publish_for_recovery(&mut operator, a_route, &a.temp_dir, &url, &jwt)
                     .await;
-            configure_door_cloud(&a, &url, &jwt);
+            configure_door_cloud(&a, &url);
             let (a_ent, mut a_cut, a_cut_route) =
                 open_door_participant(&a, &a_handle, "entorhinal").await;
             let cut_id = [0x91; 16];
@@ -6346,7 +6341,7 @@ fn cut_zero_item_move_two_device_real_worker() {
                 open_supervised_engram_for_door().await;
             let _diagnostics = CutModuleDiagnostics(vec![a_module.clone(), b_module.clone()]);
             recover_on_fresh_machine(&mut b_operator, b_route, &url, &jwt, account, &code).await;
-            configure_door_cloud(&b, &url, &jwt);
+            configure_door_cloud(&b, &url);
             let (b_ent, mut b_cut, b_cut_route) =
                 open_door_participant(&b, &b_handle, "entorhinal").await;
             // Zero items, and no digest anywhere: a cut-bound session.read carries
@@ -6744,11 +6739,11 @@ fn device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker
     tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
         let (a, a_module, mut a_operator, a_route, a_handle) = open_supervised_engram_for_door().await;
         let (code, a_keys) = enroll_and_publish_for_recovery(&mut a_operator, a_route, &a.temp_dir, &a_url, &jwt).await;
-        configure_door_cloud(&a, &a_url, &jwt);
+        configure_door_cloud(&a, &a_url);
         let (b, b_module, mut b_operator, b_route, b_handle) = open_supervised_engram_for_door().await;
         let _diagnostics = CutModuleDiagnostics(vec![a_module.clone(), b_module.clone()]);
         recover_on_fresh_machine(&mut b_operator, b_route, &b_url, &jwt, account, &code).await;
-        configure_door_cloud(&b, &b_url, &jwt);
+        configure_door_cloud(&b, &b_url);
         let (a_mc, a_identity) = spawn_participant(&a, &a_handle, STREAM_MODULE, None).await;
         let (b_mc, b_identity) = spawn_participant(&b, &b_handle, STREAM_MODULE, None).await;
         let (mut a_streams, a_streams_route) = device_streams_route(&a, Some(a_identity.clone()), DEVICE_STREAMS, None).await;
@@ -6961,7 +6956,7 @@ fn device_streams_stopped_worker_is_unavailable() {
             let (_, keys) = enroll_and_publish_for_recovery(
                 &mut operator, route, &a.temp_dir, &url, &jwt,
             ).await;
-            configure_door_cloud(&a, &url, &jwt);
+            configure_door_cloud(&a, &url);
             let (mc, identity) = spawn_participant(&a, &handle, STREAM_MODULE, None).await;
             let (mut streams, streams_route) =
                 device_streams_route(&a, Some(identity), DEVICE_STREAMS, None).await;
@@ -7014,7 +7009,7 @@ fn device_streams_bad_entries_callers_and_offline_real_worker() {
         let (a, a_module, mut a_operator, a_route, a_handle) = open_supervised_engram_for_door().await;
         let _diagnostics = CutModuleDiagnostics(vec![a_module.clone()]);
         let (_, a_keys) = enroll_and_publish_for_recovery(&mut a_operator, a_route, &a.temp_dir, &url, &jwt).await;
-        configure_door_cloud(&a, &url, &jwt);
+        configure_door_cloud(&a, &url);
         let (mc, mc_identity) = spawn_participant(&a, &a_handle, STREAM_MODULE, Some(SCOPE_REF)).await;
         let (ent, ent_identity) = spawn_participant(&a, &a_handle, "entorhinal", None).await;
         let (mut streams, streams_route) = device_streams_route(&a, Some(mc_identity.clone()), DEVICE_STREAMS, None).await;

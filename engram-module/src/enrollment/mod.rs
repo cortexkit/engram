@@ -250,30 +250,14 @@ impl EngramState {
         let adopted_account = if local_only {
             None
         } else {
-            // A config that does not parse, or a jwtPath that exists and
-            // cannot be read, is named as such; only a genuinely absent JWT
-            // falls through to "pass accountJwt".
-            let configured_jwt = match params["accountJwt"].as_str() {
-                Some(jwt) => Some(jwt.to_string()),
-                None => match config::default_path().map(|path| config::load(&path)) {
-                    Some(Err(error)) => {
-                        return Err(("cloud_config_invalid".into(), format!("{error:?}")))
-                    }
-                    Some(Ok(Some(cfg))) => match cfg.jwt_path {
-                        Some(jwt_path) => read_configured_jwt(&jwt_path)?,
-                        None => None,
-                    },
-                    Some(Ok(None)) | None => None,
-                },
-            };
-            let jwt = configured_jwt.ok_or((
+            let jwt = params["accountJwt"].as_str().ok_or((
                 "account_jwt_required".into(),
                 "enrollment adopts the CKCRED account identity from the account JWT; \
-                     pass accountJwt (or configure jwtPath), or set localOnly:true for a \
+                     pass accountJwt, or set localOnly:true for a \
                      cloud-less enrollment"
                     .into(),
             ))?;
-            Some(account_id_from_jwt_sub(&jwt)?)
+            Some(account_id_from_jwt_sub(jwt)?)
         };
         let rand = |n: usize| -> Result<Vec<u8>, (String, String)> {
             let mut value = vec![0u8; n];

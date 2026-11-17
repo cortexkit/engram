@@ -1,5 +1,28 @@
 use crate::*;
 
+#[test]
+fn cloud_enrollment_requires_per_call_account_jwt_unless_local_only() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state) = crate::test_support::ceremony_test_state();
+    let config_path = config::default_path().unwrap();
+    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config_path,
+        json!({"workerUrl": "https://worker.example", "jwtPath": config_path.parent()}).to_string(),
+    )
+    .unwrap();
+    let error = state
+        .enroll(&json!({"localOnly": false, "quotaBytes": 1024}))
+        .expect_err("cloud enrollment must require a fresh accountJwt parameter");
+    std::fs::remove_file(config_path).unwrap();
+    assert_eq!(error.0, "account_jwt_required");
+    assert!(state.enrollment().is_none());
+    crate::test_support::enroll_local_only(&state);
+    assert!(state.enrollment().is_some());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 /// The enrollment adopts the CKCRED account identity: the JWT sub is
 /// the source of the crypto account id, in both prod (ULID) and dev
 /// fixture (hex) encodings, and garbage fails closed.
