@@ -41,12 +41,12 @@ getrandom = { version = "0.2", features = ["js"] }
 # sibling version bump then invalidated this lock without a byte changing
 # here and killed gates mid-run. Registry pins move only when engram moves
 # them.
-subc-protocol = "0.34.5"
-subc-transport = "0.15.0"
-subc-daemon = "=0.39.0"
+subc-protocol = "0.37.3"
+subc-transport = "0.18.0"
+subc-daemon = "=0.50.3"
 # The module reads its launch nonce through this crate's accessor, which
 # takes the descriptor the daemon hands over and caches it for the process.
-subc-os = "0.1.26"
+subc-os = "0.1.42"
 
 # Module storage from crates.io (fleet pattern: the module owns its schema,
 # cortexkit-store owns lease + migration mechanics). rusqlite pinned to the

@@ -866,6 +866,8 @@ pub(crate) fn spawn_supervised_engram(
         reserved_prefixes: vec![],
         protocol: Default::default(),
         overlap: Default::default(),
+        script: None,
+        carry_containment: false,
     };
     let module = test_supervisor(
         daemon.registry.clone(),

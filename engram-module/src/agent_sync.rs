@@ -1970,6 +1970,8 @@ mod daemon_tests {
             reserved_prefixes: vec![],
             protocol: Default::default(),
             overlap: Default::default(),
+            script: None,
+            carry_containment: false,
         };
         if let Some((worker, _)) = &worker_fixture {
             spec.env

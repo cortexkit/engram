@@ -280,6 +280,8 @@ async fn start_supervised_door(
         reserved_prefixes: vec![],
         protocol: Default::default(),
         overlap: Default::default(),
+        script: None,
+        carry_containment: false,
     })
     .unwrap();
     support::wait_for_registration(
@@ -589,6 +591,8 @@ async fn spawn_participant(
         reserved_prefixes: vec![],
         protocol: Default::default(),
         overlap: Default::default(),
+        script: None,
+        carry_containment: false,
     })
     .unwrap();
     let identity_path = daemon

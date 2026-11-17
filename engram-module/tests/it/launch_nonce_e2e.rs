@@ -125,6 +125,8 @@ fn spawn_supervised_program(
         reserved_prefixes: Vec::new(),
         protocol: Default::default(),
         overlap: Default::default(),
+        script: None,
+        carry_containment: false,
     };
     crate::support::test_supervisor(
         Arc::clone(&daemon.registry),
@@ -137,8 +139,8 @@ fn spawn_supervised_program(
 }
 
 fn registered_nonce_source(daemon: &TestDaemon) -> Option<LaunchNonceSource> {
-    // The test daemon uses a newer protocol crate than the module. Compare the
-    // declared wire value, not Rust enum identities from different versions.
+    // Check the provenance through its wire representation, as callers see it
+    // in the daemon's manifest.
     serde_json::from_value(
         serde_json::to_value(
             daemon
