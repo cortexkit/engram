@@ -1432,7 +1432,8 @@ fn repo_over_backup_limit_counts_index_pieces_for_empty_files() {
 fn repo_budget_content_estimates_keep_repos_that_geometric_reserves_evicted() {
     let _kdf_slot = crate::test_support::kdf();
     let (data_home, state) = fleet_backup_test_fixture();
-    let _store = write_fleet_sparse_page_db_module(&data_home, "sparse", 3_000, 100);
+    // Enough pages for the geometric reserve to span many 1,024-page slabs.
+    let _store = write_fleet_sparse_page_db_module(&data_home, "sparse", 12_000, 100);
     let root = repos::tests::unlinked_dir(&data_home).join("repo");
     repos::tests::init_repo(&root, "a\nb\n");
     for name in ["a", "b"] {
@@ -1448,7 +1449,7 @@ fn repo_budget_content_estimates_keep_repos_that_geometric_reserves_evicted() {
         .unwrap();
     let status = run_journal(&state, &first).page_db["sparse/store"];
     let pages = u64::from(status.page_count);
-    assert!(status.zeroed_pages > 2_500, "{status:?}");
+    assert!(status.zeroed_pages > 10_000, "{status:?}");
     let geometric = engram_core::capture_db::page_db_geometric_closure(pages, 4096);
     assert!(
         status.closure_objects + 4 < geometric,
@@ -1557,7 +1558,7 @@ fn repo_over_backup_limit_at_the_final_gate_omits_in_place_without_a_restart() {
     // Enough distinct kept rows for the page-db entry to span many slabs,
     // so its carried copy leaves the repo folder room to grow.
     beta.execute_batch(
-        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 6000)
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 32000)
                INSERT INTO state(v) SELECT randomblob(2000) FROM n;",
     )
     .unwrap();
