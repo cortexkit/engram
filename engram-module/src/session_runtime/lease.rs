@@ -1,0 +1,802 @@
+use crate::*;
+
+pub(crate) fn now_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_micros() as u64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn local_token_roots(
+    store: &engram_store::EngramStore,
+) -> Result<Vec<engram_core::enrollment::EnrollmentTokenRoot>, engram_store::EngramStoreError> {
+    let mut roots = Vec::new();
+    for lease in store.lease_states()? {
+        if let Some(root) = store.session_root(lease.session_ref)? {
+            roots.push(engram_core::enrollment::EnrollmentTokenRoot {
+                session_ref: root.session_ref,
+                token_hash: root.last_verified_token_hash,
+                token_seq: root.token_seq,
+            });
+        }
+    }
+    Ok(roots)
+}
+
+pub(crate) fn local_root_set(
+    store: &engram_store::EngramStore,
+) -> Result<engram_core::roots::RootSet, (String, String)> {
+    let mut live = Vec::new();
+    for row in store.lease_states().map_err(store_error)? {
+        if let Some(root) = store.session_root(row.session_ref).map_err(store_error)? {
+            live.push(engram_core::roots::TokenRoot {
+                session_ref: root.session_ref,
+                token_hash: root.last_verified_token_hash,
+                token_seq: root.token_seq,
+            });
+        }
+    }
+    if live.is_empty() {
+        match store.root_set().map_err(store_error)? {
+            Some(blob) => engram_core::roots::RootSet::decode(&blob).map_err(|_| {
+                (
+                    "roots_invalid".into(),
+                    "persisted root set is invalid".into(),
+                )
+            }),
+            None => Ok(engram_core::roots::RootSet::default()),
+        }
+    } else {
+        Ok(engram_core::roots::RootSet {
+            live,
+            // Preserve the root-set wire shape; session retirement has no emitter.
+            retired: Vec::new(),
+        })
+    }
+}
+
+impl EngramState {
+    pub(crate) fn session_register(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session registration requires the module store".into(),
+        ))?;
+        if store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .is_some()
+        {
+            return Err((
+                "already_registered".into(),
+                "sessionRef is already present in the live or retired root store".into(),
+            ));
+        }
+        let publication = "local_registered";
+        store
+            .put_lease_state(&engram_store::LeaseRow {
+                session_ref,
+                state: engram_store::LeaseState::Inactive,
+                classification_term: Some(0),
+                classification_token_hash: Some([0; 32]),
+                classification_cloud_durable: Some(false),
+                pub_ok: engram_store::LeasePubOk::QuotaBlocked,
+                last_token_hash: Some([0; 32]),
+                acquire_id: None,
+                ack_through_seq: 0,
+                renewal_deadline_unix_ms: None,
+            })
+            .map_err(store_error)?;
+        Ok(
+            json!({ "sessionRef": hex16(&session_ref), "registered": true, "publication": publication }),
+        )
+    }
+
+    pub(crate) fn session_handoff(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session handoff requires the module store".into(),
+        ))?;
+        let store = store.enrollment_scope().map_err(store_error)?;
+        self.session_handoff_in_store(params, &store)
+    }
+
+    pub(crate) fn session_handoff_in_store(
+        &self,
+        params: &serde_json::Value,
+        store: &engram_store::EngramStore,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
+        let row = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .ok_or(("not_found".into(), "session has not been registered".into()))?;
+        if !matches!(
+            row.state,
+            engram_store::LeaseState::Active
+                | engram_store::LeaseState::Uncertain
+                | engram_store::LeaseState::Handoff
+                | engram_store::LeaseState::Ambiguous
+        ) {
+            return Err((
+                "invalid_state".into(),
+                "only an active or release-ambiguous holder may hand off".into(),
+            ));
+        }
+        let (ks, target) = match (self.enrollment(), cloud_target(params)) {
+            (Some(ks), Some(target)) => {
+                ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
+                    .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
+                (ks, target)
+            }
+            _ => {
+                return Err((
+                    "cloud_target_required".into(),
+                    "session handoff must complete the cloud lease protocol".into(),
+                ))
+            }
+        };
+        let row = self.session_writer_lease_row_in_store(&target, &ks, session_ref, true, store)?;
+        if !matches!(
+            row.state,
+            engram_store::LeaseState::Active
+                | engram_store::LeaseState::Handoff
+                | engram_store::LeaseState::Ambiguous
+        ) {
+            session::WriterOutcome::Deferred(session::WriterDeferral::LeaseNotActive(row.state))
+                .require_upload()?;
+        }
+        if row.state == engram_store::LeaseState::Active {
+            let status = target
+                .session_status(ks.account_id, session_ref)
+                .map_err(|error| ("session_status_failed".into(), format!("{error:?}")))?;
+            let local_end = store
+                .session_wal_watermark(session_ref)
+                .map_err(store_error)?;
+            let mut covered = read_session_token_fields(&target, &ks, session_ref)
+                .is_ok_and(|(_, last_seq)| last_seq >= local_end);
+            let mut is_fold = status["lastCasWasFold"] == serde_json::Value::Bool(true);
+            let mut previous_seq = status["tokenSeq"].as_u64().unwrap_or(0);
+            let mut settlement_waits = 0;
+            while !is_fold || !covered {
+                // Drive the final fold now rather than refusing: handoff is the
+                // one caller allowed to fold on demand (§16.4 requires the
+                // released head to carry a fold so the successor seeds from a
+                // complete archive index).
+                self.drive_session_writer_in_store(&target, &ks, session_ref, true, store)?
+                    .require_upload()?;
+                let refreshed = target
+                    .session_status(ks.account_id, session_ref)
+                    .map_err(|error| ("session_status_failed".into(), format!("{error:?}")))?;
+                is_fold = refreshed["lastCasWasFold"] == serde_json::Value::Bool(true);
+                covered = read_session_token_fields(&target, &ks, session_ref)
+                    .is_ok_and(|(_, last_seq)| last_seq >= local_end);
+                let next_seq = refreshed["tokenSeq"].as_u64().unwrap_or(0);
+                if next_seq <= previous_seq {
+                    settlement_waits += 1;
+                    if settlement_waits > 16
+                        || read_fold_journal(store, session_ref)
+                            .map_err(|e| ("writer_fold_failed".into(), e))?
+                            .publications
+                            .is_empty()
+                    {
+                        return Err((
+                            "handoff_not_covered".into(),
+                            "final fold made no publication progress".into(),
+                        ));
+                    }
+                } else {
+                    settlement_waits = 0;
+                }
+                previous_seq = next_seq;
+            }
+        }
+        // Recheck coverage even on release retries. An earlier compaction
+        // snapshot does not prove that subsequently admitted records reached
+        // the cloud; releasing without them would abandon local data.
+        //
+        // Door admits do not take the upload lane this handoff holds, so a
+        // record can still be admitted while the final fold uploads. Read the
+        // cloud token's coverage first, without the fence: its last_seq only
+        // grows, so an earlier read is the conservative one. Then take the
+        // handoff fence, read the local WAL end and release while holding it,
+        // so no admit lands between that read and the persisted Handoff state
+        // (the store refuses admits once the lease is Handoff). A record that
+        // was admitted before the read and is not covered makes this handoff
+        // refuse with handoff_not_covered; the lease stays Active and the
+        // writer uploads that record, so nothing is stranded.
+        //
+        // While this handoff holds the fence, a door admit for this session
+        // waits for one `driver.release()` call. From `Active` that is a lease
+        // read, the release request (its attempts and readback share a
+        // 30-second budget, see `session_lease_mutation` in cloud.rs), and
+        // after a failed send one more lease read; a retry from `Handoff` or
+        // `Ambiguous` adds one reconciling lease read first. Each of those
+        // requests carries the cloud client's request timeout, so the wait is
+        // bounded by that one release step.
+        // No upload or coverage pass runs while the fence is held.
+        let covered_seq = read_session_token_fields(&target, &ks, session_ref)
+            .ok()
+            .map(|(_, last_seq)| last_seq);
+        let fence = self.session_handoff_fence_for(session_ref);
+        let _fence = fence.lock().unwrap_or_else(|error| {
+            eprintln!("engram: recovering poisoned session handoff fence");
+            fence.clear_poison();
+            error.into_inner()
+        });
+        let local_end = store
+            .session_wal_watermark(session_ref)
+            .map_err(store_error)?;
+        #[cfg(test)]
+        handoff_fence_test_point();
+        if !covered_seq.is_some_and(|last_seq| last_seq >= local_end) {
+            return Err((
+                "handoff_not_covered".into(),
+                "cloud token does not cover locally admitted records".into(),
+            ));
+        }
+        let transport = session::lease_driver::CloudLeaseTransport {
+            target,
+            account_id: ks.account_id,
+            session_ref,
+            holder: ks.device_pseudonym,
+        };
+        let mut driver = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+            .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+        driver
+            .release()
+            .map_err(|error| ("handoff_failed".into(), format!("{error:?}")))?;
+        let state = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .ok_or((
+                "not_found".into(),
+                "session disappeared during handoff".into(),
+            ))?;
+        Ok(json!({
+            "sessionRef": hex16(&session_ref),
+            "leaseState": state.state.as_str(),
+            "finalFoldRequired": true,
+        }))
+    }
+
+    pub(crate) fn session_force_take(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        if params.get("confirm") != Some(&serde_json::Value::Bool(true)) {
+            return Err((
+                "confirmation_required".into(),
+                "session.force_take requires confirm:true".into(),
+            ));
+        }
+        let session_ref = Self::session_ref(params)?;
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session force take requires the module store".into(),
+        ))?;
+        let mut row = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .ok_or(("not_found".into(), "session has not been registered".into()))?;
+        if let Some((ks, target)) = self.enrollment().and_then(|ks| {
+            cloud_worker_target(params, &ks, self.keystore.as_ref())
+                .or_else(|| cloud_target(params))
+                .map(|target| (ks, target))
+        }) {
+            // The explicit operator confirmation is the only path that sets
+            // FORCE. The driver persists the takeover state and acquire id
+            // before the signed account/session request is issued.
+            let target_for_verify = target.clone();
+            row.state = engram_store::LeaseState::TakeoverVerify;
+            row.acquire_id = None;
+            store.put_lease_state(&row).map_err(store_error)?;
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target,
+                account_id: ks.account_id,
+                session_ref,
+                holder: ks.device_pseudonym,
+            };
+            let mut driver =
+                session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+                    .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            let reply = driver
+                .acquire_takeover(true)
+                .map_err(|error| ("force_take_failed".into(), format!("{error:?}")))?;
+            // The acquire lands in TAKEOVER_VERIFY; §16.4 verification is
+            // what makes the lease ACTIVE and opens the publication axis.
+            self.complete_takeover_verify(&target_for_verify, &ks, session_ref)?;
+            let lease_state = store
+                .get_lease_state(session_ref)
+                .map_err(store_error)?
+                .map(|row| row.state.as_str())
+                .unwrap_or("takeover_verify");
+            return Ok(
+                json!({ "sessionRef": hex16(&session_ref), "leaseState": lease_state, "term": reply.term, "force": true }),
+            );
+        }
+        row.state = engram_store::LeaseState::TakeoverVerify;
+        let mut acquire_id = [0u8; 16];
+        fill_random(&mut acquire_id)?;
+        row.acquire_id = Some(acquire_id);
+        store.put_lease_state(&row).map_err(store_error)?;
+        Ok(
+            json!({ "sessionRef": hex16(&session_ref), "leaseState": row.state.as_str(), "acquireId": hex16(&acquire_id), "force": true, "publication": "pending_cloud_takeover" }),
+        )
+    }
+
+    /// Explicit operator repair for retirement evidence lost before the
+    /// tombstone schema existed. The confirmation phrase and evidence source are
+    /// persisted in the cause so this mutation remains attributable in the
+    /// module-owned store. It deliberately leaves the generation allocator
+    /// untouched.
+    pub(crate) fn generation_retirement_backfill(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        const CONFIRMATION: &str = "BACKFILL RETIRED GENERATION EVIDENCE";
+        let device_seq = params
+            .get("deviceSeq")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(("invalid_request".into(), "deviceSeq is required".into()))?;
+        let pub_id = params
+            .get("pubId")
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_16)
+            .ok_or((
+                "invalid_request".into(),
+                "pubId must be 32 lowercase or uppercase hexadecimal characters".into(),
+            ))?;
+        let commit_hash = params
+            .get("commitHash")
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_32)
+            .ok_or((
+                "invalid_request".into(),
+                "commitHash must be 64 lowercase or uppercase hexadecimal characters".into(),
+            ))?;
+        let evidence = params
+            .get("evidence")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or((
+                "invalid_request".into(),
+                "evidence must identify the independent records supporting this backfill".into(),
+            ))?;
+        if params.get("confirm").and_then(serde_json::Value::as_str) != Some(CONFIRMATION) {
+            return Err((
+                "confirmation_required".into(),
+                format!("confirm must exactly equal '{CONFIRMATION}'"),
+            ));
+        }
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "generation retirement backfill requires the module store".into(),
+        ))?;
+        let cause = format!("operator_backfill: {evidence}");
+        store
+            .backfill_generation_retirement(device_seq, pub_id, commit_hash, &cause)
+            .map_err(store_error)?;
+        eprintln!(
+            "engram: OPERATOR BACKFILL recorded retired generation {device_seq} (pub_id {}, commit {}) ({evidence}); generation_seq_watermark unchanged",
+            hex16(&pub_id),
+            hex32(&commit_hash)
+        );
+        Ok(json!({
+            "deviceSeq": device_seq,
+            "pubId": hex16(&pub_id),
+            "commitHash": hex32(&commit_hash),
+            "cause": cause,
+            "generationWatermarkChanged": false,
+        }))
+    }
+
+    pub(crate) fn session_park_repair(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
+        let retry = params
+            .get("retryGeneration")
+            .and_then(serde_json::Value::as_u64);
+        let abandon = params
+            .get("abandon")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if retry.is_none() && !abandon {
+            return Err((
+                "invalid_request".into(),
+                "provide retryGeneration or abandon:true".into(),
+            ));
+        }
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "park repair requires the module store".into(),
+        ))?;
+        let mut row = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .ok_or(("not_found".into(), "session has not been registered".into()))?;
+        if row.state != engram_store::LeaseState::Parked {
+            return Err((
+                "invalid_state".into(),
+                "only PARKED sessions accept repair commands".into(),
+            ));
+        }
+        if abandon && retry.is_none() {
+            row.state = engram_store::LeaseState::Inactive;
+            row.acquire_id = None;
+            row.renewal_deadline_unix_ms = None;
+            store.put_lease_state(&row).map_err(store_error)?;
+            store
+                .clear_session_authority_v3(session_ref)
+                .map_err(store_error)?;
+            return Ok(
+                json!({"sessionRef":hex16(&session_ref),"leaseState":"inactive","retryGeneration":retry,"abandoned":true}),
+            );
+        }
+        let (ks, target) = match (self.enrollment(), cloud_target(params)) {
+            (Some(ks), Some(target)) => {
+                ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
+                    .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
+                (ks, target)
+            }
+            _ => {
+                return Err((
+                    "cloud_target_required".into(),
+                    "park repair must drive the session lease protocol".into(),
+                ))
+            }
+        };
+        let target_for_verify = target.clone();
+        let transport = session::lease_driver::CloudLeaseTransport {
+            target,
+            account_id: ks.account_id,
+            session_ref,
+            holder: ks.device_pseudonym,
+        };
+        let mut driver = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+            .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+        if retry.is_some() {
+            driver
+                .operator_retry()
+                .and_then(|_| driver.acquire_takeover(true).map(|_| ()))
+                .map_err(|error| ("park_retry_failed".into(), format!("{error:?}")))?;
+            self.complete_takeover_verify(&target_for_verify, &ks, session_ref)?;
+        } else {
+            driver
+                .operator_abandon()
+                .map_err(|error| ("park_abandon_failed".into(), format!("{error:?}")))?;
+        }
+        row = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .ok_or((
+                "not_found".into(),
+                "session disappeared during repair".into(),
+            ))?;
+        Ok(
+            json!({ "sessionRef": hex16(&session_ref), "leaseState": row.state.as_str(), "retryGeneration": retry, "abandoned": abandon }),
+        )
+    }
+
+    pub(crate) fn session_fork_publish(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
+        let base = params
+            .get("baseTokenHash")
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_32)
+            .ok_or((
+                "invalid_request".into(),
+                "baseTokenHash must be 32-byte hex".into(),
+            ))?;
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "fork publication requires the module store".into(),
+        ))?;
+        let nonce = store.fork_nonce(session_ref, base).map_err(store_error)?;
+        let mut material = Vec::with_capacity(16 + 32 + 16 + 16);
+        material.extend_from_slice(b"engram/v1/fork");
+        material.extend_from_slice(&session_ref);
+        material.extend_from_slice(&base);
+        material.extend_from_slice(&nonce);
+        let digest = blake3::hash(&material);
+        let mut identity = [0u8; 16];
+        identity.copy_from_slice(&digest.as_bytes()[..16]);
+        let registered = true;
+        let publication = "local_registered";
+        store
+            .initialize_lease_state(&engram_store::LeaseRow {
+                session_ref: identity,
+                state: engram_store::LeaseState::Inactive,
+                classification_term: Some(0),
+                classification_token_hash: Some(base),
+                classification_cloud_durable: Some(false),
+                pub_ok: engram_store::LeasePubOk::QuotaBlocked,
+                last_token_hash: Some(base),
+                acquire_id: None,
+                ack_through_seq: 0,
+                renewal_deadline_unix_ms: None,
+            })
+            .map_err(store_error)?;
+        Ok(
+            json!({ "sessionRef": hex16(&session_ref), "forkSessionRef": hex16(&identity), "forkNonce": hex16(&nonce), "registered": registered, "publication": publication }),
+        )
+    }
+
+    pub(crate) fn verify_foreign_session(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+    ) -> Result<(), (String, String)> {
+        let cache = session_door::read_cache(self, ks, session_ref)?;
+        if read_current_session_token_cached(target, ks, session_ref, Some(&cache))
+            .map_err(|e| ("unavailable".into(), e))?
+            .is_some()
+        {
+            let status = target
+                .session_status(ks.account_id, session_ref)
+                .map_err(cloud_route_error)?;
+            verified_session_headers_cached(target, ks, session_ref, &status, None, Some(&cache))
+                .map_err(|e| ("unavailable".into(), e))?;
+        }
+        Ok(())
+    }
+
+    /// §16.4 steps 2-3, run after every successful acquire: verify the
+    /// cloud head (or accept an empty session), then check publication
+    /// headroom. The lease only becomes ACTIVE — and the writer gate only
+    /// opens — when both succeed; verification failure parks the lease.
+    pub(crate) fn complete_takeover_verify(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+    ) -> Result<(), (String, String)> {
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "takeover verification requires the module store".into(),
+        ))?;
+        let store = store.enrollment_scope().map_err(store_error)?;
+        self.complete_takeover_verify_in_store(target, ks, session_ref, &store)
+    }
+
+    pub(crate) fn complete_takeover_verify_in_store(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        store: &engram_store::EngramStore,
+    ) -> Result<(), (String, String)> {
+        // A completed acquisition can expire while verification is pending.
+        // Check authority before importing anything, even for an empty session
+        // or a head whose protected union already matches the local binding.
+        {
+            let _lease = session_door::VERIFY_LEASE_LANE
+                .lock()
+                .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target: target.clone(),
+                account_id: ks.account_id,
+                session_ref,
+                holder: ks.device_pseudonym,
+            };
+            let mut driver =
+                session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+                    .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            if !driver
+                .takeover_lease_is_live()
+                .map_err(|error| ("takeover_verification_failed".into(), format!("{error:?}")))?
+            {
+                return Err((
+                    "takeover_verification_failed".into(),
+                    "the acquired lease lapsed before takeover verification".into(),
+                ));
+            }
+        }
+        let cache = session_door::read_cache(self, ks, session_ref)?;
+        let mut expected_head = None;
+        let verified =
+            match read_current_session_token_classified(target, ks, session_ref, Some(&cache)) {
+                // An empty session has no existing cloud token or records to verify.
+                Ok(None) => true,
+                Ok(Some((blob, token))) => {
+                    let roster_ok = ks.roster_devices.iter().any(|(pubkey, _)| {
+                        ed25519_dalek::VerifyingKey::from_bytes(pubkey)
+                            .map(|key| token.verify(&key))
+                            .unwrap_or(false)
+                    });
+                    if roster_ok && token.body.session_ref == session_ref {
+                        let ancestry_status = target
+                            .session_status(ks.account_id, session_ref)
+                            .map_err(cloud_route_error)?;
+                        let ancestry = verified_session_headers_cached(
+                            target,
+                            ks,
+                            session_ref,
+                            &ancestry_status,
+                            None,
+                            Some(&cache),
+                        )
+                        .map_err(|error| ("takeover_verification_failed".into(), error))?;
+                        let head = ancestry.first().ok_or((
+                            "takeover_verification_failed".into(),
+                            "signed head header missing".into(),
+                        ))?;
+                        if head.token_blob_b3 != blob.object_b3()
+                            || head.body
+                                != token
+                                    .body
+                                    .header_body_with_predecessor_hash(
+                                        head.body.predecessor_header_hash,
+                                    )
+                                    .map_err(|e| {
+                                        ("takeover_verification_failed".into(), format!("{e:?}"))
+                                    })?
+                        {
+                            return Err((
+                                "takeover_verification_failed".into(),
+                                "signed head header disagrees with token body".into(),
+                            ));
+                        }
+                        #[cfg(test)]
+                        TAKEOVER_VERIFY_BEFORE_IMPORT.with(|hook| {
+                            if let Some(hook) = hook.borrow_mut().as_mut() {
+                                hook();
+                            }
+                        });
+                        let identity = (token.body.token_seq, blob.object_id, blob.object_b3());
+                        let mut fence = TakeoverImportFence::new(
+                            store,
+                            target,
+                            ks,
+                            session_ref,
+                            Some(identity),
+                        );
+                        import_verified_session_head(
+                            store,
+                            target,
+                            ks,
+                            session_ref,
+                            (&blob, &token),
+                            &cache,
+                            &mut |force| {
+                                fence.check(force)?;
+                                #[cfg(test)]
+                                TAKEOVER_VERIFY_WRITE_AUTHORITY.with(|hook| {
+                                    if let Some(hook) = hook.borrow_mut().as_mut() {
+                                        hook();
+                                    }
+                                });
+                                Ok(force.then(|| fence.status.clone().unwrap()))
+                            },
+                        )?;
+                        expected_head = Some(identity);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                // A head that is missing, malformed or fails authentication is
+                // a verification FAILURE (fail closed). A failed cloud read is
+                // not evidence about the head: the lease stays in
+                // TakeoverVerify and the next attempt verifies again.
+                Err(TokenReadError::Unavailable(reason)) => {
+                    return Err(("cloud_unreachable".into(), reason));
+                }
+                Err(TokenReadError::Untrusted(_)) => false,
+            };
+        if !verified {
+            let _lease = session_door::VERIFY_LEASE_LANE
+                .lock()
+                .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target: target.clone(),
+                account_id: ks.account_id,
+                session_ref,
+                holder: ks.device_pseudonym,
+            };
+            let mut driver =
+                session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+                    .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            driver
+                .takeover_failed()
+                .map_err(|error| ("takeover_park_failed".into(), format!("{error:?}")))?;
+            return Err((
+                "takeover_verification_failed".into(),
+                "the cloud head did not verify against the roster; the lease is parked".into(),
+            ));
+        }
+        // Publication axis: quota headroom from the account state. The DO
+        // enforces authoritatively at reserve time; this merely opens the
+        // client-side gate.
+        let state = target
+            .get_state(&ks.account_id)
+            .map_err(|error| ("cloud_unreachable".into(), format!("{error:?}")))?;
+        let used = state["used_bytes"].as_u64().ok_or((
+            "cloud_state_invalid".into(),
+            "account state omitted used_bytes".into(),
+        ))?;
+        let quota = state["quota_bytes"].as_u64().ok_or((
+            "cloud_state_invalid".into(),
+            "account state omitted quota_bytes".into(),
+        ))?;
+        let mut fence = TakeoverImportFence::new(store, target, ks, session_ref, expected_head);
+        fence.check(true)?;
+        {
+            let _lease = session_door::VERIFY_LEASE_LANE
+                .lock()
+                .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target: target.clone(),
+                account_id: ks.account_id,
+                session_ref,
+                holder: ks.device_pseudonym,
+            };
+            let mut driver =
+                session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+                    .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            if used < quota {
+                driver
+                    .publication_cleared()
+                    .map_err(|error| ("publication_axis_failed".into(), format!("{error:?}")))?;
+            } else {
+                driver
+                    .publication_quota_blocked()
+                    .map_err(|error| ("publication_axis_failed".into(), format!("{error:?}")))?;
+            }
+        }
+        cache
+            .clear()
+            .map_err(|error| ("takeover_verification_failed".into(), error))?;
+        // Reading cloud history can outlive a grant. Reuse
+        // the verified head, but re-fence it under fresh authority before
+        // opening admission; reacquisition must not restart the history walk.
+        #[cfg(test)]
+        TAKEOVER_VERIFY_BEFORE_ACTIVATE.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+        fence.check(true)?;
+        let _lease = session_door::VERIFY_LEASE_LANE
+            .lock()
+            .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+        let transport = session::lease_driver::CloudLeaseTransport {
+            target: target.clone(),
+            account_id: ks.account_id,
+            session_ref,
+            holder: ks.device_pseudonym,
+        };
+        let mut driver = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+            .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+        // Import may take most of a lease's lifetime. Do not
+        // open admission if that term expired while verification was running.
+        if !driver
+            .takeover_lease_is_live()
+            .map_err(|error| ("takeover_verification_failed".into(), format!("{error:?}")))?
+        {
+            return Err((
+                "takeover_verification_failed".into(),
+                "the acquired lease lapsed during takeover verification".into(),
+            ));
+        }
+        driver
+            .takeover_verified()
+            .map_err(|error| ("takeover_verify_failed".into(), format!("{error:?}")))?;
+        if let Ok(mut progress) = self.session_progress_health.lock() {
+            progress.renewal_errors.remove(&session_ref);
+        }
+        Ok(())
+    }
+}

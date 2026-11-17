@@ -13,7 +13,6 @@ EXCEPTIONS = {
     "engram-core/src/restore.rs": (7396, "over the limit before the rule; split by area when next worked on"),
     "engram-core/src/staging.rs": (6098, "over the limit before the rule; split by area when next worked on"),
     "engram-module/src/cloud.rs": (6687, "over the limit before the rule; split by area when next worked on"),
-    "engram-module/src/main.rs": (47245, "over the limit before the rule; split by area when next worked on"),
     "engram-store/src/lib.rs": (14533, "over the limit before the rule; split by area when next worked on"),
 }
 

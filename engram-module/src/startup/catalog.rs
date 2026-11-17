@@ -1,0 +1,65 @@
+use crate::*;
+
+pub(crate) const ENGRAM_CATALOG_JSON: &[u8] = br#"{"schema_version":1,"module_id":"engram","entries":[{"entry_id":"engram/store","class":"rebuild","mechanism":"whole-db","writer_interaction":"backup-api-live","path":"store.db"}]}"#;
+
+pub(crate) fn write_catalog(data_dir: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let catalog_path = data_dir.join(engram_core::catalog_placement::DESCRIPTOR_FILENAME);
+    match std::fs::symlink_metadata(&catalog_path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            if std::fs::read(&catalog_path)? == ENGRAM_CATALOG_JSON {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if metadata.permissions().mode() & 0o777 != 0o600 {
+                        std::fs::set_permissions(
+                            &catalog_path,
+                            std::fs::Permissions::from_mode(0o600),
+                        )?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    // The shared replace writes and flushes an owner-only temporary file,
+    // renames it over the catalog and confirms the directory. Any error, even
+    // after the rename, leaves the catalog reported as not written.
+    static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        let sequence = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!(
+            ".{}.{}.{}.tmp",
+            engram_core::catalog_placement::DESCRIPTOR_FILENAME,
+            std::process::id(),
+            sequence
+        );
+        match engram_core::durability::replace(&data_dir.join(name), &catalog_path, |file| {
+            file.write_all(ENGRAM_CATALOG_JSON)
+        }) {
+            // Another writer holds that temporary name; it was left untouched.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 16 => {
+                continue
+            }
+            result => return result,
+        }
+    }
+}
+
+pub(crate) fn initialize_catalog(data_dir: &Path) -> Option<String> {
+    match write_catalog(data_dir) {
+        Ok(()) => None,
+        Err(error) => {
+            let reason = format!("catalog_write_failed: {error}");
+            eprintln!("engram: warning: {reason}");
+            Some(reason)
+        }
+    }
+}

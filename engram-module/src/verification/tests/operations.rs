@@ -1,0 +1,176 @@
+use crate::test_support::*;
+use crate::*;
+
+#[test]
+fn scheduled_verify_cloud_read_errors_are_inconclusive_but_missing_or_corrupt_objects_fail() {
+    let _kdf_slot = crate::test_support::kdf();
+    let fixture = MixedGeneration::new();
+    let state = &fixture.state;
+    let map = staged_page_map_tip(state, &fixture.row, "mixed/pages").object_id;
+
+    struct FaultCloud {
+        directory: Arc<DirectoryCloud>,
+        object_id: [u8; 16],
+        fault: u16,
+    }
+    impl CloudObjectReader for FaultCloud {
+        fn read_object(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudReadError> {
+            if *id != self.object_id {
+                return self.directory.read_object(id);
+            }
+            match self.fault {
+                0 => Err(cloud::CloudError::Http("connection lost after retries".into()).into()),
+                200 => Ok(Some(b"not an authenticated page map".to_vec())),
+                404 => Ok(None),
+                status => Err(cloud::CloudError::Rejected(status, "internal_error".into()).into()),
+            }
+        }
+    }
+
+    for (index, fault) in [500, 503, 0, 404, 200, 403].into_iter().enumerate() {
+        *state.verify_cloud_override.lock().unwrap() = Some(Arc::new(FaultCloud {
+            directory: Arc::clone(&fixture.cloud),
+            object_id: map,
+            fault,
+        }));
+        let now = 1_900_000_000 + index as u64 * SCHEDULED_VERIFY_INTERVAL_SECS;
+        let row = state.scheduled_verify_tick(&json!({}), now, true).unwrap();
+        let unavailable = matches!(fault, 500 | 503 | 0);
+        assert_eq!(
+            row.outcome,
+            if unavailable {
+                engram_store::ScheduledVerifyOutcome::Inconclusive
+            } else {
+                engram_store::ScheduledVerifyOutcome::Failed
+            },
+            "fault {fault}: {row:?}"
+        );
+        assert_eq!(row.failure_count, 1, "{row:?}");
+        let failures: serde_json::Value =
+            serde_json::from_slice(row.failures_json.as_ref().unwrap()).unwrap();
+        assert_eq!(failures[0]["object"], hex16(&map));
+        assert_eq!(
+            failures[0]["kind"],
+            if unavailable {
+                "cloud_read_error"
+            } else {
+                "integrity"
+            }
+        );
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, HealthStatus::Degraded, "{detail}");
+        if unavailable {
+            assert!(
+                row.scope.as_deref().unwrap().contains("cloud_read_error"),
+                "{row:?}"
+            );
+            assert!(failures[0]["problem"]
+                .as_str()
+                .unwrap()
+                .starts_with("cloud read failed:"));
+            assert!(!failures[0]["problem"]
+                .as_str()
+                .unwrap()
+                .contains("chain_broken"));
+            assert!(
+                detail.contains("Daily backup check could not read the cloud"),
+                "{detail}"
+            );
+            assert!(detail.contains("ago)"), "{detail}");
+            assert!(!detail.to_lowercase().contains("failed"), "{detail}");
+            assert_eq!(metrics["lastVerify"]["outcome"], "inconclusive");
+        } else {
+            assert!(detail.contains("Backup verification failed"), "{detail}");
+        }
+    }
+
+    // The manifest is fetched before per-entry failures can be collected.
+    // Its read errors must retain the same unavailable-versus-damage verdict.
+    for fault in [500, 404, 200] {
+        *state.verify_cloud_override.lock().unwrap() = Some(Arc::new(FaultCloud {
+            directory: Arc::clone(&fixture.cloud),
+            object_id: fixture.row.manifest_object_id,
+            fault,
+        }));
+        let row =
+            state.run_scheduled_verify(&json!({}), fixture.row.device_seq, 1_900_000_000, true);
+        assert_eq!(
+            row.outcome,
+            if fault == 500 {
+                engram_store::ScheduledVerifyOutcome::Inconclusive
+            } else {
+                engram_store::ScheduledVerifyOutcome::Failed
+            },
+            "manifest fault {fault}: {row:?}"
+        );
+    }
+
+    // An unavailable map must not hide independent damage in another entry.
+    *state.verify_cloud_override.lock().unwrap() = Some(Arc::new(FaultCloud {
+        directory: Arc::clone(&fixture.cloud),
+        object_id: map,
+        fault: 500,
+    }));
+    let chunk = fixture.planned_objects("mixed/whole")[0].object_id();
+    corrupt_object_file(&fixture.cloud.dir.join(hex16(&chunk)));
+    let row = state.run_scheduled_verify(&json!({}), fixture.row.device_seq, 1_900_000_000, true);
+    assert_eq!(
+        row.outcome,
+        engram_store::ScheduledVerifyOutcome::Failed,
+        "{row:?}"
+    );
+    assert_eq!(row.failure_count, 2, "{row:?}");
+}
+
+#[test]
+fn a_scheduled_verify_with_no_cloud_is_skipped_with_a_reason() {
+    let _kdf_slot = crate::test_support::kdf();
+    let fixture = MixedGeneration::new();
+    *fixture.state.verify_cloud_override.lock().unwrap() = None;
+    let skipped = fixture
+        .state
+        .scheduled_verify_tick(&json!({ "captureOnly": true }), 1_900_000_000, true)
+        .expect("due");
+    assert_eq!(
+        skipped.outcome,
+        engram_store::ScheduledVerifyOutcome::Skipped
+    );
+    assert!(
+        skipped
+            .skip_reason
+            .as_deref()
+            .unwrap()
+            .starts_with("cloud_unavailable"),
+        "{skipped:?}"
+    );
+}
+
+#[test]
+fn a_local_verify_of_a_staged_generation_runs_while_the_cloud_is_unreachable() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, total_chunks) = backup_verification_fixture();
+    let report = state
+        .backup_verify(&json!({
+            "generation": generation,
+            "workerUrl": UNREACHABLE_WORKER_URL,
+        }))
+        .expect("a fully staged generation verifies without the cloud");
+    assert_eq!(report["ok"], json!(true), "{report}");
+    assert_eq!(report["chunksChecked"], json!(total_chunks), "{report}");
+    assert_eq!(
+        report["manifestAuthorization"],
+        json!("current_roster_cloud_unreachable"),
+        "{report}"
+    );
+    // A cloud-source verify exists to exercise the cloud, so there the
+    // outage is still the answer.
+    let refused = state
+        .backup_verify(&json!({
+            "generation": generation,
+            "source": "cloud",
+            "workerUrl": UNREACHABLE_WORKER_URL,
+        }))
+        .unwrap_err();
+    assert_eq!(refused.0, "cloud_unreachable", "{refused:?}");
+    let _ = std::fs::remove_dir_all(path);
+}

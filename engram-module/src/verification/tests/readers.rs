@@ -1,0 +1,505 @@
+use crate::test_support::*;
+use crate::*;
+
+mod module_reader_tests {
+    use super::*;
+
+    fn two_groups() -> (PathBuf, EngramState, engram_store::GenerationRow) {
+        let (home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&home, "alpha", "alpha/state", 0x11);
+        write_fleet_module(&home, "beta", "beta/state", 0x22);
+        let (_, row) = capture_and_mark_published(&state, &json!({"captureOnly": true}));
+        assert_eq!(pieced_root_for_row(&state, &row).pieces.len(), 2);
+        (home, state, row)
+    }
+
+    fn install_cloud(
+        state: &EngramState,
+        row: &engram_store::GenerationRow,
+    ) -> Arc<DirectoryCloud> {
+        let staging = staging_dir_of(state, row);
+        let dir = state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .data_dir()
+            .join("cloud-copy");
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in std::fs::read_dir(staging).unwrap() {
+            let file = file.unwrap();
+            if file.file_type().unwrap().is_file() {
+                std::fs::copy(file.path(), dir.join(file.file_name())).unwrap();
+            }
+        }
+        let cloud = Arc::new(DirectoryCloud {
+            dir,
+            reads: Default::default(),
+        });
+        *state.verify_cloud_override.lock().unwrap() = Some(cloud.clone());
+        cloud
+    }
+
+    #[test]
+    fn restore_run_fetches_only_selected_pieces_and_resolves_paths_before_loading() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (home, state, row) = two_groups();
+        let root = pieced_root_for_row(&state, &row);
+        let beta_piece = root
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == "beta/state")
+            .unwrap()
+            .spans[0]
+            .piece;
+        let piece_path =
+            staging_dir_of(&state, &row).join(hex16(&root.pieces[beta_piece as usize].object_id));
+        // An unreadable unselected piece detects even an attempted local
+        // read; an absent one also proves that no full load is required.
+        let wire = std::fs::read(&piece_path).unwrap();
+        std::fs::remove_file(&piece_path).unwrap();
+        for unreadable in [false, true] {
+            if unreadable {
+                std::fs::create_dir(&piece_path).unwrap();
+            }
+            for selector in [
+                json!({"paths": ["alpha/state"]}),
+                json!({"entry": "alpha/state"}),
+            ] {
+                let target = home.join(format!(
+                    "selected-{unreadable}-{}",
+                    selector.get("entry").is_some()
+                ));
+                let mut params = json!({"generation": row.device_seq, "targetRoot": target});
+                params
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(selector.as_object().unwrap().clone());
+                state.restore_run(&params).unwrap();
+                assert_eq!(
+                    std::fs::read(target.join("alpha_state/data.bin")).unwrap(),
+                    vec![0x11; 96_000]
+                );
+                assert!(!target.join("beta_state").exists());
+            }
+            let error = state
+                .restore_run(&json!({"generation": row.device_seq, "paths": ["missing/state"]}))
+                .unwrap_err();
+            assert_eq!(error.0, "restore_paths_unmatched");
+            let error = state
+                .restore_run(&json!({"generation": row.device_seq, "entry": "missing/state"}))
+                .unwrap_err();
+            assert_eq!(error.0, "not_found");
+        }
+        std::fs::remove_dir(&piece_path).unwrap();
+        std::fs::write(piece_path, wire).unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn restore_run_checks_state_root_with_no_selector_and_all_entries_named() {
+        use ed25519_dalek::Signer;
+        let _kdf_slot = crate::test_support::kdf();
+        let (home, state, row) = two_groups();
+        let root = pieced_root_for_row(&state, &row);
+        let mut commit = staged_manifest_commit(&state, &row);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        let reservation = store.reserve_generation().unwrap();
+        let seq = reservation.device_seq();
+        commit.header.writer_device_seq = seq;
+        commit.header.state_root[0] ^= 1;
+        commit.sig = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
+            .sign(&commit.commit_hash())
+            .to_bytes();
+        let manifest_id = [0xa1; 16];
+        let pub_id = [0xa2; 16];
+        let context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: manifest_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: row.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let plaintext = commit.to_pieced_root_plaintext(&root).unwrap();
+        let wire = engram_core::envelope::seal(
+            &ks.bmk_for_epoch(row.key_epoch).unwrap(),
+            &context,
+            &[0xa3; 24],
+            &plaintext,
+        )
+        .unwrap();
+        let staging = state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .data_dir()
+            .join("staging")
+            .join(hex16(&pub_id));
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join(hex16(&manifest_id)), &wire).unwrap();
+        store
+            .record_generation_full(
+                reservation,
+                pub_id,
+                commit.commit_hash(),
+                manifest_id,
+                row.key_epoch,
+                engram_store::ChunkPolicy::ContentDefined,
+                2,
+                wire.len() as u64,
+                &[],
+                None,
+            )
+            .unwrap();
+        let authenticated = engram_core::commit::verify_manifest_root_object(
+            manifest_id,
+            &plaintext,
+            &engram_core::commit::CommitRef {
+                object_id: manifest_id,
+                commit_hash: commit.commit_hash(),
+                key_epoch: row.key_epoch,
+                encoding_id: context.encoding as u8,
+            },
+            None,
+            &[ed25519_dalek::SigningKey::from_bytes(&ks.device_seed).verifying_key()],
+        )
+        .unwrap();
+        assert_eq!(authenticated.entry_ids(), vec!["alpha/state", "beta/state"]);
+        for paths in [None, Some(json!(["alpha/state", "beta/state"]))] {
+            let target = home.join(format!("wrong-root-{}", paths.is_some()));
+            let mut params = json!({"generation": seq, "targetRoot": target});
+            if let Some(paths) = paths {
+                params["paths"] = paths;
+            }
+            let error = state.restore_run(&params).unwrap_err();
+            assert_eq!(error.0, "object_corrupt");
+            assert!(
+                error
+                    .1
+                    .contains("manifest state root does not match its body"),
+                "{error:?}"
+            );
+            assert!(!target.exists());
+            assert_eq!(
+                restore_journal_row_count(&state.keystore.as_ref().unwrap().data_dir()),
+                0
+            );
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn cloud_verify_full_and_sampled_ignore_staged_index_pieces() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (home, state, row) = two_groups();
+        let root = pieced_root_for_row(&state, &row);
+        let cloud = install_cloud(&state, &row);
+        let name = hex16(&root.pieces[0].object_id);
+        let cloud_piece = cloud.dir.join(&name);
+        let wire = std::fs::read(&cloud_piece).unwrap();
+        for sample in [None, Some(1)] {
+            let mut params = json!({"generation": row.device_seq, "source": "cloud"});
+            if let Some(sample) = sample {
+                params["sample"] = json!(sample);
+            }
+            std::fs::remove_file(&cloud_piece).unwrap();
+            let error = state.backup_verify(&params).unwrap_err();
+            assert!(error.1.contains("index piece is missing"), "{error:?}");
+            std::fs::write(&cloud_piece, &wire).unwrap();
+            let staged = staging_dir_of(&state, &row).join(&name);
+            std::fs::write(&staged, b"corrupt staged index").unwrap();
+            let before = cloud.reads();
+            let report = state.backup_verify(&params).unwrap();
+            assert_eq!(report["ok"], true, "{report}");
+            assert_eq!(report["reads"]["local"], 0);
+            assert_eq!(
+                report["reads"]["cloud"].as_u64().unwrap(),
+                cloud.reads() - before
+            );
+            assert!(report["reads"]["cloud"].as_u64().unwrap() >= 3);
+            std::fs::write(staged, &wire).unwrap();
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    struct PieceFailureCloud {
+        directory: Arc<DirectoryCloud>,
+        piece: [u8; 16],
+        reply: Result<Option<Vec<u8>>, String>,
+    }
+
+    impl CloudObjectReader for PieceFailureCloud {
+        fn read_object(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudReadError> {
+            if *id == self.piece {
+                self.reply.clone().map_err(CloudReadError::Unavailable)
+            } else {
+                self.directory.read_object(id)
+            }
+        }
+    }
+
+    #[test]
+    fn local_and_cloud_verify_report_piece_404_separately_from_transport_failure() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (home, state, row) = two_groups();
+        let cloud = install_cloud(&state, &row);
+        let piece = pieced_root_for_row(&state, &row).pieces[0].object_id;
+        std::fs::remove_file(staging_dir_of(&state, &row).join(hex16(&piece))).unwrap();
+        for source in ["local", "cloud"] {
+            for (reply, code, expected) in [
+                (Ok(None), "object_corrupt", "index piece is missing"),
+                (
+                    Err("transport unavailable".into()),
+                    "cloud_read_error",
+                    "index piece fetch failed: cloud read failed: transport unavailable",
+                ),
+            ] {
+                *state.verify_cloud_override.lock().unwrap() = Some(Arc::new(PieceFailureCloud {
+                    directory: cloud.clone(),
+                    piece,
+                    reply,
+                }));
+                let error = state
+                    .backup_verify(&json!({"generation": row.device_seq, "source": source}))
+                    .unwrap_err();
+                assert_eq!(error.0, code);
+                assert!(error.1.contains(expected), "{source}: {error:?}");
+            }
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn shared_generation_decoder_uses_caller_selection_and_piece_source() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (home, state, row) = two_groups();
+        let ks = state.enrollment().unwrap();
+        let root = pieced_root_for_row(&state, &row);
+        let staging = staging_dir_of(&state, &row);
+        let wire = std::fs::read(staging.join(hex16(&row.manifest_object_id))).unwrap();
+        let alpha = root
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == "alpha/state")
+            .unwrap();
+        let piece = root.pieces[alpha.spans[0].piece as usize].object_id;
+        let mut calls = Vec::new();
+        let entries = decode_generation_manifest_with_chain(
+            &row,
+            &ks,
+            &wire,
+            &|| Ok(None),
+            &mut |id| {
+                calls.push(id);
+                assert_eq!(id, piece);
+                read_staged_file_optional(&staging.join(hex16(&id)))
+            },
+            engram_core::commit::Selection::Subset(["alpha/state".to_string()].into()),
+        )
+        .unwrap();
+        assert_eq!(calls, vec![piece]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].entry_id, "alpha/state");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn legacy_unpieced_generation_still_verifies_restores_exports_and_serves_head_readers() {
+        let _kdf_slot = crate::test_support::kdf();
+        let fixture = MixedGeneration::new();
+        let state = &fixture.state;
+        let ks = state.enrollment().unwrap();
+        let kf = state.keystore.as_ref().unwrap();
+        let store = state.store.as_ref().unwrap();
+        let entries = local_generation_manifest_entries(&fixture.row, kf, &ks).unwrap();
+        let reservation = store.reserve_generation().unwrap();
+        let seq = reservation.device_seq();
+        let mut header = staged_manifest_commit(state, &fixture.row).header;
+        header.fmt_features = 0;
+        header.writer_device_seq = seq;
+        let commit = engram_core::commit::SignedCommit::build(
+            header,
+            &entries,
+            &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+        )
+        .unwrap();
+        let manifest_id = [0xa4; 16];
+        let pub_id = [0xa5; 16];
+        let context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: manifest_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: fixture.row.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let wire = engram_core::envelope::seal(
+            &ks.bmk_for_epoch(context.key_epoch).unwrap(),
+            &context,
+            &[0xa6; 24],
+            &commit.to_manifest_plaintext(&entries).unwrap(),
+        )
+        .unwrap();
+        let staging = kf.data_dir().join("staging").join(hex16(&pub_id));
+        std::fs::create_dir_all(&staging).unwrap();
+        for file in std::fs::read_dir(staging_dir_of(state, &fixture.row)).unwrap() {
+            let file = file.unwrap();
+            if file.file_type().unwrap().is_file() {
+                std::fs::copy(file.path(), staging.join(file.file_name())).unwrap();
+            }
+        }
+        std::fs::write(staging.join(hex16(&manifest_id)), &wire).unwrap();
+        store
+            .record_generation_full(
+                reservation,
+                pub_id,
+                commit.commit_hash(),
+                manifest_id,
+                context.key_epoch,
+                engram_store::ChunkPolicy::ContentDefined,
+                entries.len() as u64,
+                wire.len() as u64,
+                &[],
+                None,
+            )
+            .unwrap();
+        let row = store.generation(Some(seq)).unwrap().unwrap();
+        assert_eq!(
+            state.backup_verify(&json!({"generation": seq})).unwrap()["ok"],
+            true
+        );
+        let target = fixture.data_home.join("legacy-restore");
+        state
+            .restore_run(&json!({"generation": seq, "targetRoot": target}))
+            .unwrap();
+        assert_eq!(
+            std::fs::read(target.join("mixed_tree/file-0.bin")).unwrap(),
+            noise(0, 1100 * 1024)
+        );
+        let output = fixture.data_home.join("legacy-export");
+        let exported =
+            export::export_generation(store, kf, &ks, &ExportObjectReader::default(), seq, &output)
+                .unwrap();
+        assert!(exported.missing.is_empty());
+        assert!(matches!(
+            state.rebuild_dedup_map_from_published(store, kf, &ks, &row, None, false),
+            DedupRebuildOutcome::Resolved(_)
+        ));
+        let reader = MapObjectReader {
+            keystore: &ks,
+            staging_root: kf.data_dir().join("staging").into(),
+            preferred_dir: Some(staging),
+            cloud_factory: &|| None,
+            cloud: Default::default(),
+            manifest_verifier: VerifierCell::new(),
+            used_cloud: Default::default(),
+        };
+        let tips = reader.manifest_tips(&generation_commit_ref(&row)).unwrap();
+        assert_eq!(tips.len(), 1);
+        assert!(tips.contains_key("mixed/pages"));
+    }
+
+    struct ReplyCloud(Result<Option<Vec<u8>>, String>);
+
+    impl CloudObjectReader for ReplyCloud {
+        fn read_object(&self, _: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudReadError> {
+            self.0.clone().map_err(CloudReadError::Unavailable)
+        }
+    }
+
+    fn verify_source(
+        state: &EngramState,
+        mode: VerifyReadSource,
+        cloud: Option<Arc<dyn CloudObjectReader>>,
+    ) -> VerifySource {
+        let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
+        VerifySource {
+            read_source: mode,
+            staging_dir: staging_root.join("preferred"),
+            staging_root: staging_root.into(),
+            cloud,
+            keystore: Arc::new(state.enrollment().unwrap()),
+            local_reads: Default::default(),
+            cloud_reads: Default::default(),
+            cloud_read_errors: Default::default(),
+        }
+    }
+
+    #[test]
+    fn optional_verify_read_distinguishes_absence_transport_and_unconfigured_cloud() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (home, state) = ceremony_test_state();
+        enroll_local_only(&state);
+        for mode in [VerifyReadSource::Local, VerifyReadSource::Cloud] {
+            let source = verify_source(&state, mode, Some(Arc::new(ReplyCloud(Ok(None)))));
+            assert_eq!(source.read_wire_optional(&[1; 16]), Ok(None));
+            assert!(source.read_wire(&[1; 16]).is_err());
+            let source = verify_source(
+                &state,
+                mode,
+                Some(Arc::new(ReplyCloud(Err("transport unavailable".into())))),
+            );
+            assert!(source
+                .read_wire_optional(&[1; 16])
+                .unwrap_err()
+                .contains("transport unavailable"));
+            let second = source.read_wire(&[2; 16]).unwrap_err();
+            let failure = source.failure(
+                "entry",
+                "database",
+                &[9; 16],
+                format!("page map did not materialize: page_map_chain_broken: {second}"),
+            );
+            assert_eq!(failure["kind"], "cloud_read_error");
+            assert_eq!(failure["object"], hex16(&[2; 16]));
+            let source = verify_source(&state, mode, None);
+            assert!(source
+                .read_wire_optional(&[1; 16])
+                .unwrap_err()
+                .contains("no cloud target"));
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn optional_verify_read_stops_on_local_io_error_and_preserves_source_order() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (home, state) = ceremony_test_state();
+        enroll_local_only(&state);
+        let source = verify_source(
+            &state,
+            VerifyReadSource::Local,
+            Some(Arc::new(ReplyCloud(Ok(Some(b"cloud".to_vec()))))),
+        );
+        let name = hex16(&[1; 16]);
+        let sibling = source.staging_root.root.join("sibling");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join(&name), b"sibling").unwrap();
+        std::fs::create_dir_all(&source.staging_dir).unwrap();
+        std::fs::write(source.staging_dir.join(&name), b"preferred").unwrap();
+        assert_eq!(
+            source.read_wire_optional(&[1; 16]),
+            Ok(Some(b"preferred".to_vec()))
+        );
+        std::fs::remove_file(source.staging_dir.join(&name)).unwrap();
+        assert_eq!(
+            source.read_wire_optional(&[1; 16]),
+            Ok(Some(b"sibling".to_vec()))
+        );
+        std::fs::create_dir(source.staging_dir.join(&name)).unwrap();
+        assert!(source.read_wire_optional(&[1; 16]).is_err());
+        assert_eq!(source.reads_json(), json!({"local": 2, "cloud": 0}));
+        let source = verify_source(
+            &state,
+            VerifyReadSource::Cloud,
+            Some(Arc::new(ReplyCloud(Ok(Some(b"cloud".to_vec()))))),
+        );
+        assert_eq!(
+            source.read_wire_optional(&[1; 16]),
+            Ok(Some(b"cloud".to_vec()))
+        );
+        assert_eq!(source.reads_json(), json!({"local": 0, "cloud": 1}));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}

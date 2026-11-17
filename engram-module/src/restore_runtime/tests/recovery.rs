@@ -1,0 +1,2297 @@
+use crate::test_support::*;
+use crate::*;
+
+#[test]
+fn live_entry_id_shapes_complete_an_ordinary_multi_entry_restore() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    let entries = [
+        ("broca", "broca/session-wals", 0x11),
+        ("broca", "broca/run-index", 0x22),
+        ("magic-context", "magic-context/context-db", 0x33),
+        ("magic-context", "magic-context/module-store", 0x44),
+    ];
+    for module_id in ["broca", "magic-context"] {
+        let declarations = entries
+            .iter()
+            .filter(|(owner, _, _)| *owner == module_id)
+            .map(|(_, entry_id, byte)| (*entry_id, entry_id.split_once('/').unwrap().1, *byte))
+            .collect::<Vec<_>>();
+        write_fleet_module_entries(&data_home, module_id, &declarations);
+    }
+    state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let generation = state
+        .store
+        .as_ref()
+        .unwrap()
+        .unpublished_generation(None)
+        .unwrap()
+        .unwrap();
+    // This test is about entry ID shapes, not path length: a short target
+    // root keeps the longest derived scratch path well under Windows'
+    // MAX_PATH. `windows_restore_under_a_path_longer_than_max_path_succeeds`
+    // owns the long-path case.
+    let target_root = short_test_dir("ids");
+    let result = state
+        .restore_run(&json!({
+            "generation": generation.device_seq,
+            "targetRoot": target_root,
+            "captureOnly": true,
+        }))
+        .unwrap();
+
+    let mut restored = result["restored"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry.as_str().unwrap())
+        .collect::<Vec<_>>();
+    restored.sort_unstable();
+    let mut expected = entries.map(|(_, entry_id, _)| entry_id).to_vec();
+    expected.sort_unstable();
+    assert_eq!(restored, expected);
+    for (_, entry_id, byte) in entries {
+        let key = engram_core::restore::restore_entry_key(entry_id).unwrap();
+        assert_eq!(
+            std::fs::read(target_root.join(key).join("data.bin")).unwrap(),
+            vec![byte; 96_000],
+            "entry {entry_id} must restore through its derived key"
+        );
+    }
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(data_home);
+    let _ = std::fs::remove_dir_all(target_root);
+}
+
+// Windows-only: MAX_PATH applies to Win32 calls made without the \\?\
+// prefix; Unix path limits are far beyond this depth.
+#[cfg(windows)]
+#[test]
+fn windows_restore_under_a_path_longer_than_max_path_succeeds() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    write_fleet_module(&data_home, "deep", "deep/entry", 0x5d);
+    state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let generation = state
+        .store
+        .as_ref()
+        .unwrap()
+        .unpublished_generation(None)
+        .unwrap()
+        .unwrap()
+        .device_seq;
+    let mut target_root = data_home.join("long-target");
+    while target_root.as_os_str().len() < 240 {
+        target_root.push("abcdefghijklmnopqrstuvwxyz0123456789");
+    }
+    std::fs::create_dir_all(&target_root).unwrap();
+    let installed = target_root.join("deep_entry").join("data.bin");
+    assert!(installed.as_os_str().len() > 260);
+
+    state
+        .restore_run(&json!({
+            "generation": generation,
+            "targetRoot": target_root,
+            "captureOnly": true,
+        }))
+        .expect("a restore under a long path must succeed");
+    assert_eq!(std::fs::read(&installed).unwrap(), vec![0x5d; 96_000]);
+    drop(state);
+    let _ = std::fs::remove_dir_all(data_home);
+}
+
+#[tokio::test]
+async fn target_in_use_route_error_names_the_target_in_detail_path() {
+    let (writer, mut outgoing) = mpsc::channel::<Frame>(2);
+    let path = std::path::Path::new("restore-target").join("configs_tree");
+    let (code, message) = target_in_use_refusal(
+        &path,
+        "Entries already committed by this restore stay committed: a/one.",
+    );
+    send_route_error(&writer, PROTOCOL_VERSION, 7, 3, 90, &code, &message)
+        .await
+        .unwrap();
+    let frame = outgoing.recv().await.unwrap();
+    let error: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(error["code"], "target_in_use");
+    assert_eq!(error["detail"]["path"], path.display().to_string());
+    let text = error["message"].as_str().unwrap();
+    assert!(
+        text.contains(&path.display().to_string()) && text.contains("a/one"),
+        "{text}"
+    );
+}
+
+#[test]
+fn restore_run_maps_target_in_use_and_lists_entries_already_committed() {
+    let path = std::path::Path::new("restore-target").join("b_two");
+    let (code, message) = restore_install_refusal(
+        "b/two",
+        engram_core::restore::RestoreError::TargetInUse {
+            path: path.clone(),
+            source: std::io::Error::other("held open"),
+        },
+        &["a/one".to_string()],
+    );
+    assert_eq!(code, "target_in_use");
+    let body: serde_json::Value = serde_json::from_str(&message).unwrap();
+    assert_eq!(body["path"], path.display().to_string());
+    let text = body["message"].as_str().unwrap();
+    assert!(text.contains("a/one") && text.contains("b/two"), "{text}");
+    let (code, message) = restore_install_refusal(
+        "b/two",
+        engram_core::restore::RestoreError::TargetInUse {
+            path,
+            source: std::io::Error::other("held open"),
+        },
+        &[],
+    );
+    assert_eq!(code, "target_in_use");
+    assert!(message.contains("No entry of this restore was committed"));
+    let (code, _) = restore_install_refusal(
+        "b/two",
+        engram_core::restore::RestoreError::ValidationFailed("other".into()),
+        &[],
+    );
+    assert_eq!(code, "restore_failed");
+}
+
+// Windows-only: a handle opened without FILE_SHARE_DELETE blocks renaming
+// its directory only on Windows; other platforms have no sharing modes.
+#[cfg(windows)]
+#[test]
+fn windows_held_target_refuses_target_in_use_after_earlier_entries_commit() {
+    use cortexkit_lease::test_support::read_acl;
+    use std::os::windows::fs::OpenOptionsExt;
+    let _kdf_slot = crate::test_support::kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    let entries = [
+        ("a", "a/one", 0x11u8),
+        ("b", "b/two", 0x22),
+        ("c", "c/three", 0x33),
+    ];
+    for (module_id, entry_id, byte) in entries {
+        write_fleet_module(&data_home, module_id, entry_id, byte);
+    }
+    state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let generation = state
+        .store
+        .as_ref()
+        .unwrap()
+        .unpublished_generation(None)
+        .unwrap()
+        .unwrap()
+        .device_seq;
+    let target_root = data_home.join("restore-target");
+    let key = |entry_id: &str| engram_core::restore::restore_entry_key(entry_id).unwrap();
+    let target = |entry_id: &str| target_root.join(key(entry_id));
+    for (_, entry_id, _) in entries {
+        std::fs::create_dir_all(target(entry_id)).unwrap();
+        std::fs::write(
+            target(entry_id).join("data.bin"),
+            format!("live {entry_id}"),
+        )
+        .unwrap();
+        // An original readable by Users must keep exactly that DACL
+        // when it is retained as the pre-restore copy.
+        private_windows::windowstests::grant_users_read(&target(entry_id).join("data.bin"));
+    }
+    let original_acls =
+        entries.map(|(_, entry_id, _)| read_acl(&target(entry_id).join("data.bin")));
+
+    // Hold the second entry's file open without FILE_SHARE_DELETE once
+    // the first entry has committed.
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let held = std::rc::Rc::new(std::cell::RefCell::new(None::<std::fs::File>));
+    let (hook_seen, hook_held) = (seen.clone(), held.clone());
+    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |entry_id: &str, live: &Path| {
+            hook_seen.borrow_mut().push(entry_id.to_string());
+            if hook_seen.borrow().len() == 2 {
+                *hook_held.borrow_mut() = Some(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0x1 | 0x2)
+                        .open(live.join("data.bin"))
+                        .unwrap(),
+                );
+            }
+        }));
+    });
+    let error = state
+        .restore_run(&json!({
+            "generation": generation,
+            "targetRoot": target_root,
+            "overwrite": true,
+            "captureOnly": true,
+        }))
+        .expect_err("a held entry target must refuse the install");
+    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| *hook.borrow_mut() = None);
+    let order = seen.borrow().clone();
+    assert_eq!(order.len(), 2, "the third entry never starts: {order:?}");
+    let (first, second) = (order[0].as_str(), order[1].as_str());
+    let third = entries
+        .iter()
+        .map(|(_, entry_id, _)| *entry_id)
+        .find(|entry_id| !order.iter().any(|seen| seen == entry_id))
+        .unwrap();
+
+    assert_eq!(error.0, "target_in_use", "{}", error.1);
+    let body: serde_json::Value = serde_json::from_str(&error.1).unwrap();
+    assert_eq!(body["path"], target(second).display().to_string());
+    assert!(
+        body["message"].as_str().unwrap().contains(first),
+        "the committed entry is listed: {body}"
+    );
+    let snapshot = |entry_id: &str| {
+        entries
+            .iter()
+            .find(|(_, id, _)| *id == entry_id)
+            .map(|(_, _, byte)| vec![*byte; 96_000])
+            .unwrap()
+    };
+    assert_eq!(
+        std::fs::read(target(first).join("data.bin")).unwrap(),
+        snapshot(first),
+        "the earlier entry stays committed"
+    );
+    for entry_id in [second, third] {
+        assert_eq!(
+            std::fs::read(target(entry_id).join("data.bin")).unwrap(),
+            format!("live {entry_id}").into_bytes(),
+            "{entry_id} is unchanged"
+        );
+    }
+    let leftovers = std::fs::read_dir(&target_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            [second, third]
+                .iter()
+                .any(|entry_id| name.starts_with(&format!(".{}.engram-restore-", key(entry_id))))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        leftovers.is_empty(),
+        "prepared temp trees must be removed before the reply: {leftovers:?}"
+    );
+
+    // The committed entry's retained original keeps its own DACL, and
+    // startup repair does not rewrite it.
+    let data_dir = state.keystore.as_ref().unwrap().data_dir();
+    let store_backups = std::fs::read_dir(data_dir.join("restore-backups"))
+        .into_iter()
+        .flatten()
+        .map(|run| run.unwrap().path());
+    // A copy on another volume stays in the target-local scratch fallback.
+    let scratch_backups = std::fs::read_dir(&target_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("restore-backups"));
+    let retained = store_backups
+        .chain(scratch_backups)
+        .map(|dir| dir.join(key(first)).join("data.bin"))
+        .find(|path| path.exists())
+        .expect("the first entry's original is retained");
+    assert_eq!(
+        std::fs::read(&retained).unwrap(),
+        format!("live {first}").into_bytes()
+    );
+    let first_index = entries.iter().position(|(_, id, _)| *id == first).unwrap();
+    assert_eq!(read_acl(&retained), original_acls[first_index]);
+    let repair = private_data::repair_inventory(&data_dir, &[]).unwrap();
+    assert!(repair.unrepairable.is_empty(), "{:?}", repair.unrepairable);
+    assert_eq!(read_acl(&retained), original_acls[first_index]);
+    // The installed replacement inherits from its destination instead of
+    // keeping the private staging DACL.
+    assert!(!read_acl(&target(first).join("data.bin")).protected);
+
+    drop(held.borrow_mut().take());
+    let result = state
+        .restore_run(&json!({
+            "generation": generation,
+            "targetRoot": target_root,
+            "overwrite": true,
+            "captureOnly": true,
+            "paths": [second, third],
+        }))
+        .unwrap();
+    let mut restored = result["restored"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    restored.sort();
+    let mut expected = vec![second.to_string(), third.to_string()];
+    expected.sort();
+    assert_eq!(restored, expected);
+    for entry_id in [second, third] {
+        assert_eq!(
+            std::fs::read(target(entry_id).join("data.bin")).unwrap(),
+            snapshot(entry_id)
+        );
+    }
+    drop(state);
+    let _ = std::fs::remove_dir_all(data_home);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_existing_target_refuses_restore_and_preserves_original_bytes() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
+    let target = live_entry.join("data.bin");
+    let original = b"the user's only original";
+    std::fs::write(&target, original).unwrap();
+    let mut unreadable = UnreadablePathGuard::new(&target);
+
+    let error = state
+        .restore_run(&json!({
+            "generation": generation,
+            "targetRoot": target_root,
+            "keepBackup": false,
+            "captureOnly": true,
+        }))
+        .expect_err("an unreadable live target must stop restore before installation");
+    unreadable.restore();
+
+    assert_unreadable_target_error(&error, &target);
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        original,
+        "planning refusal must preserve the user's original bytes"
+    );
+    assert_restore_work_root_empty(&path);
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_existing_target_makes_dry_run_fail_with_path_and_reason() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
+    let target = live_entry.join("data.bin");
+    let original = b"the user's dry-run original";
+    std::fs::write(&target, original).unwrap();
+    let mut unreadable = UnreadablePathGuard::new(&target);
+
+    let error = state
+        .restore_run(&json!({
+            "generation": generation,
+            "targetRoot": target_root,
+            "dryRun": true,
+            "captureOnly": true,
+        }))
+        .expect_err("a dry run cannot report a plan for an unreadable live target");
+    unreadable.restore();
+
+    assert_unreadable_target_error(&error, &target);
+    assert_eq!(std::fs::read(&target).unwrap(), original);
+    assert_restore_work_root_empty(&path);
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_live_tree_refuses_restore_and_preserves_live_only_bytes() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target_root, live_entry) = empty_restore_safety_fixture();
+    let live_only = live_entry.join("extra");
+    let mut unreadable = UnreadablePathGuard::new(&target_root);
+
+    let error = state
+        .restore_run(&json!({
+            "generation": generation,
+            "targetRoot": target_root,
+            "keepBackup": false,
+            "captureOnly": true,
+        }))
+        .expect_err("unknown live-tree metadata must stop restore before installation");
+    unreadable.restore();
+
+    assert_unreadable_target_error(&error, &live_entry);
+    assert_eq!(
+        std::fs::read(&live_only).unwrap(),
+        b"newer live data",
+        "planning refusal must preserve the live-only bytes"
+    );
+    assert_restore_work_root_empty(&path);
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_live_tree_makes_dry_run_fail_with_path_and_reason() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target_root, live_entry) = empty_restore_safety_fixture();
+    let live_only = live_entry.join("extra");
+    let mut unreadable = UnreadablePathGuard::new(&target_root);
+
+    let error = state
+        .restore_run(&json!({
+            "generation": generation,
+            "targetRoot": target_root,
+            "dryRun": true,
+            "captureOnly": true,
+        }))
+        .expect_err("a dry run cannot report a plan for unknown live-tree metadata");
+    unreadable.restore();
+
+    assert_unreadable_target_error(&error, &live_entry);
+    assert_eq!(std::fs::read(&live_only).unwrap(), b"newer live data");
+    assert_restore_work_root_empty(&path);
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn absent_live_tree_restores_without_overwrite_or_delete_plan() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
+    std::fs::remove_dir_all(&target_root).unwrap();
+
+    let result = state
+        .restore_run(&json!({
+            "generation": generation,
+            "targetRoot": target_root,
+            "captureOnly": true,
+        }))
+        .unwrap();
+
+    assert_eq!(
+        result["plan"],
+        json!([{
+            "entry": "configs/tree",
+            "path": "data.bin",
+            "action": "add",
+            "bytes": 96_000,
+        }]),
+        "an absent live tree plans the restored file as an addition"
+    );
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        vec![0x5a; 96_000],
+        "the ordinary first restore must install without overwrite consent"
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn preinstall_overwrite_refusal_preserves_conflicts_and_removes_work_tree() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target_root, live_entry) = restore_safety_fixture(true);
+    std::fs::write(live_entry.join("data.bin"), b"newer backed-up path").unwrap();
+
+    let error = state
+        .restore_run(&json!({
+            "generation": generation,
+            "targetRoot": target_root,
+            "captureOnly": true,
+        }))
+        .unwrap_err();
+
+    assert_eq!(error.0, "would_overwrite");
+    assert!(
+        error
+            .1
+            .contains("1 existing file(s) will be replaced: configs/tree:data.bin"),
+        "replacement consequence missing from conflict list: {}",
+        error.1
+    );
+    assert!(
+        error
+            .1
+            .contains("1 live-only file(s) will be deleted: configs/tree:extra"),
+        "deletion consequence missing from conflict list: {}",
+        error.1
+    );
+    assert_eq!(
+        std::fs::read(live_entry.join("extra")).unwrap(),
+        b"newer live data",
+        "a refused restore must leave the live-only file intact"
+    );
+    assert_restore_work_root_empty(&path);
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn preinstall_dry_run_preserves_report_and_removes_work_tree() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target_root, live_entry) = restore_safety_fixture(true);
+
+    let result = state
+        .restore_run(&json!({
+            "generation": generation,
+            "targetRoot": target_root,
+            "dryRun": true,
+            "captureOnly": true,
+        }))
+        .unwrap();
+    let deletion = result["plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|change| change["path"] == json!("extra"))
+        .expect("the live-only path must appear in the dry-run plan");
+
+    assert_eq!(deletion["entry"], json!("configs/tree"));
+    assert_eq!(deletion["action"], json!("delete"));
+    assert_eq!(deletion["bytes"], json!(15));
+    assert_eq!(
+        result["report"],
+        json!([]),
+        "the prepared generation still produces its complete dry-run report"
+    );
+    assert_eq!(
+        std::fs::read(live_entry.join("extra")).unwrap(),
+        b"newer live data",
+        "a dry run reports the deletion without applying it"
+    );
+    assert_restore_work_root_empty(&path);
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn explicit_overwrite_without_backup_permanently_deletes_live_only_file() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target_root, live_entry) = restore_safety_fixture(true);
+
+    let result = state
+        .restore_run(&json!({
+            "generation": generation,
+            "targetRoot": target_root,
+            "overwrite": true,
+            "keepBackup": false,
+            "captureOnly": true,
+        }))
+        .unwrap();
+
+    assert!(result["plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|change| { change["path"] == json!("extra") && change["action"] == json!("delete") }));
+    assert!(
+        !live_entry.join("extra").exists(),
+        "explicit overwrite consent authorizes the planned deletion"
+    );
+    assert!(result["preRestoreBackup"].is_null());
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn real_restore_error_after_install_preserves_work_directory_and_undo_tree() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
+    let original = b"the only pre-restore copy";
+    std::fs::write(live_entry.join("data.bin"), original).unwrap();
+    let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    conn.execute_batch(
+            "CREATE TRIGGER fail_post_install_record BEFORE INSERT ON restore_journal
+             WHEN NEW.state = 'validated_offline' BEGIN SELECT RAISE(FAIL, 'journal unavailable'); END;"
+        ).unwrap();
+
+    let error = state
+        .restore_run(&json!({
+            "generation": generation,
+            "targetRoot": target_root,
+            "overwrite": true,
+            "captureOnly": true,
+        }))
+        .unwrap_err();
+
+    assert_eq!(error.0, "restore_journal_failed");
+    assert!(error.1.contains("install configs/tree"), "{}", error.1);
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        vec![0x5a; 96_000],
+        "the failure happens after the prepared tree is installed"
+    );
+    let work_dirs = std::fs::read_dir(&target_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(".engram-restore-")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(work_dirs.len(), 1);
+    assert_eq!(
+        std::fs::read(work_dirs[0].join("undo/configs_tree/data.bin")).unwrap(),
+        original,
+        "an install-phase failure must preserve the parked original for recovery"
+    );
+
+    drop(conn);
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn restore_journal_write_failures_have_their_own_code_and_preserve_originals() {
+    let _kdf_slot = crate::test_support::kdf();
+    for failed_state in [
+        "prepared",
+        "installing",
+        "installed",
+        "validated_offline",
+        "committed",
+    ] {
+        let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
+        std::fs::write(live_entry.join("data.bin"), b"original").unwrap();
+        let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        conn.execute_batch(&format!(
+                "CREATE TRIGGER fail_restore_record BEFORE INSERT ON restore_journal
+                 WHEN NEW.state = '{failed_state}' BEGIN SELECT RAISE(FAIL, 'journal unavailable'); END;"
+            )).unwrap();
+        let error = state
+            .restore_run(&json!({
+                "generation": generation, "targetRoot": target_root,
+                "overwrite": true, "keepBackup": false, "captureOnly": true,
+            }))
+            .unwrap_err();
+        assert_eq!(
+            error.0, "restore_journal_failed",
+            "{failed_state}: {error:?}"
+        );
+        // Failures after the swap leave the installed tree and the only
+        // original in undo for boot recovery if validation was entered.
+        if matches!(failed_state, "validated_offline" | "committed") {
+            let scratch = std::fs::read_dir(&target_root)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .contains(".engram-restore-")
+                })
+                .unwrap();
+            assert_eq!(
+                std::fs::read(scratch.join("undo/configs_tree/data.bin")).unwrap(),
+                b"original"
+            );
+        } else {
+            assert_eq!(
+                std::fs::read(live_entry.join("data.bin")).unwrap(),
+                b"original"
+            );
+        }
+        drop(conn);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[test]
+fn real_restore_preserves_work_directory_and_pre_restore_backup() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
+
+    let result = state
+        .restore_run(&json!({
+            "generation": generation,
+            "targetRoot": target_root,
+            "captureOnly": true,
+        }))
+        .unwrap();
+
+    assert_eq!(result["restored"], json!(["configs/tree"]));
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        vec![0x5a; 96_000]
+    );
+    let backup_dir = std::path::PathBuf::from(
+        result["preRestoreBackup"]
+            .as_str()
+            .expect("default restore retains the pre-restore backup"),
+    );
+    assert_eq!(
+        std::fs::read(backup_dir.join("configs_tree/data.bin")).unwrap(),
+        vec![0x5a; 96_000],
+        "the retained undo tree keeps the pre-restore bytes"
+    );
+    let work_dir = path
+        .join("restore")
+        .join(backup_dir.file_name().expect("backup path has restore id"));
+    assert!(
+        !work_dir.exists(),
+        "a committed run removes its emptied work directory once the undo tree is retired"
+    );
+    assert!(
+        target_root.is_dir(),
+        "scratch cleanup never removes the target parent"
+    );
+    assert!(
+        !std::fs::read_dir(&target_root).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".engram-restore-")),
+        "a same-device backup leaves no target-local scratch behind"
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn restore_journal_plan_bytes_are_linear_in_entry_count() {
+    use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+    use engram_core::restore::{PlannedAction, PlannedChange, RestoreJournal, RestoreState};
+
+    let mut measurements = Vec::new();
+    for count in [256, 4096] {
+        let path = ceremony_test_dir();
+        std::fs::create_dir_all(&path).unwrap();
+        let db_path = path.join("store.db");
+        let store = engram_store::EngramStore::open(&StorageDescriptor {
+            module_id: "engram-journal-bytes-test".into(),
+            storage_namespace: "engram".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: db_path.to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE journal_bytes(bytes INTEGER NOT NULL, plans INTEGER NOT NULL);
+                 INSERT INTO journal_bytes VALUES(0, 0);
+                 CREATE TRIGGER count_journal_insert AFTER INSERT ON restore_journal BEGIN
+                   UPDATE journal_bytes SET bytes = bytes + COALESCE(length(NEW.detail_blob),0),
+                     plans = plans + (NEW.detail_blob IS NOT NULL);
+                 END;
+                 CREATE TRIGGER count_journal_update AFTER UPDATE ON restore_journal BEGIN
+                   UPDATE journal_bytes SET bytes = bytes + COALESCE(length(NEW.detail_blob),0),
+                     plans = plans + (NEW.detail_blob IS NOT NULL);
+                 END;",
+        )
+        .unwrap();
+        let has_run_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='restore_run_details')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if has_run_table {
+            conn.execute_batch(
+                    "CREATE TRIGGER count_plan_insert AFTER INSERT ON restore_run_details BEGIN
+                       UPDATE journal_bytes SET bytes = bytes + length(NEW.detail_blob), plans = plans + 1;
+                     END;
+                     CREATE TRIGGER count_plan_update AFTER UPDATE ON restore_run_details BEGIN
+                       UPDATE journal_bytes SET bytes = bytes + length(NEW.detail_blob), plans = plans + 1;
+                     END;",
+                )
+                .unwrap();
+        }
+        let mut detail = RestoreJournalDetail {
+            paths: None,
+            target_root: path.join("target"),
+            keep_backup: true,
+            consented_plan: Vec::new(),
+            scratch_dirs: Default::default(),
+            targets: Default::default(),
+            preparations: Default::default(),
+        };
+        let ids: Vec<_> = (0..count)
+            .map(|index| format!("resume/t{index:05}"))
+            .collect();
+        for entry_id in &ids {
+            let target = detail
+                .target_root
+                .join(engram_core::restore::restore_entry_key(entry_id).unwrap());
+            detail.scratch_dirs.insert(
+                entry_id.clone(),
+                engram_core::restore::target_scratch_dir(&target, &hex16(&[42; 16])).unwrap(),
+            );
+            detail.targets.insert(entry_id.clone(), target.clone());
+            detail.consented_plan.push(PlannedChange {
+                entry_id: entry_id.clone(),
+                path: "data.txt".into(),
+                bytes: 1000,
+                action: PlannedAction::Add,
+                target_fingerprint: None,
+            });
+        }
+        let plan_bytes = serde_json::to_vec(&detail).unwrap().len() as u64;
+        let mut journal = StoreJournal {
+            store: &store,
+            restore_id: [42; 16],
+            detail,
+        };
+        for state in [
+            RestoreState::Prepared,
+            RestoreState::Installing,
+            RestoreState::Installed,
+            RestoreState::ValidatedOffline,
+            RestoreState::Committed,
+        ] {
+            for entry_id in &ids {
+                journal.record(entry_id, state).unwrap();
+            }
+        }
+        let (bytes, plans): (u64, u64) = conn
+            .query_row("SELECT bytes, plans FROM journal_bytes", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        eprintln!("restore journal: entries={count} plan_bytes={plan_bytes} written_blob_bytes={bytes} plan_writes={plans}");
+        measurements.push((count, plan_bytes, bytes, plans));
+        drop(conn);
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    for (count, plan_bytes, bytes, plans) in measurements {
+        assert_eq!(
+            plans, 1,
+            "entries={count}: persist the run plan exactly once"
+        );
+        assert!(
+            bytes <= plan_bytes + count as u64 * 1024,
+            "entries={count}: {bytes} blob bytes"
+        );
+    }
+}
+
+#[test]
+fn restore_journal_preparation_evidence_survives_reopen_and_progress() {
+    use engram_core::restore::{PreparedEntry, PreparedNode, RestoreJournal, RestoreState};
+    let id = [0x44; 16];
+    let (path, descriptor, _) = startup_restore_fixture(id, "prepared", false, true);
+    let store = engram_store::EngramStore::open(&descriptor).unwrap();
+    let detail = RestoreRunRows::load(&store, id)
+        .unwrap()
+        .recovery_detail()
+        .unwrap();
+    assert!(
+        detail.preparations.is_empty(),
+        "legacy metadata has no preparation field"
+    );
+    store.delete_restore_run(id).unwrap();
+    let expected = PreparedEntry {
+        nodes: std::collections::BTreeMap::from([(
+            "data.bin".into(),
+            PreparedNode {
+                digest: *blake3::hash(b"verified bytes").as_bytes(),
+                bytes: 14,
+                symlink: false,
+            },
+        )]),
+        original_absent: false,
+    };
+    let mut journal = StoreJournal {
+        store: &store,
+        restore_id: id,
+        detail,
+    };
+    journal
+        .record_preparation("configs/tree", RestoreState::Prepared, expected.clone())
+        .unwrap();
+    journal
+        .record_preparation(
+            "other/tree",
+            RestoreState::Prepared,
+            PreparedEntry::default(),
+        )
+        .unwrap();
+    journal
+        .record("configs/tree", RestoreState::Installing)
+        .unwrap();
+    drop(journal);
+    drop(store);
+    let store = engram_store::EngramStore::open(&descriptor).unwrap();
+    let detail = RestoreRunRows::load(&store, id)
+        .unwrap()
+        .recovery_detail()
+        .unwrap();
+    assert_eq!(detail.preparations["configs/tree"], expected);
+    assert_eq!(detail.preparations["other/tree"], PreparedEntry::default());
+    assert_eq!(
+        restore_install_refusal(
+            "configs/tree",
+            engram_core::restore::RestoreError::PreparedExpectationMissing {
+                entry_id: "configs/tree".into()
+            },
+            &[]
+        )
+        .0,
+        "restore_prepared_expectation_missing"
+    );
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn restore_recovery_before_park_leaves_zero_unrecovered_runs() {
+    use engram_core::restore::{
+        PlannedAction, PlannedChange, PreparedEntry, PreparedNode, RestoreJournal, RestoreState,
+    };
+    let _kdf_slot = crate::test_support::kdf();
+    let id = [0x46; 16];
+    let (path, descriptor, live) = startup_restore_fixture(id, "prepared", false, true);
+    std::fs::write(live.join("data.bin"), b"original data").unwrap();
+    let before = std::fs::read(live.join("data.bin")).unwrap();
+    let store = engram_store::EngramStore::open(&descriptor).unwrap();
+    let mut detail = RestoreRunRows::load(&store, id)
+        .unwrap()
+        .recovery_detail()
+        .unwrap();
+    detail.consented_plan = vec![PlannedChange {
+        entry_id: "configs/tree".into(),
+        path: "data.bin".into(),
+        action: PlannedAction::Replace,
+        bytes: 11,
+        target_fingerprint: Some(*blake3::hash(b"file\0original data").as_bytes()),
+    }];
+    store.delete_restore_run(id).unwrap();
+    let mut journal = StoreJournal {
+        store: &store,
+        restore_id: id,
+        detail,
+    };
+    journal
+        .record_preparation(
+            "configs/tree",
+            RestoreState::Installing,
+            PreparedEntry {
+                nodes: std::collections::BTreeMap::from([(
+                    "data.bin".into(),
+                    PreparedNode {
+                        digest: *blake3::hash(b"replacement").as_bytes(),
+                        bytes: 11,
+                        symlink: false,
+                    },
+                )]),
+                original_absent: false,
+            },
+        )
+        .unwrap();
+    drop(journal);
+    drop(store);
+    assert!(!path
+        .join("restore")
+        .join(hex16(&id))
+        .join("undo/configs_tree")
+        .exists());
+
+    let state = startup_restore_state(&path, &descriptor);
+    let recovered = state.recover_pending_restore_runs().unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].rolled_back, vec!["configs/tree"]);
+    assert_eq!(std::fs::read(live.join("data.bin")).unwrap(), before);
+    assert_eq!(
+        state.store.as_ref().unwrap().restore_rows(id).unwrap()[0].state,
+        "rolled_back"
+    );
+    assert_eq!(state.status(&json!({}))["unrecoveredRestoreRuns"], 0);
+    assert!(state.restore_recovery_refusal().is_none());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn restore_recovery_continues_after_bad_run() {
+    let _kdf_slot = crate::test_support::kdf();
+    let bad = [0x01; 16];
+    let good = [0x02; 16];
+    let (path, descriptor, live) = startup_restore_fixture(good, "installed", true, true);
+    let store = engram_store::EngramStore::open(&descriptor).unwrap();
+    store
+        .put_restore_state(&engram_store::RestoreRow {
+            restore_id: bad,
+            entry_id: "configs/tree".into(),
+            state: "installed".into(),
+            detail_blob: Some(b"invalid".to_vec()),
+        })
+        .unwrap();
+    assert_eq!(
+        store.restore_recovery_candidates().unwrap(),
+        vec![bad, good]
+    );
+    drop(store);
+    let state = startup_restore_state(&path, &descriptor);
+    let _ = state.recover_pending_restore_runs();
+    assert_eq!(state.status(&json!({}))["unrecoveredRestoreRuns"], 1);
+    let store = state.store.as_ref().unwrap();
+    assert_eq!(store.restore_rows(good).unwrap()[0].state, "rolled_back");
+    assert_eq!(store.restore_rows(bad).unwrap()[0].state, "installed");
+    assert_eq!(
+        std::fs::read(live.join("data.bin")).unwrap(),
+        b"pre-restore data"
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn restore_recovery_pending_serves_health_and_status_but_no_work() {
+    let _kdf_slot = crate::test_support::kdf();
+    let id = [0x45; 16];
+    let (path, descriptor, _) = startup_restore_fixture(id, "installed", true, false);
+    let state = Arc::new(startup_restore_state(&path, &descriptor));
+    let error = state
+        .recover_pending_restore_runs()
+        .err()
+        .expect("recovery must refuse this run");
+    assert!(
+        !boot_recovery_allows_work(&state, Err(error)).unwrap(),
+        "neither scheduler may start"
+    );
+    assert!(
+        !boot_recovery_allows_work(&state, Ok(())).unwrap(),
+        "ambiguous outcomes must also block schedulers"
+    );
+    let (tx, mut rx) = mpsc::channel(EGRESS_BUFFER);
+    let health = Frame::build(
+        FrameType::Request,
+        control_flags(),
+        0,
+        0,
+        50,
+        serde_json::to_vec(&ModuleControlRequest::HealthCheck {}).unwrap(),
+    )
+    .unwrap();
+    handle_frame(health, &tx, &state).await.unwrap();
+    let reply = rx.recv().await.unwrap();
+    let ModuleControlResponse::HealthCheck {
+        status,
+        detail,
+        metrics,
+    } = serde_json::from_slice(&reply.body).unwrap()
+    else {
+        panic!("health reply")
+    };
+    assert_eq!(status, HealthStatus::Degraded);
+    assert!(detail.unwrap().contains(&hex16(&id)));
+    let metrics = metrics.unwrap();
+    assert_eq!(metrics["unrecoveredRestoreRuns"], 1);
+    assert_eq!(
+        metrics["restoreRecoveryFailures"][0]["restoreId"],
+        hex16(&id)
+    );
+    for method in MANAGEMENT_OPS {
+        let request = Frame::build(
+            FrameType::Request,
+            control_flags(),
+            7,
+            1,
+            51,
+            serde_json::to_vec(&json!({"method":method,"params":{}})).unwrap(),
+        )
+        .unwrap();
+        handle_management_request(request, &tx, &state)
+            .await
+            .unwrap();
+        let reply = rx.recv().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        if *method == BACKUP_STATUS_OP {
+            assert_eq!(reply.header.ty, FrameType::Response);
+            assert_eq!(body["result"]["unrecoveredRestoreRuns"], 1);
+        } else {
+            assert_eq!(reply.header.ty, FrameType::Error, "{method}");
+            assert_eq!(body["code"], "restore_recovery_pending", "{method}");
+            assert!(body["message"].as_str().unwrap().contains(&hex16(&id)));
+        }
+    }
+    for kind in [
+        agent_sync::BindingKind::AgentSync,
+        agent_sync::BindingKind::SessionDoor,
+        agent_sync::BindingKind::DeviceStreams,
+    ] {
+        state.agent_routes.lock().unwrap().insert(
+            8,
+            agent_sync::Binding {
+                kind,
+                epoch: 1,
+                principal: None,
+                scoped: false,
+            },
+        );
+        let request = Frame::build(
+            FrameType::Request,
+            control_flags(),
+            8,
+            1,
+            52,
+            b"{}".to_vec(),
+        )
+        .unwrap();
+        handle_frame(request, &tx, &state).await.unwrap();
+        let reply = rx.recv().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["code"], "restore_recovery_pending");
+    }
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn legacy_and_shared_restore_plans_recover_every_crash_state() {
+    let _kdf_slot = crate::test_support::kdf();
+    for shared in [false, true] {
+        for (index, phase) in [
+            "prepared",
+            "installing",
+            "installed",
+            "validated_offline",
+            "committed",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let restore_id = [0xA0 + index as u8; 16];
+            let (path, descriptor, live) =
+                startup_restore_fixture(restore_id, phase, phase != "prepared", true);
+            if phase == "installing" {
+                std::fs::remove_dir_all(&live).unwrap();
+            }
+            let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
+            // Seed a real consented preimage so recovery must read the
+            // journal's plan rather than treating the run as planless.
+            let blob: Vec<u8> = conn
+                .query_row(
+                    "SELECT detail_blob FROM restore_journal WHERE restore_id=?1",
+                    [restore_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut detail: RestoreJournalDetail = serde_json::from_slice(&blob).unwrap();
+            detail
+                .consented_plan
+                .push(engram_core::restore::PlannedChange {
+                    entry_id: "configs/tree".into(),
+                    path: "data.bin".into(),
+                    action: engram_core::restore::PlannedAction::Replace,
+                    bytes: 13,
+                    target_fingerprint: Some(*blake3::hash(b"file\0pre-restore data").as_bytes()),
+                });
+            let blob = serde_json::to_vec(&detail).unwrap();
+            if shared {
+                conn.execute(
+                        "INSERT INTO restore_run_details(restore_id,detail_blob,plan_recorded) VALUES(?1,?2,1)",
+                        rusqlite::params![restore_id,blob],
+                    ).unwrap();
+                conn.execute(
+                    "UPDATE restore_journal SET detail_blob=NULL WHERE restore_id=?1",
+                    [restore_id],
+                )
+                .unwrap();
+            } else {
+                conn.execute(
+                    "UPDATE restore_journal SET detail_blob=?2 WHERE restore_id=?1",
+                    rusqlite::params![restore_id, blob],
+                )
+                .unwrap();
+            }
+            drop(conn);
+            let state = startup_restore_state(&path, &descriptor);
+            state.recover_pending_restore_runs().unwrap();
+            let expected: &[u8] = if matches!(phase, "prepared" | "committed") {
+                b"restored data"
+            } else {
+                b"pre-restore data"
+            };
+            assert_eq!(
+                std::fs::read(live.join("data.bin")).unwrap(),
+                expected,
+                "shared={shared} phase={phase}"
+            );
+            let rows = state
+                .store
+                .as_ref()
+                .unwrap()
+                .restore_rows(restore_id)
+                .unwrap();
+            assert_eq!(
+                rows[0].state,
+                match phase {
+                    "prepared" => "prepared",
+                    "committed" => "committed",
+                    _ => "rolled_back",
+                }
+            );
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+}
+
+#[test]
+fn target_sibling_journal_recovers_every_crash_state_and_expires_backups() {
+    let _kdf_slot = crate::test_support::kdf();
+    for (index, phase) in [
+        "prepared",
+        "installing",
+        "installed",
+        "validated_offline",
+        "committed",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let restore_id = [0xD0 + index as u8; 16];
+        let parked = phase != "prepared";
+        let (path, descriptor, live) = startup_restore_fixture(restore_id, phase, parked, true);
+        let scratch = engram_core::restore::target_scratch_dir(&live, &hex16(&restore_id)).unwrap();
+        let legacy = path.join("restore").join(hex16(&restore_id));
+        if parked {
+            std::fs::rename(&legacy, &scratch).unwrap();
+            if phase == "installing" {
+                std::fs::remove_dir_all(&live).unwrap();
+            }
+        } else {
+            std::fs::create_dir_all(scratch.join("tmp/configs_tree")).unwrap();
+            std::fs::write(scratch.join("tmp/configs_tree/plaintext"), b"prepared").unwrap();
+        }
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        let row = store.restore_rows(restore_id).unwrap().remove(0);
+        let mut detail: RestoreJournalDetail =
+            serde_json::from_slice(row.detail_blob.as_ref().unwrap()).unwrap();
+        detail
+            .scratch_dirs
+            .insert(row.entry_id.clone(), scratch.clone());
+        let mut journal = StoreJournal {
+            store: &store,
+            restore_id,
+            detail,
+        };
+        engram_core::restore::RestoreJournal::record(
+            &mut journal,
+            &row.entry_id,
+            match phase {
+                "prepared" => engram_core::restore::RestoreState::Prepared,
+                "installing" => engram_core::restore::RestoreState::Installing,
+                "installed" => engram_core::restore::RestoreState::Installed,
+                "validated_offline" => engram_core::restore::RestoreState::ValidatedOffline,
+                _ => engram_core::restore::RestoreState::Committed,
+            },
+        )
+        .unwrap();
+        drop(store);
+        let state = startup_restore_state(&path, &descriptor);
+        state.recover_pending_restore_runs().unwrap();
+        state.reclaim_prepared_restore_entry_temp_dirs();
+        state.resolve_abandoned_prepared_restore_runs();
+        let rows = state
+            .store
+            .as_ref()
+            .unwrap()
+            .restore_rows(restore_id)
+            .unwrap();
+        assert_eq!(
+            rows[0].state,
+            if phase == "committed" {
+                "committed"
+            } else {
+                "rolled_back"
+            },
+            "{phase}"
+        );
+        if phase == "committed" {
+            let backup = path.join("restore-backups").join(hex16(&restore_id));
+            let copy = backup.join("configs_tree/data.bin");
+            assert_eq!(std::fs::read(&copy).unwrap(), b"pre-restore data");
+            assert_eq!(
+                std::fs::read(live.join("data.bin")).unwrap(),
+                b"restored data"
+            );
+            assert_eq!(
+                state.pre_restore_copies_status()[0]["path"],
+                backup.to_string_lossy().as_ref()
+            );
+            state.sweep_restore_retention(unix_now_secs());
+            assert!(copy.exists());
+            state.sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1);
+            assert!(!scratch.exists());
+            assert!(state
+                .store
+                .as_ref()
+                .unwrap()
+                .restore_rows(restore_id)
+                .unwrap()
+                .is_empty());
+        } else if parked {
+            assert_eq!(
+                std::fs::read(live.join("data.bin")).unwrap(),
+                b"pre-restore data",
+                "{phase}"
+            );
+        } else {
+            assert!(!scratch.join("tmp/configs_tree").exists());
+            assert_eq!(
+                std::fs::read(live.join("data.bin")).unwrap(),
+                b"restored data"
+            );
+        }
+    }
+}
+
+#[test]
+fn target_sibling_retained_copy_expires_only_after_seven_days() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xD9; 16];
+    let (path, descriptor, live) = startup_restore_fixture(restore_id, "committed", false, true);
+    let scratch = engram_core::restore::target_scratch_dir(&live, &hex16(&restore_id)).unwrap();
+    let copy = scratch.join("restore-backups/configs_tree/data.bin");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::write(&copy, b"external pre-restore copy").unwrap();
+    let state = startup_restore_state(&path, &descriptor);
+    let store = state.store.as_ref().unwrap();
+    let mut row = store.restore_rows(restore_id).unwrap().remove(0);
+    let mut detail: RestoreJournalDetail =
+        serde_json::from_slice(row.detail_blob.as_ref().unwrap()).unwrap();
+    detail
+        .scratch_dirs
+        .insert(row.entry_id.clone(), scratch.clone());
+    row.detail_blob = Some(serde_json::to_vec(&detail).unwrap());
+    store.put_restore_state(&row).unwrap();
+    assert_eq!(
+        state.pre_restore_copies_status()[0]["path"],
+        scratch.join("restore-backups").to_string_lossy().as_ref()
+    );
+    state.sweep_restore_retention(unix_now_secs());
+    assert!(copy.exists());
+    assert!(!store.restore_rows(restore_id).unwrap().is_empty());
+    let sweep =
+        state.sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1);
+    assert_eq!(
+        sweep.removed_pre_restore_copies,
+        vec![scratch.join("restore-backups")]
+    );
+    assert!(!scratch.exists());
+    assert!(store.restore_rows(restore_id).unwrap().is_empty());
+}
+
+#[test]
+fn unjournaled_restore_work_with_parked_data_is_not_reclaimed() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xBE; 16];
+    let (path, descriptor, _) = startup_restore_fixture(restore_id, "installing", true, true);
+    let state = startup_restore_state(&path, &descriptor);
+    state
+        .store
+        .as_ref()
+        .unwrap()
+        .delete_restore_run(restore_id)
+        .unwrap();
+    let undo = path
+        .join("restore")
+        .join(hex16(&restore_id))
+        .join("undo/configs_tree/data.bin");
+    assert!(state.reclaim_preinstall_restore_work_dirs().is_empty());
+    assert_eq!(std::fs::read(&undo).unwrap(), b"pre-restore data");
+}
+
+#[test]
+fn store_journal_read_failure_is_not_an_empty_success() {
+    let _kdf_slot = crate::test_support::kdf();
+    use engram_core::restore::RestoreJournal;
+    let restore_id = [0xBF; 16];
+    let (path, descriptor, _) = startup_restore_fixture(restore_id, "prepared", false, true);
+    let store = engram_store::EngramStore::open(&descriptor).unwrap();
+    let detail = serde_json::from_slice(
+        &store.restore_rows(restore_id).unwrap()[0]
+            .detail_blob
+            .clone()
+            .unwrap(),
+    )
+    .unwrap();
+    let journal = StoreJournal {
+        store: &store,
+        restore_id,
+        detail,
+    };
+    rusqlite::Connection::open(path.join("store.db"))
+        .unwrap()
+        .execute_batch("DROP TABLE restore_journal")
+        .unwrap();
+    assert!(journal.try_states().is_err());
+}
+
+#[test]
+fn mixed_committed_and_prepared_run_resolves_after_temp_reclaim() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xC1; 16];
+    let (path, descriptor, _) = startup_restore_fixture(restore_id, "committed", false, true);
+    add_startup_restore_row(&descriptor, restore_id, "other/tree", "prepared");
+    let temp = path
+        .join("restore")
+        .join(hex16(&restore_id))
+        .join("tmp/other_tree/file");
+    std::fs::create_dir_all(temp.parent().unwrap()).unwrap();
+    std::fs::write(&temp, b"prepared").unwrap();
+    let state = startup_restore_state(&path, &descriptor);
+    assert_eq!(state.reclaim_prepared_restore_entry_temp_dirs().len(), 1);
+    assert_eq!(
+        state.resolve_abandoned_prepared_restore_runs(),
+        vec![restore_id]
+    );
+    let rows = state
+        .store
+        .as_ref()
+        .unwrap()
+        .restore_rows(restore_id)
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.entry_id == "configs/tree")
+            .unwrap()
+            .state,
+        "committed"
+    );
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.entry_id == "other/tree")
+            .unwrap()
+            .state,
+        "rolled_back"
+    );
+    assert_eq!(
+        state
+            .sweep_restore_retention(unix_now_secs())
+            .removed_work_dirs
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn legacy_unconsented_restore_copy_is_never_swept() {
+    let _kdf_slot = crate::test_support::kdf();
+    assert_legacy_safety_copy_never_expires(false);
+}
+
+#[test]
+fn legacy_restore_copy_with_unreadable_consent_is_never_swept() {
+    let _kdf_slot = crate::test_support::kdf();
+    assert_legacy_safety_copy_never_expires(true);
+}
+
+#[test]
+fn recorded_keep_backup_copy_expires_after_retention() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xC4; 16];
+    let (path, descriptor, _) = startup_restore_fixture(restore_id, "committed", false, true);
+    let state = startup_restore_state(&path, &descriptor);
+    let backup = path.join("restore-backups").join(hex16(&restore_id));
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::write(backup.join("original"), b"consented copy").unwrap();
+    assert!(state.pre_restore_copies_status()[0]["expiresUnix"].is_number());
+    assert_eq!(
+        state
+            .sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1)
+            .removed_pre_restore_copies,
+        vec![backup.clone()]
+    );
+    assert!(!backup.exists());
+}
+
+#[test]
+fn unconsented_restore_copies_are_visible_with_size_creation_and_no_expiry() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xC5; 16];
+    let (path, descriptor, _) = startup_restore_fixture(restore_id, "committed", false, true);
+    let state = startup_restore_state(&path, &descriptor);
+    let backup = path.join("restore-unconsented").join(hex16(&restore_id));
+    std::fs::create_dir_all(backup.join("entry")).unwrap();
+    std::fs::write(backup.join("entry/private"), b"secret").unwrap();
+    let status = state.unconsented_restore_copies_status();
+    assert_eq!(status[0]["restoreId"], hex16(&restore_id));
+    assert_eq!(status[0]["path"], backup.to_string_lossy().as_ref());
+    assert_eq!(status[0]["sizeBytes"], 6);
+    assert!(status[0]["createdUnix"].is_number() || status[0]["createdError"].is_string());
+    assert!(status[0]["expiresUnix"].is_null());
+    state.sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1);
+    assert_eq!(
+        std::fs::read(backup.join("entry/private")).unwrap(),
+        b"secret"
+    );
+}
+
+#[tokio::test]
+async fn startup_recovers_workspace_targets_without_current_workspace_config() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xC9; 16];
+    let (path, descriptor, legacy_live) =
+        startup_restore_fixture(restore_id, "installed", true, true);
+    let live = path.join("Projects/repo/.cortexkit/internal-docs");
+    std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+    std::fs::rename(&legacy_live, &live).unwrap();
+    let id = "workspace/Projects/repo/internal-docs";
+    let key = "workspace_Projects_repo_internal-docs";
+    let scratch = engram_core::restore::target_scratch_dir(&live, &hex16(&restore_id)).unwrap();
+    std::fs::create_dir_all(scratch.join("undo")).unwrap();
+    std::fs::rename(
+        path.join("restore")
+            .join(hex16(&restore_id))
+            .join("undo/configs_tree"),
+        scratch.join("undo").join(key),
+    )
+    .unwrap();
+    let store = engram_store::EngramStore::open(&descriptor).unwrap();
+    store.delete_restore_run(restore_id).unwrap();
+    let detail = RestoreJournalDetail {
+        paths: None,
+        target_root: path.join("wrong-legacy-destination"),
+        keep_backup: true,
+        consented_plan: Vec::new(),
+        scratch_dirs: std::collections::BTreeMap::from([(id.into(), scratch.clone())]),
+        targets: std::collections::BTreeMap::from([(id.into(), live.clone())]),
+        preparations: Default::default(),
+    };
+    store
+        .put_restore_state(&engram_store::RestoreRow {
+            restore_id,
+            entry_id: id.into(),
+            state: "installed".into(),
+            detail_blob: Some(serde_json::to_vec(&detail).unwrap()),
+        })
+        .unwrap();
+    drop(store);
+    drive_production_startup(&descriptor).await;
+    assert_eq!(
+        std::fs::read(live.join("data.bin")).unwrap(),
+        b"pre-restore data",
+        "boot recovery must roll back the journaled workspace target"
+    );
+    let store = engram_store::EngramStore::open(&descriptor).unwrap();
+    assert_eq!(
+        store.restore_rows(restore_id).unwrap()[0].state,
+        "rolled_back"
+    );
+    assert!(!path.join("wrong-legacy-destination").exists());
+    drop(store);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn production_startup_tightens_existing_data_containers() {
+    let _kdf_slot = crate::test_support::kdf();
+    use std::os::unix::fs::PermissionsExt;
+    let (path, descriptor, _) = startup_restore_fixture([0x83; 16], "committed", false, true);
+    let directories = [
+        path.join("staging/generation"),
+        path.join("restore-backups/run"),
+    ];
+    for dir in &directories {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            dir.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let original = directories[1].join("original");
+    std::fs::write(&original, b"original").unwrap();
+    std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o644)).unwrap();
+    drive_production_startup(&descriptor).await;
+    for dir in &directories {
+        assert_eq!(
+            std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(dir.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    assert_eq!(
+        std::fs::metadata(original).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert!(private_data::tighten_directories(&path).unwrap().is_empty());
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn startup_removes_prepared_but_preserves_unjournaled_restore_work_trees() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xA0; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "prepared", false, true);
+    let prepared_work = path.join("restore").join(hex16(&restore_id));
+    let prepared_file = prepared_work.join("tmp/configs_tree/data.bin");
+    std::fs::create_dir_all(prepared_file.parent().unwrap()).unwrap();
+    std::fs::write(&prepared_file, b"decrypted prepared data").unwrap();
+    let unjournaled_work = path.join("restore").join(hex16(&[0xA4; 16]));
+    std::fs::create_dir_all(unjournaled_work.join("tmp/configs_tree")).unwrap();
+    std::fs::write(
+        unjournaled_work.join("tmp/configs_tree/partial"),
+        b"decrypted partial data",
+    )
+    .unwrap();
+    let live_before = std::fs::read(live_entry.join("data.bin")).unwrap();
+
+    drive_production_startup(&descriptor).await;
+
+    assert!(
+        !prepared_work.exists() && unjournaled_work.exists(),
+        "only positive journal evidence authorizes removing a whole work tree"
+    );
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        live_before,
+        "reclaiming pre-install scratch must not modify the live target"
+    );
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn startup_reclaims_prepared_sibling_and_retains_ambiguous_installing_trees() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xA5; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "installing", true, true);
+    let prepared_entry = "secrets/second";
+    add_startup_restore_row(&descriptor, restore_id, prepared_entry, "prepared");
+    let work_dir = path.join("restore").join(hex16(&restore_id));
+    let prepared_temp_root = work_dir.join("tmp/secrets_second");
+    let prepared_temp = prepared_temp_root.join("data.bin");
+    std::fs::create_dir_all(&prepared_temp_root).unwrap();
+    std::fs::write(&prepared_temp, b"decrypted second entry").unwrap();
+    let installing_undo = work_dir.join("undo/configs_tree");
+    assert_eq!(
+        std::fs::read(installing_undo.join("data.bin")).unwrap(),
+        b"pre-restore data"
+    );
+
+    production_startup_result(&descriptor).await.unwrap();
+    assert!(
+        !prepared_temp_root.exists(),
+        "startup may reclaim an independent Prepared sibling while retaining ambiguous trees"
+    );
+    assert!(
+        !live_entry.parent().unwrap().join("secrets_second").exists(),
+        "reclaim must not install the Prepared sibling"
+    );
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        b"restored data",
+        "Installing does not prove whether this live tree came from the swap or an owner"
+    );
+    assert_eq!(
+        std::fs::read(installing_undo.join("data.bin")).unwrap(),
+        b"pre-restore data",
+        "ambiguous recovery must retain the parked original beside the live tree"
+    );
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn startup_reclaims_prepared_sibling_when_committed_entry_skips_recovery() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xA6; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "committed", false, true);
+    let prepared_entry = "secrets/second";
+    add_startup_restore_row(&descriptor, restore_id, prepared_entry, "prepared");
+    let work_dir = path.join("restore").join(hex16(&restore_id));
+    let prepared_temp_root = work_dir.join("tmp/secrets_second");
+    let prepared_temp = prepared_temp_root.join("data.bin");
+    std::fs::create_dir_all(&prepared_temp_root).unwrap();
+    std::fs::write(&prepared_temp, b"decrypted second entry").unwrap();
+    let retained_backup = path
+        .join("restore-backups")
+        .join(hex16(&restore_id))
+        .join("configs_tree/data.bin");
+    std::fs::create_dir_all(retained_backup.parent().unwrap()).unwrap();
+    std::fs::write(&retained_backup, b"retired pre-restore data").unwrap();
+
+    drive_production_startup(&descriptor).await;
+
+    assert!(
+        !prepared_temp_root.exists(),
+        "startup must reclaim the Prepared temp tree even when recovery skips the run"
+    );
+    assert!(
+            !work_dir.exists(),
+            "after resolving the abandoned Prepared sibling, the empty finished work directory can be removed"
+        );
+    assert_eq!(
+        std::fs::read(&retained_backup).unwrap(),
+        b"retired pre-restore data",
+        "the committed sibling's retained backup must remain untouched"
+    );
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        b"restored data",
+        "the committed sibling must remain live"
+    );
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn prepared_entry_reclaim_preserves_mid_install_work_and_undo() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xA7; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "installing", true, true);
+    let work_dir = path.join("restore").join(hex16(&restore_id));
+    std::fs::remove_dir_all(&live_entry).unwrap();
+    let installing_temp = work_dir.join("tmp/configs_tree/data.bin");
+    std::fs::create_dir_all(installing_temp.parent().unwrap()).unwrap();
+    std::fs::write(&installing_temp, b"prepared replacement").unwrap();
+    let installing_undo = work_dir.join("undo/configs_tree/data.bin");
+    let state = startup_restore_state(&path, &descriptor);
+
+    assert!(state.reclaim_preinstall_restore_work_dirs().is_empty());
+    assert!(state.reclaim_prepared_restore_entry_temp_dirs().is_empty());
+    assert!(work_dir.is_dir(), "mid-install work must remain reachable");
+    assert_eq!(
+        std::fs::read(&installing_temp).unwrap(),
+        b"prepared replacement",
+        "Installing is not safe to reclaim even while its temp tree exists"
+    );
+    assert_eq!(
+        std::fs::read(&installing_undo).unwrap(),
+        b"pre-restore data",
+        "the parked original may be the user's only pre-restore copy"
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn startup_skips_committed_legacy_invalid_run_with_no_undo_root() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xAA; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "rolled_back", false, false);
+    add_startup_restore_row(&descriptor, restore_id, "legacy\\entry", "committed");
+    let work_dir = path.join("restore").join(hex16(&restore_id));
+    let witness = work_dir.join("recovery-witness");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::write(&witness, b"must remain untouched").unwrap();
+    let live_before = std::fs::read(live_entry.join("data.bin")).unwrap();
+
+    production_startup_result(&descriptor).await.unwrap();
+
+    assert!(
+        !work_dir.join("undo").exists(),
+        "the fixture must keep the undo root absent"
+    );
+    assert_eq!(std::fs::read(&witness).unwrap(), b"must remain untouched");
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        live_before,
+        "a committed run with no undo must not touch the live tree"
+    );
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn restore_startup_quarantines_active_run_with_legacy_invalid_entry_id() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xAB; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "rolled_back", false, true);
+    add_startup_restore_row(&descriptor, restore_id, "legacy\\entry", "installing");
+    let work_dir = path.join("restore").join(hex16(&restore_id));
+    let witness = work_dir.join("recovery-witness");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::write(&witness, b"must remain quarantined").unwrap();
+
+    let state = startup_restore_state(&path, &descriptor);
+    let error = state
+        .recover_pending_restore_runs()
+        .err()
+        .expect("recovery must refuse this run");
+
+    assert!(error.to_string().contains("unsafe or aliasing entry IDs"));
+    assert!(!boot_recovery_allows_work(&state, Err(error)).unwrap());
+    drop(state);
+    production_startup_result(&descriptor).await.unwrap();
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        b"restored data",
+        "an invalid active row must halt before rollback"
+    );
+    assert_eq!(std::fs::read(&witness).unwrap(), b"must remain quarantined");
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn restore_startup_quarantines_committed_invalid_run_with_nonempty_undo_root() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xAC; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "rolled_back", false, true);
+    add_startup_restore_row(&descriptor, restore_id, "legacy\\entry", "committed");
+    let undo_witness = path
+        .join("restore")
+        .join(hex16(&restore_id))
+        .join("undo/legacy-witness/data.bin");
+    std::fs::create_dir_all(undo_witness.parent().unwrap()).unwrap();
+    std::fs::write(&undo_witness, b"parked data").unwrap();
+
+    let state = startup_restore_state(&path, &descriptor);
+    let error = state
+        .recover_pending_restore_runs()
+        .err()
+        .expect("recovery must refuse this run");
+
+    assert!(error.to_string().contains("unsafe or aliasing entry IDs"));
+    assert!(!boot_recovery_allows_work(&state, Err(error)).unwrap());
+    drop(state);
+    production_startup_result(&descriptor).await.unwrap();
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        b"restored data",
+        "an invalid committed row with undo must halt before cleanup"
+    );
+    assert_eq!(std::fs::read(&undo_witness).unwrap(), b"parked data");
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn restore_startup_quarantines_committed_run_when_undo_root_cannot_be_enumerated() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xAD; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "committed", false, true);
+    let undo_root = path.join("restore").join(hex16(&restore_id)).join("undo");
+    std::fs::create_dir_all(undo_root.parent().unwrap()).unwrap();
+    std::fs::write(&undo_root, b"not a directory").unwrap();
+
+    let state = startup_restore_state(&path, &descriptor);
+    let error = state
+        .recover_pending_restore_runs()
+        .err()
+        .expect("recovery must refuse this run");
+
+    assert!(error
+        .to_string()
+        .contains("inspect restore run adadadadadadadadadadadadadadadad undo root"));
+    assert!(!boot_recovery_allows_work(&state, Err(error)).unwrap());
+    drop(state);
+    production_startup_result(&descriptor).await.unwrap();
+    assert_eq!(std::fs::read(&undo_root).unwrap(), b"not a directory");
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        b"restored data",
+        "an uninspectable undo root must fail closed before cleanup"
+    );
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn startup_refuses_hostile_journal_rows_before_reclaim_or_recovery() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xA8; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "installing", true, true);
+    add_startup_restore_row(&descriptor, restore_id, "..", "prepared");
+    let work_dir = path.join("restore").join(hex16(&restore_id));
+    let undo = work_dir.join("undo/configs_tree/data.bin");
+    let scratch = work_dir.join("tmp/hostile-row-witness");
+    std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+    std::fs::write(&scratch, b"must remain quarantined").unwrap();
+    let state = startup_restore_state(&path, &descriptor);
+
+    assert!(state.reclaim_prepared_restore_entry_temp_dirs().is_empty());
+    let error = match state.recover_pending_restore_runs() {
+        Err(error) => error,
+        Ok(_) => panic!("unsafe journal rows must refuse recovery"),
+    };
+
+    assert!(error.to_string().contains("unsafe or aliasing entry IDs"));
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        b"restored data",
+        "invalid legacy rows must block rather than start rollback"
+    );
+    assert_eq!(std::fs::read(&undo).unwrap(), b"pre-restore data");
+    assert_eq!(std::fs::read(&scratch).unwrap(), b"must remain quarantined");
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn startup_refuses_aliasing_journal_rows_before_reclaim_or_recovery() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xA9; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "installing", true, true);
+    add_startup_restore_row(&descriptor, restore_id, "configs_tree", "prepared");
+    let work_dir = path.join("restore").join(hex16(&restore_id));
+    let undo = work_dir.join("undo/configs_tree/data.bin");
+    let shared_temp = work_dir.join("tmp/configs_tree/data.bin");
+    std::fs::create_dir_all(shared_temp.parent().unwrap()).unwrap();
+    std::fs::write(&shared_temp, b"ambiguous prepared data").unwrap();
+    let state = startup_restore_state(&path, &descriptor);
+
+    assert!(state.reclaim_prepared_restore_entry_temp_dirs().is_empty());
+    let error = match state.recover_pending_restore_runs() {
+        Err(error) => error,
+        Ok(_) => panic!("unsafe journal rows must refuse recovery"),
+    };
+
+    assert!(error.to_string().contains("EntryKeyCollision"));
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        b"restored data",
+        "an aliasing legacy run must not partially recover"
+    );
+    assert_eq!(std::fs::read(&undo).unwrap(), b"pre-restore data");
+    assert_eq!(
+        std::fs::read(&shared_temp).unwrap(),
+        b"ambiguous prepared data"
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn startup_refuses_case_folded_journal_rows_before_reclaim_or_recovery() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xAA; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "installing", true, true);
+    add_startup_restore_row(&descriptor, restore_id, "Case/Entry", "prepared");
+    add_startup_restore_row(&descriptor, restore_id, "case/entry", "prepared");
+    let work_dir = path.join("restore").join(hex16(&restore_id));
+    let undo = work_dir.join("undo/configs_tree/data.bin");
+    let prepared_witness = work_dir.join("tmp/Case_Entry/data.bin");
+    std::fs::create_dir_all(prepared_witness.parent().unwrap()).unwrap();
+    std::fs::write(&prepared_witness, b"must remain quarantined").unwrap();
+    let state = startup_restore_state(&path, &descriptor);
+
+    assert!(state.reclaim_prepared_restore_entry_temp_dirs().is_empty());
+    let error = match state.recover_pending_restore_runs() {
+        Err(error) => error,
+        Ok(_) => panic!("case-folded journal rows must refuse recovery"),
+    };
+
+    let message = error.to_string();
+    assert!(message.contains("EntryKeyCollision"), "{message}");
+    assert!(
+        message.contains("Case/Entry") && message.contains("case/entry"),
+        "the folded-key refusal must name both journal rows: {message}"
+    );
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        b"restored data",
+        "validation must run before rollback mutates the live tree"
+    );
+    assert_eq!(std::fs::read(&undo).unwrap(), b"pre-restore data");
+    assert_eq!(
+        std::fs::read(&prepared_witness).unwrap(),
+        b"must remain quarantined",
+        "validation must run before Prepared temp reclamation"
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn startup_rolls_back_installed_restore_to_pre_restore_bytes() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xA1; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "installed", true, true);
+
+    drive_production_startup(&descriptor).await;
+
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        b"pre-restore data",
+        "startup must put the parked pre-restore bytes back in the live tree"
+    );
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn startup_keeps_committed_restore_bytes_live() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xA2; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "committed", true, true);
+
+    drive_production_startup(&descriptor).await;
+
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        b"restored data",
+        "startup must never roll back a restore whose commit record is durable"
+    );
+    assert_eq!(
+        std::fs::read(
+            path.join("restore-backups")
+                .join(hex16(&restore_id))
+                .join("configs_tree")
+                .join("data.bin")
+        )
+        .unwrap(),
+        b"pre-restore data",
+        "startup must finish retiring the committed run's undo tree"
+    );
+    assert!(
+        !path.join("restore").join(hex16(&restore_id)).exists(),
+        "once the undo tree is retired, the committed run's work directory is removed"
+    );
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn pre_restore_copy_survives_until_expiry_and_is_removed_after_it() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xB0; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "committed", false, true);
+    let copy = plant_pre_restore_copy(&path, restore_id);
+    let state = startup_restore_state(&path, &descriptor);
+    let committed = restore_run_last_updated(&state, restore_id);
+    let expiry = committed + PRE_RESTORE_COPY_RETENTION_SECS;
+
+    let status = state.pre_restore_copies_status();
+    assert_eq!(status[0]["restoreId"], json!(hex16(&restore_id)));
+    assert_eq!(status[0]["runState"], json!("committed"));
+    assert_eq!(status[0]["committedUnix"], json!(committed));
+    assert_eq!(status[0]["expiresUnix"], json!(expiry));
+
+    let sweep = state.sweep_restore_retention(expiry - 1);
+    assert!(sweep.removed_pre_restore_copies.is_empty() && sweep.pruned_runs.is_empty());
+    assert!(
+        copy.join("configs_tree/data.bin").exists(),
+        "kept until expiry"
+    );
+
+    let sweep = state.sweep_restore_retention(expiry);
+    assert_eq!(sweep.removed_pre_restore_copies, vec![copy.clone()]);
+    assert!(!copy.exists(), "removed once expired");
+    assert!(path.join("restore-backups").is_dir());
+    assert_eq!(sweep.pruned_runs, vec![restore_id]);
+    assert_eq!(state.pre_restore_copies_status(), json!([]));
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        b"restored data",
+        "retention never touches the live target"
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn pre_restore_copy_of_uncommitted_run_is_never_removed() {
+    let _kdf_slot = crate::test_support::kdf();
+    let far_future = unix_now_secs() + 100 * PRE_RESTORE_COPY_RETENTION_SECS;
+    for (byte, states) in [
+        (0xB1, &["rolled_back"][..]),
+        (0xB2, &["committed", "rolled_back"][..]),
+        (0xB3, &["committed", "installing"][..]),
+        (0xB4, &["prepared"][..]),
+    ] {
+        let restore_id = [byte; 16];
+        let (path, descriptor, _live_entry) =
+            startup_restore_fixture(restore_id, states[0], false, true);
+        if let Some(second) = states.get(1) {
+            add_startup_restore_row(&descriptor, restore_id, "secrets/second", second);
+        }
+        let copy = plant_pre_restore_copy(&path, restore_id);
+        let state = startup_restore_state(&path, &descriptor);
+
+        let status = state.pre_restore_copies_status();
+        assert_eq!(status[0]["expiresUnix"], json!(null), "{states:?}");
+        assert_ne!(status[0]["runState"], json!("committed"), "{states:?}");
+
+        let sweep = state.sweep_restore_retention(far_future);
+        assert!(sweep.removed_pre_restore_copies.is_empty(), "{states:?}");
+        assert!(copy.join("configs_tree/data.bin").exists(), "{states:?}");
+        assert!(
+            sweep.pruned_runs.is_empty(),
+            "rows tying a remaining copy to its run are kept: {states:?}"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+#[test]
+fn journal_pruning_keeps_recent_and_unresolved_runs() {
+    let _kdf_slot = crate::test_support::kdf();
+    let old_committed = [0xC0; 16];
+    let (path, descriptor, _live_entry) =
+        startup_restore_fixture(old_committed, "committed", false, true);
+    let store = engram_store::EngramStore::open(&descriptor).unwrap();
+    for (restore_id, state) in [
+        ([0xC1; 16], "prepared"),
+        ([0xC2; 16], "installing"),
+        ([0xC3; 16], "validated_offline"),
+        ([0xC4; 16], "rolled_back"),
+    ] {
+        store
+            .put_restore_state(&engram_store::RestoreRow {
+                restore_id,
+                entry_id: "configs/tree".into(),
+                state: state.into(),
+                detail_blob: None,
+            })
+            .unwrap();
+    }
+    drop(store);
+    let state = startup_restore_state(&path, &descriptor);
+    let written = restore_run_last_updated(&state, old_committed);
+
+    let recent = state.sweep_restore_retention(written);
+    assert!(
+        recent.pruned_runs.is_empty(),
+        "recent finished runs are kept"
+    );
+
+    // Margin for the other rows being written a second or two later.
+    let later = written + PRE_RESTORE_COPY_RETENTION_SECS + 60;
+    let old = state.sweep_restore_retention(later);
+    assert_eq!(old.pruned_runs, vec![old_committed, [0xC4; 16]]);
+    let remaining: Vec<_> = state
+        .store
+        .as_ref()
+        .unwrap()
+        .restore_run_summaries()
+        .unwrap()
+        .into_iter()
+        .map(|summary| summary.restore_id)
+        .collect();
+    assert_eq!(
+        remaining,
+        vec![[0xC1; 16], [0xC2; 16], [0xC3; 16]],
+        "unresolved runs are never pruned"
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn finished_run_with_unexpected_work_content_is_left_with_its_rows() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xC5; 16];
+    let (path, descriptor, _live_entry) =
+        startup_restore_fixture(restore_id, "committed", true, true);
+    let state = startup_restore_state(&path, &descriptor);
+    let written = restore_run_last_updated(&state, restore_id);
+    let sweep = state.sweep_restore_retention(written + PRE_RESTORE_COPY_RETENTION_SECS);
+    assert!(sweep.removed_work_dirs.is_empty());
+    assert_eq!(sweep.refused.len(), 1, "{:?}", sweep.refused);
+    assert!(sweep.pruned_runs.is_empty());
+    assert_eq!(
+        std::fs::read(
+            path.join("restore")
+                .join(hex16(&restore_id))
+                .join("undo/configs_tree/data.bin")
+        )
+        .unwrap(),
+        b"pre-restore data"
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn startup_resolves_prepared_run_with_nothing_on_disk() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xC6; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "prepared", false, true);
+    add_startup_restore_row(&descriptor, restore_id, "secrets/second", "prepared");
+    assert!(!path.join("restore").join(hex16(&restore_id)).exists());
+
+    drive_production_startup(&descriptor).await;
+
+    // The started module still holds the store lease, so read the journal
+    // through a plain connection.
+    let connection = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    let states: Vec<String> = connection
+        .prepare("SELECT state FROM restore_journal WHERE restore_id = ?1 ORDER BY entry_id")
+        .unwrap()
+        .query_map([restore_id.to_vec()], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        states,
+        vec!["rolled_back", "rolled_back"],
+        "a Prepared run with nothing on disk is resolved at startup"
+    );
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        b"restored data"
+    );
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn prepared_run_with_work_directory_is_not_resolved() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xC7; 16];
+    let (path, descriptor, _live_entry) =
+        startup_restore_fixture(restore_id, "prepared", false, true);
+    let temp = path
+        .join("restore")
+        .join(hex16(&restore_id))
+        .join("tmp/configs_tree");
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(temp.join("prepared"), b"still materialized").unwrap();
+    let state = startup_restore_state(&path, &descriptor);
+    assert!(state.resolve_abandoned_prepared_restore_runs().is_empty());
+    assert_eq!(
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .restore_rows(restore_id)
+            .unwrap()[0]
+            .state,
+        "prepared"
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn startup_without_pending_restore_runs_leaves_completed_data_untouched() {
+    let _kdf_slot = crate::test_support::kdf();
+    let restore_id = [0xA3; 16];
+    let (path, descriptor, live_entry) =
+        startup_restore_fixture(restore_id, "committed", false, false);
+    let before = std::fs::read(live_entry.join("data.bin")).unwrap();
+
+    drive_production_startup(&descriptor).await;
+
+    assert_eq!(std::fs::read(live_entry.join("data.bin")).unwrap(), before);
+    let _ = std::fs::remove_dir_all(path);
+}

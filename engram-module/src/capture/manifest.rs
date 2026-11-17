@@ -1,0 +1,835 @@
+use crate::*;
+
+/// `decode_generation_manifest_at` with no cloud: a signer outside the current
+/// roster is refused rather than checked against the control chain.
+/// `fetch_piece` supplies index pieces according to the caller's source
+/// policy; it is never called for unpieced roots.
+pub(crate) fn decode_generation_manifest(
+    row: &engram_store::GenerationRow,
+    ks: &keystore::Keystore,
+    wire: &[u8],
+    fetch_piece: &mut dyn FnMut([u8; 16]) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Vec<engram_core::commit::Entry>, String> {
+    decode_generation_manifest_at(row, ks, wire, None, fetch_piece)
+}
+
+/// Open and authenticate a generation's manifest against the CommitRef its
+/// ledger row records. `target` supplies the control chain only when the
+/// signer is outside the current roster; with no target that case is refused.
+pub(crate) fn decode_generation_manifest_at(
+    row: &engram_store::GenerationRow,
+    ks: &keystore::Keystore,
+    wire: &[u8],
+    target: Option<&cloud::CloudTarget>,
+    fetch_piece: &mut dyn FnMut([u8; 16]) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Vec<engram_core::commit::Entry>, String> {
+    decode_generation_manifest_with_chain(
+        row,
+        ks,
+        wire,
+        &|| {
+            target
+                .map(|target| {
+                    target
+                        .get_chain(&ks.account_id, 0)
+                        .map_err(|error| format!("reading the control chain: {error:?}"))
+                })
+                .transpose()
+        },
+        fetch_piece,
+        engram_core::commit::Selection::All,
+    )
+}
+
+/// Open and authenticate a generation's manifest the way restore does, for
+/// either body format: the current roster (and this device's own key) first,
+/// then, only for a signer outside it, the historical roster at the manifest's
+/// control head from the verified chain `chain_wires` returns. A manifest
+/// signed by a device since revoked or rotated away therefore still opens,
+/// while a signer no roster ever authorized is refused. `chain_wires` is
+/// called at most once and returns `Ok(None)` when no chain is available,
+/// which refuses that case. The caller chooses the entries and piece source;
+/// unpieced roots never call `fetch_piece`.
+pub(crate) fn decode_generation_manifest_with_chain(
+    row: &engram_store::GenerationRow,
+    ks: &keystore::Keystore,
+    wire: &[u8],
+    chain_wires: &dyn Fn() -> Result<Option<Vec<Vec<u8>>>, String>,
+    fetch_piece: &mut dyn FnMut([u8; 16]) -> Result<Option<Vec<u8>>, String>,
+    selection: engram_core::commit::Selection,
+) -> Result<Vec<engram_core::commit::Entry>, String> {
+    let bmk = ks
+        .bmk_for_epoch(row.key_epoch)
+        .ok_or_else(|| format!("generation {} key epoch is unavailable", row.device_seq))?;
+    let context = engram_core::envelope::ObjectContext {
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        object_id: row.manifest_object_id,
+        object_type: engram_core::envelope::ObjectType::Manifest,
+        key_epoch: row.key_epoch,
+        encoding: engram_core::envelope::Encoding::Zstd,
+    };
+    let plaintext = engram_core::envelope::open(&bmk, &context, wire)
+        .map_err(|error| format!("opening manifest envelope: {error:?}"))?;
+    let verifier = VerifierCell::new();
+    let authenticated = verify_root_with_available_chain(
+        row.manifest_object_id,
+        &plaintext,
+        &generation_commit_ref(row),
+        cached_verifier(&verifier, || {
+            chain_wires()
+                .map_err(|detail| ("cloud_unreachable".to_string(), detail))?
+                .map(|wires| manifest_verifier(&decode_verified_chain(&wires)?))
+                .transpose()
+        })
+        .map_err(|(code, detail)| format!("verifying manifest [{code}]: {detail}"))?,
+        ks,
+    )
+    .map_err(|(code, detail)| format!("verifying manifest [{code}]: {detail}"))?;
+    let piece_keys = pieced_keys_from_keystore(ks);
+    engram_core::commit::load_entries(&authenticated, &piece_keys, fetch_piece, selection)
+        .map(|loaded| loaded.entries)
+        .map_err(|error| format!("loading entries: {error}"))
+}
+
+pub(crate) fn local_generation_manifest_entries(
+    row: &engram_store::GenerationRow,
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+) -> Result<Vec<engram_core::commit::Entry>, String> {
+    let manifest_path = kf.data_dir().join("staging").join(hex16(&row.pub_id));
+    let manifest_path = manifest_path.join(hex16(&row.manifest_object_id));
+    let wire = std::fs::read(&manifest_path).map_err(|error| {
+        format!(
+            "reading local manifest {}: {error}",
+            manifest_path.display()
+        )
+    })?;
+    let staging_root = SiblingDirs::from(kf.data_dir().join("staging"));
+    let staging_dir = staging_root.root.join(hex16(&row.pub_id));
+    let mut fetch_piece =
+        |object_id| staging_root.read_optional(Some(&staging_dir), &hex16(&object_id));
+    decode_generation_manifest(row, ks, &wire, &mut fetch_piece)
+}
+
+pub(crate) fn manifest_object_count_from_entries(entries: &[engram_core::commit::Entry]) -> u64 {
+    // Publishing costs one claim/PUT/finalize cycle per distinct payload
+    // object. Multiple PageDb runs can name one slab, so counting DataRefs
+    // would overstate the denominator after sparse churn.
+    let mut object_ids = std::collections::BTreeSet::new();
+    for entry in entries {
+        for item in &entry.items {
+            for data in &item.data {
+                let object_id = match data {
+                    engram_core::commit::DataRef::Whole { obj } => obj.object_id,
+                    engram_core::commit::DataRef::Slice { slab, .. } => slab.object_id,
+                };
+                object_ids.insert(object_id);
+            }
+        }
+    }
+    object_ids.len() as u64
+}
+
+pub(crate) fn manifest_object_count(
+    row: &engram_store::GenerationRow,
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+) -> Option<u64> {
+    // `None` renders as an unknown denominator in the saturation status: the
+    // staged manifest is routinely gone once its staging is swept, and a
+    // manifest that fails to verify gives no count worth reporting either.
+    let entries = local_generation_manifest_entries(row, kf, ks).ok()?;
+    Some(manifest_object_count_from_entries(&entries))
+}
+
+/// The last good entries of modules whose descriptor was rejected, and of
+/// portable entries whose source is absent, taken from the generation the new
+/// one builds on.
+#[derive(Default)]
+pub(crate) struct CarriedModules {
+    /// The generation the entries were read from; `None` when there was none.
+    pub(crate) from_generation: Option<u64>,
+    /// Entry id -> (module id, the entry's staged items, unchanged).
+    pub(crate) entries:
+        std::collections::BTreeMap<String, (String, Vec<engram_core::staging::StagedItem>)>,
+}
+
+impl CarriedModules {
+    pub(crate) fn entry_ids_of(&self, module_id: &str) -> Vec<&str> {
+        self.entries
+            .iter()
+            .filter(|(_, (owner, _))| owner == module_id)
+            .map(|(entry_id, _)| entry_id.as_str())
+            .collect()
+    }
+
+    /// One generation skip row per rejected module, so the generation ledger
+    /// says which modules were not captured, why, and what stands in for them.
+    /// The row is keyed by module id: a rejected descriptor names no entries.
+    pub(crate) fn skips(
+        &self,
+        rejected: &[(String, String)],
+    ) -> Vec<engram_store::GenerationCaptureSkip> {
+        rejected
+            .iter()
+            .map(|(module_id, error)| {
+                let entry_ids = self.entry_ids_of(module_id);
+                let carried = match (self.from_generation, entry_ids.is_empty()) {
+                    (Some(generation), false) => format!(
+                        "carried {} entries unchanged from generation {generation}: {}",
+                        entry_ids.len(),
+                        entry_ids.join(", ")
+                    ),
+                    (Some(generation), true) => format!(
+                        "generation {generation} holds no entries named '{module_id}/...', so \
+                         this generation has none for the module"
+                    ),
+                    (None, _) => "no earlier generation to carry entries from, so this \
+                                  generation has none for the module"
+                        .to_string(),
+                };
+                engram_store::GenerationCaptureSkip {
+                    entry_id: module_id.clone(),
+                    repo_limit: None,
+                    cause: engram_store::GenerationCaptureSkipCause::DescriptorRejected,
+                    reason: format!("{error}; {carried}"),
+                }
+            })
+            .collect()
+    }
+
+    /// One generation skip row per portable entry whose source was absent, so
+    /// the ledger says which entry was not captured, where its source was
+    /// expected, and whether its last good copy stands in for it.
+    pub(crate) fn absent_skips(
+        &self,
+        absent: &[AbsentPortableSource],
+    ) -> Vec<engram_store::GenerationCaptureSkip> {
+        absent
+            .iter()
+            .map(|source| {
+                let carried = match (
+                    self.from_generation,
+                    self.entries.contains_key(&source.entry_id),
+                ) {
+                    (Some(generation), true) => {
+                        format!("carried unchanged from generation {generation}")
+                    }
+                    (Some(generation), false) => format!(
+                        "generation {generation} holds no copy of it, so this generation has none"
+                    ),
+                    (None, _) => "no earlier generation holds a copy of it, so this generation \
+                                  has none"
+                        .to_string(),
+                };
+                engram_store::GenerationCaptureSkip {
+                    entry_id: source.entry_id.clone(),
+                    repo_limit: None,
+                    cause: engram_store::GenerationCaptureSkipCause::PortableSourceAbsent,
+                    reason: format!(
+                        "portable source of module {} is absent at {}; {carried}",
+                        source.module_id,
+                        source.path.display()
+                    ),
+                }
+            })
+            .collect()
+    }
+}
+
+/// The generation a capture carries entries forward from: its device
+/// sequence number, the key epoch its objects were sealed under, and its
+/// staged journal.
+pub(crate) struct CarryBase {
+    pub(crate) generation: u64,
+    pub(crate) key_epoch: u32,
+    pub(crate) journal: engram_core::staging::Journal,
+}
+
+/// A portable entry of a valid module whose declared source does not exist
+/// at capture time (for example a folder the module has not created yet).
+pub(crate) struct AbsentPortableSource {
+    pub(crate) module_id: String,
+    pub(crate) entry_id: String,
+    pub(crate) path: std::path::PathBuf,
+}
+
+/// The entries of `module_id` in `base`, ready to be published again by a
+/// generation that did not capture the module.
+///
+/// Ownership is read from the entry id: the descriptor convention prefixes
+/// every entry id with its module id and a slash, and the staged journal
+/// records no other owner. An entry that breaks the convention cannot be
+/// attributed and is not carried.
+///
+/// The items keep every object they named, including a database's whole
+/// page-map chain and slabs in `closure_only`, so publication declares the
+/// same closure as before. Objects the base capture sealed itself are marked as
+/// already stored rather than staged by this capture, under the epoch they were
+/// sealed with: they live in the base generation's staging directory and, once
+/// published, in the cloud, never in the new generation's staging directory.
+pub(crate) fn carried_module_entries(
+    base: &engram_core::staging::Journal,
+    base_key_epoch: u32,
+    module_id: &str,
+) -> std::collections::BTreeMap<String, Vec<engram_core::staging::StagedItem>> {
+    let prefix = format!("{module_id}/");
+    base.entries
+        .iter()
+        .filter(|(entry_id, _)| entry_id.starts_with(&prefix))
+        .map(|(entry_id, items)| (entry_id.clone(), carried_items(items, base_key_epoch)))
+        .collect()
+}
+
+/// One entry's staged items, re-published unchanged by a later generation:
+/// every object the base capture sealed itself is marked as already stored,
+/// under the epoch it was sealed with (see `carried_module_entries`).
+pub(crate) fn carried_items(
+    items: &[engram_core::staging::StagedItem],
+    base_key_epoch: u32,
+) -> Vec<engram_core::staging::StagedItem> {
+    let mut items = items.to_vec();
+    for item in &mut items {
+        for reference in item.chunks.iter_mut().chain(item.closure_only.iter_mut()) {
+            if reference.staged_locally {
+                reference.staged_locally = false;
+                reference.key_epoch = base_key_epoch;
+            }
+        }
+    }
+    items
+}
+
+pub(crate) fn validate_capture_entry_ids<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), (String, String)> {
+    let entry_owners = entries.into_iter().collect::<Vec<_>>();
+    engram_core::restore::validate_restore_entry_ids(
+        entry_owners.iter().map(|(entry_id, _)| *entry_id),
+    )
+    .map_err(|error| match error {
+        engram_core::restore::RestoreError::InvalidEntryId(entry_id) => (
+            "capture_failed".to_string(),
+            format!(
+                "catalog entry_id '{entry_id}' cannot derive a canonical restore filesystem key"
+            ),
+        ),
+        engram_core::restore::RestoreError::EntryKeyCollision { key, first, second } => {
+            let mut first_module = None;
+            let mut second_module = None;
+            for &(candidate, module_id) in &entry_owners {
+                if first_module.is_none() && candidate == first.as_str() {
+                    first_module = Some(module_id);
+                    continue;
+                }
+                if second_module.is_none() && candidate == second.as_str() {
+                    second_module = Some(module_id);
+                }
+            }
+            (
+                "capture_failed".to_string(),
+                format!(
+                    "catalog entry_ids '{first}' from module '{}' and '{second}' from module '{}' \
+                     share restore filesystem key '{key}'; refusing an ambiguous fleet capture",
+                    first_module.unwrap_or("unknown"),
+                    second_module.unwrap_or("unknown"),
+                ),
+            )
+        }
+        error => (
+            "capture_failed".to_string(),
+            format!("restore entry ID validation failed unexpectedly: {error:?}"),
+        ),
+    })
+}
+
+/// Whether a declared database entry names a file with no content.
+///
+/// Reported, never refused. Size is used deliberately: opening a WAL database
+/// read-only can create its `-wal` companion, so this status path must not open
+/// the database and change what capture later observes. `None` means the entry
+/// has no single database file or its size cannot be measured.
+pub(crate) fn declared_store_is_empty(
+    data_dir: &std::path::Path,
+    entry: &engram_core::catalog::PlannedEntry,
+) -> Option<bool> {
+    use engram_core::catalog::CaptureMechanism;
+    if !matches!(
+        entry.mechanism,
+        CaptureMechanism::WholeDb | CaptureMechanism::PageDb
+    ) {
+        return None;
+    }
+    let path = data_dir.join(&entry.rel_path);
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some(metadata.len() == 0)
+}
+
+/// Keys for opening index pieces: one base key per epoch named by piece rows.
+pub(crate) fn pieced_keys_from_keystore(ks: &keystore::Keystore) -> engram_core::commit::PieceKeys {
+    engram_core::commit::PieceKeys {
+        bmks: ks.bmks.iter().cloned().collect(),
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+    }
+}
+
+/// Authenticate either manifest body and return its authenticated root.
+pub(crate) fn verify_root_with_available_chain(
+    object_id: [u8; 16],
+    plaintext: &[u8],
+    expected: &engram_core::commit::CommitRef,
+    verifier: Option<&ManifestVerifier>,
+    ks: &keystore::Keystore,
+) -> Result<engram_core::commit::AuthenticatedManifest, (String, String)> {
+    let verification = match verifier {
+        Some(verifier) => verifier.verify_root_object(object_id, plaintext, expected, None),
+        None => {
+            let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+            let mut roster_keys = vec![own_key.verifying_key()];
+            roster_keys.extend(
+                ks.roster_devices
+                    .iter()
+                    .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
+            );
+            engram_core::commit::verify_manifest_root_object(
+                object_id,
+                plaintext,
+                expected,
+                None,
+                &roster_keys,
+            )
+        }
+    };
+    match verification {
+        Err(engram_core::commit::ManifestResolveError::UnauthorizedSignature)
+            if verifier.is_none() =>
+        {
+            Err((
+                "authorization_unavailable_offline".into(),
+                "manifest signer is not in the current roster; connect to the cloud to verify its historical authorization".into(),
+            ))
+        }
+        Err(error) => Err((
+            "object_corrupt".into(),
+            format!("manifest resolver: {error}"),
+        )),
+        Ok(authenticated) => Ok(authenticated),
+    }
+}
+
+/// Read one staged file, distinguishing absence from other I/O failures.
+pub(crate) fn read_staged_file_optional(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(wire) => Ok(Some(wire)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "staged read failed for {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+/// Refused ids cannot be reused even when the plaintext piece still matches.
+pub(crate) fn exclude_refused_piece_rows(
+    rows: &mut std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef>,
+    excluded: &[[u8; 16]],
+) {
+    rows.retain(|_, row| !excluded.contains(&row.object_id));
+}
+
+/// Piece rows of the newest published generation keyed by piece digest.
+/// An unpieced base, a missing key, an unreadable wire or a base that does
+/// not authenticate yields no rows, so the capture seals every piece fresh.
+pub(crate) fn base_piece_reuse_map(
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+    base: &engram_store::GenerationRow,
+    cloud: Option<&cloud::CloudTarget>,
+) -> std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef> {
+    let staging_path = kf
+        .data_dir()
+        .join("staging")
+        .join(hex16(&base.pub_id))
+        .join(hex16(&base.manifest_object_id));
+    let wire = match std::fs::read(&staging_path) {
+        Ok(wire) => Some(wire),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match cloud {
+                Some(target) => match target.get_object(&base.manifest_object_id) {
+                    Ok(wire) => wire,
+                    Err(error) => {
+                        eprintln!("engram: base manifest cloud read failed, sealing pieces fresh: {error:?}");
+                        return Default::default();
+                    }
+                },
+                None => return Default::default(),
+            }
+        }
+        Err(error) => {
+            eprintln!("engram: base manifest staging read failed ({error}), sealing pieces fresh");
+            return Default::default();
+        }
+    };
+    let Some(wire) = wire else {
+        return Default::default();
+    };
+    let Some(bmk) = ks.bmk_for_epoch(base.key_epoch) else {
+        eprintln!("engram: base manifest key epoch is not held, sealing pieces fresh");
+        return Default::default();
+    };
+    let context = engram_core::envelope::ObjectContext {
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        object_id: base.manifest_object_id,
+        object_type: engram_core::envelope::ObjectType::Manifest,
+        key_epoch: base.key_epoch,
+        encoding: engram_core::envelope::Encoding::Zstd,
+    };
+    let plaintext = match engram_core::envelope::open(&bmk, &context, &wire) {
+        Ok(plaintext) => plaintext,
+        Err(error) => {
+            eprintln!("engram: base manifest does not open, sealing pieces fresh: {error:?}");
+            return Default::default();
+        }
+    };
+    let expected = generation_commit_ref(base);
+    let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+    let mut roster_keys = vec![own_key.verifying_key()];
+    roster_keys.extend(
+        ks.roster_devices
+            .iter()
+            .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
+    );
+    let authenticated = match engram_core::commit::verify_manifest_root_object(
+        base.manifest_object_id,
+        &plaintext,
+        &expected,
+        None,
+        &roster_keys,
+    ) {
+        Ok(authenticated) => authenticated,
+        Err(
+            engram_core::commit::ManifestResolveError::UnauthorizedSignature
+            | engram_core::commit::ManifestResolveError::ControlHeadNotFound,
+        ) => {
+            let Some(target) = cloud else {
+                return Default::default();
+            };
+            let wires = match target.get_chain(&ks.account_id, 0) {
+                Ok(wires) => wires,
+                Err(error) => {
+                    eprintln!(
+                        "engram: base manifest chain unreadable, sealing pieces fresh: {error:?}"
+                    );
+                    return Default::default();
+                }
+            };
+            let chain = match decode_verified_chain(&wires) {
+                Ok(chain) => chain,
+                Err((_, detail)) => {
+                    eprintln!("engram: base manifest chain does not verify, sealing pieces fresh: {detail}");
+                    return Default::default();
+                }
+            };
+            let verifier = match manifest_verifier(&chain) {
+                Ok(verifier) => verifier,
+                Err((_, detail)) => {
+                    eprintln!("engram: base manifest verifier unavailable, sealing pieces fresh: {detail}");
+                    return Default::default();
+                }
+            };
+            match verifier.verify_root_object(base.manifest_object_id, &plaintext, &expected, None)
+            {
+                Ok(authenticated) => authenticated,
+                Err(error) => {
+                    eprintln!(
+                        "engram: base manifest does not verify, sealing pieces fresh: {error}"
+                    );
+                    return Default::default();
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("engram: base manifest does not verify, sealing pieces fresh: {error}");
+            return Default::default();
+        }
+    };
+    match authenticated {
+        engram_core::commit::AuthenticatedManifest::Pieced(authenticated) => authenticated
+            .root
+            .pieces
+            .into_iter()
+            .map(|row| (row.digest, row))
+            .collect(),
+        engram_core::commit::AuthenticatedManifest::Unpieced(_) => Default::default(),
+    }
+}
+
+impl EngramState {
+    pub(crate) fn resume_generation_journal(
+        &self,
+        row: &engram_store::GenerationRow,
+        ks: &keystore::Keystore,
+    ) -> Result<
+        (
+            engram_core::staging::Journal,
+            engram_core::staging::JournalSizes,
+        ),
+        String,
+    > {
+        let bmk = ks
+            .bmk_for_epoch(row.key_epoch)
+            .ok_or_else(|| format!("generation {} key epoch is unavailable", row.device_seq))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or_else(|| "keystore is unavailable".to_string())?;
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            // Resume does not chunk, so it never consults the chunker key.
+            chunker_bmk_epoch0: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: row.key_epoch,
+            dir: kf.data_dir().join("staging").join(hex16(&row.pub_id)),
+        };
+        staging
+            .resume_with_sizes()
+            .map_err(|error| format!("latest staging journal is unavailable: {error:?}"))
+    }
+
+    /// Collect the last good entries of every rejected module, and the last
+    /// good copy of every portable entry whose source is absent, from the
+    /// generation this capture builds on.
+    ///
+    /// That generation is the one whose objects the new generation may
+    /// reference: on a cloud device the newest PUBLISHED generation (its
+    /// objects are live in the cloud, so the new publication pins them), on a
+    /// local-only device the newest local generation (its objects are in local
+    /// staging). A cloud device that has never published carries nothing: the
+    /// objects of an unpublished generation exist only in its own staging
+    /// directory, which a later publication would not upload.
+    ///
+    /// A base generation whose journal cannot be read refuses the capture.
+    /// Proceeding would publish a generation without the module's data, and
+    /// retention would then age out the generations that still hold it while
+    /// every surface reported the module as carried.
+    pub(crate) fn carry_forward_rejected_modules(
+        &self,
+        store: &engram_store::EngramStore,
+        ks: &keystore::Keystore,
+        published: Option<&engram_store::GenerationRow>,
+        rejected: &[(String, String)],
+        absent: &[AbsentPortableSource],
+    ) -> Result<CarriedModules, (String, String)> {
+        let not_captured = rejected
+            .iter()
+            .map(|(module_id, _)| module_id.as_str())
+            .chain(absent.iter().map(|source| source.entry_id.as_str()))
+            .collect::<Vec<_>>();
+        let Some(CarryBase {
+            generation: device_seq,
+            key_epoch,
+            journal,
+        }) = self.carry_base_journal(store, ks, published, &not_captured)?
+        else {
+            return Ok(CarriedModules::default());
+        };
+        let mut carried = CarriedModules {
+            from_generation: Some(device_seq),
+            ..Default::default()
+        };
+        for (module_id, _) in rejected {
+            for (entry_id, items) in carried_module_entries(&journal, key_epoch, module_id) {
+                carried.entries.insert(entry_id, (module_id.clone(), items));
+            }
+        }
+        // An absent source's entry is named exactly by its (valid) module's
+        // plan, so it is looked up by id rather than by prefix.
+        for source in absent {
+            if let Some(items) = journal.entries.get(&source.entry_id) {
+                carried.entries.insert(
+                    source.entry_id.clone(),
+                    (source.module_id.clone(), carried_items(items, key_epoch)),
+                );
+            }
+        }
+        Ok(carried)
+    }
+
+    /// The generation a capture carries entries forward from; `None` when
+    /// there is none. `published` is the capture's one selected newest
+    /// published head, the same one every other reuse source uses, so carried
+    /// entries can only come from a generation retention still protects. See
+    /// `carry_forward_rejected_modules` for the local-only fallback and why
+    /// an unreadable journal refuses the capture. `not_captured` names the
+    /// modules or entries being carried, for that refusal's message.
+    pub(crate) fn carry_base_journal(
+        &self,
+        store: &engram_store::EngramStore,
+        ks: &keystore::Keystore,
+        published: Option<&engram_store::GenerationRow>,
+        not_captured: &[&str],
+    ) -> Result<Option<CarryBase>, (String, String)> {
+        let unreadable = |what: &str, error: String| {
+            (
+                "store_unreadable".to_string(),
+                format!("cannot read {what} to carry rejected modules forward: {error}"),
+            )
+        };
+        let base = match published {
+            Some(row) => Some(row.clone()),
+            None if !ks.is_cloud_enrollment() => store
+                .generation(None)
+                .map_err(|error| unreadable("the newest local generation", format!("{error:?}")))?,
+            None => None,
+        };
+        let Some(base) = base else {
+            return Ok(None);
+        };
+        let (journal, _) = self.resume_generation_journal(&base, ks).map_err(|error| {
+            (
+                "carry_forward_unavailable".to_string(),
+                format!(
+                    "modules or entries {} are not being captured and generation {}'s staged \
+                     journal, \
+                     which holds their last good entries, cannot be read: {error}",
+                    not_captured.join(", "),
+                    base.device_seq
+                ),
+            )
+        })?;
+        Ok(Some(CarryBase {
+            generation: base.device_seq,
+            key_epoch: base.key_epoch,
+            journal,
+        }))
+    }
+
+    /// Reconcile a commit that landed before its local completion write, before
+    /// choosing any reuse source. An unknown remote head is not an older head.
+    pub(crate) fn reconcile_capture_head(
+        &self,
+        params: &serde_json::Value,
+        store: &engram_store::EngramStore,
+        kf: &keystore::KeystoreFile,
+        ks: &keystore::Keystore,
+    ) -> Result<(), (String, String)> {
+        if !ks.is_cloud_enrollment()
+            || params["captureOnly"].as_bool() == Some(true)
+            || params["stageOnly"].as_bool() == Some(true)
+        {
+            return Ok(());
+        }
+        let published = store.newest_published_generation().map_err(store_error)?;
+        let pending = store.list_unpublished_generations().map_err(store_error)?;
+        let mut attempted = false;
+        for row in &pending {
+            if store
+                .publication_attempt(row.device_seq)
+                .map_err(store_error)?
+                .is_some()
+            {
+                attempted = true;
+                break;
+            }
+        }
+        if published.is_none() && !attempted {
+            return Ok(());
+        }
+        let Some(target) =
+            cloud_worker_target(params, ks, Some(kf)).or_else(|| cloud_target(params))
+        else {
+            return Ok(());
+        };
+        let observed = match target.read_publish_head(&ks.account_id, &ks.device_pseudonym) {
+            Ok(observed) => observed,
+            Err(error @ (cloud::CloudError::Http(_) | cloud::CloudError::Rejected(..))) => {
+                eprintln!(
+                    "engram: capture head reconciliation unavailable ({error:?}); continuing capture against the local newest published head"
+                );
+                // Publication admission still checks the cloud head before claims.
+                return Ok(());
+            }
+            Err(error) => return Err(("cloud_head_read_failed".into(), format!("{error:?}"))),
+        };
+        if published
+            .as_ref()
+            .is_some_and(|row| observed == (Some(row.manifest_object_id), Some(row.commit_hash)))
+            || (published.is_none() && observed == (None, None))
+        {
+            return Ok(());
+        }
+        if let Some(row) = pending
+            .iter()
+            .find(|row| observed == (Some(row.manifest_object_id), Some(row.commit_hash)))
+        {
+            self.publish_generation(params, row)?;
+            return Ok(());
+        }
+        // The cloud names no head for a device whose ledger holds one: when
+        // another device wiped the account's backups, clear this device's
+        // copy to match, and the capture that follows publishes fresh.
+        if observed == (None, None)
+            && published.is_some()
+            && backup_wipe::adopt_wipe_by_another_device(self, &target, ks)?
+        {
+            return Ok(());
+        }
+        Err((
+            "cloud_equivocation_detected".into(),
+            "calling device head is not a known local publication; refusing reuse of an older head"
+                .into(),
+        ))
+    }
+
+    /// `backup.status` — the design's status contract (§13/§15 of
+    /// .cortexkit/internal-docs/designs/engram-design-v3.md): every field reported from real
+    /// state, never aspirational. Staleness is LOUD (§14/§15): an account
+    /// never captured, or stale past the hard bound the loud label names,
+    /// reads as an error-class status, not a quiet field.
+    pub(crate) fn repo_roots(
+        &self,
+    ) -> Result<Vec<PathBuf>, (engram_store::GenerationCaptureSkipCause, String)> {
+        #[cfg(test)]
+        if let Some(reply) = self.repo_roots_override.lock().unwrap().clone() {
+            return reply;
+        }
+        repos::enumerate(&self.connection_file_path)
+    }
+
+    pub(crate) fn roots(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "root service requires the module store".into(),
+        ))?;
+        let roots = local_root_set(store)?;
+        if let Some(peer) = params.get("peerRoots").and_then(serde_json::Value::as_str) {
+            let peer = hex_decode(peer)
+                .ok_or(("invalid_request".into(), "peerRoots must be hex".into()))?;
+            let peer = engram_core::roots::RootSet::decode(&peer)
+                .map_err(|_| ("roots_invalid".into(), "peer root set is invalid".into()))?;
+            if roots.compare_monotonic(&peer).is_err() {
+                return Err((
+                    "root_equivocation".into(),
+                    "peer root set regressed or continued a retired chain".into(),
+                ));
+            }
+        }
+        let encoded = roots
+            .canonical_bytes()
+            .map_err(|_| ("roots_invalid".into(), "root set exceeds its bound".into()))?;
+        store.put_root_set(&encoded).map_err(store_error)?;
+        Ok(
+            json!({ "version": engram_core::roots::ROOTS_VERSION, "encoded": hex_bytes(&encoded), "live": roots.live.iter().map(|root| json!({ "sessionRef": hex16(&root.session_ref), "tokenHash": hex32(&root.token_hash), "tokenSeq": root.token_seq })).collect::<Vec<_>>(), "retired": roots.retired.iter().map(|root| json!({ "sessionRef": hex16(&root.session_ref), "terminalHeaderHash": hex32(&root.terminal_header_hash), "terminalTokenSeq": root.terminal_token_seq })).collect::<Vec<_>>() }),
+        )
+    }
+}

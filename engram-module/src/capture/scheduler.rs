@@ -1,0 +1,728 @@
+use crate::*;
+
+/// The last capture-failure gate verdict computed by the scheduler.
+///
+/// The environment witness requires fleet discovery, so health and guard
+/// arbitration consume this in-memory result rather than approximating the gate
+/// from the durable streak. The timestamp makes an old verdict distinguishable
+/// from a current one without repeating discovery on either consumer path.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) enum CaptureFailureGateEvaluation {
+    #[default]
+    NotEvaluated,
+    Evaluated {
+        halted: bool,
+        evaluated_at: std::time::Instant,
+    },
+}
+
+impl CaptureFailureGateEvaluation {
+    pub(crate) fn evaluated(halted: bool) -> Self {
+        Self::Evaluated {
+            halted,
+            evaluated_at: std::time::Instant::now(),
+        }
+    }
+
+    pub(crate) fn halted(self) -> Option<bool> {
+        match self {
+            Self::NotEvaluated => None,
+            Self::Evaluated { halted, .. } => Some(halted),
+        }
+    }
+
+    pub(crate) fn age(self) -> Option<std::time::Duration> {
+        match self {
+            Self::NotEvaluated => None,
+            Self::Evaluated { evaluated_at, .. } => Some(evaluated_at.elapsed()),
+        }
+    }
+
+    pub(crate) fn state_name(self) -> &'static str {
+        match self {
+            Self::NotEvaluated => "not_evaluated",
+            Self::Evaluated { halted: true, .. } => "halted",
+            Self::Evaluated { halted: false, .. } => "open",
+        }
+    }
+}
+
+/// The scheduler stops starting new captures once three staged generations
+/// are waiting for publication. Status reports that existing gate separately
+/// from a saturated publish loop; it must not alter that scheduler decision.
+pub(crate) const BACKPRESSURE_CAPTURE_LIMIT: u64 = 3;
+
+/// Three terminal failures are enough evidence that a scheduler retry loop is
+/// not making progress. Use one ceiling for cheap and expensive outcomes because
+/// the next attempt can become expensive after a cheap preflight succeeds; a
+/// higher "cheap" allowance would trust the previous attempt's cost to bound the
+/// next one. Three still spans fifteen minutes at the five-minute sampler, while
+/// an environment change or a successful staged publication admits recovery
+/// without a timer that would replay a permanent fault forever.
+pub(crate) const CAPTURE_FAILURE_CEILING: u64 = 3;
+
+pub(crate) fn hash_capture_path_identity(hasher: &mut blake3::Hasher, path: &std::path::Path) {
+    hasher.update(path.to_string_lossy().as_bytes());
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            let kind = if metadata.file_type().is_file() {
+                b"file".as_slice()
+            } else if metadata.file_type().is_dir() {
+                b"dir".as_slice()
+            } else if metadata.file_type().is_symlink() {
+                b"symlink".as_slice()
+            } else {
+                b"other".as_slice()
+            };
+            hasher.update(kind);
+            hasher.update(&[u8::from(metadata.permissions().readonly())]);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                hasher.update(&metadata.dev().to_le_bytes());
+                hasher.update(&metadata.ino().to_le_bytes());
+                hasher.update(&metadata.mode().to_le_bytes());
+            }
+        }
+        Err(error) => {
+            hasher.update(format!("missing:{:?}", error.kind()).as_bytes());
+        }
+    }
+}
+
+pub(crate) fn hash_capture_plan_environment(
+    hasher: &mut blake3::Hasher,
+    plan: &engram_core::catalog::CapturePlan,
+    data_root: &std::path::Path,
+) {
+    hasher.update(format!("{plan:?}").as_bytes());
+    for entry in &plan.include {
+        let root = match entry.root {
+            engram_core::catalog::EntryRoot::Data => Some(data_root.to_path_buf()),
+            engram_core::catalog::EntryRoot::ConfigHome => config::config_home(),
+            engram_core::catalog::EntryRoot::Workspace(_) => None,
+        };
+        match root {
+            Some(root) => hash_capture_path_identity(hasher, &root.join(&entry.rel_path)),
+            None => {
+                hasher.update(b"config-home-unavailable");
+            }
+        }
+    }
+}
+
+/// Cheap event witness for a tripped scheduler circuit. It deliberately excludes
+/// length and mtime: a permanently broken growing database must not re-arm the
+/// loop merely because its contents keep changing. Descriptor bytes, executable
+/// identity, source existence/type/permissions, and atomic replacement identity
+/// do change when the conditions that can repair capture change.
+///
+/// "Cheap" is relative to a capture, not to nothing: without an explicit
+/// descriptor and source this walks the whole fleet's module directories and
+/// stats every planned entry. That belongs only on lanes that are about to read
+/// the fleet anyway -- one derivation per capture attempt. It must never land on
+/// the health probe lane, which answers a five-second supervisor deadline out of
+/// memory and performs no I/O at all.
+pub(crate) fn capture_environment_token(
+    state: &EngramState,
+    params: &serde_json::Value,
+) -> [u8; 32] {
+    #[cfg(test)]
+    state
+        .capture_environment_derivations
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    match std::env::current_exe() {
+        Ok(executable) => hash_capture_path_identity(&mut hasher, &executable),
+        Err(error) => {
+            hasher.update(format!("executable-unavailable:{error:?}").as_bytes());
+        }
+    }
+
+    // A repo discovery failure only skips repo entries and never halts capture,
+    // so it is not part of this witness. The config is: an invalid config
+    // refuses the whole capture, and editing it should re-arm the scheduler.
+    match config::load_default() {
+        Ok(cfg) => {
+            hasher.update(format!("{cfg:?}").as_bytes());
+        }
+        Err(error) => {
+            hasher.update(format!("{error:?}").as_bytes());
+        }
+    }
+
+    match (
+        params["descriptorPath"].as_str(),
+        params["sourceRoot"].as_str(),
+    ) {
+        (Some(descriptor_path), Some(source_root)) => {
+            let descriptor_path = std::path::Path::new(descriptor_path);
+            hasher.update(descriptor_path.to_string_lossy().as_bytes());
+            match std::fs::read(descriptor_path) {
+                Ok(descriptor) => {
+                    hasher.update(&descriptor);
+                    if let Ok(text) = std::str::from_utf8(&descriptor) {
+                        if let Ok(plan) = engram_core::catalog::plan(text) {
+                            hash_capture_plan_environment(
+                                &mut hasher,
+                                &plan,
+                                std::path::Path::new(source_root),
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    hasher.update(format!("descriptor-unavailable:{:?}", error.kind()).as_bytes());
+                }
+            }
+        }
+        (None, None) => {
+            let data_home = state.keystore.as_ref().and_then(|keystore| {
+                keystore
+                    .data_dir()
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+            });
+            match data_home {
+                Some(data_home) => {
+                    let discovery = fleet::discover(&data_home);
+                    if let Some(error) = discovery.error {
+                        hasher.update(error.as_bytes());
+                    }
+                    for module in discovery.modules {
+                        match module {
+                            fleet::ModuleCatalog::Enrolled {
+                                module_id,
+                                data_dir,
+                                plan,
+                            } => {
+                                hasher.update(module_id.as_bytes());
+                                hash_capture_plan_environment(&mut hasher, &plan, &data_dir);
+                            }
+                            fleet::ModuleCatalog::NotEnrolled { module_id, stores } => {
+                                hasher.update(module_id.as_bytes());
+                                hasher.update(&(stores as u64).to_le_bytes());
+                            }
+                            fleet::ModuleCatalog::Invalid { module_id, error } => {
+                                hasher.update(module_id.as_bytes());
+                                hasher.update(error.as_bytes());
+                            }
+                            fleet::ModuleCatalog::SkippedCopy {
+                                directory,
+                                claimed_module_id,
+                                reason,
+                            } => {
+                                hasher.update(directory.as_bytes());
+                                hasher.update(claimed_module_id.as_bytes());
+                                hasher.update(reason.as_bytes());
+                            }
+                        }
+                    }
+                }
+                None => {
+                    hasher.update(b"fleet-data-home-unavailable");
+                }
+            }
+        }
+        _ => {
+            hasher.update(b"invalid-explicit-capture-parameters");
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Whether the capture failure gate holds under `environment`, or `None`
+/// when the durable attempt row cannot be read. Unknown is not open: a gate
+/// read as open on a store error would release full-cost captures exactly
+/// when nothing can show that the failure streak is over.
+pub(crate) fn capture_failure_gate_holds(
+    state: &EngramState,
+    environment: [u8; 32],
+) -> Option<bool> {
+    match state.store.as_ref().map(|store| store.capture_attempt()) {
+        None => Some(false),
+        Some(Ok(attempt)) => Some(attempt.is_some_and(|attempt| {
+            failure_streak_can_close_capture_gate(
+                attempt.outcome_code.as_deref(),
+                attempt.consecutive_failures,
+            ) && attempt
+                .attempt_environment
+                .is_some_and(|previous| previous == environment)
+        })),
+        Some(Err(error)) => {
+            eprintln!("engram scheduler: capture failure gate not evaluated: {error}");
+            None
+        }
+    }
+}
+
+/// The streak half of the capture failure gate: the gate can only hold once
+/// this many consecutive failures are recorded. The health probe uses it on its
+/// own to settle the gate without the environment (see `health_report`), so
+/// both callers must go through this one function.
+///
+/// The streak counts only while the latest recorded outcome is itself a real
+/// failure (class `halted`). Any other latest outcome means the most recent
+/// attempt did not fail, so there is nothing for the gate to hold back. An
+/// idle tick can carry a real-failure streak (the store neither adds to it nor
+/// clears it), and the gate opening for that tick is safe: the next real
+/// failure latches a `halted` outcome again with the streak one higher, and
+/// the gate closes again.
+///
+/// Deriving the answer from the latched outcome is also what opens the gate
+/// on a store written by an older binary, which counted `nothing_to_capture`
+/// as a strike and so could leave `nothing_to_capture` with a ceiling-sized
+/// streak. Old and new rows are read by the same rule, so no migration
+/// rewrites them.
+pub(crate) fn failure_streak_can_close_capture_gate(
+    outcome_code: Option<&str>,
+    consecutive_failures: u64,
+) -> bool {
+    outcome_code.is_some_and(|code| capture_outcome_class(code) == "halted")
+        && consecutive_failures >= CAPTURE_FAILURE_CEILING
+}
+
+pub(crate) fn evaluate_capture_failure_gate(
+    state: &EngramState,
+    environment: [u8; 32],
+) -> CaptureFailureGateEvaluation {
+    match capture_failure_gate_holds(state, environment) {
+        Some(halted) => state.record_capture_failure_gate_evaluation(halted),
+        None => {
+            // Health then reports the gate as not evaluated (degraded)
+            // instead of keeping an older verdict that may say open.
+            if let Ok(mut cached) = state.capture_failure_gate.write() {
+                *cached = CaptureFailureGateEvaluation::NotEvaluated;
+            }
+            CaptureFailureGateEvaluation::NotEvaluated
+        }
+    }
+}
+
+pub(crate) struct PreparedSchedulerCapture {
+    pub(crate) params: serde_json::Value,
+    pub(crate) network_upload: bool,
+    pub(crate) gate: CaptureFailureGateEvaluation,
+    /// The environment this tick's gate verdict was computed against, carried
+    /// to the attempt so the latch records the same bytes the gate was decided
+    /// on. Deriving it again at the capture would walk the fleet a second time
+    /// and could measure a different environment than the one that was judged.
+    pub(crate) environment: [u8; 32],
+}
+
+pub(crate) fn prepare_scheduler_capture<F>(
+    state: &EngramState,
+    inputs: &engram_core::scheduler::SchedulerInputs,
+    capture_params: F,
+) -> Option<PreparedSchedulerCapture>
+where
+    F: FnOnce(bool) -> serde_json::Value,
+{
+    if !matches!(
+        engram_core::scheduler::decide(inputs),
+        engram_core::scheduler::Decision::RunFull
+    ) {
+        return None;
+    }
+    let network_upload = matches!(
+        engram_core::scheduler::upload_gate(inputs),
+        engram_core::scheduler::UploadGate::Upload
+    );
+    // Fleet discovery belongs on the scheduler lane. The resulting verdict is
+    // cached before arbitration, so neither guard priority nor health needs to
+    // repeat the filesystem walk or approximate the environment-sensitive gate.
+    let params = capture_params(network_upload);
+    let environment = capture_environment_token(state, &params);
+    let gate = evaluate_capture_failure_gate(state, environment);
+    Some(PreparedSchedulerCapture {
+        params,
+        network_upload,
+        gate,
+        environment,
+    })
+}
+
+pub(crate) async fn capture_scheduler_tick_with_evaluation(
+    state: Arc<EngramState>,
+    inputs: &engram_core::scheduler::SchedulerInputs,
+    capture: Option<PreparedSchedulerCapture>,
+) {
+    match engram_core::scheduler::decide(inputs) {
+        engram_core::scheduler::Decision::RunFull => {
+            let Some(PreparedSchedulerCapture {
+                mut params,
+                network_upload,
+                gate,
+                environment,
+            }) = capture
+            else {
+                eprintln!("engram scheduler: due capture had no gate evaluation; deferring safely");
+                return;
+            };
+            if gate.halted().is_none() {
+                eprintln!(
+                    "engram scheduler: the capture failure gate could not be evaluated; \
+                     deferring this capture until the store can be read"
+                );
+                return;
+            }
+            if gate.halted() == Some(true) {
+                eprintln!(
+                    "engram scheduler: capture=HALTED after {} consecutive failures; \
+                     no capture work will run until the executable, capture contract, or \
+                     source identity/availability changes, or staged publication recovers",
+                    CAPTURE_FAILURE_CEILING
+                );
+                let refresh_state = Arc::clone(&state);
+                if let Err(join) =
+                    tokio::task::spawn_blocking(move || refresh_state.refresh_health_cache()).await
+                {
+                    eprintln!("engram scheduler: health refresh panicked: {join}");
+                }
+                return;
+            }
+            // The mint builds a blocking reqwest client whose runtime must be
+            // created and dropped on the blocking pool: on a current-thread
+            // runtime (every #[tokio::test]) doing it here panics, and on the
+            // daemon's multi-thread runtime it merely blocks a worker.
+            // Read the cloud target from the same params the drain's
+            // `can_publish` check reads (the scheduler's), not from an empty
+            // value that silently falls back to the config file: the two
+            // checks must answer about the same cloud.
+            let mint_state = Arc::clone(&state);
+            let mint_params = params.clone();
+            let upload = network_upload
+                && tokio::task::spawn_blocking(move || {
+                    // Any failure here stages the capture without uploading;
+                    // the generation stays publishable and the drain retries.
+                    // The mint error is logged so a stage-only run has a cause.
+                    match cloud_target(&mint_params).zip(mint_state.enrollment()) {
+                        Some((target, ks)) => {
+                            match ensure_worker_token_resyncing(
+                                &target,
+                                &ks,
+                                mint_state.keystore.as_ref(),
+                            ) {
+                                Ok(_) => true,
+                                Err(error) => {
+                                    eprintln!(
+                                        "engram scheduler: worker token mint failed, capturing stage-only: {error:?}"
+                                    );
+                                    false
+                                }
+                            }
+                        }
+                        None => false,
+                    }
+                })
+                .await
+                .unwrap_or_else(|join| {
+                    eprintln!("engram scheduler: worker token mint panicked: {join}");
+                    false
+                });
+            if !upload {
+                params["stageOnly"] = json!(true);
+            }
+            let run_state = Arc::clone(&state);
+            // backup_run performs blocking filesystem and network work, so run
+            // it on Tokio's blocking pool rather than the async runtime.
+            // The scheduler decided this on its own cadence with nobody asking,
+            // and it is the only caller the capture ceiling governs.
+            let outcome = tokio::task::spawn_blocking(move || {
+                run_state.backup_run(&params, engram_store::CaptureCaller::Scheduler, environment)
+            })
+            .await;
+            match outcome {
+                Ok(Ok(r)) => {
+                    eprintln!(
+                        "engram scheduler: capture ok (generation {}, published {})",
+                        r["generation"], r["published"]
+                    );
+                }
+                // A manual run is in flight; the next tick retries.
+                Ok(Err((code, _))) if code == "busy" => {}
+                Ok(Err((code, msg))) => {
+                    eprintln!("engram scheduler: capture failed [{code}]: {msg}");
+                    // CloudTarget owns a blocking reqwest runtime. Construct and
+                    // drop it on the blocking pool; dropping it on this async task
+                    // panics and would kill the scheduler after a capture failure.
+                    let quota_state = Arc::clone(&state);
+                    if let Err(join) =
+                        tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await
+                    {
+                        eprintln!("engram scheduler: quota diagnostic panicked: {join}");
+                    }
+                }
+                Err(join) => eprintln!("engram scheduler: capture panicked: {join}"),
+            }
+        }
+        engram_core::scheduler::Decision::Idle => {}
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn capture_scheduler_tick<F>(
+    state: Arc<EngramState>,
+    inputs: &engram_core::scheduler::SchedulerInputs,
+    capture_params: F,
+) where
+    F: FnOnce(bool) -> serde_json::Value,
+{
+    let capture = prepare_scheduler_capture(&state, inputs, capture_params);
+    capture_scheduler_tick_with_evaluation(state, inputs, capture).await;
+}
+
+/// The number of staged generations awaiting publish, or `None` when the
+/// store cannot say (logged). With no store there is no backlog.
+pub(crate) fn staged_backlog_count(state: &EngramState) -> Option<u64> {
+    match state.store.as_ref().map(|store| store.unpublished_count()) {
+        None => Some(0),
+        Some(Ok(count)) => Some(count),
+        Some(Err(error)) => {
+            eprintln!("engram scheduler: staged backlog unreadable: {error}");
+            None
+        }
+    }
+}
+
+/// The scheduler's most recent signal sample, as `backup.status` reports it.
+///
+/// Probes can block for their whole timeout, so a status read must never run
+/// one: it reports whatever the scheduler last sampled, and null until the
+/// first sample exists.
+#[derive(Debug, Default)]
+pub(crate) struct SignalsSnapshot {
+    pub(crate) last: std::sync::Mutex<Option<SignalsSample>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SignalsSample {
+    pub(crate) sampled_at_unix: u64,
+    pub(crate) power: signals::Sourced<signals::Power>,
+    pub(crate) network_cost: signals::Sourced<signals::Network>,
+}
+
+impl SignalsSnapshot {
+    /// Keep this tick's sample as the most recent one. A poisoned lock only
+    /// means an earlier reader panicked; the sample itself is a plain value,
+    /// so it is still worth reporting.
+    pub(crate) fn record(
+        &self,
+        sampled_at_unix: u64,
+        power: signals::Sourced<signals::Power>,
+        network_cost: signals::Sourced<signals::Network>,
+    ) {
+        let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        *last = Some(SignalsSample {
+            sampled_at_unix,
+            power,
+            network_cost,
+        });
+    }
+
+    /// `backup.status.signals`: null before the first sample, otherwise the
+    /// sample with each value beside the provider that produced it.
+    pub(crate) fn status_json(&self) -> serde_json::Value {
+        let last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(sample) = *last else {
+            return serde_json::Value::Null;
+        };
+        json!({
+            "sampledAt": sample.sampled_at_unix,
+            "power": {
+                "value": sample.power.value.as_str(),
+                "source": sample.power.source.unwrap_or("none"),
+            },
+            "networkCost": {
+                "value": sample.network_cost.value.as_str(),
+                "source": sample.network_cost.source.unwrap_or("none"),
+            },
+        })
+    }
+}
+
+pub(crate) async fn scheduler_loop(state: Arc<EngramState>) {
+    scheduler_loop_with_params(state, json!({})).await;
+}
+
+pub(crate) async fn scheduler_loop_with_params(
+    state: Arc<EngramState>,
+    scheduler_params: serde_json::Value,
+) {
+    const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+    loop {
+        tokio::time::sleep(SAMPLE_EVERY).await;
+        let tick_state = Arc::clone(&state);
+        let tick_params = scheduler_params.clone();
+        let Ok(Some((inputs, prepared_capture, staged_backlog, can_publish))) =
+            tokio::task::spawn_blocking(move || {
+                let state = tick_state;
+                let scheduler_params = tick_params;
+                // Refresh before deciding whether to tick, so a keystore
+                // that has become unreadable reaches the health line instead
+                // of freezing the last snapshot that still said enrolled.
+                state.refresh_health_cache();
+                // `enrollment()` logs an unreadable keystore; the refresh
+                // above has already put it on the health line.
+                if state.enrollment().is_none() || state.store.is_none() {
+                    return None;
+                }
+                // An unreadable capture time reads as "never captured", which
+                // makes a capture due. That errs toward attempting a backup,
+                // and the capture's own store writes then fail loudly.
+                let last_full_unix = match state.store.as_ref().map(|store| store.latest_capture_unix()) {
+                    Some(Ok(unix)) => unix,
+                    Some(Err(error)) => {
+                        eprintln!("engram scheduler: latest capture time unreadable, treating a capture as due: {error}");
+                        0
+                    }
+                    None => 0,
+                };
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0);
+                // A config that does not parse leaves metered uploads off,
+                // the conservative default; the parse error is logged so the
+                // operator's opt-in is not silently ignored.
+                let metered_optin = match config::default_path().map(|path| config::load(&path)) {
+                    Some(Ok(Some(config))) => config.metered_upload_optin,
+                    Some(Err(error)) => {
+                        eprintln!("engram scheduler: config unreadable, metered uploads stay off: {error:?}");
+                        false
+                    }
+                    Some(Ok(None)) | None => false,
+                };
+                // Sample each signal once: the scheduler inputs and the
+                // status's last sample then describe the same moment.
+                let power = signals::sample_power_status();
+                let network_cost = signals::sample_network_cost();
+                let flags = signals::to_scheduler_flags(power.value, network_cost.value, metered_optin);
+                state.signals.record(now_unix, power, network_cost);
+                let inputs = engram_core::scheduler::SchedulerInputs {
+                    now_ms: now_unix.saturating_mul(1000),
+                    on_ac: flags.on_ac,
+                    network_metered: flags.network_metered,
+                    metered_upload_optin: flags.metered_upload_optin,
+                    last_full_capture_ms: last_full_unix.saturating_mul(1000),
+                    last_any_capture_ms: last_full_unix.saturating_mul(1000),
+                    event_trigger_pending: false,
+                };
+                let capture_params = scheduler_params.clone();
+                let prepared_capture = prepare_scheduler_capture(&state, &inputs, move |upload| {
+                    let mut params = capture_params;
+                    if !upload {
+                        params["stageOnly"] = json!(true);
+                    }
+                    params
+                });
+
+                // Complete obsolete plans stay queued until the drain can
+                // replace them, even when a recent head makes capture not due.
+                // Retention is measured in days, so this per-tick pass is almost always
+                // a no-op; it keeps a long-running daemon from waiting for a restart.
+                state
+                    .sweep_restore_retention(unix_now_secs())
+                    .log("scheduler restore retention");
+                let staged_backlog = staged_backlog_count(&state);
+                // `cloud_configured` answers from the params and config alone;
+                // building a target here only to drop it cost a client per tick.
+                let can_publish = matches!(
+                    engram_core::scheduler::upload_gate(&inputs),
+                    engram_core::scheduler::UploadGate::Upload
+                ) && cloud_configured(&scheduler_params);
+                Some((inputs, prepared_capture, staged_backlog, can_publish))
+            })
+            .await
+        else {
+            continue;
+        };
+        // An unreadable backlog skips the drain this tick (nothing is known to
+        // be waiting) but closes the capture gate below: the backpressure cap
+        // exists to stop staging piling up, and an unknown count cannot show
+        // that it is under the cap.
+        let drained = if staged_backlog.is_some_and(|count| count > 0) && can_publish {
+            drain_staged_backlog(Arc::clone(&state), scheduler_params.clone()).await
+        } else {
+            false
+        };
+        let backlog_state = Arc::clone(&state);
+        let staged_backlog =
+            tokio::task::spawn_blocking(move || staged_backlog_count(&backlog_state))
+                .await
+                .unwrap_or_else(|join| {
+                    eprintln!("engram scheduler: backlog count panicked: {join}");
+                    None
+                });
+        if staged_backlog.is_none() {
+            eprintln!(
+                "engram scheduler: staged backlog unknown; skipping capture until it can be read"
+            );
+        } else if let Some(staged_backlog) =
+            staged_backlog.filter(|count| *count >= BACKPRESSURE_CAPTURE_LIMIT)
+        {
+            eprintln!(
+                "engram scheduler: {staged_backlog} staged generations await publish; \
+                 skipping capture until the backlog drains"
+            );
+        } else if !drained {
+            capture_scheduler_tick_with_evaluation(Arc::clone(&state), &inputs, prepared_capture)
+                .await;
+        }
+        // Last in the tick, so publish and capture always go first: the check
+        // holds the run guard while it reads, and a capture due on this tick
+        // has already run.
+        let network_allowed = matches!(
+            engram_core::scheduler::upload_gate(&inputs),
+            engram_core::scheduler::UploadGate::Upload
+        );
+        let verify_state = Arc::clone(&state);
+        let verify_params = scheduler_params.clone();
+        // Cloud reads use a blocking HTTP client, which must be created and
+        // dropped on the blocking pool.
+        let verified = tokio::task::spawn_blocking(move || {
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            if let Some(row) =
+                verify_state.scheduled_verify_tick(&verify_params, now_unix, network_allowed)
+            {
+                eprintln!(
+                    "engram scheduler: scheduled cloud verify of generation {:?}: {} ({})",
+                    row.generation,
+                    row.outcome.as_str(),
+                    row.skip_reason
+                        .as_deref()
+                        .or(row.scope.as_deref())
+                        .unwrap_or("")
+                );
+            }
+        })
+        .await;
+        if let Err(join) = verified {
+            eprintln!("engram scheduler: scheduled verify panicked: {join}");
+        }
+    }
+}
+
+impl EngramState {
+    pub(crate) fn capture_failure_gate_evaluation(&self) -> CaptureFailureGateEvaluation {
+        self.capture_failure_gate
+            .read()
+            .map(|evaluation| *evaluation)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn record_capture_failure_gate_evaluation(
+        &self,
+        halted: bool,
+    ) -> CaptureFailureGateEvaluation {
+        let evaluation = CaptureFailureGateEvaluation::evaluated(halted);
+        if let Ok(mut cached) = self.capture_failure_gate.write() {
+            *cached = evaluation;
+        }
+        evaluation
+    }
+}

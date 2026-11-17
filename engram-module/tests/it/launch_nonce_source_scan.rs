@@ -47,10 +47,11 @@ fn is_test_fixture(path: &Path) -> bool {
 const FORBIDDEN: [&str; 3] = ["SUBC_LAUNCH_NONCE", "LAUNCH_NONCE_ENV", "LAUNCH_NONCE_FD"];
 
 /// The accessor call, and the only files allowed to make it: the startup read
-/// for HELLO in `main.rs`, and the owner-call identity in `restore_unit.rs`.
+/// for HELLO in `startup/mod.rs`, and the module caller identity used to open
+/// routes to restored data's owner module in `restore_unit.rs`.
 const ACCESSOR_CALL: &str = "launch_nonce::launch_nonce(";
 const ACCESSOR_SITES: [&str; 2] = [
-    "engram-module/src/main.rs",
+    "engram-module/src/startup/mod.rs",
     "engram-module/src/restore_unit.rs",
 ];
 

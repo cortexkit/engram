@@ -1,0 +1,1104 @@
+pub(crate) mod chain;
+pub(crate) mod cloud_target;
+pub(crate) mod lifecycle;
+pub(crate) mod rotation;
+
+pub(crate) use chain::*;
+pub(crate) use cloud_target::*;
+pub(crate) use lifecycle::*;
+pub(crate) use rotation::*;
+
+use crate::*;
+
+/// Serializes the pending-row and keystore commits so concurrent enrollment
+/// requests cannot bind one ceremony's derivation seed to another's keystore.
+/// It is held across the ceremony's cloud calls on purpose: the pending row is
+/// written before the network step and the keystore after it, and releasing
+/// the lock between them would let a second ceremony interleave there. Only
+/// these rare interactive ceremonies wait on it, on blocking-pool threads.
+pub(crate) static GENESIS_CEREMONY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) const GENESIS_DERIVATION_CONTEXT: &str = "engram/v1/device-keyed-genesis-resume";
+
+pub(crate) const ROTATION_DERIVATION_CONTEXT: &str = "engram/v1/device-keyed-rotation-resume";
+
+pub(crate) struct RotationMaterial {
+    pub(crate) bmk: [u8; 32],
+    pub(crate) code: zeroize::Zeroizing<String>,
+    pub(crate) wrapper_locator: [u8; 32],
+    pub(crate) wrapper_wire: Vec<u8>,
+    pub(crate) control_record: Vec<u8>,
+}
+
+impl Drop for RotationMaterial {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.bmk.zeroize();
+        self.code.zeroize();
+    }
+}
+
+pub(crate) fn derive_device_keyed_bytes<const N: usize>(
+    context: &str,
+    device_seed: &[u8; 32],
+    account_id: &[u8; 16],
+    keyset_id: &[u8; 16],
+    derivation_seed: &[u8; 32],
+    key_epoch: u32,
+    label: &[u8],
+) -> [u8; N] {
+    let mut key = blake3::derive_key(context, device_seed);
+    let mut hasher = blake3::Hasher::new_keyed(&key);
+    use zeroize::Zeroize;
+    key.zeroize();
+    hasher.update(account_id);
+    hasher.update(keyset_id);
+    hasher.update(&key_epoch.to_le_bytes());
+    hasher.update(derivation_seed);
+    hasher.update(label);
+    let mut output = [0u8; N];
+    hasher.finalize_xof().fill(&mut output);
+    output
+}
+
+pub(crate) fn derived_genesis_code(
+    device_seed: &[u8; 32],
+    account_id: &[u8; 16],
+    keyset_id: &[u8; 16],
+    derivation_seed: &[u8; 32],
+) -> zeroize::Zeroizing<String> {
+    engram_core::wrapper::generate_code(&derive_device_keyed_bytes(
+        GENESIS_DERIVATION_CONTEXT,
+        device_seed,
+        account_id,
+        keyset_id,
+        derivation_seed,
+        0,
+        b"recovery-code",
+    ))
+}
+
+pub(crate) fn pending_genesis_response(
+    ks: &keystore::Keystore,
+    pending: &engram_store::PendingRecoveryConfirm,
+) -> Result<serde_json::Value, (String, String)> {
+    if pending.account_id != ks.account_id || pending.key_epoch != 0 {
+        return Err((
+            "enrollment_state_invalid".into(),
+            "pending recovery confirmation does not belong to this genesis ceremony".into(),
+        ));
+    }
+    let seed = pending.derivation_seed.ok_or((
+        "recovery_confirmation_pending".into(),
+        "the legacy enrollment recovery code was never journalled and cannot be displayed again"
+            .into(),
+    ))?;
+    let code = derived_genesis_code(&ks.device_seed, &ks.account_id, &ks.keyset_id, &seed);
+    let normalized = engram_core::wrapper::normalize_code(&code)
+        .map_err(|error| ("enrollment_state_invalid".into(), format!("{error:?}")))?;
+    if *blake3::hash(normalized.as_bytes()).as_bytes() != pending.code_hash {
+        return Err((
+            "enrollment_state_invalid".into(),
+            "pending recovery code no longer matches its device-keyed derivation".into(),
+        ));
+    }
+    let wrapper_ct_hash = blake3::hash(&ks.wrapper_wire);
+    Ok(json!({
+        "account": hex16(&ks.account_id),
+        "accountUlid": engram_core::ulid::encode(ks.account_id),
+        "engramBinding": {
+            "wrapper_locator": engram_core::jwt::b64url_encode(&ks.wrapper_locator),
+            "wrapper_ct_hash": engram_core::jwt::b64url_encode(wrapper_ct_hash.as_bytes()),
+            "genesis_hash": engram_core::jwt::b64url_encode(&ks.control_head),
+        },
+        "devicePseudonym": hex16(&ks.device_pseudonym),
+        "recoveryCode": code.as_str(),
+        "wrapperLocator": hex32(&ks.wrapper_locator),
+        // The wrapper and genesis record land with this device's first
+        // publish (the bootstrap branch of `publish_generation`).
+        "cloud": if ks.cloud_quota_bytes.is_some() {
+            "pending: the wrapper and genesis record upload with the first backup.publish"
+        } else {
+            "local_only"
+        },
+        "complete": false,
+        "recoveryConfirmationRequired": true,
+        "detail": "type the recovery code again with engram.recovery_confirm before treating enrollment as complete",
+    }))
+}
+
+pub(crate) fn keystore_genesis_wire(out: &engram_core::account::GenesisOutput) -> Vec<u8> {
+    engram_core::control::record_to_bytes(&out.genesis)
+}
+
+/// Extract the account identity from an account JWT's `sub` claim —
+/// CKCRED's account ULID (26-char Crockford) or the dev fixture's 32-char
+/// hex. No signature verification here: the module cannot and need not
+/// judge the token (the Worker edge does); this only READS the identity
+/// the enrollment must adopt so that edge binding can ever pass.
+pub(crate) fn account_id_from_jwt_sub(jwt: &str) -> Result<[u8; 16], (String, String)> {
+    let payload = jwt.split('.').nth(1).ok_or((
+        "account_jwt_invalid".to_string(),
+        "the account JWT is not a JWS (expected three dot-separated parts)".to_string(),
+    ))?;
+    let bytes = engram_core::jwt::b64url_decode(payload).ok_or((
+        "account_jwt_invalid".to_string(),
+        "the account JWT payload is not valid base64url".to_string(),
+    ))?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        (
+            "account_jwt_invalid".to_string(),
+            format!("the account JWT payload is not JSON: {error}"),
+        )
+    })?;
+    let sub = claims["sub"].as_str().ok_or((
+        "account_jwt_invalid".to_string(),
+        "the account JWT carries no sub claim".to_string(),
+    ))?;
+    if sub.len() == 32 && sub.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return hex_to_16(sub).ok_or((
+            "account_jwt_invalid".to_string(),
+            "the account JWT sub is not a valid hex account id".to_string(),
+        ));
+    }
+    engram_core::ulid::decode(sub).ok_or((
+        "account_jwt_invalid".to_string(),
+        format!("the account JWT sub is neither an account ULID nor 32-char hex: {sub:?}"),
+    ))
+}
+
+impl EngramState {
+    /// `engram.enroll` — the §2.5 genesis ceremony, local half: mint
+    /// everything, persist the keystore, return the recovery code +
+    /// genesis artifacts. The account identity is ADOPTED from the
+    /// CKCRED account JWT's `sub` (the account ULID): the Worker edge
+    /// binds every operation to `sub == account`, so a self-minted id
+    /// could never write. `localOnly: true` (tests/dev, no cloud)
+    /// self-mints explicitly instead.
+    pub(crate) fn enroll(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let Some(kf) = self.keystore.as_ref() else {
+            return Err((
+                "no_storage".into(),
+                "no managed storage: keystore has no home".into(),
+            ));
+        };
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let _ceremony_guard = GENESIS_CEREMONY_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = store.pending_recovery_confirm().map_err(store_error)?;
+        if let Some(ks) = kf
+            .load()
+            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?
+        {
+            if ks.genesis_recovery_confirmed {
+                if pending
+                    .as_ref()
+                    .is_some_and(|row| row.account_id == ks.account_id && row.key_epoch == 0)
+                {
+                    store
+                        .clear_pending_recovery_confirm()
+                        .map_err(store_error)?;
+                }
+                return Err(("already_enrolled".into(), "this device already holds a confirmed enrollment; unenroll is an explicit destructive operation".into()));
+            }
+            return match pending {
+                Some(ref row) if row.account_id == ks.account_id && row.key_epoch == 0 => {
+                    pending_genesis_response(&ks, row)
+                }
+                Some(_) => Err((
+                    "already_enrolled".into(),
+                    "this device already holds an enrollment with a different recovery confirmation pending".into(),
+                )),
+                None => Err((
+                    "recovery_confirmation_pending".into(),
+                    "this legacy enrollment has no journalled derivation seed, so its recovery code cannot be displayed again; confirm only from the originally recorded code"
+                        .into(),
+                )),
+            };
+        }
+
+        // A pending row without a keystore has no durable wrapper to preserve.
+        // It is the harmless pre-commit side of a crashed ceremony, so a fresh
+        // attempt may replace it before choosing its own device-keyed material.
+        if pending.is_some() {
+            store
+                .clear_pending_recovery_confirm()
+                .map_err(store_error)?;
+        }
+        let local_only = params["localOnly"].as_bool() == Some(true);
+        let cloud_quota_bytes = if local_only {
+            None
+        } else {
+            Some(
+                params
+                    .get("quotaBytes")
+                    .and_then(serde_json::Value::as_u64)
+                    .filter(|quota| *quota > 0)
+                    .ok_or((
+                        "quota_bytes_required".into(),
+                        "cloud enrollment requires an explicit positive quotaBytes value".into(),
+                    ))?,
+            )
+        };
+        let adopted_account = if local_only {
+            None
+        } else {
+            // A config that does not parse, or a jwtPath that exists and
+            // cannot be read, is named as such; only a genuinely absent JWT
+            // falls through to "pass accountJwt".
+            let configured_jwt = match params["accountJwt"].as_str() {
+                Some(jwt) => Some(jwt.to_string()),
+                None => match config::default_path().map(|path| config::load(&path)) {
+                    Some(Err(error)) => {
+                        return Err(("cloud_config_invalid".into(), format!("{error:?}")))
+                    }
+                    Some(Ok(Some(cfg))) => match cfg.jwt_path {
+                        Some(jwt_path) => read_configured_jwt(&jwt_path)?,
+                        None => None,
+                    },
+                    Some(Ok(None)) | None => None,
+                },
+            };
+            let jwt = configured_jwt.ok_or((
+                "account_jwt_required".into(),
+                "enrollment adopts the CKCRED account identity from the account JWT; \
+                     pass accountJwt (or configure jwtPath), or set localOnly:true for a \
+                     cloud-less enrollment"
+                    .into(),
+            ))?;
+            Some(account_id_from_jwt_sub(&jwt)?)
+        };
+        let rand = |n: usize| -> Result<Vec<u8>, (String, String)> {
+            let mut value = vec![0u8; n];
+            fill_random(&mut value)?;
+            Ok(value)
+        };
+        let to16 = |value: Vec<u8>| -> [u8; 16] { value.try_into().unwrap() };
+        let to32 = |value: Vec<u8>| -> [u8; 32] { value.try_into().unwrap() };
+        let account_id = match adopted_account {
+            Some(account_id) => account_id,
+            None => to16(rand(16)?),
+        };
+        let keyset_id = to16(rand(16)?);
+        let device_seed = to32(rand(32)?);
+        let derivation_seed = to32(rand(32)?);
+        let code = derive_device_keyed_bytes(
+            GENESIS_DERIVATION_CONTEXT,
+            &device_seed,
+            &account_id,
+            &keyset_id,
+            &derivation_seed,
+            0,
+            b"recovery-code",
+        );
+        let device_pseudonym = engram_core::cloud::sync::device_pseudonym(
+            &ed25519_dalek::SigningKey::from_bytes(&device_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let entropy = engram_core::account::GenesisEntropy {
+            bmk: to32(rand(32)?),
+            device_seed,
+            recovery_seed: to32(rand(32)?),
+            code,
+            device_pseudonym,
+            keyset_id,
+            wrapper_salt: to16(rand(16)?),
+            wrapper_nonce: rand(24)?.try_into().unwrap(),
+            locator_salt: to32(rand(32)?),
+        };
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_micros() as u64)
+            .unwrap_or(0);
+        let out = engram_core::account::create_account(
+            account_id,
+            entropy,
+            engram_core::wrapper::ArgonParams::default(),
+            ts,
+        )
+        .map_err(|error| {
+            (
+                "ceremony_failed".into(),
+                format!("genesis ceremony: {error:?}"),
+            )
+        })?;
+        let normalized =
+            engram_core::wrapper::normalize_code(&out.recovery_code).map_err(|error| {
+                (
+                    "ceremony_failed".into(),
+                    format!("recovery code: {error:?}"),
+                )
+            })?;
+        let pending = engram_store::PendingRecoveryConfirm {
+            account_id,
+            code_hash: *blake3::hash(normalized.as_bytes()).as_bytes(),
+            key_epoch: 0,
+            derivation_seed: Some(derivation_seed),
+            reset_record: None,
+            rekey_record: None,
+        };
+
+        // During enrollment, SQLite records only a non-secret PRF input;
+        // the keystore's device seed supplies the key for deriving the code.
+        // The pending row must commit first so a crash after the keystore write
+        // can reproduce the exact code needed to open the durable wrapper.
+        store
+            .put_pending_recovery_confirm(&pending)
+            .map_err(store_error)?;
+        let control_head = engram_core::control::record_hash(&out.genesis);
+        kf.store_genesis(
+            &out,
+            account_id,
+            keyset_id,
+            device_pseudonym,
+            control_head,
+            cloud_quota_bytes,
+        )
+        .map_err(|error| {
+            (
+                "keystore_failed".into(),
+                format!("persisting keystore: {error:?}"),
+            )
+        })?;
+        let ks = kf
+            .load()
+            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?
+            .ok_or((
+                "keystore_failed".into(),
+                "persisted enrollment disappeared".into(),
+            ))?;
+        pending_genesis_response(&ks, &pending)
+    }
+
+    pub(crate) fn enroll_request(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        if self.enrollment_checked()?.is_some() {
+            return Err((
+                "already_enrolled".into(),
+                "this device already holds an enrollment".into(),
+            ));
+        }
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let account_id = params["accountId"].as_str().and_then(hex_to_16).ok_or((
+            "invalid_request".into(),
+            "accountId must be 32 hex chars".into(),
+        ))?;
+        if let Some(pending) = store.pending_enrollment().map_err(store_error)? {
+            if pending.account_id == account_id {
+                return Ok(json!({
+                    "account": hex16(&account_id),
+                    "requestBlob": engram_core::jwt::b64url_encode(&pending.request_blob),
+                    "requestDigest": engram_core::jwt::b64url_encode(&pending.request_digest),
+                    "detail": "an enrollment request is already active; resume with this request blob",
+                }));
+            }
+            return Err((
+                "enrollment_pending".into(),
+                "an enrollment request is already active for another account".into(),
+            ));
+        }
+        let mut device_seed = [0u8; 32];
+        let mut ephemeral_secret = [0u8; 32];
+        getrandom::getrandom(&mut device_seed)
+            .map_err(|e| ("entropy_failed".into(), e.to_string()))?;
+        getrandom::getrandom(&mut ephemeral_secret)
+            .map_err(|e| ("entropy_failed".into(), e.to_string()))?;
+        let device_key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        let ephemeral = x25519_dalek::StaticSecret::from(ephemeral_secret);
+        let request = engram_core::enrollment::EnrollmentRequest::new(
+            account_id,
+            device_key.verifying_key().to_bytes(),
+            x25519_dalek::PublicKey::from(&ephemeral).to_bytes(),
+        );
+        let request_blob = request.encode();
+        let digest = engram_core::enrollment::EnrollmentRequest::digest(&request_blob);
+        store
+            .put_pending_enrollment(&engram_store::PendingEnrollmentRow {
+                account_id,
+                request_digest: digest,
+                request_blob: request_blob.clone(),
+                ephemeral_secret,
+                device_seed,
+            })
+            .map_err(store_error)?;
+        Ok(json!({
+            "account": hex16(&account_id),
+            "requestBlob": engram_core::jwt::b64url_encode(&request_blob),
+            "requestDigest": engram_core::jwt::b64url_encode(&digest),
+            "detail": "copy this request blob to an enrolled device; it will return a challenge SAS",
+        }))
+    }
+
+    pub(crate) fn enroll_challenge(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let ks = self.enrollment_checked()?.ok_or((
+            "not_enrolled".into(),
+            "an enrolled device must issue the enrollment challenge".into(),
+        ))?;
+        let request_blob = decode_blob(params, "requestBlob")?;
+        let request = engram_core::enrollment::EnrollmentRequest::decode(&request_blob)
+            .map_err(|e| ("invalid_request".into(), format!("request blob: {e}")))?;
+        if request.account_id != ks.account_id {
+            return Err((
+                "account_mismatch".into(),
+                "request belongs to another account".into(),
+            ));
+        }
+        let request_digest = engram_core::enrollment::EnrollmentRequest::digest(&request_blob);
+        if let Some(existing) = store
+            .enrollment_challenge_for_request(request_digest)
+            .map_err(store_error)?
+        {
+            let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+            let material = engram_core::enrollment::build_challenge(
+                &existing.request_blob,
+                device_key.verifying_key().to_bytes(),
+                existing.responder_ephemeral_secret,
+            )
+            .map_err(|e| {
+                (
+                    "challenge_invalid".into(),
+                    format!("persisted challenge: {e}"),
+                )
+            })?;
+            if material.challenge_wire != existing.challenge_blob
+                || material.transcript_hash != existing.transcript_hash
+            {
+                return Err((
+                    "challenge_invalid".into(),
+                    "persisted challenge cannot be re-derived".into(),
+                ));
+            }
+            return Ok(json!({
+                "account": hex16(&request.account_id),
+                "challengeId": engram_core::jwt::b64url_encode(&existing.challenge_id),
+                "challengeBlob": engram_core::jwt::b64url_encode(&existing.challenge_blob),
+                "sas": material.sas,
+                "sasDisplay": material.sas_display(),
+                "detail": "resume by comparing this persisted SAS with the new device",
+            }));
+        }
+        let mut responder_ephemeral_secret = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(&mut *responder_ephemeral_secret)
+            .map_err(|e| ("entropy_failed".into(), e.to_string()))?;
+        let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let material = engram_core::enrollment::build_challenge(
+            &request_blob,
+            device_key.verifying_key().to_bytes(),
+            *responder_ephemeral_secret,
+        )
+        .map_err(|e| ("challenge_rejected".into(), format!("{e}")))?;
+        let now = (now_micros() / 1_000_000) as i64;
+        store
+            .put_enrollment_challenge(&engram_store::EnrollmentChallengeRow {
+                challenge_id: material.challenge_digest,
+                account_id: request.account_id,
+                request_digest: engram_core::enrollment::EnrollmentRequest::digest(&request_blob),
+                request_blob: request_blob.clone(),
+                challenge_blob: material.challenge_wire.clone(),
+                responder_ephemeral_secret: *responder_ephemeral_secret,
+                transcript_hash: material.transcript_hash,
+                responder_signing_public: device_key.verifying_key().to_bytes(),
+                created_at: now,
+                expires_at: now + 15 * 60,
+            })
+            .map_err(store_error)?;
+        Ok(json!({
+            "account": hex16(&request.account_id),
+            "challengeId": engram_core::jwt::b64url_encode(&material.challenge_digest),
+            "challengeBlob": engram_core::jwt::b64url_encode(&material.challenge_wire),
+            "sas": material.sas,
+            "sasDisplay": material.sas_display(),
+            "detail": "compare this SAS with the new device before confirming enrollment",
+        }))
+    }
+
+    pub(crate) fn enroll_approve(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        if params["confirm"].as_bool() != Some(true) {
+            return Err((
+                "confirmation_required".into(),
+                "confirm:true is required only after both devices display the same SAS".into(),
+            ));
+        }
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let ks = self.enrollment_checked()?.ok_or((
+            "not_enrolled".into(),
+            "an enrolled device must approve this enrollment".into(),
+        ))?;
+        let challenge_id = decode_fixed_blob(params, "challengeId")?;
+
+        // A confirmed intent is the only resumability proof.  Do not infer
+        // intent from roster membership: a crash can leave a roster record
+        // committed before the approval blob reaches the new device.
+        let existing_intent = store.enrollment_intent(challenge_id).map_err(store_error)?;
+        // A fresh approval reads the target and chain once and hands both to
+        // the submit step below, rather than minting and downloading again.
+        let mut fresh_read: Option<(
+            cloud::CloudTarget,
+            Vec<engram_core::control::ControlRecord>,
+            engram_core::control::RosterState,
+        )> = None;
+        let intent = if let Some(intent) = existing_intent {
+            if intent.account_id != ks.account_id {
+                return Err((
+                    "account_mismatch".into(),
+                    "persisted enrollment intent belongs to another account".into(),
+                ));
+            }
+            let request_digest =
+                engram_core::enrollment::EnrollmentRequest::digest(&intent.request_blob);
+            let challenge_digest =
+                engram_core::enrollment::EnrollmentChallenge::digest(&intent.challenge_blob);
+            let transcript_hash = engram_core::enrollment::transcript_hash(
+                &intent.request_blob,
+                &intent.challenge_blob,
+            )
+            .map_err(|e| {
+                (
+                    "intent_invalid".into(),
+                    format!("persisted transcript: {e}"),
+                )
+            })?;
+            if intent.challenge_id != challenge_digest
+                || intent.request_digest != request_digest
+                || intent.transcript_hash != transcript_hash
+            {
+                return Err((
+                    "intent_invalid".into(),
+                    "persisted enrollment intent does not match its immutable blobs".into(),
+                ));
+            }
+            intent
+        } else {
+            let challenge = store
+                .enrollment_challenge(challenge_id)
+                .map_err(store_error)?
+                .ok_or((
+                    "enrollment_expired".into(),
+                    "the enrollment challenge is missing or expired".into(),
+                ))?;
+            let request =
+                engram_core::enrollment::EnrollmentRequest::decode(&challenge.request_blob)
+                    .map_err(|e| ("invalid_request".into(), format!("persisted request: {e}")))?;
+            let parsed_challenge =
+                engram_core::enrollment::EnrollmentChallenge::decode(&challenge.challenge_blob)
+                    .map_err(|e| {
+                        (
+                            "challenge_invalid".into(),
+                            format!("persisted challenge: {e}"),
+                        )
+                    })?;
+            if engram_core::enrollment::EnrollmentChallenge::digest(&challenge.challenge_blob)
+                != challenge.challenge_id
+                || parsed_challenge.request_digest
+                    != engram_core::enrollment::EnrollmentRequest::digest(&challenge.request_blob)
+                || challenge.transcript_hash
+                    != engram_core::enrollment::transcript_hash(
+                        &challenge.request_blob,
+                        &challenge.challenge_blob,
+                    )
+                    .map_err(|e| ("challenge_invalid".into(), format!("transcript: {e}")))?
+            {
+                return Err((
+                    "challenge_invalid".into(),
+                    "persisted challenge transcript does not match its request".into(),
+                ));
+            }
+            if parsed_challenge.responder_signing_public
+                != ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
+                    .verifying_key()
+                    .to_bytes()
+            {
+                return Err((
+                    "challenge_invalid".into(),
+                    "challenge was not issued by this device".into(),
+                ));
+            }
+            let Some(target) =
+                cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params))
+            else {
+                return Err((
+                    "cloud_required".into(),
+                    "enrollment approval requires the cloud control plane".into(),
+                ));
+            };
+            let wires = target
+                .get_chain(&ks.account_id, 0)
+                .map_err(cloud_route_error)?;
+            if wires.is_empty() {
+                return Err((
+                    "genesis_unresolved".into(),
+                    "enrollment is refused until genesis is resolved".into(),
+                ));
+            }
+            let chain = decode_verified_chain(&wires)?;
+            let roster = engram_core::control::verify_chain(&chain)
+                .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+            if roster.account_id != ks.account_id {
+                return Err((
+                    "account_mismatch".into(),
+                    "served control chain names another account".into(),
+                ));
+            }
+            // A key already in the roster with NO persisted intent is not a
+            // resumable ceremony (amendment E: never infer intent from roster
+            // membership). Refuse before any append — re-appending would be a
+            // duplicate ROSTER_ADD, and without the persisted intent this
+            // ceremony cannot prove it authored the existing record, so it
+            // must not re-deliver a transfer either.
+            if roster
+                .devices
+                .contains_key(&request.initiator_signing_public)
+            {
+                return Err((
+                    "already_enrolled".into(),
+                    "this device key is already on the roster and no matching enrollment intent \
+                     exists to resume; start a fresh enrollment"
+                        .into(),
+                ));
+            }
+            let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+            let pseudonym = fresh_pseudonym(&roster.devices);
+            let add = engram_core::control::sign_record(
+                roster.head,
+                roster.head_seq + 1,
+                &device_key,
+                engram_core::control::RecordBody::RosterAdd {
+                    new_pubkey: request.initiator_signing_public,
+                    device_pseudonym: pseudonym,
+                    ts: now_micros(),
+                },
+            );
+            admit_control_record(
+                &chain,
+                &add,
+                "new_key_refused",
+                "the enrolling device's key",
+            )?;
+            let now = (now_micros() / 1_000_000) as i64;
+            let intent = engram_store::EnrollmentIntentRow {
+                challenge_id,
+                account_id: ks.account_id,
+                request_digest: engram_core::enrollment::EnrollmentRequest::digest(
+                    &challenge.request_blob,
+                ),
+                request_blob: challenge.request_blob.clone(),
+                challenge_blob: challenge.challenge_blob.clone(),
+                responder_ephemeral_secret: challenge.responder_ephemeral_secret,
+                transcript_hash: challenge.transcript_hash,
+                responder_signing_public: parsed_challenge.responder_signing_public,
+                initiator_signing_public: request.initiator_signing_public,
+                initiator_ephemeral_public: request.initiator_ephemeral_public,
+                expected_head: roster.head,
+                expected_seq: roster.head_seq,
+                new_pseudonym: pseudonym,
+                record_wire: engram_core::control::record_to_bytes(&add),
+                created_at: now,
+                expires_at: now + 15 * 60,
+            };
+            store.put_enrollment_intent(&intent).map_err(store_error)?;
+            fresh_read = Some((target, chain, roster));
+            intent
+        };
+
+        let (target, chain, roster) = match fresh_read {
+            Some(read) => read,
+            None => {
+                let Some(target) =
+                    cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params))
+                else {
+                    return Err((
+                        "cloud_required".into(),
+                        "enrollment approval requires the cloud control plane".into(),
+                    ));
+                };
+                let wires = target
+                    .get_chain(&ks.account_id, 0)
+                    .map_err(cloud_route_error)?;
+                let chain = decode_verified_chain(&wires)?;
+                let roster = engram_core::control::verify_chain(&chain)
+                    .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+                if roster.account_id != ks.account_id {
+                    return Err((
+                        "account_mismatch".into(),
+                        "served control chain names another account".into(),
+                    ));
+                }
+                (target, chain, roster)
+            }
+        };
+        let intended = engram_core::control::record_from_bytes(&intent.record_wire).ok_or((
+            "intent_invalid".into(),
+            "persisted ROSTER_ADD is undecodable".into(),
+        ))?;
+        let committed = chain
+            .iter()
+            .any(|record| engram_core::control::record_to_bytes(record) == intent.record_wire);
+        if !committed {
+            if roster.head != intent.expected_head || roster.head_seq != intent.expected_seq {
+                return Err((
+                    "enrollment_conflict".into(),
+                    "the confirmed enrollment intent no longer names the cloud head".into(),
+                ));
+            }
+            // An intent persisted before admission existed is checked again
+            // here, before it is sent, rather than only at the readback.
+            admit_control_record(
+                &chain,
+                &intended,
+                "new_key_refused",
+                "the persisted enrollment's key",
+            )?;
+            let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+            target
+                .control_append(
+                    ks.account_id,
+                    &device_key,
+                    intent.expected_head,
+                    intent.record_wire.clone(),
+                )
+                .map_err(cloud_route_error)?;
+        }
+        let fresh_wires = target
+            .get_chain(&ks.account_id, 0)
+            .map_err(cloud_route_error)?;
+        let fresh_chain = decode_verified_chain(&fresh_wires)?;
+        if !fresh_chain
+            .iter()
+            .any(|record| engram_core::control::record_to_bytes(record) == intent.record_wire)
+        {
+            return Err((
+                "enrollment_conflict".into(),
+                "the intended ROSTER_ADD is not present in the cloud chain".into(),
+            ));
+        }
+        let fresh_roster = engram_core::control::verify_chain(&fresh_chain)
+            .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+        let intended_new_key = match intended.body {
+            engram_core::control::RecordBody::RosterAdd { new_pubkey, .. } => new_pubkey,
+            _ => {
+                return Err((
+                    "intent_invalid".into(),
+                    "enrollment intent is not a ROSTER_ADD".into(),
+                ))
+            }
+        };
+        if fresh_roster.devices.get(&intended_new_key) != Some(&intent.new_pseudonym) {
+            return Err((
+                "enrollment_conflict".into(),
+                "the committed ROSTER_ADD has unexpected roster data".into(),
+            ));
+        }
+        persist_verified_roster(kf, &fresh_roster)?;
+        let data_root = local_root_set(store)?
+            .canonical_bytes()
+            .map_err(|e| ("roots_invalid".into(), format!("{e:?}")))?;
+        let transfer = engram_core::enrollment::EnrollmentTransfer {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            bmks: ks.bmks.clone(),
+            genesis_wire: fresh_chain
+                .first()
+                .map(engram_core::control::record_to_bytes)
+                .unwrap_or_default(),
+            control_records: fresh_chain
+                .iter()
+                .map(engram_core::control::record_to_bytes)
+                .collect(),
+            last_data_root: data_root,
+            last_control_root: fresh_roster.head,
+            token_roots: local_token_roots(store).map_err(store_error)?,
+            // Preserve the enrollment wire field; session retirement has no emitter.
+            retired_terminal_roots: Vec::new(),
+        };
+        let approve_blob = engram_core::enrollment::seal_approve_blob(
+            &intent.request_blob,
+            &intent.challenge_blob,
+            intent.responder_ephemeral_secret,
+            &transfer,
+        )
+        .map_err(|e| ("transfer_failed".into(), format!("{e}")))?;
+        Ok(json!({
+            "account": hex16(&ks.account_id),
+            "devicePseudonym": hex16(&intent.new_pseudonym),
+            "challengeId": engram_core::jwt::b64url_encode(&intent.challenge_id),
+            "approveBlob": engram_core::jwt::b64url_encode(&approve_blob),
+            "detail": "copy this approval blob back to the new device; it is bound to the displayed challenge",
+        }))
+    }
+
+    pub(crate) fn enroll_complete(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        if self.enrollment_checked()?.is_some() {
+            return Err((
+                "already_enrolled".into(),
+                "this device already holds an enrollment".into(),
+            ));
+        }
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let pending = store.pending_enrollment().map_err(store_error)?.ok_or((
+            "enrollment_missing".into(),
+            "no pending enrollment request".into(),
+        ))?;
+        let request = engram_core::enrollment::EnrollmentRequest::decode(&pending.request_blob)
+            .map_err(|e| ("enrollment_invalid".into(), format!("pending request: {e}")))?;
+        if engram_core::enrollment::EnrollmentRequest::digest(&pending.request_blob)
+            != pending.request_digest
+        {
+            return Err((
+                "enrollment_invalid".into(),
+                "pending request digest changed".into(),
+            ));
+        }
+        let challenge_blob = decode_blob(params, "challengeBlob")?;
+        let challenge = engram_core::enrollment::open_challenge(
+            &pending.request_blob,
+            pending.ephemeral_secret,
+            &challenge_blob,
+        )
+        .map_err(|e| ("challenge_rejected".into(), format!("challenge: {e}")))?;
+        let Some(approve_blob_value) = params["approveBlob"].as_str() else {
+            return Ok(json!({
+                "challengeId": engram_core::jwt::b64url_encode(&challenge.challenge_digest),
+                "sas": challenge.sas,
+                "sasDisplay": challenge.sas_display(),
+                "detail": "compare this SAS with the approver before submitting the approval blob",
+            }));
+        };
+        let approve_blob = engram_core::jwt::b64url_decode(approve_blob_value).ok_or((
+            "invalid_request".into(),
+            "approveBlob is not valid base64url".into(),
+        ))?;
+        let transfer = engram_core::enrollment::open_approve_blob(
+            &pending.request_blob,
+            pending.ephemeral_secret,
+            &challenge_blob,
+            &approve_blob,
+        )
+        .map_err(|e| {
+            (
+                "transfer_rejected".into(),
+                format!("approval authentication: {e}"),
+            )
+        })?;
+        if challenge.transcript_hash
+            != engram_core::enrollment::transcript_hash(&pending.request_blob, &challenge_blob)
+                .map_err(|e| ("challenge_invalid".into(), format!("transcript: {e}")))?
+        {
+            return Err((
+                "challenge_invalid".into(),
+                "challenge transcript changed during approval".into(),
+            ));
+        }
+        if transfer.account_id != pending.account_id || transfer.keyset_id == [0u8; 16] {
+            return Err((
+                "transfer_invalid".into(),
+                "approval account or keyset binding failed".into(),
+            ));
+        }
+        let device_key = ed25519_dalek::SigningKey::from_bytes(&pending.device_seed);
+        if request.initiator_signing_public != device_key.verifying_key().to_bytes() {
+            return Err((
+                "enrollment_invalid".into(),
+                "pending signing key does not match request".into(),
+            ));
+        }
+        let transferred_chain = decode_verified_chain(&transfer.control_records)?;
+        let transferred_roster = engram_core::control::verify_chain(&transferred_chain)
+            .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+        let genesis_wire = transferred_chain
+            .first()
+            .map(engram_core::control::record_to_bytes)
+            .ok_or(("chain_invalid".into(), "empty control chain".into()))?;
+        if transfer.genesis_wire != genesis_wire
+            || transfer.last_control_root != transferred_roster.head
+        {
+            return Err((
+                "chain_invalid".into(),
+                "transfer genesis or control root does not match the verified chain".into(),
+            ));
+        }
+        if transferred_roster.account_id != transfer.account_id
+            || transferred_roster.keyset_id != transfer.keyset_id
+        {
+            return Err((
+                "account_mismatch".into(),
+                "transferred chain identity does not match the transfer".into(),
+            ));
+        }
+
+        // Approval already enrolled this key in the cloud. Use its possession
+        // proof, not an account JWT, to learn the live head and mint a read token.
+        // This candidate stays in memory until every cloud/transfer check passes;
+        // a failed read must leave the pending request usable with the same blobs.
+        let mut ks = keystore::Keystore {
+            unknown: Default::default(),
+            account_id: transfer.account_id,
+            keyset_id: transfer.keyset_id,
+            device_pseudonym: transferred_roster
+                .devices
+                .get(&device_key.verifying_key().to_bytes())
+                .copied()
+                .ok_or((
+                    "enrollment_rejected".into(),
+                    "the transferred control chain does not contain this device".into(),
+                ))?,
+            device_seed: pending.device_seed,
+            pending_device_seed: None,
+            bmks: transfer.bmks.clone(),
+            wrapper_locator: transferred_roster.wrapper_locator,
+            control_head: transferred_roster.head,
+            control_seq: transferred_roster.head_seq,
+            genesis_wire,
+            wrapper_wire: Vec::new(),
+            roster_devices: Vec::new(),
+            cloud_purged: false,
+            genesis_recovery_confirmed: true,
+            account_generation: 0,
+            cloud_quota_bytes: None,
+            // Joining through the cloud's roster is proof the account is a
+            // cloud account; only the creating device records a quota.
+            cloud_account: true,
+        };
+
+        // The approver is not a trust anchor for the control chain.  Fetch the
+        // account chain from the cloud and require the transferred chain to be
+        // its exact prefix; a valid-looking shadow/forked chain is rejected.
+        let target = cloud_target(params).ok_or((
+            "cloud_required".into(),
+            "enrollment completion requires the cloud control plane".into(),
+        ))?;
+        let synced = target.sync_state(&ks).map_err(cloud_route_error)?;
+        if synced.chain_tail.last().map(Vec::as_slice) != Some(synced.current_head.as_slice()) {
+            return Err((
+                "chain_invalid".into(),
+                "sealed sync reply did not end at its declared control head".into(),
+            ));
+        }
+        let synced_generation = u32::try_from(synced.account_generation).map_err(|_| {
+            (
+                "cloud_sync_failed".into(),
+                "sealed sync account generation exceeds the client range".into(),
+            )
+        })?;
+        target
+            .mint_with_synced_head(&ks, synced.current_head, synced_generation)
+            .map_err(cloud_route_error)?;
+        let cloud_wires = target
+            .get_chain(&pending.account_id, 0)
+            .map_err(cloud_route_error)?;
+        let cloud_chain = decode_verified_chain(&cloud_wires)?;
+        if cloud_chain.len() < transferred_chain.len()
+            || transferred_chain
+                .iter()
+                .zip(cloud_chain.iter())
+                .any(|(left, right)| {
+                    engram_core::control::record_to_bytes(left)
+                        != engram_core::control::record_to_bytes(right)
+                })
+        {
+            return Err((
+                "chain_fork".into(),
+                "approval chain is not a prefix of the cloud-served control chain".into(),
+            ));
+        }
+        let cloud_roster = engram_core::control::verify_chain(&cloud_chain)
+            .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+        if cloud_roster.head != synced.current_head {
+            return Err((
+                "chain_equivocation_detected".into(),
+                "paged chain head disagrees with the sealed sync response".into(),
+            ));
+        }
+        if cloud_roster.account_id != pending.account_id
+            || cloud_roster.keyset_id != transfer.keyset_id
+        {
+            return Err((
+                "account_mismatch".into(),
+                "cloud chain identity does not match the enrollment".into(),
+            ));
+        }
+        engram_core::account::verify_transferred_bmks(&cloud_roster, &transfer.bmks)
+            .map_err(|e| ("bmk_mismatch".into(), format!("{e:?}")))?;
+        let device_pseudonym = cloud_roster
+            .devices
+            .get(&device_key.verifying_key().to_bytes())
+            .copied()
+            .ok_or((
+                "enrollment_rejected".into(),
+                "the cloud control chain does not contain this device at its head".into(),
+            ))?;
+        engram_core::roots::RootSet::decode(&transfer.last_data_root).map_err(|e| {
+            (
+                "roots_invalid".into(),
+                format!("transferred data roots: {e:?}"),
+            )
+        })?;
+        ks.device_pseudonym = device_pseudonym;
+        ks.wrapper_locator = cloud_roster.wrapper_locator;
+        ks.control_head = cloud_roster.head;
+        ks.control_seq = cloud_roster.head_seq;
+        ks.roster_devices = cloud_roster
+            .devices
+            .iter()
+            .map(|(pk, ps)| (*pk, *ps))
+            .collect();
+        ks.account_generation = synced_generation;
+        kf.store_recovered(&ks)
+            .map_err(|e| ("keystore_failed".into(), format!("{e:?}")))?;
+        store
+            .put_root_set(&transfer.last_data_root)
+            .map_err(store_error)?;
+        store
+            .clear_pending_enrollment(pending.request_digest)
+            .map_err(store_error)?;
+        Ok(json!({
+            "account": hex16(&transfer.account_id),
+            "devicePseudonym": hex16(&device_pseudonym),
+            "enrolled": true,
+            "epochs": transfer.bmks.iter().map(|(epoch, _)| *epoch).collect::<Vec<_>>(),
+            "sas": challenge.sas,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests;
