@@ -773,6 +773,7 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
 
 #[test]
 fn test_pagemap_cp2p_test_9_repack_progress() {
+    // Exercise the historical 256-page planner geometry explicitly.
     let slab_pages = 256;
     let page_count = 1000u32;
     let c = (page_count as usize).div_ceil(slab_pages); // 4
@@ -1584,7 +1585,7 @@ fn test_pagemap_repack_cap_escalation() {
         wire_b3: [0; 32],
     };
     let page_count = 1000u32;
-    let slab_pages = 256;
+    let slab_pages = engram_core::capture_db::slab_pages_for(4096);
     let mut rows = BTreeMap::new();
     for p in 0..page_count {
         let slab_id = ((p / 50) as u128 + 1).to_le_bytes();
@@ -1628,7 +1629,7 @@ fn test_pagemap_repack_cap_escalation() {
         rows,
     };
     let dirty = BTreeSet::new();
-    // 20 slabs of 50 live pages over 1000 pages (C = 4). The 2C rule alone
+    // 20 slabs of 50 live pages over 1000 pages (C = 1). The 2C rule alone
     // selects 2 slabs: 18 survivors + 1 stream slab, and the Patch adds a root
     // to the one head map object, so 21 closure objects.
     let unpressured = plan_repack_selection(
@@ -1658,8 +1659,8 @@ fn test_pagemap_repack_cap_escalation() {
         "a target the rule already meets changes nothing"
     );
 
-    // Target 10: escalation selects 12 more slabs. 6 survivors plus
-    // ceil(700 / 256) = 3 stream slabs; 700 moved rows are over half the file,
+    // Target 10: escalation selects 10 more slabs. 8 survivors plus
+    // one stream slab; 600 moved rows are over half the file,
     // so the map re-bases to one object and drops the head's chain.
     let repack = plan_repack_selection(
         &map,
@@ -1671,10 +1672,10 @@ fn test_pagemap_repack_cap_escalation() {
         Some(10),
     );
     assert!(repack.escalated);
-    assert_eq!(repack.escalation_slabs, 12);
-    assert_eq!(repack.escalation_pages, 600);
+    assert_eq!(repack.escalation_slabs, 10);
+    assert_eq!(repack.escalation_pages, 500);
     assert!(repack.is_base);
-    assert_eq!(repack.l_after_projected, 6 + 3);
+    assert_eq!(repack.l_after_projected, 8 + 1);
     assert_eq!(repack.projected_closure, 10);
 
     // An unreachable target consolidates fully: one slot per distinct page in
@@ -1702,7 +1703,7 @@ fn test_pagemap_repack_cap_escalation() {
         floor.projected_closure,
         engram_core::capture_db::page_db_geometric_closure(page_count as u64, 4096)
     );
-    assert_eq!(floor.projected_closure, 4 + 1);
+    assert_eq!(floor.projected_closure, 1 + 1);
 }
 
 /// Escalation must also count, and be able to shed, a slab whose every old
@@ -2037,7 +2038,7 @@ fn a_cached_head_map_is_returned_only_for_its_exact_key() {
     );
 }
 
-/// A materialised map of `pages` rows, 256 pages to a slab, built directly
+/// A historical materialised map of `pages` rows, 256 pages to a slab, built directly
 /// rather than captured: a database this size would take minutes to write.
 fn synthetic_head_map(entry_id: &str, pages: u32) -> MaterializedPageMap {
     let slab = |n: u32| {

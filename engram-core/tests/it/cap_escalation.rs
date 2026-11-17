@@ -580,9 +580,9 @@ fn a_page_db_whose_own_consolidated_closure_cannot_fit_is_refused_typed_with_not
     let fleet = fleet("single", 4);
     let (entry_id, path) = &fleet.page_dbs[0];
     let head = &fleet.heads.0[entry_id];
-    // Free about 500 pages (four rows to a page), which `secure_delete`
-    // zero-fills, so the entry's content needs fewer slabs than its pages.
-    free_pages(&fleet._connections[0], 1, 2_000);
+    // Free about 1,000 pages (four rows to a page), which `secure_delete`
+    // zero-fills, so the content drops below a 1,024-page slab boundary.
+    free_pages(&fleet._connections[0], 1, 4_000);
     let conn = Connection::open(path).unwrap();
     let pages: u64 = conn
         .query_row("PRAGMA page_count", [], |row| row.get(0))
@@ -691,7 +691,7 @@ fn measure_escalation_cost_on_a_fragmented_database() {
     eprintln!(
         "{pages} pages, C = {}, minimum closure {minimum}; unescalated: closure {natural}, \
          {} slabs written, {} repacked, {} bytes staged",
-        pages.div_ceil(256),
+        pages.div_ceil(engram_core::capture_db::slab_pages_for(4096) as u64),
         unescalated.status.slabs_written,
         unescalated.status.repacked_slabs,
         wire(&unescalated),
