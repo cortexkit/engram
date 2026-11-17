@@ -161,6 +161,8 @@ fn death_time_tsv_and_argument_validation() {
         "--nights 0",
         "--death-times f --initial-dead-age-days 1",
         "--copied a/store=3",
+        "--entries a/store,,b/store",
+        "--entries a/store,a/store",
     ] {
         assert!(input::Options::parse(
             format!("{args} {bad}")
@@ -169,6 +171,181 @@ fn death_time_tsv_and_argument_validation() {
         )
         .is_err());
     }
+    let parsed = input::Options::parse(
+        format!("{args} --entries a/store,b/store --page-map-cache cache")
+            .split_whitespace()
+            .map(str::to_owned),
+    )
+    .unwrap();
+    assert_eq!(
+        parsed.entries.unwrap(),
+        BTreeSet::from(["a/store".into(), "b/store".into()])
+    );
+    assert_eq!(parsed.page_map_cache.unwrap(), PathBuf::from("cache"));
+}
+
+#[test]
+fn cache_fallback_requires_exact_tip_and_respects_entry_selection() {
+    use engram_core::capture_db::{PageMapCache, PageMapCacheKey};
+
+    let scratch = Scratch::new();
+    let old = staging(&scratch.0.join("staging/previous"));
+    let current = staging(&scratch.0.join("staging/head"));
+    fs::create_dir_all(&old.dir).unwrap();
+    fs::create_dir_all(&current.dir).unwrap();
+    let path = scratch.0.join("source.db");
+    let mut db = database(&path, 2200);
+    let mut mint = ids();
+    let mut bases = BTreeMap::new();
+    for entry in ["a/store", "b/store"] {
+        let capture = old.capture_page_db(entry, &path, &mut mint, None).unwrap();
+        bases.insert(entry, old.materialize_head_map(&capture.map_tip).unwrap());
+    }
+    rewrite(&mut db, 1, 35, 1);
+    let mut journal = engram_core::staging::Journal {
+        module_id: "fixture".into(),
+        complete: true,
+        ..Default::default()
+    };
+    for (entry, base) in &bases {
+        let capture = current
+            .capture_page_db(entry, &path, &mut mint, Some(base))
+            .unwrap();
+        assert!(!capture.status.is_base);
+        journal.entries.insert((*entry).into(), capture.items);
+    }
+    current.write_journal(&journal, &mut mint, &[]).unwrap();
+    let keys = input::Keys {
+        account_id: current.account_id,
+        keyset_id: current.keyset_id,
+        bmks: vec![(0, BMK)],
+    };
+    let cache_dir = scratch.0.join("page-map-cache");
+    let cache = PageMapCache {
+        dir: cache_dir.clone(),
+        bmk: &BMK,
+        account_id: keys.account_id,
+        keyset_id: keys.keyset_id,
+    };
+    let reader = input::Reader::new(&current.dir, &keys, Some(&cache_dir)).unwrap();
+    let items = &journal.entries["a/store"];
+    let expected = reader.head("a/store", items).unwrap().unwrap();
+    assert_eq!(expected.source, "staging");
+    let key = PageMapCacheKey {
+        entry_id: "a/store".into(),
+        head_manifest_id: [0x77; 16],
+        tip_digest: expected.map.tip_ref.digest,
+    };
+    let old_key = PageMapCacheKey {
+        tip_digest: bases["a/store"].tip_ref.digest,
+        ..key.clone()
+    };
+    cache.store(&old_key, &bases["a/store"]).unwrap();
+    // A readable staged chain wins even when the optional cache is stale.
+    assert_eq!(
+        reader.head("a/store", items).unwrap().unwrap().source,
+        "staging"
+    );
+    cache.store(&key, &expected.map).unwrap();
+    fs::remove_dir_all(&old.dir).unwrap();
+    let uncached = input::Reader::new(&current.dir, &keys, None).unwrap();
+    let error = uncached.head("a/store", items).err().unwrap().to_string();
+    assert!(error.contains("unavailable in local staging"), "{error}");
+    let before = fingerprint(&scratch.0);
+    let loaded = reader.head("a/store", items).unwrap().unwrap();
+    assert_eq!(loaded.source, "page-map-cache");
+    assert_eq!(loaded.map.tip_ref, expected.map.tip_ref);
+    assert_eq!(loaded.map.rows, expected.map.rows);
+    assert_eq!(loaded.map.map_object_count, expected.map.map_object_count);
+    assert_eq!(
+        before,
+        fingerprint(&scratch.0),
+        "cache fallback must only read"
+    );
+
+    let keyfile = scratch.0.join("keystore.json");
+    fs::write(
+        &keyfile,
+        serde_json::to_vec(&serde_json::json!({
+            "account_id": keys.account_id, "keyset_id": keys.keyset_id, "bmks": [(0, BMK)],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&keyfile, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut options = input::Options {
+        staging: current.dir.clone(),
+        keystore: keyfile,
+        page_map_cache: Some(cache_dir.clone()),
+        entries: Some(BTreeSet::from(["a/store".into()])),
+        nights: 2,
+        copied: BTreeMap::from([("a/store".into(), 0), ("b/store".into(), 0)]),
+        mean: 16.0,
+        ratio: 0.35,
+        death_times: None,
+        initial_age_days: 0,
+        start_ms: START,
+        seed: 37,
+    };
+    let before = fingerprint(&scratch.0);
+    run(&options).unwrap();
+    assert_eq!(before, fingerprint(&scratch.0));
+    // The other entry cannot load its chain and has no cache. Selecting just
+    // the good entry must avoid opening the bad entry at all.
+    options.entries = None;
+    let error = run(&options).unwrap_err().to_string();
+    assert!(error.contains("b/store"), "{error}");
+    options.entries = Some(BTreeSet::from(["missing/store".into()]));
+    assert!(run(&options).unwrap_err().to_string().contains("--entries"));
+
+    cache.store(&old_key, &bases["a/store"]).unwrap();
+    let error = reader.head("a/store", items).err().unwrap().to_string();
+    assert!(
+        error.contains("cached head does not match journal tip"),
+        "{error}"
+    );
+    // Neither equal content under a different object id nor a different
+    // content digest under the same id is the journal's exact tip.
+    for change_id in [true, false] {
+        let mut wrong = expected.map.clone();
+        if change_id {
+            wrong.tip_ref.object_id[0] ^= 1;
+        } else {
+            wrong.tip_ref.digest[0] ^= 1;
+        }
+        let wrong_key = PageMapCacheKey {
+            tip_digest: wrong.tip_ref.digest,
+            ..key.clone()
+        };
+        cache.store(&wrong_key, &wrong).unwrap();
+        assert!(
+            cache.load_any("a/store").is_some(),
+            "mismatch fixture must pass cache validation"
+        );
+        let error = reader.head("a/store", items).err().unwrap().to_string();
+        assert!(
+            error.contains("cached head does not match journal tip"),
+            "{error}"
+        );
+    }
+    cache.store(&key, &expected.map).unwrap();
+    let cached_file = fs::read_dir(&cache_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "pagemap"))
+        .unwrap();
+    let mut wire = fs::read(&cached_file).unwrap();
+    *wire.last_mut().unwrap() ^= 1;
+    fs::write(cached_file, wire).unwrap();
+    let error = reader.head("a/store", items).err().unwrap().to_string();
+    assert!(
+        error.contains("cache unavailable or failed validation"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -217,6 +394,8 @@ fn two_entry_target_256_control_matches_real_capture() {
     let options = input::Options {
         staging: current.dir.clone(),
         keystore: keyfile.clone(),
+        page_map_cache: None,
+        entries: None,
         nights: 20,
         copied: BTreeMap::from([("a/store".into(), 120), ("b/store".into(), 120)]),
         mean: 16.0,
@@ -238,7 +417,7 @@ fn two_entry_target_256_control_matches_real_capture() {
         input::journal(&current.dir, &keys).unwrap().entries.len(),
         2
     );
-    let reader = input::Reader::new(&current.dir, &keys).unwrap();
+    let reader = input::Reader::new(&current.dir, &keys, None).unwrap();
     for (entry, items) in &journal.entries {
         let initial = reader.head(entry, items).unwrap().unwrap().map;
         let deaths: BTreeMap<_, _> = dead_page_slabs(&initial)

@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use engram_core::capture_db::dead_page_slabs;
+use engram_core::envelope::ObjectType;
 
 #[path = "slab_target_sim/input.rs"]
 mod input;
@@ -18,7 +19,38 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn run(options: &input::Options) -> Result<()> {
     let keys = input::Keys::load(&options.keystore)?;
     let journal = input::journal(&options.staging, &keys)?;
-    let reader = input::Reader::new(&options.staging, &keys)?;
+    let reader = input::Reader::new(&options.staging, &keys, options.page_map_cache.as_deref())?;
+    let page_db_entries: BTreeSet<_> = journal
+        .entries
+        .iter()
+        .filter(|(_, items)| {
+            items.iter().any(|item| {
+                item.is_db
+                    && item
+                        .chunks
+                        .iter()
+                        .any(|c| c.object_type == ObjectType::PageMap)
+            })
+        })
+        .map(|(entry, _)| entry.clone())
+        .collect();
+    if let Some(entries) = &options.entries {
+        for entry in entries {
+            if !page_db_entries.contains(entry) {
+                return Err(format!(
+                    "--entries names an entry absent from the journal's PageDb entries: {entry}"
+                )
+                .into());
+            }
+        }
+    }
+    if options
+        .copied
+        .keys()
+        .any(|entry| !page_db_entries.contains(entry))
+    {
+        return Err("--copied names an entry absent from the journal's PageDb entries".into());
+    }
     let deaths = options
         .death_times
         .as_ref()
@@ -51,9 +83,17 @@ fn run(options: &input::Options) -> Result<()> {
     println!("entry\ttarget\teffective_pages\tnight\tdirty_pages\tobjects_emitted\tnew_slabs\tslabs_repacked\tage_slabs\tredundancy_slabs\tslab_raw_bytes\tslab_wire_bytes_est\tmap_wire_bytes_est\tupload_bytes_est\tbase\tclosure\toversized_slabs_est");
     let mut seen = BTreeSet::new();
     for (entry, items) in &journal.entries {
+        if options
+            .entries
+            .as_ref()
+            .is_some_and(|selected| !selected.contains(entry))
+        {
+            continue;
+        }
         let Some(head) = reader.head(entry, items)? else {
             continue;
         };
+        println!("# entry={entry} head-source={}", head.source);
         seen.insert(entry.clone());
         let copied = *options
             .copied
@@ -114,10 +154,7 @@ fn run(options: &input::Options) -> Result<()> {
         }
     }
     if seen.is_empty() {
-        return Err("journal contains no PageDb entries".into());
-    }
-    if options.copied.keys().any(|entry| !seen.contains(entry)) {
-        return Err("--copied names an entry absent from the journal's PageDb entries".into());
+        return Err("selection contains no PageDb entries".into());
     }
     Ok(())
 }

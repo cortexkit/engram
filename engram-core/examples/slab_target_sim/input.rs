@@ -1,12 +1,14 @@
 //! Read-only command-line and authenticated staging input.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use engram_core::capture_db::{materialize_page_map, MaterializedPageMap, PageMapError};
+use engram_core::capture_db::{
+    materialize_page_map, MaterializedPageMap, PageMapCache, PageMapError,
+};
 use engram_core::commit::ObjRef;
 use engram_core::envelope::{open, parse_header, wire_cap, Encoding, ObjectContext, ObjectType};
 use engram_core::staging::{Journal, Staging};
@@ -17,12 +19,15 @@ use super::Result;
 pub const USAGE: &str = "slab_target_sim --staging <generation-dir> --keystore <keystore.json> \
     --nights <N> --copied <entry_id=count> [--copied <entry_id=count> ...] \
     --mean-range <pages> --wire-ratio <sealed-slab-bytes/raw-slab-bytes> \
+    [--page-map-cache <dir>] [--entries <entry_id,entry_id>] \
     [--death-times <headerless.tsv> | --initial-dead-age-days <days>] \
     [--start-ms <unix-ms>] [--seed <u64>]";
 
 pub struct Options {
     pub staging: PathBuf,
     pub keystore: PathBuf,
+    pub page_map_cache: Option<PathBuf>,
+    pub entries: Option<BTreeSet<String>>,
     pub nights: usize,
     pub copied: BTreeMap<String, usize>,
     pub mean: f64,
@@ -37,6 +42,8 @@ impl Options {
     pub fn parse(args: impl Iterator<Item = String>) -> Result<Self> {
         let mut staging = None;
         let mut keystore = None;
+        let mut page_map_cache = None;
+        let mut entries = None;
         let mut nights = None;
         let mut copied = BTreeMap::new();
         let mut mean = None;
@@ -53,6 +60,16 @@ impl Options {
             match arg.as_str() {
                 "--staging" => staging = Some(PathBuf::from(value)),
                 "--keystore" => keystore = Some(PathBuf::from(value)),
+                "--page-map-cache" => page_map_cache = Some(PathBuf::from(value)),
+                "--entries" => {
+                    let mut selected = BTreeSet::new();
+                    for entry in value.split(',').map(str::trim) {
+                        if entry.is_empty() || !selected.insert(entry.to_owned()) {
+                            return Err("empty or duplicate --entries entry".into());
+                        }
+                    }
+                    entries = Some(selected);
+                }
                 "--nights" => nights = Some(value.parse()?),
                 "--copied" => {
                     let (entry, count) = value.rsplit_once('=').ok_or("expected entry_id=count")?;
@@ -82,6 +99,8 @@ impl Options {
         Ok(Self {
             staging: staging.ok_or("--staging is required")?,
             keystore: keystore.ok_or("--keystore is required")?,
+            page_map_cache,
+            entries,
             nights,
             copied,
             mean,
@@ -167,6 +186,7 @@ pub fn read_deaths(path: &Path) -> Result<DeathTimes> {
 pub struct Head {
     pub entry: String,
     pub map: MaterializedPageMap,
+    pub source: &'static str,
 }
 
 pub fn journal(dir: &Path, keys: &Keys) -> Result<Journal> {
@@ -192,10 +212,11 @@ pub fn journal(dir: &Path, keys: &Keys) -> Result<Journal> {
 pub struct Reader<'a> {
     keys: &'a Keys,
     dirs: Vec<PathBuf>,
+    cache: Option<PageMapCache<'a>>,
 }
 
 impl<'a> Reader<'a> {
-    pub fn new(dir: &Path, keys: &'a Keys) -> Result<Self> {
+    pub fn new(dir: &Path, keys: &'a Keys, cache_dir: Option<&Path>) -> Result<Self> {
         let dir = dir.canonicalize()?;
         let mut dirs = vec![dir.clone()];
         // A Patch may name maps in earlier generation directories. Search the
@@ -211,7 +232,17 @@ impl<'a> Reader<'a> {
         }
         siblings.sort();
         dirs.extend(siblings);
-        Ok(Self { keys, dirs })
+        let cache = cache_dir
+            .map(|dir| -> Result<_> {
+                Ok(PageMapCache {
+                    dir: dir.to_owned(),
+                    bmk: keys.bmk(0)?,
+                    account_id: keys.account_id,
+                    keyset_id: keys.keyset_id,
+                })
+            })
+            .transpose()?;
+        Ok(Self { keys, dirs, cache })
     }
 
     fn map(&self, reference: &ObjRef) -> std::result::Result<Vec<u8>, PageMapError> {
@@ -288,7 +319,23 @@ impl<'a> Reader<'a> {
             wire_len: tip.wire_len.ok_or("tip has no wire length")?,
             wire_b3: tip.wire_b3.ok_or("tip has no wire hash")?,
         };
-        let map = materialize_page_map(&tip, &|r| self.map(r))?;
+        let (map, source) = match materialize_page_map(&tip, &|r| self.map(r)) {
+            Ok(map) => (map, "staging"),
+            Err(staging_error) => {
+                let Some(cache) = &self.cache else {
+                    return Err(staging_error.into());
+                };
+                // Use the production authenticated cache reader. A stale map is
+                // not a substitute for a missing chain: it must be this exact tip.
+                let (_, map) = cache.load_any(entry).ok_or_else(|| format!(
+                    "{entry}: staging head unavailable ({staging_error}); page-map cache unavailable or failed validation"
+                ))?;
+                if map.tip_ref != tip {
+                    return Err(format!("{entry}: cached head does not match journal tip; staging head unavailable ({staging_error})").into());
+                }
+                (map, "page-map-cache")
+            }
+        };
         if map.header.entry_id != entry {
             return Err("journal entry and map entry disagree".into());
         }
@@ -298,6 +345,7 @@ impl<'a> Reader<'a> {
         Ok(Some(Head {
             entry: entry.to_owned(),
             map,
+            source,
         }))
     }
 }
