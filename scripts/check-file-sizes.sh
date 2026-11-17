@@ -9,7 +9,6 @@ from pathlib import Path
 LIMIT = 5000
 # Existing oversized files must not grow; split them by area when next worked on.
 EXCEPTIONS = {
-    "engram-core/src/capture_db.rs": (9335, "over the limit before the rule; split by area when next worked on"),
     "engram-core/src/restore.rs": (7357, "over the limit before the rule; split by area when next worked on"),
     "engram-core/src/staging.rs": (6098, "over the limit before the rule; split by area when next worked on"),
     "engram-module/src/cloud.rs": (6687, "over the limit before the rule; split by area when next worked on"),
