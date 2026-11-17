@@ -55,6 +55,10 @@ required-features = ["test-support"]
 name = "head_map_memory"
 required-features = ["capture-db"]
 
+[[example]]
+name = "slab_target_sim"
+required-features = ["test-support"]
+
 [dev-dependencies]
 # The contract test mints a token ONE SECOND over the production ceiling.
 # CKCRED's fixtures ship only the exact production windows (they are the

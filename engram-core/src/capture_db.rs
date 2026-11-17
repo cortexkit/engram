@@ -401,15 +401,10 @@ impl PageMap {
     }
 }
 
-// The production-Worker sweep stored a 1.25 MiB ciphertext object while 6,
-// 12, and 16 MiB objects lost the connection. Emit PageMaps in the largest
-// demonstrated-safe class, retaining 4.75 MiB (79%) below the first failure.
-// The 32 bytes are the raw envelope's plaintext prefix and AEAD tag. Every
-// map object the writer seals is planned within this budget, so sealing
-// refuses anything larger as a writer defect.
+// A Worker sweep stored 1.25 MiB but disconnected at 6, 12 and 16 MiB (79% headroom).
+// Reserve 32 bytes for the raw prefix and AEAD tag; sealing enforces this budget.
 pub(crate) const PAGE_MAP_CHUNK_PLAINTEXT_BUDGET: usize = 5 * 1024 * 1024 / 4 - 32;
-// The emitter stays below the seal ceiling: a 1,310,763-byte upload succeeded
-// in production, while a 6,291,499-byte upload lost the connection.
+// Production accepted 1,310,763 wire bytes but disconnected at 6,291,499.
 const _: () = assert!(
     PAGE_MAP_CHUNK_PLAINTEXT_BUDGET as u64 + 32 + crate::fmt::OBJECT_HEADER_LEN as u64
         <= crate::envelope::EDGE_OBJECT_WIRE_LIMIT
@@ -429,11 +424,8 @@ fn emitted_pagemap_budget_stays_below_edge_seal_ceiling() {
 const PAGE_MAP_MAX_EMITTED_WIRE_BYTES: u64 =
     5 * 1024 * 1024 / 4 + crate::fmt::OBJECT_HEADER_LEN as u64;
 
-// Limit leaves to 2048 rows and indexes to 64 children so neither dictionaries
-// nor child lists grow without bound. With a 24-byte entry id, worst-case JSON
-// references give at most 1,063,532 plaintext bytes for a leaf (including rows)
-// and 30,252 for an index, below the 1.25 MiB emission budget. Larger entry ids
-// are checked in the pre-staging projection.
+// With a 24-byte entry id, 2048-row leaves/64-child indexes need <=1,063,532/30,252
+// plaintext bytes; the pre-staging projection checks larger ids against the budget.
 const PAGE_MAP_LEAF_ROWS: usize = 2048;
 const PAGE_MAP_FANOUT: usize = 64;
 fn split_page_map(
@@ -441,8 +433,7 @@ fn split_page_map(
     mut seal: impl FnMut(&[u8]) -> Result<ObjRef, DbCaptureError>,
 ) -> Result<PageMap, DbCaptureError> {
     let budget = PAGE_MAP_CHUNK_PLAINTEXT_BUDGET;
-    // This preflight encode is bounded to a leaf, not the whole database. It
-    // validates an inline root before any child objects can be staged.
+    // Validate an inline root with at most one leaf's rows before staging any child.
     if map.rows.len() <= PAGE_MAP_LEAF_ROWS && map.encode()?.len() <= budget {
         return Ok(map);
     }
@@ -479,6 +470,15 @@ fn split_page_map(
         return Err(PageMapError::InternalSizeBound("chunked root exceeds budget".into()).into());
     }
     Ok(map)
+}
+
+/// Run the writer's map splitter without requiring a staging writer.
+#[cfg(feature = "test-support")]
+pub fn split_page_map_for_diagnostics(
+    map: PageMap,
+    seal: impl FnMut(&[u8]) -> Result<ObjRef, DbCaptureError>,
+) -> Result<PageMap, DbCaptureError> {
+    split_page_map(map, seal)
 }
 
 #[cfg(test)]
