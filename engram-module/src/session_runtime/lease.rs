@@ -129,7 +129,10 @@ impl EngramState {
                 "only an active or release-ambiguous holder may hand off".into(),
             ));
         }
-        let (ks, target) = match (self.enrollment(), cloud_target(params)) {
+        // A keystore or vault failure is passed through under its own code,
+        // never read as a missing cloud target: the keys are only out of reach
+        // for now, and the operator should retry rather than reconfigure.
+        let (ks, target) = match (self.enrollment_checked()?, cloud_target(params)) {
             (Some(ks), Some(target)) => {
                 ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
                     .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
@@ -285,7 +288,10 @@ impl EngramState {
             .get_lease_state(session_ref)
             .map_err(store_error)?
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
-        if let Some((ks, target)) = self.enrollment().and_then(|ks| {
+        // A keystore or vault failure refuses under its own code. Falling
+        // through to the local branch would record a takeover that never
+        // reached the cloud and report it as merely pending.
+        if let Some((ks, target)) = self.enrollment_checked()?.and_then(|ks| {
             cloud_worker_target(params, &ks, self.keystore.as_ref())
                 .or_else(|| cloud_target(params))
                 .map(|target| (ks, target))
@@ -441,7 +447,9 @@ impl EngramState {
                 json!({"sessionRef":hex16(&session_ref),"leaseState":"inactive","retryGeneration":retry,"abandoned":true}),
             );
         }
-        let (ks, target) = match (self.enrollment(), cloud_target(params)) {
+        // As in handoff: a keystore or vault failure keeps its own code rather
+        // than reading as a missing cloud target.
+        let (ks, target) = match (self.enrollment_checked()?, cloud_target(params)) {
             (Some(ks), Some(target)) => {
                 ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
                     .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
