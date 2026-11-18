@@ -506,6 +506,7 @@ pub(crate) fn status_read<T, E: std::fmt::Display>(
 
 impl EngramState {
     pub(crate) fn status(&self, params: &serde_json::Value) -> serde_json::Value {
+        self.settings.refresh_file();
         // Every store or keystore read that fails is named in `readErrors`, and
         // the field it would have filled reads as unknown (null), never as the
         // empty or zero value a healthy idle account would show: a status that

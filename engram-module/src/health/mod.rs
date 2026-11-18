@@ -742,7 +742,7 @@ impl EngramState {
             .read()
             .map(|refusal| refusal.clone())
             .unwrap_or_default();
-        let config_error = self.settings.error();
+        let (cloud_configured, config_error) = self.settings.health_state();
         let sweep_halted = cloud::sweep_halted(snap.account_id);
         let recovery_pending = self.restore_recovery_refusal();
         let status = if recovery_pending.is_none()
@@ -811,7 +811,7 @@ impl EngramState {
             "enrolled": if keystore_unreadable { serde_json::Value::Null } else { json!(snap.enrolled) },
             "staged": snap.staged,
             "lastPublished": snap.last_published,
-            "cloudConfigured": self.cloud_configured(&serde_json::Value::Null),
+            "cloudConfigured": cloud_configured,
             "configError": config_error,
             "captureBackpressureLimit": BACKPRESSURE_CAPTURE_LIMIT,
             "captureFailureCeiling": CAPTURE_FAILURE_CEILING,
@@ -1094,6 +1094,7 @@ impl EngramState {
     /// (or orphaned) across a process restart: the rows survive, so the
     /// derivation does.
     pub(crate) fn refresh_health_cache(&self) {
+        self.settings.refresh_file();
         self.refresh_health(true);
     }
 

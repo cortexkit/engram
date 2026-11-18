@@ -1,5 +1,5 @@
-//! Engram's user settings. The registration connection owns delivery; work
-//! reads a snapshot of the last usable view without touching the settings file.
+//! Engram's user settings. Managed delivery uses the last usable snapshot;
+//! while activation is disabled, each operation still reads the legacy file.
 
 #[allow(
     dead_code,
@@ -11,7 +11,7 @@ mod session;
 mod tests;
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock, RwLock},
 };
 
@@ -65,11 +65,35 @@ struct View {
 }
 
 #[derive(Default)]
-pub(crate) struct Current(RwLock<View>);
+pub(crate) struct Current {
+    view: RwLock<View>,
+    live_file: OnceLock<PathBuf>,
+}
 
 impl Current {
     pub(crate) fn get(&self) -> Result<Arc<EngramConfig>, String> {
-        let view = self.0.read().unwrap();
+        if let Some(path) = self.live_file.get() {
+            let result = read_file(path).map(Arc::new);
+            // The health probe reads the last observation without waiting on
+            // filesystem I/O. Unlike delivery, an invalid file refuses work
+            // instead of allowing the previous settings to remain in use.
+            let previous_error = {
+                let mut view = self.view.write().unwrap();
+                let previous_error = view.error.take();
+                *view = View {
+                    usable: result.as_ref().ok().cloned(),
+                    error: result.as_ref().err().cloned(),
+                };
+                previous_error
+            };
+            if let Err(reason) = &result {
+                if previous_error.as_ref() != Some(reason) {
+                    eprintln!("engram: config_invalid: {reason}");
+                }
+            }
+            return result;
+        }
+        let view = self.view.read().unwrap();
         view.usable.clone().ok_or_else(|| {
             view.error
                 .clone()
@@ -78,11 +102,26 @@ impl Current {
     }
 
     pub(crate) fn error(&self) -> Option<String> {
-        self.0.read().unwrap().error.clone()
+        self.view.read().unwrap().error.clone()
+    }
+
+    pub(crate) fn refresh_file(&self) {
+        if self.live_file.get().is_some() {
+            let _ = self.get();
+        }
+    }
+
+    pub(crate) fn health_state(&self) -> (bool, Option<String>) {
+        let view = self.view.read().unwrap();
+        let configured = view.usable.as_ref().map_or_else(
+            || view.error.is_some(),
+            |config| config.worker_url.is_some(),
+        );
+        (configured, view.error.clone())
     }
 
     fn replace(&self, config: EngramConfig) {
-        *self.0.write().unwrap() = View {
+        *self.view.write().unwrap() = View {
             usable: Some(Arc::new(config)),
             error: None,
         };
@@ -90,7 +129,7 @@ impl Current {
 
     fn refuse(&self, reason: String) {
         eprintln!("engram: config_invalid: {reason}");
-        self.0.write().unwrap().error = Some(reason);
+        self.view.write().unwrap().error = Some(reason);
     }
 
     #[cfg(test)]
@@ -110,14 +149,34 @@ impl Current {
 
 pub(crate) fn config_files(current: &Current, path: Option<&Path>) {
     let Some(path) = path else {
-        eprintln!("engram: config home unresolvable; an older daemon cannot deliver settings, running local-only");
+        eprintln!(
+            "engram: config home unresolvable; legacy settings cannot be read, running local-only"
+        );
         current.replace(EngramConfig::default());
         return;
     };
-    match config::load(path) {
-        Ok(config) => current.replace(config.unwrap_or_default()),
-        Err(error) => current.refuse(format!("reading {}: {error:?}", path.display())),
+    match read_file(path) {
+        Ok(config) => current.replace(config),
+        Err(reason) => current.refuse(reason),
     }
+}
+
+fn config_files_live(current: &Current, path: Option<&Path>) {
+    if let Some(path) = path {
+        current
+            .live_file
+            .set(path.to_owned())
+            .expect("settings source is selected once at startup");
+        current.refresh_file();
+    } else {
+        config_files(current, None);
+    }
+}
+
+fn read_file(path: &Path) -> Result<EngramConfig, String> {
+    config::load(path)
+        .map(Option::unwrap_or_default)
+        .map_err(|error| format!("reading {}: {error:?}", path.display()))
 }
 
 fn config_apply(current: &Current, module: &str, view: &ConfigView) -> Result<(), String> {

@@ -97,9 +97,10 @@ are quoted and control, invisible and non-ASCII characters are escaped.
 The daemon-managed declaration uses the user layer of `cortexkit/engram.jsonc`
 under the fleet config home. All settings apply live; none are workspace or
 project settings. Activation is held until a safe, comment-preserving upgrade
-of existing user files is available. Until then, and on daemons without
-managed settings, Engram reads the file once at startup. Changes on that
-fallback path require a restart.
+of existing user files is available. Until then, Engram reads the file whenever
+work needs settings, so edits take effect without a restart. After activation,
+Engram uses the daemon's snapshot, or reads once at startup on older daemons
+that do not support settings delivery.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

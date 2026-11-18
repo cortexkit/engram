@@ -344,20 +344,13 @@ async fn old_daemon_loads_legacy_map_once_but_managed_refusal_does_not() {
         "workerUrl":"http://127.0.0.1:8787/",
         "restoreKinds":{"session":[{"module":"first"}, {"module":"second","paths":["wal/{id}.wal"]}]}
     }"#).unwrap();
-    let mut legacy_states = Vec::new();
-    for (capabilities, enabled) in [
-        (&[][..], true),
-        (&[CONFIG_GATE_CAPABILITY.into()][..], false),
-    ] {
-        let state = new_state();
-        let (writer, mut outgoing) = mpsc::channel(4);
-        let session = Session::new(MODULE.into(), PROTOCOL_VERSION, capabilities, enabled);
-        assert!(session
-            .start(Arc::clone(&state), writer, Some(&path))
-            .is_none());
-        assert!(outgoing.try_recv().is_err());
-        legacy_states.push(state);
-    }
+    let state = new_state();
+    let (writer, mut outgoing) = mpsc::channel(4);
+    let session = Session::new(MODULE.into(), PROTOCOL_VERSION, &[], true);
+    assert!(session
+        .start(Arc::clone(&state), writer, Some(&path))
+        .is_none());
+    assert!(outgoing.try_recv().is_err());
     let mut rig = Rig::managed(&path);
     let declare = rig.next().await;
     rig.reply(
@@ -378,14 +371,61 @@ async fn old_daemon_loads_legacy_map_once_but_managed_refusal_does_not() {
     rig.finish().await;
 
     std::fs::remove_dir_all(root).unwrap();
-    for state in legacy_states {
-        let cfg = state.settings.get().unwrap();
-        assert_eq!(cfg.worker_url.as_deref(), Some("http://127.0.0.1:8787"));
-        let participants = &cfg.restore_kinds["session"];
-        assert_eq!(participants[0].module, "first");
-        assert_eq!(participants[1].module, "second");
-        assert_eq!(participants[1].paths, Some(vec!["wal/{id}.wal".into()]));
-    }
+    let cfg = state.settings.get().unwrap();
+    assert_eq!(cfg.worker_url.as_deref(), Some("http://127.0.0.1:8787"));
+    let participants = &cfg.restore_kinds["session"];
+    assert_eq!(participants[0].module, "first");
+    assert_eq!(participants[1].module, "second");
+    assert_eq!(participants[1].paths, Some(vec!["wal/{id}.wal".into()]));
+}
+
+#[tokio::test]
+async fn disabled_settings_reads_file_edits_and_repairs_on_the_next_get() {
+    let root = crate::test_support::short_test_dir("live-legacy");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("engram.jsonc");
+    let first = r#"{"workerUrl":"https://one.example","meteredUploadOptin":true }"#;
+    let second = r#"{"workerUrl":"https://two.example","meteredUploadOptin":false}"#;
+    assert_eq!(first.len(), second.len());
+    std::fs::write(&path, first).unwrap();
+    let state = new_state();
+    let (writer, mut outgoing) = mpsc::channel(4);
+    let session = Session::new(
+        MODULE.into(),
+        PROTOCOL_VERSION,
+        &[CONFIG_GATE_CAPABILITY.into()],
+        false,
+    );
+    assert!(session
+        .start(Arc::clone(&state), writer, Some(&path))
+        .is_none());
+    assert!(outgoing.try_recv().is_err());
+
+    let before = state.settings.get().unwrap();
+    assert_eq!(before.worker_url.as_deref(), Some("https://one.example"));
+    assert!(before.metered_upload_optin);
+
+    std::fs::write(&path, second).unwrap();
+    let after = state.settings.get().unwrap();
+    assert_eq!(after.worker_url.as_deref(), Some("https://two.example"));
+    assert!(!after.metered_upload_optin);
+
+    std::fs::write(&path, r#"{"meteredUploadOptin":null}"#).unwrap();
+    assert!(state
+        .settings
+        .get()
+        .unwrap_err()
+        .contains("meteredUploadOptin"));
+    assert!(state.settings.error().is_some());
+    std::fs::write(&path, first).unwrap();
+    assert!(state.settings.get().unwrap().metered_upload_optin);
+    assert!(state.settings.error().is_none());
+
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(*state.settings.get().unwrap(), EngramConfig::default());
+    std::fs::create_dir(&path).unwrap();
+    assert!(state.settings.get().unwrap_err().contains("Unreadable"));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 // subc-client-rs 0.41.4, src/config/tests.rs:

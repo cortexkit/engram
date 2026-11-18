@@ -118,9 +118,10 @@ Worker.
   The daemon-managed cloud connection setting is `workerUrl`, not an account
   credential or token-file path. Session renewal and uploads mint short-lived
   worker tokens from the enrolled device key. Human-present enrollment, unsigned quota
-  changes and recovery receive a fresh `accountJwt` per call; enrollment may
-  instead use `localOnly:true`. The startup file fallback ignores `jwtPath`
-  with a warning that the token file can be deleted; managed settings refuse it.
+  changes and recovery receive a fresh `accountJwt` per call. Enrollment with
+  `localOnly:true` uses neither a cloud account nor an account token. The legacy
+  file reader ignores `jwtPath` with a warning that the token file can be
+  deleted; managed settings refuse it.
 - **Reference admission uses edge upload receipts, not per-object R2 HEADs.**
   A claim receipt permits a PUT; the upload receipt returned after storage or
   verification of an identical stored binding proves that upload to commit or

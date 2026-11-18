@@ -21,7 +21,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use super::{config_apply, config_declaration, config_files, config_review};
+use super::{config_apply, config_declaration, config_files, config_files_live, config_review};
 use crate::{control_flags, EngramState};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -29,6 +29,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct Session {
     module: String,
     version: u8,
+    enabled: bool,
     managed: bool,
     changed: Notify,
     calls: Mutex<Calls>,
@@ -49,6 +50,7 @@ impl Session {
         Arc::new(Self {
             module,
             version,
+            enabled,
             managed: enabled && capabilities.iter().any(|cap| cap == CONFIG_GATE_CAPABILITY),
             changed: Notify::new(),
             // 1/2 are HELLO/readiness; operator confirmations use multiples of
@@ -66,6 +68,10 @@ impl Session {
         writer: mpsc::Sender<Frame>,
         path: Option<&Path>,
     ) -> Option<JoinHandle<()>> {
+        if !self.enabled {
+            config_files_live(&state.settings, path);
+            return None;
+        }
         if !self.managed {
             config_files(&state.settings, path);
             return None;
