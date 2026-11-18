@@ -149,8 +149,9 @@ impl FileShape {
     }
 }
 
-/// The pre-vault file shape, with the secrets beside the state. Only an export
-/// still writes it, so that an export restores without the vault.
+/// The pre-vault file shape, with the secrets beside the state. Engram no
+/// longer writes it; tests use it to stage a file from before the keys moved.
+#[cfg(test)]
 #[derive(Serialize)]
 pub(crate) struct LegacyFile<'a> {
     #[serde(flatten)]
