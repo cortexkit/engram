@@ -265,7 +265,10 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let session_ref = Self::session_ref(params)?;
-        let ks = self.enrollment().ok_or((
+        // A keystore or vault failure is passed through under its own code:
+        // reading it as `not_enrolled` would tell the operator this device was
+        // never set up while its keys are only out of reach for now.
+        let ks = self.enrollment_checked()?.ok_or((
             "not_enrolled".into(),
             "session read requires enrollment".into(),
         ))?;

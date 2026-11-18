@@ -1036,8 +1036,11 @@ impl EngramState {
             .get_lease_state(session_ref)
             .map_err(store_error)?
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
+        // A keystore or vault failure refuses under its own code. Skipping the
+        // cloud evaluation instead would report the session as evaluated with
+        // no classification, as if this device had no cloud to ask.
         let classification =
-            if let (Some(ks), Some(target)) = (self.enrollment(), cloud_target(params)) {
+            if let (Some(ks), Some(target)) = (self.enrollment_checked()?, cloud_target(params)) {
                 ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
                     .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
                 let transport = session::lease_driver::CloudLeaseTransport {
@@ -1086,7 +1089,9 @@ impl EngramState {
             .get_lease_state(session_ref)
             .map_err(store_error)?
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
-        let (ks, target) = match (self.enrollment(), cloud_target(params)) {
+        // A keystore or vault failure keeps its own code rather than reading
+        // as a missing cloud target.
+        let (ks, target) = match (self.enrollment_checked()?, cloud_target(params)) {
             (Some(ks), Some(target)) => {
                 ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
                     .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;

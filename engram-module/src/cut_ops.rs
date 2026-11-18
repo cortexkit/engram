@@ -180,6 +180,15 @@ pub(crate) fn read(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
     agent_sync::cut_read(state, id)
 }
 fn incoming(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
+    incoming_with(state, id, || agent_sync::cut_read(state, id))
+}
+/// `incoming` with the cloud manifest read supplied by the caller, so tests
+/// can hand it a manifest without a Worker.
+fn incoming_with(
+    state: &EngramState,
+    id: [u8; 16],
+    read: impl FnOnce() -> Result<CutBody>,
+) -> Result<CutBody> {
     if let Some(row) = store(state)?
         .session_cut(id)
         .map_err(storage)?
@@ -191,11 +200,15 @@ fn incoming(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
             refusal("cut_not_published")
         });
     }
-    let body = agent_sync::cut_read(state, id)?;
-    if state
-        .enrollment()
-        .is_some_and(|ks| ks.device_pseudonym == body.author)
-    {
+    let body = read()?;
+    // The same-device check must not be skipped when this device's keys
+    // cannot be read: that would let it take over or accept a cut it sealed
+    // itself. A keystore or vault failure is retryable, so it answers
+    // `unavailable`, never `key_unavailable` ("no engram enrollment here").
+    let enrollment = state
+        .enrollment_checked()
+        .map_err(|_| refusal("unavailable"))?;
+    if enrollment.is_some_and(|ks| ks.device_pseudonym == body.author) {
         return Err(sealed_here());
     }
     Ok(body)
@@ -1987,5 +2000,42 @@ mod tests {
                 "a session without a confirmed reservation table publishes once covered"
             );
         }
+    }
+
+    #[test]
+    fn incoming_cut_refuses_unavailable_when_the_same_device_check_cannot_read_keys() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state) = crate::test_support::ceremony_test_state();
+        let kf = state.keystore.as_ref().unwrap();
+        kf.enroll_for_test();
+        let own = state
+            .enrollment_checked()
+            .unwrap()
+            .unwrap()
+            .device_pseudonym;
+        let manifest = |author: [u8; 16]| {
+            move || {
+                Ok::<_, Value>(CutBody {
+                    author,
+                    items: Vec::new(),
+                })
+            }
+        };
+        // With keys readable, a cut this device sealed is refused by name.
+        assert_eq!(
+            incoming_with(&state, ID, manifest(own)).unwrap_err(),
+            sealed_here()
+        );
+        kf.simulate_vault_outage();
+        // Without them the check cannot run, so neither this device's own cut
+        // nor another device's may pass: both are retryable refusals.
+        for author in [own, [0x77; 16]] {
+            assert_eq!(
+                incoming_with(&state, ID, manifest(author)).unwrap_err()["error"],
+                "unavailable",
+                "a key failure must refuse cut.takeover and cut.accept, not skip the same-device check"
+            );
+        }
+        let _ = std::fs::remove_dir_all(path);
     }
 }
