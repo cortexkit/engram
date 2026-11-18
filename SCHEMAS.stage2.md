@@ -68,13 +68,11 @@ An enrolled device needs no account JWT for `engram.backup_wipe`,
 `engram.purge`, `engram.retention_set` or `engram.quota_set` (raising or
 lowering): each sends a record signed by this device, under this device's
 own worker token, and reads `/chain` with that token. Account credentials are
-never read from disk: config supplies `workerUrl` alone, including for session
-renewal and uploads. The legacy `jwtPath` config field loads with a warning
-that it is ignored and the token file can be deleted. Enrollment
-(`engram.enroll`), unsigned quota changes and total-loss recovery
-(`engram.recover`) take a fresh `accountJwt` in the call. Cloud enrollment
-without it refuses with `account_jwt_required`; `localOnly:true` enrolls
-without an account token.
+never read from disk: settings supply `workerUrl` alone, including for session
+renewal and uploads. Enrollment (`engram.enroll`), unsigned quota changes and
+total-loss recovery (`engram.recover`) take a fresh `accountJwt` in the call.
+Cloud enrollment without it refuses with `account_jwt_required`;
+`localOnly:true` enrolls without an account token.
 
 | Refusal code | Meaning |
 | --- | --- |
@@ -93,6 +91,28 @@ because the person already approved that exact recorded act and the resume
 sends no new one. A fresh operation asks again. Long or unsafe summaries
 are refused with `invalid_request`, never truncated. Caller-provided values
 are quoted and control, invisible and non-ASCII characters are escaped.
+
+## Engram settings
+
+The daemon-managed declaration uses the user layer of `cortexkit/engram.jsonc`
+under the fleet config home. All settings apply live; none are workspace or
+project settings. Activation is held until a safe, comment-preserving upgrade
+of existing user files is available. Until then, and on daemons without
+managed settings, Engram reads the file once at startup. Changes on that
+fallback path require a restart.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `workerUrl` | `""` | No cloud worker when empty. Use HTTPS, or HTTP with exactly `localhost`, `127.0.0.1` or `[::1]`. Queries and fragments are refused; trailing slashes are removed when used. |
+| `meteredUploadOptin` | `false` | Allow scheduled uploads on metered networks. |
+| `restoreKinds` | `[]` | Ordered array of `{ "kind": "session", "participants": [{ "module": "broca", "paths": ["wal/{id}.wal"], "source": "wal/{id}.wal" }] }` entries. Kind names are unique and nonempty, participants are nonempty and run in order, and each module name is nonempty. `paths` and `source` may be omitted; templates must be relative without traversal. |
+
+Managed settings refuse unknown keys, `null`, and the old map form of
+`restoreKinds`. The fallback still accepts that map and warns that `jwtPath`
+is ignored and the token file can be deleted. `workspaceRoots` was replaced by
+tracked `.engram` files; neither retired key belongs in the managed document.
+An invalid delivery is reported by Engram without replacing the last usable
+settings. The daemon reports invalid edits it does not deliver.
 
 ## Restore refusals
 

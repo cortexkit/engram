@@ -41,7 +41,7 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
             let writer_state = Arc::clone(&state);
             let scheduler = Arc::clone(&scheduler);
             writer_job = Some(tokio::task::spawn_blocking(move || {
-                let Some(target) = cloud_target(&json!({})) else {
+                let Some(target) = writer_state.cloud_target(&json!({})) else {
                     return;
                 };
                 let mut scheduler = scheduler.lock().unwrap_or_else(|error| {
@@ -71,7 +71,7 @@ impl EngramState {
         &self,
         refused_identity: &mut Option<[u8; 32]>,
     ) -> session::renewal::Outcome {
-        self.session_renewal_tick_with_target(refused_identity, || cloud_target(&json!({})))
+        self.session_renewal_tick_with_target(refused_identity, || self.cloud_target(&json!({})))
     }
 
     #[cfg(test)]

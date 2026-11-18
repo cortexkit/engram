@@ -247,7 +247,8 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
         }
         "cut.release" => {
             let ks = state.enrollment().ok_or_else(|| refusal("unavailable"))?;
-            let target = crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+            let target = state
+                .cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
                 .ok_or_else(|| refusal("unavailable"))?;
             // Probe the cloud plane before any local or cloud write. A Worker
             // below the retention plane answers with its version, which the

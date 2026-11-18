@@ -11,10 +11,8 @@ mod session_v3_f2 {
             .is_ready()
     }
 
-    fn set_target(target: &cloud::CloudTarget) {
-        let path = config::default_path().unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, json!({"workerUrl":target.base_url}).to_string()).unwrap();
+    fn set_target(state: &EngramState, target: &cloud::CloudTarget) {
+        state.settings.test_worker_url(&target.base_url);
     }
 
     fn operation(request: &ProxiedRequest, name: &str) -> bool {
@@ -535,7 +533,7 @@ mod session_v3_f2 {
             return;
         };
         let (proxy, target) = observe(&worker, &params);
-        set_target(&target);
+        set_target(&state, &target);
         let ks = state.enrollment().unwrap();
         session_fix_acquire(&state, &target, id);
         session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
@@ -841,7 +839,7 @@ mod session_v3_f2 {
             state.session_renewal_tick_with_target(&mut None, || Some(target.clone()));
         }
         assert!(proxy.take_requests().is_empty());
-        set_target(&target);
+        set_target(&state, &target);
         assert_eq!(
             door_admit(&state, id, 2, b"bb").unwrap_err()["error"],
             "lease_acquiring"

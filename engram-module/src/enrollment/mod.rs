@@ -626,8 +626,9 @@ impl EngramState {
                     "challenge was not issued by this device".into(),
                 ));
             }
-            let Some(target) =
-                cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params))
+            let Some(target) = self
+                .cloud_worker_target(params, &ks, Some(kf))
+                .or_else(|| self.cloud_target(params))
             else {
                 return Err((
                     "cloud_required".into(),
@@ -716,8 +717,9 @@ impl EngramState {
         let (target, chain, roster) = match fresh_read {
             Some(read) => read,
             None => {
-                let Some(target) =
-                    cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params))
+                let Some(target) = self
+                    .cloud_worker_target(params, &ks, Some(kf))
+                    .or_else(|| self.cloud_target(params))
                 else {
                     return Err((
                         "cloud_required".into(),
@@ -985,7 +987,7 @@ impl EngramState {
         // The approver is not a trust anchor for the control chain.  Fetch the
         // account chain from the cloud and require the transferred chain to be
         // its exact prefix; a valid-looking shadow/forked chain is rejected.
-        let target = cloud_target(params).ok_or((
+        let target = self.cloud_target(params).ok_or((
             "cloud_required".into(),
             "enrollment completion requires the cloud control plane".into(),
         ))?;

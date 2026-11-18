@@ -540,6 +540,7 @@ impl Context<'_> {
 }
 
 struct CloudTransport<'a> {
+    state: &'a crate::EngramState,
     params: &'a Value,
     ks: &'a crate::keystore::Keystore,
     kf: &'a crate::keystore::KeystoreFile,
@@ -550,7 +551,10 @@ struct CloudTransport<'a> {
 impl CloudTransport<'_> {
     fn target(&self) -> Result<&crate::cloud::CloudTarget> {
         if self.target.get().is_none() {
-            let target = crate::cloud_target(self.params).ok_or_else(|| refusal("unavailable"))?;
+            let target = self
+                .state
+                .cloud_target(self.params)
+                .ok_or_else(|| refusal("unavailable"))?;
             let target = if self.share_worker_tokens {
                 // Only identity-log and record calls share tokens. Other cloud
                 // paths need a fresh target's stale-head mint refusal to sync
@@ -661,6 +665,7 @@ pub fn execute(state: &crate::EngramState, method: &str, params: &Value) -> Resu
         .as_ref()
         .ok_or_else(|| refusal("unavailable"))?;
     let transport = CloudTransport {
+        state,
         params,
         ks: &ks,
         kf,
@@ -736,6 +741,7 @@ fn cut_cloud<T>(
         .as_ref()
         .ok_or_else(|| refusal("unavailable"))?;
     let transport = CloudTransport {
+        state,
         params: &Value::Null,
         ks: &ks,
         kf,

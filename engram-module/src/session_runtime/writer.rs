@@ -1039,27 +1039,28 @@ impl EngramState {
         // A keystore or vault failure refuses under its own code. Skipping the
         // cloud evaluation instead would report the session as evaluated with
         // no classification, as if this device had no cloud to ask.
-        let classification =
-            if let (Some(ks), Some(target)) = (self.enrollment_checked()?, cloud_target(params)) {
-                ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
-                    .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
-                let transport = session::lease_driver::CloudLeaseTransport {
-                    target,
-                    account_id: ks.account_id,
-                    session_ref,
-                    holder: ks.device_pseudonym,
-                };
-                let mut driver =
-                    session::lease_driver::LeaseDriver::load(store, session_ref, transport)
-                        .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
-                Some(
-                    driver
-                        .stop_eval()
-                        .map_err(|error| ("stop_eval_failed".into(), format!("{error:?}")))?,
-                )
-            } else {
-                None
+        let classification = if let (Some(ks), Some(target)) =
+            (self.enrollment_checked()?, self.cloud_target(params))
+        {
+            ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
+                .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target,
+                account_id: ks.account_id,
+                session_ref,
+                holder: ks.device_pseudonym,
             };
+            let mut driver =
+                session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+                    .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            Some(
+                driver
+                    .stop_eval()
+                    .map_err(|error| ("stop_eval_failed".into(), format!("{error:?}")))?,
+            )
+        } else {
+            None
+        };
         let state = store
             .get_lease_state(session_ref)
             .map_err(store_error)?
@@ -1091,7 +1092,7 @@ impl EngramState {
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
         // A keystore or vault failure keeps its own code rather than reading
         // as a missing cloud target.
-        let (ks, target) = match (self.enrollment_checked()?, cloud_target(params)) {
+        let (ks, target) = match (self.enrollment_checked()?, self.cloud_target(params)) {
             (Some(ks), Some(target)) => {
                 ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
                     .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;

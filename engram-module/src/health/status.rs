@@ -1116,7 +1116,7 @@ impl EngramState {
         // credential once.
         let worker_target_or_reason = enrollment
             .as_ref()
-            .map(|ks| cloud_worker_target_or_reason(params, ks, self.keystore.as_ref()));
+            .map(|ks| self.cloud_worker_target_or_reason(params, ks, self.keystore.as_ref()));
         let worker_target = worker_target_or_reason
             .as_ref()
             .and_then(|result| result.as_ref().ok());
@@ -1126,6 +1126,15 @@ impl EngramState {
             Some(Err(WorkerTargetUnavailable::MintFailed(error))) => Some(format!("{error:?}")),
             _ => None,
         };
+        let config_error =
+            self.settings
+                .error()
+                .or_else(|| match worker_target_or_reason.as_ref() {
+                    Some(Err(WorkerTargetUnavailable::ConfigInvalid(reason))) => {
+                        Some(reason.clone())
+                    }
+                    _ => None,
+                });
         // The one `/state` read of this status call. The gc section below
         // renders from it too, and needs the failure reason when it fails.
         let account_state_read = enrollment
@@ -1182,13 +1191,18 @@ impl EngramState {
             });
         // Set when a cloud read was attempted and failed, so the blocker
         // fields below read as unknown (null) rather than as an empty list.
-        let cloud_state_error: Option<String> = match account_state_read.as_ref() {
-            Some(Err(error)) => Some(format!("reading cloud account state: {error:?}")),
-            None if key_error.is_some() && cloud_configured(params) => key_error.clone(),
-            _ => worker_token_failure
-                .as_ref()
-                .map(|detail| format!("worker token unavailable: {detail}")),
-        };
+        let cloud_state_error: Option<String> =
+            config_error
+                .clone()
+                .or_else(|| match account_state_read.as_ref() {
+                    Some(Err(error)) => Some(format!("reading cloud account state: {error:?}")),
+                    None if key_error.is_some() && self.cloud_configured(params) => {
+                        key_error.clone()
+                    }
+                    _ => worker_token_failure
+                        .as_ref()
+                        .map(|detail| format!("worker token unavailable: {detail}")),
+                });
         // V3 settles uploads in CAS and has no session outbox or root attestation.
         let settlement_blockers = json!([]);
         let session_blockers = json!({
@@ -1398,6 +1412,7 @@ impl EngramState {
         status["restoreRecoveryFailures"] = self.restore_recovery_failures_json();
         status["refusedTableExclusions"] = refused_table_exclusions_json(latest_row.as_ref());
         status["pageDbVersionAges"] = page_db_version_ages;
+        status["configError"] = json!(config_error);
         // The scheduler's last power and network-cost sample, with the
         // provider that produced each value. Reported from memory: a probe
         // here can block for its whole timeout, so status never samples. Null

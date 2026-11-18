@@ -132,7 +132,7 @@ impl EngramState {
         // A keystore or vault failure is passed through under its own code,
         // never read as a missing cloud target: the keys are only out of reach
         // for now, and the operator should retry rather than reconfigure.
-        let (ks, target) = match (self.enrollment_checked()?, cloud_target(params)) {
+        let (ks, target) = match (self.enrollment_checked()?, self.cloud_target(params)) {
             (Some(ks), Some(target)) => {
                 ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
                     .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
@@ -292,8 +292,8 @@ impl EngramState {
         // through to the local branch would record a takeover that never
         // reached the cloud and report it as merely pending.
         if let Some((ks, target)) = self.enrollment_checked()?.and_then(|ks| {
-            cloud_worker_target(params, &ks, self.keystore.as_ref())
-                .or_else(|| cloud_target(params))
+            self.cloud_worker_target(params, &ks, self.keystore.as_ref())
+                .or_else(|| self.cloud_target(params))
                 .map(|target| (ks, target))
         }) {
             // The explicit operator confirmation is the only path that sets
@@ -449,7 +449,7 @@ impl EngramState {
         }
         // As in handoff: a keystore or vault failure keeps its own code rather
         // than reading as a missing cloud target.
-        let (ks, target) = match (self.enrollment_checked()?, cloud_target(params)) {
+        let (ks, target) = match (self.enrollment_checked()?, self.cloud_target(params)) {
             (Some(ks), Some(target)) => {
                 ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
                     .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;

@@ -42,6 +42,7 @@ mod secret_scan;
 mod session;
 mod session_door;
 mod session_offsets_watch;
+mod settings;
 mod signals;
 
 use std::{
@@ -220,6 +221,12 @@ where
     send_hello(&writer, config).await?;
     let ack = expect_hello_ack(read_half).await?;
     outgoing::install(writer.clone())?;
+    let settings = settings::Session::new(
+        config.module_id.clone(),
+        ack.negotiated_ver,
+        &ack.subc_capabilities,
+        settings::ENABLE_MANAGED_SETTINGS,
+    );
 
     // Open the module store from the daemon-resolved descriptor
     // (managed storage). A missing descriptor is served honestly as
@@ -256,6 +263,7 @@ where
     }
     let state = Arc::new(EngramState {
         operator: operator_confirm::Connection::new(&ack.subc_ops),
+        settings: Default::default(),
         signals: Default::default(),
         store,
         keystore,
@@ -291,7 +299,6 @@ where
         readiness_refusal: Default::default(),
     });
     state.refresh_startup_health_cache();
-
     // The guard is claimed before the frame loop reads its first request, so
     // no run can start ahead of the recovery it would race.
     let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel::<()>();
@@ -320,11 +327,17 @@ where
     // route.open as `module_warming` (retryable) instead of relaying binds
     // that would sit unread through the store open and migrations above.
     declare_ready(&writer, config).await?;
+    let settings_task = settings.start(
+        Arc::clone(&state),
+        writer.clone(),
+        crate::config::default_path().as_deref(),
+    );
     // From here the loop below reads every reply, including those to the self
     // claims that outgoing calls such as the vault's mint.
     outgoing::mark_serving();
     let mut boot_finished = false;
     let mut background_tasks = vec![tokio::spawn(Arc::clone(&state).retry_vault())];
+    background_tasks.extend(settings_task);
     let boot_outcome = |joined: Result<Result<(), ModuleError>, tokio::task::JoinError>| {
         let result = joined
             .map_err(|join| ModuleError::Message(format!("boot recovery panicked: {join}")))?;
@@ -360,6 +373,7 @@ where
             // A recovery still running is finished first: it is rolling back
             // or reclaiming state, and a failure must still end in an error.
             let keep_serving = match frame {
+                Some(frame) if settings.handle(&frame, &writer) => true,
                 Some(frame) => handle_frame(frame, &writer, &state).await?,
                 None => false,
             };
@@ -420,6 +434,13 @@ where
 /// The private registration channel proves the supervised spawn's identity;
 /// HELLO carries no launch nonce.
 pub(crate) fn hello_body(config: &ModuleConfig) -> ModuleHelloBody {
+    hello_with_settings(config, settings::ENABLE_MANAGED_SETTINGS)
+}
+
+pub(crate) fn hello_with_settings(
+    config: &ModuleConfig,
+    settings_enabled: bool,
+) -> ModuleHelloBody {
     let mut manifest = manifest(&config.module_id);
     // Registered but not yet routable. The daemon registers the module when it
     // answers this HELLO, but the module can only open its store from the
@@ -429,10 +450,14 @@ pub(crate) fn hello_body(config: &ModuleConfig) -> ModuleHelloBody {
     // `module_timeout` when opening and migrating the store outlasted the
     // daemon's bind budget. `declare_ready` flips this once the frame loop runs.
     manifest.ready = Some(false);
+    let mut control_ops = vec![MODULE_CONTROL_OP_HEALTH_CHECK.to_string()];
+    if settings_enabled {
+        control_ops.push(subc_protocol::config::CONFIG_REVIEW_OP.into());
+    }
     ModuleHelloBody {
         manifest,
         protocol_ver: PROTOCOL_VERSION,
-        control_ops: Some(vec![MODULE_CONTROL_OP_HEALTH_CHECK.to_string()]),
+        control_ops: Some(control_ops),
         launch_nonce: None,
     }
 }

@@ -431,12 +431,10 @@ fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Re
         ));
     }
     if method == RESTORE_UNIT_OP {
-        let cfg = config::default_path()
-            .map(|path| config::load(&path))
-            .transpose()
-            .map_err(|error| ("config_invalid".into(), format!("{error:?}")))?
-            .flatten()
-            .unwrap_or_default();
+        let cfg = state
+            .settings
+            .get()
+            .map_err(|error| ("config_invalid".into(), error))?;
         let kind = text(params, "kind")?;
         if !cfg.restore_kinds.contains_key(kind) {
             return Err((
@@ -464,7 +462,7 @@ fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Re
             | RECOVER_OP
             | EXPORT_GENERATION_OP
     ) {
-        let target = cloud_target_for_publish(params)?;
+        let target = state.cloud_target_for_publish(params)?;
         let code = match method {
             RETENTION_SET_OP => "cloud_unconfigured",
             EXPORT_GENERATION_OP => "export_cloud_not_configured",

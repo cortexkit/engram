@@ -1,0 +1,4 @@
+{
+  "workerUrl": "https://worker.example",
+  "jwtPath": "account.jwt"
+}

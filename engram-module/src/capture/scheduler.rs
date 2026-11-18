@@ -143,7 +143,7 @@ pub(crate) fn capture_environment_token(
     // A repo discovery failure only skips repo entries and never halts capture,
     // so it is not part of this witness. The config is: an invalid config
     // refuses the whole capture, and editing it should re-arm the scheduler.
-    match config::load_default() {
+    match state.settings.get() {
         Ok(cfg) => {
             hasher.update(format!("{cfg:?}").as_bytes());
         }
@@ -397,7 +397,7 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
                     // Any failure here stages the capture without uploading;
                     // the generation stays publishable and the drain retries.
                     // The mint error is logged so a stage-only run has a cause.
-                    match cloud_target(&mint_params).zip(mint_state.enrollment()) {
+                    match mint_state.cloud_target(&mint_params).zip(mint_state.enrollment()) {
                         Some((target, ks)) => {
                             match ensure_worker_token_resyncing(
                                 &target,
@@ -586,14 +586,7 @@ pub(crate) async fn scheduler_loop_with_params(
                 // A config that does not parse leaves metered uploads off,
                 // the conservative default; the parse error is logged so the
                 // operator's opt-in is not silently ignored.
-                let metered_optin = match config::default_path().map(|path| config::load(&path)) {
-                    Some(Ok(Some(config))) => config.metered_upload_optin,
-                    Some(Err(error)) => {
-                        eprintln!("engram scheduler: config unreadable, metered uploads stay off: {error:?}");
-                        false
-                    }
-                    Some(Ok(None)) | None => false,
-                };
+                let metered_optin = state.settings.get().is_ok_and(|cfg| cfg.metered_upload_optin);
                 // Sample each signal once: the scheduler inputs and the
                 // status's last sample then describe the same moment.
                 let power = signals::sample_power_status();
@@ -631,7 +624,7 @@ pub(crate) async fn scheduler_loop_with_params(
                 let can_publish = matches!(
                     engram_core::scheduler::upload_gate(&inputs),
                     engram_core::scheduler::UploadGate::Upload
-                ) && cloud_configured(&scheduler_params);
+                ) && state.cloud_configured(&scheduler_params);
                 Some((inputs, prepared_capture, staged_backlog, can_publish))
             })
             .await

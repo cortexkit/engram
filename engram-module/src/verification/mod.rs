@@ -570,16 +570,20 @@ impl EngramState {
             return Ok((None, Some(reader)));
         }
         let target = match read_source {
-            VerifyReadSource::Local => cloud_worker_target(params, ks, self.keystore.as_ref())
-                .or_else(|| cloud_target(params)),
+            VerifyReadSource::Local => self
+                .cloud_worker_target(params, ks, self.keystore.as_ref())
+                .or_else(|| self.cloud_target(params)),
             VerifyReadSource::Cloud => {
-                match cloud_worker_target_or_reason(params, ks, self.keystore.as_ref()) {
+                match self.cloud_worker_target_or_reason(params, ks, self.keystore.as_ref()) {
                     Ok(target) => Some(target),
                     Err(WorkerTargetUnavailable::NotConfigured) => {
                         return Err((
                             "cloud_unavailable".into(),
                             "source \"cloud\" needs a configured cloud target".into(),
                         ))
+                    }
+                    Err(WorkerTargetUnavailable::ConfigInvalid(reason)) => {
+                        return Err(("cloud_config_invalid".into(), reason));
                     }
                     Err(WorkerTargetUnavailable::MintFailed(error)) => {
                         return Err((

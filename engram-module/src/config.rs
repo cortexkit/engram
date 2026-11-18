@@ -1,30 +1,46 @@
-//! engram.jsonc — module config (SUBC ruling: modules read their own
-//! config-home file directly; the daemon is never a config relay; the
-//! CK app is the future writer). Fail-loud validation: an unreadable
-//! or malformed file is an ERROR surfaced in status, never a silent
-//! fallback to defaults — a user who wrote config gets exactly what
-//! they wrote or a loud refusal.
-//!
-//! Knobs are deliberately minimal (§14 cadence is fixed policy, not
-//! configuration):
-//! - workerUrl: the cloud plane endpoint (until CKCRED discovery).
-//! - meteredUploadOptin: §14 metered-network upload opt-in. OS path
-//!   signals are the primary truth; this only loosens, never tightens.
-//! - restoreKinds: ordered owner participants and artifact path templates for
-//!   cross-module `restore.unit` operations.
-//!
-//! Repo backup is declared by tracked `.engram` files, not by module config.
+//! Runtime settings and the JSONC reader for daemons without managed settings.
+//! Repo backup is declared by tracked `.engram` files, not by module settings.
 
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EngramConfig {
     pub worker_url: Option<String>,
     pub metered_upload_optin: bool,
-    pub restore_kinds: BTreeMap<String, Vec<RestoreParticipant>>,
+    pub restore_kinds: RestoreKinds,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RestoreKinds(pub(crate) Vec<(String, Vec<RestoreParticipant>)>);
+
+impl RestoreKinds {
+    pub(crate) fn get(&self, kind: &str) -> Option<&Vec<RestoreParticipant>> {
+        self.0
+            .iter()
+            .find(|(name, _)| name == kind)
+            .map(|(_, value)| value)
+    }
+
+    pub(crate) fn contains_key(&self, kind: &str) -> bool {
+        self.get(kind).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_mut(&mut self, kind: &str) -> Option<&mut Vec<RestoreParticipant>> {
+        self.0
+            .iter_mut()
+            .find(|(name, _)| name == kind)
+            .map(|(_, value)| value)
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&str> for RestoreKinds {
+    type Output = Vec<RestoreParticipant>;
+
+    fn index(&self, kind: &str) -> &Self::Output {
+        self.get(kind).expect("test restore kind missing")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,14 +80,7 @@ fn load_with_warning(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(ConfigError::Unreadable(error)),
     };
-    let json = strip_comments(&raw)?;
-    // serde_json keeps the LAST of two equal keys without a word, so a config
-    // that names a key twice would run on whichever copy happens to be lower in
-    // the file. Refuse it instead, like any other ambiguous config.
-    serde_json::from_str::<DuplicateKeyCheck>(&json)
-        .map_err(|e| ConfigError::Malformed(e.to_string()))?;
-    let v: serde_json::Value =
-        serde_json::from_str(&json).map_err(|e| ConfigError::Malformed(e.to_string()))?;
+    let v = parse_jsonc(raw.as_bytes())?;
     let obj = v
         .as_object()
         .ok_or_else(|| ConfigError::Malformed("top level must be an object".into()))?;
@@ -83,26 +92,7 @@ fn load_with_warning(
                 let s = val
                     .as_str()
                     .ok_or_else(|| ConfigError::Malformed("workerUrl must be a string".into()))?;
-                let url = reqwest::Url::parse(s)
-                    .map_err(|_| ConfigError::Malformed("workerUrl must be a valid URL".into()))?;
-                // Every route is built by appending a path to this string, so a
-                // query or fragment would end up in the middle of each request
-                // URL (or swallow the path entirely after a `#`).
-                if url.query().is_some() || url.fragment().is_some() {
-                    return Err(ConfigError::Malformed(
-                        "workerUrl must not carry a query or fragment".into(),
-                    ));
-                }
-                let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-                if url.host_str().is_none()
-                    || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
-                {
-                    return Err(ConfigError::Malformed(
-                        "workerUrl must be https (or http with an exact loopback host for dev)"
-                            .into(),
-                    ));
-                }
-                cfg.worker_url = Some(s.trim_end_matches('/').to_string());
+                cfg.worker_url = parse_worker_url(s)?;
             }
             "jwtPath" => {
                 warn("jwtPath is ignored; the account token file can be deleted");
@@ -113,7 +103,11 @@ fn load_with_warning(
                 })?;
             }
             "restoreKinds" => {
-                cfg.restore_kinds = parse_restore_kinds(val)?;
+                cfg.restore_kinds = if val.is_array() {
+                    parse_restore_kinds(val)?
+                } else {
+                    parse_legacy_restore_kinds(val)?
+                };
             }
             "workspaceRoots" => {
                 return Err(ConfigError::Malformed(
@@ -126,80 +120,165 @@ fn load_with_warning(
     Ok(Some(cfg))
 }
 
-pub fn load_default() -> Result<EngramConfig, ConfigError> {
-    Ok(default_path()
-        .map(|path| load(&path))
-        .transpose()?
-        .flatten()
-        .unwrap_or_default())
+pub(crate) fn parse_jsonc(bytes: &[u8]) -> Result<serde_json::Value, ConfigError> {
+    let raw = std::str::from_utf8(bytes).map_err(|e| ConfigError::Malformed(e.to_string()))?;
+    let json = strip_comments(raw.strip_prefix('\u{feff}').unwrap_or(raw))?;
+    // serde_json silently keeps the last occurrence of a key. Review should
+    // refuse ambiguity rather than approve whichever entry happened to be last.
+    serde_json::from_str::<DuplicateKeyCheck>(&json)
+        .map_err(|e| ConfigError::Malformed(e.to_string()))?;
+    serde_json::from_str(&json).map_err(|e| ConfigError::Malformed(e.to_string()))
 }
 
-fn parse_restore_kinds(
-    value: &serde_json::Value,
-) -> Result<BTreeMap<String, Vec<RestoreParticipant>>, ConfigError> {
+pub(crate) fn parse_worker_url(s: &str) -> Result<Option<String>, ConfigError> {
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let url = reqwest::Url::parse(s)
+        .map_err(|_| ConfigError::Malformed("workerUrl must be a valid URL".into()))?;
+    // Worker routes append a path to this string; a query or fragment would
+    // turn the appended path into part of the query or fragment instead.
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(ConfigError::Malformed(
+            "workerUrl must not carry a query or fragment".into(),
+        ));
+    }
+    // The URL parser normalizes numerical aliases (such as 127.1) to
+    // 127.0.0.1. Require the supplied authority to name the loopback itself.
+    let loopback = s.split_once("://").is_some_and(|(_, rest)| {
+        let authority = rest.split('/').next().unwrap_or_default();
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        let host = if host.starts_with('[') {
+            host.split_once(']').map(|(host, _)| host).unwrap_or(host)
+        } else {
+            host.split(':').next().unwrap_or_default()
+        };
+        matches!(
+            (url.host_str(), host),
+            (Some("127.0.0.1"), "127.0.0.1") | (Some("[::1]"), "[::1")
+        ) || (url.host_str() == Some("localhost") && host.eq_ignore_ascii_case("localhost"))
+    });
+    if url.host_str().is_none()
+        || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+    {
+        return Err(ConfigError::Malformed(
+            "workerUrl must be https (or http with an exact loopback host for dev)".into(),
+        ));
+    }
+    Ok(Some(s.trim_end_matches('/').to_owned()))
+}
+
+fn parse_legacy_restore_kinds(value: &serde_json::Value) -> Result<RestoreKinds, ConfigError> {
     let kinds = value
         .as_object()
         .ok_or_else(|| ConfigError::Malformed("restoreKinds must be an object".into()))?;
-    let mut parsed = BTreeMap::new();
+    let mut parsed = RestoreKinds::default();
     for (kind, participants) in kinds {
         if kind.trim().is_empty() {
             return Err(ConfigError::Malformed(
                 "restoreKinds keys must be nonempty".into(),
             ));
         }
-        let participants = participants.as_array().ok_or_else(|| {
-            ConfigError::Malformed(format!("restoreKinds.{kind} must be an array"))
-        })?;
-        if participants.is_empty() {
-            return Err(ConfigError::Malformed(format!(
-                "restoreKinds.{kind} must contain at least one participant"
-            )));
-        }
-        let mut result = Vec::with_capacity(participants.len());
-        for (index, participant) in participants.iter().enumerate() {
-            let object = participant.as_object().ok_or_else(|| {
-                ConfigError::Malformed(format!("restoreKinds.{kind}[{index}] must be an object"))
-            })?;
-            for key in object.keys() {
-                if !matches!(key.as_str(), "module" | "paths" | "source") {
-                    return Err(ConfigError::UnknownKey(format!(
-                        "restoreKinds.{kind}[{index}].{key}"
-                    )));
-                }
-            }
-            let module = object
-                .get("module")
-                .and_then(serde_json::Value::as_str)
-                .filter(|module| !module.trim().is_empty())
-                .ok_or_else(|| {
-                    ConfigError::Malformed(format!(
-                        "restoreKinds.{kind}[{index}].module must be a nonempty string"
-                    ))
-                })?
-                .to_string();
-            let paths = match object.get("paths") {
-                None => None,
-                Some(value) => Some(parse_templates(
-                    value,
-                    &format!("restoreKinds.{kind}[{index}].paths"),
-                )?),
-            };
-            let source = match object.get("source") {
-                None => None,
-                Some(value) => Some(parse_template(
-                    value,
-                    &format!("restoreKinds.{kind}[{index}].source"),
-                )?),
-            };
-            result.push(RestoreParticipant {
-                module,
-                paths,
-                source,
-            });
-        }
-        parsed.insert(kind.clone(), result);
+        parsed
+            .0
+            .push((kind.clone(), parse_participants(kind, participants)?));
     }
     Ok(parsed)
+}
+
+pub(crate) fn parse_restore_kinds(value: &serde_json::Value) -> Result<RestoreKinds, ConfigError> {
+    let kinds = value.as_array().ok_or_else(|| ConfigError::Malformed(
+        "restoreKinds must be an array of {kind, participants} objects; the old map form is no longer supported".into(),
+    ))?;
+    let mut parsed = RestoreKinds::default();
+    for (index, entry) in kinds.iter().enumerate() {
+        let object = entry.as_object().ok_or_else(|| {
+            ConfigError::Malformed(format!("restoreKinds[{index}] must be an object"))
+        })?;
+        if let Some(key) = object
+            .keys()
+            .find(|key| !matches!(key.as_str(), "kind" | "participants"))
+        {
+            return Err(ConfigError::UnknownKey(format!(
+                "restoreKinds[{index}].{key}"
+            )));
+        }
+        let kind = entry["kind"]
+            .as_str()
+            .filter(|kind| !kind.trim().is_empty())
+            .ok_or_else(|| {
+                ConfigError::Malformed(format!(
+                    "restoreKinds[{index}].kind must be a nonempty string"
+                ))
+            })?;
+        if parsed.contains_key(kind) {
+            return Err(ConfigError::Malformed(format!(
+                "restoreKinds[{index}] duplicates an earlier kind"
+            )));
+        }
+        parsed.0.push((
+            kind.to_owned(),
+            parse_participants(kind, &entry["participants"])?,
+        ));
+    }
+    Ok(parsed)
+}
+
+fn parse_participants(
+    kind: &str,
+    participants: &serde_json::Value,
+) -> Result<Vec<RestoreParticipant>, ConfigError> {
+    let participants = participants.as_array().ok_or_else(|| {
+        ConfigError::Malformed(format!("restoreKinds.{kind} participants must be an array"))
+    })?;
+    if participants.is_empty() {
+        return Err(ConfigError::Malformed(format!(
+            "restoreKinds.{kind} must contain at least one participant"
+        )));
+    }
+    let mut result = Vec::with_capacity(participants.len());
+    for (index, participant) in participants.iter().enumerate() {
+        let object = participant.as_object().ok_or_else(|| {
+            ConfigError::Malformed(format!("restoreKinds.{kind}[{index}] must be an object"))
+        })?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "module" | "paths" | "source") {
+                return Err(ConfigError::UnknownKey(format!(
+                    "restoreKinds.{kind}[{index}].{key}"
+                )));
+            }
+        }
+        let module = object
+            .get("module")
+            .and_then(serde_json::Value::as_str)
+            .filter(|module| !module.trim().is_empty())
+            .ok_or_else(|| {
+                ConfigError::Malformed(format!(
+                    "restoreKinds.{kind}[{index}].module must be a nonempty string"
+                ))
+            })?
+            .to_string();
+        let paths = match object.get("paths") {
+            None => None,
+            Some(value) => Some(parse_templates(
+                value,
+                &format!("restoreKinds.{kind}[{index}].paths"),
+            )?),
+        };
+        let source = match object.get("source") {
+            None => None,
+            Some(value) => Some(parse_template(
+                value,
+                &format!("restoreKinds.{kind}[{index}].source"),
+            )?),
+        };
+        result.push(RestoreParticipant {
+            module,
+            paths,
+            source,
+        });
+    }
+    Ok(result)
 }
 
 fn parse_templates(value: &serde_json::Value, field: &str) -> Result<Vec<String>, ConfigError> {
@@ -222,6 +301,9 @@ fn parse_template(value: &serde_json::Value, field: &str) -> Result<String, Conf
     let without_id = template.replace("{id}", "");
     if template.is_empty()
         || template.starts_with('/')
+        || template.contains('\\')
+        || (template.as_bytes().get(1) == Some(&b':')
+            && template.as_bytes()[0].is_ascii_alphabetic())
         || template
             .split('/')
             .any(|segment| segment.is_empty() || segment == "..")

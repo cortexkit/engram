@@ -3,6 +3,7 @@ use crate::*;
 
 #[test]
 fn configured_worker_url_builds_an_empty_bearer_target() {
+    let state = EngramState::default();
     let config_path = config::default_path().unwrap();
     std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
     std::fs::write(
@@ -11,22 +12,26 @@ fn configured_worker_url_builds_an_empty_bearer_target() {
             .to_string(),
     )
     .unwrap();
-    let target = cloud_target_for_publish(&json!({})).unwrap().unwrap();
+    settings::config_files(&state.settings, Some(&config_path));
     std::fs::remove_file(config_path).unwrap();
+    let target = state.cloud_target_for_publish(&json!({})).unwrap().unwrap();
     assert_eq!(target.base_url, "https://worker.example");
     assert!(target.jwt.is_empty());
 }
 
 #[test]
 fn account_jwt_is_supplied_per_call_with_worker_url() {
-    let target = cloud_target_for_publish(&json!({
-        "workerUrl": "https://worker.example/", "accountJwt": "fresh-account-token"
-    }))
-    .unwrap()
-    .unwrap();
+    let state = EngramState::default();
+    let target = state
+        .cloud_target_for_publish(&json!({
+            "workerUrl": "https://worker.example/", "accountJwt": "fresh-account-token"
+        }))
+        .unwrap()
+        .unwrap();
     assert_eq!(target.base_url, "https://worker.example");
     assert_eq!(target.jwt, "fresh-account-token");
-    let error = cloud_target_for_publish(&json!({"accountJwt": "fresh-account-token"}))
+    let error = state
+        .cloud_target_for_publish(&json!({"accountJwt": "fresh-account-token"}))
         .err()
         .expect("accountJwt without workerUrl must refuse");
     assert_eq!(error.0, "cloud_config_invalid");

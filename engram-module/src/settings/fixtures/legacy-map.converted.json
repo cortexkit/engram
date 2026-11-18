@@ -1,0 +1,13 @@
+{
+  "workerUrl": "https://worker.example/",
+  "meteredUploadOptin": true,
+  "restoreKinds": [
+    {
+      "kind": "session",
+      "participants": [
+        {"module": "broca", "paths": ["wal/{id}.wal"], "source": "wal/{id}.wal"},
+        {"module": "magic-context"}
+      ]
+    }
+  ]
+}

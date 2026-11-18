@@ -25,7 +25,7 @@ impl EngramState {
         // under its own code: reading it as "not enrolled" would skip the
         // device-lease check below, admitting bytes to a session another
         // device may hold, and would mark the session `cloud_unconfigured`.
-        match (self.enrollment_checked()?, cloud_target(params)) {
+        match (self.enrollment_checked()?, self.cloud_target(params)) {
             (Some(ks), Some(target)) => {
                 target.ensure_worker_token(&ks).map_err(cloud_route_error)?;
                 session_door::writable_using(self, session_ref, Some(target)).map_err(|error| {
@@ -72,7 +72,7 @@ impl EngramState {
         if idle_released(store, &row).map_err(|error| ("writer_fold_failed".into(), error))? {
             let (ks, target) = self
                 .enrollment_checked()?
-                .zip(cloud_target(params))
+                .zip(self.cloud_target(params))
                 .ok_or((
                     "lease_unavailable".into(),
                     "the idle writer lease must be acquired before admission".into(),
@@ -190,7 +190,7 @@ impl EngramState {
             .map_err(store_error)?
             .map(|root| root.token_seq)
             .unwrap_or(0);
-        let cloud = self.enrollment_checked()?.zip(cloud_target(params));
+        let cloud = self.enrollment_checked()?.zip(self.cloud_target(params));
         let worker_token = cloud
             .as_ref()
             .map(|(ks, target)| ensure_worker_token_resyncing(target, ks, self.keystore.as_ref()));
@@ -287,10 +287,12 @@ impl EngramState {
             "not_enrolled".into(),
             "session read requires enrollment".into(),
         ))?;
-        let target = cloud_worker_target(params, &ks, self.keystore.as_ref()).ok_or((
-            "cloud_target_required".into(),
-            "session read requires cloud credentials".into(),
-        ))?;
+        let target = self
+            .cloud_worker_target(params, &ks, self.keystore.as_ref())
+            .ok_or((
+                "cloud_target_required".into(),
+                "session read requires cloud credentials".into(),
+            ))?;
         let (records, offsets) = match read_current_session_token(&target, &ks, session_ref)
             .map_err(|error| ("session_read_failed".into(), error))?
         {
@@ -361,7 +363,7 @@ impl EngramState {
                     "not_enrolled".into(),
                     "cloud archive inspection requires enrollment".into(),
                 ))?;
-                let target = cloud_target(params).ok_or((
+                let target = self.cloud_target(params).ok_or((
                     "cloud_target_required".into(),
                     "cloud archive inspection requires a Worker target".into(),
                 ))?;

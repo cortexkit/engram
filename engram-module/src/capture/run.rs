@@ -335,7 +335,9 @@ impl EngramState {
             }
         }
 
-        config::load_default().map_err(|error| ("config_invalid".into(), format!("{error:?}")))?;
+        self.settings
+            .get()
+            .map_err(|error| ("config_invalid".into(), error))?;
         let repo_discovery = repos::discover(self.repo_roots());
         if !repo_discovery.plan.include.is_empty() {
             capture_set.push((
@@ -531,8 +533,9 @@ impl EngramState {
             // target keeps a configured-but-unmintable device working exactly
             // as before rather than turning a mint refusal into a capture
             // refusal: the resolver's own arms report what is missing.
-            let rebuild_target =
-                cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params));
+            let rebuild_target = self
+                .cloud_worker_target(params, &ks, Some(kf))
+                .or_else(|| self.cloud_target(params));
             // Not persisted here: this capture seals its own map when it
             // finishes, so writing the rebuilt one first would seal and store
             // a PageDb-scale map twice per capture for nothing.
@@ -838,8 +841,10 @@ impl EngramState {
             "keystore_corrupt".to_string(),
             "epoch-zero BMK required for the page-map cache".to_string(),
         ))?;
-        let head_map_cloud =
-            || cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params));
+        let head_map_cloud = || {
+            self.cloud_worker_target(params, &ks, Some(kf))
+                .or_else(|| self.cloud_target(params))
+        };
         let mut published_head_maps = None;
         let mut no_published_head = engram_core::staging::NoPublishedHead;
         let head_maps: &mut dyn engram_core::staging::PageDbHeadMaps = match &publication_head {
@@ -1315,8 +1320,9 @@ impl EngramState {
                 other => (other.code().to_string(), other.to_string()),
             },
         )?;
-        let reuse_cloud =
-            cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params));
+        let reuse_cloud = self
+            .cloud_worker_target(params, &ks, Some(kf))
+            .or_else(|| self.cloud_target(params));
         let mut base_rows: std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef> =
             match published_head.as_ref() {
                 Some(base) => base_piece_reuse_map(kf, &ks, base, reuse_cloud.as_ref()),

@@ -94,7 +94,7 @@ pub(crate) fn handle(
                 .map_err(|error| ("backup_wipe_invalid_result".into(), error.to_string()));
         }
     }
-    let target = cloud_target(params).ok_or((
+    let target = state.cloud_target(params).ok_or((
         "cloud_required".into(),
         "backup wipe requires the cloud control plane".into(),
     ))?;

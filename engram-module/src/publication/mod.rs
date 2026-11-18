@@ -82,7 +82,7 @@ pub(crate) fn log_cloud_quota(state: &EngramState) {
         eprintln!("engram: quota diagnostic skipped (not enrolled)");
         return;
     };
-    let Some(target) = cloud_worker_target(&json!({}), &ks, state.keystore.as_ref()) else {
+    let Some(target) = state.cloud_worker_target(&json!({}), &ks, state.keystore.as_ref()) else {
         eprintln!("engram: quota diagnostic skipped (no cloud target or no worker token)");
         return;
     };
@@ -212,7 +212,7 @@ impl EngramState {
             EXPORT_GENERATION_OP,
             Some(generation_seq),
         )?;
-        let target = cloud_target_for_publish(params)?.ok_or((
+        let target = self.cloud_target_for_publish(params)?.ok_or((
             "export_cloud_not_configured".into(),
             "configure workerUrl before export".into(),
         ))?;
@@ -470,7 +470,7 @@ impl EngramState {
 
         // This is the credential cutover point. Everything above is local;
         // the attestation below is the first possible HTTP request.
-        let Some(target) = cloud_target_for_publish(params)? else {
+        let Some(target) = self.cloud_target_for_publish(params)? else {
             return Ok(None);
         };
         if ks.cloud_purged {

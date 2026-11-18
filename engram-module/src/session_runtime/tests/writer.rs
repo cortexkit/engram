@@ -129,12 +129,9 @@ fn session_renewal_tick_with_worker_url_and_no_jwt_file_builds_target() {
     activate_session_lease(&state, session_ref);
     door_admit(&state, session_ref, 0, b"pending upload").unwrap();
     let (url, requests) = health_double(vec![(403, "device refused".into())]);
-    let config_path = config::default_path().unwrap();
-    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-    std::fs::write(&config_path, json!({"workerUrl": url}).to_string()).unwrap();
+    state.settings.test_worker_url(&url);
 
     let outcome = state.session_scheduler_tick(&mut None);
-    std::fs::remove_file(config_path).unwrap();
     // A mint refusal proves renewal built a target and contacted the worker.
     // If a missing account token file stopped target construction, the tick
     // would retry setup without making any request.
@@ -768,9 +765,7 @@ fn session_idle_release_reacquires_on_admit_real_worker() {
         "release must leave all cloud data readable"
     );
 
-    let config_path = config::default_path().unwrap();
-    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-    std::fs::write(&config_path, json!({"workerUrl":proxy.url()}).to_string()).unwrap();
+    state.settings.test_worker_url(&proxy.url());
     let read = session_door::execute(
         &state,
         "reserved:mc",
@@ -848,7 +843,6 @@ fn session_idle_release_reacquires_on_admit_real_worker() {
         ]),
         "the reacquired stream must contain each record exactly once"
     );
-    std::fs::remove_file(config_path).unwrap();
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -1158,13 +1152,7 @@ fn session_same_term_rebind_after_lost_local_binding_real_worker() {
         )
     };
     runtime.lock().unwrap().invalidate(marker);
-    let config_path = config::default_path().unwrap();
-    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &config_path,
-        json!({"workerUrl":worker.base_url()}).to_string(),
-    )
-    .unwrap();
+    state.settings.test_worker_url(&worker.base_url());
     let refused = door_admit(&state, marker, 2, b"bb").unwrap_err();
     assert_eq!(
         refused["error"], "lease_acquiring",
@@ -1192,7 +1180,6 @@ fn session_same_term_rebind_after_lost_local_binding_real_worker() {
             {"stream":"reserved:mc","offset":2,"walBytes":hex_bytes(b"bb")},
         ])
     );
-    std::fs::remove_file(config_path).unwrap();
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }

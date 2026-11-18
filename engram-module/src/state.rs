@@ -131,6 +131,7 @@ pub(crate) struct SessionProgressHealth {
 
 pub(crate) struct EngramState {
     pub(crate) operator: operator_confirm::Connection,
+    pub(crate) settings: settings::Current,
     /// The scheduler's most recent power and network-cost sample, reported by
     /// `backup.status`. Shared so a status read never probes: the sample is
     /// taken once per scheduler tick, and a probe can block for its timeout.
@@ -244,6 +245,7 @@ impl Default for EngramState {
     fn default() -> Self {
         Self {
             operator: Default::default(),
+            settings: settings::Current::for_test(config::EngramConfig::default()),
             signals: Default::default(),
             store: None,
             keystore: None,

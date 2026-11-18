@@ -515,7 +515,7 @@ fn plane_target(state: &EngramState) -> Option<crate::cloud::CloudTarget> {
         return Some(target);
     }
     let ks = state.enrollment()?;
-    crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+    state.cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
 }
 
 /// The cloud plane version that gates `session.checkpoint` and `session.trim`.
@@ -643,7 +643,7 @@ pub(crate) fn writable_using(
         })
     })?;
     let target = supplied
-        .or_else(|| crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref()))
+        .or_else(|| state.cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref()))
         .ok_or_else(|| {
             refusal(if lease == LeaseState::TakeoverVerify {
                 "lease_acquiring"
@@ -929,7 +929,8 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
                 return offsets(state, session_ref, stream);
             }
             let ks = checked_enrollment(state)?.ok_or_else(|| refusal("lease_unavailable"))?;
-            let target = crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+            let target = state
+                .cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
                 .ok_or_else(|| refusal("lease_unavailable"))?;
             state
                 .drive_session_writer(&target, &ks, session_ref, false)
@@ -1121,7 +1122,8 @@ fn cloud_head(state: &EngramState, session_ref: [u8; 16]) -> Result<Option<Cloud
         }));
     }
     let ks = checked_enrollment(state)?.ok_or_else(|| refusal("lease_unavailable"))?;
-    let target = crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+    let target = state
+        .cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
         .ok_or_else(|| refusal("lease_unavailable"))?;
     let cache = read_cache(state, &ks, session_ref).map_err(route_error)?;
     let token = crate::read_current_session_token_cached(&target, &ks, session_ref, Some(&cache))

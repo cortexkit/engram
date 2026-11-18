@@ -393,6 +393,7 @@ fn catalog_failure_is_plain_words() {
 #[test]
 fn metrics_preserve_values_removed_from_detail() {
     let state = EngramState::default();
+    state.settings.test_worker_url("https://worker.example");
     state.active_run.store(
         RunKind::Publish.metric_code(),
         std::sync::atomic::Ordering::Release,
@@ -401,7 +402,6 @@ fn metrics_preserve_values_removed_from_detail() {
         staged: 7,
         staged_unpublished: 4,
         last_published: Some(43),
-        cloud_configured: true,
         enrolled: true,
         absent_sources: vec![absent_source(false)],
         last_publish_unix: Some(NOW - 3 * 3600),

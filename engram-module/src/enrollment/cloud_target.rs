@@ -1,21 +1,31 @@
 use crate::*;
 
-pub(crate) fn cloud_target(params: &serde_json::Value) -> Option<cloud::CloudTarget> {
-    match cloud_target_for_publish(params) {
-        Ok(target) => target,
-        Err((code, detail)) => {
-            eprintln!("engram cloud config unavailable [{code}]: {detail}");
-            None
+impl EngramState {
+    pub(crate) fn cloud_target(&self, params: &serde_json::Value) -> Option<cloud::CloudTarget> {
+        match self.cloud_target_for_publish(params) {
+            Ok(target) => target,
+            Err((code, detail)) => {
+                eprintln!("engram cloud config unavailable [{code}]: {detail}");
+                None
+            }
         }
     }
-}
 
-pub(crate) fn cloud_worker_target(
-    params: &serde_json::Value,
-    keystore: &keystore::Keystore,
-    kf: Option<&keystore::KeystoreFile>,
-) -> Option<cloud::CloudTarget> {
-    cloud_worker_target_or_reason(params, keystore, kf).ok()
+    pub(crate) fn cloud_worker_target(
+        &self,
+        params: &serde_json::Value,
+        keystore: &keystore::Keystore,
+        kf: Option<&keystore::KeystoreFile>,
+    ) -> Option<cloud::CloudTarget> {
+        match self.cloud_worker_target_or_reason(params, keystore, kf) {
+            Ok(target) => Some(target),
+            Err(WorkerTargetUnavailable::ConfigInvalid(reason)) => {
+                eprintln!("engram: cloud config invalid: {reason}");
+                None
+            }
+            Err(_) => None,
+        }
+    }
 }
 
 /// Mint (or reuse) the worker token for `keystore`, recovering once when the
@@ -119,77 +129,82 @@ pub(crate) fn install_stale_head_resync(target: &cloud::CloudTarget, kf: &keysto
     }));
 }
 
-/// `cloud_worker_target` keeping the reason a target could not be built,
-/// for surfaces that must distinguish "no cloud configured" from "cloud
-/// configured, credential mint failed" -- two states that read as one
-/// `None` to a caller who only needs a target.
-pub(crate) fn cloud_worker_target_or_reason(
-    params: &serde_json::Value,
-    keystore: &keystore::Keystore,
-    kf: Option<&keystore::KeystoreFile>,
-) -> Result<cloud::CloudTarget, WorkerTargetUnavailable> {
-    let target = cloud_target(params).ok_or(WorkerTargetUnavailable::NotConfigured)?;
-    ensure_worker_token_resyncing(&target, keystore, kf)
-        .map_err(WorkerTargetUnavailable::MintFailed)?;
-    Ok(target)
-}
-
 pub(crate) enum WorkerTargetUnavailable {
     NotConfigured,
+    ConfigInvalid(String),
     MintFailed(cloud::CloudError),
 }
 
-/// Cloud target resolution: explicit params first (tests, targeted
-/// runs), else ~/.config/cortexkit/engram.jsonc {workerUrl}.
-/// Config errors are LOUD (an error here fails the cloud half, never
-/// silently degrades to local-only); a genuinely absent config is
-/// honest local-only mode.
-///
-/// Construct a cloud target at the point a cloud operation starts. Account
-/// JWTs are supplied per call for human-present operations; routine operations
-/// mint worker tokens from the device key instead of reading a credential file.
-pub(crate) fn cloud_target_for_publish(
-    params: &serde_json::Value,
-) -> Result<Option<cloud::CloudTarget>, (String, String)> {
-    // §14 stage-only and the explicit offline capture gate suppress cloud
-    // construction entirely. The staged generation remains publishable later.
-    if params["stageOnly"].as_bool() == Some(true) || params["captureOnly"].as_bool() == Some(true)
-    {
-        return Ok(None);
+impl EngramState {
+    /// `cloud_worker_target` keeping the reason a target could not be built,
+    /// for surfaces that must distinguish "no cloud configured" from "cloud
+    /// configured, credential mint failed" -- two states that read as one
+    /// `None` to a caller who only needs a target.
+    pub(crate) fn cloud_worker_target_or_reason(
+        &self,
+        params: &serde_json::Value,
+        keystore: &keystore::Keystore,
+        kf: Option<&keystore::KeystoreFile>,
+    ) -> Result<cloud::CloudTarget, WorkerTargetUnavailable> {
+        let target = self
+            .cloud_target_for_publish(params)
+            .map_err(|(_, reason)| WorkerTargetUnavailable::ConfigInvalid(reason))?
+            .ok_or(WorkerTargetUnavailable::NotConfigured)?;
+        ensure_worker_token_resyncing(&target, keystore, kf)
+            .map_err(WorkerTargetUnavailable::MintFailed)?;
+        Ok(target)
     }
-    match (params["workerUrl"].as_str(), params["accountJwt"].as_str()) {
-        (Some(base_url), jwt) => {
-            return Ok(Some(cloud::CloudTarget::new(
-                base_url.trim_end_matches('/').to_string(),
-                jwt.unwrap_or_default().to_string(),
-                params["enableAttestation"].as_str().map(str::to_string),
-            )));
+
+    /// Cloud target resolution: explicit params first (tests, targeted
+    /// runs), then the current settings' `workerUrl`.
+    /// Config errors are LOUD (an error here fails the cloud half, never
+    /// silently degrades to local-only); a genuinely absent config is
+    /// honest local-only mode.
+    ///
+    /// Construct a cloud target at the point a cloud operation starts. Account
+    /// JWTs are supplied per call for human-present operations; routine operations
+    /// mint worker tokens from the device key instead of reading a credential file.
+    pub(crate) fn cloud_target_for_publish(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<Option<cloud::CloudTarget>, (String, String)> {
+        // Stage-only mode and the explicit offline capture gate suppress cloud
+        // construction entirely. The staged generation remains publishable later.
+        if params["stageOnly"].as_bool() == Some(true)
+            || params["captureOnly"].as_bool() == Some(true)
+        {
+            return Ok(None);
         }
-        (None, None) => {}
-        _ => {
-            return Err((
-                "cloud_config_invalid".into(),
-                "accountJwt requires workerUrl".into(),
-            ));
+        match (params["workerUrl"].as_str(), params["accountJwt"].as_str()) {
+            (Some(base_url), jwt) => {
+                return Ok(Some(cloud::CloudTarget::new(
+                    base_url.trim_end_matches('/').to_string(),
+                    jwt.unwrap_or_default().to_string(),
+                    params["enableAttestation"].as_str().map(str::to_string),
+                )));
+            }
+            (None, None) => {}
+            _ => {
+                return Err((
+                    "cloud_config_invalid".into(),
+                    "accountJwt requires workerUrl".into(),
+                ));
+            }
         }
+        let cfg = self
+            .settings
+            .get()
+            .map_err(|error| ("cloud_config_invalid".into(), error))?;
+        let Some(base_url) = &cfg.worker_url else {
+            return Ok(None);
+        };
+        // A configured worker URL is sufficient for standing worker-token auth.
+        Ok(Some(cloud::CloudTarget::new(
+            base_url.clone(),
+            String::new(),
+            params["enableAttestation"].as_str().map(str::to_string),
+        )))
     }
-    let Some(path) = config::default_path() else {
-        return Ok(None);
-    };
-    let Some(cfg) = config::load(&path)
-        .map_err(|error| ("cloud_config_invalid".into(), format!("{error:?}")))?
-    else {
-        return Ok(None);
-    };
-    let Some(base_url) = cfg.worker_url else {
-        return Ok(None);
-    };
-    // A configured worker URL is sufficient for standing worker-token auth.
-    Ok(Some(cloud::CloudTarget::new(
-        base_url.trim_end_matches('/').to_string(),
-        String::new(),
-        params["enableAttestation"].as_str().map(str::to_string),
-    )))
 }
 
 /// How many times the version preflight may re-ask when it gets no answer.
@@ -250,23 +265,20 @@ pub(crate) fn ensure_cloud_plane_version(
     ))
 }
 
-pub(crate) fn cloud_configured(params: &serde_json::Value) -> bool {
-    if params["stageOnly"].as_bool() == Some(true) || params["captureOnly"].as_bool() == Some(true)
-    {
-        return false;
-    }
-    if params["workerUrl"].as_str().is_some() || params["accountJwt"].as_str().is_some() {
-        return params["workerUrl"].as_str().is_some();
-    }
-    // A config file that exists but does not parse counts as configured: the
-    // operator asked for a cloud, and every cloud operation then fails with
-    // the parse error by name instead of the module reading as local-only.
-    match config::default_path().map(|path| config::load(&path)) {
-        Some(Ok(Some(cfg))) => cfg.worker_url.is_some(),
-        Some(Err(error)) => {
-            eprintln!("engram: cloud config unreadable, treated as configured: {error:?}");
-            true
+impl EngramState {
+    pub(crate) fn cloud_configured(&self, params: &serde_json::Value) -> bool {
+        if params["stageOnly"].as_bool() == Some(true)
+            || params["captureOnly"].as_bool() == Some(true)
+        {
+            return false;
         }
-        Some(Ok(None)) | None => false,
+        if params["workerUrl"].as_str().is_some() || params["accountJwt"].as_str().is_some() {
+            return params["workerUrl"].as_str().is_some();
+        }
+        // Invalid settings with no prior view must not look like local-only mode.
+        match self.settings.get() {
+            Ok(cfg) => cfg.worker_url.is_some(),
+            Err(_) => self.settings.error().is_some(),
+        }
     }
 }

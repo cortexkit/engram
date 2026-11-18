@@ -742,8 +742,9 @@ impl EngramState {
         if published.is_none() && !attempted {
             return Ok(());
         }
-        let Some(target) =
-            cloud_worker_target(params, ks, Some(kf)).or_else(|| cloud_target(params))
+        let Some(target) = self
+            .cloud_worker_target(params, ks, Some(kf))
+            .or_else(|| self.cloud_target(params))
         else {
             return Ok(());
         };

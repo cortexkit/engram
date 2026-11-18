@@ -462,10 +462,15 @@ fn target_refusal(error: crate::WorkerTargetUnavailable) -> Value {
         {
             refusal("not_member")
         }
+        crate::WorkerTargetUnavailable::ConfigInvalid(reason) => {
+            eprintln!("engram: cloud config invalid: {reason}");
+            refusal("unavailable")
+        }
         _ => refusal("unavailable"),
     }
 }
 struct CloudTransport<'a> {
+    state: &'a crate::EngramState,
     params: &'a Value,
     ks: &'a crate::keystore::Keystore,
     kf: &'a crate::keystore::KeystoreFile,
@@ -474,7 +479,9 @@ struct CloudTransport<'a> {
 impl CloudTransport<'_> {
     fn target(&self) -> Result<&crate::cloud::CloudTarget> {
         if self.target.get().is_none() {
-            let target = crate::cloud_worker_target_or_reason(self.params, self.ks, Some(self.kf))
+            let target = self
+                .state
+                .cloud_worker_target_or_reason(self.params, self.ks, Some(self.kf))
                 .map_err(target_refusal)?;
             self.target
                 .set(target)
@@ -527,6 +534,7 @@ fn execute(state: &crate::EngramState, method: &str, params: &Value) -> Result<V
         .map_err(|_| refusal("unavailable"))?
         .ok_or_else(|| refusal("key_unavailable"))?;
     let transport = CloudTransport {
+        state,
         params,
         ks: &ks,
         kf,

@@ -1225,7 +1225,7 @@ mod tests {
 
     fn config() -> EngramConfig {
         EngramConfig {
-            restore_kinds: BTreeMap::from([(
+            restore_kinds: crate::config::RestoreKinds(vec![(
                 "session".into(),
                 vec![
                     RestoreParticipant {

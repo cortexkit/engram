@@ -107,11 +107,10 @@ pub(crate) fn config_home() -> Option<PathBuf> {
 fn hostile_home_config_is_not_read_by_module_unit_tests() {
     if std::env::var_os("ENGRAM_TEST_HOSTILE_HOME_CHILD").is_some() {
         let config = crate::config::default_path().unwrap();
-        assert!(
-            crate::config::load(&config).unwrap().is_none(),
-            "read hostile HOME config"
-        );
-        let status = crate::EngramState::default().status(&serde_json::json!({}));
+        let state = crate::EngramState::default();
+        crate::settings::config_files(&state.settings, Some(&config));
+        assert!(state.settings.error().is_none(), "read hostile HOME config");
+        let status = state.status(&serde_json::json!({}));
         assert!(status.is_object());
         return;
     }
@@ -1351,8 +1350,9 @@ pub(crate) fn pieced_root_rows(
     let staging_dir = staging_root.join(hex16(&row.pub_id));
     let wire = std::fs::read(staging_dir.join(hex16(&row.manifest_object_id)))
         .or_else(|_| {
-            let target = cloud_worker_target(&serde_json::json!({}), &ks, Some(kf))
-                .or_else(|| cloud_target(&serde_json::json!({})));
+            let target = state
+                .cloud_worker_target(&serde_json::json!({}), &ks, Some(kf))
+                .or_else(|| state.cloud_target(&serde_json::json!({})));
             target
                 .as_ref()
                 .and_then(|target| target.get_object(&row.manifest_object_id).ok())
@@ -2256,6 +2256,7 @@ pub(crate) fn ceremony_test_state_at(
         path,
         EngramState {
             operator: Default::default(),
+            settings: settings::Current::for_test(config::EngramConfig::default()),
             signals: Default::default(),
             store: Some(store),
             keystore: Some(keystore),

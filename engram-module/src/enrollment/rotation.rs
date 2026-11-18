@@ -271,8 +271,9 @@ impl EngramState {
             // at the head its saved KEY_ROTATE record produces once it has
             // landed (that record's hash, below), and `resume_rotation` reads
             // the chain itself to learn whether it did.
-            let target = cloud_worker_target(params, &ks, None)
-                .or_else(|| cloud_target(params))
+            let target = self
+                .cloud_worker_target(params, &ks, None)
+                .or_else(|| self.cloud_target(params))
                 .ok_or((
                     "cloud_required".into(),
                     "resuming key rotation requires the cloud control plane".into(),
@@ -303,7 +304,7 @@ impl EngramState {
             }
             return pending_rotation_response(&ks, &pending);
         }
-        if ks.cloud_purged && cloud_target(params).is_some() {
+        if ks.cloud_purged && self.cloud_target(params).is_some() {
             return Err((
                 "cloud_purged".into(),
                 "cloud backups were purged; this operation is local-only".into(),
@@ -316,7 +317,7 @@ impl EngramState {
                 "invalid_request".into(),
                 "devicePseudonym must be 32 hex chars".into(),
             ))?;
-        let target = cloud_target(params).ok_or((
+        let target = self.cloud_target(params).ok_or((
             "cloud_credential_failed".into(),
             "revocation requires the cloud control plane".into(),
         ))?;
@@ -781,8 +782,8 @@ impl EngramState {
                         .into(),
                 )
             })?;
-            let target = cloud_worker_target(params, &ks, Some(kf))
-                .or_else(|| cloud_target(params))
+            let target = self.cloud_worker_target(params, &ks, Some(kf))
+                .or_else(|| self.cloud_target(params))
                 .ok_or((
                     "cloud_required".into(),
                     "confirming a recovered device requires the cloud control plane so its bootstrap key can be replaced"

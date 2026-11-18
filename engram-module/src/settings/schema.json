@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "unevaluatedProperties": false,
+  "properties": {
+    "workerUrl": {
+      "type": "string",
+      "description": "Backup worker URL. Empty disables cloud backup. HTTPS is required except for an exact HTTP loopback host.",
+      "default": "",
+      "x-ck-apply": "live",
+      "x-ck-layers": ["user"]
+    },
+    "meteredUploadOptin": {
+      "type": "boolean",
+      "description": "Allow scheduled uploads on a metered network.",
+      "default": false,
+      "x-ck-apply": "live",
+      "x-ck-layers": ["user"]
+    },
+    "restoreKinds": {
+      "type": "array",
+      "description": "Restore kinds and the ordered modules that participate in each restore.",
+      "default": [],
+      "x-ck-apply": "live",
+      "x-ck-layers": ["user"],
+      "items": {
+        "type": "object",
+        "description": "One named restore kind.",
+        "default": {},
+        "x-ck-apply": "live",
+        "x-ck-layers": ["user"],
+        "unevaluatedProperties": false,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "Unique, nonempty restore kind name.",
+            "default": "",
+            "x-ck-apply": "live",
+            "x-ck-layers": ["user"]
+          },
+          "participants": {
+            "type": "array",
+            "description": "Modules in restore order. At least one participant is required.",
+            "default": [],
+            "x-ck-apply": "live",
+            "x-ck-layers": ["user"],
+            "items": {
+              "type": "object",
+              "description": "One module and the artifact paths it owns.",
+              "default": {},
+              "x-ck-apply": "live",
+              "x-ck-layers": ["user"],
+              "unevaluatedProperties": false,
+              "properties": {
+                "module": {
+                  "type": "string",
+                  "description": "Nonempty module identifier.",
+                  "default": "",
+                  "x-ck-apply": "live",
+                  "x-ck-layers": ["user"]
+                },
+                "paths": {
+                  "type": "array",
+                  "description": "Optional nonempty list of relative artifact path templates. Omit to leave paths unspecified.",
+                  "default": [],
+                  "x-ck-apply": "live",
+                  "x-ck-layers": ["user"],
+                  "items": {
+                    "type": "string",
+                    "description": "Relative artifact path template, optionally containing {id}.",
+                    "default": "",
+                    "x-ck-apply": "live",
+                    "x-ck-layers": ["user"]
+                  }
+                },
+                "source": {
+                  "type": "string",
+                  "description": "Optional relative source path template, optionally containing {id}. Omit to leave the source unspecified.",
+                  "default": "",
+                  "x-ck-apply": "live",
+                  "x-ck-layers": ["user"]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -221,7 +221,7 @@ impl EngramState {
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
         let (keep_generations, keep_days) = retention_policy_params(params)?;
-        let target = cloud_target(params).ok_or((
+        let target = self.cloud_target(params).ok_or((
             "cloud_unconfigured".into(),
             "a cloud worker URL is required to set retention policy".into(),
         ))?;
@@ -262,7 +262,7 @@ impl EngramState {
         let mut ks = self
             .enrollment_checked()?
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
-        let target = cloud_target(params).ok_or((
+        let target = self.cloud_target(params).ok_or((
             "cloud_required".into(),
             "purge requires the cloud control plane".into(),
         ))?;
@@ -538,7 +538,7 @@ impl EngramState {
         let ks = self
             .enrollment_checked()?
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
-        let target = cloud_target(params).ok_or((
+        let target = self.cloud_target(params).ok_or((
             "cloud_required".into(),
             "quota_set requires the cloud control plane".into(),
         ))?;
@@ -582,7 +582,7 @@ impl EngramState {
             "no managed storage: keystore has no home".into(),
         ))?;
         let existing_keystore = kf.load().map_err(crate::keystore::ceremony_failure)?;
-        let target = cloud_target(params).ok_or((
+        let target = self.cloud_target(params).ok_or((
             "invalid_request".into(),
             "workerUrl and accountJwt required".into(),
         ))?;

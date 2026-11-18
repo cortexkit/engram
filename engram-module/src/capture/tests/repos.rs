@@ -648,8 +648,9 @@ fn pieced_retention_piece_survives_while_reused_and_unreferenced_after_last_ref(
     // The piece survives A's aging out at storage level because B still
     // references it: with A's staging gone, it still opens from the cloud.
     let ks = state.enrollment().unwrap();
-    let target = cloud_worker_target(&params, &ks, state.keystore.as_ref())
-        .or_else(|| cloud_target(&params))
+    let target = state
+        .cloud_worker_target(&params, &ks, state.keystore.as_ref())
+        .or_else(|| state.cloud_target(&params))
         .expect("real-Worker target for retention check");
     let cloud_piece = target
         .get_object(&shared_piece)

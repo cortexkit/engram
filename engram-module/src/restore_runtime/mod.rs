@@ -161,7 +161,9 @@ impl EngramState {
             .data_dir()
             .join("staging")
             .join(hex16(&generation.pub_id));
-        let cloud = cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params));
+        let cloud = self
+            .cloud_worker_target(params, &ks, Some(kf))
+            .or_else(|| self.cloud_target(params));
         // The generation is in the local ledger, so its staged objects may
         // serve the whole unit; an unreachable cloud is not a reason to refuse.
         let control_chain =
@@ -242,12 +244,10 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Restore)?;
-        let cfg = config::default_path()
-            .map(|path| config::load(&path))
-            .transpose()
-            .map_err(|error| ("config_invalid".into(), format!("{error:?}")))?
-            .flatten()
-            .unwrap_or_default();
+        let cfg = self
+            .settings
+            .get()
+            .map_err(|error| ("config_invalid".into(), error))?;
         let kind = params["kind"]
             .as_str()
             .ok_or(("invalid_request".into(), "kind required".into()))?;
@@ -350,7 +350,9 @@ impl EngramState {
         // one surface a user reaches for when something is already wrong.
         // The un-minted target stays as the fallback so a device that cannot
         // mint keeps the behaviour it had.
-        let mut cloud = cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params));
+        let mut cloud = self
+            .cloud_worker_target(params, &ks, Some(kf))
+            .or_else(|| self.cloud_target(params));
 
         // Generation source: the local ledger (this device only), else the
         // cloud — recovered machines have no ledger, which is exactly why

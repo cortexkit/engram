@@ -73,7 +73,6 @@ pub(crate) struct HealthSnapshot {
     /// publish freshness diverge exactly when publication is broken while
     /// captures keep running, so the health lane tracks both.
     pub(crate) last_publish_unix: Option<u64>,
-    pub(crate) cloud_configured: bool,
     /// Whether staged-generation backpressure is holding captures. Derived at
     /// refresh time so the probe can report it without a store read.
     pub(crate) capture_halted: bool,
@@ -743,6 +742,7 @@ impl EngramState {
             .read()
             .map(|refusal| refusal.clone())
             .unwrap_or_default();
+        let config_error = self.settings.error();
         let sweep_halted = cloud::sweep_halted(snap.account_id);
         let recovery_pending = self.restore_recovery_refusal();
         let status = if recovery_pending.is_none()
@@ -767,6 +767,7 @@ impl EngramState {
             && snap.refused_exclusions.is_empty()
             && snap.repo_limit_skips.is_empty()
             && readiness_refusal.is_none()
+            && config_error.is_none()
             && self.catalog_write_error.is_none()
         {
             HealthStatus::Ok
@@ -782,6 +783,9 @@ impl EngramState {
         });
         if let Some(failure) = &key_failure {
             detail = format!("{} {detail}", failure.sentence());
+        }
+        if let Some(reason) = &config_error {
+            detail = format!("Settings are invalid: {reason}. {detail}");
         }
         if let Some((_, reason)) = recovery_pending {
             detail = format!("{reason}. {detail}");
@@ -807,7 +811,8 @@ impl EngramState {
             "enrolled": if keystore_unreadable { serde_json::Value::Null } else { json!(snap.enrolled) },
             "staged": snap.staged,
             "lastPublished": snap.last_published,
-            "cloudConfigured": snap.cloud_configured,
+            "cloudConfigured": self.cloud_configured(&serde_json::Value::Null),
+            "configError": config_error,
             "captureBackpressureLimit": BACKPRESSURE_CAPTURE_LIMIT,
             "captureFailureCeiling": CAPTURE_FAILURE_CEILING,
             "keystoreError": snap.keystore_error.or(key_error),
@@ -1321,7 +1326,6 @@ impl EngramState {
             staged_unpublished: stats.staged_unpublished,
             last_published: stats.last_published,
             last_publish_unix: stats.last_publish_unix,
-            cloud_configured: cloud_configured(&json!({})),
             // Store-backed values are read here, off the health lane. The probe
             // itself remains a cache/atomic-only operation under its five-second
             // bound; the environment-dependent failure verdict lives in its own
