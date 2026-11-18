@@ -52,6 +52,9 @@ cortexkit-lease = { version = "=0.1.7" }
 cortexkit-lease = { version = "=0.1.7", features = ["test-support"] }
 
 [dev-dependencies]
+# The stand-in vault in the integration harness decodes and encodes item values
+# as claustrum does on the wire.
+base64 = "0.22"
 engram-core = { workspace = true, features = ["client", "capture-db", "test-support"] }
 engram-worker-harness = { path = "../engram-worker-harness" }
 cortexkit-test-support = "0.1.14"

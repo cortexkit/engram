@@ -756,6 +756,7 @@ dependencies = [
 name = "engram-module"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "blake3",
  "chrono",
  "cortexkit-claustrum-client",

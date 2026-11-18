@@ -1,0 +1,2 @@
+# Pinned byte for byte by a sha256 check; never convert line endings.
+module_secret_wire_contract.json -text

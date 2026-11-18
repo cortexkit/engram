@@ -7,6 +7,9 @@ pub(crate) use kdf_support::kdf;
 #[path = "test_supervisor.rs"]
 mod supervisor_support;
 
+#[path = "stub_vault.rs"]
+pub(crate) mod stub_vault;
+
 use std::{net::Ipv4Addr, path::Path, path::PathBuf, process, time::Duration};
 
 use serde_json::Value;
@@ -119,6 +122,8 @@ pub(crate) struct TestDaemon {
     pub(crate) connection_file_path: PathBuf,
     pub(crate) temp_dir: PathBuf,
     pub(crate) operator_events: PathBuf,
+    /// The stand-in for claustrum that holds an enrolled engram's keys.
+    pub(crate) vault: stub_vault::StubVault,
     supervisor: subc_daemon::SupervisorHandle,
     forwarding: std::sync::Arc<subc_daemon::ForwardingTable>,
     task: tokio::task::JoinHandle<Result<(), subc_daemon::ServerError>>,
@@ -253,11 +258,13 @@ pub(crate) async fn start_daemon_with_operator_script(
     // Listener startup installs the supervisor's registration-channel service.
     // Complete a handshake before any child can try to adopt its channel.
     drop(connect_consumer(&connection_file_path).await);
+    let vault = stub_vault::StubVault::start(&connection_file_path).await;
     TestDaemon {
         registry,
         connection_file_path,
         temp_dir,
         operator_events,
+        vault,
         supervisor,
         forwarding,
         task,
