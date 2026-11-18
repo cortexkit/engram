@@ -8,59 +8,24 @@
 //! against the object files on disk in the same directory — a gap is the set of
 //! objects that are staged and claimed by nothing.
 //!
-//! Read-only. Opens the journal under the INDEX role with the live keystore's
-//! epoch-0 BMK; it never writes and never contacts the cloud.
+//! Read-only. Opens the journal with the recovery wrapper's key for the
+//! journal's epoch; it never writes and never contacts the cloud.
 //!
-//! usage: journal_count <staging-dir> <keystore.json>
+//! Usage: journal_count <staging-dir> <keystore.json> --recovery-code CODE
 
-fn main() {
-    let dir = std::path::PathBuf::from(std::env::args().nth(1).expect("staging dir"));
-    let keystore = std::env::args().nth(2).expect("keystore path");
-    let ks: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(keystore).expect("keystore")).expect("keystore json");
-    let bytes = |key: &str| -> Vec<u8> {
-        ks[key]
-            .as_array()
-            .unwrap_or_else(|| panic!("keystore field {key}"))
-            .iter()
-            .map(|value| value.as_u64().expect("byte") as u8)
-            .collect()
-    };
-    let account: [u8; 16] = bytes("account_id").try_into().expect("account_id");
-    let keyset: [u8; 16] = bytes("keyset_id").try_into().expect("keyset_id");
-    let bmk: [u8; 32] = ks["bmks"]
-        .as_array()
-        .expect("bmks")
-        .iter()
-        .find(|entry| entry[0].as_u64() == Some(0))
-        .expect("epoch 0 bmk")[1]
-        .as_array()
-        .expect("bmk bytes")
-        .iter()
-        .map(|value| value.as_u64().expect("byte") as u8)
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("bmk32");
+use std::path::Path;
 
-    // journal.id holds the raw 16-byte object id, not its hex spelling.
-    let object_id: [u8; 16] = std::fs::read(dir.join("journal.id"))
-        .expect("journal.id")
-        .as_slice()
-        .try_into()
-        .expect("journal.id is 16 bytes");
-    let wire = std::fs::read(dir.join("journal.bin")).expect("journal.bin");
-    let context = engram_core::envelope::ObjectContext {
-        account_id: account,
-        keyset_id: keyset,
-        object_id,
-        object_type: engram_core::envelope::ObjectType::StagingJournal,
-        key_epoch: 0,
-        encoding: engram_core::envelope::Encoding::Zstd,
-    };
-    let plaintext = engram_core::envelope::open(&bmk, &context, &wire).expect("journal opens");
-    let journal: engram_core::staging::Journal =
-        serde_json::from_slice(&plaintext).expect("journal json");
+#[allow(dead_code)]
+#[path = "support/recovery.rs"]
+mod recovery;
 
+fn main() -> recovery::Result<()> {
+    let ([dir, keystore], code) = recovery::positional(
+        "usage: journal_count <staging-dir> <keystore.json> --recovery-code CODE",
+    )?;
+    let dir = Path::new(&dir);
+    let keys = recovery::Keys::load(Path::new(&keystore), &code)?;
+    let journal = recovery::journal(dir, &keys)?;
     let mut total = 0usize;
     for (entry, items) in &journal.entries {
         let ids = engram_core::staging::entry_closure(items)
@@ -87,7 +52,7 @@ fn main() {
     for (entry, status) in &journal.page_db {
         println!("  page-db {entry}: {status:?}");
     }
-    let on_disk = std::fs::read_dir(&dir)
+    let on_disk = std::fs::read_dir(dir)
         .expect("staging dir")
         .filter_map(|entry| entry.ok())
         .filter(|entry| {
@@ -101,4 +66,5 @@ fn main() {
         "  staged but claimed by nothing:          {}",
         on_disk.saturating_sub(total)
     );
+    Ok(())
 }

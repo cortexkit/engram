@@ -1,6 +1,6 @@
 //! Read-only, offline rehearsal of production PageDb capture into private scratch space.
 //!
-//! Run with `cargo run -p engram-module --example pagedb_dry_capture -- --out PATH`.
+//! Run with `cargo run -p engram-module --example pagedb_dry_capture -- --out PATH --recovery-code CODE`.
 //! PATH must not exist and must be outside the live data roots. JSON lines go to
 //! stdout; sealed objects are deleted on exit unless `--keep` is supplied.
 //! Source connections use production's `mode=ro`: main DBs and WALs are not
@@ -20,12 +20,18 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[allow(dead_code)]
 #[path = "../src/fleet.rs"]
 mod fleet;
+#[allow(dead_code)]
+#[path = "../../engram-core/examples/support/recovery.rs"]
+mod recovery;
+use recovery::Keys;
+use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 struct Options {
     data_home: PathBuf,
     engram_dir: PathBuf,
+    recovery_code: Zeroizing<String>,
     entry: Option<String>,
     out: PathBuf,
     keep: bool,
@@ -35,6 +41,7 @@ impl Options {
     fn parse(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Self> {
         let mut data_home = None;
         let mut engram_dir = None;
+        let mut recovery_code = None;
         let mut entry = None;
         let mut out = None;
         let mut keep = false;
@@ -48,6 +55,11 @@ impl Options {
             match arg.to_str() {
                 Some("--data-home") => data_home = Some(PathBuf::from(value)),
                 Some("--engram-dir") => engram_dir = Some(PathBuf::from(value)),
+                Some("--recovery-code") if recovery_code.is_none() => {
+                    recovery_code = Some(Zeroizing::new(
+                        value.into_string().map_err(|_| "invalid recovery code")?,
+                    ));
+                }
                 Some("--entry") => {
                     entry = Some(value.into_string().map_err(|_| "invalid entry id")?)
                 }
@@ -62,6 +74,7 @@ impl Options {
         };
         Ok(Self {
             engram_dir: engram_dir.unwrap_or_else(|| data_home.join("engram")),
+            recovery_code: recovery_code.ok_or("--recovery-code is required")?,
             data_home,
             entry,
             out: out.ok_or("--out <new temporary directory> is required")?,
@@ -330,51 +343,6 @@ use engram_core::capture_db::{materialize_page_map_onto, PageMapCache, PageMapEr
 use engram_core::commit::{CommitRef, ObjRef};
 use engram_core::envelope::{open, Encoding, ObjectContext, ObjectType};
 use std::io::Read;
-use zeroize::{Zeroize, Zeroizing};
-
-// Read only the fields needed from keystore::Keystore's on-disk format. Do not
-// include its mutation helpers (or serialize these keys) in this diagnostic.
-#[derive(serde::Deserialize)]
-struct Keys {
-    account_id: [u8; 16],
-    keyset_id: [u8; 16],
-    device_seed: [u8; 32],
-    bmks: Vec<(u32, [u8; 32])>,
-    #[serde(default)]
-    roster_devices: Vec<([u8; 32], [u8; 16])>,
-}
-
-impl Drop for Keys {
-    fn drop(&mut self) {
-        self.device_seed.zeroize();
-        for (_, key) in &mut self.bmks {
-            key.zeroize();
-        }
-    }
-}
-
-impl Keys {
-    fn load(dir: &Path) -> Result<Self> {
-        let path = dir.join("keystore.json");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if fs::metadata(&path)?.permissions().mode() & 0o077 != 0 {
-                return Err("keystore must not be accessible to group or other users".into());
-            }
-        }
-        let bytes = Zeroizing::new(fs::read(path)?);
-        Ok(serde_json::from_slice(&bytes)?)
-    }
-
-    fn bmk(&self, epoch: u32) -> Result<&[u8; 32]> {
-        self.bmks
-            .iter()
-            .find(|(e, _)| *e == epoch)
-            .map(|(_, key)| key)
-            .ok_or_else(|| format!("BMK epoch {epoch} unavailable").into())
-    }
-}
 
 struct Reader<'a> {
     keys: &'a Keys,
@@ -447,14 +415,7 @@ impl Reader<'_> {
             Encoding::from_u8(head.encoding_id).ok_or("unknown manifest encoding")?,
             ObjectType::Manifest,
         )?;
-        let own = ed25519_dalek::SigningKey::from_bytes(&self.keys.device_seed);
-        let mut roster = vec![own.verifying_key()];
-        roster.extend(
-            self.keys
-                .roster_devices
-                .iter()
-                .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
-        );
+        let roster = self.keys.signers();
         let root = engram_core::commit::verify_manifest_root_object(
             head.object_id,
             &plain,
@@ -462,24 +423,18 @@ impl Reader<'_> {
             None,
             &roster,
         )?;
-        let mut keys = engram_core::commit::PieceKeys {
-            bmks: self.keys.bmks.iter().copied().collect(),
-            account_id: self.keys.account_id,
-            keyset_id: self.keys.keyset_id,
-        };
-        let loaded = engram_core::commit::load_entries(
-            &root,
-            &keys,
-            |id| {
-                self.wire(id, ObjectType::IndexPiece)
-                    .map(Some)
-                    .map_err(|error| error.to_string())
-            },
-            engram_core::commit::Selection::All,
-        );
-        for key in keys.bmks.values_mut() {
-            key.zeroize();
-        }
+        let loaded = self.keys.with_piece_keys(|keys| {
+            engram_core::commit::load_entries(
+                &root,
+                keys,
+                |id| {
+                    self.wire(id, ObjectType::IndexPiece)
+                        .map(Some)
+                        .map_err(|error| error.to_string())
+                },
+                engram_core::commit::Selection::All,
+            )
+        });
         let mut tips = BTreeMap::new();
         for entry in loaded?.entries {
             for item in &entry.items {
@@ -593,7 +548,10 @@ fn run(options: &Options) -> Result<Vec<EntryReport>> {
 
 fn run_in(options: &Options, scratch: &Path) -> Result<Vec<EntryReport>> {
     let store = store_copy(&options.engram_dir, scratch)?;
-    let keys = Keys::load(&options.engram_dir)?;
+    let keys = Keys::load_private(
+        &options.engram_dir.join("keystore.json"),
+        &options.recovery_code,
+    )?;
     let (epoch, write_bmk) = keys
         .bmks
         .iter()
@@ -601,6 +559,9 @@ fn run_in(options: &Options, scratch: &Path) -> Result<Vec<EntryReport>> {
         .ok_or("no BMK")?;
     let epoch0 = keys.bmk(0)?;
     let published = store.newest_published_generation()?;
+    if let Some(row) = &published {
+        keys.bmk(row.key_epoch)?;
+    }
     let head = published.as_ref().map(|row| CommitRef {
         object_id: row.manifest_object_id,
         commit_hash: row.commit_hash,
@@ -842,21 +803,15 @@ mod tests {
         )
         .unwrap();
         let keyfile = engram.join("keystore.json");
-        fs::write(
-            &keyfile,
-            serde_json::to_vec(&serde_json::json!({
-                "account_id": ([1u8; 16]), "keyset_id": ([2u8; 16]), "device_pseudonym": ([3u8; 16]),
-                "device_seed": ([9u8; 32]), "bmks": (vec![(0u32, [7u8; 32])]), "wrapper_locator": ([0u8; 32]),
-                "control_head": ([0u8; 32]), "control_seq": 0
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&keyfile, fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        let device = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let (state, recovery_code) = recovery::fixture_state(
+            [1; 16],
+            [2; 16],
+            [3; 16],
+            &[(device.verifying_key().to_bytes(), [3; 16])],
+            &[(0, [7; 32])],
+        );
+        engram_core::private_fs::write(&keyfile, serde_json::to_vec(&state).unwrap()).unwrap();
         fs::write(module.join("engram-catalog.json"), r#"{
             "schema_version":1,"module_id":"fixture","entries":[
                 {"entry_id":"fixture/pages","class":"portable","mechanism":"page-db",
@@ -870,7 +825,7 @@ mod tests {
             CREATE TABLE kept(id INTEGER PRIMARY KEY, body BLOB);
             CREATE TABLE ephemeral(id INTEGER PRIMARY KEY, body BLOB);
             CREATE TABLE discarded(id INTEGER PRIMARY KEY, body BLOB);
-            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<700)
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1500)
                 INSERT INTO kept SELECT i, randomblob(3000) FROM n;
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100)
                 INSERT INTO discarded SELECT i, randomblob(3000) FROM n;
@@ -888,6 +843,7 @@ mod tests {
         let mut options = Options {
             data_home: data.clone(),
             engram_dir: engram.clone(),
+            recovery_code,
             entry: Some("fixture/pages".into()),
             out: fixture.0.join("first"),
             keep: true,
@@ -959,12 +915,7 @@ mod tests {
             checkpoint_anchors: vec![],
             header_archives: vec![],
         };
-        let commit = SignedCommit::build(
-            header,
-            &entries,
-            &ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
-        )
-        .unwrap();
+        let commit = SignedCommit::build(header, &entries, &device).unwrap();
         let manifest_id = [5; 16];
         let wire = engram_core::envelope::seal(
             &[7; 32],
@@ -1030,7 +981,7 @@ mod tests {
             "a staging rebuild must not populate the live cache"
         );
 
-        let keys = Keys::load(&engram).unwrap();
+        let keys = Keys::load_private(&keyfile, &options.recovery_code).unwrap();
         let reader = Reader {
             keys: &keys,
             dirs: vec![live_stage],
@@ -1097,16 +1048,37 @@ mod tests {
                 data.clone().into_os_string(),
                 "--out".into(),
                 fixture.0.join("out").into_os_string(),
+                "--recovery-code".into(),
+                "fixture".into(),
             ]
             .into_iter(),
         )
         .unwrap();
         assert_eq!(options.engram_dir, engram);
         assert!(!options.keep);
-        assert!(
-            Options::parse(["--data-home".into(), data.clone().into_os_string()].into_iter())
-                .is_err()
-        );
+        assert!(Options::parse(
+            [
+                "--data-home".into(),
+                data.clone().into_os_string(),
+                "--recovery-code".into(),
+                "fixture".into(),
+            ]
+            .into_iter()
+        )
+        .is_err());
+        assert!(Options::parse(
+            [
+                "--data-home".into(),
+                data.clone().into_os_string(),
+                "--out".into(),
+                fixture.0.join("out").into_os_string(),
+            ]
+            .into_iter()
+        )
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("--recovery-code"));
         fs::create_dir(&options.out).unwrap();
         fs::write(options.out.join("sentinel"), b"existing output").unwrap();
         assert!(Scratch::create(&options).is_err());

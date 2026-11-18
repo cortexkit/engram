@@ -16,18 +16,14 @@
 //! between two units derived from one mistake looks like.
 //!
 //! Reads only: the local store (mode=ro) and a staged journal file.
-//! Usage: slab_reuse <module-data-dir> <head-staging-dir>
+//! Usage: slab_reuse <module-data-dir> <head-staging-dir> --recovery-code CODE
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
-fn keystore_bytes(ks: &serde_json::Value, key: &str) -> Vec<u8> {
-    ks[key]
-        .as_array()
-        .unwrap_or_else(|| panic!("keystore.{key}"))
-        .iter()
-        .map(|v| v.as_u64().unwrap() as u8)
-        .collect()
-}
+#[allow(dead_code)]
+#[path = "support/recovery.rs"]
+mod recovery;
 
 /// Collect the distinct slab digests a PageDb entry references.
 ///
@@ -48,46 +44,14 @@ fn collect_slabs(value: &serde_json::Value, out: &mut BTreeSet<String>) {
     }
 }
 
-fn main() {
-    let mut args = std::env::args().skip(1);
-    let dir = args
-        .next()
-        .expect("usage: slab_reuse <module-data-dir> <head-staging-dir>");
-    let staging = args.next().expect("head staging dir required");
-
-    let raw = std::fs::read_to_string(format!("{dir}/keystore.json")).expect("keystore readable");
-    let ks: serde_json::Value = serde_json::from_str(&raw).expect("keystore parses");
-    let account_id: [u8; 16] = keystore_bytes(&ks, "account_id")
-        .try_into()
-        .expect("account_id 16");
-    let keyset_id: [u8; 16] = keystore_bytes(&ks, "keyset_id")
-        .try_into()
-        .expect("keyset_id 16");
-    // `bmks` is a list of (epoch, key) pairs; epoch 0 is the write epoch on an
-    // account that has never rotated.
-    let bmk: [u8; 32] = ks["bmks"][0][1]
-        .as_array()
-        .expect("keystore.bmks[0][1]")
-        .iter()
-        .map(|v| v.as_u64().unwrap() as u8)
-        .collect::<Vec<u8>>()
-        .try_into()
-        .expect("bmk 32");
+fn main() -> recovery::Result<()> {
+    let ([dir, staging], code) = recovery::positional(
+        "usage: slab_reuse <module-data-dir> <head-staging-dir> --recovery-code CODE",
+    )?;
+    let keys = recovery::Keys::load(&Path::new(&dir).join("keystore.json"), &code)?;
 
     // --- the head's slab set, from its staged journal ---
-    let journal_id = std::fs::read(format!("{staging}/journal.id")).expect("journal.id");
-    let wire = std::fs::read(format!("{staging}/journal.bin")).expect("journal.bin");
-    let context = engram_core::envelope::ObjectContext {
-        account_id,
-        keyset_id,
-        object_id: journal_id.clone().try_into().expect("journal id 16"),
-        object_type: engram_core::envelope::ObjectType::StagingJournal,
-        key_epoch: 0,
-        encoding: engram_core::envelope::Encoding::Zstd,
-    };
-    let plain = engram_core::envelope::open(&bmk, &context, &wire).expect("journal opens");
-    // The STAGING journal is serde JSON, not a commit body.
-    let journal: serde_json::Value = serde_json::from_slice(&plain).expect("journal parses");
+    let journal = serde_json::to_value(recovery::journal(Path::new(&staging), &keys)?)?;
 
     let page_db_modules: BTreeSet<String> = journal
         .get("page_db")
@@ -135,8 +99,8 @@ fn main() {
     println!("persisted map          : {chunk_count} chunks, {sealed} sealed bytes");
 
     let map_context = engram_core::envelope::ObjectContext {
-        account_id,
-        keyset_id,
+        account_id: keys.account_id,
+        keyset_id: keys.keyset_id,
         object_id: map_object_id.try_into().expect("map object id 16"),
         object_type: engram_core::envelope::ObjectType::DedupMap,
         key_epoch: 0,
@@ -147,9 +111,15 @@ fn main() {
     // ciphertext returned Malformed.
     let mut map_plain: Vec<u8> = Vec::new();
     for chunk in &chunks {
-        map_plain.extend_from_slice(
-            &engram_core::envelope::open(&bmk, &map_context, chunk).expect("chunk opens"),
-        );
+        let key_epoch = engram_core::envelope::parse_header(chunk)?.key_epoch;
+        map_plain.extend_from_slice(&engram_core::envelope::open(
+            keys.bmk(key_epoch)?,
+            &engram_core::envelope::ObjectContext {
+                key_epoch,
+                ..map_context
+            },
+            chunk,
+        )?);
     }
     let map: serde_json::Value = serde_json::from_slice(&map_plain).expect("map parses");
 
@@ -189,4 +159,5 @@ fn main() {
             missing as f64 * 3.0 / 60.0
         );
     }
+    Ok(())
 }
