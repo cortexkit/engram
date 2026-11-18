@@ -60,6 +60,45 @@ fn session_read_reports_a_key_failure_not_not_enrolled() {
 }
 
 #[test]
+fn admit_refuses_a_key_failure_and_writes_nothing() {
+    let _kdf_slot = kdf();
+    let (path, state) = outage(engram_store::LeaseState::Active);
+    let store = state.store.as_ref().unwrap();
+    let seeded = store.get_lease_state(SESSION).unwrap();
+    // SESSION already has a lease row; FRESH has none, so admission would
+    // have to create one.
+    const FRESH: [u8; 16] = [0x5B; 16];
+    for session in [SESSION, FRESH] {
+        let mut admit = params();
+        admit["sessionRef"] = json!(hex16(&session));
+        admit["stream"] = json!("host");
+        admit["fromOffset"] = json!(0);
+        admit["walBytes"] = json!("ff");
+        assert_keys_unavailable(state.session_admit(&admit), "session.admit");
+        assert_eq!(
+            store.session_wal_watermark(session).unwrap(),
+            0,
+            "a refused admission must append no WAL record"
+        );
+        assert!(
+            store.session_stream_offsets(session).unwrap().is_empty(),
+            "a refused admission must move no stream offset"
+        );
+    }
+    assert_eq!(
+        store.get_lease_state(SESSION).unwrap(),
+        seeded,
+        "a refused admission must leave the existing lease row as it was"
+    );
+    assert_eq!(
+        store.get_lease_state(FRESH).unwrap(),
+        None,
+        "a refused admission must create no lease row"
+    );
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
 fn handoff_and_park_repair_report_a_key_failure_not_a_missing_cloud_target() {
     let _kdf_slot = kdf();
     let (path, state) = outage(engram_store::LeaseState::Active);

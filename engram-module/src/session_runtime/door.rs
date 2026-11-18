@@ -21,21 +21,33 @@ impl EngramState {
             "no_storage".into(),
             "session admission requires the module store".into(),
         ))?;
-        if let Some((ks, target)) = self.enrollment().zip(cloud_target(params)) {
-            target.ensure_worker_token(&ks).map_err(cloud_route_error)?;
-            session_door::writable_using(self, session_ref, Some(target)).map_err(|error| {
-                (
-                    error["error"].as_str().unwrap_or("unavailable").into(),
-                    error.to_string(),
-                )
-            })?;
-        } else if self.enrollment().is_some_and(|ks| {
-            !session::device_lease::admits(ks.account_id, ks.device_pseudonym, session_ref)
-        }) {
-            return Err((
-                "lease_acquiring".into(),
-                "a current-term cloud bind is required before admission".into(),
-            ));
+        // Read before anything is written. A keystore or vault failure refuses
+        // under its own code: reading it as "not enrolled" would skip the
+        // device-lease check below, admitting bytes to a session another
+        // device may hold, and would mark the session `cloud_unconfigured`.
+        match (self.enrollment_checked()?, cloud_target(params)) {
+            (Some(ks), Some(target)) => {
+                target.ensure_worker_token(&ks).map_err(cloud_route_error)?;
+                session_door::writable_using(self, session_ref, Some(target)).map_err(|error| {
+                    (
+                        error["error"].as_str().unwrap_or("unavailable").into(),
+                        error.to_string(),
+                    )
+                })?;
+            }
+            (Some(ks), None)
+                if !session::device_lease::admits(
+                    ks.account_id,
+                    ks.device_pseudonym,
+                    session_ref,
+                ) =>
+            {
+                return Err((
+                    "lease_acquiring".into(),
+                    "a current-term cloud bind is required before admission".into(),
+                ));
+            }
+            _ => {}
         }
         let row = store.get_lease_state(session_ref).map_err(store_error)?;
         let mut row = match row {
@@ -58,10 +70,13 @@ impl EngramState {
             }
         };
         if idle_released(store, &row).map_err(|error| ("writer_fold_failed".into(), error))? {
-            let (ks, target) = self.enrollment().zip(cloud_target(params)).ok_or((
-                "lease_unavailable".into(),
-                "the idle writer lease must be acquired before admission".into(),
-            ))?;
+            let (ks, target) = self
+                .enrollment_checked()?
+                .zip(cloud_target(params))
+                .ok_or((
+                    "lease_unavailable".into(),
+                    "the idle writer lease must be acquired before admission".into(),
+                ))?;
             ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
                 .map_err(|error| ("lease_unavailable".into(), format!("{error:?}")))?;
             let transport = session::lease_driver::CloudLeaseTransport {
@@ -175,7 +190,7 @@ impl EngramState {
             .map_err(store_error)?
             .map(|root| root.token_seq)
             .unwrap_or(0);
-        let cloud = self.enrollment().zip(cloud_target(params));
+        let cloud = self.enrollment_checked()?.zip(cloud_target(params));
         let worker_token = cloud
             .as_ref()
             .map(|(ks, target)| ensure_worker_token_resyncing(target, ks, self.keystore.as_ref()));
