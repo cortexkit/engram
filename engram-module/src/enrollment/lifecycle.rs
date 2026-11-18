@@ -145,7 +145,7 @@ pub(crate) fn complete_local_purge(
 ) -> Result<serde_json::Value, (String, String)> {
     keystore
         .mark_cloud_purged()
-        .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+        .map_err(crate::keystore::ceremony_failure)?;
     store
         .complete_pending_purge(account_id)
         .map_err(store_error)?;
@@ -469,7 +469,7 @@ impl EngramState {
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
         let ks = kf
             .load()
-            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?
+            .map_err(crate::keystore::ceremony_failure)?
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
         if !ks.cloud_purged {
             return Err((
@@ -507,8 +507,7 @@ impl EngramState {
         // Removing the keystore ends with the shared directory barrier on the
         // data directory, which also persists the staging and read-cache
         // removals above. A failed or unconfirmed barrier reports no success.
-        kf.remove()
-            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+        kf.remove().map_err(crate::keystore::ceremony_failure)?;
 
         Ok(json!({
             "unenrolled": true,
@@ -582,9 +581,7 @@ impl EngramState {
             "no_storage".into(),
             "no managed storage: keystore has no home".into(),
         ))?;
-        let existing_keystore = kf
-            .load()
-            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+        let existing_keystore = kf.load().map_err(crate::keystore::ceremony_failure)?;
         let target = cloud_target(params).ok_or((
             "invalid_request".into(),
             "workerUrl and accountJwt required".into(),
@@ -781,7 +778,7 @@ impl EngramState {
             }
         } else {
             kf.store_recovered(&ks)
-                .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+                .map_err(crate::keystore::ceremony_failure)?;
         }
 
         Ok(json!({

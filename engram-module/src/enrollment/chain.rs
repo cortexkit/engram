@@ -102,7 +102,7 @@ pub(crate) fn persist_verified_roster(
             .map(|(pubkey, pseudonym)| (*pubkey, *pseudonym))
             .collect(),
     )
-    .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))
+    .map_err(crate::keystore::ceremony_failure)
 }
 
 /// Fill `bytes` from the OS CSPRNG, or refuse with `entropy_failed`. An op
@@ -304,7 +304,7 @@ pub(crate) fn sync_chain_settling_with_cause(
                 .map(|(key, pseudonym)| (*key, *pseudonym))
                 .collect(),
         )
-        .map_err(|error| ("keystore_failed".to_string(), format!("{error:?}")))?;
+        .map_err(crate::keystore::ceremony_failure)?;
     }
     Ok(roster.head)
 }

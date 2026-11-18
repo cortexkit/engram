@@ -334,16 +334,15 @@ pub fn export_generation(
 
     // The keystore that just opened the manifest is the one exported, so the
     // export can never pair this closure with a keystore file that changed on
-    // disk since (a rotation, a re-enrollment). Serializing it from memory
-    // also keeps the plaintext inside the custody path: `load` checked the
-    // file's 0600 mode, and the buffer is scrubbed when it drops.
-    let keystore_bytes =
-        zeroize::Zeroizing::new(serde_json::to_vec_pretty(keystore).map_err(|error| {
-            io(
-                KEYSTORE_EXPORT_NAME,
-                std::io::Error::other(error.to_string()),
-            )
-        })?);
+    // disk since (a rotation, a re-enrollment). It is written in the file
+    // shape from before the keys moved to the vault, keys included, so the
+    // export restores without the vault. The buffer is scrubbed when it drops.
+    let keystore_bytes = keystore.legacy_json().map_err(|error| {
+        io(
+            KEYSTORE_EXPORT_NAME,
+            std::io::Error::other(error.to_string()),
+        )
+    })?;
     write_new_file(&dir.join(KEYSTORE_EXPORT_NAME), &keystore_bytes)?;
 
     let digest = sha256(&manifest_wire);
@@ -1306,8 +1305,9 @@ mod transport_tests {
         assert!(result.missing.is_empty(), "{result:?}");
         drop(cloud);
 
-        let exported_ks: keystore::Keystore =
-            serde_json::from_slice(&fs::read(output.join(KEYSTORE_EXPORT_NAME)).unwrap()).unwrap();
+        let exported_ks = keystore::Keystore::from_legacy_json(
+            &fs::read(output.join(KEYSTORE_EXPORT_NAME)).unwrap(),
+        );
         let manifest_wire = fs::read(output.join(hex16(&manifest.object_id))).unwrap();
         let restored_entries = crate::decode_generation_manifest(
             &generation,
@@ -1398,8 +1398,9 @@ mod transport_tests {
         assert!(result.missing.is_empty(), "{result:?}");
 
         // Everything below reads the export directory only.
-        let exported_ks: keystore::Keystore =
-            serde_json::from_slice(&fs::read(output.join(KEYSTORE_EXPORT_NAME)).unwrap()).unwrap();
+        let exported_ks = keystore::Keystore::from_legacy_json(
+            &fs::read(output.join(KEYSTORE_EXPORT_NAME)).unwrap(),
+        );
         let record = fs::read_to_string(output.join(MANIFEST_SHA256_RECORD)).unwrap();
         let manifest_name = record.split_whitespace().nth(1).unwrap().to_string();
         assert_eq!(manifest_name, hex16(&generation.manifest_object_id));
@@ -1719,8 +1720,8 @@ mod transport_tests {
             &output,
         )
         .unwrap();
-        let exported: keystore::Keystore =
-            serde_json::from_slice(&fs::read(output.join("keystore.json")).unwrap()).unwrap();
+        let exported =
+            keystore::Keystore::from_legacy_json(&fs::read(output.join("keystore.json")).unwrap());
         assert_eq!(exported.account_id, ks.account_id);
         assert_eq!(exported.bmks, ks.bmks);
         drop(state);

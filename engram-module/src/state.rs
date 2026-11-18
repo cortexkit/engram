@@ -295,13 +295,22 @@ pub(crate) fn keystore_unreadable(error: keystore::KeystoreError) -> (String, St
     )
 }
 
+/// The reply for a failed enrollment load. A failure of the state file is
+/// `keystore_unreadable`; a failure of the vault's keys keeps its own code
+/// (`keys_unavailable`, `keystore_vault_conflict` or `keys_missing`), because
+/// each needs a different response and none of them means the file is bad.
+pub(crate) fn enrollment_load_failure(error: keystore::KeystoreError) -> (String, String) {
+    keystore::vault_failure(&error).unwrap_or_else(|| keystore_unreadable(error))
+}
+
 impl EngramState {
-    /// The enrollment on disk. `Ok(None)` means this device holds no
-    /// enrollment; `Err` means a keystore file exists and cannot be read
-    /// (loosened permissions, malformed body, I/O failure). The two must never
-    /// be merged: reading an unreadable keystore as "not enrolled" stops
-    /// backups while every surface says the device was simply never set up,
-    /// and lets an enrollment ceremony write over keys that still exist.
+    /// The enrollment on disk with its keys. `Ok(None)` means this device
+    /// holds no enrollment; `Err` means a keystore file exists and cannot be
+    /// read (loosened permissions, malformed body, I/O failure), or its keys
+    /// cannot be had from the vault (see `enrollment_load_failure`). These must
+    /// never be merged with "not enrolled": that reading stops backups while
+    /// every surface says the device was simply never set up, and lets an
+    /// enrollment ceremony write over keys that still exist.
     pub(crate) fn enrollment_checked(
         &self,
     ) -> Result<Option<keystore::Keystore>, (String, String)> {
@@ -311,7 +320,7 @@ impl EngramState {
         // Read per call rather than cached: ceremonies, syncs and rotations
         // rewrite this file, and a cached copy would serve a superseded
         // control head or key epoch.
-        kf.load().map_err(keystore_unreadable)
+        kf.load().map_err(enrollment_load_failure)
     }
 
     /// `enrollment_checked` for callers whose only response to "no usable

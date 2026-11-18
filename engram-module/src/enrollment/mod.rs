@@ -193,10 +193,7 @@ impl EngramState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pending = store.pending_recovery_confirm().map_err(store_error)?;
-        if let Some(ks) = kf
-            .load()
-            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?
-        {
+        if let Some(ks) = kf.load().map_err(crate::keystore::ceremony_failure)? {
             if ks.genesis_recovery_confirmed {
                 if pending
                     .as_ref()
@@ -347,14 +344,16 @@ impl EngramState {
             cloud_quota_bytes,
         )
         .map_err(|error| {
-            (
-                "keystore_failed".into(),
-                format!("persisting keystore: {error:?}"),
-            )
+            crate::keystore::vault_failure(&error).unwrap_or_else(|| {
+                (
+                    "keystore_failed".into(),
+                    format!("persisting keystore: {error:?}"),
+                )
+            })
         })?;
         let ks = kf
             .load()
-            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?
+            .map_err(crate::keystore::ceremony_failure)?
             .ok_or((
                 "keystore_failed".into(),
                 "persisted enrollment disappeared".into(),
@@ -1067,7 +1066,7 @@ impl EngramState {
             .collect();
         ks.account_generation = synced_generation;
         kf.store_recovered(&ks)
-            .map_err(|e| ("keystore_failed".into(), format!("{e:?}")))?;
+            .map_err(crate::keystore::ceremony_failure)?;
         store
             .put_root_set(&transfer.last_data_root)
             .map_err(store_error)?;

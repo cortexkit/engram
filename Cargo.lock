@@ -507,6 +507,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
+name = "cortexkit-claustrum-client"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "588978c8989de0159c9b92489feac4cc425d341c4b890cea4cc2d38b32febce0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-client-rs",
+ "subc-os",
+ "subc-protocol",
+ "subc-transport",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "cortexkit-lease"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -740,6 +758,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "chrono",
+ "cortexkit-claustrum-client",
  "cortexkit-lease",
  "cortexkit-store-types",
  "cortexkit-test-support",
@@ -3557,6 +3576,7 @@ version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 

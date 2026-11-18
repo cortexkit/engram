@@ -233,9 +233,9 @@ where
             // data dir) — outside every catalog root by construction.
             let keystore = match &descriptor.backend {
                 cortexkit_store_types::StorageBackend::Sqlite { path } => {
-                    std::path::Path::new(path)
-                        .parent()
-                        .map(keystore::KeystoreFile::new)
+                    std::path::Path::new(path).parent().map(|dir| {
+                        keystore::KeystoreFile::for_module(dir, &config.connection_file_path)
+                    })
                 }
                 // Non-file backends have no adjacent dir; the keystore
                 // gains a vault custodian before any such backend ships.
@@ -318,6 +318,9 @@ where
     // route.open as `module_warming` (retryable) instead of relaying binds
     // that would sit unread through the store open and migrations above.
     declare_ready(&writer, config).await?;
+    // From here the loop below reads every reply, including those to the self
+    // claims that outgoing calls such as the vault's mint.
+    outgoing::mark_serving();
     let mut boot_finished = false;
     let mut schedulers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let boot_outcome = |joined: Result<Result<(), ModuleError>, tokio::task::JoinError>| {

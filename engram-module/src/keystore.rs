@@ -1,29 +1,54 @@
-//! Device-local key custody for ck-engram.
+//! Device-local enrollment state and key custody for ck-engram.
 //!
-//! Holds the §4.1 secrets: BMK epochs, the device Ed25519 seed, and
-//! account identity. The design's end-state custodian is the subc
-//! VAULT; the vault surface is manifest-declared fleet-wide but not
-//! yet callable, so custody is a 0600 file in engram's own data dir
-//! until it lands (the manifest already declares the grant). Two
-//! structural protections hold either way:
-//! - the keystore lives OUTSIDE every catalog root, so it can never be
-//!   captured into a backup (vault-excluded-structurally rule);
-//! - the file is unreadable by other users (0600, checked on load —
-//!   a loosened mode refuses to load rather than serve).
+//! The §4.1 secrets (BMK epochs, the device Ed25519 seed and a pending rekey
+//! seed) live in the vault as one item, `keys` (see `keys_item`). The rest of
+//! the enrollment (ids, control root, roster, wrapper, flags) is plain state in
+//! `keystore.json`, a 0600 file in engram's own data dir. In memory the two are
+//! assembled into one [`Keystore`], so every reader sees the same struct it
+//! always did. Two structural protections hold for the file:
+//! - it lives OUTSIDE every catalog root, so it can never be captured into a
+//!   backup (vault-excluded-structurally rule);
+//! - it is unreadable by other users (0600, checked on load — a loosened mode
+//!   refuses to load rather than serve).
+//!
+//! Ordering: every ceremony that creates or changes the keys writes the vault
+//! first and the state file second, so a crash between the two leaves vault
+//! keys that are a superset of what the file needs. Unenroll is the one
+//! exception: removing the file is its commit point, and the `keys` item it
+//! leaves on a crash is deleted by the next enrollment.
+//!
+//! A file written before the keys moved still holds the secret fields. Loading
+//! one migrates it: the keys are put into the vault, read back and compared
+//! byte for byte, and only then is the file rewritten without them. Until that
+//! has happened, nothing uses the file's keys and nothing rewrites the file.
 //!
 //! Serialization is serde_json (local config posture, never wire).
+
+mod keys_item;
+#[cfg(test)]
+pub(crate) mod memory_vault;
+mod state_file;
+pub(crate) mod vault;
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use engram_core::account::GenesisOutput;
+use zeroize::Zeroizing;
 
-/// Serializes only this process's keystore read-modify-write sections. The
-/// guard covers a local file load and replacement measured in microseconds; it
-/// is never held across Argon2, network I/O, or a long-running module operation.
-/// A second ck-engram process is excluded by the store lease, not this mutex.
+use keys_item::{KeysItem, KEYS_ITEM_NAME};
+use state_file::{FileShape, LegacyFile, PersistedState, UnknownFields};
+use vault::{KeysVault, VaultError, VaultSession};
+
+/// Serializes only this process's keystore read-modify-write sections and
+/// migrations. Ceremonies hold it across their vault calls, so that a check
+/// for an existing enrollment, the vault write and the file commit happen as
+/// one step that a concurrent installer cannot interleave with. Ordinary
+/// state rewrites hold it only for a local file load and replacement. It is
+/// never held across Argon2 or a cloud request. A second ck-engram process is
+/// excluded by the store lease, not this mutex.
 static KEYSTORE_MUTATION_LOCK: Mutex<()> = Mutex::new(());
 
 fn mutation_guard() -> MutexGuard<'static, ()> {
@@ -46,19 +71,20 @@ impl Drop for TemporaryKeystoreFile {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+/// The whole enrollment as the process uses it: the state file's fields and
+/// the vault's keys. It is never serialized to the state file; see
+/// `PersistedState` for what `keystore.json` holds.
 pub struct Keystore {
     pub account_id: [u8; 16],
     pub keyset_id: [u8; 16],
     pub device_pseudonym: [u8; 16],
     /// Ed25519 seed for the device key (ROSTER_REKEY rotates it).
     pub device_seed: [u8; 32],
-    /// Fresh operational key held before its ROSTER_REKEY is sent. The keystore
-    /// is the existing 0600 plaintext secret custodian; SQLite witnesses only
-    /// the public signed record and never receives this seed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Fresh operational key held before its ROSTER_REKEY is sent. The vault
+    /// is its custodian; SQLite witnesses only the public signed record and
+    /// never receives this seed.
     pub pending_device_seed: Option<[u8; 32]>,
-    /// BMK epochs, ascending. Never leaves this file unencrypted.
+    /// BMK epochs, ascending. Never written anywhere unencrypted but the vault.
     pub bmks: Vec<(u32, [u8; 32])>,
     /// The §12.4 opaque wrapper locator (non-secret, cached).
     pub wrapper_locator: [u8; 32],
@@ -69,10 +95,8 @@ pub struct Keystore {
     /// carry it and the executor fence demands equality, so the mint
     /// path must use the live value: a hardcoded 0 would fail-closed
     /// break unattended publish after any reseed.
-    #[serde(default)]
     pub account_generation: u32,
     /// Human-authorized initial cloud quota sent with v2 genesis.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_quota_bytes: Option<u64>,
     /// This enrollment belongs to an account the cloud holds. Only the device
     /// that created the account records a quota, so a device that joined an
@@ -81,50 +105,39 @@ pub struct Keystore {
     /// device joins, and on any device the first time the cloud mints it a
     /// worker token, which the cloud does only for a device on an account it
     /// holds. Read it through [`Keystore::is_cloud_enrollment`].
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cloud_account: bool,
     /// The GENESIS record's wire bytes — kept until the cloud half
     /// publishes it (engram.cloud-init), then retained as provenance.
-    #[serde(default)]
     pub genesis_wire: Vec<u8>,
     /// The recovery wrapper's wire bytes — uploaded at first cloud
     /// contact (total-loss recovery depends on the cloud copy).
-    #[serde(default)]
     pub wrapper_wire: Vec<u8>,
     /// Roster devices (pubkey, pseudonym) at the persisted head —
     /// manifest signatures verify against ANY member (a recovered
     /// machine restores generations signed by the lost device).
-    #[serde(default)]
     pub roster_devices: Vec<([u8; 32], [u8; 16])>,
     /// Cloud deletion is terminal, but local staged data remains usable in
     /// local-only mode until the user explicitly enrolls again.
-    #[serde(default)]
     pub cloud_purged: bool,
     /// True only after the caller explicitly re-entered the genesis recovery
     /// code. Older keystores lack this field and therefore remain honestly
     /// unconfirmed instead of pretending their unjournalled code is recoverable.
-    #[serde(default)]
     pub genesis_recovery_confirmed: bool,
     /// Fields written by a NEWER build than this one, preserved verbatim.
     ///
-    /// Every mutation here is a read-modify-REWRITE: the whole struct is
+    /// Every state mutation is a read-modify-REWRITE: the whole state is
     /// serialized and renamed over the file. Without this catch-all, serde's
     /// default of ignoring unknown fields means a build that predates a field
     /// DELETES it on the next ordinary write -- and the ordinary writes are the
     /// control-root advances that happen on every publish, so the loss is
     /// immediate rather than rare.
     ///
-    /// That matters because the fields carry secrets. `pending_device_seed`
-    /// holds the operational key between a ROSTER_REKEY being sent and its
-    /// readback promoting it; stripping it strands the device holding a key the
-    /// roster no longer names, with no copy anywhere -- permanent loss of that
-    /// device's authority rather than a stall.
-    ///
     /// SCOPE, stated because it is easy to over-read: this protects downgrades
     /// to any build carrying the catch-all. It cannot protect a downgrade to a
     /// build that predates it, since that binary has no code to preserve
     /// anything. It closes the class from here forward, not retroactively.
-    #[serde(flatten)]
+    /// The secret field names never land here: loading reads them as the
+    /// migration input, and the state file's writer drops them.
     pub unknown: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
@@ -159,9 +172,9 @@ impl std::fmt::Debug for Keystore {
 
 impl Drop for Keystore {
     /// Scrub the secret key material (device seed + every epoch's BMK)
-    /// from memory on drop (audit #9 — defense in depth; the on-disk
-    /// 0600 file is the primary custody, this closes the residual
-    /// in-memory copy). Non-secret fields need no scrubbing.
+    /// from memory on drop (audit #9 — defense in depth; the vault is the
+    /// custodian, this closes the residual in-memory copy). Non-secret
+    /// fields need no scrubbing.
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.device_seed.zeroize();
@@ -204,6 +217,83 @@ impl Keystore {
     pub fn bmk_for_epoch(&self, epoch: u32) -> Option<[u8; 32]> {
         self.bmks.iter().find(|(e, _)| *e == epoch).map(|(_, b)| *b)
     }
+
+    fn from_parts(state: PersistedState, keys: &KeysItem) -> Self {
+        Self {
+            account_id: state.account_id,
+            keyset_id: state.keyset_id,
+            device_pseudonym: state.device_pseudonym,
+            device_seed: keys.device_seed,
+            pending_device_seed: keys.pending_device_seed,
+            bmks: keys.bmks.clone(),
+            wrapper_locator: state.wrapper_locator,
+            control_head: state.control_head,
+            control_seq: state.control_seq,
+            account_generation: state.account_generation,
+            cloud_quota_bytes: state.cloud_quota_bytes,
+            cloud_account: state.cloud_account,
+            genesis_wire: state.genesis_wire,
+            wrapper_wire: state.wrapper_wire,
+            roster_devices: state.roster_devices,
+            cloud_purged: state.cloud_purged,
+            genesis_recovery_confirmed: state.genesis_recovery_confirmed,
+            unknown: state.unknown.into_inner(),
+        }
+    }
+
+    /// The secret-free state this enrollment writes to `keystore.json`.
+    fn persisted(&self) -> PersistedState {
+        PersistedState {
+            account_id: self.account_id,
+            keyset_id: self.keyset_id,
+            device_pseudonym: self.device_pseudonym,
+            wrapper_locator: self.wrapper_locator,
+            control_head: self.control_head,
+            control_seq: self.control_seq,
+            account_generation: self.account_generation,
+            cloud_quota_bytes: self.cloud_quota_bytes,
+            cloud_account: self.cloud_account,
+            genesis_wire: self.genesis_wire.clone(),
+            wrapper_wire: self.wrapper_wire.clone(),
+            roster_devices: self.roster_devices.clone(),
+            cloud_purged: self.cloud_purged,
+            genesis_recovery_confirmed: self.genesis_recovery_confirmed,
+            unknown: UnknownFields::new(self.unknown.clone()),
+        }
+    }
+
+    fn keys(&self) -> KeysItem {
+        let mut keys = KeysItem {
+            account_id: self.account_id,
+            keyset_id: self.keyset_id,
+            device_seed: self.device_seed,
+            pending_device_seed: self.pending_device_seed,
+            bmks: self.bmks.clone(),
+        };
+        keys.sort_epochs();
+        keys
+    }
+
+    /// The pre-vault file shape, secrets included. Only an export writes it,
+    /// so that an export directory restores without the vault.
+    pub(crate) fn legacy_json(&self) -> Result<Zeroizing<Vec<u8>>, serde_json::Error> {
+        let state = self.persisted();
+        serde_json::to_vec_pretty(&LegacyFile {
+            state: &state,
+            device_seed: &self.device_seed,
+            pending_device_seed: &self.pending_device_seed,
+            bmks: &self.bmks,
+        })
+        .map(Zeroizing::new)
+    }
+
+    /// Read the pre-vault file shape written by [`Keystore::legacy_json`].
+    #[cfg(test)]
+    pub(crate) fn from_legacy_json(bytes: &[u8]) -> Self {
+        let file: FileShape = serde_json::from_slice(bytes).expect("a keystore file");
+        let (state, keys) = file.split().expect("whole secrets");
+        Self::from_parts(state, &keys.expect("the file holds keys"))
+    }
 }
 
 #[derive(Debug)]
@@ -243,12 +333,201 @@ pub enum KeystoreError {
     /// is readable beyond its owner. The text names the path and the remedy.
     #[allow(dead_code)]
     NotPrivate(String),
+    /// The vault did not answer, refused for now, or does not admit engram.
+    /// Nothing was written and no key from a file was used; retrying once the
+    /// vault answers succeeds. The text says what the vault did.
+    KeysUnavailable(String),
+    /// The vault's keys disagree with the state file: other account or
+    /// keyset ids, other key bytes than an unmigrated file holds, or a value
+    /// that is not a keys item. Both copies are kept and nothing is stripped;
+    /// a person has to decide which is right. The text names what differs.
+    VaultConflict(String),
+    /// The state file says enrolled and the vault answered `list` without a
+    /// `keys` item. Not retryable: `engram.recover` with the recovery code is
+    /// the only way to restore the keys.
+    KeysMissing,
+    /// The vault's `keys` changed since engram last read or wrote it. The
+    /// ceremony step was refused, nothing was written to the state file, and
+    /// it is not retried automatically.
+    VersionConflict,
 }
 
 impl From<std::io::Error> for KeystoreError {
     fn from(e: std::io::Error) -> Self {
         KeystoreError::Io(e)
     }
+}
+
+impl From<VaultError> for KeystoreError {
+    fn from(error: VaultError) -> Self {
+        match error {
+            VaultError::Unavailable(detail) => Self::KeysUnavailable(detail),
+            VaultError::VersionConflict => Self::VersionConflict,
+        }
+    }
+}
+
+/// The error code and detail a key failure is reported with, or `None` for a
+/// failure of the state file itself. These codes pass through to callers
+/// unchanged so that each one can say what to do: wait for the vault
+/// (`keys_unavailable`), have a person compare the copies
+/// (`keystore_vault_conflict`), recover with the recovery code
+/// (`keys_missing`), or retry the ceremony deliberately
+/// (`module_secret_version_conflict`).
+pub(crate) fn vault_failure(error: &KeystoreError) -> Option<(String, String)> {
+    let (code, detail) = match error {
+        KeystoreError::KeysUnavailable(detail) => (
+            "keys_unavailable",
+            format!("backup keys are unavailable because the vault is not answering: {detail}"),
+        ),
+        KeystoreError::VaultConflict(detail) => (
+            "keystore_vault_conflict",
+            format!("the vault's backup keys disagree with the keystore: {detail}"),
+        ),
+        KeystoreError::KeysMissing => (
+            "keys_missing",
+            "the keystore is enrolled but the vault holds no backup keys; run engram.recover \
+             with the recovery code to restore them"
+                .to_string(),
+        ),
+        KeystoreError::VersionConflict => (
+            "module_secret_version_conflict",
+            "the vault's backup keys changed since engram last read them; nothing was written"
+                .to_string(),
+        ),
+        _ => return None,
+    };
+    Some((code.into(), detail))
+}
+
+/// The reply for a keystore failure during a ceremony or state update: a key
+/// failure keeps its own code, anything else is `keystore_failed`.
+pub(crate) fn ceremony_failure(error: KeystoreError) -> (String, String) {
+    vault_failure(&error).unwrap_or_else(|| ("keystore_failed".into(), format!("{error:?}")))
+}
+
+/// The vault and the keys engram last read or wrote through it, shared by
+/// every handle on one data directory.
+///
+/// The cached keys spare each load a vault round trip; they are only ever in
+/// memory. The cached version is the one every later put and delete passes as
+/// `expected_version`. A read that raced a ceremony must not put an older
+/// value back, so a read stores its result only if no write happened since it
+/// started (`generation` counts writes).
+pub(crate) struct Custody {
+    vault: Arc<dyn KeysVault>,
+    cache: Mutex<KeyCache>,
+}
+
+#[derive(Default)]
+struct KeyCache {
+    keys: Option<(KeysItem, u64)>,
+    generation: u64,
+}
+
+impl Custody {
+    pub(crate) fn new(vault: Arc<dyn KeysVault>) -> Self {
+        Self {
+            vault,
+            cache: Mutex::new(KeyCache::default()),
+        }
+    }
+
+    fn cache(&self) -> MutexGuard<'_, KeyCache> {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn cached(&self, account_id: [u8; 16], keyset_id: [u8; 16]) -> Option<(KeysItem, u64)> {
+        self.cache()
+            .keys
+            .as_ref()
+            .filter(|(keys, _)| keys.account_id == account_id && keys.keyset_id == keyset_id)
+            .map(|(keys, version)| (keys.duplicate(), *version))
+    }
+
+    fn generation(&self) -> u64 {
+        self.cache().generation
+    }
+
+    /// Record keys this process just wrote, or read while holding the
+    /// mutation guard.
+    fn remember(&self, keys: &KeysItem, version: u64) {
+        let mut cache = self.cache();
+        cache.generation += 1;
+        cache.keys = Some((keys.duplicate(), version));
+    }
+
+    /// Record keys read without the mutation guard, unless a write happened
+    /// after the read began.
+    fn remember_read(&self, keys: &KeysItem, version: u64, seen_generation: u64) {
+        let mut cache = self.cache();
+        if cache.generation == seen_generation {
+            cache.keys = Some((keys.duplicate(), version));
+        }
+    }
+
+    /// Drop the cached keys, returning the version they were at.
+    fn forget(&self) -> Option<u64> {
+        let mut cache = self.cache();
+        cache.generation += 1;
+        cache.keys.take().map(|(_, version)| version)
+    }
+}
+
+/// `keystore.json` as read: its state, and the keys an unmigrated file still
+/// holds.
+struct FileContents {
+    state: PersistedState,
+    legacy_keys: Option<KeysItem>,
+}
+
+/// A vault session opened on first use, so that one operation's `list` and the
+/// reads and writes it decides on share one connection.
+#[derive(Default)]
+struct LazySession(Option<Box<dyn VaultSession>>);
+
+impl LazySession {
+    fn get(&mut self, vault: &dyn KeysVault) -> Result<&mut dyn VaultSession, KeystoreError> {
+        if self.0.is_none() {
+            self.0 = Some(vault.open()?);
+        }
+        Ok(self.0.as_deref_mut().expect("opened above"))
+    }
+}
+
+/// Points at which a test stops an operation as a crash would: after the step
+/// named, before the next one. Production never arms one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum CrashPoint {
+    MigrationPut,
+    MigrationStrip,
+    InstallPut,
+    CeremonyPut,
+    RemoveFile,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static CRASH_AT: std::cell::Cell<Option<CrashPoint>> = const { std::cell::Cell::new(None) };
+}
+
+/// Stop the next operation on this thread at `point`.
+#[cfg(test)]
+pub(crate) fn crash_at(point: CrashPoint) {
+    CRASH_AT.with(|slot| slot.set(Some(point)));
+}
+
+#[cfg_attr(not(test), allow(unused_variables))]
+fn crash_point(point: CrashPoint) -> Result<(), KeystoreError> {
+    #[cfg(test)]
+    if CRASH_AT.with(|slot| slot.get() == Some(point)) {
+        CRASH_AT.with(|slot| slot.set(None));
+        return Err(std::io::Error::other(format!("injected crash {point:?}")).into());
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -258,14 +537,60 @@ pub struct KeystoreFile {
     /// While any remain, loading refuses so no secret is served from a data
     /// directory another account may read.
     unrepaired_private_data: Vec<String>,
+    custody: Arc<Custody>,
 }
 
 impl KeystoreFile {
+    /// A keystore whose keys live in `vault`.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn with_vault(data_dir: &Path, vault: Arc<dyn KeysVault>) -> Self {
+        Self {
+            path: data_dir.join("keystore.json"),
+            unrepaired_private_data: Vec::new(),
+            custody: Arc::new(Custody::new(vault)),
+        }
+    }
+
+    /// The module's keystore: its keys live in claustrum, reached over
+    /// `connection_file_path`. Unit tests get the data directory's in-memory
+    /// vault instead, since they run without a daemon.
+    pub(crate) fn for_module(data_dir: &Path, connection_file_path: &Path) -> Self {
+        #[cfg(test)]
+        let keystore = {
+            let _ = connection_file_path;
+            Self::new(data_dir)
+        };
+        #[cfg(not(test))]
+        let keystore = Self::with_vault(
+            data_dir,
+            Arc::new(vault::ClaustrumVault::new(
+                connection_file_path.to_path_buf(),
+            )),
+        );
+        keystore
+    }
+
+    /// A test keystore backed by the data directory's in-memory vault, shared
+    /// with every other test handle on that directory.
+    #[cfg(test)]
     pub fn new(data_dir: &Path) -> Self {
         Self {
             path: data_dir.join("keystore.json"),
             unrepaired_private_data: Vec::new(),
+            custody: memory_vault::custody_for(data_dir).0,
         }
+    }
+
+    /// The in-memory vault behind a test keystore.
+    #[cfg(test)]
+    pub(crate) fn test_vault(&self) -> Arc<memory_vault::MemoryVault> {
+        memory_vault::custody_for(&self.data_dir()).1
+    }
+
+    /// Forget the cached keys, as a restart would.
+    #[cfg(test)]
+    pub(crate) fn forget_cached_keys(&self) {
+        self.custody.forget();
     }
 
     /// Record the private locations startup repair could not fix. Each item
@@ -299,9 +624,6 @@ impl KeystoreFile {
         control_head: [u8; 32],
         cloud_quota_bytes: Option<u64>,
     ) -> Result<(), KeystoreError> {
-        if self.exists() {
-            return Err(KeystoreError::AlreadyEnrolled);
-        }
         let ks = Keystore {
             unknown: Default::default(),
             account_id,
@@ -322,18 +644,61 @@ impl KeystoreFile {
             cloud_quota_bytes,
             cloud_account: false,
         };
-        self.write_new(&ks)
+        self.install(&ks)
     }
 
-    /// Atomically install a 0600 fresh keystore without replacing an existing
-    /// enrollment. The hard link is the no-clobber commit point: exactly one
-    /// concurrent creator can bind the final path.
-    fn write_new(&self, ks: &Keystore) -> Result<(), KeystoreError> {
-        let mut body = serde_json::to_vec_pretty(ks).expect("keystore serializes");
+    /// Persist a RECOVERED enrollment (total loss: this file replaces
+    /// nothing — the machine had no keystore).
+    pub fn store_recovered(&self, ks: &Keystore) -> Result<(), KeystoreError> {
+        self.install(ks)
+    }
+
+    /// Install a fresh enrollment: keys into the vault, then the state file.
+    ///
+    /// The mutation guard is held from the existence check to the file
+    /// commit, so a concurrent installer in this process finds the winner's
+    /// file and never touches its keys. A `keys` item with no state file is an
+    /// orphan, left by an enrollment that crashed before its file was
+    /// committed or an unenroll that crashed after removing the file; it is
+    /// deleted at the version `list` reports. The fresh `keys` is put only
+    /// after a `list` on the same session shows none, and is read back and
+    /// compared before the file makes the enrollment real.
+    fn install(&self, ks: &Keystore) -> Result<(), KeystoreError> {
+        let _guard = mutation_guard();
+        if self.exists() {
+            return Err(KeystoreError::AlreadyEnrolled);
+        }
+        let keys = ks.keys();
+        let encoded = keys.encode();
+        let mut session = self.custody.vault.open()?;
+        if let Some(orphan) = listed_keys(session.as_mut())? {
+            session.delete(KEYS_ITEM_NAME, Some(orphan))?;
+            if listed_keys(session.as_mut())?.is_some() {
+                return Err(KeystoreError::KeysUnavailable(
+                    "the vault still lists the keys item it just deleted".into(),
+                ));
+            }
+        }
+        session.put(KEYS_ITEM_NAME, Zeroizing::new(encoded.to_vec()), None)?;
+        crash_point(CrashPoint::InstallPut)?;
+        let stored = session.get(KEYS_ITEM_NAME)?;
+        if *stored.value != *encoded {
+            return Err(KeystoreError::VaultConflict(
+                "the vault returned other bytes than the keys just written; nothing was enrolled"
+                    .into(),
+            ));
+        }
+        self.write_new(&ks.persisted())?;
+        self.custody.remember(&keys, stored.version);
+        Ok(())
+    }
+
+    /// Atomically install a 0600 fresh state file without replacing an
+    /// existing enrollment. The hard link is the no-clobber commit point:
+    /// exactly one concurrent creator can bind the final path.
+    fn write_new(&self, state: &PersistedState) -> Result<(), KeystoreError> {
+        let body = serde_json::to_vec_pretty(state).expect("keystore state serializes");
         let tmp = self.write_temp(&body)?;
-        // The serialized buffer held plaintext secrets — scrub it (#9).
-        use zeroize::Zeroize;
-        body.zeroize();
         match hard_link(tmp.path(), &self.path) {
             Ok(()) => self.sync_parent(),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -348,17 +713,13 @@ impl KeystoreFile {
         }
     }
 
-    /// Replace an existing keystore through the shared durable-replace helper:
-    /// write and flush a private temporary file, rename it over the keystore,
-    /// then confirm the directory. An error means the change is not committed,
-    /// even when the new name may already be visible.
-    fn write_existing(&self, ks: &Keystore) -> Result<(), KeystoreError> {
-        let mut body = serde_json::to_vec_pretty(ks).expect("keystore serializes");
-        let result = self.replace_with(&body);
-        // The serialized buffer held plaintext secrets — scrub it (#9).
-        use zeroize::Zeroize;
-        body.zeroize();
-        result
+    /// Replace the state file through the shared durable-replace helper: write
+    /// and flush a private temporary file, rename it over the keystore, then
+    /// confirm the directory. An error means the change is not committed, even
+    /// when the new name may already be visible.
+    fn write_state(&self, state: &PersistedState) -> Result<(), KeystoreError> {
+        let body = serde_json::to_vec_pretty(state).expect("keystore state serializes");
+        self.replace_with(&body)
     }
 
     fn replace_with(&self, body: &[u8]) -> Result<(), KeystoreError> {
@@ -384,12 +745,6 @@ impl KeystoreFile {
             "could not allocate a unique keystore temporary file",
         )
         .into())
-    }
-
-    /// Load for a read-modify-write: a mutation of an absent keystore is a
-    /// typed refusal, not a parse failure.
-    fn load_enrolled(&self) -> Result<Keystore, KeystoreError> {
-        self.load()?.ok_or(KeystoreError::NotEnrolled)
     }
 
     fn sync_parent(&self) -> Result<(), KeystoreError> {
@@ -456,9 +811,9 @@ impl KeystoreFile {
         .into())
     }
 
-    /// Load, refusing loosened file modes (a keystore another user can
-    /// read is treated as absent-with-alarm, never silently used).
-    pub fn load(&self) -> Result<Option<Keystore>, KeystoreError> {
+    /// Read the state file, refusing loosened file modes (a keystore another
+    /// user can read is treated as absent-with-alarm, never silently used).
+    fn read_file(&self) -> Result<Option<FileContents>, KeystoreError> {
         if !self.unrepaired_private_data.is_empty() {
             return Err(KeystoreError::NotPrivate(
                 self.unrepaired_private_data.join("; "),
@@ -487,28 +842,199 @@ impl KeystoreFile {
                 return Err(KeystoreError::BadMode(mode));
             }
         }
-        // The read buffer holds the plaintext keystore (secrets). The guard
-        // scrubs it on every exit, including a parse failure, which returns
+        // An unmigrated file holds plaintext secrets. The guard scrubs the
+        // read buffer on every exit, including a parse failure, which returns
         // before any explicit scrub could run.
-        let body = zeroize::Zeroizing::new(fs::read(&self.path)?);
-        let ks = serde_json::from_slice(&body).map_err(|_| KeystoreError::Malformed)?;
-        Ok(Some(ks))
+        let body = Zeroizing::new(fs::read(&self.path)?);
+        let file: FileShape =
+            serde_json::from_slice(&body).map_err(|_| KeystoreError::Malformed)?;
+        let (state, legacy_keys) = file.split().map_err(|_| KeystoreError::Malformed)?;
+        Ok(Some(FileContents { state, legacy_keys }))
     }
 
-    /// Persist a RECOVERED enrollment (total loss: this file replaces
-    /// nothing — the machine had no keystore).
-    pub fn store_recovered(&self, ks: &Keystore) -> Result<(), KeystoreError> {
-        if self.exists() {
-            return Err(KeystoreError::AlreadyEnrolled);
+    /// Load the enrollment: the state file's fields with the vault's keys.
+    /// `Ok(None)` means no state file. An unmigrated file is migrated first;
+    /// if the vault does not answer, the load refuses with
+    /// `KeysUnavailable` and the file's own keys are not used.
+    pub fn load(&self) -> Result<Option<Keystore>, KeystoreError> {
+        let Some(file) = self.read_file()? else {
+            return Ok(None);
+        };
+        if file.legacy_keys.is_none() {
+            return self.assemble(file.state).map(Some);
         }
-        self.write_new(ks)
+        drop(file);
+        // Migration rewrites the file, so it runs under the mutation guard
+        // against a fresh read: another thread may have migrated meanwhile.
+        let _guard = mutation_guard();
+        match self.read_file()? {
+            None => Ok(None),
+            Some(file) => {
+                let state = self.settle(file)?;
+                self.assemble(state).map(Some)
+            }
+        }
     }
 
-    /// Persist the new epoch and wrapper after a KEY_ROTATE. This writes
-    /// the matched BMK pair and control root together so a crash cannot make
-    /// future seals stamp an epoch whose key is absent. Reapplying the exact
-    /// epoch/key pair is idempotent so rotation-WAL recovery can finish after
-    /// a crash immediately following this replacement.
+    /// The state of the enrolled file for a rewrite, migrating an unmigrated
+    /// file first. The caller holds the mutation guard. If migration refuses,
+    /// so does the rewrite, and the file is left exactly as it was.
+    fn settled_state(&self) -> Result<PersistedState, KeystoreError> {
+        let file = self.read_file()?.ok_or(KeystoreError::NotEnrolled)?;
+        self.settle(file)
+    }
+
+    fn settle(&self, file: FileContents) -> Result<PersistedState, KeystoreError> {
+        let FileContents { state, legacy_keys } = file;
+        if let Some(keys) = legacy_keys {
+            self.migrate(&state, keys)?;
+        }
+        Ok(state)
+    }
+
+    /// Move an unmigrated file's keys into the vault, then strip them from the
+    /// file. The caller holds the mutation guard.
+    ///
+    /// 1. `list`, and `get` the `keys` item if it is listed.
+    /// 2. If absent, put the file's keys, read them back and compare.
+    /// 3. If present and byte-identical (a crash after an earlier put), go
+    ///    straight to the strip.
+    /// 4. If present and different, refuse with `VaultConflict`, keeping both.
+    /// 5. Only after a matching compare, rewrite the file without the secrets.
+    fn migrate(&self, state: &PersistedState, keys: KeysItem) -> Result<(), KeystoreError> {
+        let encoded = keys.encode();
+        let mut session = self.custody.vault.open()?;
+        let stored = match listed_keys(session.as_mut())? {
+            Some(_) => {
+                let stored = session.get(KEYS_ITEM_NAME)?;
+                if *stored.value != *encoded {
+                    return Err(KeystoreError::VaultConflict(
+                        "the vault already holds other keys than this unmigrated keystore; both \
+                         copies are kept and the keystore was not changed"
+                            .into(),
+                    ));
+                }
+                stored
+            }
+            None => {
+                session.put(KEYS_ITEM_NAME, Zeroizing::new(encoded.to_vec()), None)?;
+                crash_point(CrashPoint::MigrationPut)?;
+                let stored = session.get(KEYS_ITEM_NAME)?;
+                if *stored.value != *encoded {
+                    return Err(KeystoreError::VaultConflict(
+                        "the vault returned other bytes than the keys just migrated; the \
+                         keystore was not changed"
+                            .into(),
+                    ));
+                }
+                stored
+            }
+        };
+        self.write_state(state)?;
+        crash_point(CrashPoint::MigrationStrip)?;
+        self.custody.remember(&keys, stored.version);
+        Ok(())
+    }
+
+    /// The vault's keys for `state`, from the cache or the vault, with the
+    /// version engram last saw them at.
+    fn keys_for(
+        &self,
+        state: &PersistedState,
+        session: &mut LazySession,
+    ) -> Result<(KeysItem, u64), KeystoreError> {
+        if let Some(hit) = self.custody.cached(state.account_id, state.keyset_id) {
+            return Ok(hit);
+        }
+        let seen = self.custody.generation();
+        let session = session.get(self.custody.vault.as_ref())?;
+        if listed_keys(session)?.is_none() {
+            return Err(KeystoreError::KeysMissing);
+        }
+        let stored = session.get(KEYS_ITEM_NAME)?;
+        let keys = KeysItem::decode(&stored.value).map_err(|error| {
+            KeystoreError::VaultConflict(format!(
+                "the vault's keys item is not a format 1 keys value ({error:?})"
+            ))
+        })?;
+        if keys.account_id != state.account_id || keys.keyset_id != state.keyset_id {
+            return Err(KeystoreError::VaultConflict(format!(
+                "the vault's keys are for account {} keyset {}, but the keystore is for account \
+                 {} keyset {}",
+                crate::hex16(&keys.account_id),
+                crate::hex16(&keys.keyset_id),
+                crate::hex16(&state.account_id),
+                crate::hex16(&state.keyset_id),
+            )));
+        }
+        self.custody.remember_read(&keys, stored.version, seen);
+        Ok((keys, stored.version))
+    }
+
+    fn assemble(&self, state: PersistedState) -> Result<Keystore, KeystoreError> {
+        let (keys, _) = self.keys_for(&state, &mut LazySession::default())?;
+        Ok(Keystore::from_parts(state, &keys))
+    }
+
+    /// Rewrite plain state that needs no key. `change` returns whether it
+    /// changed anything; an unchanged state is not rewritten.
+    fn update_state(
+        &self,
+        change: impl FnOnce(&mut PersistedState) -> Result<bool, KeystoreError>,
+    ) -> Result<(), KeystoreError> {
+        let _guard = mutation_guard();
+        let mut state = self.settled_state()?;
+        if change(&mut state)? {
+            self.write_state(&state)?;
+        }
+        Ok(())
+    }
+
+    /// A ceremony step that may change the keys and the state: the new keys
+    /// go to the vault at the version engram last saw, then the state goes to
+    /// the file. `change` makes every check before anything is written and
+    /// returns whether it changed the state and the keys.
+    fn update_keys(
+        &self,
+        change: impl FnOnce(&mut PersistedState, &mut KeysItem) -> Result<(bool, bool), KeystoreError>,
+    ) -> Result<(), KeystoreError> {
+        let _guard = mutation_guard();
+        let mut state = self.settled_state()?;
+        let mut session = LazySession::default();
+        let (current, version) = self.keys_for(&state, &mut session)?;
+        let mut keys = current.duplicate();
+        let (state_changed, keys_changed) = change(&mut state, &mut keys)?;
+        if keys_changed {
+            keys.sort_epochs();
+            let put = session.get(self.custody.vault.as_ref())?.put(
+                KEYS_ITEM_NAME,
+                keys.encode(),
+                Some(version),
+            );
+            match put {
+                Ok(written) => self.custody.remember(&keys, written),
+                Err(error) => {
+                    // A conflict means another writer moved the item, so the
+                    // cached copy is stale; the next attempt reads it again.
+                    self.custody.forget();
+                    return Err(error.into());
+                }
+            }
+            crash_point(CrashPoint::CeremonyPut)?;
+        }
+        if state_changed {
+            self.write_state(&state)?;
+        }
+        Ok(())
+    }
+
+    /// Persist the new epoch and wrapper after a KEY_ROTATE. The vault gets
+    /// the new epoch's BMK first, then the file gets the matching control root
+    /// and wrapper, so a crash between them leaves a key the state does not
+    /// yet name, never a stamped epoch whose key is absent. Reapplying the
+    /// exact epoch/key pair is idempotent so rotation-WAL recovery can finish
+    /// after a crash; a different BMK at a held epoch, as the vault holds it,
+    /// is refused.
     #[allow(clippy::too_many_arguments)]
     pub fn update_after_rotation(
         &self,
@@ -520,110 +1046,131 @@ impl KeystoreFile {
         control_seq: u64,
         roster_devices: Vec<([u8; 32], [u8; 16])>,
     ) -> Result<(), KeystoreError> {
-        let _guard = mutation_guard();
-        let mut ks = self.load_enrolled()?;
-        match ks.bmks.iter().find(|(existing, _)| *existing == epoch) {
-            Some((_, existing_bmk)) if *existing_bmk != bmk => {
-                return Err(KeystoreError::Conflict(
-                    "a different BMK is already held for this epoch",
-                ))
-            }
-            Some(_) => {}
-            None => {
-                ks.bmks.push((epoch, bmk));
-                ks.bmks.sort_by_key(|(stored_epoch, _)| *stored_epoch);
-            }
-        }
-        check_control_advance(&ks, control_head, control_seq)?;
-        ks.wrapper_locator = wrapper_locator;
-        ks.wrapper_wire = wrapper_wire;
-        ks.control_head = control_head;
-        ks.control_seq = control_seq;
-        ks.roster_devices = roster_devices;
-        self.write_existing(&ks)
+        self.update_keys(|state, keys| {
+            let keys_changed = match keys.bmks.iter().find(|(existing, _)| *existing == epoch) {
+                Some((_, existing_bmk)) if *existing_bmk != bmk => {
+                    return Err(KeystoreError::Conflict(
+                        "a different BMK is already held for this epoch",
+                    ))
+                }
+                Some(_) => false,
+                None => {
+                    keys.bmks.push((epoch, bmk));
+                    true
+                }
+            };
+            check_control_advance(state, control_head, control_seq)?;
+            state.wrapper_locator = wrapper_locator;
+            state.wrapper_wire = wrapper_wire;
+            state.control_head = control_head;
+            state.control_seq = control_seq;
+            state.roster_devices = roster_devices;
+            Ok((true, keys_changed))
+        })
     }
 
     pub fn mark_cloud_purged(&self) -> Result<(), KeystoreError> {
-        let _guard = mutation_guard();
-        let mut ks = self.load_enrolled()?;
-        ks.cloud_purged = true;
-        self.write_existing(&ks)
+        self.update_state(|state| {
+            state.cloud_purged = true;
+            Ok(true)
+        })
     }
 
     /// Record that the cloud holds this enrollment's account (see
     /// `Keystore::cloud_account`). Idempotent; a keystore enrolled in another
     /// account is refused rather than marked.
     pub fn mark_cloud_account(&self, account_id: [u8; 16]) -> Result<(), KeystoreError> {
-        let _guard = mutation_guard();
-        let mut ks = self.load_enrolled()?;
-        if ks.account_id != account_id {
-            return Err(KeystoreError::Conflict(
-                "the keystore is enrolled in another account",
-            ));
-        }
-        if ks.cloud_account {
-            return Ok(());
-        }
-        ks.cloud_account = true;
-        self.write_existing(&ks)
+        self.update_state(|state| {
+            if state.account_id != account_id {
+                return Err(KeystoreError::Conflict(
+                    "the keystore is enrolled in another account",
+                ));
+            }
+            let changed = !state.cloud_account;
+            state.cloud_account = true;
+            Ok(changed)
+        })
     }
 
     /// Delete the enrollment after its account-bound store and staging state
-    /// have already been removed. Syncing the parent makes the absence durable
-    /// before the destructive management operation reports success.
+    /// have already been removed. Removing the file is the commit point, and
+    /// syncing the parent makes the absence durable before the destructive
+    /// management operation reports success. The vault's `keys` goes after;
+    /// if that fails, or engram stops first, the next enrollment deletes it.
     pub fn remove(&self) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
         fs::remove_file(&self.path)?;
-        self.sync_parent()
+        self.sync_parent()?;
+        crash_point(CrashPoint::RemoveFile)?;
+        let version = self.custody.forget();
+        if let Err(error) = self.delete_keys(version) {
+            eprintln!(
+                "engram: the vault's keys item outlived the unenrolled keystore and will be \
+                 deleted by the next enrollment: {error:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn delete_keys(&self, version: Option<u64>) -> Result<(), KeystoreError> {
+        let mut session = self.custody.vault.open()?;
+        let version = match version {
+            Some(version) => version,
+            None => match listed_keys(session.as_mut())? {
+                Some(version) => version,
+                None => return Ok(()),
+            },
+        };
+        Ok(session.delete(KEYS_ITEM_NAME, Some(version))?)
     }
 
     /// Persist typed confirmation before the SQLite pending row is removed.
     /// Reapplying confirmation is idempotent so a failed row cleanup can retry.
     pub fn confirm_genesis_recovery(&self, account_id: [u8; 16]) -> Result<(), KeystoreError> {
-        let _guard = mutation_guard();
-        let mut ks = self.load_enrolled()?;
-        if ks.account_id != account_id {
-            return Err(KeystoreError::Conflict(
-                "the keystore is enrolled in another account",
-            ));
-        }
-        if ks.genesis_recovery_confirmed {
-            return Ok(());
-        }
-        ks.genesis_recovery_confirmed = true;
-        self.write_existing(&ks)
+        self.update_state(|state| {
+            if state.account_id != account_id {
+                return Err(KeystoreError::Conflict(
+                    "the keystore is enrolled in another account",
+                ));
+            }
+            let changed = !state.genesis_recovery_confirmed;
+            state.genesis_recovery_confirmed = true;
+            Ok(changed)
+        })
     }
 
     /// Custody a freshly random operational device key before its public
-    /// ROSTER_REKEY witness can be sent. Reapplying the same seed is idempotent;
-    /// replacing it would make an already witnessed public key unrecoverable.
+    /// ROSTER_REKEY witness can be sent: it goes into the vault's keys.
+    /// Reapplying the same seed is idempotent; replacing it would make an
+    /// already witnessed public key unrecoverable.
     pub fn prepare_device_rekey(
         &self,
         bootstrap_seed: [u8; 32],
         operational_seed: [u8; 32],
     ) -> Result<(), KeystoreError> {
-        let _guard = mutation_guard();
-        let mut ks = self.load_enrolled()?;
-        if ks.device_seed != bootstrap_seed {
-            return Err(KeystoreError::Conflict(
-                "the device seed is not the rekey's bootstrap seed",
-            ));
-        }
-        match ks.pending_device_seed {
-            Some(existing) if existing != operational_seed => Err(KeystoreError::Conflict(
-                "a different operational seed is already pending",
-            )),
-            Some(_) => Ok(()),
-            None => {
-                ks.pending_device_seed = Some(operational_seed);
-                self.write_existing(&ks)
+        self.update_keys(|_, keys| {
+            if keys.device_seed != bootstrap_seed {
+                return Err(KeystoreError::Conflict(
+                    "the device seed is not the rekey's bootstrap seed",
+                ));
             }
-        }
+            match keys.pending_device_seed {
+                Some(existing) if existing != operational_seed => Err(KeystoreError::Conflict(
+                    "a different operational seed is already pending",
+                )),
+                Some(_) => Ok((false, false)),
+                None => {
+                    keys.pending_device_seed = Some(operational_seed);
+                    Ok((false, true))
+                }
+            }
+        })
     }
 
     /// Promote the prepared operational key only after exact chain readback has
-    /// proved its ROSTER_REKEY landed. The already-promoted shape is accepted so
-    /// a crash between this write and SQLite cleanup can finish idempotently.
+    /// proved its ROSTER_REKEY landed: the vault gets the promoted keys, then
+    /// the file gets the control root. The already-promoted shape is accepted
+    /// so a crash between this write and SQLite cleanup can finish idempotently.
     pub fn complete_device_rekey(
         &self,
         old_pubkey: [u8; 32],
@@ -632,27 +1179,33 @@ impl KeystoreFile {
         seq: u64,
         roster_devices: Vec<([u8; 32], [u8; 16])>,
     ) -> Result<(), KeystoreError> {
-        let _guard = mutation_guard();
-        let mut ks = self.load_enrolled()?;
-        let current_pubkey = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
-            .verifying_key()
-            .to_bytes();
-        let new_pubkey = ed25519_dalek::SigningKey::from_bytes(&new_seed)
-            .verifying_key()
-            .to_bytes();
-        if current_pubkey == old_pubkey && ks.pending_device_seed == Some(new_seed) {
-            ks.device_seed = new_seed;
-            ks.pending_device_seed = None;
-        } else if current_pubkey != new_pubkey || ks.pending_device_seed.is_some() {
-            return Err(KeystoreError::Conflict(
-                "the rekey's keys match neither the pending nor the promoted shape",
-            ));
-        }
-        check_control_advance(&ks, head, seq)?;
-        ks.control_head = head;
-        ks.control_seq = seq;
-        ks.roster_devices = roster_devices;
-        self.write_existing(&ks)
+        self.update_keys(|state, keys| {
+            let current_pubkey = ed25519_dalek::SigningKey::from_bytes(&keys.device_seed)
+                .verifying_key()
+                .to_bytes();
+            let new_pubkey = ed25519_dalek::SigningKey::from_bytes(&new_seed)
+                .verifying_key()
+                .to_bytes();
+            let keys_changed =
+                if current_pubkey == old_pubkey && keys.pending_device_seed == Some(new_seed) {
+                    true
+                } else if current_pubkey != new_pubkey || keys.pending_device_seed.is_some() {
+                    return Err(KeystoreError::Conflict(
+                        "the rekey's keys match neither the pending nor the promoted shape",
+                    ));
+                } else {
+                    false
+                };
+            check_control_advance(state, head, seq)?;
+            if keys_changed {
+                keys.device_seed = new_seed;
+                keys.pending_device_seed = None;
+            }
+            state.control_head = head;
+            state.control_seq = seq;
+            state.roster_devices = roster_devices;
+            Ok((true, keys_changed))
+        })
     }
 
     /// Advance the persisted control root without a roster: the shape the
@@ -681,28 +1234,26 @@ impl KeystoreFile {
         generation: u32,
         roster_devices: Vec<([u8; 32], [u8; 16])>,
     ) -> Result<(), KeystoreError> {
-        let _guard = mutation_guard();
-        let mut ks = self.load_enrolled()?;
-        check_control_advance(&ks, head, seq)?;
-        ks.control_head = head;
-        ks.control_seq = seq;
-        ks.account_generation = generation;
-        if !roster_devices.is_empty() {
-            ks.roster_devices = roster_devices;
-        }
-        self.write_existing(&ks)
+        self.update_state(|state| {
+            check_control_advance(state, head, seq)?;
+            state.control_head = head;
+            state.control_seq = seq;
+            state.account_generation = generation;
+            if !roster_devices.is_empty() {
+                state.roster_devices = roster_devices;
+            }
+            Ok(true)
+        })
     }
 
     /// Persist one account generation in keystore mutation tests.
     #[cfg(test)]
     pub fn advance_account_generation(&self, generation: u32) -> Result<(), KeystoreError> {
-        let _guard = mutation_guard();
-        let mut ks = self.load_enrolled()?;
-        if ks.account_generation == generation {
-            return Ok(());
-        }
-        ks.account_generation = generation;
-        self.write_existing(&ks)
+        self.update_state(|state| {
+            let changed = state.account_generation != generation;
+            state.account_generation = generation;
+            Ok(changed)
+        })
     }
 
     pub fn advance_control_root_with_roster(
@@ -711,16 +1262,26 @@ impl KeystoreFile {
         seq: u64,
         roster_devices: Vec<([u8; 32], [u8; 16])>,
     ) -> Result<(), KeystoreError> {
-        let _guard = mutation_guard();
-        let mut ks = self.load_enrolled()?;
-        check_control_advance(&ks, head, seq)?;
-        ks.control_head = head;
-        ks.control_seq = seq;
-        if !roster_devices.is_empty() {
-            ks.roster_devices = roster_devices;
-        }
-        self.write_existing(&ks)
+        self.update_state(|state| {
+            check_control_advance(state, head, seq)?;
+            state.control_head = head;
+            state.control_seq = seq;
+            if !roster_devices.is_empty() {
+                state.roster_devices = roster_devices;
+            }
+            Ok(true)
+        })
     }
+}
+
+/// The version of the `keys` item if a `list` on this session shows it. This
+/// is the only place engram learns the item is absent.
+fn listed_keys(session: &mut dyn VaultSession) -> Result<Option<u64>, KeystoreError> {
+    Ok(session
+        .list()?
+        .into_iter()
+        .find(|item| item.name == KEYS_ITEM_NAME)
+        .map(|item| item.version))
 }
 
 /// The one rule every control-root write obeys (§2: a device persists its
@@ -729,15 +1290,22 @@ impl KeystoreFile {
 /// number is a fork of the chain the device already accepted, which is the
 /// same evidence, so it is refused too. Rewriting the identical root is an
 /// idempotent replay and is allowed.
-fn check_control_advance(ks: &Keystore, head: [u8; 32], seq: u64) -> Result<(), KeystoreError> {
-    if seq < ks.control_seq || (seq == ks.control_seq && head != ks.control_head) {
+fn check_control_advance(
+    state: &PersistedState,
+    head: [u8; 32],
+    seq: u64,
+) -> Result<(), KeystoreError> {
+    if seq < state.control_seq || (seq == state.control_seq && head != state.control_head) {
         return Err(KeystoreError::ControlRootRollback {
-            held_seq: ks.control_seq,
+            held_seq: state.control_seq,
             offered_seq: seq,
         });
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod vault_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1176,7 +1744,7 @@ mod tests {
         // A large serialized row widens the interval between load and replace
         // so the test exercises concurrent work even on a fast filesystem.
         wide.genesis_wire = vec![0xA5; 2 * 1024 * 1024];
-        file.write_existing(&wide).unwrap();
+        file.write_state(&wide.persisted()).unwrap();
 
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         std::thread::scope(|scope| {
@@ -1270,10 +1838,7 @@ mod tests {
         // unknown-field preservation.
         let loaded = file.load().unwrap().unwrap();
         assert!(
-            serde_json::to_value(&loaded)
-                .unwrap()
-                .get("a_field_from_a_newer_build")
-                .is_some(),
+            loaded.unknown.contains_key("a_field_from_a_newer_build"),
             "precondition: the unknown field must round-trip through the struct"
         );
 

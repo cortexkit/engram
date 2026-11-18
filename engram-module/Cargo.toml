@@ -37,10 +37,11 @@ subc-os = { workspace = true }
 subc-protocol = { workspace = true }
 subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }
+cortexkit-claustrum-client = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-zeroize = { workspace = true }
+zeroize = { workspace = true, features = ["serde"] }
 
 # Startup repair reapplies owner-only DACLs to existing engram-private files
 # with the shared primitive engram-core already uses for creation.

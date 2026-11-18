@@ -2,7 +2,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::Duration,
 };
 
@@ -23,6 +26,35 @@ use crate::{control_flags, ModuleError};
 
 const MINT_TIMEOUT: Duration = Duration::from_secs(5);
 static CONNECTION: OnceLock<Arc<Connection>> = OnceLock::new();
+/// Set once the registration frame loop reads replies. A self claim minted
+/// before then would wait out its whole deadline, because nothing reads its
+/// reply.
+static SERVING: AtomicBool = AtomicBool::new(false);
+
+/// Record that the frame loop now reads every registration reply.
+pub(crate) fn mark_serving() {
+    SERVING.store(true, Ordering::Release);
+}
+
+/// Whether a self claim can be minted now. Without an adopted registration
+/// connection (protocol tests that drive the loop over an in-memory stream)
+/// nothing waits on the loop, so this is true.
+pub(crate) fn serving() -> bool {
+    CONNECTION.get().is_none() || SERVING.load(Ordering::Acquire)
+}
+
+/// Wait up to `limit` for [`serving`], for blocking startup work that runs
+/// beside the frame loop's first moments and needs outgoing calls.
+pub(crate) fn wait_until_serving(limit: Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    while !serving() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
 
 pub(crate) fn adopt() -> Result<Box<dyn ModuleStream>, ModuleError> {
     let stream = registration::adopt_channel()

@@ -655,7 +655,7 @@ impl EngramState {
                 .map(|(pubkey, pseudonym)| (*pubkey, *pseudonym))
                 .collect(),
         )
-        .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+        .map_err(crate::keystore::ceremony_failure)?;
         let normalized = engram_core::wrapper::normalize_code(&material.code)
             .map_err(|error| ("rotation_failed".into(), format!("{error:?}")))?;
         store
@@ -710,9 +710,7 @@ impl EngramState {
         let normalized = engram_core::wrapper::normalize_code(value)
             .map_err(|error| ("recovery_code_invalid".into(), format!("{error:?}")))?;
         let pending = store.pending_recovery_confirm().map_err(store_error)?;
-        let ks = kf
-            .load()
-            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+        let ks = kf.load().map_err(crate::keystore::ceremony_failure)?;
 
         let Some(pending) = pending else {
             let Some(ks) = ks else {
@@ -741,7 +739,7 @@ impl EngramState {
                 )
             })?;
             kf.confirm_genesis_recovery(ks.account_id)
-                .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+                .map_err(crate::keystore::ceremony_failure)?;
             return Ok(json!({
                 "complete": true,
                 "keyEpoch": 0,
@@ -829,7 +827,7 @@ impl EngramState {
             // Write the durable confirmation marker first. If SQLite cleanup
             // fails, re-entry is idempotent and can finish deleting the row.
             kf.confirm_genesis_recovery(ks.account_id)
-                .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+                .map_err(crate::keystore::ceremony_failure)?;
         }
         store
             .clear_pending_recovery_confirm()
@@ -941,7 +939,7 @@ impl EngramState {
                 getrandom::getrandom(&mut seed)
                     .map_err(|error| ("entropy_failed".into(), error.to_string()))?;
                 kf.prepare_device_rekey(ks.device_seed, seed)
-                    .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+                    .map_err(crate::keystore::ceremony_failure)?;
                 seed
             };
             let operational_key = ed25519_dalek::SigningKey::from_bytes(&operational_seed);
@@ -1064,7 +1062,7 @@ impl EngramState {
                 .map(|(pubkey, device_pseudonym)| (*pubkey, *device_pseudonym))
                 .collect(),
         )
-        .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+        .map_err(crate::keystore::ceremony_failure)?;
         store
             .complete_recovery_confirmation()
             .map_err(store_error)?;
