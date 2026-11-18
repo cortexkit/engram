@@ -1,6 +1,6 @@
-//! RB-1 postcondition check for an `engram.export_generation` directory.
+//! Postcondition check for an `engram.export_generation` directory.
 //!
-//! Opens and authenticates the manifest root with the exported keystore,
+//! Opens the exported recovery wrapper and authenticates the manifest root,
 //! loads every entry through the core loader with index pieces read from the
 //! export directory alone, derives the closure (root object, every index
 //! piece of a pieced root, every whole/slice object referenced, and each
@@ -9,40 +9,46 @@
 //! counts and the set differences so a mismatch names its members. Both body
 //! formats are read; an unpieced root has no pieces.
 //!
-//! Usage: export_check <export-dir> <manifest-object-id-hex>
+//! Usage: export_check <export-dir> --recovery-code CODE
 
-use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 
-use engram_core::commit::{AuthenticatedManifest, CommitRef, PieceKeys, Selection};
+use engram_core::commit::{AuthenticatedManifest, CommitRef, ManifestResolveError, Selection};
 use engram_core::envelope::{Encoding, ObjectContext, ObjectType};
+use sha2::{Digest, Sha256};
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let (dir, mid) = (&args[1], &args[2]);
-    let dir = Path::new(dir);
-    let raw = std::fs::read(dir.join("keystore.json")).expect("keystore.json");
-    let keystore: serde_json::Value = serde_json::from_slice(&raw).expect("keystore json");
-    let oid: [u8; 16] = (0..16)
-        .map(|i| u8::from_str_radix(&mid[i * 2..i * 2 + 2], 16).unwrap())
-        .collect::<Vec<_>>()
-        .try_into()
-        .unwrap();
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let wire = std::fs::read(dir.join(mid)).expect("manifest wire in export dir");
-    let (root, keys) = open_root(&keystore, oid, &wire).expect("manifest root authenticates");
-    let loaded = engram_core::commit::load_entries(
-        &root,
-        &keys,
-        |object_id| match std::fs::read(dir.join(hex(&object_id))) {
-            Ok(wire) => Ok(Some(wire)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.to_string()),
-        },
-        Selection::All,
-    )
-    .expect("manifest entries load from the export directory");
-    let mut closure = std::collections::BTreeSet::from([mid.to_string()]);
+#[allow(dead_code)]
+#[path = "support/recovery.rs"]
+mod recovery;
+use recovery::{Keys, Result};
+
+fn main() -> Result<()> {
+    let ([dir], code) =
+        recovery::positional("usage: export_check <export-dir> --recovery-code CODE")?;
+    run(Path::new(&dir), &code)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn run(dir: &Path, code: &str) -> Result<()> {
+    let keys = Keys::load(&dir.join("keystore.json"), code)?;
+    let (mid, root) = open_root(dir, &keys)?;
+    let loaded = keys.with_piece_keys(|keys| {
+        engram_core::commit::load_entries(
+            &root,
+            keys,
+            |object_id| match fs::read(dir.join(hex(&object_id))) {
+                Ok(wire) => Ok(Some(wire)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.to_string()),
+            },
+            Selection::All,
+        )
+    })?;
+    let mut closure = std::collections::BTreeSet::from([mid]);
     for row in root.piece_rows() {
         closure.insert(hex(&row.object_id));
     }
@@ -105,11 +111,12 @@ fn main() {
             "MISMATCH"
         }
     );
+    Ok(())
 }
 
 struct ExportSource<'a> {
     dir: &'a Path,
-    keys: &'a PieceKeys,
+    keys: &'a Keys,
 }
 
 impl engram_core::restore::ChunkSource for ExportSource<'_> {
@@ -117,7 +124,7 @@ impl engram_core::restore::ChunkSource for ExportSource<'_> {
         &self,
         object: &engram_core::commit::ObjRef,
         object_type: ObjectType,
-    ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
+    ) -> std::result::Result<Vec<u8>, engram_core::restore::RestoreError> {
         use engram_core::restore::RestoreError;
         let name: String = object
             .object_id
@@ -127,9 +134,8 @@ impl engram_core::restore::ChunkSource for ExportSource<'_> {
         let wire = std::fs::read(self.dir.join(name))?;
         let bmk = self
             .keys
-            .bmks
-            .get(&object.key_epoch)
-            .ok_or(RestoreError::KeyUnavailable(object.key_epoch))?;
+            .bmk(object.key_epoch)
+            .map_err(|_| RestoreError::KeyUnavailable(object.key_epoch))?;
         let context = ObjectContext {
             account_id: self.keys.account_id,
             keyset_id: self.keys.keyset_id,
@@ -144,106 +150,201 @@ impl engram_core::restore::ChunkSource for ExportSource<'_> {
     }
 }
 
-/// Open a manifest root and authenticate it, for either body format.
-///
-/// The base key is the keystore's key for the epoch the envelope header
-/// names. The authorized signers are the keystore's own device key and its
-/// roster, which covers every manifest this device or a current roster member
-/// wrote. This tool has no ledger row to supply the expected commit hash, so
-/// it expects the hash of the root's own header: the signature check is what
-/// authenticates the root. Returns the root and the keys its pieces open with.
-fn open_root(
-    keystore: &serde_json::Value,
-    manifest_id: [u8; 16],
-    wire: &[u8],
-) -> Result<(AuthenticatedManifest, PieceKeys), String> {
-    let bytes = |value: &serde_json::Value| -> Option<Vec<u8>> {
-        value
-            .as_array()?
-            .iter()
-            .map(|byte| byte.as_u64().and_then(|byte| u8::try_from(byte).ok()))
-            .collect()
-    };
-    let account_id: [u8; 16] = bytes(&keystore["account_id"])
-        .and_then(|id| id.try_into().ok())
-        .ok_or("keystore: account_id unreadable")?;
-    let keyset_id: [u8; 16] = bytes(&keystore["keyset_id"])
-        .and_then(|id| id.try_into().ok())
-        .ok_or("keystore: keyset_id unreadable")?;
-    let mut bmks = BTreeMap::new();
-    for pair in keystore["bmks"]
-        .as_array()
-        .ok_or("keystore: bmks unreadable")?
-    {
-        let epoch = pair[0]
-            .as_u64()
-            .and_then(|epoch| u32::try_from(epoch).ok())
-            .ok_or("keystore: bmk epoch unreadable")?;
-        let key: [u8; 32] = bytes(&pair[1])
-            .and_then(|key| key.try_into().ok())
-            .ok_or("keystore: bmk unreadable")?;
-        bmks.insert(epoch, key);
+#[derive(serde::Deserialize)]
+struct GenerationRecord {
+    #[serde(rename = "generation_seq")]
+    _generation_seq: u64,
+    manifest_object_id: String,
+    commit_hash: String,
+    key_epoch: u32,
+}
+
+/// Read the same export artifacts as the restore reader. The manifest identity
+/// comes from the generation record, not from the bytes being authenticated.
+fn open_root(dir: &Path, keys: &Keys) -> Result<(String, AuthenticatedManifest)> {
+    let record: GenerationRecord = serde_json::from_slice(&fs::read(dir.join("generation.json"))?)?;
+    let manifest_id = recovery::decode_id(&record.manifest_object_id)
+        .ok_or("generation.json: invalid manifest_object_id")?;
+    let commit_hash =
+        recovery::decode_id(&record.commit_hash).ok_or("generation.json: invalid commit_hash")?;
+    let manifest_name = hex(&manifest_id);
+    let wire = fs::read(dir.join(&manifest_name))?;
+    let digest_record = format!("{}  {manifest_name}\n", hex(&Sha256::digest(&wire)));
+    if fs::read(dir.join("manifest.sha256"))? != digest_record.as_bytes() {
+        return Err("manifest.sha256 does not match the manifest".into());
     }
-    let key_epoch = engram_core::envelope::parse_header(wire)
-        .map_err(|error| format!("envelope header: FAILED {error:?}"))?
-        .key_epoch;
-    let bmk = bmks
-        .get(&key_epoch)
-        .ok_or_else(|| format!("envelope open: FAILED no base key for epoch {key_epoch}"))?;
-    let context = ObjectContext {
-        account_id,
-        keyset_id,
-        object_id: manifest_id,
-        object_type: ObjectType::Manifest,
-        key_epoch,
-        encoding: Encoding::Zstd,
-    };
-    let plaintext = engram_core::envelope::open(bmk, &context, wire)
-        .map_err(|error| format!("envelope open: FAILED {error:?}"))?;
-    let header_len = plaintext
-        .get(..4)
-        .map(|len| u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize)
-        .ok_or("root: FAILED truncated header length")?;
-    let header = plaintext
-        .get(4..4usize.saturating_add(header_len))
-        .ok_or("root: FAILED truncated header")?;
-    let mut commit_hash = blake3::Hasher::new();
-    commit_hash.update(engram_core::commit::CTX_COMMIT.as_bytes());
-    commit_hash.update(header);
+    let plaintext = engram_core::envelope::open(
+        keys.bmk(record.key_epoch)?,
+        &ObjectContext {
+            account_id: keys.account_id,
+            keyset_id: keys.keyset_id,
+            object_id: manifest_id,
+            key_epoch: record.key_epoch,
+            object_type: ObjectType::Manifest,
+            encoding: Encoding::Zstd,
+        },
+        &wire,
+    )?;
     let expected = CommitRef {
         object_id: manifest_id,
-        commit_hash: *commit_hash.finalize().as_bytes(),
-        key_epoch,
+        commit_hash,
+        key_epoch: record.key_epoch,
         encoding_id: Encoding::Zstd as u8,
     };
-    let mut signers = Vec::new();
-    if let Some(seed) =
-        bytes(&keystore["device_seed"]).and_then(|seed| <[u8; 32]>::try_from(seed).ok())
-    {
-        signers.push(ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key());
-    }
-    for device in keystore["roster_devices"].as_array().into_iter().flatten() {
-        if let Some(key) = bytes(&device[0])
-            .and_then(|key| <[u8; 32]>::try_from(key).ok())
-            .and_then(|key| ed25519_dalek::VerifyingKey::from_bytes(&key).ok())
-        {
-            signers.push(key);
-        }
-    }
-    let root = engram_core::commit::verify_manifest_root_object(
+    let chain_path = dir.join("control-chain.json");
+    let root = match engram_core::commit::verify_manifest_root_object(
         manifest_id,
         &plaintext,
         &expected,
         None,
-        &signers,
-    )
-    .map_err(|error| format!("root authentication: FAILED {error}"))?;
-    Ok((
-        root,
-        PieceKeys {
-            bmks,
-            account_id,
-            keyset_id,
-        },
-    ))
+        &keys.signers(),
+    ) {
+        Ok(root) => root,
+        Err(
+            ManifestResolveError::UnauthorizedSignature | ManifestResolveError::ControlHeadNotFound,
+        ) if chain_path.exists() => {
+            let hex_records: Vec<String> = serde_json::from_slice(&fs::read(chain_path)?)?;
+            let chain = hex_records
+                .iter()
+                .map(|text| {
+                    let wire = recovery::decode_hex(text)
+                        .ok_or("control-chain.json: record is not hex")?;
+                    engram_core::control::record_from_bytes(&wire)
+                        .ok_or("control-chain.json: malformed record")
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let roster = engram_core::control::verify_chain(&chain)
+                .map_err(|error| format!("control-chain.json: invalid chain: {error:?}"))?;
+            if roster.account_id != keys.account_id || roster.keyset_id != keys.keyset_id {
+                return Err("control-chain.json belongs to another account or keyset".into());
+            }
+            engram_core::commit::ManifestVerifier::new(&chain)
+                .map_err(|error| format!("control-chain.json: invalid chain: {error:?}"))?
+                .verify_root_object(manifest_id, &plaintext, &expected, None)?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok((manifest_name, root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engram_core::commit::{CommitHeader, SignedCommit};
+    use engram_core::control::{record_hash, record_to_bytes, sign_record, RecordBody};
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn export_check_reads_generation_record_and_historical_signer() {
+        let mut random = [0; 16];
+        getrandom::getrandom(&mut random).unwrap();
+        let dir =
+            Scratch(std::env::temp_dir().join(format!("engram-export-check-{}", hex(&random))));
+        fs::create_dir(&dir.0).unwrap();
+        let dir = &dir.0;
+        let (account_id, keyset_id, pseudonym, oid) = ([1; 16], [2; 16], [3; 16], [4; 16]);
+        let bmk = [5; 32];
+        let device = ed25519_dalek::SigningKey::from_bytes(&[6; 32]);
+        let genesis = sign_record(
+            [0; 32],
+            0,
+            &device,
+            RecordBody::Genesis {
+                account_id,
+                keyset_id,
+                device_pseudonym: pseudonym,
+                recovery_authority_pubkey: ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+                    .verifying_key()
+                    .to_bytes(),
+                bmk_commitment: engram_core::control::bmk_commitment(&keyset_id, 0, &bmk),
+                wrapper_locator: [8; 32],
+                ts: 1,
+            },
+        );
+        let (mut state, code) =
+            recovery::fixture_state(account_id, keyset_id, pseudonym, &[], &[(0, bmk)]);
+        let state_path = dir.join("keystore.json");
+        fs::write(&state_path, state.to_string()).unwrap();
+        let keys = Keys::load(&state_path, &code).unwrap();
+        let commit = SignedCommit::build(
+            CommitHeader {
+                fmt_features: 0,
+                writer_device_id: pseudonym,
+                writer_device_seq: 1,
+                control_head: record_hash(&genesis),
+                parents: vec![],
+                key_epoch: 0,
+                entries_hash: [0; 32],
+                state_root: [0; 32],
+                checkpoint: false,
+                checkpoint_anchors: vec![],
+                header_archives: vec![],
+            },
+            &[],
+            &device,
+        )
+        .unwrap();
+        let wire = engram_core::envelope::seal(
+            &bmk,
+            &ObjectContext {
+                account_id,
+                keyset_id,
+                object_id: oid,
+                object_type: ObjectType::Manifest,
+                key_epoch: 0,
+                encoding: Encoding::Zstd,
+            },
+            &[9; 24],
+            &commit.to_manifest_plaintext(&[]).unwrap(),
+        )
+        .unwrap();
+        let name = hex(&oid);
+        fs::write(dir.join(&name), &wire).unwrap();
+        fs::write(
+            dir.join("manifest.sha256"),
+            format!("{}  {name}\n", hex(&Sha256::digest(&wire))),
+        )
+        .unwrap();
+        let mut record = serde_json::json!({
+            "generation_seq": 1, "manifest_object_id": name, "commit_hash": hex(&commit.commit_hash()), "key_epoch": 0,
+        });
+        let record_path = dir.join("generation.json");
+        fs::write(&record_path, record.to_string()).unwrap();
+        assert!(
+            open_root(dir, &keys).is_err(),
+            "the current roster does not contain the signer"
+        );
+
+        let chain = serde_json::json!([hex(&record_to_bytes(&genesis))]);
+        fs::write(dir.join("control-chain.json"), chain.to_string()).unwrap();
+        assert_eq!(open_root(dir, &keys).unwrap().0, name);
+
+        record["commit_hash"] = serde_json::json!(hex(&[0; 32]));
+        fs::write(&record_path, record.to_string()).unwrap();
+        assert!(
+            open_root(dir, &keys).is_err(),
+            "must not trust the root's self-reported commit hash"
+        );
+
+        record["commit_hash"] = serde_json::json!(hex(&commit.commit_hash()));
+        record["key_epoch"] = serde_json::json!(1);
+        fs::write(&record_path, record.to_string()).unwrap();
+        let error = open_root(dir, &keys).err().unwrap().to_string();
+        assert!(
+            error.contains("recovery wrapper has no backup key for epoch 1"),
+            "{error}"
+        );
+
+        state["wrapper_wire"] = serde_json::json!([]);
+        fs::write(&state_path, state.to_string()).unwrap();
+        let error = Keys::load(&state_path, &code).err().unwrap().to_string();
+        assert!(error.contains("empty recovery wrapper"), "{error}");
+    }
 }

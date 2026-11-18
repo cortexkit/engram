@@ -10,6 +10,9 @@ use engram_core::envelope::ObjectType;
 mod input;
 #[path = "slab_target_sim/model.rs"]
 mod model;
+#[allow(dead_code)]
+#[path = "support/recovery.rs"]
+mod recovery;
 #[cfg(test)]
 #[path = "slab_target_sim/tests.rs"]
 mod tests;
@@ -17,8 +20,8 @@ mod tests;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn run(options: &input::Options) -> Result<()> {
-    let keys = input::Keys::load(&options.keystore)?;
-    let journal = input::journal(&options.staging, &keys)?;
+    let keys = recovery::Keys::load_private(&options.keystore, &options.recovery_code)?;
+    let journal = recovery::journal(&options.staging, &keys)?;
     let reader = input::Reader::new(&options.staging, &keys, options.page_map_cache.as_deref())?;
     let page_db_entries: BTreeSet<_> = journal
         .entries

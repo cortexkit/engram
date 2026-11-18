@@ -1,16 +1,15 @@
 //! Count unreferenced physical page slots in slabs still used by the latest
-//! locally published PageDb maps, using read-only store/cache/staging access and
-//! optional authenticated cloud GETs. Slab age is not time since a page became
-//! dead. Slabs have no write timestamp: ages use the earliest available published
+//! locally published PageDb maps. Runs offline: reads a local staging directory,
+//! page-map cache, state file, and read-only store snapshot. Slab age is not the
+//! time since a page became dead. Slabs have no write timestamp: ages use the earliest available published
 //! generation whose map chain references them, a lower-bound stand-in that can
 //! be younger than the slab after history pruning or a Base-map rollover.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use engram_core::capture_db::MaterializedPageMap;
 use engram_core::capture_db::{
@@ -18,7 +17,12 @@ use engram_core::capture_db::{
 };
 use engram_core::commit::ObjRef;
 use engram_core::envelope::{open, Encoding, ObjectContext, ObjectType};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
+
+#[allow(dead_code)]
+#[path = "../../engram-core/examples/support/recovery.rs"]
+mod recovery;
+use recovery::Keys;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -195,181 +199,11 @@ impl ChainIndex {
     }
 }
 
-#[derive(serde::Deserialize)]
-struct Keys {
-    account_id: [u8; 16],
-    keyset_id: [u8; 16],
-    device_pseudonym: [u8; 16],
-    device_seed: [u8; 32],
-    control_head: [u8; 32],
-    #[serde(default)]
-    account_generation: u32,
-    bmks: Vec<(u32, [u8; 32])>,
-    #[serde(default)]
-    roster_devices: Vec<([u8; 32], [u8; 16])>,
-}
-
-impl Drop for Keys {
-    fn drop(&mut self) {
-        self.device_seed.zeroize();
-        for (_, key) in &mut self.bmks {
-            key.zeroize();
-        }
-    }
-}
-
-impl Keys {
-    fn load(path: &Path) -> Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if std::fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
-                return Err("keystore must not be accessible to group or other users".into());
-            }
-        }
-        let bytes = Zeroizing::new(std::fs::read(path)?);
-        Ok(serde_json::from_slice(&bytes)?)
-    }
-
-    fn bmk(&self, epoch: u32) -> Result<&[u8; 32]> {
-        self.bmks
-            .iter()
-            .find(|(e, _)| *e == epoch)
-            .map(|(_, key)| key)
-            .ok_or_else(|| format!("BMK epoch {epoch} unavailable").into())
-    }
-}
-
 fn unix_ms() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)?
         .as_millis()
         .try_into()?)
-}
-
-struct Cloud {
-    base: reqwest::Url,
-    client: reqwest::blocking::Client,
-    token: RefCell<(Zeroizing<String>, u64)>,
-}
-
-impl Cloud {
-    fn new(url: &str) -> Result<Self> {
-        let base = reqwest::Url::parse(url)?;
-        if base.scheme() != "https"
-            || base.host_str().is_none()
-            || !base.username().is_empty()
-            || base.password().is_some()
-            || base.query().is_some()
-            || base.fragment().is_some()
-            || base.path() != "/"
-        {
-            return Err(
-                "worker URL must be an HTTPS origin without credentials, path or query".into(),
-            );
-        }
-        Ok(Self {
-            base,
-            client: reqwest::blocking::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .https_only(true)
-                .timeout(Duration::from_secs(60))
-                .build()?,
-            token: RefCell::new((Zeroizing::new(String::new()), 0)),
-        })
-    }
-
-    fn get(&self, path: &str, keys: &Keys) -> Result<reqwest::blocking::Response> {
-        let now = unix_ms()?;
-        let mut token = self.token.borrow_mut();
-        if token.1 <= now {
-            let mut idem = [0; 16];
-            let mut nonce = [0; 24];
-            getrandom::getrandom(&mut idem).map_err(|e| format!("randomness: {e}"))?;
-            getrandom::getrandom(&mut nonce).map_err(|e| format!("randomness: {e}"))?;
-            let body = engram_core::client_ops::device_auth(
-                &ed25519_dalek::SigningKey::from_bytes(&keys.device_seed),
-                &engram_core::client_ops::OpContext {
-                    account_id: keys.account_id,
-                    control_head: keys.control_head,
-                    account_generation: keys.account_generation,
-                    expiry_do_ms: now + 120_000,
-                },
-                "engram-worker",
-                900,
-                idem,
-                nonce,
-            )?;
-            let reply = self
-                .client
-                .post(
-                    self.base
-                        .join(&format!("a/{}/auth", hex(&keys.account_id)))?,
-                )
-                .body(body)
-                .send()?
-                .error_for_status()?;
-            let bytes = Zeroizing::new(read_bounded(reply, 1 << 20)?);
-            #[derive(serde::Deserialize)]
-            struct Mint {
-                token: String,
-            }
-            let mint: Mint = serde_json::from_slice(&bytes)?;
-            *token = (Zeroizing::new(mint.token), now + 840_000);
-        }
-        Ok(self
-            .client
-            .get(self.base.join(path)?)
-            .bearer_auth(token.0.as_str())
-            .send()?
-            .error_for_status()?)
-    }
-
-    fn verifier(&self, keys: &Keys) -> Result<engram_core::commit::ManifestVerifier> {
-        let mut cursor: Option<String> = None;
-        let mut seen = BTreeSet::new();
-        let mut chain = Vec::new();
-        loop {
-            let mut url = self
-                .base
-                .join(&format!("a/{}/chain", hex(&keys.account_id)))?;
-            url.query_pairs_mut().append_pair("from", "0");
-            if let Some(value) = &cursor {
-                url.query_pairs_mut().append_pair("cursor", value);
-            }
-            let reply = self.get(&format!("{}?{}", url.path(), url.query().unwrap()), keys)?;
-            let next = reply
-                .headers()
-                .get("x-engram-next-cursor")
-                .map(|v| v.to_str().map(str::to_owned))
-                .transpose()?;
-            let body = read_bounded(reply, 64 * 1024 * 1024)?;
-            let mut at = 0usize;
-            while at < body.len() {
-                let len = u32::from_le_bytes(
-                    body.get(at..at + 4)
-                        .ok_or("truncated chain length")?
-                        .try_into()?,
-                ) as usize;
-                at += 4;
-                let end = at.checked_add(len).ok_or("chain length overflow")?;
-                chain.push(
-                    engram_core::control::record_from_bytes(
-                        body.get(at..end).ok_or("truncated control record")?,
-                    )
-                    .ok_or("malformed control record")?,
-                );
-                at = end;
-            }
-            match next {
-                Some(next) if seen.insert(next.clone()) => cursor = Some(next),
-                Some(_) => return Err("control chain cursor cycle".into()),
-                None => break,
-            }
-        }
-        Ok(engram_core::commit::ManifestVerifier::new(&chain)
-            .map_err(|e| format!("invalid control chain: {e:?}"))?)
-    }
 }
 
 fn read_bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
@@ -384,23 +218,13 @@ fn read_bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
 struct Reader {
     keys: Keys,
     staging_dirs: Vec<PathBuf>,
-    cloud: Option<Cloud>,
-    verifier: Option<engram_core::commit::ManifestVerifier>,
 }
 
 impl Reader {
     fn wire(&self, id: &[u8; 16], kind: ObjectType) -> Result<Vec<u8>> {
-        let cap = engram_core::envelope::wire_cap(kind);
-        for dir in &self.staging_dirs {
-            if let Ok(file) = std::fs::File::open(dir.join(hex(id))) {
-                return read_bounded(file, cap);
-            }
-        }
-        let cloud = self
-            .cloud
-            .as_ref()
-            .ok_or_else(|| format!("object {} not staged; no --worker-url", hex(id)))?;
-        read_bounded(cloud.get(&format!("o/{}", hex(id)), &self.keys)?, cap)
+        self.staged(id, kind)?.ok_or_else(|| {
+            format!("object {} unavailable in local staging (offline)", hex(id)).into()
+        })
     }
 
     fn open(
@@ -439,46 +263,23 @@ impl Reader {
         Ok(plain)
     }
 
-    /// Read an index piece for the core loader: the staging directories in
-    /// order, then the cloud. `Ok(None)` when every source it reads reports
-    /// the object absent (a missing file, an HTTP 404, or no cloud at all);
-    /// any other read or transport failure is an error, never a miss.
-    fn piece(&self, id: [u8; 16]) -> std::result::Result<Option<Vec<u8>>, String> {
-        let cap = engram_core::envelope::wire_cap(ObjectType::IndexPiece);
+    /// Only a missing file is a miss; a read failure must not hide corruption.
+    fn staged(&self, id: &[u8; 16], kind: ObjectType) -> Result<Option<Vec<u8>>> {
+        let cap = engram_core::envelope::wire_cap(kind);
         for dir in &self.staging_dirs {
-            let path = dir.join(hex(&id));
+            let path = dir.join(hex(id));
             match std::fs::File::open(&path) {
-                Ok(file) => {
-                    return read_bounded(file, cap)
-                        .map(Some)
-                        .map_err(|error| format!("{}: {error}", path.display()))
-                }
+                Ok(file) => return read_bounded(file, cap).map(Some),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("{}: {error}", path.display())),
+                Err(error) => return Err(format!("{}: {error}", path.display()).into()),
             }
         }
-        let Some(cloud) = &self.cloud else {
-            return Ok(None);
-        };
-        match cloud.get(&format!("o/{}", hex(&id)), &self.keys) {
-            Ok(reply) => read_bounded(reply, cap)
-                .map(Some)
-                .map_err(|error| error.to_string()),
-            Err(error)
-                if error
-                    .downcast_ref::<reqwest::Error>()
-                    .and_then(reqwest::Error::status)
-                    == Some(reqwest::StatusCode::NOT_FOUND) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error.to_string()),
-        }
+        Ok(None)
     }
 
     /// Open, authenticate and load every entry of a generation's manifest,
     /// unpieced or pieced. A pieced root's index pieces come from
-    /// [`Reader::piece`] and pass the core loader's binding, digest, layout
+    /// [`Reader::staged`] and pass the core loader's binding, digest, layout
     /// and `state_root` checks.
     fn manifest(&self, generation: &Generation) -> Result<engram_core::commit::LoadedManifest> {
         let plain = self.open(
@@ -493,47 +294,30 @@ impl Reader {
             commit_hash: generation.commit_hash,
             encoding_id: Encoding::Zstd as u8,
         };
-        let root = if let Some(verifier) = &self.verifier {
-            verifier.verify_root_object(generation.manifest_id, &plain, &expected, None)?
-        } else {
-            let own = ed25519_dalek::SigningKey::from_bytes(&self.keys.device_seed);
-            let mut roster = vec![own.verifying_key()];
-            roster.extend(
-                self.keys
-                    .roster_devices
-                    .iter()
-                    .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
-            );
-            engram_core::commit::verify_manifest_root_object(
-                generation.manifest_id,
-                &plain,
-                &expected,
-                None,
-                &roster,
-            )?
-        };
+        let root = engram_core::commit::verify_manifest_root_object(
+            generation.manifest_id,
+            &plain,
+            &expected,
+            None,
+            &self.keys.signers(),
+        )?;
         let header = &root.commit().header;
         if header.writer_device_seq != generation.observation.generation
             || header.writer_device_id != self.keys.device_pseudonym
         {
             return Err("manifest writer identity does not match local generation".into());
         }
-        let mut keys = engram_core::commit::PieceKeys {
-            bmks: self.keys.bmks.iter().cloned().collect(),
-            account_id: self.keys.account_id,
-            keyset_id: self.keys.keyset_id,
-        };
-        let loaded = engram_core::commit::load_entries(
-            &root,
-            &keys,
-            |id| self.piece(id),
-            engram_core::commit::Selection::All,
-        );
-        // This copy of the base keys is plaintext key material, scrubbed
-        // like the keystore's own on every outcome.
-        for key in keys.bmks.values_mut() {
-            key.zeroize();
-        }
+        let loaded = self.keys.with_piece_keys(|keys| {
+            engram_core::commit::load_entries(
+                &root,
+                keys,
+                |id| {
+                    self.staged(&id, ObjectType::IndexPiece)
+                        .map_err(|error| error.to_string())
+                },
+                engram_core::commit::Selection::All,
+            )
+        });
         Ok(loaded?)
     }
 }
@@ -1125,7 +909,7 @@ fn main() -> Result<()> {
     let mut paths = BTreeMap::new();
     while let Some(flag) = args.next() {
         if flag == "--help" {
-            println!("pagedb_dead_pages --store SQLITE_BACKUP --cache PAGE_MAP_CACHE_DIR --keystore KEYSTORE_JSON --staging STAGING_ROOT [--worker-url HTTPS_ORIGIN] [--retention-days 7,14,30] [--recent-days 30]");
+            println!("pagedb_dead_pages --store SQLITE_BACKUP --cache PAGE_MAP_CACHE_DIR --keystore KEYSTORE_JSON --staging STAGING_ROOT --recovery-code CODE [--retention-days 7,14,30] [--recent-days 30]");
             println!("--store must be a standalone sqlite3 .backup, never the running store; it is opened read-only and immutable to avoid sidecar writes.");
             println!("--retention-days accepts comma-separated positive day limits (default 7). --recent-days is the nightly accounting window (default 30).");
             return Ok(());
@@ -1135,7 +919,7 @@ fn main() -> Result<()> {
             "--cache",
             "--keystore",
             "--staging",
-            "--worker-url",
+            "--recovery-code",
             "--retention-days",
             "--recent-days",
         ]
@@ -1143,7 +927,7 @@ fn main() -> Result<()> {
         {
             return Err(format!("unknown argument {flag}; use --help").into());
         }
-        let value = args.next().ok_or("argument requires a value")?;
+        let value = Zeroizing::new(args.next().ok_or("argument requires a value")?);
         if paths.insert(flag, value).is_some() {
             return Err("duplicate argument".into());
         }
@@ -1151,13 +935,27 @@ fn main() -> Result<()> {
     let required = |key: &str| {
         paths
             .get(key)
+            .map(|value| value.as_str())
             .ok_or_else(|| format!("missing {key}; use --help"))
     };
-    let retention_days =
-        parse_thresholds(paths.get("--retention-days").map_or("7", String::as_str))?;
-    let recent_days = parse_days(paths.get("--recent-days").map_or("30", String::as_str))?;
+    let retention_days = parse_thresholds(
+        paths
+            .get("--retention-days")
+            .map_or("7", |value| value.as_str()),
+    )?;
+    let recent_days = parse_days(
+        paths
+            .get("--recent-days")
+            .map_or("30", |value| value.as_str()),
+    )?;
     let generations = published_generations(Path::new(required("--store")?))?;
-    let keys = Keys::load(Path::new(required("--keystore")?))?;
+    let keys = Keys::load_private(
+        Path::new(required("--keystore")?),
+        required("--recovery-code")?,
+    )?;
+    for generation in &generations {
+        keys.bmk(generation.key_epoch)?;
+    }
     let root = PathBuf::from(required("--staging")?);
     let mut staging_dirs = vec![root.clone()];
     match std::fs::read_dir(&root) {
@@ -1173,28 +971,8 @@ fn main() -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     staging_dirs.sort();
-    let cloud = paths
-        .get("--worker-url")
-        .map(|url| Cloud::new(url))
-        .transpose()?;
-    let verifier = cloud
-        .as_ref()
-        .map(|cloud| cloud.verifier(&keys))
-        .transpose()?;
-    eprintln!(
-        "manifest authorization={}",
-        if verifier.is_some() {
-            "control_chain"
-        } else {
-            "current_roster (offline)"
-        }
-    );
-    let reader = Reader {
-        keys,
-        staging_dirs,
-        cloud,
-        verifier,
-    };
+    eprintln!("manifest authorization=current_roster (offline)");
+    let reader = Reader { keys, staging_dirs };
     let now = unix_ms()?;
     let diagnostic = analyze(
         &reader,
@@ -1324,7 +1102,7 @@ mod tests {
         })
         .unwrap();
         let db_path = tmp.0.join("source.db");
-        let source = rusqlite::Connection::open(&db_path).unwrap();
+        let mut source = rusqlite::Connection::open(&db_path).unwrap();
         source
             .execute_batch(
                 "PRAGMA page_size=4096; PRAGMA journal_mode=WAL;
@@ -1334,18 +1112,24 @@ mod tests {
         // Two initial slabs leave room for three Patches under the 2C repack
         // bound. The last update replaces a one-slot slab outright, so that
         // wholly dead slab must not be included in the referenced-byte count.
-        for id in 1..=300 {
-            source
-                .execute(
-                    "INSERT INTO items VALUES (?1, ?2)",
-                    rusqlite::params![id, vec![id as u8; 3000]],
-                )
-                .unwrap();
+        let slab_pages = engram_core::capture_db::slab_pages_for(4096) as u64;
+        let row_count = slab_pages + 100;
+        {
+            let tx = source.transaction().unwrap();
+            let mut insert = tx.prepare("INSERT INTO items VALUES (?1, ?2)").unwrap();
+            for id in 1..=row_count {
+                insert
+                    .execute(rusqlite::params![id, vec![id as u8; 3000]])
+                    .unwrap();
+            }
+            drop(insert);
+            tx.commit().unwrap();
         }
         let pages: u64 = source
             .query_row("PRAGMA page_count", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(pages, 302);
+        let base_slabs = pages.div_ceil(slab_pages);
+        assert_eq!(base_slabs, 2, "fixture needs two initial slabs");
         let staging = Staging {
             bmk: &[7; 32],
             chunker_bmk_epoch0: &[7; 32],
@@ -1525,11 +1309,11 @@ mod tests {
             previous = Some(map);
         }
         let result = measure(previous.as_ref().unwrap(), &first_seen, now).unwrap();
-        assert_eq!(result.slabs, 4);
-        assert_eq!(result.total_slots, 305);
-        assert_eq!(result.live_slots, 302);
+        assert_eq!(result.slabs as u64, base_slabs + 2);
+        assert_eq!(result.total_slots, pages + 3);
+        assert_eq!(result.live_slots, pages);
         assert_eq!(result.dead_slots, 3);
-        assert_eq!(result.referenced_bytes, 305 * 4096);
+        assert_eq!(result.referenced_bytes, (pages + 3) * 4096);
         assert_eq!(result.dead_bytes, 3 * 4096);
         assert_eq!(result.over_half_dead, 0);
         assert_eq!(result.dead_age_buckets, [0, 1, 0, 2]);
@@ -1541,20 +1325,18 @@ mod tests {
                 created_ms: now - 100 * DAY_MS
             })
         );
+        let keyfile = tmp.0.join("keystore.json");
+        let (state, code) = recovery::fixture_state(
+            [0; 16],
+            [0; 16],
+            [0; 16],
+            &[(signing.verifying_key().to_bytes(), [0; 16])],
+            &[(0, [7; 32])],
+        );
+        engram_core::private_fs::write(&keyfile, serde_json::to_vec(&state).unwrap()).unwrap();
         let reader = Reader {
-            keys: Keys {
-                account_id: [0; 16],
-                keyset_id: [0; 16],
-                device_pseudonym: [0; 16],
-                device_seed: [9; 32],
-                control_head: [0; 32],
-                account_generation: 0,
-                bmks: vec![(0, [7; 32])],
-                roster_devices: Vec::new(),
-            },
+            keys: Keys::load_private(&keyfile, &code).unwrap(),
             staging_dirs: vec![staging.dir.clone()],
-            cloud: None,
-            verifier: None,
         };
         let snapshot_path = tmp.0.join("snapshot.db");
         {
@@ -1566,7 +1348,7 @@ mod tests {
             let mut snapshot = rusqlite::Connection::open(&snapshot_path).unwrap();
             rusqlite::backup::Backup::new(&source, &mut snapshot)
                 .unwrap()
-                .run_to_completion(100, Duration::from_millis(1), None)
+                .run_to_completion(100, std::time::Duration::from_millis(1), None)
                 .unwrap();
         }
         let generations = published_generations(&snapshot_path).unwrap();

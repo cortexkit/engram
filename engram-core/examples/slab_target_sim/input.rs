@@ -10,13 +10,13 @@ use engram_core::capture_db::{
     materialize_page_map, MaterializedPageMap, PageMapCache, PageMapError,
 };
 use engram_core::commit::ObjRef;
-use engram_core::envelope::{open, parse_header, wire_cap, Encoding, ObjectContext, ObjectType};
-use engram_core::staging::{Journal, Staging};
-use zeroize::{Zeroize, Zeroizing};
+use engram_core::envelope::{open, wire_cap, Encoding, ObjectContext, ObjectType};
+use zeroize::Zeroizing;
 
-use super::Result;
+use super::{recovery::Keys, Result};
 
-pub const USAGE: &str = "slab_target_sim --staging <generation-dir> --keystore <keystore.json> \
+pub const USAGE: &str =
+    "slab_target_sim --staging <generation-dir> --keystore <keystore.json> --recovery-code CODE \
     --nights <N> --copied <entry_id=count> [--copied <entry_id=count> ...] \
     --mean-range <pages> --wire-ratio <sealed-slab-bytes/raw-slab-bytes> \
     [--page-map-cache <dir>] [--entries <entry_id,entry_id>] \
@@ -26,6 +26,7 @@ pub const USAGE: &str = "slab_target_sim --staging <generation-dir> --keystore <
 pub struct Options {
     pub staging: PathBuf,
     pub keystore: PathBuf,
+    pub recovery_code: Zeroizing<String>,
     pub page_map_cache: Option<PathBuf>,
     pub entries: Option<BTreeSet<String>>,
     pub nights: usize,
@@ -42,6 +43,7 @@ impl Options {
     pub fn parse(args: impl Iterator<Item = String>) -> Result<Self> {
         let mut staging = None;
         let mut keystore = None;
+        let mut recovery_code = None;
         let mut page_map_cache = None;
         let mut entries = None;
         let mut nights = None;
@@ -60,6 +62,9 @@ impl Options {
             match arg.as_str() {
                 "--staging" => staging = Some(PathBuf::from(value)),
                 "--keystore" => keystore = Some(PathBuf::from(value)),
+                "--recovery-code" if recovery_code.is_none() => {
+                    recovery_code = Some(Zeroizing::new(value))
+                }
                 "--page-map-cache" => page_map_cache = Some(PathBuf::from(value)),
                 "--entries" => {
                     let mut selected = BTreeSet::new();
@@ -99,6 +104,7 @@ impl Options {
         Ok(Self {
             staging: staging.ok_or("--staging is required")?,
             keystore: keystore.ok_or("--keystore is required")?,
+            recovery_code: recovery_code.ok_or("--recovery-code is required")?,
             page_map_cache,
             entries,
             nights,
@@ -115,44 +121,6 @@ impl Options {
             ),
             seed,
         })
-    }
-}
-
-// Deserialize only identity and encryption keys, never the keystore's mutation
-// helpers. The source JSON and deserialized backup master keys are zeroized on drop.
-#[derive(serde::Deserialize)]
-pub struct Keys {
-    pub account_id: [u8; 16],
-    pub keyset_id: [u8; 16],
-    pub bmks: Vec<(u32, [u8; 32])>,
-}
-
-impl Drop for Keys {
-    fn drop(&mut self) {
-        for (_, key) in &mut self.bmks {
-            key.zeroize();
-        }
-    }
-}
-
-impl Keys {
-    pub fn load(path: &Path) -> Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
-                return Err("keystore must not be accessible to group or other users".into());
-            }
-        }
-        Ok(serde_json::from_slice(&Zeroizing::new(fs::read(path)?))?)
-    }
-
-    pub fn bmk(&self, epoch: u32) -> Result<&[u8; 32]> {
-        self.bmks
-            .iter()
-            .find(|(e, _)| *e == epoch)
-            .map(|(_, k)| k)
-            .ok_or_else(|| format!("missing BMK epoch {epoch}").into())
     }
 }
 
@@ -187,26 +155,6 @@ pub struct Head {
     pub entry: String,
     pub map: MaterializedPageMap,
     pub source: &'static str,
-}
-
-pub fn journal(dir: &Path, keys: &Keys) -> Result<Journal> {
-    let framed = fs::read(dir.join("journal.bin"))?;
-    let wire = if framed.starts_with(b"EJ03") || framed.starts_with(b"EJ02") {
-        framed.get(20..).ok_or("truncated framed journal")?
-    } else {
-        &framed
-    };
-    let epoch = parse_header(wire)?.key_epoch;
-    Ok(Staging {
-        bmk: keys.bmk(epoch)?,
-        chunker_bmk_epoch0: keys.bmk(0)?,
-        account_id: keys.account_id,
-        keyset_id: keys.keyset_id,
-        key_epoch: epoch,
-        dir: dir.to_owned(),
-    }
-    .resume()
-    .map_err(|error| format!("read staging journal: {error:?}"))?)
 }
 
 pub struct Reader<'a> {

@@ -4,12 +4,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use engram_core::capture_db::{PageVersionAge, PAGE_VERSION_MAX_AGE_MS};
+use engram_core::capture_db::{slab_pages_for, PageVersionAge, PAGE_VERSION_MAX_AGE_MS};
 use engram_core::envelope::{parse_header, ObjectType};
 use engram_core::staging::{entry_closure, Staging};
 use rusqlite::Connection;
 
 const BMK: [u8; 32] = [0x5a; 32];
+
+fn write_state(path: &Path, staging: &Staging<'_>) -> zeroize::Zeroizing<String> {
+    let (state, code) = recovery::fixture_state(
+        staging.account_id,
+        staging.keyset_id,
+        [0; 16],
+        &[],
+        &[(0, BMK)],
+    );
+    engram_core::private_fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    code
+}
 const START: u64 = 100 * model::DAY_MS;
 
 struct Scratch(PathBuf);
@@ -152,8 +164,10 @@ fn death_time_tsv_and_argument_validation() {
     );
     fs::write(&file, "a/store\twrong\t1234\n").unwrap();
     assert!(input::read_deaths(&file).is_err());
-    let args =
+    let missing_code =
         "--staging x --keystore k --nights 1 --mean-range 16 --wire-ratio 0.4 --copied a/store=2";
+    assert!(input::Options::parse(missing_code.split_whitespace().map(str::to_owned)).is_err());
+    let args = format!("{missing_code} --recovery-code fixture");
     assert!(input::Options::parse(args.split_whitespace().map(str::to_owned)).is_ok());
     for bad in [
         "--mean-range NaN",
@@ -215,9 +229,11 @@ fn cache_fallback_requires_exact_tip_and_respects_entry_selection() {
         journal.entries.insert((*entry).into(), capture.items);
     }
     current.write_journal(&journal, &mut mint, &[]).unwrap();
-    let keys = input::Keys {
+    let keys = recovery::Keys {
         account_id: current.account_id,
         keyset_id: current.keyset_id,
+        device_pseudonym: [0; 16],
+        roster_devices: vec![],
         bmks: vec![(0, BMK)],
     };
     let cache_dir = scratch.0.join("page-map-cache");
@@ -264,22 +280,11 @@ fn cache_fallback_requires_exact_tip_and_respects_entry_selection() {
     );
 
     let keyfile = scratch.0.join("keystore.json");
-    fs::write(
-        &keyfile,
-        serde_json::to_vec(&serde_json::json!({
-            "account_id": keys.account_id, "keyset_id": keys.keyset_id, "bmks": [(0, BMK)],
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&keyfile, fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    let recovery_code = write_state(&keyfile, &current);
     let mut options = input::Options {
         staging: current.dir.clone(),
         keystore: keyfile,
+        recovery_code,
         page_map_cache: Some(cache_dir.clone()),
         entries: Some(BTreeSet::from(["a/store".into()])),
         nights: 2,
@@ -349,7 +354,7 @@ fn cache_fallback_requires_exact_tip_and_respects_entry_selection() {
 }
 
 #[test]
-fn two_entry_target_256_control_matches_real_capture() {
+fn two_entry_production_target_control_matches_real_capture() {
     let scratch = Scratch::new();
     let old = staging(&scratch.0.join("staging/previous"));
     let current = staging(&scratch.0.join("staging/head"));
@@ -362,13 +367,25 @@ fn two_entry_target_256_control_matches_real_capture() {
         ..Default::default()
     };
     let mut sources = BTreeMap::new();
-    for (entry, count) in [("a/store", 3000), ("b/store", 3400)] {
+    let production_target = slab_pages_for(4096);
+    for (entry, count) in [("a/store", 3200), ("b/store", 3600)] {
         let path = scratch.0.join(format!("{count}.db"));
         let mut db = database(&path, count);
         let base = old.capture_page_db(entry, &path, &mut mint, None).unwrap();
-        let head = old.materialize_head_map(&base.map_tip).unwrap();
+        let mut head = old.materialize_head_map(&base.map_tip).unwrap();
         assert!(head.header.page_count >= 3000);
-        rewrite(&mut db, 1, 80, 1);
+        // A series of small patches leaves several lightly filled slabs, as
+        // on a fragmented head written under the old 256-page target.
+        let geometric_slabs = (head.header.page_count as usize).div_ceil(production_target);
+        for step in 0..geometric_slabs {
+            rewrite(&mut db, 1 + 80 * step as u32, 80, 1);
+            let patch = old
+                .capture_page_db(entry, &path, &mut mint, Some(&head))
+                .unwrap();
+            assert!(!patch.status.is_base);
+            head = old.materialize_head_map(&patch.map_tip).unwrap();
+        }
+        rewrite(&mut db, 1 + 80 * geometric_slabs as u32, 80, 1);
         let patch = current
             .capture_page_db(entry, &path, &mut mint, Some(&head))
             .unwrap();
@@ -378,22 +395,11 @@ fn two_entry_target_256_control_matches_real_capture() {
     }
     current.write_journal(&journal, &mut mint, &[]).unwrap();
     let keyfile = scratch.0.join("keystore.json");
-    fs::write(
-        &keyfile,
-        serde_json::to_vec(&serde_json::json!({
-            "account_id": current.account_id, "keyset_id": current.keyset_id, "bmks": [(0, BMK)],
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&keyfile, fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    let recovery_code = write_state(&keyfile, &current);
     let options = input::Options {
         staging: current.dir.clone(),
         keystore: keyfile.clone(),
+        recovery_code,
         page_map_cache: None,
         entries: None,
         nights: 20,
@@ -412,9 +418,12 @@ fn two_entry_target_256_control_matches_real_capture() {
         fingerprint(&scratch.0),
         "diagnostic must not write its inputs"
     );
-    let keys = input::Keys::load(&keyfile).unwrap();
+    let keys = recovery::Keys::load_private(&keyfile, &options.recovery_code).unwrap();
     assert_eq!(
-        input::journal(&current.dir, &keys).unwrap().entries.len(),
+        recovery::journal(&current.dir, &keys)
+            .unwrap()
+            .entries
+            .len(),
         2
     );
     let reader = input::Reader::new(&current.dir, &keys, None).unwrap();
@@ -449,7 +458,7 @@ fn two_entry_target_256_control_matches_real_capture() {
                 .step(
                     &dirty,
                     &model::digests(&large.head, &dirty, day),
-                    1024,
+                    production_target,
                     0.35,
                     START + day * model::DAY_MS,
                 )
@@ -478,7 +487,7 @@ fn two_entry_target_256_control_matches_real_capture() {
         let mut saw_chunked_base = false;
         for day in 1..=17 {
             if day == 16 {
-                rewrite(db, 400, 1900, 99);
+                rewrite(db, 400, 2100, 99);
             }
             if [1, 6, 11].contains(&day) {
                 rewrite(db, day as u32 * 7, 35, day as u32 + 1);
@@ -518,7 +527,7 @@ fn two_entry_target_256_control_matches_real_capture() {
             };
             let mut control = model::Simulation::new(head.clone(), deaths.clone());
             let report = control
-                .step(&dirty, &page_digests, 256, ratio, time)
+                .step(&dirty, &page_digests, production_target, ratio, time)
                 .unwrap();
             let mut real_objects = 0;
             let mut real_map_wire = 0;
