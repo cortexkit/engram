@@ -1,8 +1,13 @@
 //! Generation export for the destructive Cloud Plane v2 cutover.
 //!
-//! The export is a self-contained ciphertext object directory plus the exact
-//! keystore that can open it. Cloud reads use the already-minted worker token;
-//! the account JWT is never the authority for object recovery.
+//! The export is a self-contained ciphertext object directory that holds no
+//! key. Beside the objects it carries the enrollment's secret-free state (whose
+//! recovery wrapper holds the generation's BMK), a record naming the
+//! generation, and, when the generation's signer has left the roster, the
+//! control-chain records that authorize it. [`open_export`] restores from
+//! those files plus the recovery code that opens the exported wrapper. Cloud
+//! reads use the already-minted worker token; the account JWT is never the
+//! authority for object recovery.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,8 +19,15 @@ use engram_core::envelope::ObjectType;
 
 use crate::{cloud, hex16, hex_bytes as hex, keystore};
 
+/// The enrollment's secret-free state, as `keystore.json` stores it.
 const KEYSTORE_EXPORT_NAME: &str = "keystore.json";
 const MANIFEST_SHA256_RECORD: &str = "manifest.sha256";
+/// The generation's ledger identity, which restore needs to authenticate the
+/// manifest once the ledger is gone.
+const GENERATION_EXPORT_NAME: &str = "generation.json";
+/// The control chain that authorized a signer missing from the exported
+/// roster, as a JSON array of hex record wires. Absent when the roster sufficed.
+const CONTROL_CHAIN_EXPORT_NAME: &str = "control-chain.json";
 
 #[derive(Debug, serde::Serialize, PartialEq, Eq)]
 pub struct ExportResult {
@@ -47,6 +59,8 @@ pub enum ExportError {
     },
     #[error("manifest for generation {generation} is invalid: {detail}")]
     ManifestInvalid { generation: u64, detail: String },
+    #[error("no recovery wrapper can open generation {generation}: {detail}")]
+    WrapperUnavailable { generation: u64, detail: String },
 }
 
 fn io(path: impl Into<PathBuf>, source: std::io::Error) -> ExportError {
@@ -70,9 +84,20 @@ pub trait CloudObjectReader: Sync {
     ) -> Result<Option<Vec<Vec<u8>>>, cloud::CloudError> {
         Ok(None)
     }
+
+    /// The recovery wrapper stored at `locator`, read only when the local
+    /// wrapper cannot open the generation's key epoch. `Ok(None)`: it is not
+    /// stored, or this reader has no wrappers, so such an export is refused.
+    fn get_wrapper(&self, _locator: &[u8; 32]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
+        Ok(None)
+    }
 }
 
 impl CloudObjectReader for cloud::CloudTarget {
+    fn get_wrapper(&self, locator: &[u8; 32]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
+        cloud::CloudTarget::get_wrapper(self, locator)
+    }
+
     fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
         cloud::CloudTarget::get_object(self, object_id)
     }
@@ -116,6 +141,7 @@ pub fn export_generation(
     if resolves_inside(dir, &staging_root) {
         return Err(ExportError::InsideStaging);
     }
+    let (wrapper_locator, wrapper_wire) = export_wrapper(keystore, target, &generation)?;
     create_private_directory(dir)?;
     let mut unfinished = UnfinishedExport(Some(dir));
 
@@ -139,7 +165,10 @@ pub fn export_generation(
     // device since revoked or rotated away, so it authorizes the signer the
     // way restore does: current roster first, then the historical chain.
     // Pieced roots load every entry through the core loader; the loader's
-    // verified piece wires are written below alongside the payloads.
+    // verified piece wires are written below alongside the payloads. The chain
+    // records that authorized a signer outside the roster are kept for the
+    // export, so restore can authorize it the same way.
+    let mut authorizing_chain = None;
     let loaded = {
         let bmk = keystore
             .bmk_for_epoch(generation.key_epoch)
@@ -198,20 +227,12 @@ pub fn export_generation(
                         detail: "manifest signer is not in the current roster".to_string(),
                     });
                 };
-                let chain = wires
-                    .iter()
-                    .map(|wire| engram_core::control::record_from_bytes(wire))
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| ExportError::ManifestInvalid {
+                let (chain, _) =
+                    verified_chain(&wires).map_err(|detail| ExportError::ManifestInvalid {
                         generation: generation_seq,
-                        detail: "undecodable control record".to_string(),
+                        detail,
                     })?;
-                engram_core::control::verify_chain(&chain).map_err(|error| {
-                    ExportError::ManifestInvalid {
-                        generation: generation_seq,
-                        detail: format!("chain_invalid: {error:?}"),
-                    }
-                })?;
+                authorizing_chain = Some(wires);
                 let verifier =
                     engram_core::commit::ManifestVerifier::new(&chain).map_err(|error| {
                         ExportError::ManifestInvalid {
@@ -332,18 +353,28 @@ pub fn export_generation(
     let payloads = closure.into_values().collect::<Vec<_>>();
     let copied = copy_payloads(&payloads, &source, dir)?;
 
-    // The keystore that just opened the manifest is the one exported, so the
-    // export can never pair this closure with a keystore file that changed on
-    // disk since (a rotation, a re-enrollment). It is written in the file
-    // shape from before the keys moved to the vault, keys included, so the
-    // export restores without the vault. The buffer is scrubbed when it drops.
-    let keystore_bytes = keystore.legacy_json().map_err(|error| {
-        io(
-            KEYSTORE_EXPORT_NAME,
-            std::io::Error::other(error.to_string()),
-        )
-    })?;
-    write_new_file(&dir.join(KEYSTORE_EXPORT_NAME), &keystore_bytes)?;
+    // The state written is that of the keystore that just opened the
+    // manifest, so the export can never pair this closure with a keystore
+    // file that changed on disk since (a rotation, a re-enrollment). It holds
+    // no key: its wrapper, opened with the recovery code, supplies the BMKs.
+    let mut state = keystore.persisted();
+    state.wrapper_locator = wrapper_locator;
+    state.wrapper_wire = wrapper_wire;
+    write_json_file(dir, KEYSTORE_EXPORT_NAME, &state)?;
+    write_json_file(
+        dir,
+        GENERATION_EXPORT_NAME,
+        &GenerationRecord {
+            generation_seq,
+            manifest_object_id: hex16(&generation.manifest_object_id),
+            commit_hash: hex(&generation.commit_hash),
+            key_epoch: generation.key_epoch,
+        },
+    )?;
+    if let Some(wires) = authorizing_chain {
+        let hex_wires = wires.iter().map(|wire| hex(wire)).collect::<Vec<_>>();
+        write_json_file(dir, CONTROL_CHAIN_EXPORT_NAME, &hex_wires)?;
+    }
 
     let digest = sha256(&manifest_wire);
     let record = format!("{}  {}\n", hex(&digest), manifest_name);
@@ -359,6 +390,106 @@ pub fn export_generation(
             .saturating_add(manifest_wire.len() as u64),
         missing: copied.missing,
     })
+}
+
+/// `generation.json`: the ledger row's identity of the exported generation.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GenerationRecord {
+    generation_seq: u64,
+    manifest_object_id: String,
+    commit_hash: String,
+    key_epoch: u32,
+}
+
+fn write_json_file(
+    dir: &Path,
+    name: &str,
+    value: &impl serde::Serialize,
+) -> Result<(), ExportError> {
+    let path = dir.join(name);
+    let body = serde_json::to_vec_pretty(value)
+        .map_err(|error| io(&path, std::io::Error::other(error.to_string())))?;
+    write_new_file(&path, &body)
+}
+
+/// The epoch a recovery wrapper was sealed at, read from its unencrypted
+/// frame: the magic, the format byte, then the epoch, little-endian. Genesis
+/// seals at epoch 0 and each KEY_ROTATE at its new epoch, carrying every
+/// earlier BMK forward, so this tells which generations a wrapper can open
+/// without the recovery code. `None` for an empty or unrecognised wire.
+fn wrapper_epoch(wire: &[u8]) -> Option<u32> {
+    let frame = wire.get(..engram_core::wrapper::WRAPPER_FRAME_LEN)?;
+    if frame[..4] != engram_core::fmt::WRAPPER_MAGIC || frame[4] != engram_core::fmt::ENGRAM_FMT {
+        return None;
+    }
+    Some(u32::from_le_bytes([frame[5], frame[6], frame[7], frame[8]]))
+}
+
+/// Decode and verify a control chain fetched or exported as record wires.
+fn verified_chain(
+    wires: &[Vec<u8>],
+) -> Result<
+    (
+        Vec<engram_core::control::ControlRecord>,
+        engram_core::control::RosterState,
+    ),
+    String,
+> {
+    let chain = wires
+        .iter()
+        .map(|wire| engram_core::control::record_from_bytes(wire))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "undecodable control record".to_string())?;
+    let roster = engram_core::control::verify_chain(&chain)
+        .map_err(|error| format!("chain_invalid: {error:?}"))?;
+    Ok((chain, roster))
+}
+
+/// The wrapper locator and wire to export: one whose epoch reaches the
+/// generation's, because restore takes the generation's BMK from it. The
+/// local wrapper is used when it does. A device that joined an existing
+/// account holds none, and nothing refreshes a device's copy when another
+/// device rotates, so otherwise the wrapper the control chain names now is
+/// fetched; without one that reaches the generation's epoch the export is
+/// refused.
+fn export_wrapper(
+    keystore: &keystore::Keystore,
+    target: &impl CloudObjectReader,
+    generation: &engram_store::GenerationRow,
+) -> Result<([u8; 32], Vec<u8>), ExportError> {
+    let epoch = generation.key_epoch;
+    let reaches = |wire: &[u8]| wrapper_epoch(wire).is_some_and(|sealed| sealed >= epoch);
+    if reaches(&keystore.wrapper_wire) {
+        return Ok((keystore.wrapper_locator, keystore.wrapper_wire.clone()));
+    }
+    let refuse = |detail: String| ExportError::WrapperUnavailable {
+        generation: generation.device_seq,
+        detail,
+    };
+    let wires = target
+        .control_chain(&keystore.account_id)
+        .map_err(|error| refuse(format!("reading the control chain: {error:?}")))?
+        .ok_or_else(|| {
+            refuse(format!(
+                "the local wrapper does not reach key epoch {epoch} and no control chain is available"
+            ))
+        })?;
+    let (_, roster) = verified_chain(&wires).map_err(refuse)?;
+    if roster.account_id != keystore.account_id || roster.keyset_id != keystore.keyset_id {
+        return Err(refuse(
+            "the control chain belongs to another account".to_string(),
+        ));
+    }
+    let wire = target
+        .get_wrapper(&roster.wrapper_locator)
+        .map_err(|error| refuse(format!("reading the chain-named wrapper: {error:?}")))?
+        .ok_or_else(|| refuse("the chain-named wrapper is not stored cloud-side".to_string()))?;
+    if !reaches(&wire) {
+        return Err(refuse(format!(
+            "the chain-named wrapper does not reach key epoch {epoch}"
+        )));
+    }
+    Ok((roster.wrapper_locator, wire))
 }
 
 /// Typed, authenticated reads for the same map resolver used by restore.
@@ -383,16 +514,14 @@ impl<T: CloudObjectReader> ExportSource<'_, T> {
     ) -> Result<Option<VerifiedObject>, std::io::Error> {
         let name = hex16(&object.object_id);
         let verify = |wire: &[u8]| {
-            if wire.len() as u64 != object.wire_len
-                || *blake3::hash(wire).as_bytes() != object.wire_b3
-            {
-                return None;
-            }
-            let plaintext =
-                crate::open_object_wire(self.keystore, object, object_type, wire).ok()?;
-            (plaintext.len() as u64 == object.raw_len
-                && *blake3::hash(&plaintext).as_bytes() == object.digest)
-                .then_some(plaintext)
+            verify_wire(
+                self.keystore.account_id,
+                self.keystore.keyset_id,
+                self.keystore.bmk_for_epoch(object.key_epoch),
+                object,
+                object_type,
+                wire,
+            )
         };
         match fs::read(self.dir.join(&name)) {
             Ok(wire) => {
@@ -430,6 +559,267 @@ impl<T: CloudObjectReader> engram_core::restore::ChunkSource for ExportSource<'_
                 object.object_id,
             ))
     }
+}
+
+/// The plaintext of `wire` when it is exactly the object `object` references:
+/// the wire's length and hash, an open under the referenced epoch's key (the
+/// object type is bound into the AEAD), then the plaintext's length and
+/// digest. `None` on any mismatch, or when `bmk` (the referenced epoch's key)
+/// is absent.
+fn verify_wire(
+    account_id: [u8; 16],
+    keyset_id: [u8; 16],
+    bmk: Option<[u8; 32]>,
+    object: &ObjRef,
+    object_type: ObjectType,
+    wire: &[u8],
+) -> Option<Vec<u8>> {
+    let bmk = zeroize::Zeroizing::new(bmk?);
+    if wire.len() as u64 != object.wire_len || *blake3::hash(wire).as_bytes() != object.wire_b3 {
+        return None;
+    }
+    let context = engram_core::envelope::ObjectContext {
+        account_id,
+        keyset_id,
+        object_id: object.object_id,
+        object_type,
+        key_epoch: object.key_epoch,
+        encoding: engram_core::envelope::Encoding::from_u8(object.encoding_id)?,
+    };
+    let plaintext = engram_core::envelope::open(&bmk, &context, wire).ok()?;
+    (plaintext.len() as u64 == object.raw_len
+        && *blake3::hash(&plaintext).as_bytes() == object.digest)
+        .then_some(plaintext)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OpenExportError {
+    #[error("reading the export at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("the export is malformed: {0}")]
+    Malformed(String),
+    #[error("the recovery code does not open the exported wrapper: {0}")]
+    WrapperUnopened(String),
+    #[error("the exported wrapper holds no key for epoch {0}")]
+    KeyEpochMissing(u32),
+    #[error("the exported manifest does not verify: {0}")]
+    ManifestInvalid(String),
+}
+
+/// An export directory opened with its recovery code: the generation's
+/// authenticated entries, and a [`engram_core::restore::ChunkSource`] that
+/// reads and verifies their objects from the directory alone.
+// Read only by the export tests until something outside them restores an
+// export; see `open_export`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct OpenedExport {
+    dir: PathBuf,
+    account_id: [u8; 16],
+    keyset_id: [u8; 16],
+    /// The BMKs the exported wrapper holds, by epoch. Scrubbed on drop.
+    bmks: BTreeMap<u32, [u8; 32]>,
+    pub generation_seq: u64,
+    pub key_epoch: u32,
+    pub entries: Vec<engram_core::commit::Entry>,
+}
+
+impl Drop for OpenedExport {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for bmk in self.bmks.values_mut() {
+            bmk.zeroize();
+        }
+    }
+}
+
+impl engram_core::restore::ChunkSource for OpenedExport {
+    fn fetch(
+        &self,
+        object: &ObjRef,
+        object_type: ObjectType,
+    ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
+        let bmk = self.bmks.get(&object.key_epoch).copied().ok_or(
+            engram_core::restore::RestoreError::KeyUnavailable(object.key_epoch),
+        )?;
+        let wire = fs::read(self.dir.join(hex16(&object.object_id)))?;
+        verify_wire(
+            self.account_id,
+            self.keyset_id,
+            Some(bmk),
+            object,
+            object_type,
+            &wire,
+        )
+        .ok_or(engram_core::restore::RestoreError::ObjectCorrupt(
+            object.object_id,
+        ))
+    }
+}
+
+/// Open an export directory written by [`export_generation`] with the
+/// recovery code that opens its wrapper, reading nothing outside `dir`: no
+/// keystore, vault, ledger, staging or cloud. The wrapper supplies the BMKs.
+/// The manifest must open under the generation's epoch and carry a signature
+/// from a device in the exported roster or, failing that, one the exported
+/// control chain authorizes at the manifest's control head. Every index piece
+/// loads from the directory, and the entries are rebuilt and checked against
+/// the signed state root.
+// The daemon has no operation that restores an export; this is the reference
+// reader of the export format, exercised by the export tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn open_export(dir: &Path, recovery_code: &str) -> Result<OpenedExport, OpenExportError> {
+    let read = |name: &str| {
+        let path = dir.join(name);
+        fs::read(&path).map_err(|source| OpenExportError::Io { path, source })
+    };
+    let malformed =
+        |name: &str, detail: String| OpenExportError::Malformed(format!("{name}: {detail}"));
+    let state: keystore::PersistedState = serde_json::from_slice(&read(KEYSTORE_EXPORT_NAME)?)
+        .map_err(|error| malformed(KEYSTORE_EXPORT_NAME, error.to_string()))?;
+    let record: GenerationRecord = serde_json::from_slice(&read(GENERATION_EXPORT_NAME)?)
+        .map_err(|error| malformed(GENERATION_EXPORT_NAME, error.to_string()))?;
+    let manifest_object_id = crate::hex_to_16(&record.manifest_object_id)
+        .ok_or_else(|| malformed(GENERATION_EXPORT_NAME, "manifest_object_id".into()))?;
+    let commit_hash = crate::hex_to_32(&record.commit_hash)
+        .ok_or_else(|| malformed(GENERATION_EXPORT_NAME, "commit_hash".into()))?;
+    let manifest_name = hex16(&manifest_object_id);
+    let manifest_wire = read(&manifest_name)?;
+    let digest_record = format!("{}  {}\n", hex(&sha256(&manifest_wire)), manifest_name);
+    if read(MANIFEST_SHA256_RECORD)? != digest_record.as_bytes() {
+        return Err(malformed(
+            MANIFEST_SHA256_RECORD,
+            "does not match the manifest".into(),
+        ));
+    }
+
+    let (_, payload) = engram_core::wrapper::open_wrapper(
+        recovery_code,
+        &state.account_id,
+        &state.keyset_id,
+        &state.wrapper_wire,
+    )
+    .map_err(|error| OpenExportError::WrapperUnopened(format!("{error:?}")))?;
+    let payload = engram_core::account::parse_wrapper_payload(&payload)
+        .ok_or_else(|| malformed(KEYSTORE_EXPORT_NAME, "the wrapper payload".into()))?;
+    let mut opened = OpenedExport {
+        dir: dir.to_path_buf(),
+        account_id: state.account_id,
+        keyset_id: state.keyset_id,
+        bmks: payload.bmks.iter().copied().collect(),
+        generation_seq: record.generation_seq,
+        key_epoch: record.key_epoch,
+        entries: Vec::new(),
+    };
+    drop(payload);
+
+    let bmk = zeroize::Zeroizing::new(
+        opened
+            .bmks
+            .get(&record.key_epoch)
+            .copied()
+            .ok_or(OpenExportError::KeyEpochMissing(record.key_epoch))?,
+    );
+    let plaintext = engram_core::envelope::open(
+        &bmk,
+        &engram_core::envelope::ObjectContext {
+            account_id: state.account_id,
+            keyset_id: state.keyset_id,
+            object_id: manifest_object_id,
+            object_type: ObjectType::Manifest,
+            key_epoch: record.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        },
+        &manifest_wire,
+    )
+    .map_err(|_| {
+        OpenExportError::ManifestInvalid("it does not open under the wrapper's key".into())
+    })?;
+    let expected = engram_core::commit::CommitRef {
+        object_id: manifest_object_id,
+        commit_hash,
+        key_epoch: record.key_epoch,
+        encoding_id: engram_core::envelope::Encoding::Zstd as u8,
+    };
+    let roster_keys = state
+        .roster_devices
+        .iter()
+        .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok())
+        .collect::<Vec<_>>();
+    let authenticated = match engram_core::commit::verify_manifest_root_object(
+        manifest_object_id,
+        &plaintext,
+        &expected,
+        None,
+        &roster_keys,
+    ) {
+        Ok(authenticated) => authenticated,
+        Err(engram_core::commit::ManifestResolveError::UnauthorizedSignature)
+        | Err(engram_core::commit::ManifestResolveError::ControlHeadNotFound)
+            if dir.join(CONTROL_CHAIN_EXPORT_NAME).exists() =>
+        {
+            let hex_wires: Vec<String> = serde_json::from_slice(&read(CONTROL_CHAIN_EXPORT_NAME)?)
+                .map_err(|error| malformed(CONTROL_CHAIN_EXPORT_NAME, error.to_string()))?;
+            let wires = hex_wires
+                .iter()
+                .map(|wire| decode_hex(wire))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| malformed(CONTROL_CHAIN_EXPORT_NAME, "not hex".into()))?;
+            let (chain, roster) = verified_chain(&wires)
+                .map_err(|detail| malformed(CONTROL_CHAIN_EXPORT_NAME, detail))?;
+            if roster.account_id != state.account_id || roster.keyset_id != state.keyset_id {
+                return Err(malformed(
+                    CONTROL_CHAIN_EXPORT_NAME,
+                    "the chain belongs to another account".into(),
+                ));
+            }
+            engram_core::commit::ManifestVerifier::new(&chain)
+                .map_err(|error| OpenExportError::ManifestInvalid(format!("chain: {error:?}")))?
+                .verify_root_object(manifest_object_id, &plaintext, &expected, None)
+                .map_err(|error| OpenExportError::ManifestInvalid(error.to_string()))?
+        }
+        Err(error) => return Err(OpenExportError::ManifestInvalid(error.to_string())),
+    };
+
+    let mut piece_keys = engram_core::commit::PieceKeys {
+        bmks: opened.bmks.clone(),
+        account_id: state.account_id,
+        keyset_id: state.keyset_id,
+    };
+    let loaded = engram_core::commit::load_entries(
+        &authenticated,
+        &piece_keys,
+        |object_id| match fs::read(dir.join(hex16(&object_id))) {
+            Ok(wire) => Ok(Some(wire)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        },
+        engram_core::commit::Selection::All,
+    );
+    {
+        use zeroize::Zeroize;
+        for bmk in piece_keys.bmks.values_mut() {
+            bmk.zeroize();
+        }
+    }
+    opened.entries = loaded
+        .map_err(|error| OpenExportError::ManifestInvalid(format!("loading entries: {error}")))?
+        .entries;
+    Ok(opened)
+}
+
+/// Lowercase or uppercase hex to bytes; `None` for odd length or a non-hex digit.
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+        .collect()
 }
 
 /// How many payload objects are read and written at once. Most come from
@@ -697,10 +1087,30 @@ mod windows_permission_tests {
 }
 
 #[cfg(test)]
+mod restore_tests;
+
+#[cfg(test)]
 mod transport_tests {
     use super::*;
     use std::collections::BTreeSet;
     fn fixture() -> (PathBuf, crate::EngramState, engram_store::GenerationRow) {
+        let (path, state, generation, _) = fixture_with(|_, code| code.to_string());
+        (path, state, generation)
+    }
+
+    /// A local-only enrollment with one captured generation: a file tree and a
+    /// PageDb. `prepare` runs between enrollment and capture, given the
+    /// enrollment's recovery code, and returns the code that opens the wrapper
+    /// the enrollment holds once it is done (a rotation issues a new one).
+    /// Returns that code last.
+    pub(super) fn fixture_with(
+        prepare: impl FnOnce(&crate::EngramState, &str) -> String,
+    ) -> (
+        PathBuf,
+        crate::EngramState,
+        engram_store::GenerationRow,
+        String,
+    ) {
         use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
@@ -750,9 +1160,10 @@ mod transport_tests {
             catalog_write_error: None,
         };
         let _kdf_slot = crate::test_support::kdf();
-        state
+        let enrollment = state
             .enroll(&serde_json::json!({"localOnly": true}))
             .unwrap();
+        let code = prepare(&state, enrollment["recoveryCode"].as_str().unwrap());
         let source = path.join("source");
         fs::create_dir_all(source.join("tree")).unwrap();
         fs::write(source.join("tree/data"), b"payload").unwrap();
@@ -779,7 +1190,7 @@ mod transport_tests {
             .unpublished_generation(None)
             .unwrap()
             .unwrap();
-        (path, state, generation)
+        (path, state, generation, code)
     }
     struct Offline;
     impl CloudObjectReader for Offline {
@@ -1144,7 +1555,7 @@ mod transport_tests {
         use engram_core::envelope::{Encoding, ObjectType};
         use engram_core::restore::ChunkSource;
 
-        let (path, state, initial) = fixture();
+        let (path, state, initial, code) = fixture_with(|_, code| code.to_string());
         let store = state.store.as_ref().unwrap();
         let ks = state.enrollment().unwrap();
         let staging = path.join("staging").join(hex16(&initial.pub_id));
@@ -1305,30 +1716,13 @@ mod transport_tests {
         assert!(result.missing.is_empty(), "{result:?}");
         drop(cloud);
 
-        let exported_ks = keystore::Keystore::from_legacy_json(
-            &fs::read(output.join(KEYSTORE_EXPORT_NAME)).unwrap(),
-        );
-        let manifest_wire = fs::read(output.join(hex16(&manifest.object_id))).unwrap();
-        let restored_entries = crate::decode_generation_manifest(
-            &generation,
-            &exported_ks,
-            &manifest_wire,
-            &mut |id| Ok(Some(fs::read(output.join(hex16(&id))).unwrap())),
-        )
-        .unwrap();
-        let exported_source = ExportSource {
-            dir: &output,
-            keystore: &exported_ks,
-            target: &Offline,
-        };
+        // The export directory and the recovery code are all restore reads.
+        let opened = open_export(&output, &code).unwrap();
+        assert_eq!(opened.generation_seq, seq);
+        assert_eq!(opened.key_epoch, generation.key_epoch);
         let restored = path.join("restored");
-        engram_core::restore::materialize_selected(
-            &restored_entries,
-            None,
-            &exported_source,
-            &restored,
-        )
-        .expect("PageDb restore must need only the export, not staging or cloud");
+        engram_core::restore::materialize_selected(&opened.entries, None, &opened, &restored)
+            .expect("PageDb restore must need only the export, not staging or cloud");
         assert_eq!(fs::read(restored.join("configs/pages")).unwrap(), expected);
         let expected_ids: BTreeSet<_> = split
             .closure
@@ -1357,7 +1751,7 @@ mod transport_tests {
     /// payload.
     #[test]
     fn export_round_trip_rebuilds_every_entry_from_the_export_directory_alone() {
-        let (path, state, generation) = fixture();
+        let (path, state, generation, code) = fixture_with(|_, code| code.to_string());
         let staging = path.join("staging").join(hex16(&generation.pub_id));
         let ks = state.enrollment().unwrap();
         let staged_wire = fs::read(staging.join(hex16(&generation.manifest_object_id))).unwrap();
@@ -1397,66 +1791,33 @@ mod transport_tests {
         .unwrap();
         assert!(result.missing.is_empty(), "{result:?}");
 
-        // Everything below reads the export directory only.
-        let exported_ks = keystore::Keystore::from_legacy_json(
-            &fs::read(output.join(KEYSTORE_EXPORT_NAME)).unwrap(),
-        );
+        // Everything below reads the export directory only, with the recovery
+        // code standing in for the keys the export does not carry.
         let record = fs::read_to_string(output.join(MANIFEST_SHA256_RECORD)).unwrap();
         let manifest_name = record.split_whitespace().nth(1).unwrap().to_string();
         assert_eq!(manifest_name, hex16(&generation.manifest_object_id));
         let root_wire = fs::read(output.join(&manifest_name)).unwrap();
-        let root = authenticate_root(&exported_ks, &generation, &root_wire);
+        let root = authenticate_root(&ks, &generation, &root_wire);
         assert_eq!(root.piece_rows(), piece_rows.as_slice());
-        let export_dir = output.clone();
-        let mut fetched = Vec::new();
-        let mut fetch_exported = |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
-            fetched.push(object_id);
-            match fs::read(export_dir.join(hex16(&object_id))) {
-                Ok(wire) => Ok(Some(wire)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(error.to_string()),
-            }
-        };
-        let loaded = engram_core::commit::load_entries(
-            &root,
-            &engram_core::commit::PieceKeys {
-                bmks: exported_ks.bmks.iter().cloned().collect(),
-                account_id: exported_ks.account_id,
-                keyset_id: exported_ks.keyset_id,
-            },
-            &mut fetch_exported,
-            engram_core::commit::Selection::All,
-        )
-        .unwrap();
         let piece_ids: BTreeSet<[u8; 16]> = piece_rows.iter().map(|row| row.object_id).collect();
-        assert_eq!(
-            fetched.iter().copied().collect::<BTreeSet<_>>(),
-            piece_ids,
-            "every piece loads from the export directory"
-        );
-        assert_eq!(loaded.entries, staged_entries);
-        assert_eq!(
-            engram_core::commit::state_root(&loaded.entries),
-            loaded.commit.header.state_root
-        );
-
+        // With staging gone, every piece the restore loads comes from the
+        // export directory.
         fs::remove_dir_all(path.join("staging")).unwrap();
-        let source = ExportSource {
-            dir: &output,
-            keystore: &exported_ks,
-            target: &Offline,
-        };
+        let opened = open_export(&output, &code).unwrap();
+        assert_eq!(opened.generation_seq, generation.device_seq);
+        assert_eq!(opened.entries, staged_entries);
+        let source = &opened;
         let restored = path.join("restored");
-        engram_core::restore::materialize_selected(&loaded.entries, None, &source, &restored)
+        engram_core::restore::materialize_selected(&opened.entries, None, source, &restored)
             .unwrap();
-        let file = &loaded
+        let file = &opened
             .entries
             .iter()
             .find(|entry| entry.entry_id == "configs/tree")
             .unwrap()
             .items[0];
         assert_eq!(fs::read(restored.join(&file.path)).unwrap(), b"payload");
-        assert!(loaded.entries.iter().any(|entry| entry
+        assert!(opened.entries.iter().any(|entry| entry
             .items
             .iter()
             .any(|item| engram_core::restore::page_map_tip(item).is_some())));
@@ -1467,10 +1828,10 @@ mod transport_tests {
 
         let objects = exported_objects(&output);
         let mut payloads = BTreeSet::new();
-        for entry in &loaded.entries {
+        for entry in &opened.entries {
             for item in &entry.items {
                 if let Some(tip) = engram_core::restore::page_map_tip(item) {
-                    let map = engram_core::restore::fetch_page_map(&source, tip).unwrap();
+                    let map = engram_core::restore::fetch_page_map(source, tip).unwrap();
                     payloads.extend(map.map_objects.iter().map(|object| object.object_id));
                     payloads.extend(
                         map.rows
@@ -1706,7 +2067,7 @@ mod transport_tests {
     /// whatever the keystore file holds by the time the export copies it.
     #[test]
     fn exported_keystore_is_the_one_that_decoded_the_manifest() {
-        let (path, state, generation) = fixture();
+        let (path, state, generation, code) = fixture_with(|_, code| code.to_string());
         let ks = state.enrollment().unwrap();
         // The file on disk moves on after the keystore was loaded.
         fs::write(path.join("keystore.json"), b"{\"replaced\": true}").unwrap();
@@ -1720,10 +2081,21 @@ mod transport_tests {
             &output,
         )
         .unwrap();
-        let exported =
-            keystore::Keystore::from_legacy_json(&fs::read(output.join("keystore.json")).unwrap());
+        let exported: keystore::PersistedState =
+            serde_json::from_slice(&fs::read(output.join("keystore.json")).unwrap()).unwrap();
         assert_eq!(exported.account_id, ks.account_id);
-        assert_eq!(exported.bmks, ks.bmks);
+        assert_eq!(exported.keyset_id, ks.keyset_id);
+        assert_eq!(exported.wrapper_wire, ks.wrapper_wire);
+        // The wrapper it carries yields the keystore's BMKs.
+        let opened = open_export(&output, &code).unwrap();
+        assert_eq!(
+            opened
+                .bmks
+                .iter()
+                .map(|(e, k)| (*e, *k))
+                .collect::<Vec<_>>(),
+            ks.bmks
+        );
         drop(state);
         fs::remove_dir_all(path).unwrap();
     }

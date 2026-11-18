@@ -37,6 +37,8 @@ mod reply;
 mod repo_budget;
 mod repos;
 mod restore_unit;
+#[cfg(test)]
+mod secret_scan;
 mod session;
 mod session_door;
 mod session_offsets_watch;

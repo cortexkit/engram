@@ -456,3 +456,130 @@ async fn vault_failures_reach_callers_as_unavailable_keys() {
         }
     }
 }
+
+/// A hex string as bytes.
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+        .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+/// The keys a `keys` item value holds, named for the scan's report.
+fn secrets_of(keys: &Value) -> Vec<(String, Vec<u8>)> {
+    let mut secrets = vec![(
+        "device_seed".to_string(),
+        unhex(keys["device_seed"].as_str().unwrap()),
+    )];
+    if let Some(pending) = keys["pending_device_seed"].as_str() {
+        secrets.push(("pending_device_seed".to_string(), unhex(pending)));
+    }
+    for pair in keys["bmks"].as_array().unwrap() {
+        secrets.push((
+            format!("bmk epoch {}", pair[0]),
+            unhex(pair[1].as_str().unwrap()),
+        ));
+    }
+    secrets
+}
+
+/// A running engram whose keystore held a pending rekey seed and three BMK
+/// epochs migrates them into the vault, and afterwards no file it wrote holds
+/// any of them: not its state file, staging or ledger in the managed store,
+/// and not its captured log, in any encoding the scan knows. The same scan
+/// flags every key in the keystore file as it was before the migration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_file_engram_writes_holds_a_key_after_migration() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf_slot = crate::support::kdf();
+    let (daemon, module, mut consumer, route) = open_engram_route_with_storage().await;
+    enroll_locally(&mut consumer, route).await;
+
+    // The enrolled keys plus a pending rekey seed and two more BMK epochs, in
+    // a keystore of the shape a build from before the keys moved wrote.
+    let mut keys: Value = serde_json::from_slice(&vault_keys(&daemon).value).unwrap();
+    keys["pending_device_seed"] = json!(hex(blake3::hash(b"a pending rekey seed").as_bytes()));
+    let bmks = keys["bmks"].as_array_mut().unwrap();
+    for epoch in [1u32, 2] {
+        let bmk = blake3::hash(format!("bmk {epoch}").as_bytes());
+        bmks.push(json!([epoch, hex(bmk.as_bytes())]));
+    }
+    let secrets = secrets_of(&keys);
+    assert_eq!(secrets.len(), 5, "device seed, pending seed, three BMKs");
+    let mut legacy = keystore_json(&daemon);
+    legacy.extend(stub_vault::legacy_secret_fields(
+        &serde_json::to_vec(&keys).unwrap(),
+    ));
+    std::fs::write(
+        keystore_path(&daemon),
+        serde_json::to_vec_pretty(&legacy).unwrap(),
+    )
+    .unwrap();
+    daemon.vault.state().items.clear();
+    let before = support::secret_scan::scan_file(&keystore_path(&daemon), &secrets);
+    for (name, _) in &secrets {
+        assert!(
+            before.iter().any(|finding| finding.secret == *name),
+            "the legacy keystore's {name} is flagged: {before:?}"
+        );
+    }
+    let (_module, mut consumer, route) = crash_and_restart_engram_route(&daemon, module).await;
+    assert_eq!(
+        backup_status(&mut consumer, route, 10).await["keystoreError"],
+        Value::Null
+    );
+    let migrated: Value = serde_json::from_slice(&vault_keys(&daemon).value).unwrap();
+    assert_eq!(migrated, keys, "the vault holds the planted keys");
+    assert!(!has_secret_field(&daemon));
+
+    // A capture after the migration writes staging and the ledger.
+    let source = daemon.temp_dir.join("src");
+    std::fs::create_dir_all(source.join("tree")).unwrap();
+    std::fs::write(source.join("tree/a.toml"), b"alpha = 1\n").unwrap();
+    let descriptor = daemon.temp_dir.join("engram-catalog.json");
+    std::fs::write(
+        &descriptor,
+        r#"{"schema_version":1,"module_id":"configs","entries":[
+            {"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}
+        ]}"#,
+    )
+    .unwrap();
+    let frame = route_request(
+        &mut consumer,
+        route,
+        11,
+        json!({ "method": "backup.run", "params": {
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        }}),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "backup.run: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+
+    // Everything engram wrote: its data directory and the managed store both
+    // live under `data`, and its log is captured under `module-logs`.
+    let data = daemon.temp_dir.join("data");
+    let logs = daemon.temp_dir.join("module-logs");
+    assert!(keystore_path(&daemon).is_file());
+    assert!(logs.join("engram.stderr.log").is_file());
+    assert!(support::secret_scan::file_count(&data) > 2);
+    let mut after = support::secret_scan::scan_tree(&data, &secrets);
+    after.extend(support::secret_scan::scan_tree(&logs, &secrets));
+    assert!(after.is_empty(), "keys in files engram wrote: {after:?}");
+}

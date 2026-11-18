@@ -43,8 +43,10 @@ use zeroize::Zeroizing;
 use keys_item::{KeysItem, KEYS_ITEM_NAME};
 pub(crate) use retry::KeyFailure;
 use retry::VaultRetry;
+#[cfg(test)]
+use state_file::LegacyFile;
 pub(crate) use state_file::PersistedState;
-use state_file::{FileShape, LegacyFile, UnknownFields};
+use state_file::{FileShape, UnknownFields};
 use vault::{KeysVault, VaultError, VaultSession};
 
 /// Serializes this process's keystore mutations, migrations and cold vault
@@ -246,8 +248,9 @@ impl Keystore {
         }
     }
 
-    /// The secret-free state this enrollment writes to `keystore.json`.
-    fn persisted(&self) -> PersistedState {
+    /// The secret-free state this enrollment writes to `keystore.json`, and
+    /// that an export carries.
+    pub(crate) fn persisted(&self) -> PersistedState {
         PersistedState {
             account_id: self.account_id,
             keyset_id: self.keyset_id,
@@ -279,8 +282,10 @@ impl Keystore {
         keys
     }
 
-    /// The pre-vault file shape, secrets included. Only an export writes it,
-    /// so that an export directory restores without the vault.
+    /// The pre-vault file shape, secrets included, as a build from before the
+    /// keys moved to the vault wrote both its keystore and its exports. Tests
+    /// use it to stage such a file and to show the secret scan finds its keys.
+    #[cfg(test)]
     pub(crate) fn legacy_json(&self) -> Result<Zeroizing<Vec<u8>>, serde_json::Error> {
         let state = self.persisted();
         serde_json::to_vec_pretty(&LegacyFile {
@@ -632,6 +637,16 @@ impl KeystoreFile {
         self.test_vault().state().unreachable = Some(VaultError::Unavailable(
             "injected: the vault is not running".into(),
         ));
+    }
+
+    /// Put `ks` back in the file in the shape a build from before the keys
+    /// moved wrote, secrets included, with the vault emptied as on this
+    /// build's first start, so the next load migrates it.
+    #[cfg(test)]
+    pub(crate) fn write_legacy_for_test(&self, ks: &Keystore) {
+        self.test_vault().remove_item(KEYS_ITEM_NAME);
+        self.forget_cached_keys();
+        self.replace_with(&ks.legacy_json().unwrap()).unwrap();
     }
 
     /// Record the private locations startup repair could not fix. Each item
