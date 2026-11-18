@@ -1,7 +1,8 @@
 //! Device-local enrollment state and key custody for ck-engram.
 //!
-//! The §4.1 secrets (BMK epochs, the device Ed25519 seed and a pending rekey
-//! seed) live in the vault as one item, `keys` (see `keys_item`). The rest of
+//! The §4.1 secrets (the backup master keys, BMKs, by epoch; the device
+//! Ed25519 seed; and a pending rekey seed) live in the vault as one item,
+//! `keys` (see `keys_item`). The rest of
 //! the enrollment (ids, control root, roster, wrapper, flags) is plain state in
 //! `keystore.json`, a 0600 file in engram's own data dir. In memory the two are
 //! assembled into one [`Keystore`], so every reader sees the same struct it
