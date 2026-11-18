@@ -371,8 +371,16 @@ where
         }
     }
     .await;
-    for task in background_tasks {
+    // Wait for each aborted task to drop: each holds a reference to `state`,
+    // and with it the store lease, which a caller may reacquire as soon as
+    // this returns. A vault retry already running on a blocking thread keeps
+    // its own reference until that call returns (bounded by the vault's
+    // call deadline); abort cannot stop it.
+    for task in &background_tasks {
         task.abort();
+    }
+    for task in background_tasks {
+        let _ = task.await;
     }
     state.operator.close();
     result
