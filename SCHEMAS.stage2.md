@@ -95,7 +95,9 @@ are quoted and control, invisible and non-ASCII characters are escaped.
 ## Engram settings
 
 The daemon-managed declaration uses the user layer of `cortexkit/engram.jsonc`
-under the fleet config home. All settings apply live; none are workspace or
+under the fleet config home, resolved as the daemon resolves its own:
+`$XDG_CONFIG_HOME`, then on Windows `%APPDATA%` or
+`%USERPROFILE%\AppData\Roaming`, then `$HOME/.config`. All settings apply live; none are workspace or
 project settings. Activation is held until a safe, comment-preserving upgrade
 of existing user files is available. Until then, Engram reads the file whenever
 work needs settings, so edits take effect without a restart. After activation,

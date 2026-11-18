@@ -136,7 +136,7 @@ pub(crate) enum WorkerTargetUnavailable {
 }
 
 impl EngramState {
-    /// `cloud_worker_target` keeping the reason a target could not be built,
+    /// Build the worker-token cloud target, or say why it could not be built,
     /// for surfaces that must distinguish "no cloud configured" from "cloud
     /// configured, credential mint failed" -- two states that read as one
     /// `None` to a caller who only needs a target.
@@ -198,7 +198,8 @@ impl EngramState {
         let Some(base_url) = &cfg.worker_url else {
             return Ok(None);
         };
-        // A configured worker URL is sufficient for standing worker-token auth.
+        // A configured worker URL is enough: routine calls mint short-lived
+        // worker tokens from the device key, so no account token is needed here.
         Ok(Some(cloud::CloudTarget::new(
             base_url.clone(),
             String::new(),
