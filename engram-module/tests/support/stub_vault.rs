@@ -306,9 +306,106 @@ impl StubVault {
             String::from_utf8_lossy(&ack.body)
         );
         let state = Arc::new(Mutex::new(VaultState::default()));
+        if let Some(daemon_dir) = connection_file_path.parent() {
+            registry()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push((daemon_dir.to_path_buf(), Arc::downgrade(&state)));
+        }
         let task = tokio::spawn(serve(stream, Arc::clone(&state)));
         Self { state, task }
     }
+}
+
+type Registry = Mutex<Vec<(std::path::PathBuf, std::sync::Weak<Mutex<VaultState>>)>>;
+
+/// Each live stub vault by the temporary directory of the daemon it serves,
+/// so a test holding only a keystore path can reach that daemon's vault.
+fn registry() -> &'static Registry {
+    static REGISTRY: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+
+fn vault_for(path: &std::path::Path) -> Option<Arc<Mutex<VaultState>>> {
+    registry()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .iter()
+        .rev()
+        .filter(|(daemon_dir, _)| path.starts_with(daemon_dir))
+        .find_map(|(_, state)| state.upgrade())
+}
+
+const SECRET_FIELDS: [&str; 3] = ["device_seed", "pending_device_seed", "bmks"];
+
+/// A keys item's hex fields as the integer arrays a keystore file stored them
+/// in before the keys moved to the vault.
+pub(crate) fn legacy_secret_fields(keys: &[u8]) -> serde_json::Map<String, Value> {
+    let item: Value = serde_json::from_slice(keys).unwrap();
+    let bytes = |hex: &Value| -> Value {
+        let hex = hex.as_str().unwrap();
+        json!((0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+            .collect::<Vec<u8>>())
+    };
+    let mut fields = serde_json::Map::new();
+    fields.insert("device_seed".into(), bytes(&item["device_seed"]));
+    if let Some(pending) = item.get("pending_device_seed") {
+        fields.insert("pending_device_seed".into(), bytes(pending));
+    }
+    let bmks: Vec<Value> = item["bmks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pair| json!([pair[0], bytes(&pair[1])]))
+        .collect();
+    fields.insert("bmks".into(), json!(bmks));
+    fields
+}
+
+/// The whole enrollment at `path` in the shape a keystore file had before the
+/// keys moved: the file's state plus its daemon's vault keys, as integer
+/// arrays. Tests that sign or open objects as the device read their keys here.
+pub(crate) fn keystore_bytes(path: &std::path::Path) -> Vec<u8> {
+    let file =
+        std::fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let mut keystore: serde_json::Map<String, Value> = serde_json::from_slice(&file).unwrap();
+    let keys = vault_for(path).and_then(|vault| {
+        vault
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .items
+            .get("keys")
+            .map(|item| item.value.clone())
+    });
+    if let Some(keys) = keys {
+        if !SECRET_FIELDS
+            .iter()
+            .any(|name| keystore.contains_key(*name))
+        {
+            keystore.extend(legacy_secret_fields(&keys));
+        }
+    }
+    serde_json::to_vec(&keystore).unwrap()
+}
+
+/// Replace the enrollment at `path` with `body`, as a test that stages a
+/// device's keys does. A body carrying keys is written as a pre-vault
+/// keystore and the vault's keys are removed first, so engram migrates the
+/// staged keys on its next load instead of reporting a conflict.
+pub(crate) fn write_keystore(path: &std::path::Path, body: &[u8]) {
+    let staged: serde_json::Map<String, Value> = serde_json::from_slice(body).unwrap();
+    if SECRET_FIELDS.iter().any(|name| staged.contains_key(*name)) {
+        if let Some(vault) = vault_for(path) {
+            vault
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .items
+                .remove("keys");
+        }
+    }
+    std::fs::write(path, body).unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
 }
 
 fn reply_frame(request: &Frame, ty: FrameType, channel: u16, epoch: u32, body: Vec<u8>) -> Frame {

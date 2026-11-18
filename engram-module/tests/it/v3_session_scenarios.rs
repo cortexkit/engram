@@ -179,18 +179,18 @@ async fn enroll_and_publish_for_recovery(
     )
     .await;
     assert_eq!(published["result"]["published"], true, "{published}");
-    let keystore: Value = serde_json::from_slice(
-        &std::fs::read(temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap(),
-    )
+    let keystore: Value = serde_json::from_slice(&crate::support::keystore_bytes(
+        &temp_dir.join("data/cortexkit/engram/keystore.json"),
+    ))
     .unwrap();
     (recovery_code, keystore)
 }
 
 /// The keystore the module under `temp_dir` holds right now.
 fn read_keystore(temp_dir: &std::path::Path) -> Value {
-    serde_json::from_slice(
-        &std::fs::read(temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap(),
-    )
+    serde_json::from_slice(&crate::support::keystore_bytes(
+        &temp_dir.join("data/cortexkit/engram/keystore.json"),
+    ))
     .unwrap()
 }
 
@@ -913,7 +913,7 @@ fn session_door_holder_reads_back_after_fold_prunes_its_wal_from_real_worker() {
         // whatever part of the range is still held locally, the read is refused.
         let wrong_cut = [0x6c;16];
         let mut wrong_item = item.clone(); wrong_item["digest"] = json!("00".repeat(32));
-        let a_keys: Value = serde_json::from_slice(&std::fs::read(a.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
+        let a_keys: Value = serde_json::from_slice(&crate::support::keystore_bytes(&a.temp_dir.join("data/cortexkit/engram/keystore.json"))).unwrap();
         tokio::task::block_in_place(|| {
             client.mint_worker_token(account,&SigningKey::from_bytes(&bytes::<32>(&a_keys,"device_seed")),bytes::<32>(&a_keys,"control_head"),a_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
             let reply = reqwest::blocking::Client::builder().pool_max_idle_per_host(0).build().unwrap()
@@ -1639,7 +1639,7 @@ fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
         assert_eq!(rpc(&mut b_cut,b_cut_route,51,"cut.handoff",json!({"cutId":hex(&back)})).await["result"]["state"],"in_progress");
         await_cut(&mut b_cut,b_cut_route,back,"handoff","released").await;
         rpc(&mut b_operator,b_route,511,"engram.retention_set",json!({"keepGenerations":1,"workerUrl":b_url,"accountJwt":jwt})).await;
-        let b_keys:Value=serde_json::from_slice(&std::fs::read(b.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
+        let b_keys:Value=serde_json::from_slice(&crate::support::keystore_bytes(&b.temp_dir.join("data/cortexkit/engram/keystore.json"))).unwrap();
         tokio::task::block_in_place(|| {
             client.mint_worker_token(account,&SigningKey::from_bytes(&bytes::<32>(&b_keys,"device_seed")),bytes::<32>(&b_keys,"control_head"),b_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
             let (token,commit,indexes)=session_fixture_state(&client,&b_keys,session);
@@ -1704,7 +1704,7 @@ fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
         // Cut reads verify the author against the identity-log roster at the
         // cut's signed control head, not today's roster. Revoking A later does
         // not change that historical roster or invalidate the sealed cut.
-        let current:Value=serde_json::from_slice(&std::fs::read(a.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
+        let current:Value=serde_json::from_slice(&crate::support::keystore_bytes(&a.temp_dir.join("data/cortexkit/engram/keystore.json"))).unwrap();
         rpc(&mut b_operator,b_route,70,"engram.revoke",json!({"devicePseudonym":hex(&bytes::<16>(&current,"device_pseudonym")),"confirm":true,"workerUrl":b_url,"accountJwt":jwt})).await;
         assert_eq!(rpc(&mut b_cut,b_cut_route,71,"cut.read",json!({"cutId":hex(&cut_id)})).await["result"]["author"],hex(&bytes::<16>(&a_keys,"device_pseudonym")));
         drop((a_module,b_module,a_mc,a_ent,b_mc,b_ent));
@@ -1804,9 +1804,9 @@ fn cut_abort_delayed_put_and_lost_receipts_restart_real_worker() {
                     "pending"
                 );
                 wait_manifest_attempt(&proxy, id).await;
-                let keys: Value = serde_json::from_slice(
-                    &std::fs::read(a.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap(),
-                )
+                let keys: Value = serde_json::from_slice(&crate::support::keystore_bytes(
+                    &a.temp_dir.join("data/cortexkit/engram/keystore.json"),
+                ))
                 .unwrap();
                 let wire = cut_wire(&keys, id, item.clone());
                 if scenario == 3 {
@@ -2093,7 +2093,7 @@ fn cut_reads_use_published_bytes_after_two_device_divergence_real_worker() {
         }
         // A valid signature authenticates the claim, not the stream bytes it names.
         let wrong_cut=[0x83;16];
-        let b_keys:Value=serde_json::from_slice(&std::fs::read(b.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
+        let b_keys:Value=serde_json::from_slice(&crate::support::keystore_bytes(&b.temp_dir.join("data/cortexkit/engram/keystore.json"))).unwrap();
         let mut wrong_item=cut_item(session,"reserved:mc",b"abcYYYY");wrong_item["digest"]=json!("00".repeat(32));
         tokio::task::block_in_place(|| {
             client.mint_worker_token(account,&SigningKey::from_bytes(&bytes::<32>(&b_keys,"device_seed")),bytes::<32>(&b_keys,"control_head"),b_keys["account_generation"].as_u64().unwrap() as u32).unwrap();

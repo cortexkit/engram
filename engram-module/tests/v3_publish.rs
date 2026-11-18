@@ -93,7 +93,7 @@ fn scenario(mode: &str) {
         let first = call(&mut stream, route, "backup.run", params.clone(), true).await;
         assert_eq!(first["result"]["published"], true, "{first}");
         let first_requests = proxy.take_requests();
-        let ks: Value = serde_json::from_slice(&std::fs::read(daemon.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
+        let ks: Value = serde_json::from_slice(&crate::support::keystore_bytes(&daemon.temp_dir.join("data/cortexkit/engram/keystore.json"))).unwrap();
         let bytes = |name: &str| ks[name].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u8).collect::<Vec<_>>();
         let device: [u8;16] = bytes("device_pseudonym").try_into().unwrap();
         tokio::task::block_in_place(|| {

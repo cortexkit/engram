@@ -356,6 +356,14 @@ fn retention_error(method: &str, error: engram_store::EngramStoreError) -> Value
 fn refusal(code: &str) -> Value {
     json!({"error":code})
 }
+/// This device's enrollment, keeping "not enrolled" apart from a keystore or
+/// vault failure. A failure answers `unavailable` (retry later); reading it as
+/// "not enrolled" would admit records without checking the device lease.
+fn checked_enrollment(state: &EngramState) -> Result<Option<crate::keystore::Keystore>> {
+    state
+        .enrollment_checked()
+        .map_err(|(_, message)| storage(message))
+}
 fn storage(error: impl std::fmt::Display) -> Value {
     json!({"error":"unavailable","message":error.to_string()})
 }
@@ -621,13 +629,13 @@ pub(crate) fn writable_using(
         .map_or(LeaseState::Inactive, |row| row.state);
     if lease != LeaseState::TakeoverVerify
         && lease_admits(lease)?
-        && state.enrollment().is_none_or(|ks| {
+        && checked_enrollment(state)?.is_none_or(|ks| {
             session::device_lease::admits(ks.account_id, ks.device_pseudonym, session_ref)
         })
     {
         return Ok(());
     }
-    let ks = state.enrollment().ok_or_else(|| {
+    let ks = checked_enrollment(state)?.ok_or_else(|| {
         refusal(if lease == LeaseState::TakeoverVerify {
             "lease_acquiring"
         } else {
@@ -659,9 +667,7 @@ pub(crate) fn writable_using(
         store.put_lease_state(&row).map_err(storage)?;
         lease = LeaseState::LocalOnly;
     }
-    let ks = state
-        .enrollment()
-        .ok_or_else(|| refusal("lease_unavailable"))?;
+    let ks = checked_enrollment(state)?.ok_or_else(|| refusal("lease_unavailable"))?;
     let transport = session::lease_driver::CloudLeaseTransport {
         target: target.clone(),
         account_id: ks.account_id,
@@ -773,7 +779,7 @@ fn admit_locally(
     // transaction: a pause in between, such as waiting for the store, must
     // not let a record in after the grant lapsed and another device may have
     // taken the container.
-    let enrollment = state.enrollment();
+    let enrollment = checked_enrollment(state)?;
     let authorized = || {
         enrollment.as_ref().is_none_or(|ks| {
             session::device_lease::admits(ks.account_id, ks.device_pseudonym, session_ref)
@@ -922,9 +928,7 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
             {
                 return offsets(state, session_ref, stream);
             }
-            let ks = state
-                .enrollment()
-                .ok_or_else(|| refusal("lease_unavailable"))?;
+            let ks = checked_enrollment(state)?.ok_or_else(|| refusal("lease_unavailable"))?;
             let target = crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
                 .ok_or_else(|| refusal("lease_unavailable"))?;
             state
@@ -1116,9 +1120,7 @@ fn cloud_head(state: &EngramState, session_ref: [u8; 16]) -> Result<Option<Cloud
             body,
         }));
     }
-    let ks = state
-        .enrollment()
-        .ok_or_else(|| refusal("lease_unavailable"))?;
+    let ks = checked_enrollment(state)?.ok_or_else(|| refusal("lease_unavailable"))?;
     let target = crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
         .ok_or_else(|| refusal("lease_unavailable"))?;
     let cache = read_cache(state, &ks, session_ref).map_err(route_error)?;
@@ -1189,7 +1191,7 @@ fn read_range(
     if !cut_verified
         || bytes.len() != requested
         || (local_end == 0 && end == 0)
-        || (from > end && state.enrollment().is_some())
+        || (from > end && checked_enrollment(state)?.is_some())
     {
         if let Some(head) = cloud_head(state, session_ref)? {
             // The floor check, the replay and the prefix hash all use this one
@@ -2919,6 +2921,34 @@ mod tests {
         assert_eq!(
             read_s(&state, id, 0, None).unwrap_err(),
             json!({"error":"below_floor","floor":8})
+        );
+    }
+}
+
+/// A session door write checks the device lease against the enrollment. A
+/// vault or keystore failure must answer `unavailable` (retry), never read as
+/// "not enrolled", which would skip the lease check, and the vault's own codes
+/// stay off this service.
+#[cfg(test)]
+mod enrollment_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn a_vault_outage_is_unavailable_and_no_enrollment_keeps_its_lease_answer() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (_, state) = crate::test_support::ceremony_test_state();
+        let session_ref = [0x5A; 16];
+        assert_eq!(
+            writable(&state, session_ref).unwrap_err()["error"],
+            "lease_unavailable"
+        );
+
+        let kf = state.keystore.as_ref().unwrap();
+        kf.enroll_for_test();
+        kf.simulate_vault_outage();
+        assert_eq!(
+            writable(&state, session_ref).unwrap_err()["error"],
+            "unavailable"
         );
     }
 }

@@ -244,8 +244,7 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     assert_eq!(status["result"]["lastGeneration"]["skips"][0]["cause"], "excluded_path_absent");
     assert_eq!(status["result"]["lastGeneration"]["skips"][1]["entryId"], "repo");
     assert_eq!(status["result"]["lastGeneration"]["skips"][1]["cause"], "entorhinal_unavailable");
-    let capture_keys: Value = serde_json::from_slice(&std::fs::read(
-        daemon.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
+    let capture_keys: Value = serde_json::from_slice(&crate::support::keystore_bytes(&daemon.temp_dir.join("data/cortexkit/engram/keystore.json"))).unwrap();
     let bmk = bytes::<32>(&serde_json::json!({"bmk": capture_keys["bmks"][0][1]}), "bmk");
     let stage_dir = std::fs::read_dir(daemon.temp_dir.join("data/cortexkit/engram/staging"))
         .unwrap().map(|entry| entry.unwrap().path()).find(|path| path.join("journal.bin").exists()).unwrap();
@@ -374,7 +373,7 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     let recovered_rank = recovered["result"]["generation"].as_u64().unwrap();
 
     let keystore: Value = serde_json::from_slice(
-        &std::fs::read(daemon.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap(),
+        &crate::support::keystore_bytes(&daemon.temp_dir.join("data/cortexkit/engram/keystore.json")),
     )
     .unwrap();
     let device_seed = bytes::<32>(&keystore, "device_seed");
@@ -682,7 +681,7 @@ fn pagedb_second_capture_patches_the_published_head(trial: HeadMapTrial) {
 
         // The second generation's own journal is the authority on what it did.
         let keys: Value =
-            serde_json::from_slice(&std::fs::read(data_dir.join("keystore.json")).unwrap())
+            serde_json::from_slice(&crate::support::keystore_bytes(&data_dir.join("keystore.json")))
                 .unwrap();
         let bmk = bytes::<32>(&json!({"bmk": keys["bmks"][0][1]}), "bmk");
         let journals: Vec<_> = std::fs::read_dir(&staging_root)
@@ -863,7 +862,7 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
         // Read gen 2's published chain map objects from its staging journal
         let data_dir = daemon.temp_dir.join("data/cortexkit/engram");
         let keys: Value =
-            serde_json::from_slice(&std::fs::read(data_dir.join("keystore.json")).unwrap())
+            serde_json::from_slice(&crate::support::keystore_bytes(&data_dir.join("keystore.json")))
                 .unwrap();
         let bmk = bytes::<32>(&json!({"bmk": keys["bmks"][0][1]}), "bmk");
         let staging_root = data_dir.join("staging");
@@ -1262,7 +1261,7 @@ fn carried_entries_of_a_rejected_module_survive_a_real_reclamation_pass() {
         assert_eq!(first["result"]["published"], true, "{first}");
         let data_dir = data_home.join("engram");
         let keys: Value =
-            serde_json::from_slice(&std::fs::read(data_dir.join("keystore.json")).unwrap())
+            serde_json::from_slice(&crate::support::keystore_bytes(&data_dir.join("keystore.json")))
                 .unwrap();
         let staging_root = data_dir.join("staging");
         let first_journal = only_staged_journal(&staging_root, &keys, account_id);
@@ -3129,7 +3128,7 @@ fn second_device_enrollment(complete: bool) {
         assert_eq!(published["result"]["published"], true, "{published}");
         let approver_keystore_path = daemon.temp_dir.join("data/cortexkit/engram/keystore.json");
         let before: Value =
-            serde_json::from_slice(&std::fs::read(&approver_keystore_path).unwrap()).unwrap();
+            serde_json::from_slice(&crate::support::keystore_bytes(&approver_keystore_path)).unwrap();
         let approver_pseudonym = bytes::<16>(&before, "device_pseudonym");
         assert_eq!(before["control_seq"], 0, "{before}");
 
@@ -3198,7 +3197,7 @@ fn second_device_enrollment(complete: bool) {
             fixed_hex(approved["result"]["devicePseudonym"].as_str().unwrap());
 
         let keystore: Value =
-            serde_json::from_slice(&std::fs::read(&approver_keystore_path).unwrap()).unwrap();
+            serde_json::from_slice(&crate::support::keystore_bytes(&approver_keystore_path)).unwrap();
         let local_head = bytes::<32>(&keystore, "control_head");
         assert_eq!(keystore["control_seq"], 1, "{keystore}");
 
@@ -3377,9 +3376,9 @@ async fn enroll_and_publish_for_recovery(
     )
     .await;
     assert_eq!(published["result"]["published"], true, "{published}");
-    let keystore: Value = serde_json::from_slice(
-        &std::fs::read(temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap(),
-    )
+    let keystore: Value = serde_json::from_slice(&crate::support::keystore_bytes(
+        &temp_dir.join("data/cortexkit/engram/keystore.json"),
+    ))
     .unwrap();
     (recovery_code, keystore)
 }
@@ -3591,7 +3590,7 @@ fn total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker() {
             "{recovered}"
         );
         let bootstrap: Value =
-            serde_json::from_slice(&std::fs::read(&keystore_path).unwrap()).unwrap();
+            serde_json::from_slice(&crate::support::keystore_bytes(&keystore_path)).unwrap();
         let bootstrap_key = SigningKey::from_bytes(&bytes::<32>(&bootstrap, "device_seed"));
         let recovered_pseudonym = bytes::<16>(&bootstrap, "device_pseudonym");
         let bootstrap_head = bytes::<32>(&bootstrap, "control_head");
@@ -3628,7 +3627,7 @@ fn total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker() {
         .await;
         assert_eq!(confirmed["result"]["complete"], true, "{confirmed}");
         let operational: Value =
-            serde_json::from_slice(&std::fs::read(&keystore_path).unwrap()).unwrap();
+            serde_json::from_slice(&crate::support::keystore_bytes(&keystore_path)).unwrap();
         let operational_key = SigningKey::from_bytes(&bytes::<32>(&operational, "device_seed"));
         let local_head = bytes::<32>(&operational, "control_head");
         assert_ne!(
@@ -4053,9 +4052,9 @@ fn restore_run_resolves_the_generation_number_against_the_named_device() {
 
 /// The keystore the module under `temp_dir` holds right now.
 fn read_keystore(temp_dir: &std::path::Path) -> Value {
-    serde_json::from_slice(
-        &std::fs::read(temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap(),
-    )
+    serde_json::from_slice(&crate::support::keystore_bytes(
+        &temp_dir.join("data/cortexkit/engram/keystore.json"),
+    ))
     .unwrap()
 }
 
@@ -5541,11 +5540,10 @@ fn write_persisted_root(temp_dir: &std::path::Path, head: [u8; 32], seq: u64) {
     let mut keystore = read_keystore(temp_dir);
     keystore["control_head"] = json!(head.to_vec());
     keystore["control_seq"] = json!(seq);
-    std::fs::write(
-        temp_dir.join("data/cortexkit/engram/keystore.json"),
-        serde_json::to_vec(&keystore).unwrap(),
-    )
-    .unwrap();
+    crate::support::write_keystore(
+        &temp_dir.join("data/cortexkit/engram/keystore.json"),
+        &serde_json::to_vec(&keystore).unwrap(),
+    );
 }
 
 /// The Worker's control head and its sequence number.
@@ -6876,7 +6874,7 @@ fn device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker
             keystore["control_head"] = json!(record_hash(&rekey).to_vec());
             keystore["control_seq"] = json!(rekey.seq);
             keystore["roster_devices"] = json!(roster);
-            std::fs::write(a.temp_dir.join("data/cortexkit/engram/keystore.json"), serde_json::to_vec(&keystore).unwrap()).unwrap();
+            crate::support::write_keystore(&a.temp_dir.join("data/cortexkit/engram/keystore.json"), &serde_json::to_vec(&keystore).unwrap());
         });
         let rekeyed_entry = vec![0x7e, 0x00, 0xff, 0x80];
         let reply = rpc(&mut a_streams, a_streams_route, 160, "stream.append", json!({"seq": 7, "entries": [hex(&rekeyed_entry)]})).await;
@@ -6905,7 +6903,7 @@ fn device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker
                 for field in ["control_head", "control_seq", "account_generation"] {
                     keys[field] = current[field].clone();
                 }
-                std::fs::write(a.temp_dir.join("data/cortexkit/engram/keystore.json"), serde_json::to_vec(&keys).unwrap()).unwrap();
+                crate::support::write_keystore(&a.temp_dir.join("data/cortexkit/engram/keystore.json"), &serde_json::to_vec(&keys).unwrap());
             }
             for (corr, (method, params)) in (first_corr..).zip([
                 ("stream.heads", json!({})),
@@ -7189,7 +7187,7 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         let params = json!({"workerUrl":proxy.url(),"accountJwt":jwt});
         rpc(&mut consumer, route, 12, "backup.run", params.clone()).await;
         let home = daemon.temp_dir.join("data/cortexkit/engram");
-        let keys: Value = serde_json::from_slice(&std::fs::read(home.join("keystore.json")).unwrap()).unwrap();
+        let keys: Value = serde_json::from_slice(&crate::support::keystore_bytes(&home.join("keystore.json"))).unwrap();
         let a = only_staged_journal(&home.join("staging"), &keys, account);
         let old_pages = entry_objects(&a, "reuseproof/pages");
         let mut old = old_pages.clone();
@@ -7709,7 +7707,7 @@ fn pagedb_excluded_tables_upload_only_kept_churn_and_restore_empty_from_the_clou
         let data_dir = daemon.temp_dir.join("data/cortexkit/engram");
         let staging_root = data_dir.join("staging");
         let keys: Value =
-            serde_json::from_slice(&std::fs::read(data_dir.join("keystore.json")).unwrap())
+            serde_json::from_slice(&crate::support::keystore_bytes(&data_dir.join("keystore.json")))
                 .unwrap();
         let journal = only_staged_journal(&staging_root, &keys, account_id);
         let put_ids: BTreeSet<String> = forwarded_put_ids(&requests).into_iter().collect();

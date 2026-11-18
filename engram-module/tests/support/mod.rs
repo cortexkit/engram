@@ -9,6 +9,9 @@ mod supervisor_support;
 
 #[path = "stub_vault.rs"]
 pub(crate) mod stub_vault;
+// Not every test target that includes this support module stages keystores.
+#[allow(unused_imports)]
+pub(crate) use stub_vault::{keystore_bytes, write_keystore};
 
 use std::{net::Ipv4Addr, path::Path, path::PathBuf, process, time::Duration};
 

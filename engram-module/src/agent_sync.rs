@@ -642,8 +642,20 @@ impl Transport for CloudTransport<'_> {
         )
     }
 }
+/// This device's enrollment. No enrollment answers `key_unavailable` (this
+/// machine holds no engram enrollment; stop). A keystore or vault failure
+/// answers `unavailable` (retry later), so a caller can tell an outage from
+/// "no engram here". The vault's own codes stay on the management surface.
+fn checked_enrollment(state: &crate::EngramState) -> Result<crate::keystore::Keystore> {
+    match state.enrollment_checked() {
+        Ok(Some(ks)) => Ok(ks),
+        Ok(None) => Err(refusal("key_unavailable")),
+        Err(_) => Err(refusal("unavailable")),
+    }
+}
+
 pub fn execute(state: &crate::EngramState, method: &str, params: &Value) -> Result<Value> {
-    let ks = state.enrollment().ok_or_else(|| refusal("unavailable"))?;
+    let ks = checked_enrollment(state)?;
     let kf = state
         .keystore
         .as_ref()
@@ -718,7 +730,7 @@ fn cut_cloud<T>(
     state: &crate::EngramState,
     operation: impl Fn(&Context<'_>, &dyn Transport) -> Result<T>,
 ) -> Result<T> {
-    let ks = state.enrollment().ok_or_else(|| refusal("unavailable"))?;
+    let ks = checked_enrollment(state)?;
     let kf = state
         .keystore
         .as_ref()
@@ -2065,5 +2077,40 @@ mod daemon_tests {
         writes.abort();
         daemon.abort();
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// Entorhinal tells "no engram here" (`key_unavailable`, stop) from an outage
+/// (`unavailable`, retry) by these codes, so a vault or keystore failure must
+/// never read as a missing enrollment, and the vault's own codes stay off this
+/// service.
+#[cfg(test)]
+mod enrollment_refusal_tests {
+    use super::*;
+
+    fn code(state: &crate::EngramState) -> Value {
+        execute(state, "record.read_many", &json!({})).unwrap_err()["error"].clone()
+    }
+
+    #[test]
+    fn no_enrollment_is_key_unavailable_and_a_vault_outage_is_unavailable() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (_, state) = crate::test_support::ceremony_test_state();
+        assert_eq!(code(&state), "key_unavailable");
+
+        let kf = state.keystore.as_ref().unwrap();
+        kf.enroll_for_test();
+        kf.simulate_vault_outage();
+        assert_eq!(code(&state), "unavailable");
+        assert!(cut_cloud(&state, |_, _| Ok(())).unwrap_err()["error"] == "unavailable");
+    }
+
+    #[test]
+    fn an_unreadable_keystore_is_unavailable() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state) = crate::test_support::ceremony_test_state();
+        std::fs::write(path.join("keystore.json"), b"{not json").unwrap();
+        assert_eq!(code(&state), "unavailable");
+        assert!(cut_cloud(&state, |_, _| Ok(())).unwrap_err()["error"] == "unavailable");
     }
 }

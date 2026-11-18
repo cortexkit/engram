@@ -593,6 +593,41 @@ impl KeystoreFile {
         self.custody.forget();
     }
 
+    /// Enroll with fixed test keys, for tests of callers that need an
+    /// enrollment rather than a particular one.
+    #[cfg(test)]
+    pub(crate) fn enroll_for_test(&self) {
+        let out = engram_core::account::create_account(
+            [0xAA; 16],
+            engram_core::account::GenesisEntropy {
+                bmk: [0x42; 32],
+                device_seed: [0x11; 32],
+                recovery_seed: [0x99; 32],
+                code: [0x07; 16],
+                device_pseudonym: [0x01; 16],
+                keyset_id: [0xBB; 16],
+                wrapper_salt: [0x51; 16],
+                wrapper_nonce: [0x52; 24],
+                locator_salt: [0x53; 32],
+            },
+            engram_core::wrapper::ArgonParams::default(),
+            1,
+        )
+        .unwrap();
+        self.store_genesis(&out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32], None)
+            .unwrap();
+    }
+
+    /// Make the vault stop answering, after a restart that dropped the cached
+    /// keys, so the next key read fails as it would with the vault down.
+    #[cfg(test)]
+    pub(crate) fn simulate_vault_outage(&self) {
+        self.forget_cached_keys();
+        self.test_vault().state().unreachable = Some(VaultError::Unavailable(
+            "injected: the vault is not running".into(),
+        ));
+    }
+
     /// Record the private locations startup repair could not fix. Each item
     /// already names its path and remedy.
     pub fn refuse_unrepaired_private_data(&mut self, unrepaired: Vec<String>) {

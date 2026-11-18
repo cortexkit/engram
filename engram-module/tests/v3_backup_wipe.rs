@@ -203,7 +203,7 @@ fn ready_account_without_journal_refuses_new_wipe_and_joins_running_wipe() {
         let (daemon, module, mut stream, route) = support::open_engram_route_with_storage().await;
         let enrolled = call(&mut stream, route, "engram.enroll", json!({"accountJwt":jwt,"quotaBytes":100_000_000}), true).await;
         call(&mut stream, route, "engram.recovery_confirm", json!({"recoveryCode":enrolled["result"]["recoveryCode"]}), true).await;
-        let ks: Value = serde_json::from_slice(&std::fs::read(daemon.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
+        let ks: Value = serde_json::from_slice(&crate::support::keystore_bytes(&daemon.temp_dir.join("data/cortexkit/engram/keystore.json"))).unwrap();
         let bytes = |name: &str| ks[name].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u8).collect::<Vec<_>>();
         tokio::task::block_in_place(|| {
             let response = client.post_v2(account, "lifecycle", &json!({"operation":"genesis_create","account_generation":1,"quota_bytes":100_000_000,"control_head":ks["control_head"],"control_record":ks["genesis_wire"],"device":ks["device_pseudonym"]}), engram_worker_harness::V2Credential::AccountJwt).unwrap();
@@ -361,7 +361,7 @@ fn backup_wipe_then_first_publish_starts_at_rank_one_with_no_source() {
         assert_eq!(reserve["request"]["sources"], json!([]), "nothing survives the wipe to reuse from");
         let db = rusqlite::Connection::open(&store_path).unwrap();
         assert_eq!(store_value(&db, "SELECT COALESCE(MAX(next_seq),0) FROM journal_chain"), 0, "the journal restarts at seq 0, as the emptied Worker journal admits");
-        let ks: Value = serde_json::from_slice(&std::fs::read(daemon.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
+        let ks: Value = serde_json::from_slice(&crate::support::keystore_bytes(&daemon.temp_dir.join("data/cortexkit/engram/keystore.json"))).unwrap();
         let bytes = |name: &str| ks[name].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u8).collect::<Vec<_>>();
         let device: [u8; 16] = bytes("device_pseudonym").try_into().unwrap();
         tokio::task::block_in_place(|| {
@@ -437,9 +437,9 @@ fn journal_phase(store_path: &std::path::Path) -> Option<String> {
 /// Enabling backup is the human bootstrap, so this one request carries the
 /// account JWT; nothing the module does afterwards needs it.
 fn create_cloud_account(worker: &WorkerHarness, account: [u8; 16], temp_dir: &std::path::Path) {
-    let ks: Value = serde_json::from_slice(
-        &std::fs::read(temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap(),
-    )
+    let ks: Value = serde_json::from_slice(&crate::support::keystore_bytes(
+        &temp_dir.join("data/cortexkit/engram/keystore.json"),
+    ))
     .unwrap();
     tokio::task::block_in_place(|| {
         let client = worker.client_for_account(account).unwrap();
@@ -1027,13 +1027,13 @@ fn second_device_with_only_staged_captures_publishes_without_reusing_them() {
     runtime().block_on(async {
         let (_a, mut b) = two_devices(&proxy.url(), &jwt, account).await;
         let mut keystore: Value =
-            serde_json::from_slice(&std::fs::read(b.keystore_path()).unwrap()).unwrap();
+            serde_json::from_slice(&crate::support::keystore_bytes(&b.keystore_path())).unwrap();
         assert_eq!(
             keystore["cloud_account"], true,
             "a ceremony enrollment records its cloud account"
         );
         keystore.as_object_mut().unwrap().remove("cloud_account");
-        std::fs::write(b.keystore_path(), serde_json::to_vec(&keystore).unwrap()).unwrap();
+        crate::support::write_keystore(&b.keystore_path(), &serde_json::to_vec(&keystore).unwrap());
 
         let mut staged = b.backup.clone();
         staged["stageOnly"] = json!(true);
@@ -1079,7 +1079,7 @@ fn second_device_with_only_staged_captures_publishes_without_reusing_them() {
         );
         assert_eq!(cloud_generations(&worker, account), 2);
         let keystore: Value =
-            serde_json::from_slice(&std::fs::read(b.keystore_path()).unwrap()).unwrap();
+            serde_json::from_slice(&crate::support::keystore_bytes(&b.keystore_path())).unwrap();
         assert_eq!(
             keystore["cloud_account"], true,
             "the cloud's token mint marks the old keystore"

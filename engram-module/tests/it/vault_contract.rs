@@ -283,32 +283,6 @@ fn vault_keys(daemon: &TestDaemon) -> StubItem {
         .expect("the vault holds engram's keys")
 }
 
-/// The keys item's hex fields as the integer arrays a pre-vault keystore
-/// file stored them in.
-fn legacy_secret_fields(keys: &[u8]) -> serde_json::Map<String, Value> {
-    let item: Value = serde_json::from_slice(keys).unwrap();
-    let bytes = |hex: &Value| -> Value {
-        let hex = hex.as_str().unwrap();
-        json!((0..hex.len())
-            .step_by(2)
-            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
-            .collect::<Vec<u8>>())
-    };
-    let mut fields = serde_json::Map::new();
-    fields.insert("device_seed".into(), bytes(&item["device_seed"]));
-    if let Some(pending) = item.get("pending_device_seed") {
-        fields.insert("pending_device_seed".into(), bytes(pending));
-    }
-    let bmks: Vec<Value> = item["bmks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|pair| json!([pair[0], bytes(&pair[1])]))
-        .collect();
-    fields.insert("bmks".into(), json!(bmks));
-    fields
-}
-
 /// An enrolled engram's keys are in the vault as a format 1 item it reached
 /// with its own claim, never protected, and the keystore holds none. A
 /// keystore written before the keys moved migrates on the next start, ending
@@ -347,7 +321,7 @@ async fn enrolled_keys_live_in_the_vault_and_a_legacy_keystore_migrates() {
     // Put the keystore back in the shape a pre-vault build wrote, and leave
     // the vault without keys, as on the first start of the new build.
     let mut legacy = keystore_json(&daemon);
-    legacy.extend(legacy_secret_fields(&keys.value));
+    legacy.extend(stub_vault::legacy_secret_fields(&keys.value));
     std::fs::write(
         keystore_path(&daemon),
         serde_json::to_vec_pretty(&legacy).unwrap(),
