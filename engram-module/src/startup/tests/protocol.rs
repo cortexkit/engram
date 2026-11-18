@@ -129,34 +129,18 @@ fn build_stamps_map_to_attested_declined_or_absent_commit() {
     assert_eq!(absent["build_git_sha_absence_reason"], json!("no_git_dir"));
 }
 
-/// HELLO carries the nonce startup read, and the provenance names the
-/// source it came from; without a nonce the provenance says nothing
-/// about one rather than guessing.
+/// Registration-channel admission replaces the launch nonce, so HELLO must
+/// declare channel support and must not imply it read a nonce.
 #[test]
-fn hello_presents_the_startup_nonce_and_declares_its_source() {
+fn hello_declares_registration_channel_without_a_nonce() {
     let _kdf_slot = crate::test_support::kdf();
-    use subc_protocol::manifest::LaunchNonceSource;
-    let config = |launch_nonce| ModuleConfig {
+    let config = ModuleConfig {
         connection_file_path: PathBuf::from("unused"),
         module_id: DEFAULT_MODULE_ID.into(),
-        launch_nonce,
     };
-    for source in [LaunchNonceSource::Fd, LaunchNonceSource::Env] {
-        let body = hello_body(&config(Some(StartupLaunchNonce {
-            value: "nonce-from-startup".into(),
-            source: source.clone(),
-        })));
-        assert_eq!(body.launch_nonce.as_deref(), Some("nonce-from-startup"));
-        let wire = serde_json::to_value(&body.manifest).unwrap();
-        assert_eq!(
-            wire["provenance"]["launch_nonce_source"],
-            json!(source.wire_name()),
-            "{wire}"
-        );
-    }
-
-    let body = hello_body(&config(None));
+    let body = hello_body(&config);
     assert_eq!(body.launch_nonce, None);
+    assert_eq!(body.manifest.registration_channel, Some(true));
     let wire = serde_json::to_value(&body.manifest).unwrap();
     assert!(wire["provenance"].is_object(), "{wire}");
     assert!(

@@ -31,6 +31,7 @@ mod export;
 mod fleet;
 mod keystore;
 mod operator_confirm;
+mod outgoing;
 mod private_data;
 mod reply;
 mod repo_budget;
@@ -68,7 +69,6 @@ use subc_protocol::{
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter},
-    net::TcpStream,
     sync::mpsc,
 };
 
@@ -97,7 +97,7 @@ use state::*;
 pub(crate) const HELLO_CORR: u64 = 1;
 
 /// Correlation id of the `catalog.update` that declares this module ready,
-/// the only request engram itself sends on its registration connection.
+/// separate from operator confirmations and outgoing consumer claim requests.
 pub(crate) const READY_CORR: u64 = 2;
 
 pub(crate) const EGRESS_BUFFER: usize = 64;
@@ -152,6 +152,7 @@ pub(crate) async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let writer = tokio::spawn(drain_writer(write_half, rx));
 
     let loop_result = module_loop(&mut read_half, tx.clone(), &config).await;
+    outgoing::close();
     drop(tx);
     let writer_result = finish_egress(writer, shutdown_budget_remaining()).await;
     match (loop_result, writer_result) {
@@ -194,17 +195,12 @@ pub(crate) async fn finish_egress(
     }
 }
 
-async fn connect_to_subc(connection_file_path: &PathBuf) -> Result<TcpStream, ModuleError> {
+async fn connect_to_subc(
+    connection_file_path: &PathBuf,
+) -> Result<Box<dyn subc_client_rs::ModuleStream>, ModuleError> {
+    let mut stream = outgoing::adopt()?;
     let conn = connection_file::read(connection_file_path)
         .map_err(|e| ModuleError::Message(format!("reading connection file: {e}")))?;
-    let endpoint = conn
-        .endpoints
-        .first()
-        .ok_or_else(|| ModuleError::Message("connection file has no endpoints".into()))?;
-    let addr = format!("{}:{}", endpoint.host, endpoint.port);
-    let mut stream = TcpStream::connect(&addr)
-        .await
-        .map_err(|e| ModuleError::Message(format!("connect {addr}: {e}")))?;
     authenticate_client(&mut stream, &conn, std::time::Duration::from_secs(2))
         .await
         .map_err(|e| ModuleError::Message(format!("authenticate: {e}")))?;
@@ -221,6 +217,7 @@ where
 {
     send_hello(&writer, config).await?;
     let ack = expect_hello_ack(read_half).await?;
+    outgoing::install(writer.clone())?;
 
     // Open the module store from the daemon-resolved descriptor
     // (managed storage). A missing descriptor is served honestly as
@@ -407,10 +404,8 @@ where
     Ok(())
 }
 
-/// The HELLO body: the manifest, with its provenance declaring where the
-/// nonce came from (`fd` or `env`) so `ck provenance` can tell a module that
-/// reads the daemon's pipe from one still on the environment copy, and the
-/// nonce itself. With no nonce, neither is declared.
+/// The private registration channel proves the supervised spawn's identity;
+/// HELLO carries no launch nonce.
 pub(crate) fn hello_body(config: &ModuleConfig) -> ModuleHelloBody {
     let mut manifest = manifest(&config.module_id);
     // Registered but not yet routable. The daemon registers the module when it
@@ -421,19 +416,11 @@ pub(crate) fn hello_body(config: &ModuleConfig) -> ModuleHelloBody {
     // `module_timeout` when opening and migrating the store outlasted the
     // daemon's bind budget. `declare_ready` flips this once the frame loop runs.
     manifest.ready = Some(false);
-    if let (Some(provenance), Some(nonce)) =
-        (manifest.provenance.as_mut(), config.launch_nonce.as_ref())
-    {
-        provenance.launch_nonce_source = Some(nonce.source.clone());
-    }
     ModuleHelloBody {
         manifest,
         protocol_ver: PROTOCOL_VERSION,
         control_ops: Some(vec![MODULE_CONTROL_OP_HEALTH_CHECK.to_string()]),
-        launch_nonce: config
-            .launch_nonce
-            .as_ref()
-            .map(|nonce| nonce.value.clone()),
+        launch_nonce: None,
     }
 }
 
@@ -496,6 +483,9 @@ pub(crate) async fn handle_frame(
     state: &Arc<EngramState>,
 ) -> Result<bool, ModuleError> {
     if state.operator.reply(&frame) {
+        return Ok(true);
+    }
+    if outgoing::reply(&frame) {
         return Ok(true);
     }
     match frame.header.ty {
@@ -1006,6 +996,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     // consumes and self_signals remain undeclared rather than asserting an
     // authoritative empty list.
     .provenance(Some(manifest_provenance()))
+    .registration_channel(true)
     .operation_delivery(std::collections::BTreeMap::from([(
         session_door::OFFSETS_WATCH.to_string(),
         subc_protocol::manifest::OperationDelivery::WATCH,
@@ -1058,6 +1049,7 @@ pub(crate) fn build_git_sha_source<'a>(
 
 #[derive(Debug)]
 pub(crate) enum ModuleError {
+    MissingRegistrationChannel,
     Message(String),
     Json(serde_json::Error),
 }
@@ -1065,6 +1057,9 @@ pub(crate) enum ModuleError {
 impl fmt::Display for ModuleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingRegistrationChannel => f.write_str(
+                "missing subc registration channel; engram must be launched by the daemon",
+            ),
             Self::Message(m) => write!(f, "{m}"),
             Self::Json(e) => write!(f, "json: {e}"),
         }

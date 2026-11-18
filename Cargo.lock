@@ -754,6 +754,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subc-client-rs",
  "subc-daemon",
  "subc-os",
  "subc-protocol",
@@ -2323,6 +2324,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "subc-client-rs"
+version = "0.41.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd675b5335ba9bc1827aae45a23143209a74a10e7d1a0105e54e47048f3649c5"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-config",
+ "subc-control",
+ "subc-os",
+ "subc-protocol",
+ "subc-transport",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "subc-config"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2632,6 +2653,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]

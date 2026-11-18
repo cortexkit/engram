@@ -1741,17 +1741,20 @@ mod daemon_tests {
     #[ignore = "subprocess entry point, exercised by real_daemon_reserved_and_direct_routes"]
     async fn reserved_client_child() {
         let path = PathBuf::from(std::env::var("AGENT_SYNC_TEST_CONNECTION").unwrap());
-        let nonce = crate::StartupLaunchNonce::read().unwrap().unwrap();
+        let nonce = subc_os::launch_nonce::launch_nonce().unwrap().unwrap();
         let mut stream = connect(&path).await;
         let module_id =
             std::env::var("AGENT_SYNC_TEST_MODULE").unwrap_or_else(|_| "entorhinal".into());
         let mut manifest = crate::manifest(&module_id);
-        manifest.provenance.as_mut().unwrap().launch_nonce_source = Some(nonce.source.clone());
+        manifest.registration_channel = None;
+        manifest.provenance.as_mut().unwrap().launch_nonce_source = Some(
+            subc_protocol::manifest::LaunchNonceSource::from_wire_name(nonce.source().as_str()),
+        );
         let hello = ModuleHelloBody {
             manifest,
             protocol_ver: PROTOCOL_VERSION,
             control_ops: None,
-            launch_nonce: Some(nonce.value.clone()),
+            launch_nonce: Some(nonce.value().into()),
         };
         write_frame(
             &mut stream,
@@ -1772,7 +1775,7 @@ mod daemon_tests {
         let mut stream = connect(&path).await;
         let (channel, epoch) = open(
             &mut stream,
-            Some(json!({"kind":"module","module_id":module_id,"launch_nonce":nonce.value})),
+            Some(json!({"kind":"module","module_id":module_id,"launch_nonce":nonce.value()})),
         )
         .await;
         if let Ok(url) = std::env::var("AGENT_SYNC_TEST_WORKER") {
@@ -1818,7 +1821,7 @@ mod daemon_tests {
     }
     async fn run_daemon(real_worker: bool) {
         use subc_daemon::{
-            serve_listener, ControlHandler, ModuleSpec, Registry, RestartPolicy, Router,
+            serve_listeners, ControlHandler, ModuleSpec, Registry, RestartPolicy, Router,
             ServerAuth, SupervisorHandle,
         };
         let worker_fixture = if real_worker {
@@ -1879,8 +1882,8 @@ mod daemon_tests {
         let registry = Arc::new(Registry::default());
         let handle = SupervisorHandle::new();
         let control = ControlHandler::new(registry.clone()).with_supervisor(handle.clone());
-        let daemon = tokio::spawn(serve_listener(
-            listener,
+        let daemon = tokio::spawn(serve_listeners(
+            vec![listener],
             Arc::new(Router::with_control_handler(Arc::new(control))),
             ServerAuth::new(conn.key, conn.daemon_id, conn.daemon_ver),
         ));

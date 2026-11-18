@@ -1,25 +1,13 @@
-//! How `ck-engram` gets its subc launch nonce, observed on the real binary.
+//! Registration-channel admission and outgoing self claims on the real binary.
 //!
-//! The daemon hands each module it spawns a launch nonce on descriptor 3,
-//! announced by `SUBC_LAUNCH_NONCE_FD=3:<pipe inode>`. On Unix the daemon no
-//! longer sets the `SUBC_LAUNCH_NONCE` environment copy (Windows keeps it), so
-//! the module must work from the descriptor alone, and a descriptor
-//! that is not the daemon's pipe must stop the module at startup rather than
-//! send it back to the environment copy.
+//! The daemon gives a supervised module a private registration connection.
+//! Engram must use it for HELLO and minting self claims, never a launch nonce.
+//! The tests also keep legacy caller routes to distinguish that incoming
+//! compatibility from engram's own outgoing authority.
 //!
-//! The supervised tests run the module as a RESERVED module under a real
-//! `subc_daemon::Supervisor`: the daemon then admits its HELLO only when it
-//! carries the nonce this spawn was given, so registering at all proves the
-//! module presented the right value.
-//!
-//! HELLO is not the only place the nonce travels. When engram calls another
-//! module's management surface (the capture-hold bracket around a
-//! `quiesce-required` entry, and the restore-unit import) it opens the route
-//! with `consumer_identity = {module_id, launch_nonce}`, and the daemon
-//! attests the route as engram's reserved identity only when that nonce
-//! matches the spawn's. The owner-route tests below drive that call from a
-//! real `backup.run` to a stub owner module and check the attestation the
-//! owner received.
+//! Outgoing calls use a self claim minted on that registration connection.
+//! The owner-route tests drive real `backup.run` calls to stub providers and
+//! check that the daemon attests both the reserved identity and `claim: own`.
 
 use crate::support;
 
@@ -31,12 +19,16 @@ use std::{
 
 use serde_json::{json, Value};
 use subc_daemon::{ModuleSpec, ModuleState, RestartPolicy, SupervisedModule, SupervisorHandle};
-use subc_os::launch_nonce::{LaunchNonceHandoff, LAUNCH_NONCE_ENV, LAUNCH_NONCE_FD_ENV};
+use subc_os::{
+    launch_nonce::{LAUNCH_NONCE_ENV, LAUNCH_NONCE_FD_ENV},
+    registration_channel::{self, DAEMON_PID_ENV, REGISTRATION_FD_ENV},
+};
 use subc_protocol::{
     manifest::{
-        Concurrency, IdentityScope, LaunchNonceSource, ManagementOperation,
+        CapabilityDeclarations, Concurrency, IdentityScope, LaunchNonceSource, ManagementOperation,
         ManagementOperationKind, ModuleManifest, ProviderRole,
     },
+    peer::{CallerAttestation, CallerClaim, RouteBindPeer, CALLER_ATTESTATION_CAPABILITY},
     session::{HealthStatus, ModuleControlRequest, ModuleControlResponse},
     BindIdentity, ErrorBody, Flags, Frame, FrameType, ModuleHelloBody, Principal, Priority,
     RouteTarget, PROTOCOL_VERSION,
@@ -83,28 +75,6 @@ fn spawn_supervised(
     }
     args.push(engram());
     spawn_supervised_program(daemon, handle, "/usr/bin/env", args)
-}
-
-/// The daemon no longer sets `SUBC_LAUNCH_NONCE` on Unix, so this spawn
-/// builds the environment copy itself: a shell reads the nonce the daemon
-/// wrote to descriptor 3 (the pipe holds exactly the nonce, no newline),
-/// closes the descriptor, drops the descriptor variable and execs the
-/// module with the nonce in `SUBC_LAUNCH_NONCE`, passing on the arguments
-/// the supervisor appends (`--subc <connection file>`). The module then has
-/// only the environment copy, carrying this spawn's real nonce.
-fn spawn_supervised_with_only_the_env_copy(
-    daemon: &TestDaemon,
-    handle: &SupervisorHandle,
-) -> SupervisedModule {
-    let script = format!(
-        "n=$(cat <&3) && exec 3<&- && {LAUNCH_NONCE_ENV}=\"$n\" exec /usr/bin/env -u {LAUNCH_NONCE_FD_ENV} \"$0\" \"$@\""
-    );
-    spawn_supervised_program(
-        daemon,
-        handle,
-        "/bin/sh",
-        vec!["-c".to_string(), script, engram()],
-    )
 }
 
 fn spawn_supervised_program(
@@ -158,55 +128,10 @@ fn registered_nonce_source(daemon: &TestDaemon) -> Option<LaunchNonceSource> {
     .unwrap()
 }
 
-/// With the environment copy removed, the module still registers as a
-/// reserved module, so the nonce it presented came from the descriptor, and
-/// its provenance says so.
+/// Removing both legacy nonce variables does not affect registration through
+/// the private channel, and provenance must not claim a nonce was read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reserved_module_registers_with_only_the_descriptor() {
-    if crate::support::run_as_ckdev_test() {
-        return;
-    }
-    let _kdf_slot = crate::support::kdf();
-    warm_the_binary().await;
-    let handle = SupervisorHandle::new();
-    let daemon = start_daemon_with_supervisor(handle.clone()).await;
-    let module = spawn_supervised(&daemon, &handle, &[LAUNCH_NONCE_ENV]);
-
-    wait_for_registration(&daemon.registry, MODULE_ID, REGISTRATION_WAIT).await;
-    assert_eq!(
-        registered_nonce_source(&daemon),
-        Some(LaunchNonceSource::Fd)
-    );
-    module.stop().await.expect("stop the module");
-}
-
-/// The provenance reports the source actually used: given only the
-/// environment copy the module reads it and declares `env`. This keeps the
-/// `fd` assertion above from passing on a constant.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn without_the_descriptor_the_module_uses_the_environment_copy_and_says_so() {
-    if crate::support::run_as_ckdev_test() {
-        return;
-    }
-    let _kdf_slot = crate::support::kdf();
-    warm_the_binary().await;
-    let handle = SupervisorHandle::new();
-    let daemon = start_daemon_with_supervisor(handle.clone()).await;
-    let module = spawn_supervised_with_only_the_env_copy(&daemon, &handle);
-
-    wait_for_registration(&daemon.registry, MODULE_ID, REGISTRATION_WAIT).await;
-    assert_eq!(
-        registered_nonce_source(&daemon),
-        Some(LaunchNonceSource::Env)
-    );
-    module.stop().await.expect("stop the module");
-}
-
-/// With neither copy the daemon refuses the reserved HELLO, so registering
-/// in the tests above is evidence of a matching nonce, not a gate that lets
-/// everything through.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reserved_module_without_any_nonce_is_refused() {
+async fn a_reserved_module_registers_without_any_launch_nonce() {
     if crate::support::run_as_ckdev_test() {
         return;
     }
@@ -215,6 +140,34 @@ async fn a_reserved_module_without_any_nonce_is_refused() {
     let handle = SupervisorHandle::new();
     let daemon = start_daemon_with_supervisor(handle.clone()).await;
     let module = spawn_supervised(&daemon, &handle, &[LAUNCH_NONCE_ENV, LAUNCH_NONCE_FD_ENV]);
+
+    wait_for_registration(&daemon.registry, MODULE_ID, REGISTRATION_WAIT).await;
+    assert_eq!(
+        daemon
+            .registry
+            .get_module(MODULE_ID)
+            .unwrap()
+            .unwrap()
+            .manifest
+            .registration_channel,
+        Some(true)
+    );
+    assert_eq!(registered_nonce_source(&daemon), None);
+    module.stop().await.expect("stop the module");
+}
+
+/// Even with the supervisor's valid nonce still available, a missing private
+/// registration channel is a startup error rather than a legacy fallback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reserved_module_without_registration_channel_is_refused() {
+    if crate::support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf_slot = crate::support::kdf();
+    warm_the_binary().await;
+    let handle = SupervisorHandle::new();
+    let daemon = start_daemon_with_supervisor(handle.clone()).await;
+    let module = spawn_supervised(&daemon, &handle, &[REGISTRATION_FD_ENV]);
 
     let deadline = Instant::now() + REGISTRATION_WAIT;
     loop {
@@ -230,66 +183,52 @@ async fn a_reserved_module_without_any_nonce_is_refused() {
     }
     assert!(
         daemon.registry.get_module(MODULE_ID).unwrap().is_none(),
-        "a reserved HELLO without a nonce must not register"
+        "a missing registration channel must not fall back to a nonce"
     );
     let stderr = format!("{:?}", module.stderr_tail(None, None));
     assert!(
-        stderr.contains("reserved"),
-        "the module should report the daemon's reserved-module refusal: {stderr}"
+        stderr.contains("MissingRegistrationChannel"),
+        "the module should report the missing registration channel: {stderr}"
     );
 }
 
-/// A descriptor variable naming a different pipe than the one at descriptor
-/// 3 stops the module at startup with the reason. This daemon has no
-/// supervisor, so it checks no nonce and would admit any HELLO, and a valid
-/// environment copy is set: a module that fell back to that copy would
-/// register. The test checks that it exits instead.
+/// A mismatched registration descriptor is refused even when a launch nonce
+/// is available. It must not open a replacement TCP registration connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_descriptor_naming_the_wrong_pipe_is_a_startup_error() {
+async fn a_registration_descriptor_with_the_wrong_inode_is_a_startup_error() {
     if crate::support::run_as_ckdev_test() {
         return;
     }
-    let _kdf_slot = crate::support::kdf();
     warm_the_binary().await;
     let daemon = start_daemon().await;
-    let handoff = LaunchNonceHandoff::new("nonce-on-the-pipe").expect("make the nonce pipe");
-    let (fd, inode) = handoff
-        .fd_env_value()
-        .split_once(':')
-        .map(|(fd, inode)| (fd.to_string(), inode.parse::<u64>().unwrap()))
-        .unwrap();
-    let wrong = format!("{fd}:{}", inode.wrapping_add(1));
-
+    let (_parent, child, value) = registration_channel::registration_socketpair().unwrap();
+    let (fd, inode) = value.split_once(':').unwrap();
+    let wrong = format!("{fd}:{}", inode.parse::<u64>().unwrap().wrapping_add(1));
     let mut command = Command::new(engram());
     command
         .arg("--subc")
         .arg(&daemon.connection_file_path)
         .env("SUBC_MODULE_ID", MODULE_ID)
-        .env("XDG_CONFIG_HOME", daemon.temp_dir.join("config"))
-        .env(LAUNCH_NONCE_FD_ENV, &wrong)
+        .env(DAEMON_PID_ENV, std::process::id().to_string())
+        .env(REGISTRATION_FD_ENV, wrong)
         .env(LAUNCH_NONCE_ENV, "nonce-in-the-environment")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    handoff.install_last(command.as_std_mut());
+    let mut slots = registration_channel::ChildDescriptorSlots::default();
+    slots.channel(child).unwrap();
+    slots.install(command.as_std_mut());
     let output = tokio::time::timeout(REGISTRATION_WAIT, command.output())
         .await
         .expect("ck-engram should exit at startup")
         .expect("run ck-engram");
-
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "must fail at startup: {stderr}");
     assert!(
-        !output.status.success(),
-        "ck-engram must fail at startup: {stderr}"
+        stderr.contains("MissingRegistrationChannel"),
+        "must name the registration channel: {stderr}"
     );
-    assert!(
-        stderr.contains(LAUNCH_NONCE_FD_ENV) && stderr.contains(&format!("inode {inode}")),
-        "the startup error must name the mismatched pipe: {stderr}"
-    );
-    assert!(
-        daemon.registry.get_module(MODULE_ID).unwrap().is_none(),
-        "a refused descriptor must not fall back to the environment copy and register"
-    );
+    assert!(daemon.registry.get_module(MODULE_ID).unwrap().is_none());
 }
 
 /// The module id of the stub owner. A catalog entry declared under this id
@@ -307,6 +246,7 @@ struct OwnerCall {
     method: String,
     params: Value,
     principal: Option<Principal>,
+    caller: Option<CallerAttestation>,
 }
 
 /// A module registered with the daemon over the real wire (not supervised,
@@ -341,6 +281,11 @@ fn stub_manifest_for(module_id: &str, methods: &[&str]) -> ModuleManifest {
     };
     ModuleManifest::builder(module_id, "0.0.0")
         .protocol_ver(PROTOCOL_VERSION)
+        .capabilities(Some(CapabilityDeclarations {
+            provides: vec![CALLER_ATTESTATION_CAPABILITY.into()],
+            requires: Vec::new(),
+            must_never_reach: Vec::new(),
+        }))
         .provides(vec![ProviderRole::ManagementSurface {
             concurrency: Concurrency::ModuleManaged,
             operations: methods.iter().map(|name| operation(name)).collect(),
@@ -411,6 +356,7 @@ async fn serve_stub_owner(
     // The principal of each bound route, by the module-side channel the
     // daemon assigned it; requests on that route arrive on that channel.
     let mut principals = std::collections::HashMap::<u16, Option<Principal>>::new();
+    let mut callers = std::collections::HashMap::<u16, Option<CallerAttestation>>::new();
     while let Ok(Some(frame)) = read_frame(&mut stream).await {
         let response = match frame.header.ty {
             FrameType::Ping if frame.header.channel == 0 => Frame::build_with_version(
@@ -431,6 +377,8 @@ async fn serve_stub_owner(
                         ..
                     } => {
                         principals.insert(route_channel, principal);
+                        let peer: RouteBindPeer = serde_json::from_slice(&frame.body).unwrap();
+                        callers.insert(route_channel, peer.caller);
                         reply(&frame, 0, 0, &ModuleControlResponse::RouteBindAck {})
                     }
                     ModuleControlRequest::HealthCheck {} => reply(
@@ -460,6 +408,7 @@ async fn serve_stub_owner(
                     method,
                     params,
                     principal: principals.get(&frame.header.channel).cloned().flatten(),
+                    caller: callers.get(&frame.header.channel).cloned().flatten(),
                 });
                 // The route's epoch must echo on the reply, or the daemon
                 // drops it as belonging to a stale binding of the channel.
@@ -479,8 +428,8 @@ async fn serve_stub_owner(
     }
 }
 
-/// Open a management route to the stub owner from the test itself, the way
-/// `call_owner_method` does, with or without a `consumer_identity`.
+/// Open a legacy management route to the stub owner from the test itself,
+/// with or without a `consumer_identity`.
 async fn open_owner_route(
     daemon: &TestDaemon,
     corr: u64,
@@ -560,15 +509,10 @@ fn write_quiesce_required_catalog(daemon: &TestDaemon) -> (std::path::PathBuf, s
     (descriptor_path, source_root)
 }
 
-/// With `SUBC_LAUNCH_NONCE` removed, so the nonce reaches engram only on the
-/// descriptor, engram's owner call still carries its reserved identity: a capture of a `quiesce-required` entry reaches the stub owner
-/// as `capture_hold` then `capture_release`, and the daemon attested both
-/// routes as the reserved module `engram`. The daemon mints that attestation
-/// only when the route's `consumer_identity` nonce matches the one it
-/// recorded for this spawn, so it proves engram presented the descriptor's
-/// nonce on the owner route as well as on HELLO.
+/// Without either nonce variable, a capture requested after registration
+/// reaches the owner with engram's self-claim attestation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_owner_call_is_attested_as_engram_with_only_the_descriptor() {
+async fn an_owner_call_is_attested_as_engram_with_a_self_claim() {
     if crate::support::run_as_ckdev_test() {
         return;
     }
@@ -578,12 +522,9 @@ async fn an_owner_call_is_attested_as_engram_with_only_the_descriptor() {
     let daemon = start_daemon_with_storage_and_supervisor(handle.clone()).await;
     let owner = start_stub_owner(&daemon).await;
     wait_for_registration(&daemon.registry, OWNER_ID, REGISTRATION_WAIT).await;
-    let module = spawn_supervised(&daemon, &handle, &[LAUNCH_NONCE_ENV]);
+    let module = spawn_supervised(&daemon, &handle, &[LAUNCH_NONCE_ENV, LAUNCH_NONCE_FD_ENV]);
     wait_for_registration(&daemon.registry, MODULE_ID, REGISTRATION_WAIT).await;
-    assert_eq!(
-        registered_nonce_source(&daemon),
-        Some(LaunchNonceSource::Fd)
-    );
+    assert_eq!(registered_nonce_source(&daemon), None);
 
     let (mut consumer, route) = enrolled_engram_route(&daemon).await;
     let (descriptor_path, source_root) = write_quiesce_required_catalog(&daemon);
@@ -614,6 +555,12 @@ async fn an_owner_call_is_attested_as_engram_with_only_the_descriptor() {
         module_id: MODULE_ID.to_string(),
     });
     for call in &calls {
+        assert_eq!(
+            call.caller.as_ref().map(|caller| &caller.claim),
+            Some(&CallerClaim::Own),
+            "{} must use a self-claim connection: {call:?}",
+            call.method
+        );
         assert_eq!(
             call.principal, engram,
             "the daemon must attest {} as the reserved module engram",
@@ -656,14 +603,10 @@ async fn an_owner_call_is_attested_as_engram_with_only_the_descriptor() {
     module.stop().await.expect("stop the module");
 }
 
-/// The same setup with neither nonce copy never gets as far as an owner
-/// call: the daemon refuses engram's reserved HELLO, so engram exits without
-/// registering, no consumer can reach its `backup.run`, and the stub owner
-/// sees nothing. It fails at registration rather than at the owner route
-/// because the nonce is the same credential for both, and HELLO is the first
-/// place the daemon checks it.
+/// Without the private registration channel engram refuses startup despite a
+/// valid nonce, so no backup can reach the owner through a fallback identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn without_any_nonce_engram_never_reaches_the_owner() {
+async fn without_registration_channel_engram_never_reaches_the_owner() {
     if crate::support::run_as_ckdev_test() {
         return;
     }
@@ -673,7 +616,7 @@ async fn without_any_nonce_engram_never_reaches_the_owner() {
     let daemon = start_daemon_with_storage_and_supervisor(handle.clone()).await;
     let owner = start_stub_owner(&daemon).await;
     wait_for_registration(&daemon.registry, OWNER_ID, REGISTRATION_WAIT).await;
-    let module = spawn_supervised(&daemon, &handle, &[LAUNCH_NONCE_ENV, LAUNCH_NONCE_FD_ENV]);
+    let module = spawn_supervised(&daemon, &handle, &[REGISTRATION_FD_ENV]);
 
     let deadline = Instant::now() + REGISTRATION_WAIT;
     loop {
@@ -689,20 +632,20 @@ async fn without_any_nonce_engram_never_reaches_the_owner() {
     }
     assert!(
         daemon.registry.get_module(MODULE_ID).unwrap().is_none(),
-        "a reserved HELLO without a nonce must not register"
+        "a missing registration channel must not fall back to a nonce"
     );
     let stderr = format!("{:?}", module.stderr_tail(None, None));
     assert!(
-        stderr.contains("reserved"),
-        "the module should report the daemon's reserved-module refusal: {stderr}"
+        stderr.contains("MissingRegistrationChannel"),
+        "the module should report the missing registration channel: {stderr}"
     );
     assert!(owner.calls().is_empty(), "{:?}", owner.calls());
 }
 
 /// Engram learns which repos to back up by calling the Entorhinal module's
-/// `enumerate` over the daemon's management routing, like any module-to-module
-/// call. The daemon stamps the caller's identity (`reserved:engram`) from the
-/// launch nonce, so Entorhinal sees a verified module, not a claimed name.
+/// `enumerate` over the daemon's management routing on a self-claim connection.
+/// Each backup runs after the registration frame loop starts and must fetch
+/// fresh roots with `claim: own`, not a legacy identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repo_enumeration_is_fresh_and_attested_as_reserved_engram() {
     if crate::support::run_as_ckdev_test() {
@@ -741,7 +684,7 @@ async fn repo_enumeration_is_fresh_and_attested_as_reserved_engram() {
     )
     .await;
     wait_for_registration(&daemon.registry, "entorhinal", REGISTRATION_WAIT).await;
-    let module = spawn_supervised(&daemon, &handle, &[LAUNCH_NONCE_ENV]);
+    let module = spawn_supervised(&daemon, &handle, &[LAUNCH_NONCE_ENV, LAUNCH_NONCE_FD_ENV]);
     wait_for_registration(&daemon.registry, MODULE_ID, REGISTRATION_WAIT).await;
     let (mut consumer, route) = enrolled_engram_route(&daemon).await;
     let (descriptor, source) = write_quiesce_required_catalog(&daemon);
@@ -774,6 +717,11 @@ async fn repo_enumeration_is_fresh_and_attested_as_reserved_engram() {
         "each capture must enumerate current repo roots"
     );
     for call in calls {
+        assert_eq!(
+            call.caller.as_ref().map(|caller| &caller.claim),
+            Some(&CallerClaim::Own),
+            "repo enumeration must use a self-claim connection: {call:?}"
+        );
         assert_eq!(call.method, "enumerate");
         assert_eq!(
             call.params,

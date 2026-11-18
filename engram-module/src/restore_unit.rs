@@ -19,9 +19,7 @@ use engram_core::{
 };
 use engram_store::{EngramStore, RestoreUnitRow};
 use serde_json::{json, Value};
-use subc_protocol::{BindIdentity, ErrorBody, Flags, Frame, FrameType, Priority, RouteTarget};
-use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
-use tokio::net::TcpStream;
+use subc_protocol::{BindIdentity, ErrorBody, RouteTarget};
 
 use crate::config::{EngramConfig, RestoreParticipant};
 
@@ -467,36 +465,6 @@ fn refusal_for_error(module: &str, body: &ErrorBody) -> Option<OwnerReply> {
     }
 }
 
-async fn read_terminal(stream: &mut TcpStream, corr: u64) -> Result<Frame, OwnerWireError> {
-    loop {
-        let frame = read_frame(stream)
-            .await
-            .map_err(|error| OwnerWireError::Transport(error.to_string()))?
-            .ok_or_else(|| OwnerWireError::Transport("owner connection closed".into()))?;
-        if frame.header.ty == FrameType::Ping {
-            let pong = Frame::build_with_version(
-                frame.header.ver,
-                FrameType::Pong,
-                frame.header.flags,
-                frame.header.channel,
-                frame.header.epoch,
-                frame.header.corr,
-                Vec::new(),
-            )
-            .map_err(|error| OwnerWireError::Transport(error.to_string()))?;
-            write_frame(stream, &pong)
-                .await
-                .map_err(|error| OwnerWireError::Transport(error.to_string()))?;
-            continue;
-        }
-        if frame.header.corr == corr
-            && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
-        {
-            return Ok(frame);
-        }
-    }
-}
-
 /// Opens its own connection per call, and must keep doing so.
 ///
 /// A socket killed without FIN/RST — host sleep/wake is the common cause —
@@ -505,8 +473,7 @@ async fn read_terminal(stream: &mut TcpStream, corr: u64) -> Result<Frame, Owner
 /// dead socket silently swallow every later owner call. Connect-use-drop makes
 /// that unrepresentable rather than merely unlikely: the cloud legs get the
 /// same property from reqwest's pool, which discards a connection on timeout
-/// instead of returning it, and this is the one outbound path engram frames by
-/// hand.
+/// instead of returning it.
 async fn call_owner_wire(
     connection_file_path: &Path,
     module: &str,
@@ -538,11 +505,10 @@ async fn call_owner_wire(
     }
 }
 
-/// One management-surface call to an owner module over a fresh connection:
-/// `Ok(Ok(body))` is the owner's response, `Ok(Err(error))` the owner's own
-/// typed error frame, `Err` a transport or routing failure. Shared by the
-/// restore-unit import and the capture-hold bracket, which differ only in
-/// method, params and what they make of the reply.
+/// One management-surface call over a fresh self-claim connection. Routing
+/// failures remain transport errors; only the owner's typed error is returned
+/// as `Ok(Err(error))`. Imports, capture holds and repo enumeration share this
+/// path without changing their response envelopes.
 pub(crate) async fn call_owner_method(
     connection_file_path: &Path,
     module: &str,
@@ -550,123 +516,47 @@ pub(crate) async fn call_owner_method(
     method: &str,
     params: Value,
 ) -> Result<Result<Value, ErrorBody>, OwnerWireError> {
-    let connection = connection_file::read(connection_file_path)
-        .map_err(|error| OwnerWireError::Transport(format!("read connection file: {error}")))?;
-    let endpoint = connection
-        .endpoints
-        .first()
-        .ok_or_else(|| OwnerWireError::Transport("connection file has no endpoints".into()))?;
-    let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
-        .await
-        .map_err(|error| OwnerWireError::Transport(format!("connect to subc: {error}")))?;
-    authenticate_client(&mut stream, &connection, std::time::Duration::from_secs(2))
-        .await
-        .map_err(|error| OwnerWireError::Transport(format!("authenticate to subc: {error}")))?;
-    // The same process-wide accessor startup read the HELLO nonce through: it
-    // caches its one read of the daemon's descriptor, so this is the value
-    // HELLO presented. Reading the descriptor or the environment here
-    // directly would find the pipe already consumed and closed.
-    let launch_nonce = subc_os::launch_nonce::launch_nonce()
-        .map_err(|error| {
-            OwnerWireError::Transport(format!("reading the subc launch nonce: {error}"))
-        })?
-        .map(|nonce| nonce.value().to_string());
-    let consumer_identity = match (
-        std::env::var(subc_protocol::SUBC_MODULE_ID_ENV).ok(),
-        launch_nonce,
-    ) {
-        (Some(module_id), Some(launch_nonce))
-            if !module_id.is_empty() && !launch_nonce.is_empty() =>
-        {
-            Some(json!({"module_id": module_id, "launch_nonce": launch_nonce}))
-        }
-        _ => None,
-    };
-    let route_corr = 1u64;
-    let mut route_open = json!({
-        "op": "route.open",
-        "target": RouteTarget::ManagementSurface { module_id: module.into() },
-        "identity": identity,
-    });
-    if let Some(consumer_identity) = consumer_identity {
-        route_open["consumer_identity"] = consumer_identity;
-    }
-    let frame = Frame::build(
-        FrameType::Request,
-        Flags::new(false, Priority::Passive, false),
-        0,
-        0,
-        route_corr,
-        serde_json::to_vec(&route_open)
-            .map_err(|error| OwnerWireError::Transport(error.to_string()))?,
-    )
-    .map_err(|error| OwnerWireError::Transport(error.to_string()))?;
-    write_frame(&mut stream, &frame)
-        .await
-        .map_err(|error| OwnerWireError::Transport(error.to_string()))?;
-    let route_response = read_terminal(&mut stream, route_corr).await?;
-    if route_response.header.ty == FrameType::Error {
-        let error: ErrorBody = serde_json::from_slice(&route_response.body).map_err(|parse| {
-            OwnerWireError::Transport(format!("route.open error is malformed: {parse}"))
-        })?;
-        return Err(OwnerWireError::Transport(format!(
-            "{}: {}",
-            error.code, error.message
-        )));
-    }
-    let route: Value = serde_json::from_slice(&route_response.body).map_err(|error| {
-        OwnerWireError::Transport(format!("route.open response is malformed: {error}"))
-    })?;
-    // Out-of-range values are refused rather than truncated: a wrapped channel
-    // or epoch would address the request to a route this call never opened.
-    let channel = route
-        .get("route_channel")
-        .and_then(Value::as_u64)
-        .and_then(|channel| u16::try_from(channel).ok())
-        .ok_or_else(|| {
-            OwnerWireError::Transport("route.open response has no valid route_channel".into())
-        })?;
-    let epoch = route
-        .get("route_epoch")
-        .and_then(Value::as_u64)
-        .and_then(|epoch| u32::try_from(epoch).ok())
-        .ok_or_else(|| {
-            OwnerWireError::Transport("route.open response has no valid route_epoch".into())
-        })?;
+    use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
 
-    let request_corr = 2u64;
-    let request = json!({"method": method, "params": params});
-    let frame = Frame::build(
-        FrameType::Request,
-        Flags::new(false, Priority::Interactive, false),
-        channel,
-        epoch,
-        request_corr,
-        serde_json::to_vec(&request)
-            .map_err(|error| OwnerWireError::Transport(error.to_string()))?,
-    )
-    .map_err(|error| OwnerWireError::Transport(error.to_string()))?;
-    write_frame(&mut stream, &frame)
+    let transport = |error: &dyn std::fmt::Display| OwnerWireError::Transport(error.to_string());
+    let consumer = SubcConsumer::connect(connection_file_path, ConsumerOptions::default())
         .await
-        .map_err(|error| OwnerWireError::Transport(error.to_string()))?;
-    let response = read_terminal(&mut stream, request_corr).await?;
-    if response.header.ty == FrameType::Error {
-        let error: ErrorBody = serde_json::from_slice(&response.body).map_err(|parse| {
-            OwnerWireError::Transport(format!("owner error is malformed: {parse}"))
+        .map_err(|error| transport(&error))?;
+    let result = async {
+        let options = CallOptions {
+            timeout: OWNER_IMPORT_DEADLINE,
+            ..CallOptions::default()
+        };
+        let route = consumer
+            .open_route(
+                RouteTarget::ManagementSurface {
+                    module_id: module.into(),
+                },
+                identity,
+                options.clone(),
+            )
+            .await
+            .map_err(|error| transport(&error))?;
+        let request = serde_json::to_vec(&json!({"method": method, "params": params}))
+            .map_err(|error| transport(&error))?;
+        let response = match consumer.request(&route, request, options).await {
+            Ok(body) => body,
+            Err(CallError::Module(error)) => return Ok(Err(error)),
+            Err(error) => return Err(transport(&error)),
+        };
+        let mut body: Value = serde_json::from_slice(&response).map_err(|error| {
+            OwnerWireError::Transport(format!("owner response is malformed: {error}"))
         })?;
-        return Ok(Err(error));
+        // Management replies carry a result envelope; accepting a bare body
+        // would conceal a provider contract mismatch.
+        let result = body.get_mut("result").map(Value::take).ok_or_else(|| {
+            OwnerWireError::Transport("owner response has no result envelope".into())
+        })?;
+        Ok(Ok(result))
     }
-    let mut body: Value = serde_json::from_slice(&response.body).map_err(|error| {
-        OwnerWireError::Transport(format!("owner response is malformed: {error}"))
-    })?;
-    // Modules answer a management request with `{"result": <value>}`, the same
-    // envelope engram's own management replies use. Callers want the value, and
-    // a body without the envelope is refused rather than read as the value.
-    let result = body
-        .get_mut("result")
-        .map(Value::take)
-        .ok_or_else(|| OwnerWireError::Transport("owner response has no result envelope".into()))?;
-    Ok(Ok(result))
+    .await;
+    consumer.close().await;
+    result
 }
 
 /// Paths, origin report, and warnings to include in a unit-restore reply.
@@ -1100,6 +990,8 @@ mod tests {
         collections::{BTreeMap, HashMap, VecDeque},
         panic::{catch_unwind, AssertUnwindSafe},
     };
+    use subc_protocol::{Flags, Frame, FrameType, Priority};
+    use subc_transport::{read_frame, write_frame};
 
     use crate::config::RestoreParticipant;
     use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
@@ -2236,8 +2128,11 @@ mod tests {
     /// A stand-in subc daemon for the owner wire: it completes the real
     /// connection handshake, then answers `route.open` with `route_open` (or
     /// not at all) and never answers the owner request, like an owner that
-    /// took the call and went quiet. Returns the connection file to dial.
-    fn silent_owner_daemon(route_open: Option<Value>) -> PathBuf {
+    /// took the call and went quiet. Also counts owner requests so a route-open
+    /// timeout cannot masquerade as a silent owner's timeout.
+    fn silent_owner_daemon(
+        route_open: Option<Value>,
+    ) -> (PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use subc_transport::{authenticate_server, ConnectionInfo, Endpoint, SCHEMA_VERSION};
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -2261,7 +2156,7 @@ mod tests {
             key: key.clone(),
             daemon_id,
             pid: std::process::id(),
-            daemon_ver: "silent-owner".into(),
+            daemon_ver: "0.50.3".into(),
         };
         let path = dir.join("connection.json");
         let mut options = fs::OpenOptions::new();
@@ -2277,6 +2172,8 @@ mod tests {
             .unwrap()
             .write_all(&serde_json::to_vec(&info).unwrap())
             .unwrap();
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = requests.clone();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2289,28 +2186,45 @@ mod tests {
                     &mut stream,
                     &key,
                     &daemon_id,
-                    "silent-owner",
+                    "0.50.3",
                     std::time::Duration::from_secs(5),
                 )
                 .await
                 .unwrap();
                 while let Ok(Some(frame)) = read_frame(&mut stream).await {
-                    if let (1, Some(reply)) = (frame.header.corr, route_open.as_ref()) {
-                        let response = Frame::build(
-                            FrameType::Response,
-                            Flags::new(false, Priority::Passive, false),
-                            0,
-                            0,
-                            1,
-                            serde_json::to_vec(reply).unwrap(),
-                        )
-                        .unwrap();
-                        write_frame(&mut stream, &response).await.unwrap();
+                    if frame.header.channel != 0 {
+                        observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        continue;
                     }
+                    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+                    let reply = match body["op"].as_str() {
+                        Some("server.describe") => {
+                            json!({"op":"server.describe", "capabilities":[]})
+                        }
+                        Some("route.open") => {
+                            let Some(reply) = route_open.as_ref() else {
+                                continue;
+                            };
+                            let mut reply = reply.clone();
+                            reply["op"] = json!("route.open");
+                            reply
+                        }
+                        _ => continue,
+                    };
+                    let response = Frame::build(
+                        FrameType::Response,
+                        Flags::new(false, Priority::Passive, false),
+                        0,
+                        0,
+                        frame.header.corr,
+                        serde_json::to_vec(&reply).unwrap(),
+                    )
+                    .unwrap();
+                    write_frame(&mut stream, &response).await.unwrap();
                 }
             });
         });
-        path
+        (path, requests)
     }
 
     /// Run one wire owner call on its own thread and return what it answered,
@@ -2340,24 +2254,34 @@ mod tests {
     /// from a thread with no Tokio runtime, which must not panic.
     #[test]
     fn a_silent_owner_is_cut_off_at_the_call_deadline() {
-        let connection = silent_owner_daemon(Some(json!({"route_channel": 3, "route_epoch": 1})));
+        let (connection, requests) =
+            silent_owner_daemon(Some(json!({"route_channel": 3, "route_epoch": 1})));
         let error = wire_call_within(connection, Duration::from_millis(300)).unwrap_err();
         assert!(error.contains("did not answer"), "{error}");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// A route channel or epoch outside its wire width is refused, not
     /// truncated into some other route's address.
     #[test]
     fn an_out_of_range_route_channel_is_refused_not_truncated() {
-        let connection =
+        let (connection, requests) =
             silent_owner_daemon(Some(json!({"route_channel": 65_536 + 3, "route_epoch": 1})));
         let error = wire_call_within(connection, Duration::from_secs(5)).unwrap_err();
-        assert!(error.contains("route_channel"), "{error}");
-        let connection = silent_owner_daemon(Some(
+        assert!(
+            error.contains("failed to decode route.open response") && error.contains("u16"),
+            "{error}"
+        );
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let (connection, requests) = silent_owner_daemon(Some(
             json!({"route_channel": 3, "route_epoch": u64::from(u32::MAX) + 1}),
         ));
         let error = wire_call_within(connection, Duration::from_secs(5)).unwrap_err();
-        assert!(error.contains("route_epoch"), "{error}");
+        assert!(
+            error.contains("failed to decode route.open response") && error.contains("u32"),
+            "{error}"
+        );
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// A hexadecimal runId of the wrong length is a mangled run id, and is

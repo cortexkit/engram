@@ -43,9 +43,9 @@ getrandom = { version = "0.2", features = ["js"] }
 # them.
 subc-protocol = "0.37.3"
 subc-transport = "0.18.0"
+subc-client-rs = "~0.41.4"
 subc-daemon = "=0.50.3"
-# The module reads its launch nonce through this crate's accessor, which
-# takes the descriptor the daemon hands over and caches it for the process.
+# The SDK adopts the daemon's private registration descriptor through subc-os.
 subc-os = "0.1.42"
 
 # Module storage from crates.io (fleet pattern: the module owns its schema,

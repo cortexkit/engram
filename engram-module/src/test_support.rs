@@ -1110,7 +1110,6 @@ pub(crate) async fn production_startup_result(
     let config = ModuleConfig {
         connection_file_path: std::path::PathBuf::from("unused-in-startup-test"),
         module_id: DEFAULT_MODULE_ID.into(),
-        launch_nonce: None,
     };
 
     module_loop(&mut module_side, writer, &config).await

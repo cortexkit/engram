@@ -7,44 +7,10 @@ use crate::*;
 pub(crate) struct ModuleConfig {
     pub(crate) connection_file_path: PathBuf,
     pub(crate) module_id: String,
-    pub(crate) launch_nonce: Option<StartupLaunchNonce>,
-}
-
-/// The launch nonce this process presents in its HELLO, and where it was read
-/// from, so the manifest can declare the source.
-#[derive(Clone)]
-pub(crate) struct StartupLaunchNonce {
-    pub(crate) value: String,
-    pub(crate) source: subc_protocol::manifest::LaunchNonceSource,
-}
-
-impl StartupLaunchNonce {
-    /// Read the nonce through the process-wide `subc_os` accessor. It reads
-    /// the descriptor named by `SUBC_LAUNCH_NONCE_FD` once and caches the
-    /// answer, so every later caller (the owner calls in `restore_unit`)
-    /// gets this same value. It falls back to the `SUBC_LAUNCH_NONCE`
-    /// environment copy only when no descriptor is named; a named descriptor
-    /// that is not the daemon's pipe is refused here, and startup fails with
-    /// the accessor's reason rather than quietly using the environment copy.
-    ///
-    /// This must run before the process spawns anything: until the first
-    /// read the descriptor is inheritable, and a child would get the pipe.
-    pub(crate) fn read() -> Result<Option<Self>, ModuleError> {
-        let nonce = subc_os::launch_nonce::launch_nonce().map_err(|error| {
-            ModuleError::Message(format!("reading the subc launch nonce: {error}"))
-        })?;
-        Ok(nonce.map(|nonce| Self {
-            value: nonce.value().to_string(),
-            source: subc_protocol::manifest::LaunchNonceSource::from_wire_name(
-                nonce.source().as_str(),
-            ),
-        }))
-    }
 }
 
 impl ModuleConfig {
     pub(crate) fn from_env() -> Result<Self, ModuleError> {
-        let launch_nonce = StartupLaunchNonce::read()?;
         let connection_file_path = parse_subc_arg(std::env::args_os().skip(1))?;
         let module_id = std::env::var(SUBC_MODULE_ID_ENV)
             .ok()
@@ -53,7 +19,6 @@ impl ModuleConfig {
         Ok(Self {
             connection_file_path,
             module_id,
-            launch_nonce,
         })
     }
 }

@@ -10,7 +10,7 @@ mod supervisor_support;
 use std::{net::Ipv4Addr, path::Path, path::PathBuf, process, time::Duration};
 
 use serde_json::Value;
-use subc_daemon::{serve_listener, ControlHandler, Registry, Router, ServerAuth};
+use subc_daemon::{serve_listeners, ControlHandler, Registry, Router, ServerAuth};
 use subc_protocol::{BindIdentity, Flags, FrameType, Priority, RouteTarget};
 use subc_transport::{
     authenticate_client, connection_file, generate_daemon_id, generate_key, read_frame,
@@ -213,7 +213,7 @@ pub(crate) async fn start_daemon_with_operator_script(
         key: generate_key().unwrap(),
         daemon_id: generate_daemon_id().unwrap(),
         pid: process::id(),
-        daemon_ver: "test-engram-e2e".to_owned(),
+        daemon_ver: "0.50.3".to_owned(),
         wire_version: Some(subc_protocol::PROTOCOL_VERSION),
     };
     write_atomic(&connection_file_path, &conn).unwrap();
@@ -249,7 +249,10 @@ pub(crate) async fn start_daemon_with_operator_script(
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .insert(port, (Instant::now(), temp_dir.clone()));
-    let task = tokio::spawn(serve_listener(listener, router, auth));
+    let task = tokio::spawn(serve_listeners(vec![listener], router, auth));
+    // Listener startup installs the supervisor's registration-channel service.
+    // Complete a handshake before any child can try to adopt its channel.
+    drop(connect_consumer(&connection_file_path).await);
     TestDaemon {
         registry,
         connection_file_path,
@@ -388,11 +391,12 @@ impl ModuleLog {
     }
 }
 
-pub(crate) fn spawn_engram_module(subc_connection_file: &Path) -> ModuleProcess {
-    spawn_engram_module_with(subc_connection_file, None)
-}
-
-fn spawn_engram_module_with(subc_connection_file: &Path, log: Option<&ModuleLog>) -> ModuleProcess {
+/// Give a stand-in daemon the same private registration transport a supervisor
+/// would give engram, without imposing the real daemon's control replies.
+pub(crate) async fn spawn_engram_on_registration(
+    subc_connection_file: &Path,
+) -> (ModuleProcess, Box<dyn subc_client_rs::ModuleStream>) {
+    use subc_os::registration_channel as channel;
     let mut command = Command::new(cortexkit_test_support::ckdev_binary(env!(
         "CARGO_BIN_EXE_ck-engram"
     )));
@@ -400,23 +404,59 @@ fn spawn_engram_module_with(subc_connection_file: &Path, log: Option<&ModuleLog>
         .arg("--subc")
         .arg(subc_connection_file)
         .env("SUBC_MODULE_ID", MODULE_ID)
+        .env(channel::DAEMON_PID_ENV, std::process::id().to_string())
         .env(
             "XDG_CONFIG_HOME",
             subc_connection_file.parent().unwrap().join("config"),
         )
-        .stderr(if log.is_some() {
-            process::Stdio::piped()
-        } else {
-            process::Stdio::inherit()
-        })
+        .stderr(process::Stdio::inherit())
         .kill_on_drop(true);
-    let mut child = command.spawn().expect("spawn ckdev-engram");
-    if let Some(log) = log {
-        log.follow(child.stderr.take().expect("piped module stderr"));
-    }
-    ModuleProcess {
-        child: ModuleChild::Direct(Box::new(child)),
-    }
+    #[cfg(unix)]
+    let stream = {
+        let (parent, child, value) = channel::registration_socketpair().unwrap();
+        command.env(channel::REGISTRATION_FD_ENV, value);
+        let mut slots = channel::ChildDescriptorSlots::default();
+        slots.channel(child).unwrap();
+        slots.install(command.as_std_mut());
+        parent.set_nonblocking(true).unwrap();
+        Box::new(tokio::net::UnixStream::from_std(parent).unwrap())
+            as Box<dyn subc_client_rs::ModuleStream>
+    };
+    #[cfg(windows)]
+    let stream = {
+        let name = format!(
+            r"\\.\pipe\engram-registration-{}-{}",
+            std::process::id(),
+            subc_connection_file
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+        );
+        let server = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)
+            .unwrap();
+        command.env(channel::REGISTRATION_PIPE_ENV, name);
+        server
+    };
+    let child = command.spawn().expect("spawn ckdev-engram");
+    drop(command);
+    #[cfg(windows)]
+    let stream = {
+        timeout(SETUP_TIMEOUT, stream.connect())
+            .await
+            .unwrap()
+            .unwrap();
+        Box::new(stream) as Box<dyn subc_client_rs::ModuleStream>
+    };
+    (
+        ModuleProcess {
+            child: ModuleChild::Direct(Box::new(child)),
+        },
+        stream,
+    )
 }
 
 /// How long a registered module may take to declare itself ready. For engram

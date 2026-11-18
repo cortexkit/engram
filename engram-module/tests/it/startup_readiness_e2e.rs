@@ -22,7 +22,6 @@ use subc_transport::{
     authenticate_server, generate_daemon_id, generate_key, read_frame, write_atomic, write_frame,
     ConnectionInfo, Endpoint, SCHEMA_VERSION,
 };
-use tokio::net::{TcpListener, TcpStream};
 
 use crate::support::{self, MODULE_ID};
 
@@ -72,7 +71,7 @@ async fn route_open_waits_for_engram_to_declare_ready_after_opening_its_store() 
     }
     let daemon = support::start_daemon_with_storage_and_bind_budget(BIND_BUDGET).await;
     let store_lock = hold_engram_store(&daemon);
-    let _module = support::spawn_engram_module(&daemon.connection_file_path);
+    let _module = support::spawn_supervised_engram(&daemon, None);
 
     // Registered: the daemon has answered engram's HELLO. Engram is now
     // blocked opening its store, so it must not have declared itself ready.
@@ -153,7 +152,10 @@ enum ReadinessReply {
 }
 
 /// Read frames from engram until one matches `wanted`, failing after 60s.
-async fn next_frame_where(stream: &mut TcpStream, wanted: impl Fn(&Frame) -> bool) -> Frame {
+async fn next_frame_where(
+    stream: &mut Box<dyn subc_client_rs::ModuleStream>,
+    wanted: impl Fn(&Frame) -> bool,
+) -> Frame {
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let frame = read_frame(stream)
@@ -191,14 +193,11 @@ async fn health_after_readiness_reply(
 ) -> (HealthStatus, String, Option<Value>) {
     let temp_dir = support::unique_temp_dir("engram-readiness-reply");
     std::fs::create_dir_all(&temp_dir).unwrap();
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
     let conn = ConnectionInfo {
         schema: SCHEMA_VERSION,
         endpoints: vec![Endpoint {
             host: std::net::Ipv4Addr::LOCALHOST.to_string(),
-            port: listener.local_addr().unwrap().port(),
+            port: 1,
         }],
         key: generate_key().unwrap(),
         daemon_id: generate_daemon_id().unwrap(),
@@ -208,12 +207,7 @@ async fn health_after_readiness_reply(
     };
     let connection_file = temp_dir.join("subc-conn.json");
     write_atomic(&connection_file, &conn).unwrap();
-    let _module = support::spawn_engram_module(&connection_file);
-
-    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept())
-        .await
-        .expect("engram did not connect within 60s")
-        .unwrap();
+    let (_module, mut stream) = support::spawn_engram_on_registration(&connection_file).await;
     authenticate_server(
         &mut stream,
         &conn.key,
