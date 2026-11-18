@@ -256,7 +256,7 @@ async fn enroll_locally(consumer: &mut TcpStream, route: (u16, u32)) {
     );
 }
 
-async fn keystore_error(consumer: &mut TcpStream, route: (u16, u32), corr: u64) -> Value {
+async fn backup_status(consumer: &mut TcpStream, route: (u16, u32), corr: u64) -> Value {
     let frame = route_request(
         consumer,
         route,
@@ -270,7 +270,7 @@ async fn keystore_error(consumer: &mut TcpStream, route: (u16, u32), corr: u64) 
         "backup.status: {}",
         String::from_utf8_lossy(&frame.body)
     );
-    serde_json::from_slice::<Value>(&frame.body).unwrap()["result"]["keystoreError"].clone()
+    serde_json::from_slice::<Value>(&frame.body).unwrap()["result"].clone()
 }
 
 fn vault_keys(daemon: &TestDaemon) -> StubItem {
@@ -330,7 +330,10 @@ async fn enrolled_keys_live_in_the_vault_and_a_legacy_keystore_migrates() {
     daemon.vault.state().items.clear();
     let (_module, mut consumer, route) = crash_and_restart_engram_route(&daemon, module).await;
 
-    assert_eq!(keystore_error(&mut consumer, route, 10).await, Value::Null);
+    assert_eq!(
+        backup_status(&mut consumer, route, 10).await["keystoreError"],
+        Value::Null
+    );
     let migrated = vault_keys(&daemon);
     assert_eq!(migrated.value, keys.value, "the same keys, byte for byte");
     assert!(
@@ -350,40 +353,106 @@ async fn vault_failures_reach_callers_as_unavailable_keys() {
         return;
     }
     let _kdf_slot = crate::support::kdf();
-    let (daemon, module, mut consumer, route) = open_engram_route_with_storage().await;
+    let (daemon, mut module, mut consumer, route) = open_engram_route_with_storage().await;
     enroll_locally(&mut consumer, route).await;
 
     let scripts = [
-        Scripted::Error {
-            code: "unknown_method".into(),
-            message: "unknown method 'module_secret.list'".into(),
-        },
-        Scripted::Response(sample("refusals", "vault_locked")),
-        Scripted::Response(sample("refusals", "store_error")),
-        Scripted::Response(sample("refusals", "not_found")),
+        (
+            "unknown_method",
+            Scripted::Error {
+                code: "unknown_method".into(),
+                message: "unknown method 'module_secret.list'".into(),
+            },
+        ),
+        (
+            "vault_locked",
+            Scripted::Response(sample("refusals", "vault_locked")),
+        ),
+        (
+            "store_error",
+            Scripted::Response(sample("refusals", "store_error")),
+        ),
+        (
+            "not_found",
+            Scripted::Response(sample("refusals", "not_found")),
+        ),
     ];
-    daemon.vault.state().script = Some(scripts[0].clone());
-    // A restart drops the keys engram holds in memory, so each status below
-    // has to ask the vault.
-    let (_module, mut consumer, route) = crash_and_restart_engram_route(&daemon, module).await;
-    for (index, script) in scripts.iter().enumerate() {
-        daemon.vault.state().script = Some(script.clone());
-        let error = keystore_error(&mut consumer, route, 10 + index as u64).await;
-        let text = error.as_str().unwrap_or_default();
-        assert!(
-            text.contains("backup keys are unavailable"),
-            "{script:?}: {error}"
-        );
-        assert!(!text.contains("no backup keys"), "{script:?}: {error}");
-    }
-
-    daemon.vault.state().script = None;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if keystore_error(&mut consumer, route, 20).await == Value::Null {
-            break;
+    let bytes = std::fs::read(keystore_path(&daemon)).unwrap();
+    let keys = vault_keys(&daemon);
+    for (code, script) in scripts {
+        {
+            let mut vault = daemon.vault.state();
+            vault.calls.clear();
+            vault.script = Some(script);
         }
-        assert!(Instant::now() < deadline, "the keys did not come back");
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Start with a cold cache for each refusal. Recovery below must
+        // happen with this same process and without any operator request.
+        let (restarted, mut consumer, route) =
+            crash_and_restart_engram_route(&daemon, module).await;
+        module = restarted;
+        let status = backup_status(&mut consumer, route, 10).await;
+        assert_eq!(status["enrolled"], true);
+        assert_eq!(status["storeReady"], true);
+        assert_eq!(status["roster"]["enrolledDevices"], 1);
+        let error = status["keystoreError"].as_str().unwrap();
+        assert!(error.starts_with("keys_unavailable:"), "{error}");
+        assert!(error.contains(code), "{code}: {error}");
+        let refused = route_request(
+            &mut consumer,
+            route,
+            11,
+            json!({ "method": "backup.publish", "params": {} }),
+        )
+        .await;
+        assert_eq!(refused.header.ty, FrameType::Error);
+        let body: Value = serde_json::from_slice(&refused.body).unwrap();
+        assert_eq!(body["code"], "keys_unavailable", "{body}");
+        let local = route_request(
+            &mut consumer,
+            route,
+            13,
+            json!({ "method": "session.status", "params": {} }),
+        )
+        .await;
+        assert_eq!(local.header.ty, FrameType::Response);
+        let body: Value = serde_json::from_slice(&local.body).unwrap();
+        assert_eq!(body["result"]["sessions"], json!([]));
+        assert_eq!(std::fs::read(keystore_path(&daemon)).unwrap(), bytes);
+        assert_eq!(vault_keys(&daemon), keys);
+        {
+            let mut vault = daemon.vault.state();
+            assert!(vault
+                .calls
+                .iter()
+                .all(|call| call.method == "module_secret.list"));
+            vault.script = None;
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !daemon
+            .vault
+            .state()
+            .calls
+            .iter()
+            .any(|call| call.method == "module_secret.get")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the background retry did not read the keys after {code}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The stub records get just before replying. Allow it to finish in
+        // engram before checking that the key error was cleared.
+        loop {
+            let status = backup_status(&mut consumer, route, 12).await;
+            if status["keystoreError"].is_null() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the keys did not come back after {code}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }

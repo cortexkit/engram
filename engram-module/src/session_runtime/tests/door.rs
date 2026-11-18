@@ -2,6 +2,23 @@ use crate::test_support::*;
 use crate::*;
 
 #[test]
+fn session_status_keeps_local_rows_during_vault_outage_but_cloud_archives_need_keys() {
+    let _kdf_slot = kdf();
+    let (path, state, _) = enrolled_local_state();
+    let session = [0xAB; 16];
+    activate_session_lease(&state, session);
+    state.keystore.as_ref().unwrap().simulate_vault_outage();
+
+    let local = state.session_status(&json!({})).unwrap();
+    assert_eq!(local["sessions"][0]["sessionRef"], hex16(&session));
+    let cloud = state
+        .session_status(&json!({"includeCloudArchives": true}))
+        .unwrap_err();
+    assert_eq!(cloud.0, "keys_unavailable", "{cloud:?}");
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
 fn fold_staging_archives_prior_interval() {
     let _kdf_slot = crate::test_support::kdf();
     use engram_core::cloud::token::{AncestryHeader, FoldMarker, TokenBody, TokenHints, TOKEN_FMT};

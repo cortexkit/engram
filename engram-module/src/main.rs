@@ -288,7 +288,7 @@ where
         consecutive_stale_dedup_self_heals: Default::default(),
         readiness_refusal: Default::default(),
     });
-    state.refresh_health_cache();
+    state.refresh_startup_health_cache();
 
     // The guard is claimed before the frame loop reads its first request, so
     // no run can start ahead of the recovery it would race.
@@ -322,7 +322,7 @@ where
     // claims that outgoing calls such as the vault's mint.
     outgoing::mark_serving();
     let mut boot_finished = false;
-    let mut schedulers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut background_tasks = vec![tokio::spawn(Arc::clone(&state).retry_vault())];
     let boot_outcome = |joined: Result<Result<(), ModuleError>, tokio::task::JoinError>| {
         let result = joined
             .map_err(|join| ModuleError::Message(format!("boot recovery panicked: {join}")))?;
@@ -346,8 +346,8 @@ where
                         // as long as the module loop (aborted on exit) and
                         // shares the run guard with manual runs.
                         if allow_work {
-                            schedulers.push(tokio::spawn(scheduler_loop(Arc::clone(&state))));
-                            schedulers.push(tokio::spawn(session_scheduler_loop(Arc::clone(&state))));
+                            background_tasks.push(tokio::spawn(scheduler_loop(Arc::clone(&state))));
+                            background_tasks.push(tokio::spawn(session_scheduler_loop(Arc::clone(&state))));
                         }
                     }
                     frame = &mut read => break frame,
@@ -371,8 +371,8 @@ where
         }
     }
     .await;
-    for scheduler in schedulers {
-        scheduler.abort();
+    for task in background_tasks {
+        task.abort();
     }
     state.operator.close();
     result

@@ -244,6 +244,10 @@ fn an_unmigrated_file_without_a_vault_refuses_and_migrates_once_the_vault_answer
     assert_eq!(file_bytes(&kf), legacy);
 
     vault.state().unreachable = None;
+    assert!(matches!(kf.load(), Err(KeystoreError::KeysUnavailable(_))));
+    assert_eq!(file_bytes(&kf), legacy);
+    kf.custody.retry.expire_cooldown();
+    assert!(kf.retry_keys());
     let after = kf.load().unwrap().unwrap();
     assert_eq!(
         *after.legacy_json().unwrap(),
@@ -366,12 +370,191 @@ fn not_found_is_never_read_as_absent_keys() {
         .state()
         .fail_next
         .push_back(("get", get_not_found));
-    assert!(matches!(kf.load(), Err(KeystoreError::KeysUnavailable(_))));
+    kf.custody.retry.expire_cooldown();
+    assert!(
+        matches!(kf.load(), Err(KeystoreError::KeysUnavailable(detail)) if detail.contains("to get"))
+    );
 
+    kf.custody.retry.expire_cooldown();
     assert!(
         kf.load().unwrap().is_some(),
         "the next answer serves the keys"
     );
+}
+
+#[test]
+fn vault_failures_degrade_health_without_losing_readable_enrollment() {
+    let _kdf_slot = crate::test_support::kdf();
+    for (code, sentence) in [
+        (
+            "keys_unavailable",
+            "The backup keys are unavailable from the vault.",
+        ),
+        (
+            "keystore_vault_conflict",
+            "The vault's backup keys do not match the keystore.",
+        ),
+        (
+            "keys_missing",
+            "The vault has no backup keys; run engram.recover with the recovery code to restore them.",
+        ),
+    ] {
+        let kf = KeystoreFile::new(&tempdir());
+        enroll(&kf);
+        let ks = kf.load().unwrap().unwrap();
+        kf.advance_synced_root([0xCC; 32], 9, 2, ks.roster_devices.clone())
+            .unwrap();
+        kf.mark_cloud_purged().unwrap();
+        let vault = kf.test_vault();
+        kf.forget_cached_keys();
+        match code {
+            "keys_unavailable" => vault.state().unreachable = Some(unavailable()),
+            "keystore_vault_conflict" => vault.set_item(KEYS_ITEM_NAME, 1, b"{}".to_vec()),
+            "keys_missing" => vault.remove_item(KEYS_ITEM_NAME),
+            _ => unreachable!(),
+        }
+        let before = file_bytes(&kf);
+        let item = vault.item(KEYS_ITEM_NAME);
+        vault.state().calls.clear();
+        let state = crate::EngramState {
+            keystore: Some(kf.clone()),
+            ..Default::default()
+        };
+        state.refresh_health_cache();
+
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, subc_protocol::session::HealthStatus::Degraded);
+        assert!(detail.contains(sentence), "{detail}");
+        assert_eq!(metrics["enrolled"], true);
+        assert!(metrics["keystoreError"].as_str().unwrap().starts_with(code));
+
+        let status = state.status(&serde_json::json!({}));
+        assert_eq!(status["enrolled"], true);
+        assert_eq!(status["account"], crate::hex16(&ks.account_id));
+        assert_eq!(status["devicePseudonym"], crate::hex16(&ks.device_pseudonym));
+        assert_eq!(status["roster"]["controlSeq"], 9);
+        assert_eq!(status["cloudPurged"], true);
+        assert_eq!(status["publishStaleness"], "never_published");
+        assert_eq!(status["keystoreError"], metrics["keystoreError"]);
+        assert!(status["readErrors"].as_array().unwrap().contains(&status["keystoreError"]));
+
+        assert_eq!(state.enrollment_checked().unwrap_err().0, code);
+        for result in [
+            kf.prepare_device_rekey(ks.device_seed, [0xD1; 32]),
+            kf.complete_device_rekey([0xD2; 32], [0xD1; 32], [0xD3; 32], 10, vec![]),
+            kf.update_after_rotation(1, [0xD4; 32], [0xD5; 32], vec![], [0xD6; 32], 10, vec![]),
+        ] {
+            assert_eq!(ceremony_failure(result.unwrap_err()).0, code);
+        }
+        assert!(put_calls(&vault).is_empty());
+        assert!(vault.state().calls.iter().all(|(method, _)| *method != "delete"));
+        assert_eq!(vault.item(KEYS_ITEM_NAME), item);
+        assert_eq!(file_bytes(&kf), before);
+
+        if code == "keys_unavailable" {
+            vault.state().unreachable = None;
+            kf.custody.retry.expire_cooldown();
+            assert!(kf.retry_keys());
+            assert!(state.health_report().2["keystoreError"].is_null());
+        } else {
+            assert!(!kf.custody.retry.due());
+            assert!(!kf.retry_keys(), "a definitive failure is not a transient outage");
+        }
+    }
+}
+
+#[test]
+fn warm_keys_keep_serving_but_a_failed_ceremony_writes_nothing() {
+    let _kdf_slot = crate::test_support::kdf();
+    let kf = KeystoreFile::new(&tempdir());
+    enroll(&kf);
+    let ks = kf.load().unwrap().unwrap();
+    let vault = kf.test_vault();
+    let item = vault.item(KEYS_ITEM_NAME);
+    let before = file_bytes(&kf);
+    vault.state().calls.clear();
+    vault.state().refuse_all = Some(unavailable());
+    let state = crate::EngramState {
+        keystore: Some(kf.clone()),
+        ..Default::default()
+    };
+    assert!(state.health_report().2["keystoreError"].is_null());
+    assert_eq!(kf.load().unwrap().unwrap().write_key(), ks.write_key());
+    assert!(
+        vault.state().calls.is_empty(),
+        "warm reads need no vault calls"
+    );
+
+    let result =
+        kf.update_after_rotation(1, [0xD4; 32], [0xD5; 32], vec![], [0xD6; 32], 10, vec![]);
+    assert_eq!(ceremony_failure(result.unwrap_err()).0, "keys_unavailable");
+    assert_eq!(vault.state().calls.as_slice(), &[("put", Some(1))]);
+    assert_eq!(vault.item(KEYS_ITEM_NAME), item);
+    assert_eq!(file_bytes(&kf), before);
+    assert_eq!(kf.load().unwrap().unwrap().write_key(), ks.write_key());
+    let (health, _, metrics) = state.health_report();
+    assert_eq!(health, subc_protocol::session::HealthStatus::Degraded);
+    assert_eq!(metrics["enrolled"], true);
+
+    vault.state().refuse_all = None;
+    kf.custody.retry.expire_cooldown();
+    assert!(kf.retry_keys());
+    assert_eq!(
+        vault.state().calls.as_slice(),
+        &[("put", Some(1)), ("list", None), ("get", None)]
+    );
+    assert_eq!(file_bytes(&kf), before, "the ceremony was not retried");
+    assert!(state.health_report().2["keystoreError"].is_null());
+}
+
+#[test]
+fn staged_generation_status_keeps_ledger_fields_but_not_journal_details_without_keys() {
+    use serde_json::json;
+
+    let _kdf_slot = crate::test_support::kdf();
+    let (dir, state, source, descriptor) = crate::test_support::backup_test_fixture();
+    state
+        .backup_run_management(&json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        }))
+        .unwrap();
+    let before = state.status(&json!({}));
+    assert!(before["lastJournal"]["plaintextBytes"].is_number());
+    let kf = state.keystore.as_ref().unwrap();
+    kf.simulate_vault_outage();
+    state.refresh_health_cache();
+
+    let after = state.status(&json!({}));
+    assert_eq!(
+        after["lastGeneration"]["generation"],
+        before["lastGeneration"]["generation"]
+    );
+    assert_eq!(
+        after["lastGeneration"]["entryCount"],
+        before["lastGeneration"]["entryCount"]
+    );
+    assert_eq!(
+        after["lastJournal"]["generation"],
+        before["lastJournal"]["generation"]
+    );
+    assert_eq!(after["lastJournal"]["error"], after["keystoreError"]);
+    assert!(after["lastJournal"]["plaintextBytes"].is_null());
+    assert!(after["pageDbFragmentation"].is_null());
+    let (_, _, metrics) = state.health_report();
+    assert_eq!(metrics["staged"], 1);
+    assert_eq!(metrics["lastJournal"], after["lastJournal"]);
+
+    kf.test_vault().state().unreachable = None;
+    kf.custody.retry.expire_cooldown();
+    assert!(kf.retry_keys());
+    state.refresh_health_cache();
+    assert_eq!(
+        state.health_report().2["lastJournal"],
+        before["lastJournal"]
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

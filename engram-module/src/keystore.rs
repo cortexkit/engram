@@ -28,6 +28,7 @@
 mod keys_item;
 #[cfg(test)]
 pub(crate) mod memory_vault;
+mod retry;
 mod state_file;
 pub(crate) mod vault;
 
@@ -40,14 +41,17 @@ use engram_core::account::GenesisOutput;
 use zeroize::Zeroizing;
 
 use keys_item::{KeysItem, KEYS_ITEM_NAME};
-use state_file::{FileShape, LegacyFile, PersistedState, UnknownFields};
+pub(crate) use retry::KeyFailure;
+use retry::VaultRetry;
+pub(crate) use state_file::PersistedState;
+use state_file::{FileShape, LegacyFile, UnknownFields};
 use vault::{KeysVault, VaultError, VaultSession};
 
-/// Serializes only this process's keystore read-modify-write sections and
-/// migrations. Ceremonies hold it across their vault calls, so that a check
-/// for an existing enrollment, the vault write and the file commit happen as
+/// Serializes this process's keystore mutations, migrations and cold vault
+/// reads. Ceremonies hold it across their vault calls so that a check for an
+/// existing enrollment, the vault write and the file commit happen as
 /// one step that a concurrent installer cannot interleave with. Ordinary
-/// state rewrites hold it only for a local file load and replacement. It is
+/// state rewrites on a migrated file hold it only for a local file load and replacement. It is
 /// never held across Argon2 or a cloud request. A second ck-engram process is
 /// excluded by the store lease, not this mutex.
 static KEYSTORE_MUTATION_LOCK: Mutex<()> = Mutex::new(());
@@ -379,7 +383,7 @@ pub(crate) fn vault_failure(error: &KeystoreError) -> Option<(String, String)> {
     let (code, detail) = match error {
         KeystoreError::KeysUnavailable(detail) => (
             "keys_unavailable",
-            format!("backup keys are unavailable because the vault is not answering: {detail}"),
+            format!("backup keys are unavailable from the vault: {detail}"),
         ),
         KeystoreError::VaultConflict(detail) => (
             "keystore_vault_conflict",
@@ -410,31 +414,27 @@ pub(crate) fn ceremony_failure(error: KeystoreError) -> (String, String) {
 /// The vault and the keys engram last read or wrote through it, shared by
 /// every handle on one data directory.
 ///
-/// The cached keys spare each load a vault round trip; they are only ever in
-/// memory. The cached version is the one every later put and delete passes as
-/// `expected_version`. A read that raced a ceremony must not put an older
-/// value back, so a read stores its result only if no write happened since it
-/// started (`generation` counts writes).
+/// The cache holds keys already read from or written to the vault, only in
+/// memory. A vault outage does not affect warm reads: they need no vault
+/// request. An observed outage schedules a fresh read to check custody when
+/// the vault answers again. The cached version is the one every later put or
+/// delete passes as `expected_version`; a version conflict drops the cache.
 pub(crate) struct Custody {
     vault: Arc<dyn KeysVault>,
-    cache: Mutex<KeyCache>,
-}
-
-#[derive(Default)]
-struct KeyCache {
-    keys: Option<(KeysItem, u64)>,
-    generation: u64,
+    cache: Mutex<Option<(KeysItem, u64)>>,
+    retry: VaultRetry,
 }
 
 impl Custody {
     pub(crate) fn new(vault: Arc<dyn KeysVault>) -> Self {
         Self {
             vault,
-            cache: Mutex::new(KeyCache::default()),
+            cache: Mutex::new(None),
+            retry: VaultRetry::default(),
         }
     }
 
-    fn cache(&self) -> MutexGuard<'_, KeyCache> {
+    fn cache(&self) -> MutexGuard<'_, Option<(KeysItem, u64)>> {
         self.cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -442,38 +442,36 @@ impl Custody {
 
     fn cached(&self, account_id: [u8; 16], keyset_id: [u8; 16]) -> Option<(KeysItem, u64)> {
         self.cache()
-            .keys
             .as_ref()
             .filter(|(keys, _)| keys.account_id == account_id && keys.keyset_id == keyset_id)
             .map(|(keys, version)| (keys.duplicate(), *version))
     }
 
-    fn generation(&self) -> u64 {
-        self.cache().generation
-    }
-
-    /// Record keys this process just wrote, or read while holding the
-    /// mutation guard.
+    /// Record keys read or written while holding the mutation guard.
     fn remember(&self, keys: &KeysItem, version: u64) {
-        let mut cache = self.cache();
-        cache.generation += 1;
-        cache.keys = Some((keys.duplicate(), version));
-    }
-
-    /// Record keys read without the mutation guard, unless a write happened
-    /// after the read began.
-    fn remember_read(&self, keys: &KeysItem, version: u64, seen_generation: u64) {
-        let mut cache = self.cache();
-        if cache.generation == seen_generation {
-            cache.keys = Some((keys.duplicate(), version));
-        }
+        *self.cache() = Some((keys.duplicate(), version));
+        self.retry.record(None);
     }
 
     /// Drop the cached keys, returning the version they were at.
     fn forget(&self) -> Option<u64> {
-        let mut cache = self.cache();
-        cache.generation += 1;
-        cache.keys.take().map(|(_, version)| version)
+        self.cache().take().map(|(_, version)| version)
+    }
+
+    /// Cold reads, migrations and writes share one mutation guard, so only
+    /// one caller actually probes the vault at a retry deadline.
+    fn attempt<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, KeystoreError>,
+    ) -> Result<T, KeystoreError> {
+        if let Some(error) = self.retry.cooling_down() {
+            return Err(error);
+        }
+        let result = operation();
+        if let Err(error) = &result {
+            self.retry.record(Some(error));
+        }
+        result
     }
 }
 
@@ -482,6 +480,13 @@ impl Custody {
 struct FileContents {
     state: PersistedState,
     legacy_keys: Option<KeysItem>,
+}
+
+/// Status can read the enrollment even when it cannot obtain the keys.
+pub(crate) struct ReportedEnrollment {
+    pub(crate) state: PersistedState,
+    pub(crate) keys: Option<Keystore>,
+    pub(crate) key_failure: Option<KeyFailure>,
 }
 
 /// A vault session opened on first use, so that one operation's `list` and the
@@ -897,11 +902,19 @@ impl KeystoreFile {
             return Ok(None);
         };
         if file.legacy_keys.is_none() {
-            return self.assemble(file.state).map(Some);
+            if let Some((keys, _)) = self
+                .custody
+                .cached(file.state.account_id, file.state.keyset_id)
+            {
+                return Ok(Some(Keystore::from_parts(file.state, &keys)));
+            }
+            if let Some(error) = self.custody.retry.cooling_down() {
+                return Err(error);
+            }
         }
         drop(file);
-        // Migration rewrites the file, so it runs under the mutation guard
-        // against a fresh read: another thread may have migrated meanwhile.
+        // A cold read or migration must use the file as it stands under the
+        // guard: a ceremony or a retry may have changed it while we waited.
         let _guard = mutation_guard();
         match self.read_file()? {
             None => Ok(None),
@@ -910,6 +923,68 @@ impl KeystoreFile {
                 self.assemble(state).map(Some)
             }
         }
+    }
+
+    pub(crate) fn key_failure(&self) -> Option<KeyFailure> {
+        self.custody.retry.failure()
+    }
+
+    pub(crate) fn reporting_enrollment(
+        &self,
+        include_keys: bool,
+    ) -> Result<Option<ReportedEnrollment>, KeystoreError> {
+        let Some(FileContents { state, .. }) = self.read_file()? else {
+            return Ok(None);
+        };
+        let mut key_failure = self.key_failure();
+        if include_keys && key_failure.is_none() {
+            match self.load() {
+                Ok(Some(ks)) => {
+                    return Ok(Some(ReportedEnrollment {
+                        state: ks.persisted(),
+                        keys: Some(ks),
+                        key_failure: None,
+                    }));
+                }
+                Ok(None) => return Ok(None),
+                Err(error) => match KeyFailure::from_error(&error) {
+                    Some(failure) => key_failure = Some(failure),
+                    None => return Err(error),
+                },
+            }
+        }
+        Ok(Some(ReportedEnrollment {
+            state,
+            keys: None,
+            key_failure,
+        }))
+    }
+
+    pub(crate) async fn wait_for_key_retry(&self) {
+        self.custody.retry.wait_until_due().await;
+    }
+
+    /// Retry only custody (including a waiting migration), never a failed
+    /// ceremony. A successful read repopulates the cache for all callers.
+    pub(crate) fn retry_keys(&self) -> bool {
+        let _guard = mutation_guard();
+        if !self.custody.retry.due() {
+            return false;
+        }
+        match self.read_file() {
+            Ok(Some(file)) if file.legacy_keys.is_some() => {
+                let _ = self.settle(file);
+            }
+            Ok(Some(file)) => {
+                // A ceremony may have observed an outage with the cache still
+                // warm. Check the vault itself instead of reusing those keys.
+                let _ = self.fetch_keys(&file.state, &mut LazySession::default());
+            }
+            Ok(None) | Err(_) => self.custody.retry.record(None),
+        }
+        // A continued outage needs no store refresh. Refresh after success
+        // or a different diagnosis so journal metrics can catch up.
+        !matches!(self.key_failure(), Some(KeyFailure::Unavailable(_)))
     }
 
     /// The state of the enrolled file for a rewrite, migrating an unmigrated
@@ -923,7 +998,7 @@ impl KeystoreFile {
     fn settle(&self, file: FileContents) -> Result<PersistedState, KeystoreError> {
         let FileContents { state, legacy_keys } = file;
         if let Some(keys) = legacy_keys {
-            self.migrate(&state, keys)?;
+            self.custody.attempt(|| self.migrate(&state, keys))?;
         }
         Ok(state)
     }
@@ -982,7 +1057,32 @@ impl KeystoreFile {
         if let Some(hit) = self.custody.cached(state.account_id, state.keyset_id) {
             return Ok(hit);
         }
-        let seen = self.custody.generation();
+        self.fetch_keys(state, session)
+    }
+
+    fn fetch_keys(
+        &self,
+        state: &PersistedState,
+        session: &mut LazySession,
+    ) -> Result<(KeysItem, u64), KeystoreError> {
+        let result = self
+            .custody
+            .attempt(|| self.read_vault_keys(state, session));
+        match &result {
+            Ok((keys, version)) => self.custody.remember(keys, *version),
+            Err(KeystoreError::KeysMissing | KeystoreError::VaultConflict(_)) => {
+                self.custody.forget();
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    fn read_vault_keys(
+        &self,
+        state: &PersistedState,
+        session: &mut LazySession,
+    ) -> Result<(KeysItem, u64), KeystoreError> {
         let session = session.get(self.custody.vault.as_ref())?;
         if listed_keys(session)?.is_none() {
             return Err(KeystoreError::KeysMissing);
@@ -1003,7 +1103,6 @@ impl KeystoreFile {
                 crate::hex16(&state.keyset_id),
             )));
         }
-        self.custody.remember_read(&keys, stored.version, seen);
         Ok((keys, stored.version))
     }
 
@@ -1042,18 +1141,22 @@ impl KeystoreFile {
         let (state_changed, keys_changed) = change(&mut state, &mut keys)?;
         if keys_changed {
             keys.sort_epochs();
-            let put = session.get(self.custody.vault.as_ref())?.put(
-                KEYS_ITEM_NAME,
-                keys.encode(),
-                Some(version),
-            );
+            let put = self.custody.attempt(|| {
+                Ok(session.get(self.custody.vault.as_ref())?.put(
+                    KEYS_ITEM_NAME,
+                    keys.encode(),
+                    Some(version),
+                )?)
+            });
             match put {
                 Ok(written) => self.custody.remember(&keys, written),
                 Err(error) => {
-                    // A conflict means another writer moved the item, so the
-                    // cached copy is stale; the next attempt reads it again.
-                    self.custody.forget();
-                    return Err(error.into());
+                    // A conflict proves the cached version is stale. An
+                    // unavailable vault does not invalidate the cached keys.
+                    if matches!(error, KeystoreError::VersionConflict) {
+                        self.custody.forget();
+                    }
+                    return Err(error);
                 }
             }
             crash_point(CrashPoint::CeremonyPut)?;
@@ -1139,6 +1242,7 @@ impl KeystoreFile {
         self.sync_parent()?;
         crash_point(CrashPoint::RemoveFile)?;
         let version = self.custody.forget();
+        self.custody.retry.record(None);
         if let Err(error) = self.delete_keys(version) {
             eprintln!(
                 "engram: the vault's keys item outlived the unenrolled keystore and will be \

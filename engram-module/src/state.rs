@@ -304,6 +304,37 @@ pub(crate) fn enrollment_load_failure(error: keystore::KeystoreError) -> (String
 }
 
 impl EngramState {
+    pub(crate) fn reporting_enrollment(
+        &self,
+        include_keys: bool,
+    ) -> Result<Option<keystore::ReportedEnrollment>, String> {
+        self.keystore.as_ref().map_or(Ok(None), |kf| {
+            kf.reporting_enrollment(include_keys)
+                .map_err(|error| enrollment_load_failure(error).1)
+        })
+    }
+
+    pub(crate) async fn retry_vault(self: Arc<Self>) {
+        let Some(kf) = self.keystore.as_ref() else {
+            return;
+        };
+        loop {
+            kf.wait_for_key_retry().await;
+            let state = Arc::clone(&self);
+            let kf = kf.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                if kf.retry_keys() {
+                    state.refresh_health_cache();
+                }
+            })
+            .await
+            {
+                eprintln!("engram: the vault retry stopped: {error}");
+                return;
+            }
+        }
+    }
+
     /// The enrollment on disk with its keys. `Ok(None)` means this device
     /// holds no enrollment; `Err` means a keystore file exists and cannot be
     /// read (loosened permissions, malformed body, I/O failure), or its keys

@@ -339,7 +339,7 @@ impl EngramState {
             // Cloud archive inspection is opt-in: normal local status reads
             // must not walk a long session's index metadata or need a network.
             if params["includeCloudArchives"].as_bool() == Some(true) {
-                let ks = self.enrollment().ok_or((
+                let ks = self.enrollment_checked()?.ok_or((
                     "not_enrolled".into(),
                     "cloud archive inspection requires enrollment".into(),
                 ))?;

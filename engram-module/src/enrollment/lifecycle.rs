@@ -8,7 +8,7 @@ use crate::*;
 /// `onlyDevice` is true when this device is the sole enrolled one. After a
 /// total-loss recovery it stays false until every lost device is revoked,
 /// which is the signal an app uses to keep prompting for that.
-pub(crate) fn roster_status(ks: &keystore::Keystore) -> serde_json::Value {
+pub(crate) fn roster_status(ks: &keystore::PersistedState) -> serde_json::Value {
     let pseudonyms: std::collections::BTreeSet<[u8; 16]> = ks
         .roster_devices
         .iter()

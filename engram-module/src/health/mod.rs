@@ -672,6 +672,21 @@ impl EngramState {
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default();
+        let key_failure = if snap.keystore_error.is_none() {
+            self.keystore
+                .as_ref()
+                .and_then(keystore::KeystoreFile::key_failure)
+        } else {
+            None
+        };
+        // Only an existing readable enrollment can record a key failure.
+        // A ceremony may have found it after the last health refresh.
+        snap.enrolled |= key_failure.is_some();
+        let key_error = key_failure.as_ref().map(keystore::KeyFailure::report);
+        if let (Some(journal), Some(error)) = (&mut snap.last_journal, &key_error) {
+            journal.sizes = None;
+            journal.error = Some(error.clone());
+        }
         if let Ok(progress) = self.session_progress_health.lock() {
             snap.session_backup_blocked |=
                 !progress.renewal_errors.is_empty() || !progress.upload_errors.is_empty();
@@ -743,6 +758,7 @@ impl EngramState {
             })
             && !verify_degraded
             && !keystore_unreadable
+            && key_failure.is_none()
             && !journal_large
             && snap.session_history_errors.is_empty()
             && !snap.session_backup_blocked
@@ -764,6 +780,9 @@ impl EngramState {
             catalog_write_failed: self.catalog_write_error.is_some(),
             capture_failure_halted,
         });
+        if let Some(failure) = &key_failure {
+            detail = format!("{} {detail}", failure.sentence());
+        }
         if let Some((_, reason)) = recovery_pending {
             detail = format!("{reason}. {detail}");
         }
@@ -791,7 +810,7 @@ impl EngramState {
             "cloudConfigured": snap.cloud_configured,
             "captureBackpressureLimit": BACKPRESSURE_CAPTURE_LIMIT,
             "captureFailureCeiling": CAPTURE_FAILURE_CEILING,
-            "keystoreError": snap.keystore_error,
+            "keystoreError": snap.keystore_error.or(key_error),
             "catalogWriteError": self.catalog_write_error,
             "descriptorRejections": snap.descriptor_rejections.iter().map(|(module_id, reason)| json!({"module": module_id, "reason": reason})).collect::<Vec<_>>(),
             "absentPortableSources": snap.absent_sources.iter().map(|source| json!({"entryId": source.entry_id, "reason": source.reason, "everCaptured": source.ever_captured})).collect::<Vec<_>>(),
@@ -1070,6 +1089,17 @@ impl EngramState {
     /// (or orphaned) across a process restart: the rows survive, so the
     /// derivation does.
     pub(crate) fn refresh_health_cache(&self) {
+        self.refresh_health(true);
+    }
+
+    /// Prime health with the state file alone. Vault access needs a caller
+    /// identity from the daemon, and boot recovery waits until the module
+    /// can receive the daemon's reply before asking for keys.
+    pub(crate) fn refresh_startup_health_cache(&self) {
+        self.refresh_health(false);
+    }
+
+    fn refresh_health(&self, include_keys: bool) {
         let (prior_publish, prior_publish_failure, startup_refresh) = self
             .health_cache
             .read()
@@ -1081,13 +1111,9 @@ impl EngramState {
                 )
             })
             .unwrap_or_default();
-        let (enrolled, keystore_error, account_id) = match self.enrollment_checked() {
-            Ok(enrollment) => (
-                enrollment.is_some(),
-                None,
-                enrollment.map(|ks| ks.account_id),
-            ),
-            Err((_, detail)) => (false, Some(detail), None),
+        let (enrollment, keystore_error) = match self.reporting_enrollment(include_keys) {
+            Ok(enrollment) => (enrollment, None),
+            Err(detail) => (None, Some(detail)),
         };
         // A store that cannot be read must not become a snapshot that reads
         // as "never published, nothing staged, nothing halted". Every one of
@@ -1190,14 +1216,19 @@ impl EngramState {
                 {
                     prior_journal
                 } else {
-                    let read = self
-                        .enrollment_checked()
-                        .map_err(|(_, error)| error)
-                        .and_then(|ks| ks.ok_or_else(|| "not enrolled".to_string()))
-                        .and_then(|ks| self.resume_generation_journal(&row, &ks));
+                    let read = enrollment
+                        .as_ref()
+                        .and_then(|enrolled| enrolled.keys.as_ref())
+                        .map(|ks| self.resume_generation_journal(&row, ks));
                     let (sizes, error) = match read {
-                        Ok((_, sizes)) => (Some(sizes), None),
-                        Err(error) => (None, Some(error)),
+                        Some(Ok((_, sizes))) => (Some(sizes), None),
+                        Some(Err(error)) => (None, Some(error)),
+                        None => (
+                            None,
+                            keystore_error.clone().or_else(|| {
+                                enrollment.is_none().then(|| "not enrolled".to_string())
+                            }),
+                        ),
                     };
                     Some(LastJournal {
                         generation: row.device_seq,
@@ -1278,11 +1309,13 @@ impl EngramState {
             prior_publish_failure.clone()
         };
         let snapshot = HealthSnapshot {
-            account_id,
+            account_id: enrollment
+                .as_ref()
+                .map(|enrolled| enrolled.state.account_id),
             last_journal,
             session_history_errors: self.session_history_errors(),
             session_backup_blocked: self.session_backup_blocked(),
-            enrolled,
+            enrolled: enrollment.is_some(),
             keystore_error,
             staged: stats.staged,
             staged_unpublished: stats.staged_unpublished,

@@ -511,10 +511,26 @@ impl EngramState {
         // empty or zero value a healthy idle account would show: a status that
         // turns a failed read into "nothing to publish" is a false all-clear.
         let mut read_errors: Vec<String> = Vec::new();
-        let (enrollment, keystore_error) = match self.enrollment_checked() {
+        let (reported, file_error) = match self.reporting_enrollment(true) {
             Ok(enrollment) => (enrollment, None),
-            Err((_, detail)) => (None, Some(detail)),
+            Err(detail) => (None, Some(detail)),
         };
+        let (plain, enrollment, key_error) = match reported {
+            Some(enrolled) => (
+                Some(enrolled.state),
+                enrolled.keys,
+                enrolled
+                    .key_failure
+                    .as_ref()
+                    .map(keystore::KeyFailure::report),
+            ),
+            None => (None, None, None),
+        };
+        if let Some(error) = &key_error {
+            read_errors.push(error.clone());
+        }
+        let file_unreadable = file_error.is_some();
+        let keystore_error = file_error.or(key_error.clone());
         let store = self.store.as_ref();
         let schema_head = store
             .and_then(|store| status_read(&mut read_errors, "schema head", store.schema_head()));
@@ -593,6 +609,7 @@ impl EngramState {
                     "error": format!("generation {} key epoch is unavailable", row.device_seq),
                 }),
             },
+            (Some(_), _, _) if key_error.is_some() => serde_json::Value::Null,
             _ => json!({"state": "none", "entries": []}),
         };
         // Age describes the published head, including carried PageDb entries,
@@ -622,6 +639,7 @@ impl EngramState {
                     json!({"state": "unknown", "error": format!("published staging journal is unavailable: {error:?}")})
                 }
             },
+            (Some(_), _, _) if key_error.is_some() => serde_json::Value::Null,
             _ if ever_published.is_none() => json!({"state": "unknown"}),
             _ => json!({"state": "none", "entries": []}),
         };
@@ -713,9 +731,9 @@ impl EngramState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let staleness = if keystore_error.is_some() {
+        let staleness = if file_unreadable {
             "keystore_unreadable".to_string()
-        } else if enrollment.is_none() {
+        } else if plain.is_none() {
             "not_enrolled".to_string()
         } else if let Some(last_capture_unix) = last_capture_unix {
             let i = engram_core::scheduler::SchedulerInputs {
@@ -744,9 +762,9 @@ impl EngramState {
             .as_ref()
             .and_then(|stats| stats.last_publish_unix);
         let publish_age_secs = last_publish_unix.map(|unix| now_unix.saturating_sub(unix));
-        let publish_staleness = if keystore_error.is_some() {
+        let publish_staleness = if file_unreadable {
             "keystore_unreadable".to_string()
-        } else if enrollment.is_none() {
+        } else if plain.is_none() {
             "not_enrolled".to_string()
         } else if generation_stats.is_none() {
             "unknown".to_string()
@@ -1123,12 +1141,14 @@ impl EngramState {
                     Some((_, Ok(entries))) => published_manifest_coverage_for_entries(row, entries),
                     _ => published_manifest_coverage(row, kf, ks, worker_target),
                 },
-                _ => Err("local enrollment material is unavailable".to_string()),
+                _ => Err(key_error
+                    .clone()
+                    .unwrap_or_else(|| "local enrollment material is unavailable".to_string())),
             }
         });
         // The keystore flag is authoritative when set; the store flag is the
         // second witness. A failed store read is reported, not read as false.
-        let cloud_purged = enrollment.as_ref().is_some_and(|ks| ks.cloud_purged)
+        let cloud_purged = plain.as_ref().is_some_and(|ks| ks.cloud_purged)
             || store
                 .and_then(|store| {
                     status_read(&mut read_errors, "cloud purge marker", store.cloud_purged())
@@ -1164,6 +1184,7 @@ impl EngramState {
         // fields below read as unknown (null) rather than as an empty list.
         let cloud_state_error: Option<String> = match account_state_read.as_ref() {
             Some(Err(error)) => Some(format!("reading cloud account state: {error:?}")),
+            None if key_error.is_some() && cloud_configured(params) => key_error.clone(),
             _ => worker_token_failure
                 .as_ref()
                 .map(|detail| format!("worker token unavailable: {detail}")),
@@ -1187,7 +1208,7 @@ impl EngramState {
             (settlement_blockers, session_blockers)
         };
 
-        let gc = match (enrollment.as_ref(), account_state_read.as_ref()) {
+        let gc = match (plain.as_ref(), account_state_read.as_ref()) {
             (Some(keystore), Some(Ok(state))) => {
                 gc_status_from_state(hex16(&keystore.account_id), state)
             }
@@ -1203,6 +1224,11 @@ impl EngramState {
                     "worker token unavailable: {}",
                     worker_token_failure.as_deref().unwrap_or("unknown")
                 )),
+            ),
+            (Some(keystore), None) if key_error.is_some() => gc_status_unknown(
+                cloud_state_error.is_some(),
+                Some(hex16(&keystore.account_id)),
+                cloud_state_error.clone(),
             ),
             _ => gc_status_unknown(false, None, None),
         };
@@ -1262,23 +1288,23 @@ impl EngramState {
             // Null, not false, when the keystore could not be read: whether
             // this device is enrolled is then unknown, and `keystoreError`
             // says why.
-            "enrolled": if keystore_error.is_some() {
+            "enrolled": if file_unreadable {
                 serde_json::Value::Null
             } else {
-                json!(enrollment.is_some())
+                json!(plain.is_some())
             },
             "keystoreError": keystore_error,
             "readErrors": read_errors,
             "cloudStateError": cloud_state_error,
             "cloudPurged": cloud_purged,
-            "account": enrollment.as_ref().map(|k| hex16(&k.account_id)),
-            "devicePseudonym": enrollment.as_ref().map(|k| hex16(&k.device_pseudonym)),
-            "roster": enrollment.as_ref().map(roster_status),
+            "account": plain.as_ref().map(|k| hex16(&k.account_id)),
+            "devicePseudonym": plain.as_ref().map(|k| hex16(&k.device_pseudonym)),
+            "roster": plain.as_ref().map(roster_status),
             "lastGeneration": last_generation,
             "lastJournal": last_journal_json(latest_row.as_ref().map(|row| LastJournal {
                 generation: row.device_seq, pub_id: row.pub_id,
                 sizes: last_journal_sizes,
-                error: page_db_fragmentation.get("error").and_then(|error| error.as_str()).map(str::to_owned),
+                error: key_error.clone().or_else(|| page_db_fragmentation.get("error").and_then(|error| error.as_str()).map(str::to_owned)),
             }).as_ref()),
             "staleness": staleness,
             "lastPublishUnix": last_publish_unix,
@@ -1329,7 +1355,11 @@ impl EngramState {
             "storeReady": self.store.is_some(),
             "schemaHead": schema_head,
             "binarySchemaHead": engram_store::EngramStore::binary_schema_head(),
-            "lifecycleBlockers": degraded_rotation.into_iter().collect::<Vec<_>>(),
+            "lifecycleBlockers": if key_error.is_some() && cloud_state_error.is_some() {
+                serde_json::Value::Null
+            } else {
+                json!(degraded_rotation.into_iter().collect::<Vec<_>>())
+            },
             "stage": {
                 "backup": if cloud_purged {
                     "purged_local_only"
@@ -1341,8 +1371,8 @@ impl EngramState {
                     // capture -- on an hourly cadence with multi-hour uploads that
                     // is most of the time, so a cloud-backed account spent most of
                     // its life claiming it had never backed up.
-                    match (&enrollment, ever_published) {
-                        (None, _) if keystore_error.is_some() => "keystore_unreadable",
+                    match (&plain, ever_published) {
+                        (None, _) if file_unreadable => "keystore_unreadable",
                         (None, _) => "not_enrolled",
                         (Some(_), None) => "unknown",
                         (Some(_), Some(true)) => "cloud_backed",
