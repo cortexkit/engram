@@ -898,12 +898,7 @@ impl KeystoreFile {
                 return Err(KeystoreError::BadMode(mode));
             }
         }
-        // An unmigrated file holds plaintext secrets. The guard scrubs the
-        // read buffer on every exit, including a parse failure, which returns
-        // before any explicit scrub could run.
-        let body = Zeroizing::new(fs::read(&self.path)?);
-        let file: FileShape =
-            serde_json::from_slice(&body).map_err(|_| KeystoreError::Malformed)?;
+        let file = FileShape::read(&self.path)?;
         let (state, legacy_keys) = file.split().map_err(|_| KeystoreError::Malformed)?;
         Ok(Some(FileContents { state, legacy_keys }))
     }

@@ -6,18 +6,25 @@
 //!   put among the unknown fields.
 //! - [`FileShape`] is what engram reads. It is the persisted state plus, in a
 //!   file written before the keys moved to the vault, the three secret fields.
-//!   Those are taken into a scrubbing [`KeysItem`] as the migration input, so
-//!   they never reach the unknown-field catch-all.
+//!   Serde deserializes the named secret fields directly into scrubbing types;
+//!   only the remaining state fields are buffered for flattening. The secrets
+//!   go into a scrubbing [`KeysItem`] as the migration input.
 //!
 //! The runtime `Keystore` is a third shape, assembled from the persisted state
 //! and the vault's keys, and is never serialized to the state file.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
 
+use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::keys_item::KeysItem;
+use super::KeystoreError;
 
 /// The secret field names a pre-vault keystore file holds. The state file's
 /// writer never emits them.
@@ -92,30 +99,53 @@ impl<'de> Deserialize<'de> for UnknownFields {
 }
 
 /// `keystore.json` as read: the persisted state plus any secret fields a file
-/// written before the vault migration still holds. The secrets are named
-/// fields here, so serde reads them straight into these arrays and never
-/// buffers them with the unknown fields.
+/// written before the vault migration still holds. Each decoded key owns its
+/// scrubber so it gets wiped even if a later field fails to deserialize.
 #[derive(Deserialize)]
 pub(crate) struct FileShape {
     #[serde(default)]
-    device_seed: Option<[u8; 32]>,
+    device_seed: Option<SecretKey>,
     #[serde(default)]
-    pending_device_seed: Option<[u8; 32]>,
+    pending_device_seed: Option<SecretKey>,
+    // Growing or sorting this Vec moves epochs and pointers, not key bytes.
     #[serde(default)]
-    bmks: Option<Vec<(u32, [u8; 32])>>,
+    bmks: Option<Vec<(u32, SecretKey)>>,
     #[serde(flatten)]
     state: PersistedState,
 }
 
-impl Drop for FileShape {
-    fn drop(&mut self) {
-        self.device_seed.zeroize();
-        self.pending_device_seed.zeroize();
-        if let Some(bmks) = self.bmks.as_mut() {
-            for (_, bmk) in bmks.iter_mut() {
-                bmk.zeroize();
+struct SecretKey(Box<Zeroizing<[u8; 32]>>);
+
+impl SecretKey {
+    fn copy_bytes(&self) -> [u8; 32] {
+        **self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = SecretKey;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an array of 32 bytes")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<SecretKey, A::Error> {
+                // Guard even a partial key if a byte is missing or malformed.
+                let mut bytes = Box::new(Zeroizing::new([0; 32]));
+                for (index, byte) in bytes.iter_mut().enumerate() {
+                    *byte = seq
+                        .next_element()?
+                        .ok_or_else(|| A::Error::invalid_length(index, &self))?;
+                }
+                Ok(SecretKey(bytes))
             }
         }
+
+        deserializer.deserialize_tuple(32, KeyVisitor)
     }
 }
 
@@ -125,28 +155,77 @@ impl Drop for FileShape {
 pub(crate) struct PartialSecrets;
 
 impl FileShape {
+    pub(crate) fn read(path: &Path) -> Result<Self, KeystoreError> {
+        let file = File::open(path)?;
+        // Atomic replacement leaves the opened handle's length unchanged. A
+        // writer modifying that same file in place may exceed this margin;
+        // refuse rather than grow a buffer that already holds plaintext.
+        const GROWTH_MARGIN: usize = 1024;
+        let capacity = usize::try_from(file.metadata()?.len())
+            .ok()
+            .and_then(|len| len.checked_add(GROWTH_MARGIN + 1))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "keystore file too large"))?;
+        let mut body = Zeroizing::new(Vec::new());
+        body.try_reserve_exact(capacity).map_err(io::Error::other)?;
+        body.resize(capacity, 0);
+        let len = read_bounded(file, &mut body)?;
+        parse_and_scrub(&mut body[..len]).map_err(|_| KeystoreError::Malformed)
+    }
+
     /// Split into the persisted state and, for an unstripped file, the keys it
     /// holds, bound to the file's own account and keyset ids.
     pub(crate) fn split(self) -> Result<(PersistedState, Option<KeysItem>), PartialSecrets> {
-        let state = self.state.clone();
-        let keys = match (self.device_seed, self.bmks.as_ref()) {
-            (None, None) if self.pending_device_seed.is_none() => None,
-            (Some(device_seed), Some(bmks)) => {
+        let Self {
+            device_seed,
+            pending_device_seed,
+            bmks,
+            state,
+        } = self;
+        let keys = match (device_seed, bmks) {
+            (None, None) if pending_device_seed.is_none() => None,
+            (Some(device_seed), Some(mut bmks)) => {
+                bmks.sort_by_key(|(epoch, _)| *epoch);
+                let ordered = Vec::with_capacity(bmks.len());
                 let mut keys = KeysItem {
                     account_id: state.account_id,
                     keyset_id: state.keyset_id,
-                    device_seed,
-                    pending_device_seed: self.pending_device_seed,
-                    bmks: bmks.clone(),
+                    device_seed: device_seed.copy_bytes(),
+                    pending_device_seed: pending_device_seed.as_ref().map(SecretKey::copy_bytes),
+                    bmks: ordered,
                 };
-                keys.sort_epochs();
+                for (epoch, bmk) in bmks {
+                    keys.bmks.push((epoch, bmk.copy_bytes()));
+                }
                 Some(keys)
             }
             _ => return Err(PartialSecrets),
         };
-        // `self` is dropped here, and its Drop scrubs the copies it still holds.
         Ok((state, keys))
     }
+}
+
+/// Read only into the given buffer. Its last byte is reserved to detect growth
+/// beyond the limit without allocating another plaintext buffer.
+fn read_bounded(mut reader: impl Read, mut buf: &mut [u8]) -> io::Result<usize> {
+    let capacity = buf.len();
+    while !buf.is_empty() {
+        match reader.read(buf) {
+            Ok(0) => return Ok(capacity - buf.len()),
+            Ok(read) => buf = &mut buf[read..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "keystore file grew while being read",
+    ))
+}
+
+fn parse_and_scrub(bytes: &mut [u8]) -> serde_json::Result<FileShape> {
+    let result = serde_json::from_slice(bytes);
+    bytes.zeroize();
+    result
 }
 
 /// The pre-vault file shape, with the secrets beside the state. Engram no
@@ -160,4 +239,102 @@ pub(crate) struct LegacyFile<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pending_device_seed: &'a Option<[u8; 32]>,
     pub(crate) bmks: &'a Vec<(u32, [u8; 32])>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // Insert legacy fields in front of the state so a later state-field error
+    // can happen after a key has been fully decoded.
+    fn body(legacy_fields: &str) -> Vec<u8> {
+        let state = json!({
+            "account_id": vec![1; 16],
+            "keyset_id": vec![2; 16],
+            "device_pseudonym": vec![3; 16],
+            "wrapper_locator": vec![4; 32],
+            "control_head": vec![5; 32],
+            "control_seq": 7,
+            "future_field": {"epoch": 9},
+        });
+        format!("{{{legacy_fields}{}", &state.to_string()[1..]).into_bytes()
+    }
+
+    #[test]
+    fn parsing_scrubs_the_raw_buffer_before_returning() {
+        let seed = json!(vec![41; 32]);
+        for (fields, valid) in [
+            (format!("\"device_seed\":{seed},\"bmks\":[],"), true),
+            (
+                format!("\"device_seed\":{seed},\"control_seq\":null,"),
+                false,
+            ),
+        ] {
+            let mut bytes = body(&fields);
+            let parsed = parse_and_scrub(&mut bytes);
+            assert_eq!(parsed.is_ok(), valid);
+            assert!(bytes.iter().all(|&byte| byte == 0), "plaintext remains");
+        }
+    }
+
+    #[test]
+    fn legacy_read_preserves_keys_and_epoch_order() {
+        let seed = json!(vec![41; 32]);
+        let pending = json!(vec![42; 32]);
+        let bmks = json!([(8, [43u8; 32]), (2, [44; 32]), (8, [45; 32])]);
+        let mut bytes = body(&format!(
+            r#""device_seed":{seed},"pending_device_\u0073eed":{pending},"bmks":{bmks},"future_field":0,"#
+        ));
+        let (state, keys) = parse_and_scrub(&mut bytes).unwrap().split().unwrap();
+        let keys = keys.unwrap();
+        assert_eq!(keys.account_id, [1; 16]);
+        assert_eq!(keys.keyset_id, [2; 16]);
+        assert_eq!(keys.device_seed, [41; 32]);
+        assert_eq!(keys.pending_device_seed, Some([42; 32]));
+        assert_eq!(keys.bmks, vec![(2, [44; 32]), (8, [43; 32]), (8, [45; 32])]);
+        assert_eq!(state.control_seq, 7);
+        assert_eq!(
+            state.unknown.into_inner(),
+            BTreeMap::from([("future_field".to_owned(), json!({"epoch": 9}))])
+        );
+    }
+
+    #[test]
+    fn legacy_read_retains_null_duplicate_and_partial_secret_handling() {
+        let mut bytes = body(r#""device_seed":null,"pending_device_seed":null,"bmks":null,"#);
+        assert!(parse_and_scrub(&mut bytes)
+            .unwrap()
+            .split()
+            .unwrap()
+            .1
+            .is_none());
+
+        let mut bytes = body(r#""bmks":[],"#);
+        assert!(matches!(
+            parse_and_scrub(&mut bytes).unwrap().split(),
+            Err(PartialSecrets)
+        ));
+
+        for fields in [
+            r#""device_seed":null,"device_seed":null,"#,
+            r#""bmks":null,"bmks":null,"#,
+            r#""device_seed":[1,2],"#,
+            r#""bmks":[[0,[1,2]]],"#,
+        ] {
+            assert!(parse_and_scrub(&mut body(fields)).is_err(), "{fields}");
+        }
+    }
+
+    #[test]
+    fn bounded_reader_reserves_a_byte_to_detect_growth() {
+        let mut buf = Zeroizing::new([0; 4]);
+        assert_eq!(read_bounded(&b"123"[..], &mut buf[..]).unwrap(), 3);
+        assert_eq!(
+            read_bounded(&b"12345"[..], &mut buf[..])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }
