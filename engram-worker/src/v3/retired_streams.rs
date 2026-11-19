@@ -17,6 +17,10 @@ struct Cursor {
     #[serde(with = "serde_bytes")]
     module_tag: Vec<u8>,
     seq: u64,
+    #[serde(default)]
+    row_bytes: u64,
+    #[serde(default)]
+    charged_bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -39,6 +43,11 @@ struct Entry {
 struct Charge {
     used_bytes: u64,
     stream_bytes: u64,
+}
+
+struct Mismatch {
+    row_bytes: u64,
+    charged_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -107,7 +116,16 @@ fn finish<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
     Ok(())
 }
 
-fn page<B: SqlBackend>(rows: &SqlRows<B>, cursor: Option<Cursor>, limit: usize, now: u64) -> R<()> {
+fn page<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    cursor: Option<Cursor>,
+    limit: usize,
+    now: u64,
+) -> R<Option<Mismatch>> {
+    let (previous_row_bytes, previous_charge, resuming) = match &cursor {
+        Some(cursor) => (cursor.row_bytes, cursor.charged_bytes, true),
+        None => (0, 0, false),
+    };
     let (predicate, args) = match cursor {
         Some(cursor) => (
             "WHERE (writer,module_tag,seq)>(?,?,?)",
@@ -131,16 +149,30 @@ fn page<B: SqlBackend>(rows: &SqlRows<B>, cursor: Option<Cursor>, limit: usize, 
         Err(error) => return Err(error),
     };
     let charge = read_charge(rows)?;
-    let refund = entries.iter().try_fold(0u64, |sum, entry| {
+    let charged_bytes = if resuming {
+        previous_charge
+    } else {
+        charge.stream_bytes
+    };
+    let page_bytes = entries.iter().try_fold(0u64, |sum, entry| {
         sum.checked_add(entry.bytes)
             .ok_or_else(|| error("retired stream byte total overflow"))
     })?;
-    if charge.stream_bytes < refund || charge.used_bytes < refund {
-        return Err(error("retired stream charge is smaller than its rows"));
-    }
-    if entries.len() < limit && charge.stream_bytes != refund {
-        return Err(error("retired stream charge disagrees with its rows"));
-    }
+    let row_bytes = previous_row_bytes
+        .checked_add(page_bytes)
+        .ok_or_else(|| error("retired stream byte total overflow"))?;
+    let complete = entries.len() < limit;
+
+    // The old counter is the charge authority. A drifted row total must not
+    // block every later alarm, and neither register may wrap below zero.
+    let refund = page_bytes.min(charge.stream_bytes).min(charge.used_bytes);
+    let stream_after = charge.stream_bytes - refund;
+    let used_after = charge.used_bytes - refund;
+    let (new_used, new_stream) = if complete {
+        (used_after - stream_after.min(used_after), 0)
+    } else {
+        (used_after, stream_after)
+    };
 
     if !entries.is_empty() {
         exec(
@@ -150,21 +182,25 @@ fn page<B: SqlBackend>(rows: &SqlRows<B>, cursor: Option<Cursor>, limit: usize, 
             ),
             &args,
         )?;
-        let refund_param = SqlParam::Integer(i64::try_from(refund).map_err(error)?);
-        crate::rows_sql::usage_rows::observe_gauge(
-            rows,
-            charge.used_bytes - refund,
-            rows.request_time(),
-        )?;
+    }
+    if new_used != charge.used_bytes || new_stream != charge.stream_bytes {
+        crate::rows_sql::usage_rows::observe_gauge(rows, new_used, rows.request_time())?;
         exec(
             rows,
-            "UPDATE v2_registers SET used_bytes=used_bytes-?,stream_bytes=stream_bytes-? WHERE id=1",
-            &[refund_param.clone(), refund_param],
+            "UPDATE v2_registers SET used_bytes=?,stream_bytes=? WHERE id=1",
+            &[
+                SqlParam::Integer(i64::try_from(new_used).map_err(error)?),
+                SqlParam::Integer(i64::try_from(new_stream).map_err(error)?),
+            ],
         )?;
     }
 
-    if entries.len() < limit {
-        return finish(rows);
+    if complete {
+        finish(rows)?;
+        return Ok((row_bytes != charged_bytes).then_some(Mismatch {
+            row_bytes,
+            charged_bytes,
+        }));
     }
     let last = entries
         .last()
@@ -173,6 +209,8 @@ fn page<B: SqlBackend>(rows: &SqlRows<B>, cursor: Option<Cursor>, limit: usize, 
         writer: last.writer.clone(),
         module_tag: last.module_tag.clone(),
         seq: last.seq,
+        row_bytes,
+        charged_bytes,
     })
     .map_err(error)?;
     exec(
@@ -184,7 +222,7 @@ fn page<B: SqlBackend>(rows: &SqlRows<B>, cursor: Option<Cursor>, limit: usize, 
             SqlParam::Integer(TASK),
         ],
     )?;
-    Ok(())
+    Ok(None)
 }
 
 /// Run one due page. The caller invokes this before every other alarm task,
@@ -209,7 +247,13 @@ pub(crate) fn run_due<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<Run> {
         .cursor
         .map(|cursor| serde_json::from_str(&cursor).map_err(error))
         .transpose()?;
-    rows.atomic(|| page(rows, cursor, PAGE, now))?;
+    let mismatch = rows.atomic(|| page(rows, cursor, PAGE, now))?;
+    if let Some(mismatch) = mismatch {
+        crate::do_rows::log_line(&format!(
+            "{{\"engram_retired_stream_mismatch\":1,\"row_bytes\":{},\"stream_bytes\":{}}}",
+            mismatch.row_bytes, mismatch.charged_bytes
+        ));
+    }
     Ok(Run::Page)
 }
 
@@ -253,6 +297,36 @@ mod tests {
 
     fn count(rows: &SqlRows<Sqlite>, sql: &str) -> u64 {
         query::<_, Count>(rows, sql, &[]).unwrap()[0].n
+    }
+
+    fn seed_entries(rows: &SqlRows<Sqlite>, count: u64) {
+        exec(
+            rows,
+            &format!(
+                "WITH RECURSIVE seqs(seq) AS (VALUES(1) UNION ALL SELECT seq+1 FROM seqs WHERE seq<{count}) INSERT INTO v2_stream_entries(writer,module_tag,seq,digest,wire) SELECT zeroblob(16),zeroblob(32),seq,zeroblob(32),zeroblob(1) FROM seqs"
+            ),
+            &[],
+        )
+        .unwrap();
+        exec(
+            rows,
+            &format!(
+                "INSERT INTO v2_stream_heads(writer,module_tag,head) VALUES(zeroblob(16),zeroblob(32),{count})"
+            ),
+            &[],
+        )
+        .unwrap();
+    }
+
+    fn seed_charge(rows: &SqlRows<Sqlite>, used: u64, stream: u64, wrapper: u64) {
+        exec(
+            rows,
+            &format!(
+                "INSERT INTO v2_registers(id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,stream_bytes,wrapper_bytes) VALUES(1,{used},1000,0,0,0,0,0,{stream},{wrapper})"
+            ),
+            &[],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -311,6 +385,52 @@ mod tests {
         let third = rows(&backend, "cleanup-completed-restart");
         assert_eq!(run_due(&third, 13).unwrap(), Run::Complete);
         assert_eq!(read_charge(&third).unwrap().used_bytes, WRAPPERS);
+    }
+
+    #[test]
+    fn cleanup_refunds_a_larger_counter_and_logs_one_mismatch() {
+        let backend = Arc::new(Sqlite::new());
+        let rows = account(&backend);
+        seed_entries(&rows, PAGE as u64 + 1);
+        seed_charge(&rows, 324, 300, 24);
+        arm(&rows, 1).unwrap();
+
+        let (runs, logs) = crate::do_rows::capture_logs(|| {
+            (run_due(&rows, 1).unwrap(), run_due(&rows, 2).unwrap())
+        });
+        assert_eq!(runs, (Run::Page, Run::Page));
+        assert_eq!(
+            logs,
+            [r#"{"engram_retired_stream_mismatch":1,"row_bytes":257,"stream_bytes":300}"#]
+        );
+        let charge = read_charge(&rows).unwrap();
+        assert_eq!(charge.stream_bytes, 0);
+        assert_eq!(charge.used_bytes, 24);
+        assert_eq!(run_due(&rows, 3).unwrap(), Run::Complete);
+    }
+
+    #[test]
+    fn cleanup_clamps_a_smaller_counter_without_negative_registers() {
+        let backend = Arc::new(Sqlite::new());
+        let rows = account(&backend);
+        seed_entries(&rows, PAGE as u64 + 1);
+        // The counter is below the row bytes, and used_bytes is lower still:
+        // both subtraction points must clamp rather than wrapping or stopping.
+        seed_charge(&rows, 1, 2, 0);
+        arm(&rows, 1).unwrap();
+
+        let (runs, logs) = crate::do_rows::capture_logs(|| {
+            (run_due(&rows, 1).unwrap(), run_due(&rows, 2).unwrap())
+        });
+        assert_eq!(runs, (Run::Page, Run::Page));
+        assert_eq!(
+            logs,
+            [r#"{"engram_retired_stream_mismatch":1,"row_bytes":257,"stream_bytes":2}"#]
+        );
+        let charge = read_charge(&rows).unwrap();
+        assert_eq!(charge.stream_bytes, 0);
+        assert_eq!(charge.used_bytes, 0);
+        assert_eq!(run_due(&rows, 3).unwrap(), Run::Complete);
     }
 
     #[test]
