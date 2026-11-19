@@ -577,9 +577,11 @@ mod tests {
 
     #[test]
     fn managed_settings_path_uses_the_published_home_and_refuses_relative_paths() {
+        // An absolute root on every platform; "/x" has no drive on Windows.
+        let home = std::env::temp_dir();
         assert_eq!(
-            managed_settings_path_from_home("/x".into()),
-            Some(PathBuf::from("/x/cortexkit/engram.jsonc"))
+            managed_settings_path_from_home(home.to_string_lossy().into_owned()),
+            Some(home.join("cortexkit/engram.jsonc"))
         );
         assert_eq!(managed_settings_path_from_home("relative".into()), None);
         assert_eq!(managed_settings_path_from_home(".config".into()), None);
