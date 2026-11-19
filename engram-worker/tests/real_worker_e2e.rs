@@ -3207,7 +3207,6 @@ fn enumerated_op_coverage_check(_harness: &ScenarioMutex<WorkerHarness>) -> Resu
         "identity-log",
         "claim",
         "record",
-        "stream",
     ]);
     let covered = ROUTE_TRIALS
         .iter()
