@@ -25,43 +25,12 @@ enum Outcome {
     Unchanged,
 }
 
-struct Selection<'a> {
-    source: &'a Path,
-    ignored_legacy: Option<&'a Path>,
-}
-
-pub(super) fn convert_user_file(
-    current: &Current,
-    canonical: &Path,
-    legacy: Option<&Path>,
-    data_dir: &Path,
-) -> bool {
-    let selection = match select_source(canonical, legacy) {
-        Ok(selection) => selection,
-        Err(reason) => return refuse(current, canonical, reason),
-    };
-    if let Some(ignored) = selection.ignored_legacy {
-        eprintln!(
-            "engram: legacy settings ignored: {}; using canonical {}",
-            ignored.display(),
-            canonical.display()
-        );
-    }
-    let moved = selection.source != canonical;
-    match convert_file(selection.source, canonical, data_dir) {
-        Ok(Outcome::Converted(backup)) if moved => {
-            eprintln!(
-                "engram: settings converted and moved: {} -> {}; original saved to {}",
-                selection.source.display(),
-                canonical.display(),
-                backup.display()
-            );
-            true
-        }
+pub(super) fn convert_user_file(current: &Current, path: &Path, data_dir: &Path) -> bool {
+    match convert_file(path, data_dir) {
         Ok(Outcome::Converted(backup)) => {
             eprintln!(
                 "engram: settings converted: {}; original saved to {}",
-                canonical.display(),
+                path.display(),
                 backup.display()
             );
             true
@@ -69,68 +38,31 @@ pub(super) fn convert_user_file(
         Ok(Outcome::Unchanged) => {
             eprintln!(
                 "engram: settings conversion: {}: nothing to convert",
-                canonical.display()
+                path.display()
             );
             true
         }
-        Err(reason) => refuse(current, canonical, reason),
+        Err(reason) => {
+            current.refuse(format!(
+                "settings conversion refused for {}: {reason}; settings need attention",
+                path.display()
+            ));
+            false
+        }
     }
 }
 
-fn refuse(current: &Current, canonical: &Path, reason: String) -> bool {
-    current.refuse(format!(
-        "settings conversion refused for {}: {reason}; settings need attention",
-        canonical.display()
-    ));
-    false
-}
-
-fn select_source<'a>(
-    canonical: &'a Path,
-    legacy: Option<&'a Path>,
-) -> Result<Selection<'a>, String> {
-    let legacy = legacy.filter(|legacy| *legacy != canonical);
-    let canonical_exists = file_exists(canonical)?;
-    let legacy_exists = legacy.map(file_exists).transpose()?.unwrap_or(false);
-    Ok(if canonical_exists {
-        Selection {
-            source: canonical,
-            ignored_legacy: legacy.filter(|_| legacy_exists),
-        }
-    } else if legacy_exists {
-        Selection {
-            source: legacy.expect("a legacy file exists"),
-            ignored_legacy: None,
-        }
-    } else {
-        Selection {
-            source: canonical,
-            ignored_legacy: None,
-        }
-    })
-}
-
-fn file_exists(path: &Path) -> Result<bool, String> {
-    match fs::metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!("could not inspect {}: {error}", path.display())),
-    }
-}
-
-fn convert_file(source: &Path, canonical: &Path, data_dir: &Path) -> Result<Outcome, String> {
-    let metadata = match fs::metadata(source) {
+fn convert_file(path: &Path, data_dir: &Path) -> Result<Outcome, String> {
+    let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Outcome::Unchanged),
         Err(error) => return Err(format!("could not inspect the existing file: {error}")),
     };
-    let (mut document, old) =
-        subc_jsonc::read_document(source).map_err(|error| error.to_string())?;
+    let (mut document, old) = subc_jsonc::read_document(path).map_err(|error| error.to_string())?;
     let original = document.as_bytes().to_vec();
     let edits =
         convert(&old).map_err(|_| "the existing settings shape is unrecognized".to_owned())?;
-    let moved = source != canonical;
-    if edits.is_empty() && !moved {
+    if edits.is_empty() {
         return Ok(Outcome::Unchanged);
     }
 
@@ -149,43 +81,8 @@ fn convert_file(source: &Path, canonical: &Path, data_dir: &Path) -> Result<Outc
     }
 
     let backup = save_backup(data_dir, &original)?;
-    if let Err(reason) = replace_settings(canonical, &document, metadata.permissions()) {
-        return Err(if moved {
-            rollback_new_file(canonical, reason)
-        } else {
-            reason
-        });
-    }
-    if moved {
-        if let Err(error) = remove_legacy(source) {
-            let reason = format!(
-                "could not remove the legacy settings {} after writing {}: {error}",
-                source.display(),
-                canonical.display()
-            );
-            return Err(rollback_new_file(canonical, reason));
-        }
-    }
+    replace_settings(path, &document, metadata.permissions())?;
     Ok(Outcome::Converted(backup))
-}
-
-fn rollback_new_file(canonical: &Path, reason: String) -> String {
-    match fs::remove_file(canonical) {
-        Ok(()) => reason,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => reason,
-        Err(error) => format!(
-            "{reason}; removing the incomplete canonical file {} also failed: {error}",
-            canonical.display()
-        ),
-    }
-}
-
-fn remove_legacy(path: &Path) -> io::Result<()> {
-    #[cfg(test)]
-    if FAIL_NEXT_REMOVE.with(|flag| flag.replace(false)) {
-        return Err(io::Error::other("injected legacy settings removal failure"));
-    }
-    fs::remove_file(path)
 }
 
 fn apply_edit(document: &mut String, edit: Edit) -> Result<(), String> {
@@ -382,7 +279,6 @@ fn rename(temporary: &Path, path: &Path) -> io::Result<()> {
 thread_local! {
     static FAIL_NEXT_EDIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_NEXT_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static FAIL_NEXT_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -420,7 +316,7 @@ mod tests {
         }
 
         fn convert(&self) {
-            convert_user_file(&self.state.settings, &self.path, None, &self.data_dir);
+            convert_user_file(&self.state.settings, &self.path, &self.data_dir);
         }
     }
 
@@ -545,114 +441,6 @@ mod tests {
         assert_eq!(fs::read(&fixture.path).unwrap(), original.as_bytes());
         assert_eq!(fs::read(&data_dir).unwrap(), b"occupied");
         assert_health_names(&fixture.state, "module data directory");
-    }
-
-    #[test]
-    fn legacy_windows_location_moves_to_the_canonical_path() {
-        let root = cortexkit_test_support::ScratchDir::new("engram-settings-move");
-        let canonical = root.join("canonical-home/cortexkit/engram.jsonc");
-        let legacy = root.join("windows-appdata/cortexkit/engram.jsonc");
-        let data_dir = root.join("data/cortexkit/engram");
-        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        let original = concat!(
-            "{ // keep this comment\n",
-            "  \"workerUrl\": \"https://worker.example\",\n",
-            "  \"restoreKinds\": {\"session\": [{\"module\": \"broca\"}]},\n",
-            "  \"jwtPath\": \"retired.jwt\"\n",
-            "}\n"
-        );
-        fs::write(&legacy, original).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&legacy, fs::Permissions::from_mode(0o640)).unwrap();
-        }
-        let state = EngramState::default();
-
-        assert!(convert_user_file(
-            &state.settings,
-            &canonical,
-            Some(&legacy),
-            &data_dir,
-        ));
-
-        assert!(!legacy.exists());
-        let converted = fs::read(&canonical).unwrap();
-        let text = std::str::from_utf8(&converted).unwrap();
-        assert!(text.contains("// keep this comment"));
-        assert_eq!(
-            parse(text).unwrap()["restoreKinds"],
-            json!([{"kind":"session", "participants":[{"module":"broca"}]}])
-        );
-        let backups = backups(&data_dir);
-        assert_eq!(backups.len(), 1);
-        assert_eq!(fs::read(&backups[0]).unwrap(), original.as_bytes());
-        assert!(state.settings.error().is_none());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&canonical).unwrap().permissions().mode() & 0o777,
-                0o640
-            );
-        }
-    }
-
-    #[test]
-    fn canonical_file_wins_and_the_legacy_file_is_left_untouched() {
-        let root = cortexkit_test_support::ScratchDir::new("engram-settings-canonical-wins");
-        let canonical = root.join("canonical-home/cortexkit/engram.jsonc");
-        let legacy = root.join("windows-appdata/cortexkit/engram.jsonc");
-        let data_dir = root.join("data/cortexkit/engram");
-        fs::create_dir_all(canonical.parent().unwrap()).unwrap();
-        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        let canonical_old = "{\"workerUrl\":\"https://canonical.example\",\"jwtPath\":\"old\"}";
-        let legacy_old = "{\"workerUrl\":\"https://legacy.example\",\"jwtPath\":\"old\"}";
-        fs::write(&canonical, canonical_old).unwrap();
-        fs::write(&legacy, legacy_old).unwrap();
-        let state = EngramState::default();
-
-        assert!(convert_user_file(
-            &state.settings,
-            &canonical,
-            Some(&legacy),
-            &data_dir,
-        ));
-
-        assert_eq!(fs::read(&legacy).unwrap(), legacy_old.as_bytes());
-        assert_eq!(
-            parse(std::str::from_utf8(&fs::read(&canonical).unwrap()).unwrap()).unwrap()
-                ["workerUrl"],
-            json!("https://canonical.example")
-        );
-        let backups = backups(&data_dir);
-        assert_eq!(backups.len(), 1);
-        assert_eq!(fs::read(&backups[0]).unwrap(), canonical_old.as_bytes());
-    }
-
-    #[test]
-    fn failed_legacy_removal_rolls_back_the_new_canonical_file() {
-        let root = cortexkit_test_support::ScratchDir::new("engram-settings-move-rollback");
-        let canonical = root.join("canonical-home/cortexkit/engram.jsonc");
-        let legacy = root.join("windows-appdata/cortexkit/engram.jsonc");
-        let data_dir = root.join("data/cortexkit/engram");
-        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        let original = "{\"jwtPath\":\"retired.jwt\"}\n";
-        fs::write(&legacy, original).unwrap();
-        let state = EngramState::default();
-        FAIL_NEXT_REMOVE.with(|flag| flag.set(true));
-
-        assert!(!convert_user_file(
-            &state.settings,
-            &canonical,
-            Some(&legacy),
-            &data_dir,
-        ));
-
-        assert_eq!(fs::read(&legacy).unwrap(), original.as_bytes());
-        assert!(!canonical.exists());
-        assert_eq!(backups(&data_dir).len(), 1);
-        assert_health_names(&state, "injected legacy settings removal failure");
     }
 
     #[test]

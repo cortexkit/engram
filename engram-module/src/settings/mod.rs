@@ -47,12 +47,15 @@ fn config_declaration(path: Option<&Path>) -> Result<ConfigDeclareRequest, Strin
     let path = path
         .and_then(Path::to_str)
         .filter(|path| Path::new(path).is_absolute())
-        .ok_or_else(|| {
-            "cannot declare engram.jsonc: the configuration home has no absolute UTF-8 path"
-                .to_owned()
-        })?;
+        .ok_or_else(managed_settings_path_error)?;
     let _ = schema();
     Ok(ConfigDeclareRequest::new(schema_json(), path, vec![]))
+}
+
+pub(super) fn managed_settings_path_error() -> String {
+    "cannot declare engram.jsonc: the configuration home has no absolute UTF-8 path; \
+     settings need attention"
+        .to_owned()
 }
 
 #[derive(Default)]

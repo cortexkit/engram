@@ -461,6 +461,31 @@ fn disabled_activation_never_converts_an_old_file() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn relative_managed_path_is_refused_as_needing_attention() {
+    let state = new_state();
+    let (writer, _outgoing) = mpsc::channel(1);
+    let session = Session::new(
+        MODULE.into(),
+        PROTOCOL_VERSION,
+        &[CONFIG_GATE_CAPABILITY.into()],
+        true,
+    );
+
+    assert!(session
+        .start_in_data_dir(
+            Arc::clone(&state),
+            writer,
+            Some(Path::new("relative/engram.jsonc")),
+            Path::new("unused-data"),
+        )
+        .is_none());
+
+    let error = state.settings.error().unwrap();
+    assert!(error.contains("absolute"), "{error}");
+    assert!(error.contains("settings need attention"), "{error}");
+}
+
 #[tokio::test]
 async fn old_jsonc_converts_once_with_comments_and_private_original_backup() {
     let root = crate::test_support::short_test_dir("convert-once");

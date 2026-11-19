@@ -323,15 +323,12 @@ fn parse_template(value: &serde_json::Value, field: &str) -> Result<String, Conf
 /// `$HOME/.config`. An EMPTY variable counts as unset on every rung, as
 /// the daemon's `non_empty_os_var` does.
 ///
-/// This is a copy of the daemon's ladder, not a call: subc exposes no
-/// reader-shaped config-home helper yet (one is owed in
-/// cortexkit-store-types; this becomes a call when it lands). Until
-/// then a divergence is silent by construction -- engram would read a
-/// config nobody edits while the daemon reads the one the operator
-/// wrote -- so the rungs and their guards are mirrored exactly and
-/// dated. The platform guard is a parameter so both arms are testable
-/// from any host. Last re-derived against subc-core 2026-09-06, where
-/// two rungs were missing and empty variables were honoured as paths.
+/// `cortexkit_store_types::resolve_config_home` now publishes the daemon's
+/// ladder, but it returns a relative `.config` when no rung is set. This legacy
+/// reader instead returns `None`, and it accepts relative XDG values for
+/// compatibility. Replacing this function would change those behaviors, so the
+/// legacy copy remains while the managed path below uses the published helper.
+/// The platform guard is a parameter so both arms are testable from any host.
 #[cfg(not(test))]
 pub fn config_home() -> Option<PathBuf> {
     config_home_from(&|key| std::env::var_os(key), cfg!(windows))
@@ -368,24 +365,18 @@ pub fn default_path() -> Option<PathBuf> {
     Some(config_home()?.join("cortexkit/engram.jsonc"))
 }
 
-/// The only user file the daemon accepts for managed Engram settings.
+/// The user file the daemon accepts for managed Engram settings.
 ///
-/// Unlike the legacy reader, this deliberately has no APPDATA or USERPROFILE
-/// fallback: the daemon refuses a declaration naming any other user-file path
-/// with `path_invalid`. Managed startup handles relocating an old Windows file
-/// separately; it must not declare that old path.
+/// `resolve_config_home` is the daemon's published mirror of its config-home
+/// ladder, including its Windows rungs. The daemon refuses a relative
+/// declaration path with `path_invalid`, so this wrapper reports it as unavailable instead.
 pub fn managed_settings_path() -> Option<PathBuf> {
-    managed_settings_path_from(&|key| std::env::var_os(key))
+    managed_settings_path_from_home(cortexkit_store_types::resolve_config_home())
 }
 
-pub(crate) fn managed_settings_path_from(
-    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    let env = |key| env(key).filter(|value| !value.is_empty());
-    let home = env("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(home.join("cortexkit/engram.jsonc"))
+fn managed_settings_path_from_home(home: String) -> Option<PathBuf> {
+    let path = PathBuf::from(home).join("cortexkit/engram.jsonc");
+    path.is_absolute().then_some(path)
 }
 
 /// Walks a JSON document only to refuse an object that names a key twice, at
@@ -585,30 +576,13 @@ mod tests {
     }
 
     #[test]
-    fn managed_settings_path_ignores_legacy_windows_config_homes() {
-        let e = env_of(&[
-            ("XDG_CONFIG_HOME", "/x"),
-            ("APPDATA", "C:\\a"),
-            ("HOME", "/h"),
-        ]);
+    fn managed_settings_path_uses_the_published_home_and_refuses_relative_paths() {
         assert_eq!(
-            managed_settings_path_from(&e),
+            managed_settings_path_from_home("/x".into()),
             Some(PathBuf::from("/x/cortexkit/engram.jsonc"))
         );
-        let e = env_of(&[
-            ("XDG_CONFIG_HOME", ""),
-            ("APPDATA", "C:\\a"),
-            ("USERPROFILE", "C:\\u"),
-            ("HOME", "/h"),
-        ]);
-        assert_eq!(
-            managed_settings_path_from(&e),
-            Some(PathBuf::from("/h/.config/cortexkit/engram.jsonc"))
-        );
-        assert_eq!(
-            managed_settings_path_from(&env_of(&[("APPDATA", "C:\\a")])),
-            None
-        );
+        assert_eq!(managed_settings_path_from_home("relative".into()), None);
+        assert_eq!(managed_settings_path_from_home(".config".into()), None);
     }
 
     fn tmp(name: &str, content: &str) -> PathBuf {

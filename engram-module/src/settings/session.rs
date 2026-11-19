@@ -23,6 +23,7 @@ use tokio::{
 
 use super::{
     config_apply, config_declaration, config_files, config_files_live, config_review, conversion,
+    managed_settings_path_error,
 };
 use crate::{control_flags, EngramState};
 
@@ -101,11 +102,11 @@ impl Session {
         }
         if !self.managed {
             if let Some(path) = managed_path {
-                if conversion::convert_user_file(&state.settings, path, legacy_path, data_dir) {
+                if conversion::convert_user_file(&state.settings, path, data_dir) {
                     config_files(&state.settings, Some(path));
                 }
             } else {
-                config_files(&state.settings, None);
+                state.settings.refuse(managed_settings_path_error());
             }
             return None;
         }
@@ -114,7 +115,7 @@ impl Session {
                 // Conversion finishes (or reports why it refused) before the
                 // daemon reviews this file against the managed schema.
                 if let Some(path) = managed_path {
-                    conversion::convert_user_file(&state.settings, path, legacy_path, data_dir);
+                    conversion::convert_user_file(&state.settings, path, data_dir);
                 }
                 let session = Arc::clone(self);
                 Some(tokio::spawn(async move {
