@@ -6234,25 +6234,6 @@ async fn await_cut(
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
-async fn stop_supervised_door(
-    daemon: &support::TestDaemon,
-    module: &subc_daemon::SupervisedModule,
-) {
-    let pid = module.status().unwrap().pid.unwrap();
-    assert!(std::process::Command::new("kill")
-        .args(["-KILL", &pid.to_string()])
-        .status()
-        .unwrap()
-        .success());
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-    while daemon.registry.get_module(MODULE_ID).unwrap().is_some() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "source registration did not clear"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-}
 
 /// An agent with no sessions moves with a cut naming no items. Every step of
 /// the move must work for it against the real Worker: seal and publish on A,
