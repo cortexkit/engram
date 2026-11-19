@@ -103,8 +103,6 @@ mod recovery_routes;
 pub(crate) mod restore_routes;
 #[path = "roster_routes.rs"]
 mod roster_routes;
-#[path = "stream_routes.rs"]
-mod stream_routes;
 #[path = "sync_routes.rs"]
 mod sync_routes;
 #[path = "wrapper_row_routes.rs"]
@@ -237,9 +235,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
 ) -> Option<Result<Response>> {
     let path = req.path();
     if let Err(error) = rows.prepare_publish_schema() {
-        if let Some(route) = stream_routes::route_name(&path) {
-            return Some(stream_routes::unavailable(route, &error).response());
-        }
         if matches!(
             path.trim_matches('/').split('/').nth(2),
             Some("identity-log" | "record")
@@ -251,15 +246,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             );
         }
         return Some(crate::internal_error(&path, &error));
-    }
-    // Removed devices may replay an exact append without effects; fresh inserts
-    // are refused by the core decision. Stream reads and heads require current
-    // membership inside their routes, before accessing stream rows.
-    if let Some(response) = stream_routes::dispatch(req, rows, account_do).await {
-        return Some(named(
-            stream_routes::route_name(&path).unwrap_or("stream"),
-            response,
-        ));
     }
     if req.method() == Method::Post && path.ends_with("/meter") {
         return Some(record_edge_meter(req, rows, account_do).await);

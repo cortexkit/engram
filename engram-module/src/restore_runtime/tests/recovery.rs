@@ -1122,7 +1122,6 @@ async fn restore_recovery_pending_serves_health_and_status_but_no_work() {
     for kind in [
         agent_sync::BindingKind::AgentSync,
         agent_sync::BindingKind::SessionDoor,
-        agent_sync::BindingKind::DeviceStreams,
     ] {
         state.agent_routes.lock().unwrap().insert(
             8,

@@ -109,9 +109,6 @@ struct Progress {
     table: usize,
     tasks_done: bool,
     task_cursor: Option<(i64, String)>,
-    streams_done: bool,
-    stream_cursor: Option<(Vec<u8>, Vec<u8>, u64)>,
-    stream_bytes: u64,
     wrappers_done: bool,
     wrapper_cursor: Option<Vec<u8>>,
     wrapper_bytes: u64,
@@ -127,7 +124,7 @@ struct Progress {
 
 /// The checkpoint kept in `backup_wipe_progress` after the wipe pages finish
 /// while pre-wipe receipts can still land bytes. The wipe fence is lifted
-/// (`backup_wiping=0`), so account, stream and record routes work, but
+/// (`backup_wiping=0`), so account and record routes work, but
 /// `v3_ready` stays 0 until `drain` has removed every late arrival.
 #[derive(Default, Serialize, Deserialize)]
 struct Drain {
@@ -230,14 +227,17 @@ pub(crate) fn lifecycle(
 
 // The pre-removal Worker at 305e5f61 defined 0–14 and 20–23; 15–19
 // and 24–99 were reserved and never written. The whole retired namespace
-// has no executor now, except usage drain/seal (20/22), which we keep.
+// has no executor now, except usage drain/seal (20/22) and the one-time
+// retired-table cleanup (99), which we keep.
 const LEGACY_TASK_KINDS: std::ops::RangeInclusive<i64> = 0..=99;
 
 fn delete_raw_task(kind: i64) -> R<bool> {
     use super::{retention, sessions, settlement};
     match kind {
         crate::rows_sql::usage_rows::USAGE_DRAIN_TASK
-        | crate::rows_sql::usage_rows::HELD_SEAL_TASK => Ok(false),
+        | crate::rows_sql::usage_rows::HELD_SEAL_TASK
+        // The cleanup must finish before this wipe can rebuild used_bytes.
+        | crate::rows_sql::task_kinds::RETIRED_STREAM_CLEANUP => Ok(false),
         kind if LEGACY_TASK_KINDS.contains(&kind) => Ok(true),
         retention::TASK
         | retention::SWEEP_TASK
@@ -331,42 +331,6 @@ fn sql_page<B: SqlBackend>(
         if let Some(task) = tasks.last() {
             p.task_cursor = Some((task.kind, task.task_key.clone()));
         }
-    } else if !p.streams_done {
-        #[derive(Deserialize)]
-        struct Stream {
-            #[serde(with = "serde_bytes")]
-            writer: Vec<u8>,
-            #[serde(with = "serde_bytes")]
-            module_tag: Vec<u8>,
-            seq: u64,
-            bytes: u64,
-        }
-        if exists(rows, "v2_stream_entries")? {
-            let (predicate, args) = match &p.stream_cursor {
-                Some((writer, tag, seq)) => (
-                    "WHERE (writer,module_tag,seq)>(?,?,?)",
-                    vec![
-                        writer.clone().into(),
-                        tag.clone().into(),
-                        (*seq).try_into()?,
-                    ],
-                ),
-                None => ("", vec![]),
-            };
-            let page = query::<_, Stream>(rows, &format!("SELECT writer,module_tag,seq,length(wire) AS bytes FROM v2_stream_entries {predicate} ORDER BY writer,module_tag,seq LIMIT 256"), &args)?;
-            for row in &page {
-                p.stream_bytes = p
-                    .stream_bytes
-                    .checked_add(row.bytes)
-                    .ok_or_else(|| RowsError::Storage("stream bytes overflow".into()))?;
-            }
-            p.streams_done = page.len() < PAGE;
-            if let Some(row) = page.last() {
-                p.stream_cursor = Some((row.writer.clone(), row.module_tag.clone(), row.seq));
-            }
-        } else {
-            p.streams_done = true;
-        }
     } else if !p.wrappers_done {
         #[derive(Deserialize)]
         struct Wrapper {
@@ -423,10 +387,7 @@ fn create_v3_schema<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
 }
 
 fn finish_backup_wipe<B: SqlBackend>(rows: &SqlRows<B>, p: &Progress, now: u64) -> R<()> {
-    let used = p
-        .stream_bytes
-        .checked_add(p.wrapper_bytes)
-        .ok_or_else(|| RowsError::Storage("kept bytes overflow".into()))?;
+    let used = p.wrapper_bytes;
     let drain = (p.upload_deadline > now)
         .then(|| {
             serde_json::to_string(&Drain {
@@ -439,7 +400,7 @@ fn finish_backup_wipe<B: SqlBackend>(rows: &SqlRows<B>, p: &Progress, now: u64) 
     if drain.is_none() {
         create_v3_schema(rows)?;
     }
-    exec(rows, "UPDATE v2_registers SET used_bytes=?,stream_bytes=?,wrapper_bytes=?,current_rank=0,unspent_allotment=0,claimed_bytes=0,claimed_objects=0,pending_claim_bytes=0,pending_claim_objects=0,abandoned_kept_bytes=0,abandoned_kept_objects=0,deleting_bytes=0,deleting_objects=0,uploaded_bytes=0,unknown_bytes=0,unknown_objects=0,open_claim_count=0,in_flight_deletion_count=0,event_seq=0,watermark=0,halted=0,v3_ready=?,backup_wiping=0,backup_wipe_progress=? WHERE id=1", &[used.try_into()?,p.stream_bytes.try_into()?,p.wrapper_bytes.try_into()?,i64::from(drain.is_none()).into(),drain.map_or(SqlParam::Null, SqlParam::Text)])?;
+    exec(rows, "UPDATE v2_registers SET used_bytes=?,wrapper_bytes=?,current_rank=0,unspent_allotment=0,claimed_bytes=0,claimed_objects=0,pending_claim_bytes=0,pending_claim_objects=0,abandoned_kept_bytes=0,abandoned_kept_objects=0,deleting_bytes=0,deleting_objects=0,uploaded_bytes=0,unknown_bytes=0,unknown_objects=0,open_claim_count=0,in_flight_deletion_count=0,event_seq=0,watermark=0,halted=0,v3_ready=?,backup_wiping=0,backup_wipe_progress=? WHERE id=1", &[used.try_into()?,p.wrapper_bytes.try_into()?,i64::from(drain.is_none()).into(),drain.map_or(SqlParam::Null, SqlParam::Text)])?;
     if p.upload_deadline > now {
         exec(
             rows,
@@ -598,10 +559,10 @@ pub(crate) async fn drain<B: SqlBackend + 'static>(
             create_v3_schema(rows)?;
             // The v3 counters stayed zero since the wipe: nothing could be
             // claimed while the account was not ready, and late uploads
-            // never touch registers. The kept charge is streams and wrappers.
+            // never touch registers. The only kept charge is wrappers.
             exec(
                 rows,
-                "UPDATE v2_registers SET used_bytes=stream_bytes+wrapper_bytes,v3_ready=1,backup_wipe_progress=NULL WHERE id=1 AND backup_wiping=0 AND v3_ready=0",
+                "UPDATE v2_registers SET used_bytes=wrapper_bytes,v3_ready=1,backup_wipe_progress=NULL WHERE id=1 AND backup_wiping=0 AND v3_ready=0",
                 &[],
             )?;
             clear_task()
@@ -841,6 +802,7 @@ mod tests {
         for kind in 0..=14 {
             assert!(delete_raw_task(kind).unwrap());
         }
+        assert!(!delete_raw_task(crate::rows_sql::task_kinds::RETIRED_STREAM_CLEANUP).unwrap());
         assert!(delete_raw_task(999).is_err());
     }
 }

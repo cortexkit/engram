@@ -82,7 +82,7 @@ fn account_state_v3_empty_counts_and_generation_heads() {
         devices: vec![[2; 16], [1; 16], [3; 16]],
     })])
     .unwrap();
-    exec(&rows,"UPDATE v2_registers SET used_bytes=900,claimed_bytes=800,stream_bytes=10,wrapper_bytes=20,unspent_allotment=70,claimed_objects=10,pending_claim_objects=2,pending_claim_bytes=100,abandoned_kept_objects=1,abandoned_kept_bytes=50,deleting_objects=3,deleting_bytes=150 WHERE id=1",&[]);
+    exec(&rows,"UPDATE v2_registers SET used_bytes=890,claimed_bytes=800,wrapper_bytes=20,unspent_allotment=70,claimed_objects=10,pending_claim_objects=2,pending_claim_bytes=100,abandoned_kept_objects=1,abandoned_kept_bytes=50,deleting_objects=3,deleting_bytes=150 WHERE id=1",&[]);
     generation(&rows, 1, 58, 700, 0);
     generation(&rows, 2, 2, 800, 0);
     generation(&rows, 4, 3, 900, 1);
@@ -90,7 +90,7 @@ fn account_state_v3_empty_counts_and_generation_heads() {
     head(&rows, 2);
     head(&rows, 4);
     let populated = snapshot(&rows);
-    assert_eq!(populated["used_bytes"], 900);
+    assert_eq!(populated["used_bytes"], 890);
     assert_eq!(
         populated["objects"],
         serde_json::json!({"live":4,"delete_pending":3,"claimed":2})

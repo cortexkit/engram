@@ -363,8 +363,7 @@ fn state_counts_use_v3_registers_without_legacy_backup_tables() {
     ));
     rows.prepare_publish_schema().unwrap();
     rows.apply(&[Effect::UpdateRegisters(Registers {
-        used_bytes: 100,
-        stream_bytes: 5,
+        used_bytes: 95,
         wrapper_bytes: 5,
         quota_bytes: 1000,
         ..Default::default()

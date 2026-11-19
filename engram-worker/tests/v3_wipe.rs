@@ -661,61 +661,13 @@ impl Account {
             );
         }
     }
-    fn append_stream(&self, seq: u64) -> u64 {
-        use engram_core::device_stream::*;
-        let keys = StreamStableKeys::from_epoch_zero(Some(&[9; 32])).unwrap();
-        let tag = keys.module_tag("magic-context");
-        let plaintext = b"memory stream";
-        let wire = seal_stream(
-            StreamHeader {
-                common: CommonHeader {
-                    envelope_version: STREAM_VERSION,
-                    account_id: self.id,
-                    signer: self.key.verifying_key().to_bytes(),
-                    control_head: self.head,
-                    control_seq: self.seq - 1,
-                    key_id: KeyId { epoch: 0 },
-                    nonce: [7; 24],
-                },
-                writer: self.device,
-                module_tag: tag,
-                seq,
-                entry_digest: keys
-                    .entry_digest(&self.device, &tag, seq, plaintext)
-                    .unwrap(),
-            },
-            plaintext,
-            &[9; 32],
-            &self.key,
-        )
-        .unwrap()
-        .encode();
-        let append = StreamAppendRequest {
-            module_tag: tag,
-            seq,
-            fence: None,
-            entries: vec![wire.clone()],
-        }
-        .encode()
-        .unwrap();
-        success(
-            self.http()
-                .post(self.url("stream/append"))
-                .bearer_auth(self.client.worker_token().unwrap())
-                .body(append)
-                .send()
-                .unwrap(),
-        );
-        wire.len() as u64
-    }
     fn uploaded_meter(&self) -> u64 {
         self.query("SELECT COALESCE(SUM(quantity),0) AS n FROM v2_usage_product_open WHERE resource='uploaded_bytes'")[0]["n"].as_u64().unwrap()
     }
 }
 
 #[test]
-fn g1a_publish_wipe_publish_resets_upload_meter_mark_and_charges_kept_families() {
-    use engram_core::device_stream::*;
+fn g1a_publish_wipe_publish_resets_upload_meter_mark_and_charges_wrapper() {
     let h = harness();
     let mut a = Account::new(&h);
     // Start from a ready account to isolate erasure from account enrollment.
@@ -738,57 +690,7 @@ fn g1a_publish_wipe_publish_resets_upload_meter_mark_and_charges_kept_families()
         0,
         "v3 commit leaves the retired journal at sequence zero"
     );
-    let keys = StreamStableKeys::from_epoch_zero(Some(&[9; 32])).unwrap();
-    let tag = keys.module_tag("magic-context");
-    let plaintext = b"memory stream";
-    let wire = seal_stream(
-        StreamHeader {
-            common: CommonHeader {
-                envelope_version: STREAM_VERSION,
-                account_id: a.id,
-                signer: a.key.verifying_key().to_bytes(),
-                control_head: a.head,
-                control_seq: a.seq - 1,
-                key_id: KeyId { epoch: 0 },
-                nonce: [7; 24],
-            },
-            writer: a.device,
-            module_tag: tag,
-            seq: 1,
-            entry_digest: keys.entry_digest(&a.device, &tag, 1, plaintext).unwrap(),
-        },
-        plaintext,
-        &[9; 32],
-        &a.key,
-    )
-    .unwrap()
-    .encode();
-    let append = StreamAppendRequest {
-        module_tag: tag,
-        seq: 1,
-        fence: None,
-        entries: vec![wire.clone()],
-    }
-    .encode()
-    .unwrap();
     let before = a.reg();
-    success(
-        a.http()
-            .post(a.url("stream/append"))
-            .bearer_auth(a.client.worker_token().unwrap())
-            .body(append)
-            .send()
-            .unwrap(),
-    );
-    let stream = a.reg();
-    assert_eq!(
-        stream["used_bytes"].as_u64().unwrap() - before["used_bytes"].as_u64().unwrap(),
-        wire.len() as u64
-    );
-    assert_eq!(
-        stream["stream_bytes"].as_u64().unwrap() - before["stream_bytes"].as_u64().unwrap(),
-        wire.len() as u64
-    );
     let mut wrapper = vec![7; 96];
     wrapper[..4].copy_from_slice(b"ENGW");
     expect(
@@ -799,11 +701,11 @@ fn g1a_publish_wipe_publish_resets_upload_meter_mark_and_charges_kept_families()
     );
     let bound = a.reg();
     assert_eq!(
-        bound["used_bytes"].as_u64().unwrap() - stream["used_bytes"].as_u64().unwrap(),
+        bound["used_bytes"].as_u64().unwrap() - before["used_bytes"].as_u64().unwrap(),
         96
     );
     assert_eq!(
-        bound["wrapper_bytes"].as_u64().unwrap() - stream["wrapper_bytes"].as_u64().unwrap(),
+        bound["wrapper_bytes"].as_u64().unwrap() - before["wrapper_bytes"].as_u64().unwrap(),
         96
     );
 }
@@ -1012,7 +914,6 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
     for name in [
         "v2_session_meta",
         "v2_reseed_pending",
-        "v2_stream_entries",
         "v2_wrappers",
         "v2_usage_origin",
         "v2_usage_product_origin",
@@ -1025,14 +926,13 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
     let retired_rows = DELETE_PAGE + 1;
     a.sql(format!("WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<{retired_rows}) INSERT INTO v2_retired SELECT printf('%08d',x),x FROM n"));
     assert_eq!(a.count("v2_retired"), retired_rows as u64);
-    a.sql("WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<600) INSERT INTO v2_stream_entries SELECT x'01',x'02',x,x'03',zeroblob(5) FROM n");
     a.sql("WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<600) INSERT INTO v2_wrappers SELECT CAST(printf('%08d',x) AS BLOB),x'03',7 FROM n");
     for kind in (0..=14).chain([100, 101, 102, 110, 120, 121]) {
         a.sql(format!(
             "INSERT OR REPLACE INTO v2_tasks VALUES({kind},'fixture',NULL,9999999999999)"
         ));
     }
-    a.sql("UPDATE v2_registers SET used_bytes=99999,current_rank=82,delete_episode_seq=73,retention_keep_generations=5,retention_keep_days=17,stream_bytes=88,wrapper_bytes=99,unspent_allotment=7,claimed_bytes=8,claimed_objects=9,pending_claim_bytes=10,pending_claim_objects=11,abandoned_kept_bytes=12,abandoned_kept_objects=13,deleting_bytes=14,deleting_objects=15,uploaded_bytes=12345,open_claim_count=16,in_flight_deletion_count=17,event_seq=18,watermark=19,halted=1");
+    a.sql("UPDATE v2_registers SET used_bytes=99999,current_rank=82,delete_episode_seq=73,retention_keep_generations=5,retention_keep_days=17,wrapper_bytes=99,unspent_allotment=7,claimed_bytes=8,claimed_objects=9,pending_claim_bytes=10,pending_claim_objects=11,abandoned_kept_bytes=12,abandoned_kept_objects=13,deleting_bytes=14,deleting_objects=15,uploaded_bytes=12345,open_claim_count=16,in_flight_deletion_count=17,event_seq=18,watermark=19,halted=1");
     a.fixture(json!({"action":"kv_put","value":{"enrollment":"unchanged"}}));
     let mut keys = (0..1002)
         .map(|n| a.key(&format!("data/{n:04}")))
@@ -1130,7 +1030,7 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
         assert_eq!(a.count(table), 0, "erased table {table}");
     }
     assert_eq!(
-        a.query("SELECT COUNT(*) AS n FROM v2_tasks WHERE kind NOT IN(20,22)")[0]["n"],
+        a.query("SELECT COUNT(*) AS n FROM v2_tasks WHERE kind NOT IN(20,22,99)")[0]["n"],
         0
     );
     assert_eq!(
@@ -1152,9 +1052,8 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
     ] {
         assert_eq!(r[field], reg_before[field], "kept register {field}");
     }
-    assert_eq!(r["stream_bytes"], 3 + 599 * 5);
     assert_eq!(r["wrapper_bytes"], 1 + 599 * 7);
-    assert_eq!(r["used_bytes"], 3 + 599 * 5 + 1 + 599 * 7);
+    assert_eq!(r["used_bytes"], 1 + 599 * 7);
     assert_eq!(r["v3_ready"], 1);
     assert_eq!(r["backup_wiping"], 0);
     assert_eq!(r["backup_wipe_progress"], Value::Null);
@@ -1280,13 +1179,7 @@ fn g1a_wipe_gates_routes_fences_writes_and_freezes_due_sweep() {
     );
     assert_eq!(a.snapshot("v2_tasks"), tasks);
     assert_eq!(a.count("v3_sweep"), 0);
-    for endpoint in [
-        "publish",
-        "session",
-        "restore",
-        "lifecycle",
-        "stream/append",
-    ] {
+    for endpoint in ["publish", "session", "restore", "lifecycle"] {
         let r = a
             .client
             .post_v2(
@@ -1345,10 +1238,6 @@ fn g1a_repeat_wipe_drains_late_receipt_uploads_before_v3_is_ready() {
     assert_eq!(status, 409, "{refused}");
     assert_eq!(refused["code"], "backup_wipe_draining");
     assert_eq!(refused["ready_at_ms"], deadline);
-    // Account routes outside the v3 backup plane keep working.
-    let used = a.reg()["used_bytes"].as_u64().unwrap();
-    let appended = a.append_stream(1);
-    assert_eq!(a.reg()["used_bytes"].as_u64().unwrap(), used + appended);
     // The edge accepts the old receipt; the account cannot refuse it.
     success(a.put_pending(&late));
     let late_key = a.key(&runtime::hex(&late.claim.object_id));
@@ -1362,10 +1251,7 @@ fn g1a_repeat_wipe_drains_late_receipt_uploads_before_v3_is_ready() {
     let reg = a.reg();
     assert_eq!(reg["v3_ready"], 1);
     assert_eq!(reg["backup_wipe_progress"], Value::Null);
-    assert_eq!(
-        reg["used_bytes"].as_u64().unwrap(),
-        reg["stream_bytes"].as_u64().unwrap() + reg["wrapper_bytes"].as_u64().unwrap()
-    );
+    assert_eq!(reg["used_bytes"], reg["wrapper_bytes"]);
     assert_eq!(
         a.count("v2_tasks WHERE kind=130"),
         0,

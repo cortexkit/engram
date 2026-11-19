@@ -6,8 +6,8 @@ A Cargo workspace of five crates. `ARCHITECTURE.md` explains how they connect.
 engram/
 ├── engram-core/              pure logic, no I/O (the Worker builds it without `client`)
 │   ├── src/                  envelope, control chain, catalogs, capture, manifest, restore,
-│   │                         session/cut/agent-sync/device-stream wire formats
-│   ├── src/cloud/            shared account rows (AccountRows, MemRows), sync, device streams
+│   │                         session/cut/agent-sync wire formats
+│   ├── src/cloud/            shared account rows (AccountRows, MemRows) and sync
 │   │   └── v3/              sets, receipts, pure admission/retention/sweep decisions (Store, Effect)
 │   ├── src/commit/           pieced manifest index (pieced.rs), session formats (session_v2.rs)
 │   ├── tests/it/             cross-module suites; tests/vectors/ golden vectors
@@ -18,7 +18,7 @@ engram/
 │   ├── src/cloud.rs          cloud HTTP client and publish driver
 │   ├── src/session/          session writer, lease driver, renewal, read cache
 │   ├── src/session_door.rs   participant streams; cut_ops.rs moves
-│   ├── src/agent_sync.rs     identity log and records; device_streams.rs memory streams
+│   ├── src/agent_sync.rs     identity log and records
 │   ├── tests/it/             daemon E2E (cloud_v2.rs hosts v3 scenarios), session_v3_f1.rs,
 │   │                         skeleton_e2e.rs, operator_confirm_e2e.rs, …
 │   └── examples/             fleet_op (operator client for a live daemon) and read-only probes
@@ -66,7 +66,7 @@ checks a worker runs and which the head runs after merge.
   secret-bearing op also gets an effect summary in `approval.rs` so it asks for
   operator confirmation.
 - **A method on an internal service**: add it to that service's `METHODS` and
-  its dispatch (`agent_sync.rs`, `session_door.rs` or `device_streams.rs`), and
+  its dispatch (`agent_sync.rs` or `session_door.rs`), and
   keep its refusals in the service's published set.
 - **A cloud read**: shared account services use `AccountRows` in
   `engram-core/src/cloud/rows.rs`, implemented by `MemRows` and worker

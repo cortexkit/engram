@@ -8,5 +8,7 @@ pub(crate) const RESOLUTION: i64 = 102;
 pub(crate) const SWEEP: i64 = 110;
 pub(crate) const SESSION_BATCH_EXPIRY: i64 = 120;
 pub(crate) const SESSION_INDEX_EXPIRY: i64 = 121;
+/// Reserved legacy task code reused by the one-time retired-table cleanup.
+pub(crate) const RETIRED_STREAM_CLEANUP: i64 = 99;
 /// Late-upload drain after a backup wipe; see `v3::wipe::drain`.
 pub(crate) const BACKUP_WIPE_DRAIN: i64 = 130;

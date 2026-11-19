@@ -143,7 +143,6 @@ pub struct PinEvent {
 pub struct Registers {
     pub used_bytes: u64,
     pub quota_bytes: u64,
-    pub stream_bytes: u64,
     pub wrapper_bytes: u64,
     pub unspent_allotment: u64,
     pub claimed_bytes: u64,
@@ -163,8 +162,7 @@ pub struct Registers {
 impl Registers {
     pub fn live_bytes(&self) -> Result<u64> {
         self.used_bytes
-            .checked_sub(self.stream_bytes)
-            .and_then(|n| n.checked_sub(self.wrapper_bytes))
+            .checked_sub(self.wrapper_bytes)
             .and_then(|n| n.checked_sub(self.unspent_allotment))
             .and_then(|n| n.checked_sub(self.pending_claim_bytes))
             .and_then(|n| n.checked_sub(self.abandoned_kept_bytes))

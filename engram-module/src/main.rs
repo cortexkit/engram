@@ -26,7 +26,6 @@ mod capture_manifest;
 mod cloud;
 mod config;
 mod cut_ops;
-mod device_streams;
 mod export;
 mod fleet;
 mod keystore;
@@ -695,9 +694,6 @@ pub(crate) async fn handle_frame(
                         agent_sync::BindingKind::SessionDoor => {
                             session_door::serve(frame, &writer, &state).await
                         }
-                        agent_sync::BindingKind::DeviceStreams => {
-                            device_streams::serve(frame, &writer, &state).await
-                        }
                         agent_sync::BindingKind::AgentSync => {
                             agent_sync::serve(frame, &writer, &state).await
                         }
@@ -839,11 +835,6 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         transport: subc_protocol::manifest::InternalTransport::Bulk,
         agent_facing: false,
         operations: session_door::METHODS.iter().map(|s| (*s).into()).collect(),
-    }, ProviderRole::InternalService {
-        service_id: device_streams::SERVICE_ID.into(),
-        transport: subc_protocol::manifest::InternalTransport::Bulk,
-        agent_facing: false,
-        operations: device_streams::METHODS.iter().map(|s| (*s).into()).collect(),
     }, ProviderRole::ManagementSurface {
             // Concurrent delivery is load-bearing, not merely tolerated: a
             // wire-driven publish runs for minutes, and serial delivery would
@@ -867,7 +858,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: BACKUP_WIPE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Wipe backup and session data while preserving account, agent sync and device streams.".to_string()),
+                    description: Some("Wipe backup and session data while preserving account and agent sync.".to_string()),
                 },
                 ManagementOperation {
                     name: BACKUP_RUN_OP.to_string(),

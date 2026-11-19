@@ -267,7 +267,7 @@ fn v3_sweep_quota_audit_reports_delta_and_excludes_uncharged() {
     t.object(t.key(ID), vec![1; 7]);
     t.object(t.key([8; 16]), vec![2; 11]);
     t.candidate([8; 16], true, false);
-    t.sql("UPDATE v2_registers SET used_bytes=30,stream_bytes=5,wrapper_bytes=3 WHERE id=1");
+    t.sql("UPDATE v2_registers SET used_bytes=25,wrapper_bytes=3 WHERE id=1");
     t.run("Mark");
     t.run("Scan");
     let p = &t.inspect()["progress"];
@@ -276,7 +276,7 @@ fn v3_sweep_quota_audit_reports_delta_and_excludes_uncharged() {
     assert!(_h.logs().contains("engram_quota_audit"));
     assert!(_h.logs().contains("quota_audit_mismatch"));
     assert_eq!(t.reg("halted"), 0);
-    assert_eq!(t.reg("used_bytes"), 30, "audit must not repair quota");
+    assert_eq!(t.reg("used_bytes"), 25, "audit must not repair quota");
 }
 
 #[test]
@@ -1046,7 +1046,7 @@ fn v3_sweep_state_exact_ready_and_not_ready_shapes() {
     t.sql("UPDATE v2_registers SET v3_ready=0 WHERE id=1");
     assert!(state().as_object().unwrap().contains_key("v3"));
     assert_eq!(state()["v3"], Value::Null);
-    t.sql("UPDATE v2_registers SET v3_ready=1,used_bytes=100,stream_bytes=10,wrapper_bytes=5,unspent_allotment=7,claimed_bytes=78,claimed_objects=20,pending_claim_bytes=11,pending_claim_objects=3,abandoned_kept_bytes=13,abandoned_kept_objects=4,deleting_bytes=17,deleting_objects=5,uploaded_bytes=123 WHERE id=1");
+    t.sql("UPDATE v2_registers SET v3_ready=1,used_bytes=90,wrapper_bytes=5,unspent_allotment=7,claimed_bytes=78,claimed_objects=20,pending_claim_bytes=11,pending_claim_objects=3,abandoned_kept_bytes=13,abandoned_kept_objects=4,deleting_bytes=17,deleting_objects=5,uploaded_bytes=123 WHERE id=1");
     let v3 = state()["v3"].clone();
     let keys = |v: &Value| {
         v.as_object()
@@ -1072,7 +1072,6 @@ fn v3_sweep_state_exact_ready_and_not_ready_shapes() {
             "deleting_objects",
             "live_bytes",
             "live_objects",
-            "stream_bytes",
             "wrapper_bytes",
             "uploaded_bytes"
         ])

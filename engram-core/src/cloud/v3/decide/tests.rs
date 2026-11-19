@@ -653,9 +653,8 @@ proptest::proptest! {
     #[test]
     fn quota_families_match_after_interleaved_settlement(steps in proptest::collection::vec((0u8..8,0u8..6),1..80)) {
         let mut s=store();
-        s.registers.stream_bytes=7;
         s.registers.wrapper_bytes=11;
-        s.registers.used_bytes=18;
+        s.registers.used_bytes=11;
         let now=MAX_RESERVATION_MS+MAX_EDGE_UPLOAD_MS+1;
         for (slot,action) in steps {
             let owner=id(slot+10);
@@ -679,8 +678,8 @@ proptest::proptest! {
             let r=&s.registers;
             proptest::prop_assert_eq!(r.unspent_allotment,unspent);
             proptest::prop_assert_eq!(r.claimed_bytes,claims-deleted);
-            proptest::prop_assert_eq!(r.used_bytes,unspent+claims-deleted+7+11);
-            proptest::prop_assert_eq!(r.used_bytes,r.unspent_allotment+r.claimed_bytes+r.stream_bytes+r.wrapper_bytes);
+            proptest::prop_assert_eq!(r.used_bytes,unspent+claims-deleted+11);
+            proptest::prop_assert_eq!(r.used_bytes,r.unspent_allotment+r.claimed_bytes+r.wrapper_bytes);
             proptest::prop_assert!(r.live_bytes().is_ok());
             proptest::prop_assert!(r.live_objects().is_ok());
         }

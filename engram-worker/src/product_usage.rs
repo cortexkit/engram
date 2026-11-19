@@ -79,7 +79,7 @@ fn live_total<B: SqlBackend>(rows: &SqlRows<B>) -> R<u64> {
     // Pre-wipe accounts cannot publish; only v3 quota registers describe the
     // active backup plane. Existing metering folds survive the wipe unchanged.
     rows.usage_scalar(
-        "SELECT CASE WHEN r.v3_ready=1 THEN r.used_bytes-r.stream_bytes-r.wrapper_bytes-r.unspent_allotment-r.pending_claim_bytes-r.abandoned_kept_bytes-r.deleting_bytes ELSE 0 END AS scalar FROM (SELECT 1) LEFT JOIN v2_registers r ON r.id=1",
+        "SELECT CASE WHEN r.v3_ready=1 THEN r.used_bytes-r.wrapper_bytes-r.unspent_allotment-r.pending_claim_bytes-r.abandoned_kept_bytes-r.deleting_bytes ELSE 0 END AS scalar FROM (SELECT 1) LEFT JOIN v2_registers r ON r.id=1",
         &[],
     )?
     .map(count)

@@ -649,10 +649,10 @@ pub(crate) fn captured_state(name: &str) -> serde_json::Value {
     let populated = name == "populated";
     state["v3"] = json!({
         "registers": {
-            "used_bytes":"99000", "unspent_allotment":"100", "claimed_bytes":"88900", "claimed_objects":"19",
+            "used_bytes":"94000", "unspent_allotment":"100", "claimed_bytes":"88900", "claimed_objects":"19",
             "pending_claim_bytes":"123", "pending_claim_objects":"2", "abandoned_kept_bytes":"456", "abandoned_kept_objects":"3",
             "deleting_bytes":"789", "deleting_objects":"4", "live_bytes":"87532", "live_objects":"10",
-            "stream_bytes":"5000", "wrapper_bytes":"5000", "uploaded_bytes":"100000"
+            "wrapper_bytes":"5000", "uploaded_bytes":"100000"
         },
         "sweep": {"epoch":if populated {"17"} else {"0"}, "phase":if populated {"scan"} else {"idle"}, "last_completed_at_ms":null}
     });

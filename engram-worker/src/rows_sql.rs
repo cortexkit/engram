@@ -66,58 +66,10 @@ struct IdentityHeadSql {
     head: i64,
 }
 
-#[derive(Deserialize)]
-struct StreamDigestSql {
-    seq: u64,
-    #[serde(with = "serde_bytes")]
-    digest: Vec<u8>,
-}
-
-#[derive(Deserialize)]
-struct StreamLengthSql {
-    seq: u64,
-    wire_len: u64,
-}
-
-#[derive(Deserialize)]
-struct StreamWireSql {
-    seq: u64,
-    #[serde(with = "serde_bytes")]
-    wire: Vec<u8>,
-}
-
-#[derive(Deserialize)]
-struct StreamHeadSql {
-    #[serde(with = "serde_bytes")]
-    writer: Vec<u8>,
-    head: u64,
-}
-
-#[derive(Deserialize)]
-struct StreamBytesSql {
-    #[serde(with = "serde_bytes")]
-    writer: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    module_tag: Vec<u8>,
-    seq: u64,
-    wire_len: u64,
-}
-
-fn stream_range(from: u64, through: u64) -> R<()> {
-    if from == 0
-        || through > MAX_SQL_INTEGER as u64
-        || through < from
-        || through - from >= PAGE_CAP as u64
-    {
-        return Err(RowsError::InvalidInput("stream range out of bounds".into()));
-    }
-    Ok(())
-}
-
 pub const SQL_BIND_PARAM_CAP: usize = 90;
 pub const MAX_SQL_INTEGER: i64 = (1_i64 << 53) - 1;
 
-pub const ACCOUNT_STATE_COUNTS_SQL: &str = "SELECT v3_ready,halted,json_object('used_bytes',used_bytes,'quota_bytes',quota_bytes,'stream_bytes',stream_bytes,'wrapper_bytes',wrapper_bytes,'unspent_allotment',unspent_allotment,'claimed_bytes',claimed_bytes,'claimed_objects',claimed_objects,'pending_claim_bytes',pending_claim_bytes,'pending_claim_objects',pending_claim_objects,'abandoned_kept_bytes',abandoned_kept_bytes,'abandoned_kept_objects',abandoned_kept_objects,'deleting_bytes',deleting_bytes,'deleting_objects',deleting_objects,'uploaded_bytes',uploaded_bytes,'event_seq',event_seq,'watermark',watermark,'halted',json(CASE WHEN halted=0 THEN 'false' ELSE 'true' END)) AS payload,CASE WHEN backup_wiping=0 AND v3_ready=0 THEN backup_wipe_progress END AS drain FROM v2_registers WHERE id=1";
+pub const ACCOUNT_STATE_COUNTS_SQL: &str = "SELECT v3_ready,halted,json_object('used_bytes',used_bytes,'quota_bytes',quota_bytes,'wrapper_bytes',wrapper_bytes,'unspent_allotment',unspent_allotment,'claimed_bytes',claimed_bytes,'claimed_objects',claimed_objects,'pending_claim_bytes',pending_claim_bytes,'pending_claim_objects',pending_claim_objects,'abandoned_kept_bytes',abandoned_kept_bytes,'abandoned_kept_objects',abandoned_kept_objects,'deleting_bytes',deleting_bytes,'deleting_objects',deleting_objects,'uploaded_bytes',uploaded_bytes,'event_seq',event_seq,'watermark',watermark,'halted',json(CASE WHEN halted=0 THEN 'false' ELSE 'true' END)) AS payload,CASE WHEN backup_wiping=0 AND v3_ready=0 THEN backup_wipe_progress END AS drain FROM v2_registers WHERE id=1";
 
 pub const HEADER_ROWS_READ: &str = "x-engram-rows-read";
 pub const HEADER_ROWS_WRITTEN: &str = "x-engram-rows-written";
@@ -973,7 +925,6 @@ struct V2RegistersSqlRow {
     account_generation: i64,
     delete_episode_seq: i64,
     used_bytes: i64,
-    stream_bytes: i64,
     wrapper_bytes: i64,
     v3_ready: i64,
     backup_wiping: i64,
@@ -1229,33 +1180,6 @@ impl<B: SqlBackend> SqlRows<B> {
         Ok(())
     }
 
-    fn stream_schema_exists(&self) -> R<bool> {
-        match self.counting.query_typed::<serde_json::Value>(
-            "SELECT e.seq FROM v2_stream_entries e,v2_stream_heads LIMIT 0",
-            &[],
-        ) {
-            Ok(_) => Ok(true),
-            Err(error) if error.contains("no such table: v2_stream_") => Ok(false),
-            Err(error) => Err(RowsError::Storage(error)),
-        }
-    }
-
-    /// Stream routes prepare only their own tables before entering the row transaction.
-    pub fn prepare_stream_schema(&self) -> R<()> {
-        if self.stream_schema_exists()? {
-            return Ok(());
-        }
-        self.atomic(|| {
-            for sql in [
-                "CREATE TABLE IF NOT EXISTS v2_stream_entries (writer BLOB NOT NULL, module_tag BLOB NOT NULL, seq INTEGER NOT NULL, digest BLOB NOT NULL, wire BLOB NOT NULL, PRIMARY KEY(writer,module_tag,seq))",
-                "CREATE TABLE IF NOT EXISTS v2_stream_heads (writer BLOB NOT NULL, module_tag BLOB NOT NULL, head INTEGER NOT NULL, PRIMARY KEY(writer,module_tag))",
-            ] {
-                self.counting.exec_direct(sql, &[]).map_err(RowsError::Storage)?;
-            }
-            Ok(())
-        })
-    }
-
     pub fn with_schema_state(mut self, ready: Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.schema_ready = ready;
         self
@@ -1366,8 +1290,9 @@ impl<B: SqlBackend> SqlRows<B> {
         let rows = self
             .counting
             .query_typed::<V2CountSqlRow>(
-                "SELECT MIN(deadline) AS count FROM v2_tasks INDEXED BY v2_tasks_deadline WHERE kind IN (?,?,?,?,?,?,?,?,?)",
+                "SELECT MIN(deadline) AS count FROM v2_tasks INDEXED BY v2_tasks_deadline WHERE deadline<? AND kind IN (?,?,?,?,?,?,?,?,?,?)",
                 &[
+                    SqlParam::Integer(MAX_SQL_INTEGER),
                     usage_rows::USAGE_DRAIN_TASK.into(),
                     usage_rows::HELD_SEAL_TASK.into(),
                     task_kinds::RETENTION.into(),
@@ -1377,6 +1302,7 @@ impl<B: SqlBackend> SqlRows<B> {
                     task_kinds::SESSION_BATCH_EXPIRY.into(),
                     task_kinds::SESSION_INDEX_EXPIRY.into(),
                     task_kinds::BACKUP_WIPE_DRAIN.into(),
+                    task_kinds::RETIRED_STREAM_CLEANUP.into(),
                 ],
             )
             .map_err(RowsError::Storage)?;
@@ -1428,7 +1354,7 @@ impl<B: SqlBackend> SqlRows<B> {
 
     fn register_row(&self) -> R<Option<V2RegistersSqlRow>> {
         self.counting.query_typed::<V2RegistersSqlRow>(
-            "SELECT used_bytes,stream_bytes,wrapper_bytes,v3_ready,backup_wiping,claimed_objects,pending_claim_objects,abandoned_kept_objects,deleting_objects,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days FROM v2_registers WHERE id=1",&[])
+            "SELECT used_bytes,wrapper_bytes,v3_ready,backup_wiping,claimed_objects,pending_claim_objects,abandoned_kept_objects,deleting_objects,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days FROM v2_registers WHERE id=1",&[])
             .map(|rows|rows.into_iter().next().map(Tracked::into_inner)).map_err(RowsError::Storage)
     }
 
@@ -1721,6 +1647,9 @@ impl<B: SqlBackend> SqlRows<B> {
             (
                 "v2_registers",
                 &[
+                    // Retired charge column kept at zero after cleanup:
+                    // dropping it would rebuild every account's register row.
+                    // Ordinary queries no longer read or write this column.
                     "stream_bytes INTEGER NOT NULL DEFAULT 0",
                     "wrapper_bytes INTEGER NOT NULL DEFAULT 0",
                     "v3_ready INTEGER NOT NULL DEFAULT 0",
@@ -1852,8 +1781,6 @@ impl<B: SqlBackend> SqlRows<B> {
         }
         let (sql, params) = match effect {
             Effect::AccountStateAttempt(hour) => ("INSERT INTO v2_account_state(id,attempt_hour) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET attempt_hour=MAX(attempt_hour,excluded.attempt_hour)", vec![SqlParam::Integer(sql_i64(*hour)?)]),
-            Effect::InsertStreamEntry(r) => ("INSERT INTO v2_stream_entries(writer,module_tag,seq,digest,wire) VALUES(?,?,?,?,?)", vec![SqlParam::Blob(r.writer.to_vec()),SqlParam::Blob(r.module_tag.to_vec()),SqlParam::Integer(sql_i64(r.seq)?),SqlParam::Blob(r.digest.to_vec()),SqlParam::Blob(r.wire.clone())]),
-            Effect::SetStreamHead { writer, module_tag, head } => ("INSERT INTO v2_stream_heads(writer,module_tag,head) VALUES(?,?,?) ON CONFLICT(writer,module_tag) DO UPDATE SET head=excluded.head", vec![SqlParam::Blob(writer.to_vec()),SqlParam::Blob(module_tag.to_vec()),SqlParam::Integer(sql_i64(*head)?)]),
             Effect::InsertIdentityEntry(r) => ("INSERT INTO v2_identity_entries (position,wire) VALUES (?,?)", vec![SqlParam::Integer(sql_i64(r.position)?),SqlParam::Blob(r.wire.clone())]),
             Effect::SetIdentityHead(h) => ("INSERT OR REPLACE INTO v2_identity_head (id,head) VALUES (1,?)",vec![SqlParam::Integer(sql_i64(*h)?)]),
             Effect::InsertIdentityReceipt(r) => ("INSERT INTO v2_agent_receipts (claim,id,digest,outcome) VALUES (0,?,?,?)",vec![SqlParam::Blob(r.id.to_vec()),SqlParam::Blob(r.digest.to_vec()),SqlParam::Integer(sql_i64(r.position)?)]),
@@ -1864,7 +1791,7 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::InsertJournal(row) => ("INSERT OR REPLACE INTO v2_journal (device,seq,object_id,kind,body_hash) VALUES (?,?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(sql_i64(row.seq)?), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(sql_i64(row.kind)?), SqlParam::Blob(row.body_hash.to_vec())]),
             Effect::RecordNonce { nonce, seen_at } => ("INSERT OR REPLACE INTO v2_nonces (nonce,seen_at) VALUES (?,?)", vec![SqlParam::Blob(nonce.to_vec()), SqlParam::Integer(sql_i64(*seen_at)?)]),
             Effect::RecordRate { key, timestamp } => ("INSERT INTO v2_rates (rate_key,timestamp) VALUES (?,?)", vec![SqlParam::Text(key.key.clone()), SqlParam::Integer(sql_i64(*timestamp)?)]),
-            Effect::UpdateRegisters(row) => ("INSERT INTO v2_registers (id,used_bytes,stream_bytes,wrapper_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days) VALUES (1,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET used_bytes=excluded.used_bytes,stream_bytes=excluded.stream_bytes,wrapper_bytes=excluded.wrapper_bytes,quota_bytes=excluded.quota_bytes,current_rank=excluded.current_rank,account_generation=excluded.account_generation,delete_episode_seq=excluded.delete_episode_seq,purging=excluded.purging,retention_keep_generations=excluded.retention_keep_generations,retention_keep_days=excluded.retention_keep_days", vec![SqlParam::Integer(sql_i64(row.used_bytes)?), SqlParam::Integer(sql_i64(row.stream_bytes)?), SqlParam::Integer(sql_i64(row.wrapper_bytes)?), SqlParam::Integer(sql_i64(row.quota_bytes)?), SqlParam::Integer(sql_i64(row.current_rank)?), SqlParam::Integer(sql_i64(row.account_generation)?), SqlParam::Integer(sql_i64(row.delete_episode_seq)?), SqlParam::Integer(i64::from(row.purging)), SqlParam::Integer(sql_i64(row.retention_keep_generations)?), row.retention_keep_days.map_or(SqlParam::Null, |days| SqlParam::Integer(i64::from(days)))]),
+            Effect::UpdateRegisters(row) => ("INSERT INTO v2_registers (id,used_bytes,wrapper_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days) VALUES (1,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET used_bytes=excluded.used_bytes,wrapper_bytes=excluded.wrapper_bytes,quota_bytes=excluded.quota_bytes,current_rank=excluded.current_rank,account_generation=excluded.account_generation,delete_episode_seq=excluded.delete_episode_seq,purging=excluded.purging,retention_keep_generations=excluded.retention_keep_generations,retention_keep_days=excluded.retention_keep_days", vec![SqlParam::Integer(sql_i64(row.used_bytes)?), SqlParam::Integer(sql_i64(row.wrapper_bytes)?), SqlParam::Integer(sql_i64(row.quota_bytes)?), SqlParam::Integer(sql_i64(row.current_rank)?), SqlParam::Integer(sql_i64(row.account_generation)?), SqlParam::Integer(sql_i64(row.delete_episode_seq)?), SqlParam::Integer(i64::from(row.purging)), SqlParam::Integer(sql_i64(row.retention_keep_generations)?), row.retention_keep_days.map_or(SqlParam::Null, |days| SqlParam::Integer(i64::from(days)))]),
             Effect::SetControlHead(head) => ("INSERT OR REPLACE INTO v2_control_meta (id,control_head) VALUES (1,?)", vec![SqlParam::Blob(head.to_vec())]),
             Effect::UpsertWrapper(row) => (
                 "INSERT OR REPLACE INTO v2_wrappers(locator,wire_b3,wire_len) VALUES(?,?,?)",
@@ -1986,110 +1913,6 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .first()
             .map(|row| row.attempt_hour))
     }
-    fn stream_head(&self, writer: &Pseudonym, module_tag: &[u8; 32]) -> R<u64> {
-        Ok(self
-            .counting
-            .query_typed::<IdentityHeadSql>(
-                "SELECT head FROM v2_stream_heads WHERE writer=? AND module_tag=?",
-                &[writer.into(), module_tag.into()],
-            )
-            .map_err(RowsError::Storage)?
-            .first()
-            .map_or(0, |row| row.head as u64))
-    }
-
-    fn stream_digests(
-        &self,
-        writer: &Pseudonym,
-        module_tag: &[u8; 32],
-        from: u64,
-        through: u64,
-    ) -> R<Vec<(u64, [u8; 32])>> {
-        stream_range(from, through)?;
-        self.counting.query_typed::<StreamDigestSql>(
-            "SELECT seq,digest FROM v2_stream_entries WHERE writer=? AND module_tag=? AND seq>=? AND seq<=? ORDER BY seq",
-            &[writer.into(), module_tag.into(), from.try_into()?, through.try_into()?],
-        ).map_err(RowsError::Storage)?.iter().map(|row| Ok((row.seq, fixed(row.digest.clone(), "stream_digest")?))).collect()
-    }
-
-    fn stream_entries(
-        &self,
-        writer: &Pseudonym,
-        module_tag: &[u8; 32],
-        from: u64,
-        through: u64,
-        limit: usize,
-    ) -> R<Vec<engram_core::device_stream::StreamPageEntry>> {
-        stream_range(from, through)?;
-        if !(1..=PAGE_CAP).contains(&limit) {
-            return Err(RowsError::InvalidInput("stream limit out of range".into()));
-        }
-        // Read lengths first so a full sequence window never materializes more
-        // than one page of wire bytes in the Worker.
-        let lengths = self.counting.query_typed::<StreamLengthSql>(
-            "SELECT seq,length(wire) AS wire_len FROM v2_stream_entries WHERE writer=? AND module_tag=? AND seq>=? AND seq<=? ORDER BY seq LIMIT ?",
-            &[writer.into(), module_tag.into(), from.try_into()?, through.try_into()?, SqlParam::Integer(sql_i64(limit)?)],
-        ).map_err(RowsError::Storage)?;
-        let mut bytes = 0u64;
-        let mut end = None;
-        for row in lengths.iter() {
-            let Some(projected) = bytes.checked_add(row.wire_len) else {
-                break;
-            };
-            if projected > engram_core::agent_sync::limits::PAGE_DATA_CAP as u64 {
-                break;
-            }
-            bytes = projected;
-            end = Some(row.seq);
-        }
-        let Some(end) = end else {
-            return Ok(Vec::new());
-        };
-        Ok(self.counting.query_typed::<StreamWireSql>(
-            "SELECT seq,wire FROM v2_stream_entries WHERE writer=? AND module_tag=? AND seq>=? AND seq<=? ORDER BY seq LIMIT ?",
-            &[writer.into(), module_tag.into(), from.try_into()?, end.try_into()?, SqlParam::Integer(sql_i64(limit)?)],
-        ).map_err(RowsError::Storage)?.iter().map(|row| engram_core::device_stream::StreamPageEntry { seq: row.seq, wire: row.wire.clone() }).collect())
-    }
-
-    fn stream_heads(
-        &self,
-        module_tag: &[u8; 32],
-        writers: &[Pseudonym],
-    ) -> R<Vec<engram_core::device_stream::StreamHead>> {
-        if writers.is_empty() || writers.len() > engram_core::device_stream::STREAM_HEADS_CAP {
-            return Err(RowsError::InvalidInput(
-                "stream writers out of range".into(),
-            ));
-        }
-        let mut heads = std::collections::BTreeMap::new();
-        // Each keyed predicate binds both components of the head's primary key.
-        for chunk in writers.chunks(SQL_BIND_PARAM_CAP / 2) {
-            let sql = format!(
-                "SELECT writer,head FROM v2_stream_heads WHERE {}",
-                vec!["(writer=? AND module_tag=?)"; chunk.len()].join(" OR ")
-            );
-            let params: Vec<_> = chunk
-                .iter()
-                .flat_map(|writer| [writer.into(), module_tag.into()])
-                .collect();
-            for row in self
-                .counting
-                .query_typed::<StreamHeadSql>(&sql, &params)
-                .map_err(RowsError::Storage)?
-                .iter()
-            {
-                heads.insert(fixed::<16>(row.writer.clone(), "stream_writer")?, row.head);
-            }
-        }
-        Ok(writers
-            .iter()
-            .map(|writer| engram_core::device_stream::StreamHead {
-                writer: *writer,
-                head: heads.get(writer).copied().unwrap_or(0),
-            })
-            .collect())
-    }
-
     fn cut_receipt(&self, cut_id: &[u8; 16]) -> R<Option<CutReceiptRow>> {
         self.prepare_cut_schema()?;
         let rows = self
@@ -2368,7 +2191,6 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 account_generation: row.account_generation as u64,
                 delete_episode_seq: row.delete_episode_seq as u64,
                 used_bytes: row.used_bytes as u64,
-                stream_bytes: row.stream_bytes as u64,
                 wrapper_bytes: row.wrapper_bytes as u64,
                 v3_ready: row.v3_ready != 0,
                 claimed_objects: row.claimed_objects,
@@ -2480,14 +2302,6 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
-        if effects.iter().any(|e| {
-            matches!(
-                e,
-                Effect::InsertStreamEntry(_) | Effect::SetStreamHead { .. }
-            )
-        }) {
-            self.prepare_stream_schema()?;
-        }
         if effects
             .iter()
             .any(|e| matches!(e, Effect::InsertCutReceipt(_)))
@@ -2516,39 +2330,6 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .apply_ms
             .fetch_add(wall_clock_ms().saturating_sub(started), Ordering::SeqCst);
         result
-    }
-
-    fn stream_wire_bytes(&self) -> R<u64> {
-        // Quota checks on accounts that never used streams must not create tables.
-        if !self.stream_schema_exists()? {
-            return Ok(0);
-        }
-        let mut total = 0u64;
-        let mut cursor: Option<(Vec<u8>, Vec<u8>, u64)> = None;
-        loop {
-            let (predicate, params) = match &cursor {
-                Some((writer, tag, seq)) => (
-                    "WHERE (writer,module_tag,seq)>(?,?,?)",
-                    vec![
-                        writer.clone().into(),
-                        tag.clone().into(),
-                        (*seq).try_into()?,
-                    ],
-                ),
-                None => ("", Vec::new()),
-            };
-            let page = self.counting.query_typed::<StreamBytesSql>(&format!("SELECT writer,module_tag,seq,length(wire) AS wire_len FROM v2_stream_entries {predicate} ORDER BY writer,module_tag,seq LIMIT {PAGE_CAP}"), &params).map_err(RowsError::Storage)?;
-            for row in page.iter() {
-                total = total
-                    .checked_add(row.wire_len)
-                    .ok_or_else(|| RowsError::InvalidInput("stream wire bytes overflow".into()))?;
-            }
-            if page.len() < PAGE_CAP {
-                return Ok(total);
-            }
-            let last = page.last().unwrap();
-            cursor = Some((last.writer.clone(), last.module_tag.clone(), last.seq));
-        }
     }
 }
 

@@ -1109,11 +1109,10 @@ fn product_fact(rows: &SqlRows<Sqlite>, resource: &str, hour: u64) -> Option<Str
 #[test]
 fn product_live_integral_activation_boundary_idle_and_mid_hour_change_are_exact() {
     let mut rows = account_rows(T0);
-    // Pending, abandoned and deleting claims, streams, wrappers and unspent
-    // allotments must all be excluded from the live-byte integral.
+    // Pending, abandoned and deleting claims, wrappers and unspent allotments
+    // must all be excluded from the live-byte integral.
     let mut registers = rows.registers().unwrap();
-    registers.used_bytes = 212;
-    registers.stream_bytes = 11;
+    registers.used_bytes = 201;
     registers.wrapper_bytes = 13;
     rows.apply(&[Effect::UpdateRegisters(registers)]).unwrap();
     rows.counting().exec_direct(

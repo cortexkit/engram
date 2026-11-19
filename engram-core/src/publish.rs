@@ -54,8 +54,6 @@ pub struct V3ReclamationRegisters {
     #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
     pub live_objects: u64,
     #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
-    pub stream_bytes: u64,
-    #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
     pub wrapper_bytes: u64,
     #[serde(with = "crate::cloud::v3::publish_wire::decimal")]
     pub uploaded_bytes: u64,

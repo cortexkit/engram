@@ -195,8 +195,6 @@ pub(crate) fn fetch_route(path: &str) -> &'static str {
         "record" => "record",
         "roster" => "roster",
         "session-meter" => "session-meter",
-        "stream" => "stream",
-        "stream-heads" => "stream-heads",
         _ => "other",
     }
 }

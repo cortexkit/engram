@@ -2,7 +2,7 @@
 //!
 //! The op appends a signed `BackupWipe` act. The Worker then deletes every
 //! backup and session copy it holds for the account, in pages run by its
-//! alarm, while it keeps the account, roster, agent sync and device streams.
+//! alarm, while it keeps the account, roster and agent sync.
 //! When the Worker reports the wipe finished, this device forgets its own copy
 //! of the same plane (`EngramStore::wipe_backup_plane`), so its next
 //! generation is rank 1 with an empty journal, as the emptied account expects.

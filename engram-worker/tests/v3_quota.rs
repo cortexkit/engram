@@ -10,7 +10,6 @@ use engram_core::{
         session::Hex,
     },
     control::{self, RecordBody},
-    device_stream::*,
     envelope::{self, Encoding, ObjectContext, ObjectType},
 };
 use engram_worker_harness::{self as runtime, V2Credential, WorkerClient, WorkerHarness};
@@ -32,24 +31,24 @@ fn success(r: Response) -> Value {
 #[test]
 fn t_quota_recovers_each_named_await_and_late_put_after_absence_refund() {
     let mut a = Account::new();
-    let (stream, wrapper) = a.families();
+    let wrapper = a.wrapper();
     let manifest = a.object(1);
     let bytes = manifest.0.wire_len;
     a.reserve(1);
-    a.assert_quota(10_000, 0, stream, wrapper);
+    a.assert_quota(10_000, 0, wrapper);
     let header = a.claim(1, &manifest.0);
-    a.assert_quota(10_000 - bytes, bytes, stream, wrapper);
+    a.assert_quota(10_000 - bytes, bytes, wrapper);
     let stored = a.put(&manifest, &header);
-    a.assert_quota(10_000 - bytes, bytes, stream, wrapper);
+    a.assert_quota(10_000 - bytes, bytes, wrapper);
     let begin = a.stage(&manifest.0, &header, stored);
-    a.assert_quota(10_000 - bytes, bytes, stream, wrapper);
+    a.assert_quota(10_000 - bytes, bytes, wrapper);
     a.crash("MirrorPut");
     assert_eq!(a.commit(&begin).status(), 500);
-    a.assert_quota(10_000 - bytes, bytes, stream, wrapper);
+    a.assert_quota(10_000 - bytes, bytes, wrapper);
     success(a.commit(&begin));
-    a.assert_quota(0, bytes, stream, wrapper);
+    a.assert_quota(0, bytes, wrapper);
     success(a.commit(&begin));
-    a.assert_quota(0, bytes, stream, wrapper);
+    a.assert_quota(0, bytes, wrapper);
 
     let own = a.object(2);
     let absent = a.object(3);
@@ -60,12 +59,11 @@ fn t_quota_recovers_each_named_await_and_late_put_after_absence_refund() {
         let admitted = a.at;
         let prior = bytes + if n > 2 { own.0.wire_len } else { 0 };
         a.reserve(n);
-        a.assert_quota(10_000, prior, stream, wrapper);
+        a.assert_quota(10_000, prior, wrapper);
         let h = a.claim(n, &object.0);
         a.assert_quota(
             10_000 - object.0.wire_len,
             prior + object.0.wire_len,
-            stream,
             wrapper,
         );
         if upload {
@@ -73,19 +71,19 @@ fn t_quota_recovers_each_named_await_and_late_put_after_absence_refund() {
         }
         a.at = h.expires_at + MAX_EDGE_UPLOAD_MS;
         a.run("PublishExpiry");
-        a.assert_quota(0, prior + object.0.wire_len, stream, wrapper);
+        a.assert_quota(0, prior + object.0.wire_len, wrapper);
         a.crash("ResolutionHead");
         assert_eq!(
             a.hook_response(json!({"operation":"run_alarm","task":"ResolveAbandoned"}))
                 .status(),
             500
         );
-        a.assert_quota(0, prior + object.0.wire_len, stream, wrapper);
+        a.assert_quota(0, prior + object.0.wire_len, wrapper);
         assert_eq!(a.run("ResolveAbandoned")["heads"], 1);
         let expected = prior + if upload { object.0.wire_len } else { 0 };
-        a.assert_quota(0, expected, stream, wrapper);
+        a.assert_quota(0, expected, wrapper);
         assert_eq!(a.run("ResolveAbandoned")["heads"], 0);
-        a.assert_quota(0, expected, stream, wrapper);
+        a.assert_quota(0, expected, wrapper);
         if n == 3 {
             late = Some((admitted, h));
         }
@@ -98,23 +96,23 @@ fn t_quota_recovers_each_named_await_and_late_put_after_absence_refund() {
     a.at = admitted;
     a.put(&absent, &h);
     a.at = recovered;
-    a.assert_quota(0, bytes + own.0.wire_len, stream, wrapper);
+    a.assert_quota(0, bytes + own.0.wire_len, wrapper);
 
     a.at += DAY;
     a.fixture(json!({"action":"candidate","id":absent.0.object_id,"bytes":absent.0.wire_len,"first_seen":a.at-7*DAY-1,"uncharged":true}));
     success(a.phase("Mark"));
     success(a.phase("Scan"));
-    a.assert_quota(0, bytes + own.0.wire_len, stream, wrapper);
+    a.assert_quota(0, bytes + own.0.wire_len, wrapper);
     a.crash("IntentPut");
     assert_eq!(a.phase("Delete").status(), 500);
-    a.assert_quota(0, bytes + own.0.wire_len, stream, wrapper);
+    a.assert_quota(0, bytes + own.0.wire_len, wrapper);
     assert_eq!(
         a.query("SELECT deleting_bytes FROM v2_registers")[0]["deleting_bytes"],
         own.0.wire_len
     );
     a.crash("R2Delete");
     assert_eq!(a.phase("Delete").status(), 500);
-    a.assert_quota(0, bytes + own.0.wire_len, stream, wrapper);
+    a.assert_quota(0, bytes + own.0.wire_len, wrapper);
     for object in [&own, &absent] {
         assert_eq!(
             a.fixture(
@@ -124,20 +122,20 @@ fn t_quota_recovers_each_named_await_and_late_put_after_absence_refund() {
         );
     }
     success(a.phase("Delete"));
-    a.assert_quota(0, bytes, stream, wrapper);
+    a.assert_quota(0, bytes, wrapper);
     assert_eq!(
         a.query("SELECT deleting_bytes FROM v2_registers")[0]["deleting_bytes"],
         0
     );
     success(a.phase("Delete"));
-    a.assert_quota(0, bytes, stream, wrapper);
+    a.assert_quota(0, bytes, wrapper);
     success(a.phase("Verify"));
     a.at += DAY;
     success(a.phase("Mark"));
     success(a.phase("Scan"));
     success(a.phase("Delete"));
     success(a.phase("Verify"));
-    a.assert_quota(0, bytes, stream, wrapper);
+    a.assert_quota(0, bytes, wrapper);
     assert_eq!(
         a.query("SELECT COUNT(*) AS n FROM v3_deletion_batches")[0]["n"],
         0
@@ -249,15 +247,16 @@ impl Account {
     fn crash(&self, point: &str) {
         self.hook(json!({"operation":"crash_after","point":point}));
     }
-    fn assert_quota(&self, unspent: u64, claimed: u64, stream: u64, wrapper: u64) {
-        let r=&self.query("SELECT used_bytes,unspent_allotment,claimed_bytes,stream_bytes,wrapper_bytes FROM v2_registers")[0];
+    fn assert_quota(&self, unspent: u64, claimed: u64, wrapper: u64) {
+        let r = &self.query(
+            "SELECT used_bytes,unspent_allotment,claimed_bytes,wrapper_bytes FROM v2_registers",
+        )[0];
         assert_eq!(r["unspent_allotment"], unspent, "{r}");
         assert_eq!(r["claimed_bytes"], claimed, "{r}");
-        assert_eq!(r["stream_bytes"], stream, "{r}");
         assert_eq!(r["wrapper_bytes"], wrapper, "{r}");
         // The oracle is the test's admitted claims and family payload sizes,
         // not a sum of the very registers whose consistency is under test.
-        assert_eq!(r["used_bytes"], unspent + claimed + stream + wrapper, "{r}");
+        assert_eq!(r["used_bytes"], unspent + claimed + wrapper, "{r}");
         assert_eq!(
             self.query("SELECT COALESCE(SUM(unspent_allotment),0) AS n FROM v3_reservations")[0]
                 ["n"],
@@ -397,49 +396,7 @@ impl Account {
             head_hash: b.head_hash,
         })
     }
-    fn families(&self) -> (u64, u64) {
-        let signer = SigningKey::from_bytes(&[42; 32]);
-        let keys = StreamStableKeys::from_epoch_zero(Some(&[9; 32])).unwrap();
-        let tag = keys.module_tag("magic-context");
-        let plain = b"quota recovery";
-        let wire = seal_stream(
-            StreamHeader {
-                common: CommonHeader {
-                    envelope_version: STREAM_VERSION,
-                    account_id: self.id,
-                    signer: signer.verifying_key().to_bytes(),
-                    control_head: self.head,
-                    control_seq: 0,
-                    key_id: KeyId { epoch: 0 },
-                    nonce: [7; 24],
-                },
-                writer: self.device,
-                module_tag: tag,
-                seq: 1,
-                entry_digest: keys.entry_digest(&self.device, &tag, 1, plain).unwrap(),
-            },
-            plain,
-            &[9; 32],
-            &signer,
-        )
-        .unwrap()
-        .encode();
-        let append = StreamAppendRequest {
-            module_tag: tag,
-            seq: 1,
-            fence: None,
-            entries: vec![wire.clone()],
-        }
-        .encode()
-        .unwrap();
-        success(
-            self.http("stream/append")
-                .body(append.clone())
-                .send()
-                .unwrap(),
-        );
-        self.assert_quota(0, 0, wire.len() as u64, 0);
-        success(self.http("stream/append").body(append).send().unwrap());
+    fn wrapper(&self) -> u64 {
         let mut wrapper = vec![7; 96];
         wrapper[..4].copy_from_slice(b"ENGW");
         for _ in 0..2 {
@@ -448,8 +405,8 @@ impl Account {
                 .put_wrapper(&[55; 32], &wrapper, V2Credential::AccountJwt)
                 .unwrap();
             assert_eq!(r.status, 200, "{}", r.text());
-            self.assert_quota(0, 0, wire.len() as u64, 96);
+            self.assert_quota(0, 0, 96);
         }
-        (wire.len() as u64, 96)
+        96
     }
 }

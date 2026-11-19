@@ -56,8 +56,7 @@ fn id(params: &Value) -> Result<[u8; 16]> {
         .and_then(engram_core::wire_hex::decode)
         .ok_or_else(|| invalid_field("cutId"))
 }
-/// `invalid_request` for one field of `items[index]`, in the same shape the
-/// device-streams service uses for a bad entry: `field` plus `index`.
+/// `invalid_request` for one field of `items[index]`: `field` plus `index`.
 fn item_field(index: usize, field: &str) -> Value {
     let mut error = invalid_field(&format!("items.{field}"));
     error["index"] = json!(index);

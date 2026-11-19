@@ -4,7 +4,6 @@
 //! shells persist prepared drains and perform network delivery; this crate
 //! contains no I/O.
 
-pub mod device_stream;
 pub mod explore;
 pub mod gateway;
 pub mod rows;

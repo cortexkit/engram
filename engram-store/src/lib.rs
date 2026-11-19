@@ -205,7 +205,7 @@ const CUT_COORDINATION_TABLES: [&str; 5] = [
 /// The daemon half of the backup wipe keeps these tables untouched: the
 /// enrollment and key-rotation intents, the restore journal, the verify
 /// history, the capture-attempt gauge and the account's purge markers. Agent
-/// sync and device streams have no tables in this store. The generation
+/// sync has no tables in this store. The generation
 /// allocator row is kept but reset; see `wipe_backup_plane_rows`. The
 /// pending-wipe marker is removed by the transaction that performs the wipe.
 const BACKUP_WIPE_KEPT_TABLES: [&str; 15] = [

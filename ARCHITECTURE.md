@@ -11,10 +11,10 @@ account, key epoch, object type, object id and encoding (`envelope.rs`
 verifies structure (signatures, control records, sizes, digests) and keeps the
 account's accounting as SQL rows.
 
-Engram also carries three things that are not backups, over the same keys and
+Engram also carries two things that are not backups, over the same keys and
 cloud account: session streams (modules' durable conversation logs, used for
-backup and for moving an agent between machines), Entorhinal's identity log and
-records, and Magic Context's memory streams.
+backup and for moving an agent between machines) and Entorhinal's identity log
+and records.
 
 ## Crates
 
@@ -22,11 +22,11 @@ records, and Magic Context's memory streams.
 control chain and roster fold, signed requests, account ceremonies, the
 recovery wrapper and enrollment codec, catalogs, capture and staging, the
 manifest and its index pieces, the restore engine, the publish wire types, and
-the session, cut, agent-sync and device-stream wire formats. Under `cloud/` it
+the session, cut and agent-sync wire formats. Under `cloud/` it
 holds the `AccountRows` row model with an in-memory `MemRows` for shared account
 services, and `cloud/v3/` contains set codecs, publish and session admissions,
 retention and sweep decisions over a `Store`/`Effect` interface. Core also owns
-sync, session token formats and the device-stream append decision. Features:
+sync and session token formats. Features:
 `client` (zstd, MessagePack, file permissions) and `capture-db` (rusqlite,
 implies `client`) are on by default; the Worker builds core with neither.
 
@@ -40,7 +40,7 @@ rejection latches, PageDb slab death times and the last publish failure. Lease
 and migration mechanics come from `cortexkit-store`. The staging journal is a
 file in each generation's staging directory, not a table.
 
-**engram-module**: the daemon. It speaks subc and serves four routes:
+**engram-module**: the daemon. It speaks subc and serves three routes:
 - a management surface (`backup.*`, `restore.*`, `engram.*`, and operator
   `session.*` ops), concurrency `ModuleManaged`;
 - internal service `agent-sync`: `identity_log.*` and `record.*`, admitted only
@@ -49,8 +49,6 @@ file in each generation's staging directory, not a table.
   (`session.admit`, `read`, `cover`, `offsets`, `digest`, `checkpoint`,
   `trim`) for any daemon-attested unscoped module, and `cut.*`, admitted only
   for `reserved:entorhinal`;
-- internal service `device-streams`: `stream.append`, `read`, `heads`,
-  admitted only for `reserved:magic-context`.
 
 It discovers catalogs, schedules capture and verify, drives the cloud client,
 runs the session writer and lease driver, unit restore and the keystore, and
@@ -96,7 +94,7 @@ Worker.
   objects and index pieces are emitted at about 1.25 MiB of ciphertext. No PUT
   or signed-operation body may exceed `MAX_PUT_BYTES` (16 MiB + 64 bytes),
   which also caps `/publish`. `/sync` is capped at 64 KiB, `/auth` at 4 KiB,
-  and each agent-sync, cut and stream route has its own cap
+  and each agent-sync and cut route has its own cap
   (`account_route_content_length_limit`). Declared lengths are checked before
   buffering, and an object PUT without `Content-Length` is refused with 411.
   The production edge drops request bodies of 6 MiB and more, so no object
@@ -109,8 +107,8 @@ Worker.
   `genesis_create` and the unsigned `quota_set` stay account-JWT only, so an
   enrolled machine never needs a login for its own signed acts. Account JWTs
   are refused on publish, roster,
-  restore, session, generations, purge, identity-log, record, cut, stream and
-  stream-heads, which need a device worker
+  restore, session, generations, purge, identity-log, record and cut, which need a
+  device worker
   token. `/chain` admits both, because a machine recovering after losing every
   device has only the account JWT. The edge forwards the device pseudonym
   header only from a verified worker token, and the account object checks that
@@ -336,7 +334,7 @@ Expiry refunds only unused allotment. Unnamed claims resolve after expiry plus
 the 180-second upload window: R2 HEAD checks distinguish absent/foreign keys
 from own-bound abandoned uploads. Claimed bytes remain charged until proven
 absent/foreign or deleted. The quota ledger is
-`used_bytes = unspent_allotment + claimed_bytes + stream_bytes + wrapper_bytes`.
+`used_bytes = unspent_allotment + claimed_bytes + wrapper_bytes`.
 Details: [`CLOUD_PLANE_V3.md`](CLOUD_PLANE_V3.md#publish-and-quota).
 
 ## Restore and verify
@@ -438,7 +436,7 @@ released in the cloud. Unreleased cuts hold their history until `cut.release`.
 A client that cannot decode the retention format must refuse it, not downgrade
 it to format 2. Details: `SESSION_WRITER_CONTRACT.md`.
 
-## Agent sync and device streams
+## Agent sync
 
 `agent-sync` (`agent_sync.rs`, worker `agent_sync_routes.rs`) gives Entorhinal
 an encrypted, signed identity log (`identity_log.append`, `read`) and
@@ -446,13 +444,6 @@ versioned opaque records (`record.read`, `read_many`, `cas`). Confirmed
 records are kept in private local files, so `record.read` answers offline with
 `stale: true`; a cloud version older than the confirmed floor refuses
 `verify_failed`.
-
-`device-streams` (`device_streams.rs`, worker `stream_routes.rs`,
-`device-streams.md`) gives Magic Context one append-only memory stream per
-device. The writer is bound from the device token; appends are fenced on
-`seq = head + 1`, optionally on a role version, and debit the quota; an exact
-resend returns the original sequence. `stream.read` returns every valid entry
-before the first invalid one, and `stream.heads` lists every device's head.
 
 ## Reclamation and retention
 
@@ -498,7 +489,7 @@ route and no implemented server reconstruction from R2 mirrors. See
   resumable server wipe, then migrates the daemon's backup/session state.
   Pre-v3 accounts refuse publish, claim and session operations with
   `backup_wipe_required` until ready. The wipe preserves identity, roster,
-  wrappers, agent sync, device streams and usage; it is not full-account purge.
+  wrappers, agent sync and usage; it is not full-account purge.
   While it runs, the account still serves token mint, sealed sync, `/chain`
   and `GET /roster`, so a wipe that outlives a token finishes on resume. While
   the daemon's wipe journal is unfinished, captures stage but nothing uploads.
@@ -550,14 +541,14 @@ Paths are relative to each crate's `src/` (core, module, worker).
 | V3 decisions, store trait, sets, closures | core `cloud/v3/decide.rs`, `cloud/v3/store.rs`, `cloud/v3/idset.rs`, `cloud/v3/genset.rs`, `cloud/v3/closure.rs` |
 | Sync, device auth, worker tokens | core `cloud/sync.rs`, `cloud/gateway.rs`, `worker_token.rs`, `jwt.rs` |
 | Session wire, tokens, session formats | core `cloud/v3/session_wire.rs`, `cloud/token.rs`, `commit/session_v2.rs`, `session_index.rs` |
-| Agent-sync, cut and device-stream wire | core `agent_sync.rs`, `cut.rs`, `device_stream.rs`, `cloud/device_stream.rs` |
+| Agent-sync and cut wire | core `agent_sync.rs`, `cut.rs` |
 | Local store, migrations, session retention | `engram-store/src/lib.rs`, `retention.rs` |
 | Daemon, management ops, scheduler, health | module `main.rs`, `config.rs`, `signals.rs` |
 | Fleet discovery, repos, object-cap skips | module `fleet.rs`, `repos.rs`, `repo_budget.rs` |
 | Operator confirmation | module `operator_confirm.rs`, `approval.rs` |
 | Cloud client, publish driver | module `cloud.rs` |
 | Session writer, lease driver, door, cuts | module `session/`, `session_door.rs`, `cut_ops.rs` |
-| Agent sync, device streams | module `agent_sync.rs`, `device_streams.rs` |
+| Agent sync | module `agent_sync.rs` |
 | Unit restore, export, keystore | module `restore_unit.rs`, `export.rs`, `keystore.rs` |
 | Edge routing, credentials, size caps | worker `lib.rs`, `auth.rs` |
 | Object and wrapper PUT/GET | worker `objects.rs`, `wrapper_routes.rs`, `wrapper_row_routes.rs` |
@@ -578,7 +569,6 @@ Paths are relative to each crate's `src/` (core, module, worker).
   sets and session retention formats.
 - `RESTORE_CONTRACT.md`: the cross-module unit restore contract.
 - `AGENT_SYNC.md`: the agent-move design (draft) and the cut wire shapes.
-- `device-streams.md`: the memory-stream wire contract.
 - `SCHEMAS.stage2.md`: management operation schemas and reply caps.
 - `FILETREE_PACKING.md`: the implemented filetree packing design.
 - `DESTRUCTIVE_AUTH.md`: signed lifecycle acts (implemented).

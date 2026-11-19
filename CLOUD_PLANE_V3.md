@@ -57,9 +57,9 @@ R2 stores ciphertext at `{account}/{object_id}`, generation mirrors under
 See [`objects.rs`](engram-worker/src/objects.rs), the mirror write in
 [`v3/publish.rs`](engram-worker/src/v3/publish.rs#L738-L806), the intent key in
 [`v3/sweep.rs`](engram-worker/src/v3/sweep.rs#L1007-L1013), and
-[`v3/wipe.rs`](engram-worker/src/v3/wipe.rs). Agent identity logs, records and
-device streams stay in account rows, outside the object sweep; the wipe's
-explicit keep inventory preserves them.
+[`v3/wipe.rs`](engram-worker/src/v3/wipe.rs). Agent identity logs and records
+stay in account rows, outside the object sweep; the wipe's explicit keep
+inventory preserves them.
 
 ## Sets and closures
 
@@ -147,7 +147,7 @@ can therefore leave an orphan mirror; there is no built orphan-mirror scan.
 ### Settlement and the quota ledger
 
 ```text
-used_bytes = unspent_allotment + claimed_bytes + stream_bytes + wrapper_bytes
+used_bytes = unspent_allotment + claimed_bytes + wrapper_bytes
 ```
 
 Claimed bytes stay charged until confirmed deleted or proven absent/foreign
@@ -162,9 +162,9 @@ uncharged-id record so a late PUT is not refunded again by the sweep. See
 plus the upload window is shorter than the seven-day deletion grace
 ([constants](engram-core/src/cloud/v3/decide.rs#L16-L19)).
 
-Stream and wrapper bytes are separate registers, not backup-object rows. Their
-values survive a backup wipe by recomputation from kept rows; metering derives
-object Live totals from registers rather than walking objects.
+Wrapper bytes are a separate register, not backup-object rows. The value
+survives a backup wipe by recomputation from kept rows; metering derives object
+Live totals from registers rather than walking objects.
 
 ## Retention, entry floors and restore pins
 
@@ -335,7 +335,7 @@ per-object retired-id tombstone.
 
 The scan also performs a quota audit when its reservation/batch fence permits
 a coherent comparison. It compares charged listed bytes to
-`used_bytes - stream_bytes - wrapper_bytes`, emits `engram_quota_audit`, and
+`used_bytes - wrapper_bytes`, emits `engram_quota_audit`, and
 reports `quota_audit_mismatch` as a health reason without halting deletion for
 that mismatch alone. Corruption and unsafe claim-check hits do halt it. See
 `scan_step` in [`sweep.rs`](engram-worker/src/v3/sweep.rs#L752-L994).
@@ -536,23 +536,26 @@ return `backup_wipe_required` until completion. New-account genesis sets
 R2 positions and rearms its alarm before doing a page. Retries resume the work.
 Its inventories, not a `v2_*` prefix match, decide backup-only erasure:
 
+- Run the one-time retired-table cleanup before every other alarm task. Its
+  bounded pages commit deletion, quota refund and cursor together, and its
+  durable task checkpoint survives a Durable Object restart.
 - Clear the named legacy backup/session table inventory and all current v3
   tables derived from production DDL. The paged helper empties existing tables;
   it does not migrate their rows into new structures. Separately empty the
   still-used `v2_journal`, `v2_pins` and `v2_cut_receipts`.
 - Delete obsolete and current backup/pin/session task kinds, retain usage
   drain/seal tasks, and refuse unknown task kinds before committing the act or
-  deleting anything. The retired task namespace is 0–99 except usage 20/22;
-  only known live v3 kinds are accepted above it. Alarm scheduling ignores
+  deleting anything. The retired task namespace is 0–99 except usage 20/22 and
+  the completed cleanup checkpoint 99; only known live v3 kinds are accepted above it. Alarm scheduling ignores
   tasks without a live executor, including retired tasks awaiting the wipe.
 - Preserve control chain, roster/keys, enrollment, incarnation/wrappers,
-  authentication metadata, reseed confirmation state, identity logs/records,
-  streams and usage history. The `v2_` prefix on these shared tables is not a
+  authentication metadata, reseed confirmation state, identity logs/records and
+  usage history. The `v2_` prefix on these shared tables is not a
   retired cloud-plane implementation.
 - Delete every R2 key under `{account}/` except `wrapper/`, including data,
   generation mirrors and `retired/` intents.
-- Recompute `stream_bytes` and `wrapper_bytes` from kept rows. Set `used_bytes`
-  to their sum, rank to 0 and v3 accounting/event/sweep registers to empty;
+- Recompute `wrapper_bytes` from kept rows. Set `used_bytes` to that value,
+  rank to 0 and v3 accounting/event/sweep registers to empty;
   clear the wipe checkpoint and set `v3_ready = 1`. Keep quota, account
   generation, deletion episode, purge and retention settings; do not rewrite
   usage history.
@@ -613,7 +616,7 @@ The four product resources remain `stored_live_byte_hours`, `uploaded_bytes`,
 The resource registry is [`metering.rs`](engram-worker/src/metering.rs#L24-L75).
 
 ```text
-live_bytes = used_bytes - stream_bytes - wrapper_bytes
+live_bytes = used_bytes - wrapper_bytes
              - unspent_allotment - pending_claim_bytes
              - abandoned_kept_bytes - deleting_bytes
 live_objects = claimed_objects - pending_claim_objects

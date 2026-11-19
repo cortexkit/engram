@@ -802,7 +802,6 @@ impl Context<'_> {
 pub enum BindingKind {
     AgentSync,
     SessionDoor,
-    DeviceStreams,
 }
 
 #[derive(Clone)]

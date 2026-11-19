@@ -250,7 +250,7 @@ impl Account {
             .collect()
     }
     fn registers(&mut self) -> Vec<u64> {
-        self.sql("SELECT used_bytes,unspent_allotment,claimed_bytes,pending_claim_bytes,abandoned_kept_bytes,deleting_bytes,uploaded_bytes,stream_bytes,wrapper_bytes FROM v2_registers")[0].iter().map(|s|s.parse().unwrap()).collect()
+        self.sql("SELECT used_bytes,unspent_allotment,claimed_bytes,pending_claim_bytes,abandoned_kept_bytes,deleting_bytes,uploaded_bytes,wrapper_bytes FROM v2_registers")[0].iter().map(|s|s.parse().unwrap()).collect()
     }
 }
 fn success(response: Response) -> Value {
@@ -503,64 +503,9 @@ fn abandoned_claim_resolves_by_production_alarm_without_run_now() {
 }
 
 #[test]
-fn stream_append_and_wrapper_bind_charge_family_registers_atomically() {
-    use engram_core::device_stream::*;
+fn wrapper_bind_charges_family_registers_atomically() {
     let mut a = Account::new();
-    let signer = SigningKey::from_bytes(&[0x42; 32]);
-    let keys = StreamStableKeys::from_epoch_zero(Some(&[9; 32])).unwrap();
-    let tag = keys.module_tag("magic-context");
-    let plaintext = b"memory stream";
-    let wire = seal_stream(
-        StreamHeader {
-            common: CommonHeader {
-                envelope_version: STREAM_VERSION,
-                account_id: a.id,
-                signer: signer.verifying_key().to_bytes(),
-                control_head: a.head,
-                control_seq: 0,
-                key_id: KeyId { epoch: 0 },
-                nonce: [7; 24],
-            },
-            writer: a.device,
-            module_tag: tag,
-            seq: 1,
-            entry_digest: keys.entry_digest(&a.device, &tag, 1, plaintext).unwrap(),
-        },
-        plaintext,
-        &[9; 32],
-        &signer,
-    )
-    .unwrap()
-    .encode();
-    let append = StreamAppendRequest {
-        module_tag: tag,
-        seq: 1,
-        fence: None,
-        entries: vec![wire.clone()],
-    }
-    .encode()
-    .unwrap();
     let before = a.registers();
-    success(
-        a.http()
-            .post(a.url("stream/append"))
-            .bearer_auth(a.client.worker_token().unwrap())
-            .body(append.clone())
-            .send()
-            .unwrap(),
-    );
-    let stream = a.registers();
-    assert_eq!(stream[0] - before[0], wire.len() as u64);
-    assert_eq!(stream[7] - before[7], wire.len() as u64);
-    success(
-        a.http()
-            .post(a.url("stream/append"))
-            .bearer_auth(a.client.worker_token().unwrap())
-            .body(append)
-            .send()
-            .unwrap(),
-    );
-    assert_eq!(a.registers(), stream);
     let mut wrapper = vec![7; 96];
     wrapper[..4].copy_from_slice(b"ENGW");
     let response = a
@@ -569,8 +514,8 @@ fn stream_append_and_wrapper_bind_charge_family_registers_atomically() {
         .unwrap();
     assert_eq!(response.status, 200, "{}", response.text());
     let bound = a.registers();
-    assert_eq!(bound[0] - stream[0], 96);
-    assert_eq!(bound[8] - stream[8], 96);
+    assert_eq!(bound[0] - before[0], 96);
+    assert_eq!(bound[7] - before[7], 96);
     let response = a
         .client
         .put_wrapper(&[0x56; 32], &wrapper, V2Credential::AccountJwt)

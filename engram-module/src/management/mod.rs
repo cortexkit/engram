@@ -116,10 +116,7 @@ pub(crate) async fn handle_control_request(
             if let Ok(mut routes) = state.agent_routes.lock() {
                 routes.remove(&route_channel);
             }
-            if agent_sync::is_target(&target)
-                || session_door::is_target(&target)
-                || device_streams::is_target(&target)
-            {
+            if agent_sync::is_target(&target) || session_door::is_target(&target) {
                 if let Some((code, reason)) = state.recovery_request_refusal() {
                     let refusal = Frame::build_with_version(
                         frame.header.ver,
@@ -143,8 +140,6 @@ pub(crate) async fn handle_control_request(
                         agent_sync::Binding {
                             kind: if session_door::is_target(&target) {
                                 agent_sync::BindingKind::SessionDoor
-                            } else if device_streams::is_target(&target) {
-                                agent_sync::BindingKind::DeviceStreams
                             } else {
                                 agent_sync::BindingKind::AgentSync
                             },

@@ -353,7 +353,7 @@ pub(crate) fn state_fields<B: SqlBackend>(rows: &SqlRows<B>) -> R<StateFields> {
             "abandoned_kept_bytes":r.abandoned_kept_bytes.to_string(),"abandoned_kept_objects":r.abandoned_kept_objects.to_string(),
             "deleting_bytes":r.deleting_bytes.to_string(),"deleting_objects":r.deleting_objects.to_string(),
             "live_bytes":live_bytes.to_string(),"live_objects":live_objects.to_string(),
-            "stream_bytes":r.stream_bytes.to_string(),"wrapper_bytes":r.wrapper_bytes.to_string(),"uploaded_bytes":r.uploaded_bytes.to_string()
+            "wrapper_bytes":r.wrapper_bytes.to_string(),"uploaded_bytes":r.uploaded_bytes.to_string()
         },
         "sweep":{"phase":phase,"epoch":p.as_ref().map(|p|p.epoch).unwrap_or(0).to_string(),"last_completed_at_ms":p.and_then(|p|p.last_completed_at).map(|n|n.to_string())}
     });
@@ -951,8 +951,7 @@ async fn scan_step<B: SqlBackend + 'static>(
             let r = store.registers().map_err(core)?;
             let expected = r
                 .used_bytes
-                .checked_sub(r.stream_bytes)
-                .and_then(|n| n.checked_sub(r.wrapper_bytes))
+                .checked_sub(r.wrapper_bytes)
                 .ok_or_else(|| error("set_corrupt"))?;
             let audit = Audit {
                 listed: p.listed,
@@ -1504,7 +1503,7 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                 return Ok(serde_json::json!({"ok":true}));
             }
             Fixture::Init=>{
-                exec(rows,"UPDATE v2_registers SET v3_ready=1,used_bytes=0,stream_bytes=0,wrapper_bytes=0,halted=0 WHERE id=1",&[])?;
+                exec(rows,"UPDATE v2_registers SET v3_ready=1,used_bytes=0,wrapper_bytes=0,halted=0 WHERE id=1",&[])?;
                 arm(rows,rows.request_time())?;
             }
             Fixture::Ownership{ids}=>{

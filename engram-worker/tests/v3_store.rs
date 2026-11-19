@@ -60,7 +60,6 @@ pub fn run<S: ApplyStore>(store: &mut S) -> std::result::Result<(), String> {
     let regs = Registers {
         used_bytes: 120,
         quota_bytes: 999,
-        stream_bytes: 7,
         wrapper_bytes: 13,
         event_seq: 6,
         watermark: 5,
