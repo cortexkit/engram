@@ -37,6 +37,7 @@ subc-os = { workspace = true }
 subc-protocol = { workspace = true }
 subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }
+subc-jsonc = "0.1.3"
 cortexkit-claustrum-client = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

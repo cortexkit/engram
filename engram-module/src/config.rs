@@ -368,6 +368,26 @@ pub fn default_path() -> Option<PathBuf> {
     Some(config_home()?.join("cortexkit/engram.jsonc"))
 }
 
+/// The only user file the daemon accepts for managed Engram settings.
+///
+/// Unlike the legacy reader, this deliberately has no APPDATA or USERPROFILE
+/// fallback: the daemon refuses a declaration naming any other user-file path
+/// with `path_invalid`. Managed startup handles relocating an old Windows file
+/// separately; it must not declare that old path.
+pub fn managed_settings_path() -> Option<PathBuf> {
+    managed_settings_path_from(&|key| std::env::var_os(key))
+}
+
+pub(crate) fn managed_settings_path_from(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let env = |key| env(key).filter(|value| !value.is_empty());
+    let home = env("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(home.join("cortexkit/engram.jsonc"))
+}
+
 /// Walks a JSON document only to refuse an object that names a key twice, at
 /// any depth.
 struct DuplicateKeyCheck;
@@ -562,6 +582,33 @@ mod tests {
         );
         // Nothing set: honest None, never a cwd-relative guess.
         assert_eq!(config_home_from(&env_of(&[]), false), None);
+    }
+
+    #[test]
+    fn managed_settings_path_ignores_legacy_windows_config_homes() {
+        let e = env_of(&[
+            ("XDG_CONFIG_HOME", "/x"),
+            ("APPDATA", "C:\\a"),
+            ("HOME", "/h"),
+        ]);
+        assert_eq!(
+            managed_settings_path_from(&e),
+            Some(PathBuf::from("/x/cortexkit/engram.jsonc"))
+        );
+        let e = env_of(&[
+            ("XDG_CONFIG_HOME", ""),
+            ("APPDATA", "C:\\a"),
+            ("USERPROFILE", "C:\\u"),
+            ("HOME", "/h"),
+        ]);
+        assert_eq!(
+            managed_settings_path_from(&e),
+            Some(PathBuf::from("/h/.config/cortexkit/engram.jsonc"))
+        );
+        assert_eq!(
+            managed_settings_path_from(&env_of(&[("APPDATA", "C:\\a")])),
+            None
+        );
     }
 
     fn tmp(name: &str, content: &str) -> PathBuf {

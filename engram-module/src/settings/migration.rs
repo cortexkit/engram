@@ -9,9 +9,24 @@ use super::{parse_effective, schema};
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Edit {
-    Set { pointer: String, value: Value },
-    Remove { pointer: String },
-    Rename { from: String, to: String },
+    Set {
+        pointer: String,
+        value: Value,
+    },
+    Remove {
+        pointer: String,
+    },
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the edit contract supports renames; current legacy keys need only sets and removals"
+        )
+    )]
+    Rename {
+        from: String,
+        to: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]

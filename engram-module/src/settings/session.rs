@@ -21,7 +21,9 @@ use tokio::{
     task::JoinHandle,
 };
 
-use super::{config_apply, config_declaration, config_files, config_files_live, config_review};
+use super::{
+    config_apply, config_declaration, config_files, config_files_live, config_review, conversion,
+};
 use crate::{control_flags, EngramState};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -68,16 +70,52 @@ impl Session {
         writer: mpsc::Sender<Frame>,
         path: Option<&Path>,
     ) -> Option<JoinHandle<()>> {
+        let data_dir =
+            std::path::PathBuf::from(cortexkit_store_types::module_data_dir(&self.module));
+        let canonical_path = crate::config::managed_settings_path();
+        self.start_with_paths(state, writer, path, canonical_path.as_deref(), &data_dir)
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_in_data_dir(
+        self: &Arc<Self>,
+        state: Arc<EngramState>,
+        writer: mpsc::Sender<Frame>,
+        path: Option<&Path>,
+        data_dir: &Path,
+    ) -> Option<JoinHandle<()>> {
+        self.start_with_paths(state, writer, path, path, data_dir)
+    }
+
+    fn start_with_paths(
+        self: &Arc<Self>,
+        state: Arc<EngramState>,
+        writer: mpsc::Sender<Frame>,
+        legacy_path: Option<&Path>,
+        managed_path: Option<&Path>,
+        data_dir: &Path,
+    ) -> Option<JoinHandle<()>> {
         if !self.enabled {
-            config_files_live(&state.settings, path);
+            config_files_live(&state.settings, legacy_path);
             return None;
         }
         if !self.managed {
-            config_files(&state.settings, path);
+            if let Some(path) = managed_path {
+                if conversion::convert_user_file(&state.settings, path, legacy_path, data_dir) {
+                    config_files(&state.settings, Some(path));
+                }
+            } else {
+                config_files(&state.settings, None);
+            }
             return None;
         }
-        match config_declaration(path) {
+        match config_declaration(managed_path) {
             Ok(declaration) => {
+                // Conversion finishes (or reports why it refused) before the
+                // daemon reviews this file against the managed schema.
+                if let Some(path) = managed_path {
+                    conversion::convert_user_file(&state.settings, path, legacy_path, data_dir);
+                }
                 let session = Arc::clone(self);
                 Some(tokio::spawn(async move {
                     session.run(&state, &writer, declaration).await

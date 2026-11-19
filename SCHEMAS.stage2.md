@@ -94,15 +94,28 @@ are quoted and control, invisible and non-ASCII characters are escaped.
 
 ## Engram settings
 
-The daemon-managed declaration uses the user layer of `cortexkit/engram.jsonc`
-under the fleet config home, resolved as the daemon resolves its own:
-`$XDG_CONFIG_HOME`, then on Windows `%APPDATA%` or
-`%USERPROFILE%\AppData\Roaming`, then `$HOME/.config`. All settings apply live; none are workspace or
-project settings. Activation is held until a safe, comment-preserving upgrade
-of existing user files is available. Until then, Engram reads the file whenever
-work needs settings, so edits take effect without a restart. After activation,
-Engram uses the daemon's snapshot, or reads once at startup on older daemons
-that do not support settings delivery.
+The daemon-managed declaration uses the user layer of
+`cortexkit/engram.jsonc` under `$XDG_CONFIG_HOME`, or `$HOME/.config` when XDG
+is unset. Those are the daemon's only accepted locations; managed startup never
+declares an APPDATA or USERPROFILE fallback. All settings apply live; none are
+workspace or project settings. Activation remains disabled.
+While disabled, Engram reads the file whenever work needs settings using its
+legacy resolver (`$XDG_CONFIG_HOME`, then on Windows `%APPDATA%` or
+`%USERPROFILE%\AppData\Roaming`, then `$HOME/.config`), so edits take effect
+without a restart.
+
+When activation is enabled, startup converts a recognized old file before
+sending the daemon declaration: comments stay in place, the old map and retired
+keys are replaced, and the original bytes are saved owner-only in Engram's
+module data directory with a UTC-stamped
+`engram.jsonc.pre-settings-conversion-*` name. Replacement is atomic and keeps
+the user file's permissions. If only the old Windows fallback file exists, the
+converted document is written at the canonical path before the fallback is
+removed. When both exist, only the canonical file is converted and the fallback
+is ignored. An unrecognized or unwritable file is left alone and reported in
+health without preventing startup. After activation, Engram uses the daemon's
+snapshot, or reads once at startup on older daemons that do not support settings
+delivery.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

@@ -1,10 +1,7 @@
 //! Engram's user settings. Managed delivery uses the last usable snapshot;
 //! while activation is disabled, each operation still reads the legacy file.
 
-#[allow(
-    dead_code,
-    reason = "the release converter is wired up when settings activation is enabled"
-)]
+mod conversion;
 mod migration;
 mod session;
 #[cfg(test)]
@@ -25,8 +22,8 @@ use subc_protocol::config::{
 use crate::config::{self, ConfigError, EngramConfig};
 pub(crate) use session::Session;
 
-// Before enabling, wire the release converter into the pre-connect JSONC
-// upgrade: preserve comments, back up the old bytes, and replace atomically.
+// Keep the legacy live reader untouched until managed delivery is activated.
+// The enabled startup path converts the user file before its first declaration.
 pub(crate) const ENABLE_MANAGED_SETTINGS: bool = false;
 
 const SCHEMA_JSON: &str = include_str!("schema.json");

@@ -263,7 +263,7 @@ fn review_emits_rows_for_the_supplied_base_and_keeps_array_order() {
 }
 
 #[tokio::test]
-async fn apply_updates_call_sites_without_reading_file_and_keeps_last_good() {
+async fn apply_updates_call_sites_despite_conversion_refusal_and_keeps_last_good() {
     let root = crate::test_support::short_test_dir("managed");
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("engram.jsonc");
@@ -348,7 +348,7 @@ async fn old_daemon_loads_legacy_map_once_but_managed_refusal_does_not() {
     let (writer, mut outgoing) = mpsc::channel(4);
     let session = Session::new(MODULE.into(), PROTOCOL_VERSION, &[], true);
     assert!(session
-        .start(Arc::clone(&state), writer, Some(&path))
+        .start_in_data_dir(Arc::clone(&state), writer, Some(&path), &root.join("data"),)
         .is_none());
     assert!(outgoing.try_recv().is_err());
     let mut rig = Rig::managed(&path);
@@ -428,6 +428,140 @@ async fn disabled_settings_reads_file_edits_and_repairs_on_the_next_get() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn disabled_activation_never_converts_an_old_file() {
+    let root = crate::test_support::short_test_dir("conversion-disabled");
+    let path = root.join("engram.jsonc");
+    let data_dir = root.join("data/cortexkit/engram");
+    std::fs::create_dir_all(&root).unwrap();
+    let original = r#"{
+        "jwtPath":"retired.jwt",
+        "restoreKinds":{"session":[{"module":"broca"}]}
+    }"#;
+    std::fs::write(&path, original).unwrap();
+    let state = new_state();
+    let (writer, _outgoing) = mpsc::channel(1);
+    let session = Session::new(
+        MODULE.into(),
+        PROTOCOL_VERSION,
+        &[CONFIG_GATE_CAPABILITY.into()],
+        false,
+    );
+
+    assert!(session
+        .start_in_data_dir(Arc::clone(&state), writer, Some(&path), &data_dir)
+        .is_none());
+
+    assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+    assert!(!data_dir.exists());
+    assert_eq!(
+        state.settings.get().unwrap().restore_kinds["session"][0].module,
+        "broca"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn old_jsonc_converts_once_with_comments_and_private_original_backup() {
+    let root = crate::test_support::short_test_dir("convert-once");
+    let config_dir = root.join("config");
+    let data_dir = root.join("data/cortexkit/engram");
+    let path = config_dir.join("engram.jsonc");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let original = concat!(
+        "{\r\n",
+        "  // keep the root comment\r\n",
+        "  \"workerUrl\": \"https://worker.example\", /* keep the worker comment */\r\n",
+        "  \"restoreKinds\": {\r\n",
+        "    \"session\": [{\"module\": \"broca\"}]\r\n",
+        "  },\r\n",
+        "  \"jwtPath\": \"retired.jwt\"\r\n",
+        "}\r\n"
+    );
+    std::fs::write(&path, original).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    let mut first = Rig::managed_at(&path, &data_dir);
+    let _declaration = first.next().await;
+    first.finish().await;
+
+    let converted = std::fs::read(&path).unwrap();
+    assert_ne!(
+        converted,
+        original.as_bytes(),
+        "managed startup must convert the old settings file"
+    );
+    let text = std::str::from_utf8(&converted).unwrap();
+    assert!(text.contains("// keep the root comment"));
+    assert!(text.contains("/* keep the worker comment */"));
+    assert!(text.contains("\r\n"));
+    let value = config::parse_jsonc(&converted).unwrap();
+    assert!(value.get("jwtPath").is_none());
+    assert_eq!(
+        value["restoreKinds"],
+        json!([{"kind":"session", "participants":[{"module":"broca"}]}])
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640,
+            "conversion preserves the user file's mode"
+        );
+    }
+
+    let backups = || {
+        std::fs::read_dir(&data_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("engram.jsonc.pre-settings-conversion-")
+            })
+            .collect::<Vec<_>>()
+    };
+    let first_backups = backups();
+    assert_eq!(first_backups.len(), 1);
+    assert_eq!(
+        std::fs::read(&first_backups[0]).unwrap(),
+        original.as_bytes()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&first_backups[0])
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    #[cfg(windows)]
+    cortexkit_lease::test_support::assert_owner_only(&first_backups[0], false, true);
+
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let mut second = Rig::managed_at(&path, &data_dir);
+    let _declaration = second.next().await;
+    second.finish().await;
+    assert_eq!(std::fs::read(&path).unwrap(), converted);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        modified
+    );
+    assert_eq!(backups(), first_backups);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 // subc-client-rs 0.41.4, src/config/tests.rs:
 // config_sdk_slow_apply_does_not_block_health_review_drain_or_stop.
 // Use a protocol snapshot and pin the review reply's envelope and correlation.
@@ -489,6 +623,10 @@ struct Rig {
 
 impl Rig {
     fn managed(path: &Path) -> Self {
+        Self::managed_at(path, &path.parent().unwrap().join("data"))
+    }
+
+    fn managed_at(path: &Path, data_dir: &Path) -> Self {
         let state = new_state();
         let session = Session::new(
             MODULE.into(),
@@ -498,7 +636,7 @@ impl Rig {
         );
         let (writer, outgoing) = mpsc::channel(8);
         let task = session
-            .start(Arc::clone(&state), writer.clone(), Some(path))
+            .start_in_data_dir(Arc::clone(&state), writer.clone(), Some(path), data_dir)
             .unwrap();
         Self {
             state,
