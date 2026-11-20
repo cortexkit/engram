@@ -366,8 +366,10 @@ on admit and read refusals, never on the watch's silence.
 Unenroll, backup wipe and purge leave the watch open. A clear keeps the
 `durableOffset` and reports the cleared `cloudOffset` (zero), with the current
 `cloudBackup` status. The floor can rise over a prefix whose payload was already
-pruned locally. After unenroll, history below the floor is gone from this
-computer; reads there still refuse `below_floor`.
+pruned locally. Reads below that floor still refuse `below_floor`. A backup
+wipe leaves this computer enrolled: engram rebinds and re-uploads its locally
+held sessions to the emptied account without waiting for another admission.
+After unenroll, history below the local floor is gone from this computer.
 
 Door `session.digest {sessionRef, end?}` returns
 `{end, digest, floor, midstate: {chaining, tail}}` for the daemon-attested
@@ -415,15 +417,24 @@ admission. A larger `limit` is refused `record_too_large` with `cap: 1048576`.
 `streamEnd` returns empty `bytes`; a `fromOffset` past it is refused
 `offset_out_of_range` with `streamEnd`. With `cutId`, `streamEnd` is that
 cut's `endOffset` for the caller's stream and the read never returns bytes past
-it; a local pending, aborted or failed cut is refused `cut_not_published`.
-As with `cut.read`, a cut with no cloud manifest is refused `not_found` and a
-manifest that fails authentication is refused `verify_failed`; a cut with no item for the caller's stream
-is refused `cut_item_missing`. A local seal or publication flag never replaces
-the signed cloud manifest (including its historical roster and cutId binding).
+it. A hub cut is read from the local row and WAL only, on both computers. On
+the receiver a stream that has not been imported refuses `cut_import_pending`
+while takeover can still complete, or `cut_takeover_closed` after a terminal
+failure. On the source, an unavailable frozen WAL range refuses
+`cut_range_not_local`. A hub cut that is not yet readable or no longer readable
+refuses `cut_not_published`.
+
+Without a hub row, the read follows the legacy cloud path: a local cut that
+did not publish, or a cut ID with no published cloud manifest, refuses
+`cut_not_published`, not `not_found`. A manifest that fails authentication
+refuses `verify_failed`. A local seal or publication flag never replaces the
+signed cloud manifest (including its historical roster and cut ID binding).
+On either route a verified cut without an item for the caller's stream refuses
+`cut_item_missing`.
 On every cut-bound reply, `digest` is the lowercase hex encoding of the 32-byte
 SHA-256 digest of the caller's original stream bytes `[0, streamEnd)`, taken
-from that cloud-verified signed manifest, never recomputed from the bytes in
-the reply. `floor` is the committed trim floor. `midstate` is the SHA-256
+from the authenticated cloud manifest or the frozen hub item, never recomputed
+from the bytes in the reply. `floor` is the cut's retained floor. `midstate` is the SHA-256
 running state after `[0, floor)`: `chaining` is the lowercase hex encoding of
 the 32-byte chaining value (eight big-endian 32-bit words), and `tail` is the
 lowercase hex encoding of the unprocessed bytes after the last full 64-byte
@@ -453,7 +464,7 @@ instead refuses `below_floor`, stop the import: the requested cut bytes are
 below the retained floor and are no longer available through the door, even if
 a device still physically holds old WAL records.
 
-For a cut, the local WAL is used only when the per-record index's SHA-256 at
+For a legacy cloud cut, the local WAL is used only when the per-record index's SHA-256 at
 the exact cut end equals the manifest digest. Otherwise the read verifies the
 current cloud token and hashes the stream's cloud prefix through the cut end;
 a missing or mismatched prefix is refused `unavailable`. Cut reads never stitch
@@ -488,15 +499,15 @@ refusals, explicit `cut.release` protocol and participant obligations are in
 `AGENT_SYNC.md`, "Checkpoints and opt-in trim" and "Explicit reservation
 release". The closed method-specific refusal tables below include common
 validation failures as well as method-specific codes. They mirror
-`STREAM_REFUSALS` and `RETENTION_REFUSALS` in `session_door.rs`. The stream table
+`STREAM_REFUSALS`, `RETENTION_REFUSALS` and `CUT_REFUSALS` in `session_door.rs`. The stream table
 is separate because `cut_pending_handoff` stops a writer, whereas trim can wait
-for the pending cut handoff to be abandoned. Errors from underlying store or
-cloud calls not listed for a method surface as `unavailable`, not as new refusal codes. An
+for the fence to clear. Stream methods and retention store operations map
+unclassified dependency errors to `unavailable`. An
 unknown method name is refused `invalid_request` before parameter validation,
 with `detail.method` and `detail.service`; it is not a refusal from one of the
 named methods.
 
-An empty published cut can be released with `cut.release {cutId}` on any member
+An empty legacy cloud cut can be released with `cut.release {cutId}` on any member
 machine. After the plane-version probe, a member with no local cut row, recorded
 release outcome or confirmed container commit listing the cut reads and verifies
 the published manifest, then returns
@@ -530,10 +541,10 @@ carried in the protocol error's `detail` object.
 | `lease_held_elsewhere` | `session.admit` | Another device holds an unexpired lease; stop this writer and use the holder or arrange a handoff. | Stop |
 | `lease_not_writable` | `session.admit` | The local lease is in a non-writable terminal or handoff state; stop this writer and recover on the rightful holder. | Stop |
 | `container_handed_off` | `session.admit`, `session.offsets_watch` | This device handed off the container; stop this writer and continue on the receiver. | Stop |
-| `cut_pending_handoff` | `session.admit` | A cut fences admission while awaiting handoff; stop this writer. Before handoff starts, the device holding the local cut record can abandon the handoff with `cut.abort` and clear the fence. | Stop |
+| `cut_pending_handoff` | `session.admit` | A source cut awaiting handoff or a verified receiver cut awaiting acceptance fences admission; stop this writer. A source can clear the fence with `cut.abort` before handoff starts; on the receiver it clears on `cut.accept` or `cut.abort`. | Stop |
 | `offset_out_of_range` | `session.read` | The read starts past the stream or cut end; resend at or below `detail.streamEnd`. | Stop |
 | `below_floor` | `session.read` | The read starts below the committed trim floor; stop a cut-bound import because the requested bytes are no longer available through the door. For an unbound read, restart at `detail.floor` using its authenticated midstate. | Stop |
-| `cut_not_published` | `session.read` | No published or sealed cut is available under this ID; use a published or sealed cut that includes this stream. | Stop |
+| `cut_not_published` | `session.read` | The local cut is not readable, or no local row or published cloud manifest can serve this ID. Unlike `cut.read`, `session.read` does not return `not_found` for a missing cut. | Stop |
 | `cut_import_pending` | `session.read` | The receiver has not imported this stream yet; retry after takeover progresses. | Retry |
 | `cut_takeover_closed` | `session.read` | The receiver's takeover failed permanently before importing this stream; do not retry this cut. | Stop |
 | `cut_range_not_local` | `session.read` | This computer no longer holds the hub cut's full stream range; stop reading it here and use the receiving computer once it has imported the cut. | Stop |
@@ -561,11 +572,159 @@ carried in the protocol error's `detail` object.
 | `trim_checkpoint_unknown` | `session.trim` | `floor` is not the `start` of a checkpoint declared on this device; declare it with session.checkpoint first (declarations do not move with the session). | Stop |
 | `trim_cut_reserved` | `session.trim` | An unreleased cut names this container, whatever its end offset; clears once the device holding the cut releases it with `cut.release`. | Retry |
 | `trim_checkpoint_uncovered` | `session.trim` | The checkpoint's `end` is above `cloudOffset`; clears once session.cover reports a `cloudOffset` at or above it. | Retry |
-| `cut_pending_handoff` | `session.trim` | A cut of this container awaits handoff; before handoff starts, the device holding the local cut record can abandon the handoff with `cut.abort` and clear the fence. | Retry |
+| `cut_pending_handoff` | `session.trim` | A source cut awaiting handoff or a verified receiver cut awaiting acceptance fences this container; clears on source abort before handoff or on receiver accept or abort. An unreleased reservation may still block trim. | Retry |
 | `container_handed_off` | `session.trim` | This device handed the container to another device; trim on the new holder. | Stop |
 | `lease_not_active` | `session.trim`, `cut.release` | `session.trim`: This device's lease for the container is not Active; retry once it becomes Active or call the current lease holder. `cut.release`: A confirmed container commit lists the cut, but this device has no Active lease for any such container, no local cut record and no recorded `cut.release` outcome; reacquire an Active lease or call a device holding the Active lease or the local cut record. | Retry |
 | `trim_unavailable_legacy` | `session.trim` | The confirmed head does not carry this stream in a retention-aware commit; can clear after a later fold, but a session whose history predates the record index stays untrimmable. | Retry |
 | `cut_release_unknown` | `cut.release` | This device has no local cut record, no recorded `cut.release` outcome and no locally confirmed container commit listing the cut, and the cloud has no verified empty published manifest for it; call a device holding the local cut record or the Active lease of a container whose confirmed commit lists the cut. | Stop |
+
+### Hub cut path
+
+The hub transfers a cut between computers independently of engram cloud backup.
+It works with or without enrollment. On the source, `cut.seal {cutId, items,
+receiver}` selects the hub path; `receiver` is the destination's box ID (32
+lowercase hex digits). Omitting it selects the legacy cloud path. Items have
+`{sessionRef, stream, endOffset, digest}` and must name every stream in each
+listed container. The source freezes each retained range in the local WAL,
+reserves the containers locally and uploads encrypted objects to the hub
+without a cloud flush or fold. An identical seal returns saved progress;
+changing its items, receiver or route under the same ID refuses `id_reused`.
+
+The hub source's `cut.seal` returns the current `cut.status` shape plus
+`cancelledFloors`, listing `{sessionRef, stream, cancelledFloor, committedFloor}`
+for each trim request the seal cancelled. Source `cut.status {cutId}` returns:
+
+| `state` | Other fields |
+| --- | --- |
+| `pending` | `handoff`, `upload: {state, objects, objectCount, bytes}`, where `upload.state` is `queued` or `uploading` |
+| `failed` | `handoff`, the same `upload` fields with `upload.state: "failed"`, and `failure: {code}`; abort can clean up the cut without changing this shape |
+| `sealed` | `handoff`, `manifestSha256` (64 lowercase hex digits), `sealedKey` (160 lowercase hex digits), `objectCount`, `bytes` |
+| `aborted` / `released` | `handoff` only |
+
+`objects` counts completed objects, `objectCount` is the number of items plus
+the manifest, and `bytes` counts encrypted wire bytes written. The sealed
+manifest hash and key are stable across retries and restarts while the cut is
+sealed. The key is sealed for the named receiver.
+
+On the destination, Entorhinal first calls `cut.takeover {cutId, author,
+manifestSha256, sealedKey}` with the source's box ID as `author` and the pair
+from `sealed`. `sealedKey` selects the hub path; this call records the receiver
+row. Repeat the same four fields on a retry. The reply is `{takeover, index,
+code, detail}`: `takeover` is `in_progress`, `taken`, `failed` or `aborted`;
+the other fields are null except when reporting a failure. The receiver
+verifies the manifest before installing reservations and admit fences. It
+then verifies and imports each stream's retained range from the hub.
+
+Receiver `cut.status` has top-level `state: "pending"` before manifest
+verification and `state: "sealed"` after it. The `takeover` object always
+carries `state` and `manifestVerified`:
+
+| `takeover.state` | Other takeover fields |
+| --- | --- |
+| `in_progress` | `streams: [{index, state}]`, empty before verification; each stream is `pending` or `imported` |
+| `taken` | The same `streams` array with all entries `imported`; stays `taken` after accept and release |
+| `failed` | `index`, `code`, `detail`; `index` is null for a failure not tied to one stream |
+| `aborted` | No additional fields |
+
+On either computer, the local row routes `cut.status`, `cut.read` and
+`session.read {cutId}` without a cloud call. On a readable hub row, `cut.read`
+returns `{author, items}` from the locally frozen or verified manifest.
+Participant reads on the receiver use only imported streams, and even an
+empty stream waits for its imported mark. After staging and activation,
+`cut.accept` lifts the receiver's fence and any old handoff latches, returning
+`{lifted: [sessionRef]}`. Accept requires `taken`; it does not force-take a
+cloud lease. Before accept, receiver `cut.abort` clears the fence and keeps
+already imported data without making it writable. Source abort is available
+before handoff; once latched, the source remains handed off.
+
+Source `cut.handoff` durably latches the containers before returning the
+`handoff` object. It releases only the recorded cloud lease, if any, without
+a fold or coverage check. `handoff.state` is `not_started`, `in_progress`,
+`released`, `taken_over`, `expiring`, or `failed` with `sessionRef` and `code`.
+`taken_over` records another device holding the lease; it does not identify
+that device as the receiver. `expiring` is terminal for handoff: unenroll,
+purge or a backup wipe removed the recorded local lease before the job could
+confirm release.
+The source cannot release it now; it expires in the cloud. An enrolled
+receiver does not bypass a live lease and `session.admit` can refuse
+`lease_acquiring` until unforced acquisition and verification complete.
+
+After activation Entorhinal calls `cut.release {cutId}` on both computers.
+For a hub cut it returns `{outcome, reservationDropped: true}` and records
+the result; there is no cloud receipt or reservation-dropping fold. A sealed
+source that reconnects late latches its containers before release, and the
+handoff job can continue after release. The source can clean up an unsealed
+cut as `aborted`; the receiver must accept before releasing a successful cut.
+Release durably queues hub object deletes. Unenroll, purge and backup wipe
+leave hub cuts, their latches, transfer jobs and outstanding deletes intact.
+
+### Cut method refusals
+
+On `cut.read`, `cut.status` and `cut.abort`, an unknown cut ID is `not_found`.
+On methods that need a readable cut, a known cut that is not published, not
+yet verified, or no longer readable is `cut_not_published`. A known cut can
+still report its progress through `cut.status`. A cloud-backed `cut.abort`
+requires the local seal row. On a receiver with no hub row, even a hub cut ID
+is unknown unless the legacy path finds it. Entorhinal drops a move-inbox entry
+for good only on `not_found`, not on `cut_not_published` or an outage.
+`session.read {cutId}` maps a miss to `cut_not_published` instead.
+
+| Code | Methods | Meaning | Caller action |
+| --- | --- | --- | --- |
+| `invalid_request` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | A parameter is missing, malformed or inconsistent with the caller's role; check `detail.field` and, for cut items, `detail.index` if present. The legacy cloud read can also report a malformed cloud reply. | Stop |
+| `caller_forbidden` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | The caller must be Entorhinal on an unscoped route with a daemon-attested module principal. | Stop |
+| `stream_label_too_long` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | The route's module ID makes a stream label longer than 64 bytes, so the door rejects the call before dispatching it. | Stop |
+| `response_too_large` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | The serialized reply exceeds `detail.cap`; the operation may have completed. Check state before resending. | Stop |
+| `unavailable` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | A dependency such as local storage, local box identity, enrollment or the cloud could not serve the call; retry when it recovers. | Retry |
+| `too_large` | `cut.seal` | The item list exceeds the cut's size limit. | Stop |
+| `cut_item_duplicate` | `cut.seal` | The items repeat a container and stream pair; list each pair once. | Stop |
+| `id_reused` | `cut.seal`, `cut.takeover` | This ID already identifies a different request or route. Reuse the original request or choose a new cut ID. | Stop |
+| `cut_item_unknown` | `cut.seal` | The item names an unknown stream or, on the cloud route, its end has no usable local hash index. | Stop |
+| `cut_end_mismatch` | `cut.seal` | The requested end differs from the local durable end; refresh the item. | Stop |
+| `cut_digest_mismatch` | `cut.seal` | The digest disagrees with the indexed stream digest at the requested end; do not seal these items. | Stop |
+| `cut_container_incomplete` | `cut.seal` | A container has a stream not listed in the hub cut's `items`; include every stream. | Stop |
+| `cut_range_not_local` | `cut.seal` | The local WAL cannot supply a hub cut's frozen range. | Stop |
+| `cut_trim_in_flight` | `cut.seal` | A persisted compaction plan has frozen a new floor for a named container; retry after the plan clears. | Retry |
+| `cut_reservations_full` | `cut.seal` | A named container has reached its cut reservation limit; retry after a reservation is dropped. | Retry |
+| `not_found` | `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | No cut was found on the method's route: no required local row, or no published manifest when the method probes the cloud. An unknown ID on `cut.read`, `cut.status` or `cut.abort` uses this code, not `cut_not_published`. | Stop |
+| `cut_not_published` | `cut.handoff`, `cut.takeover`, `cut.accept`, `cut.read` | The cut is known locally but is not published or sealed, not yet verified, or no longer readable. Check status; retry only if the cut is still becoming ready. | Retry |
+| `verify_failed` | `cut.takeover`, `cut.accept`, `cut.read`, `cut.status` | The legacy cloud manifest, its author or its historical roster could not be authenticated; do not use it. | Stop |
+| `not_member` | `cut.takeover`, `cut.accept`, `cut.read`, `cut.status` | The cloud denied the manifest read because this device is not a current account member. | Stop |
+| `key_unavailable` | `cut.takeover`, `cut.accept`, `cut.read` | A legacy cloud manifest read requires local enrollment keys; an unreadable keystore is `unavailable` instead. | Stop |
+| `hub_cut_step_unavailable` | `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release` | The call tried to use a legacy path on a hub row or used a receiver step on a source row. Use the hub request and call the correct computer. | Stop |
+| `cut_handoff_started` | `cut.handoff`, `cut.abort` | A handoff or takeover has already started, so the source cannot abandon it; a legacy handoff can also find an abort already requested. | Stop |
+| `cut_takeover_incomplete` | `cut.accept`, `cut.release` | The receiver has not reached the phase this call requires; wait for `taken` before accepting and accept before releasing. | Retry |
+| `cut_takeover_closed` | `cut.abort`, `cut.accept`, `cut.release` | The receiver phase cannot satisfy this call: accept is closed after abort or a terminal failure, release is closed after a terminal failure, and abort is closed after accept or release. | Stop |
+| `plane_version_unsupported` | `cut.release` | The legacy cloud route requires data-format capability 3 for retention; the operator has not switched it on. | NoOp |
+| `lease_not_active` | `cut.release` | A confirmed commit lists the legacy cut, but this device has no active lease for such a container, local cut record or recorded release outcome; retry on an eligible holder. | Retry |
+| `cut_release_unknown` | `cut.release` | No local cut row, release outcome or confirmed commit covers the legacy cut, and there is no verified empty published manifest to release. | Stop |
+
+### Cut job outcomes
+
+These are **hub job outcomes**, not refusals of the call that started the job.
+In `cut.status`, an upload with `upload.state: "failed"` has a top-level
+`failure: {code}`; a failed handoff has `handoff: {state, sessionRef, code}`;
+a failed receiver import has `takeover: {state, manifestVerified, index, code, detail}`.
+On a receiver job failure, `index` and `detail` may be null; a vault refusal
+can include its original code as `detail.vaultCode`.
+
+| Job | Code | Class | Meaning | Caller action |
+| --- | --- | --- | --- | --- |
+| Source upload | `cut_range_not_local` | Stop | The WAL no longer holds a frozen range. | Call `cut.abort`; do not reseal. |
+| Source upload | `cut_store_full` | Retry | The hub store cannot hold the cut now. | Call `cut.abort`, then wait before sealing with a new cut ID. |
+| Source upload | `cut_upload_interrupted` | Retry | A restart interrupted the upload. | Call `cut.abort`, then seal with a new cut ID. |
+| Source upload | `hub_unavailable` | Retry | The hub link is unavailable or a hub object exchange failed. | Call `cut.abort`, then wait before sealing with a new cut ID. |
+| Source upload | `hub_not_granted` | Stop | The bus denies engram a hub credential. | Call `cut.abort`; do not reseal. |
+| Source upload | `receiver_key_unavailable` | Stop | No usable bus sealing public key is published for the receiver. | Call `cut.abort`; do not reseal. |
+| Source upload | `unavailable` | Retry | The local upload journal, framing or key lookup failed. | Call `cut.abort`, then seal with a new cut ID. |
+| Source handoff | `unavailable` | Retry | The job could not read enrollment, reach the cloud, or confirm lease release. | No action required; the job retries. Resend `cut.handoff` to retry at once. |
+| Receiver takeover | `hub_unavailable` | Retry | The hub is still unavailable after the receiver's own transport retries. | Repeat the identical `cut.takeover` request. |
+| Receiver takeover | `hub_not_granted` | Stop | The bus denies engram a hub credential. | Call `cut.abort` on both computers. |
+| Receiver takeover | `receiver_key_unavailable` | Stop | The receiver does not have the bus sealing key in its vault. | Call `cut.abort` on both computers. |
+| Receiver takeover | `unavailable` | Retry | A dependency such as the vault or Callosum could not service the request. | Repeat the identical `cut.takeover` request. |
+| Receiver takeover | `cut_object_missing` | Stop | The manifest or an object it names is absent, including after hub expiry. | Call `cut.abort` on both computers. |
+| Receiver takeover | `verify_failed` | Stop | Key open, decryption, hash, length, object metadata or manifest validation failed. | Call `cut.abort` on both computers. |
+| Receiver takeover | `cut_import_conflict` | Stop | The cut conflicts with receiver data or a container fenced by another takeover. | Call `cut.abort` on both computers. |
 
 ### Per-record index
 

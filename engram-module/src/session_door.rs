@@ -27,14 +27,14 @@ pub const METHODS: &[&str] = &[
     "session.digest",
     "session.checkpoint",
     "session.trim",
-    "cut.seal",
-    "cut.abort",
-    "cut.handoff",
-    "cut.takeover",
-    "cut.accept",
-    "cut.status",
-    "cut.read",
-    "cut.release",
+    CUT_SEAL,
+    CUT_ABORT,
+    CUT_HANDOFF,
+    CUT_TAKEOVER,
+    CUT_ACCEPT,
+    CUT_STATUS,
+    CUT_READ,
+    RELEASE,
 ];
 type Result<T> = std::result::Result<T, Value>;
 
@@ -73,6 +73,9 @@ const READ: &str = "session.read";
 const OFFSETS: &str = "session.offsets";
 pub(crate) const OFFSETS_WATCH: &str = "session.offsets_watch";
 const STREAM_METHODS: &[&str] = &[ADMIT, COVER, READ, OFFSETS, OFFSETS_WATCH];
+
+#[cfg(test)]
+mod refusal_tables;
 
 /// The closed refusal contract for stream admission, coverage and reads.
 /// Keep this separate from retention: a pending handoff stops a writer, while
@@ -154,7 +157,7 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_pending_handoff",
         methods: &[ADMIT],
-        meaning: "A cut fences admission while awaiting handoff; stop this writer. Before handoff starts, the device holding the local cut record can abandon the handoff with `cut.abort` and clear the fence.",
+        meaning: "A source cut awaiting handoff or a verified receiver cut awaiting acceptance fences admission; stop this writer. A source can clear the fence with `cut.abort` before handoff starts; on the receiver it clears on `cut.accept` or `cut.abort`.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -172,7 +175,7 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_not_published",
         methods: &[READ],
-        meaning: "No published or sealed cut is available under this ID; use a published or sealed cut that includes this stream.",
+        meaning: "The local cut is not readable, or no local row or published cloud manifest can serve this ID. Unlike `cut.read`, `session.read` does not return `not_found` for a missing cut.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -311,8 +314,7 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_pending_handoff",
         methods: &[TRIM],
-        meaning: "A cut of this container awaits handoff; before handoff starts, the device \
-                  holding the local cut record can abandon the handoff with `cut.abort` and clear the fence.",
+        meaning: "A source cut awaiting handoff or a verified receiver cut awaiting acceptance fences this container; clears on source abort before handoff or on receiver accept or abort. An unreleased reservation may still block trim.",
         next: RefusalNext::Retry,
     },
     RetentionRefusal {
@@ -348,6 +350,192 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
                   no verified empty published manifest for it; call a device \
                   holding the local cut record or the Active lease of a container whose \
                   confirmed commit lists the cut.",
+        next: RefusalNext::Stop,
+    },
+];
+
+const CUT_SEAL: &str = "cut.seal";
+const CUT_HANDOFF: &str = "cut.handoff";
+const CUT_TAKEOVER: &str = "cut.takeover";
+const CUT_ABORT: &str = "cut.abort";
+const CUT_ACCEPT: &str = "cut.accept";
+const CUT_READ: &str = "cut.read";
+const CUT_STATUS: &str = "cut.status";
+const CUT_METHODS: &[&str] = &[
+    CUT_SEAL,
+    CUT_HANDOFF,
+    CUT_TAKEOVER,
+    CUT_ABORT,
+    CUT_ACCEPT,
+    RELEASE,
+    CUT_READ,
+    CUT_STATUS,
+];
+
+/// The cut methods' wire refusals, separate from asynchronous job outcomes.
+/// The legacy release rows also remain in the retention contract.
+#[allow(dead_code)]
+pub const CUT_REFUSALS: &[RetentionRefusal] = &[
+    RetentionRefusal {
+        code: "invalid_request",
+        methods: CUT_METHODS,
+        meaning: "A parameter is missing, malformed or inconsistent with the caller's role; check `detail.field` and, for cut items, `detail.index` if present. The legacy cloud read can also report a malformed cloud reply.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "caller_forbidden",
+        methods: CUT_METHODS,
+        meaning: "The caller must be Entorhinal on an unscoped route with a daemon-attested module principal.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "stream_label_too_long",
+        methods: CUT_METHODS,
+        meaning: "The route's module ID makes a stream label longer than 64 bytes, so the door rejects the call before dispatching it.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "response_too_large",
+        methods: CUT_METHODS,
+        meaning: "The serialized reply exceeds `detail.cap`; the operation may have completed. Check state before resending.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "unavailable",
+        methods: CUT_METHODS,
+        meaning: "A dependency such as local storage, local box identity, enrollment or the cloud could not serve the call; retry when it recovers.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "too_large",
+        methods: &[CUT_SEAL],
+        meaning: "The item list exceeds the cut's size limit.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_item_duplicate",
+        methods: &[CUT_SEAL],
+        meaning: "The items repeat a container and stream pair; list each pair once.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "id_reused",
+        methods: &[CUT_SEAL, CUT_TAKEOVER],
+        meaning: "This ID already identifies a different request or route. Reuse the original request or choose a new cut ID.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_item_unknown",
+        methods: &[CUT_SEAL],
+        meaning: "The item names an unknown stream or, on the cloud route, its end has no usable local hash index.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_end_mismatch",
+        methods: &[CUT_SEAL],
+        meaning: "The requested end differs from the local durable end; refresh the item.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_digest_mismatch",
+        methods: &[CUT_SEAL],
+        meaning: "The digest disagrees with the indexed stream digest at the requested end; do not seal these items.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_container_incomplete",
+        methods: &[CUT_SEAL],
+        meaning: "A container has a stream not listed in the hub cut's `items`; include every stream.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_range_not_local",
+        methods: &[CUT_SEAL],
+        meaning: "The local WAL cannot supply a hub cut's frozen range.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_trim_in_flight",
+        methods: &[CUT_SEAL],
+        meaning: "A persisted compaction plan has frozen a new floor for a named container; retry after the plan clears.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "cut_reservations_full",
+        methods: &[CUT_SEAL],
+        meaning: "A named container has reached its cut reservation limit; retry after a reservation is dropped.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "not_found",
+        methods: &[CUT_HANDOFF, CUT_TAKEOVER, CUT_ABORT, CUT_ACCEPT, RELEASE, CUT_READ, CUT_STATUS],
+        meaning: "No cut was found on the method's route: no required local row, or no published manifest when the method probes the cloud. An unknown ID on `cut.read`, `cut.status` or `cut.abort` uses this code, not `cut_not_published`.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_not_published",
+        methods: &[CUT_HANDOFF, CUT_TAKEOVER, CUT_ACCEPT, CUT_READ],
+        meaning: "The cut is known locally but is not published or sealed, not yet verified, or no longer readable. Check status; retry only if the cut is still becoming ready.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "verify_failed",
+        methods: &[CUT_TAKEOVER, CUT_ACCEPT, CUT_READ, CUT_STATUS],
+        meaning: "The legacy cloud manifest, its author or its historical roster could not be authenticated; do not use it.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "not_member",
+        methods: &[CUT_TAKEOVER, CUT_ACCEPT, CUT_READ, CUT_STATUS],
+        meaning: "The cloud denied the manifest read because this device is not a current account member.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "key_unavailable",
+        methods: &[CUT_TAKEOVER, CUT_ACCEPT, CUT_READ],
+        meaning: "A legacy cloud manifest read requires local enrollment keys; an unreadable keystore is `unavailable` instead.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "hub_cut_step_unavailable",
+        methods: &[CUT_HANDOFF, CUT_TAKEOVER, CUT_ABORT, CUT_ACCEPT, RELEASE],
+        meaning: "The call tried to use a legacy path on a hub row or used a receiver step on a source row. Use the hub request and call the correct computer.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_handoff_started",
+        methods: &[CUT_HANDOFF, CUT_ABORT],
+        meaning: "A handoff or takeover has already started, so the source cannot abandon it; a legacy handoff can also find an abort already requested.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_takeover_incomplete",
+        methods: &[CUT_ACCEPT, RELEASE],
+        meaning: "The receiver has not reached the phase this call requires; wait for `taken` before accepting and accept before releasing.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "cut_takeover_closed",
+        methods: &[CUT_ABORT, CUT_ACCEPT, RELEASE],
+        meaning: "The receiver phase cannot satisfy this call: accept is closed after abort or a terminal failure, release is closed after a terminal failure, and abort is closed after accept or release.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "plane_version_unsupported",
+        methods: &[RELEASE],
+        meaning: "The legacy cloud route requires data-format capability 3 for retention; the operator has not switched it on.",
+        next: RefusalNext::NoOp,
+    },
+    RetentionRefusal {
+        code: "lease_not_active",
+        methods: &[RELEASE],
+        meaning: "A confirmed commit lists the legacy cut, but this device has no active lease for such a container, local cut record or recorded release outcome; retry on an eligible holder.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "cut_release_unknown",
+        methods: &[RELEASE],
+        meaning: "No local cut row, release outcome or confirmed commit covers the legacy cut, and there is no verified empty published manifest to release.",
         next: RefusalNext::Stop,
     },
 ];
@@ -2625,6 +2813,7 @@ mod tests {
             for error in [
                 json!({"error":"internal_store_conflict"}),
                 json!({"error":"not_found"}),
+                json!({"error":"cloud_backup_off"}),
                 json!({"error":"trim_cut_reserved"}),
                 json!({"error":"writer_upload_failed"}),
                 json!({"error":"takeover_verification_failed"}),
@@ -2706,20 +2895,6 @@ mod tests {
         let error: subc_protocol::ErrorBody = serde_json::from_slice(&bytes).unwrap();
         for method in STREAM_METHODS {
             assert!(documented(method, &error.code), "{method} {}", error.code);
-        }
-        let contract = include_str!("../../SESSION_WRITER_CONTRACT.md");
-        for row in STREAM_REFUSALS.iter().chain(RETENTION_REFUSALS) {
-            let methods = row
-                .methods
-                .iter()
-                .map(|method| format!("`{method}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let rendered = format!(
-                "| `{}` | {} | {} | {:?} |",
-                row.code, methods, row.meaning, row.next
-            );
-            assert!(contract.lines().any(|line| line == rendered), "{rendered}");
         }
     }
 
