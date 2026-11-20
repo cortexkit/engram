@@ -549,6 +549,14 @@ pub struct KeystoreFile {
     /// directory another account may read.
     unrepaired_private_data: Vec<String>,
     custody: Arc<Custody>,
+    enrollment_fence: Arc<std::sync::RwLock<()>>,
+    enrollment_changes: tokio::sync::watch::Sender<()>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ENROLL_BEFORE_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl KeystoreFile {
@@ -559,6 +567,8 @@ impl KeystoreFile {
             path: data_dir.join("keystore.json"),
             unrepaired_private_data: Vec::new(),
             custody: Arc::new(Custody::new(vault)),
+            enrollment_fence: Arc::default(),
+            enrollment_changes: tokio::sync::watch::channel(()).0,
         }
     }
 
@@ -589,7 +599,37 @@ impl KeystoreFile {
             path: data_dir.join("keystore.json"),
             unrepaired_private_data: Vec::new(),
             custody: memory_vault::custody_for(data_dir).0,
+            enrollment_fence: Arc::default(),
+            enrollment_changes: tokio::sync::watch::channel(()).0,
         }
+    }
+
+    /// Wake session watches after an enrollment transition. They re-read the
+    /// checked keystore rather than treating the notification as authority.
+    pub(crate) fn subscribe_enrollment_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.enrollment_changes.subscribe()
+    }
+
+    pub(crate) fn hold_enrollment(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.enrollment_fence
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Order the file commit against session admits. Vault work happens
+    /// outside this fence so an unrelated keys request cannot block an admit.
+    fn commit_enrollment_change<T>(
+        &self,
+        commit: impl FnOnce() -> Result<T, KeystoreError>,
+    ) -> Result<T, KeystoreError> {
+        let _fence = self
+            .enrollment_fence
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = commit();
+        // A failed directory barrier can still leave a changed file visible.
+        self.enrollment_changes.send_replace(());
+        result
     }
 
     /// The in-memory vault behind a test keystore.
@@ -744,9 +784,13 @@ impl KeystoreFile {
                     .into(),
             ));
         }
-        self.write_new(&ks.persisted())?;
-        self.custody.remember(&keys, stored.version);
-        Ok(())
+        #[cfg(test)]
+        ENROLL_BEFORE_COMMIT.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
+        self.commit_enrollment_change(|| {
+            self.write_new(&ks.persisted())?;
+            self.custody.remember(&keys, stored.version);
+            Ok(())
+        })
     }
 
     /// Atomically install a 0600 fresh state file without replacing an
@@ -1219,10 +1263,10 @@ impl KeystoreFile {
     }
 
     pub fn mark_cloud_purged(&self) -> Result<(), KeystoreError> {
-        self.update_state(|state| {
-            state.cloud_purged = true;
-            Ok(true)
-        })
+        let _guard = mutation_guard();
+        let mut state = self.settled_state()?;
+        state.cloud_purged = true;
+        self.commit_enrollment_change(|| self.write_state(&state))
     }
 
     /// Record that the cloud holds this enrollment's account (see
@@ -1248,8 +1292,10 @@ impl KeystoreFile {
     /// if that fails, or engram stops first, the next enrollment deletes it.
     pub fn remove(&self) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
-        fs::remove_file(&self.path)?;
-        self.sync_parent()?;
+        self.commit_enrollment_change(|| {
+            fs::remove_file(&self.path)?;
+            self.sync_parent()
+        })?;
         crash_point(CrashPoint::RemoveFile)?;
         let version = self.custody.forget();
         self.custody.retry.record(None);

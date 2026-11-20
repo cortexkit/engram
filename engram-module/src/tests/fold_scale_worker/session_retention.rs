@@ -389,7 +389,7 @@ fn session_trim_takeover_imports_floor_and_finishes_sweep_real_worker() {
         .unwrap()
         .invalidate(id);
     assert_eq!(
-        session_door::writable_using(&state, id, Some(target.clone())).unwrap_err()["error"],
+        session_door::require_writable_lease(&state, id, Some(target.clone())).unwrap_err()["error"],
         "lease_held_elsewhere"
     );
     assert_eq!(

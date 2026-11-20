@@ -172,6 +172,202 @@ fn append(s: &EngramStore, stream: &str, bytes: &[u8]) {
     })
     .unwrap();
 }
+
+#[test]
+fn local_authority_append_is_atomic_and_fenced_without_a_lease() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let append = |from, bytes: &[u8]| {
+        s.append_session_local_record(SESSION, STREAM, from, bytes.len() as u64, |offset| {
+            Ok(frame(STREAM, offset, bytes))
+        })
+    };
+    assert!(matches!(
+        append(1, b"abc").unwrap(),
+        DoorAppend::Record(SessionRecordAppend::OffsetMismatch { expected_offset: 0 })
+    ));
+    assert!(s.locally_held_containers().unwrap().is_empty());
+    s.inner
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_authority BEFORE INSERT ON session_local_authority
+             BEGIN SELECT RAISE(ABORT, 'cannot save local authority'); END;",
+            )
+        })
+        .unwrap();
+    assert!(append(0, b"abc").is_err());
+    assert_eq!(s.session_wal_watermark(SESSION).unwrap(), 0);
+    assert!(s.session_stream_offsets(SESSION).unwrap().is_empty());
+    assert!(s
+        .session_stream_digest(SESSION, STREAM, 3)
+        .unwrap()
+        .is_none());
+    s.inner
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_authority"))
+        .unwrap();
+
+    assert!(matches!(
+        append(0, b"abc").unwrap(),
+        DoorAppend::Record(SessionRecordAppend::Appended {
+            seq: 1,
+            end_offset: 3,
+            ..
+        })
+    ));
+    assert!(s.get_lease_state(SESSION).unwrap().is_none());
+    assert_eq!(s.locally_held_containers().unwrap(), vec![SESSION]);
+    let digest = running(b"abc").finish();
+    assert_eq!(
+        s.session_stream_digest(SESSION, STREAM, 3)
+            .unwrap()
+            .unwrap()
+            .digest,
+        digest
+    );
+    let cut_id = [4; 16];
+    let cut_item = engram_core::cut::CutItem {
+        session_ref: SESSION,
+        stream: STREAM.into(),
+        end_offset: 3,
+        digest,
+    };
+    s.seal_session_cut(cut_id, &[cut_item], [5; 16]).unwrap();
+    assert!(
+        matches!(append(3, b"def").unwrap(), DoorAppend::Fenced { cut_id: id, handed_off: false } if id == cut_id)
+    );
+    s.resolve_session_cut(cut_id, CutState::Published, None)
+        .unwrap();
+    s.start_cut_handoff(cut_id).unwrap();
+    assert!(
+        matches!(append(3, b"def").unwrap(), DoorAppend::Fenced { cut_id: id, handed_off: true } if id == cut_id)
+    );
+    assert_eq!(s.session_wal_watermark(SESSION).unwrap(), 1);
+}
+
+fn set_local_only_floor(s: &EngramStore) {
+    let prefix = stream(STREAM, b"abc", 6);
+    s.inner
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO session_stream_floors VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    SESSION,
+                    STREAM,
+                    prefix.floor as i64,
+                    prefix.sha_chaining,
+                    prefix.sha_tail
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO session_local_only_floors VALUES(?1,?2)",
+                params![SESSION, STREAM],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn local_authority_floor_is_not_cloud_coverage_or_a_committed_trim_floor() {
+    let f = Fixture::new();
+    let s = &f.store;
+    append(s, STREAM, b"abc");
+    append(s, STREAM, b"def");
+    set_local_only_floor(s);
+    assert_eq!(
+        s.session_stream_covered_offset(SESSION, STREAM, 0).unwrap(),
+        None
+    );
+    assert_eq!(
+        s.session_trim_status(SESSION, STREAM)
+            .unwrap()
+            .committed_floor,
+        0
+    );
+    mirror(s, &state(6, 2));
+    s.declare_session_checkpoint(SESSION, STREAM, 3, 6, 3)
+        .unwrap();
+    let trim = s.request_session_trim(SESSION, STREAM, 3, 3).unwrap();
+    assert_eq!((trim.requested_floor, trim.committed_floor), (3, 0));
+}
+
+#[test]
+fn local_authority_floor_mark_clears_only_on_sufficient_signed_floor() {
+    let f = Fixture::new();
+    let s = &f.store;
+    set_local_only_floor(s);
+    mirror(s, &state(6, 1));
+    assert!(s.session_floor_is_local_only(SESSION, STREAM).unwrap());
+    assert_eq!(
+        s.session_stream_read_floor(SESSION, STREAM)
+            .unwrap()
+            .unwrap()
+            .0,
+        3
+    );
+    mirror(
+        s,
+        &SessionConfirmedState {
+            streams: vec![stream(STREAM, b"abc", 6)],
+            ..state(6, 2)
+        },
+    );
+    assert!(!s.session_floor_is_local_only(SESSION, STREAM).unwrap());
+    assert_eq!(
+        s.session_stream_covered_offset(SESSION, STREAM, 2).unwrap(),
+        Some(3)
+    );
+    assert_eq!(
+        s.session_trim_status(SESSION, STREAM)
+            .unwrap()
+            .committed_floor,
+        3
+    );
+}
+
+#[test]
+fn local_authority_clear_marks_an_already_signed_floor_without_rewinding_it() {
+    let f = Fixture::new();
+    let s = &f.store;
+    mirror(
+        s,
+        &SessionConfirmedState {
+            streams: vec![stream(STREAM, b"abc", 3)],
+            ..state(3, 1)
+        },
+    );
+    assert_eq!(
+        s.session_stream_covered_offset(SESSION, STREAM, 0).unwrap(),
+        Some(3)
+    );
+    assert_eq!(
+        s.session_trim_status(SESSION, STREAM)
+            .unwrap()
+            .committed_floor,
+        3
+    );
+    s.wipe_backup_plane().unwrap();
+    assert_eq!(
+        s.session_stream_covered_offset(SESSION, STREAM, 0).unwrap(),
+        None
+    );
+    assert_eq!(
+        s.session_trim_status(SESSION, STREAM)
+            .unwrap()
+            .committed_floor,
+        0
+    );
+    mirror(s, &state(3, 1));
+    assert!(s.session_floor_is_local_only(SESSION, STREAM).unwrap());
+    assert_eq!(
+        s.session_stream_read_floor(SESSION, STREAM)
+            .unwrap()
+            .unwrap()
+            .0,
+        3
+    );
+}
+
 fn running(bytes: &[u8]) -> RunningSha256 {
     let mut hash = RunningSha256::new();
     hash.update(bytes);

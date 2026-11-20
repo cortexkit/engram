@@ -56,17 +56,17 @@ async fn offsets_watch_opens_unknown_snapshot_then_pushes_admit_and_confirmed_up
     let state = Arc::new(state);
     let id = [81; 16];
     let (tx, mut rx) = open(&state, id).await;
-    assert_eq!(pair(&mut rx).await, json!({"durableOffset":0,"cloudOffset":0}));
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":0,"cloudOffset":0,"cloudBackup":true}));
     active(&state, id);
     admit(&state, id, "reserved:other", 0, b"secret");
     admit(&state, id, "reserved:mc", 0, b"abc");
-    assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":0}));
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":0,"cloudBackup":true}));
     let store = state.store.as_ref().unwrap();
     let mut journal = crate::read_fold_journal(store, id).unwrap();
     journal.confirmed_last_seq = 2;
     store.complete_session_cas_v3(id, b"confirmed upload", [1;16], 1, &[[2;16]],
         &serde_json::to_vec(&journal).unwrap()).unwrap();
-    assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":3}));
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":3,"cloudBackup":true}));
     cancel(&state, &tx, &mut rx).await;
 }
 
@@ -77,11 +77,11 @@ async fn offsets_watch_coalesces_a_burst_and_suppresses_unchanged_pairs() {
     let id = [82; 16];
     active(&state, id);
     let (tx, mut rx) = open(&state, id).await;
-    assert_eq!(pair(&mut rx).await, json!({"durableOffset":0,"cloudOffset":0}));
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":0,"cloudOffset":0,"cloudBackup":true}));
     for offset in 0..100 {
         admit(&state, id, "reserved:mc", offset, b"x");
     }
-    assert_eq!(pair(&mut rx).await, json!({"durableOffset":100,"cloudOffset":0}));
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":100,"cloudOffset":0,"cloudBackup":true}));
     crate::confirm_session_coverage(state.store.as_ref().unwrap(), id, 0).unwrap();
     assert!(tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await.is_err());
     cancel(&state, &tx, &mut rx).await;
@@ -126,7 +126,7 @@ async fn offsets_watch_handoff_ends_with_the_documented_stop_code() {
     active(&state, id);
     admit(&state, id, "reserved:mc", 0, b"abc");
     let (_tx, mut rx) = open(&state, id).await;
-    assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":0}));
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":0,"cloudBackup":true}));
     let store = state.store.as_ref().unwrap();
     store.seal_session_cut([9;16], &[engram_core::cut::CutItem {
         session_ref:id, stream:"reserved:mc".into(), end_offset:3, digest:sha256(b"abc"),
@@ -152,7 +152,7 @@ async fn offsets_watch_handoff_then_clear_keeps_durable_offset_and_stays_open() 
     let (tx, mut rx) = open(&state, id).await;
     assert_eq!(
         pair(&mut rx).await,
-        json!({"durableOffset":3,"cloudOffset":3})
+        json!({"durableOffset":3,"cloudOffset":3,"cloudBackup":true})
     );
     let store = state.store.as_ref().unwrap();
     store
@@ -176,7 +176,7 @@ async fn offsets_watch_handoff_then_clear_keeps_durable_offset_and_stays_open() 
     store.wipe_backup_plane().unwrap();
     assert_eq!(
         pair(&mut rx).await,
-        json!({"durableOffset":3,"cloudOffset":0})
+        json!({"durableOffset":3,"cloudOffset":0,"cloudBackup":true})
     );
     assert!(store.session_cuts().unwrap().is_empty());
     assert_eq!(store.session_cut_fence(id).unwrap(), None);
@@ -218,7 +218,7 @@ async fn offsets_watch_handoff_then_clear_keeps_durable_offset_and_stays_open() 
     );
     assert_eq!(
         pair(&mut rx).await,
-        json!({"durableOffset":4,"cloudOffset":0})
+        json!({"durableOffset":4,"cloudOffset":0,"cloudBackup":true})
     );
     cancel(&state, &tx, &mut rx).await;
 }
@@ -236,7 +236,7 @@ async fn offsets_watch_clears_keep_durable_offset_reset_cloud_and_stay_open() {
         let (tx, mut rx) = open(&state, id).await;
         assert_eq!(
             pair(&mut rx).await,
-            json!({"durableOffset":3,"cloudOffset":3})
+            json!({"durableOffset":3,"cloudOffset":3,"cloudBackup":true})
         );
         let store = state.store.as_ref().unwrap();
         match cleanup {
@@ -260,7 +260,7 @@ async fn offsets_watch_clears_keep_durable_offset_reset_cloud_and_stay_open() {
         }
         assert_eq!(
             pair(&mut rx).await,
-            json!({"durableOffset":3,"cloudOffset":0})
+            json!({"durableOffset":3,"cloudOffset":0,"cloudBackup":true})
         );
         assert!(store.get_lease_state(id).unwrap().is_none());
         assert_eq!(store.writer_fold_recovery_journal(id).unwrap(), None);
@@ -283,10 +283,48 @@ async fn offsets_watch_clears_keep_durable_offset_reset_cloud_and_stay_open() {
         assert_eq!(store.session_stream_offsets(id).unwrap()["reserved:mc"], 4);
         assert_eq!(
             pair(&mut rx).await,
-            json!({"durableOffset":4,"cloudOffset":0})
+            json!({"durableOffset":4,"cloudOffset":0,"cloudBackup":true})
         );
         cancel(&state, &tx, &mut rx).await;
     }
+}
+
+#[tokio::test]
+async fn offsets_watch_notices_enrollment_without_offset_changes_and_survives_purge() {
+    let (_dir, state) = local_fixture();
+    let state = Arc::new(state);
+    let id = [103; 16];
+    let store = state.store.as_ref().unwrap();
+    let kf = state.keystore.as_ref().unwrap();
+    admit(&state, id, S, 0, b"abc");
+    let (tx, mut rx) = open(&state, id).await;
+    let local = json!({"durableOffset":3,"cloudOffset":0,"cloudBackup":false});
+    assert_eq!(pair(&mut rx).await, local);
+
+    kf.enroll_for_test();
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":0,"cloudBackup":true}));
+    let account_id = state.enrollment_checked().unwrap().unwrap().account_id;
+    store.put_pending_purge(engram_store::PendingPurge { account_id }).unwrap();
+    crate::complete_local_purge(kf, store, account_id, json!({})).unwrap();
+    assert_eq!(pair(&mut rx).await, local);
+
+    // Unenroll requires an already-purged account. Removing that enrollment
+    // leaves backup off; the same watch still receives new local admissions.
+    state.unenroll(&json!({"confirmPhrase":"delete my local engram enrollment"})).unwrap();
+    admit(&state, id, S, 3, b"d");
+    assert_eq!(pair(&mut rx).await, json!({"durableOffset":4,"cloudOffset":0,"cloudBackup":false}));
+    cancel(&state, &tx, &mut rx).await;
+}
+
+#[tokio::test]
+async fn offsets_watch_refuses_unreadable_enrollment() {
+    let (dir, state) = fixture();
+    std::fs::write(dir.0.join("keystore.json"), b"unreadable enrollment").unwrap();
+    let (_tx, mut rx) = open(&Arc::new(state), [104; 16]).await;
+    let frame = next(&mut rx).await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let error: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(error.code, "unavailable");
 }
 
 

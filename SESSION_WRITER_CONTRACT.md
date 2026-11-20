@@ -272,7 +272,17 @@ The independent stored-record ceiling remains 3 MiB including engram's framing
 refused `offset_mismatch` with the current end as `expectedOffset`, and nothing
 is appended.
 
-Admission is local work. On an `Active` or `Uncertain` lease an admit never
+The door chooses writer authority from `enrollment_checked()` at admission.
+No enrollment, or an enrollment marked `cloud_purged`, means local authority:
+the admit writes the same WAL, record index and running SHA-256, and records
+local authority for the container in the same transaction. It needs no device
+lease, keystore key or cloud call. An unreadable enrollment is not the same as
+no enrollment: the admit refuses `unavailable` (Retry). Cut fences, handoff
+latches and the offset check still apply under local authority.
+An admit racing an enrollment change either saves the record before the change
+or checks the new authority; retry an `unavailable` refusal after the change.
+
+On an `Active` or `Uncertain` lease an admit never
 waits for the session's writer: a writer pass, including one uploading tens of
 megabytes for the same session, holds the per-session upload lane, and the
 admit does not take that lane. The cut fence, the `fromOffset` check and the
@@ -312,22 +322,25 @@ the released term, so releasing an idle stream never permits two writers to
 interleave. Sealing a cut remains local; its background coverage acquires the
 lease when necessary.
 
-Door `session.cover {sessionRef}` flushes and waits: it drives one writer pass
-for the session, queuing behind any pass already holding the upload lane, and
-then returns `{durableOffset, cloudOffset}` for the caller's stream. Its
-latency is cloud upload time, which can exceed a minute for a large backlog.
-The pass it drives continues from what the earlier pass uploaded and does not
-upload those records again.
-An unknown session returns `{durableOffset: 0, cloudOffset: 0}` with no cloud call.
+Door `session.cover {sessionRef}` returns `{durableOffset, cloudOffset,
+cloudBackup}` for the caller's stream. When enrolled it flushes and waits: it
+drives one writer pass for the session, queuing behind any pass already holding
+the upload lane. Its latency is cloud upload time, which can exceed a minute
+for a large backlog. The pass it drives continues from what the earlier pass
+uploaded and does not upload those records again. An unknown session returns
+both offsets at zero with no cloud call.
 
-Door `session.offsets {sessionRef}` returns the same
-`{durableOffset, cloudOffset}` for the caller's stream from local store reads
-only. It never runs the writer and never takes the upload lane, so it answers
-at once while an upload of the session is in flight; it does not flush, and
-`cloudOffset` is whatever coverage this device has confirmed so far. Use it to
-read offsets, and `session.cover` only when the caller must wait for cloud
-coverage. Its callers are admitted and refused exactly as for the other door
-methods.
+Door `session.offsets {sessionRef}` returns the same fields without running the
+writer or taking the upload lane, so it answers at once while an upload of the
+session is in flight. `cloudOffset` is the coverage this device has confirmed so
+far; a local-only floor is not cloud coverage. Use `session.cover` only when
+the caller must wait for cloud coverage.
+
+`cloudBackup` is true when enrolled and false when unenrolled or purged. It is
+the only way to distinguish backup being off from having uploaded nothing yet.
+When backup is off, `cloudOffset` is zero and `session.cover` returns immediately
+without uploading. An unreadable enrollment makes both methods refuse
+`unavailable` (Retry).
 
 Management Query `session.offsets_watch {sessionRef}` has watch delivery, while
 `session.offsets` remains on session-door. Only a daemon-attested, unscoped module
@@ -335,12 +348,14 @@ caller may open the watch; operator connections and scoped callers are refused
 `caller_forbidden`. As on session-door, the caller's module ID determines
 `reserved:<module_id>`; request fields cannot select another stream.
 
-Opening sends one notice whose body is exactly `{durableOffset, cloudOffset}`.
-An unknown session opens at `{durableOffset: 0, cloudOffset: 0}` and stays open.
-Subsequent notices carry the current pair whenever either value changes:
-admission advances the durable offset, and confirmed uploads, folds and
-checkpoints advance cloud coverage. Bursts coalesce, so retain only the newest
-notice, never sum notices. The watch makes no cloud calls and does not poll.
+Opening sends one notice whose body is `{durableOffset, cloudOffset,
+cloudBackup}`. An unknown session opens with both offsets at zero and stays open.
+An unreadable enrollment refuses `unavailable` (Retry). Subsequent notices
+carry the current values whenever any of them changes: admission advances the
+durable offset, confirmed uploads, folds and checkpoints advance cloud coverage,
+and enrollment changes can flip `cloudBackup` even if the offsets stay the same.
+Bursts coalesce, so retain only the newest notice, never sum notices. The watch
+makes no cloud calls and does not poll.
 Keep a slow `session.offsets` read as a backstop, and reopen a lost watch.
 
 Handing off the container or releasing it for a move ends the watch with
@@ -348,10 +363,11 @@ Handing off the container or releasing it for a move ends the watch with
 does not end it. The watch reports current state: a handoff undone or cleared
 before the watch observes it may not end the watch. Participants must still act
 on admit and read refusals, never on the watch's silence.
-Unenroll and backup wipe instead push the cleared pair, which
-may be `{durableOffset: 0, cloudOffset: 0}`, and leave the watch open. Clearing
-is the one case where `durableOffset` can go backwards: an admission using the
-old offset then refuses `offset_mismatch` with the new `expectedOffset`.
+Unenroll, backup wipe and purge leave the watch open. A clear keeps the
+`durableOffset` and reports the cleared `cloudOffset` (zero), with the current
+`cloudBackup` status. The floor can rise over a prefix whose payload was already
+pruned locally. After unenroll, history below the floor is gone from this
+computer; reads there still refuse `below_floor`.
 
 Door `session.digest {sessionRef, end?}` returns
 `{end, digest, floor, midstate: {chaining, tail}}` for the daemon-attested
@@ -360,7 +376,8 @@ caller's own stream. `end` defaults to the local durable end reported by
 bytes `[0, end)`, taken from the running-hash index row ending exactly there,
 not computed by reading payloads. At a nonzero `end == floor`, the authenticated
 running state at the signed floor supplies the digest even after prefix index
-rows have been pruned. `floor` is the committed trim floor, and
+rows have been pruned. `floor` is the local read floor (which may not yet be
+confirmed in the cloud), and
 `midstate` is the SHA-256 state at that floor in the same hex encoding as a
 cut-bound `session.read`. This call uses only the local store: it makes no cloud
 call and never acquires a lease or the upload lane. An unknown session returns
@@ -531,7 +548,8 @@ carried in the protocol error's `detail` object.
 | `invalid_request` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | A parameter is missing, malformed or out of range; `detail.field` names it. | Stop |
 | `caller_forbidden` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | The caller is not a daemon-attested module on an unscoped door binding (cut.release additionally admits only Entorhinal). | Stop |
 | `stream_label_too_long` | `session.checkpoint`, `session.trim`, `session.digest` | The caller's module ID makes a stream label longer than 64 bytes. | Stop |
-| `unavailable` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | Local storage failed, or, for cloud-backed retention methods, the cloud is unreachable and nothing local proves the retention plane is enabled. For `cut.release`, a cloud receipt write or manifest read/verification failed. | Retry |
+| `unavailable` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | Local storage failed, or, for checkpoint and trim, enrollment is unreadable or the cloud is unreachable and no local confirmed commit proves cloud-backed retention is enabled. For `cut.release`, a cloud receipt write or manifest read/verification failed. | Retry |
+| `cloud_backup_off` | `session.checkpoint`, `session.trim` | This computer is unenrolled or purged. Trimming requires cloud coverage through the checkpoint end. | Stop |
 | `offset_out_of_range` | `session.digest` | The requested end exceeds the durable end; `detail.streamEnd` names it. | Stop |
 | `below_floor` | `session.digest` | The requested end precedes the committed trim floor; `detail.floor` names it. | Stop |
 | `digest_unindexed` | `session.digest` | No running-hash index row ends at the requested end, or its hash chain is unknown; verification is impossible. | Stop |

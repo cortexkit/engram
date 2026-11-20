@@ -282,7 +282,7 @@ fn promote_pruned_floors(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     }
     for ((session, stream), (end, chaining, tail)) in highest {
         let session = fixed_bytes::<16>(session, "invalid record-index session")?;
-        let changed = conn.execute(
+        conn.execute(
             "INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail)
              VALUES(?1,?2,?3,?4,?5)
              ON CONFLICT(session_ref,stream) DO UPDATE SET
@@ -292,12 +292,6 @@ fn promote_pruned_floors(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
              WHERE excluded.floor>session_stream_floors.floor",
             params![session, stream, sql_u64(end)?, chaining, tail],
         )?;
-        if changed == 1 {
-            conn.execute(
-                "INSERT OR IGNORE INTO session_local_only_floors(session_ref,stream) VALUES(?1,?2)",
-                params![session, stream],
-            )?;
-        }
     }
     Ok(())
 }
@@ -324,6 +318,12 @@ fn record_dropped_lease_authority(conn: &rusqlite::Connection) -> rusqlite::Resu
 pub(crate) fn preserve_local_session_state(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     raise_sequence_floors(conn)?;
     promote_pruned_floors(conn)?;
+    // The clear discards cloud confirmation, not the local read floor.
+    conn.execute(
+        "INSERT OR IGNORE INTO session_local_only_floors(session_ref,stream)
+         SELECT session_ref,stream FROM session_stream_floors WHERE floor>0",
+        [],
+    )?;
     record_dropped_lease_authority(conn)
 }
 
@@ -381,6 +381,29 @@ pub(crate) fn clear_cloud_session_bookkeeping(conn: &rusqlite::Connection) -> ru
     clear_cloud_cut_coordination(conn)
 }
 
+pub(crate) fn floor_is_local_only(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+) -> rusqlite::Result<bool> {
+    if !local_session_schema_ready(conn)? {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_local_only_floors WHERE session_ref=?1 AND stream=?2)",
+        params![session, stream],
+        |row| row.get(0),
+    )
+}
+
+fn mark_local_authority(conn: &rusqlite::Connection, session: [u8; 16]) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO session_local_authority(session_ref) VALUES(?1)",
+        params![session],
+    )?;
+    Ok(())
+}
+
 impl EngramStore {
     /// Raise the durable allocator floor, for example after a hub import whose
     /// records retain their original sequence numbers.
@@ -407,12 +430,41 @@ impl EngramStore {
     }
 
     pub fn mark_session_local_authority(&self, session: [u8; 16]) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            conn.execute(
-                "INSERT OR IGNORE INTO session_local_authority(session_ref) VALUES(?1)",
-                params![session],
+        self.with_conn_fenced(|conn| mark_local_authority(conn, session))
+    }
+
+    /// Append under local authority without consulting the device lease. Check
+    /// cut fences and record ownership in the same transaction as the append.
+    pub fn append_session_local_record(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        from_offset: u64,
+        payload_len: u64,
+        frame: impl Fn(u64) -> Result<Vec<u8>, String>,
+    ) -> Result<DoorAppend, EngramStoreError> {
+        if stream.is_empty() || stream.len() > 64 {
+            return Err(EngramStoreError::InvalidData(
+                "invalid session stream label".into(),
+            ));
+        }
+        cut_admission_interleave();
+        self.with_session_change(Some(session), |conn| {
+            if let Some((cut_id, handed_off)) = cut_fence(conn, session)? {
+                return Ok(DoorAppend::Fenced { cut_id, handed_off });
+            }
+            let append = append_record_conn(
+                conn,
+                session,
+                stream,
+                Some(from_offset),
+                payload_len,
+                &frame,
             )?;
-            Ok(())
+            if matches!(append, SessionRecordAppend::Appended { .. }) {
+                mark_local_authority(conn, session)?;
+            }
+            Ok(DoorAppend::Record(append))
         })
     }
 
@@ -453,13 +505,7 @@ impl EngramStore {
         stream: &str,
     ) -> Result<bool, EngramStoreError> {
         self.inner
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_local_only_floors WHERE session_ref=?1 AND stream=?2)",
-                    params![session, stream],
-                    |row| row.get(0),
-                )
-            })
+            .with_conn(|conn| floor_is_local_only(conn, session, stream))
             .map_err(Into::into)
     }
 }

@@ -155,8 +155,6 @@ fn completed_purge_keeps_session_history_and_continues_sequence_after_cloud_clea
             session_history_digest(b"abc")
         );
 
-        // Lease activation stands in for local authority (lease-free local writes); remove it when the door supports that directly.
-        activate_session_lease(&state, session);
         assert_eq!(
             door_admit(&state, session, 3, b"d").unwrap()["durableOffset"],
             4,
@@ -855,6 +853,7 @@ fn session_idle_release_reacquires_on_admit_real_worker() {
     .unwrap();
     assert_eq!(covered["durableOffset"], 2);
     assert_eq!(covered["cloudOffset"], 2);
+    assert_eq!(covered["cloudBackup"], true);
     assert_eq!(
         store.get_lease_state(marker).unwrap().unwrap().state,
         engram_store::LeaseState::Inactive

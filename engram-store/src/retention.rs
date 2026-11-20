@@ -100,6 +100,22 @@ pub(crate) fn floor_state(
     conn.query_row("SELECT floor,sha_chaining,sha_tail FROM session_stream_floors WHERE session_ref=?1 AND stream=?2", params![session,stream], |r| Ok((r.get::<_,i64>(0)? as u64,r.get(1)?,r.get(2)?))).optional()
 }
 
+fn committed_floor(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+) -> rusqlite::Result<Option<u64>> {
+    let floor = floor_state(conn, session, stream)?.map(|state| state.0);
+    if floor.is_some() && super::hub_cuts::floor_is_local_only(conn, session, stream)? {
+        // A signed floor may lag the local read floor. Only the signed one
+        // counts as coverage when the records themselves are not indexed.
+        return Ok(confirmed_state(conn, session)?
+            .and_then(|state| state.streams.into_iter().find(|s| s.label == stream))
+            .map(|s| s.floor));
+    }
+    Ok(floor)
+}
+
 pub(crate) fn indexed_state(
     conn: &rusqlite::Connection,
     session: [u8; 16],
@@ -126,7 +142,7 @@ pub(crate) fn covered_offset(
     stream: &str,
     seq: u64,
 ) -> rusqlite::Result<Option<u64>> {
-    let floor = floor_state(conn, session, stream)?.map(|v| v.0);
+    let floor = committed_floor(conn, session, stream)?;
     let end: Option<i64> = conn.query_row("SELECT MAX(end_offset) FROM session_record_index INDEXED BY session_record_index_stream WHERE session_ref=?1 AND stream=?2 AND seq<=?3 AND end_offset>?4",params![session,stream,sql_u64(seq)?,floor.map(sql_u64).transpose()?.unwrap_or(-1)],|r| r.get(0))?;
     Ok(end.map(|v| v as u64).into_iter().chain(floor).max())
 }
@@ -222,7 +238,18 @@ pub(crate) fn write_confirmed_state(
         }
     }
     for s in &state.streams {
-        conn.execute("INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail", params![session,s.label,sql_u64(s.floor)?,s.sha_chaining,s.sha_tail])?;
+        let local_only = super::hub_cuts::floor_is_local_only(conn, session, &s.label)?;
+        let keep_local = local_only
+            && floor_state(conn, session, &s.label)?.is_some_and(|(floor, _, _)| floor > s.floor);
+        if !keep_local {
+            conn.execute("INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail", params![session,s.label,sql_u64(s.floor)?,s.sha_chaining,s.sha_tail])?;
+            if local_only {
+                conn.execute(
+                    "DELETE FROM session_local_only_floors WHERE session_ref=?1 AND stream=?2",
+                    params![session, s.label],
+                )?;
+            }
+        }
         conn.execute("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)",params![session,s.label,sql_u64(s.end)?])?;
         conn.execute("INSERT INTO session_trim_requests(session_ref,stream,requested_floor) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET requested_floor=MAX(requested_floor,excluded.requested_floor)",params![session,s.label,sql_u64(s.floor)?])?;
     }
@@ -301,7 +328,7 @@ fn trim_status(
     session: [u8; 16],
     stream: &str,
 ) -> rusqlite::Result<SessionTrimStatus> {
-    let committed_floor = floor_state(conn, session, stream)?.map_or(0, |v| v.0);
+    let committed_floor = committed_floor(conn, session, stream)?.unwrap_or(0);
     let requested: Option<i64> = conn
         .query_row(
             "SELECT requested_floor FROM session_trim_requests WHERE session_ref=?1 AND stream=?2",
@@ -392,7 +419,7 @@ pub(crate) fn cancel_unplanned_floors(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (stream, requested_floor) in requests {
-            let committed_floor = floor_state(conn, session, &stream)?.map_or(0, |v| v.0);
+            let committed_floor = committed_floor(conn, session, &stream)?.unwrap_or(0);
             if requested_floor > committed_floor {
                 cancelled.push(CancelledSessionFloor {
                     session_ref: session,
@@ -856,7 +883,31 @@ impl EngramStore {
         })
     }
 
-    /// Retrieve the prefix state at an indexed record boundary or signed floor.
+    /// The local read floor and its running SHA-256 state, whether or not the
+    /// cloud has signed it. Unlike trim status, this governs access to bytes.
+    pub fn session_stream_read_floor(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+    ) -> Result<Option<(u64, SessionStreamMidstate)>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                floor_state(conn, session, stream)?
+                    .map(|(floor, chaining, tail)| {
+                        Ok((
+                            floor,
+                            SessionStreamMidstate {
+                                sha_chaining: fixed_bytes::<32>(chaining, "bad chaining")?,
+                                sha_tail: tail,
+                            },
+                        ))
+                    })
+                    .transpose()
+            })
+            .map_err(Into::into)
+    }
+
+    /// Retrieve the prefix state at an indexed record boundary or local floor.
     /// It remains available after WAL payload pruning.
     pub fn session_stream_midstate(
         &self,

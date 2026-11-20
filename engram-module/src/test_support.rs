@@ -2801,7 +2801,8 @@ pub(crate) fn f1_pending_cas(session: [u8; 16]) -> Option<F1PendingCas> {
     let ks = state.enrollment().unwrap();
     target.ensure_worker_token(&ks).unwrap();
     assert_eq!(
-        session_door::writable_using(&state, session, Some(target.clone())).unwrap_err()["error"],
+        session_door::require_writable_lease(&state, session, Some(target.clone())).unwrap_err()
+            ["error"],
         "lease_acquiring"
     );
     let store = state.store.as_ref().unwrap();
@@ -2844,7 +2845,8 @@ pub(crate) fn f1_token_collision_remints(deleting: bool) {
     );
     target.ensure_worker_token(&ks).unwrap();
     assert_eq!(
-        session_door::writable_using(&state, session, Some(target.clone())).unwrap_err()["error"],
+        session_door::require_writable_lease(&state, session, Some(target.clone())).unwrap_err()
+            ["error"],
         "lease_acquiring"
     );
     let store = state.store.as_ref().unwrap();
@@ -3536,7 +3538,10 @@ pub(crate) fn admit_during_scheduler_upload() {
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    assert_eq!(offsets, json!({"durableOffset": 6, "cloudOffset": 6}));
+    assert_eq!(
+        offsets,
+        json!({"durableOffset": 6, "cloudOffset": 6, "cloudBackup": true})
+    );
     let store = state.store.as_ref().unwrap();
     assert_eq!(store.session_wal_watermark(marker).unwrap(), 3);
     assert_eq!(

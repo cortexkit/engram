@@ -56,6 +56,7 @@ pub(crate) fn is_request(frame: &Frame) -> bool {
 }
 
 fn snapshot(state: &EngramState, session: [u8; 16], stream: &str) -> Result<Value, Value> {
+    let cloud_backup = session_door::checked_enrollment(state)?.is_some();
     let store = state
         .store
         .as_ref()
@@ -64,29 +65,24 @@ fn snapshot(state: &EngramState, session: [u8; 16], stream: &str) -> Result<Valu
         .session_cut_fence(session)
         .map_err(storage)?
         .is_some_and(|(_, handed_off)| handed_off);
-    let released = store
-        .get_lease_state(session)
-        .map_err(storage)?
-        .filter(|row| {
-            row.state == engram_store::LeaseState::Inactive && row.classification_term.is_some()
-        })
-        .map(|row| crate::idle_released(store, &row).map(|idle| !idle))
-        .transpose()
-        .map_err(storage)?
-        .unwrap_or(false);
+    let released = if cloud_backup {
+        store
+            .get_lease_state(session)
+            .map_err(storage)?
+            .filter(|row| {
+                row.state == engram_store::LeaseState::Inactive && row.classification_term.is_some()
+            })
+            .map(|row| crate::idle_released(store, &row).map(|idle| !idle))
+            .transpose()
+            .map_err(storage)?
+            .unwrap_or(false)
+    } else {
+        false
+    };
     if moved || released {
         return Err(json!({"error":"container_handed_off"}));
     }
-    let (durable, cloud) = store
-        .session_stream_offset_snapshot(session, stream, |journal| {
-            journal
-                .map(serde_json::from_slice::<crate::FoldRecoveryJournal>)
-                .transpose()
-                .map(|journal| journal.unwrap_or_default().confirmed_last_seq)
-                .map_err(|error| error.to_string())
-        })
-        .map_err(storage)?;
-    Ok(json!({"durableOffset":durable,"cloudOffset":cloud}))
+    session_door::offset_reply(state, session, stream, cloud_backup)
 }
 
 fn storage(error: impl std::fmt::Display) -> Value {
@@ -206,11 +202,18 @@ async fn run(
             signal.send_modify(|_| {});
         }),
     );
+    let mut enrollment_changes = state
+        .keystore
+        .as_ref()
+        .map(crate::keystore::KeystoreFile::subscribe_enrollment_changes);
     let mut previous = None;
     loop {
         // Mark before reading: a commit racing the read remains pending even
         // when several earlier commits were coalesced into this wakeup.
         changes.borrow_and_update();
+        if let Some(enrollment) = &mut enrollment_changes {
+            enrollment.borrow_and_update();
+        }
         let state = Arc::clone(state);
         let stream = stream.clone();
         let current = tokio::task::spawn_blocking(move || snapshot(&state, session, &stream))
@@ -226,13 +229,13 @@ async fn run(
                 )
                 .await
             }
-            Ok(pair) if previous.as_ref() != Some(&pair) => {
+            Ok(notice) if previous.as_ref() != Some(&notice) => {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return emit(writer, frame, FrameType::StreamEnd, json!({})).await,
-                    result = emit(writer, frame, FrameType::StreamData, pair.clone()) => result?,
+                    result = emit(writer, frame, FrameType::StreamData, notice.clone()) => result?,
                 }
-                previous = Some(pair);
+                previous = Some(notice);
             }
             Ok(_) => {}
         }
@@ -241,6 +244,13 @@ async fn run(
             _ = cancel.cancelled() => return emit(writer, frame, FrameType::StreamEnd, json!({})).await,
             _ = writer.closed() => return Ok(()),
             changed = changes.changed() => if changed.is_err() { return Ok(()); },
+            () = async {
+                if let Some(enrollment) = &mut enrollment_changes {
+                    let _ = enrollment.changed().await;
+                } else {
+                    std::future::pending().await
+                }
+            } => {},
         }
     }
 }

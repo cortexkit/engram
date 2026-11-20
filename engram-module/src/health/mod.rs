@@ -59,6 +59,7 @@ pub(crate) struct HealthSnapshot {
     pub(crate) last_journal: Option<LastJournal>,
     pub(crate) session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
     pub(crate) session_backup_blocked: bool,
+    pub(crate) local_sessions_only: bool,
     pub(crate) enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
     /// refresh. `enrolled` is then false only because no enrollment could be
@@ -490,7 +491,9 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
     if snapshot.catalog_write_failed {
         conditions.push("The backup catalog could not be written".into());
     }
-    if snap.session_backup_blocked {
+    if snap.local_sessions_only {
+        conditions.push("Sessions are saved locally only".into());
+    } else if snap.session_backup_blocked {
         conditions.push("Session backup is waiting for lease recovery or upload".into());
     } else if !snap.session_history_errors.is_empty() {
         conditions.push("Session backup is blocked".into());
@@ -689,6 +692,10 @@ impl EngramState {
         if let Ok(progress) = self.session_progress_health.lock() {
             snap.session_backup_blocked |=
                 !progress.renewal_errors.is_empty() || !progress.upload_errors.is_empty();
+        }
+        if snap.local_sessions_only {
+            snap.session_backup_blocked = false;
+            snap.session_history_errors.clear();
         }
         let capture_failure_gate = self.capture_failure_gate_evaluation();
         // A refreshed snapshot below the failure ceiling proves the gate open:
@@ -1314,6 +1321,13 @@ impl EngramState {
         } else {
             prior_publish_failure.clone()
         };
+        let local_sessions_only = keystore_error.is_none()
+            && enrollment.as_ref().is_none_or(|ks| ks.state.cloud_purged)
+            && self.store.as_ref().is_some_and(|store| {
+                store
+                    .locally_held_containers()
+                    .is_ok_and(|sessions| !sessions.is_empty())
+            });
         let snapshot = HealthSnapshot {
             account_id: enrollment
                 .as_ref()
@@ -1321,6 +1335,7 @@ impl EngramState {
             last_journal,
             session_history_errors: self.session_history_errors(),
             session_backup_blocked: self.session_backup_blocked(),
+            local_sessions_only,
             enrolled: enrollment.is_some(),
             keystore_error,
             staged: stats.staged,

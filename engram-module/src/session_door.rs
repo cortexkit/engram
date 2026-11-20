@@ -225,9 +225,15 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "unavailable",
         methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST],
-        meaning: "Local storage failed, or, for cloud-backed retention methods, the cloud is unreachable and nothing local proves \
-                  the retention plane is enabled. For `cut.release`, a cloud receipt write or manifest read/verification failed.",
+        meaning: "Local storage failed, or, for checkpoint and trim, enrollment is unreadable or the cloud is unreachable \
+                  and no local confirmed commit proves cloud-backed retention is enabled. For `cut.release`, a cloud receipt write or manifest read/verification failed.",
         next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "cloud_backup_off",
+        methods: &[CHECKPOINT, TRIM],
+        meaning: "This computer is unenrolled or purged. Trimming requires cloud coverage through the checkpoint end.",
+        next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "offset_out_of_range",
@@ -359,9 +365,10 @@ fn refusal(code: &str) -> Value {
 /// This device's enrollment, keeping "not enrolled" apart from a keystore or
 /// vault failure. A failure answers `unavailable` (retry later); reading it as
 /// "not enrolled" would admit records without checking the device lease.
-fn checked_enrollment(state: &EngramState) -> Result<Option<crate::keystore::Keystore>> {
+pub(crate) fn checked_enrollment(state: &EngramState) -> Result<Option<crate::keystore::Keystore>> {
     state
         .enrollment_checked()
+        .map(|enrollment| enrollment.filter(|ks| !ks.cloud_purged))
         .map_err(|(_, message)| storage(message))
 }
 fn storage(error: impl std::fmt::Display) -> Value {
@@ -431,23 +438,46 @@ pub(crate) fn read_cache(
 }
 
 fn offsets(state: &EngramState, session_ref: [u8; 16], stream: &str) -> Result<Value> {
+    let cloud_backup = checked_enrollment(state)?.is_some();
+    offset_reply(state, session_ref, stream, cloud_backup)
+}
+
+pub(crate) fn offset_reply(
+    state: &EngramState,
+    session_ref: [u8; 16],
+    stream: &str,
+    cloud_backup: bool,
+) -> Result<Value> {
+    let (end, cloud) = stream_offsets(state, session_ref, stream, cloud_backup)?;
+    Ok(json!({"durableOffset":end,"cloudOffset":cloud,"cloudBackup":cloud_backup}))
+}
+
+fn stream_offsets(
+    state: &EngramState,
+    session_ref: [u8; 16],
+    stream: &str,
+    cloud_backup: bool,
+) -> Result<(u64, u64)> {
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
-    let end = store
-        .session_stream_offsets(session_ref)
-        .map_err(storage)?
-        .get(stream)
-        .copied()
-        .unwrap_or(0);
-    let confirmed = crate::read_fold_journal(store, session_ref)
-        .map_err(storage)?
-        .confirmed_last_seq;
-    // Missing index history is unknown coverage, not an admission failure.
-    // Zero is the conservative wire lower bound until an indexed end is confirmed.
-    let cloud = store
-        .session_stream_covered_offset(session_ref, stream, confirmed)
-        .map_err(storage)?
-        .unwrap_or(0);
-    Ok(json!({"durableOffset":end,"cloudOffset":cloud}))
+    if !cloud_backup {
+        let end = store
+            .session_stream_offsets(session_ref)
+            .map_err(storage)?
+            .get(stream)
+            .copied()
+            .unwrap_or(0);
+        return Ok((end, 0));
+    }
+    store
+        .session_stream_offset_snapshot(session_ref, stream, |journal| {
+            journal
+                .filter(|bytes| !bytes.is_empty())
+                .map(serde_json::from_slice::<crate::FoldRecoveryJournal>)
+                .transpose()
+                .map(|journal| journal.unwrap_or_default().confirmed_last_seq)
+                .map_err(|error| error.to_string())
+        })
+        .map_err(storage)
 }
 
 fn digest(
@@ -471,7 +501,7 @@ fn digest(
     if end > durable {
         return Err(json!({"error":"offset_out_of_range","streamEnd":durable}));
     }
-    let floor = mirror_floor(store, session_ref, stream)?;
+    let floor = local_floor(store, session_ref, stream)?;
     floor.refuse_below(end)?;
     let hash = if end == 0 {
         engram_core::session_index::RunningSha256::new().finish()
@@ -509,13 +539,15 @@ thread_local! {
 
 /// The cloud target this device would probe, or `None` when no cloud is
 /// configured.
-fn plane_target(state: &EngramState) -> Option<crate::cloud::CloudTarget> {
+fn plane_target(
+    state: &EngramState,
+    ks: &crate::keystore::Keystore,
+) -> Option<crate::cloud::CloudTarget> {
     #[cfg(test)]
     if let Some(target) = TEST_CLOUD.with(|c| c.borrow().as_ref().map(|c| c().0)) {
         return Some(target);
     }
-    let ks = state.enrollment()?;
-    state.cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+    state.cloud_worker_target(&Value::Null, ks, state.keystore.as_ref())
 }
 
 /// The cloud plane version that gates `session.checkpoint` and `session.trim`.
@@ -531,7 +563,8 @@ fn retention_plane(
     store: &engram_store::EngramStore,
     session_ref: [u8; 16],
 ) -> Result<u64> {
-    let version = match plane_target(state).map(|t| t.ensure_cloud_plane_version()) {
+    let ks = checked_enrollment(state)?.ok_or_else(|| refusal("cloud_backup_off"))?;
+    let version = match plane_target(state, &ks).map(|t| t.ensure_cloud_plane_version()) {
         Some(Ok(version)) => version,
         Some(Err(crate::cloud::CloudError::CloudPlaneVersionMismatch { found })) => {
             found.unwrap_or(0)
@@ -611,14 +644,40 @@ fn trim(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
 /// acquired session has a cloud token, the scheduler verifies and imports its
 /// records before allowing new appends.
 pub(crate) fn writable(state: &EngramState, session_ref: [u8; 16]) -> Result<()> {
-    writable_using(state, session_ref, None)
+    require_writable_lease(state, session_ref, None)
 }
 
-pub(crate) fn writable_using(
+pub(crate) fn require_writable_lease(
     state: &EngramState,
     session_ref: [u8; 16],
     supplied: Option<crate::cloud::CloudTarget>,
 ) -> Result<()> {
+    match writable_using(state, session_ref, LeaseAccess::Acquire(supplied))? {
+        Some(WriteAuthority::Lease { .. }) => Ok(()),
+        _ => Err(refusal("lease_unavailable")),
+    }
+}
+
+enum LeaseAccess {
+    CheckOnly,
+    Acquire(Option<crate::cloud::CloudTarget>),
+}
+
+enum WriteAuthority {
+    Local,
+    Lease { account: [u8; 16], holder: [u8; 16] },
+}
+
+/// Only the slow path may acquire a lease: it holds the upload lane. Local
+/// authority and a live lease grant can both proceed without that lane.
+fn writable_using(
+    state: &EngramState,
+    session_ref: [u8; 16],
+    access: LeaseAccess,
+) -> Result<Option<WriteAuthority>> {
+    let Some(ks) = checked_enrollment(state)? else {
+        return Ok(Some(WriteAuthority::Local));
+    };
     let store = state
         .store
         .as_ref()
@@ -627,21 +686,20 @@ pub(crate) fn writable_using(
         .get_lease_state(session_ref)
         .map_err(storage)?
         .map_or(LeaseState::Inactive, |row| row.state);
-    if lease != LeaseState::TakeoverVerify
+    let grant = session::device_lease::admits(ks.account_id, ks.device_pseudonym, session_ref);
+    let checking_only = matches!(access, LeaseAccess::CheckOnly);
+    if (lease != LeaseState::TakeoverVerify || checking_only && grant)
         && lease_admits(lease)?
-        && checked_enrollment(state)?.is_none_or(|ks| {
-            session::device_lease::admits(ks.account_id, ks.device_pseudonym, session_ref)
-        })
+        && grant
     {
-        return Ok(());
+        return Ok(Some(WriteAuthority::Lease {
+            account: ks.account_id,
+            holder: ks.device_pseudonym,
+        }));
     }
-    let ks = checked_enrollment(state)?.ok_or_else(|| {
-        refusal(if lease == LeaseState::TakeoverVerify {
-            "lease_acquiring"
-        } else {
-            "lease_unavailable"
-        })
-    })?;
+    let LeaseAccess::Acquire(supplied) = access else {
+        return Ok(None);
+    };
     let target = supplied
         .or_else(|| state.cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref()))
         .ok_or_else(|| {
@@ -667,7 +725,6 @@ pub(crate) fn writable_using(
         store.put_lease_state(&row).map_err(storage)?;
         lease = LeaseState::LocalOnly;
     }
-    let ks = checked_enrollment(state)?.ok_or_else(|| refusal("lease_unavailable"))?;
     let transport = session::lease_driver::CloudLeaseTransport {
         target: target.clone(),
         account_id: ks.account_id,
@@ -774,48 +831,54 @@ fn admit_locally(
     if from != end {
         return Err(json!({"error":"offset_mismatch","expectedOffset":end}));
     }
-    // The device lease grant lives only in this process and lapses on its
-    // own. Check it here for the early answer and again inside the append
-    // transaction: a pause in between, such as waiting for the store, must
-    // not let a record in after the grant lapsed and another device may have
-    // taken the container.
-    let enrollment = checked_enrollment(state)?;
-    let authorized = || {
-        enrollment.as_ref().is_none_or(|ks| {
-            session::device_lease::admits(ks.account_id, ks.device_pseudonym, session_ref)
-        })
+    // A cold enrollment read can consult the vault. Read first, then under
+    // the shared fence prove that the enrollment has not changed since the
+    // check began. Keep that fence through the append so enrollment cannot
+    // switch a local writer to lease authority halfway through a record.
+    let enrollment_epoch = state
+        .keystore
+        .as_ref()
+        .map(crate::keystore::KeystoreFile::subscribe_enrollment_changes);
+    let Some(authority) = writable_using(state, session_ref, LeaseAccess::CheckOnly)? else {
+        return Ok(None);
     };
-    if !authorized() {
-        return Ok(None);
-    }
-    let lease = store
-        .get_lease_state(session_ref)
-        .map_err(storage)?
-        .map_or(LeaseState::Inactive, |row| row.state);
-    if !lease_admits(lease)? {
-        return Ok(None);
+    let enrollment_fence = state
+        .keystore
+        .as_ref()
+        .map(crate::keystore::KeystoreFile::hold_enrollment);
+    if enrollment_epoch.is_some_and(|epoch| epoch.has_changed().unwrap_or(true)) {
+        return Err(refusal("unavailable"));
     }
     #[cfg(test)]
     ADMIT_BEFORE_APPEND.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
-    match store
-        .append_session_door_record(
+    let frame = |offset| {
+        session::records::encode(&session::records::Record {
+            stream: stream.into(),
+            offset,
+            bytes: bytes.to_vec(),
+        })
+    };
+    let cloud_backup = matches!(authority, WriteAuthority::Lease { .. });
+    let append = match authority {
+        WriteAuthority::Local => {
+            store.append_session_local_record(session_ref, stream, from, bytes.len() as u64, frame)
+        }
+        // The in-process grant may lapse while the append waits for the
+        // store. Recheck it inside the transaction just before appending.
+        WriteAuthority::Lease { account, holder } => store.append_session_door_record(
             session_ref,
             stream,
             from,
             bytes.len() as u64,
-            authorized,
-            |offset| {
-                session::records::encode(&session::records::Record {
-                    stream: stream.into(),
-                    offset,
-                    bytes: bytes.to_vec(),
-                })
-            },
-        )
-        .map_err(storage)?
-    {
+            || session::device_lease::admits(account, holder, session_ref),
+            frame,
+        ),
+    };
+    drop(enrollment_fence);
+    match append.map_err(storage)? {
         DoorAppend::Record(SessionRecordAppend::Appended { .. }) => {
-            offsets(state, session_ref, stream).map(Some)
+            let (end, cloud) = stream_offsets(state, session_ref, stream, cloud_backup)?;
+            Ok(Some(json!({"durableOffset":end,"cloudOffset":cloud})))
         }
         DoorAppend::Record(SessionRecordAppend::OffsetMismatch { expected_offset }) => {
             Err(json!({"error":"offset_mismatch","expectedOffset":expected_offset}))
@@ -900,7 +963,7 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
             // wait for a writer pass. Only this path can.
             let lane = state.session_lane_for(session_ref);
             let _lane = lane.lock().map_err(storage)?;
-            writable(state, session_ref)?;
+            writable_using(state, session_ref, LeaseAccess::Acquire(None))?;
             admit_locally(state, session_ref, stream, from, &bytes)?
                 .ok_or_else(|| refusal("lease_unavailable"))
         }
@@ -910,8 +973,15 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
         "session.offsets" => offsets(state, session_ref, stream),
         "session.digest" => digest(state, session_ref, stream, params),
         "session.cover" => {
+            // Local-only coverage never waits for a writer or contacts the cloud.
+            if checked_enrollment(state)?.is_none() {
+                return offset_reply(state, session_ref, stream, false);
+            }
             let lane = state.session_lane_for(session_ref);
             let _lane = lane.lock().map_err(storage)?;
+            let Some(ks) = checked_enrollment(state)? else {
+                return offset_reply(state, session_ref, stream, false);
+            };
             // An idle release happens only once every admitted byte is in the
             // cloud, and any later admit re-takes the lease first, so an
             // idle-released session is already covered: answer from local
@@ -919,16 +989,15 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
             let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
             if let Some(row) = store.get_lease_state(session_ref).map_err(storage)? {
                 if crate::idle_released(store, &row).map_err(storage)? {
-                    return offsets(state, session_ref, stream);
+                    return offset_reply(state, session_ref, stream, true);
                 }
             }
             if !store
                 .session_has_local_state(session_ref)
                 .map_err(storage)?
             {
-                return offsets(state, session_ref, stream);
+                return offset_reply(state, session_ref, stream, true);
             }
-            let ks = checked_enrollment(state)?.ok_or_else(|| refusal("lease_unavailable"))?;
             let target = state
                 .cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
                 .ok_or_else(|| refusal("lease_unavailable"))?;
@@ -1040,7 +1109,7 @@ struct CutBound {
     digest: [u8; 32],
 }
 
-/// A stream's committed floor and the SHA-256 state after its bytes
+/// A stream's read floor and the SHA-256 state after its bytes
 /// `[0, floor)`. Bytes below the floor may no longer exist anywhere.
 struct Floor {
     offset: u64,
@@ -1066,16 +1135,13 @@ impl Floor {
         let Some(signed) = streams.iter().find(|s| s.label == stream) else {
             return Ok(Self::zero());
         };
-        let prefix = engram_core::session_index::RunningSha256::from_parts(
-            signed.sha_chaining,
-            &signed.sha_tail,
-            signed.floor,
-        )
-        .ok_or_else(|| storage("signed stream floor state is inconsistent"))?;
-        Ok(Self {
-            offset: signed.floor,
-            prefix,
-        })
+        Self::from_parts(signed.floor, signed.sha_chaining, &signed.sha_tail)
+    }
+
+    fn from_parts(offset: u64, chaining: [u8; 32], tail: &[u8]) -> Result<Self> {
+        let prefix = engram_core::session_index::RunningSha256::from_parts(chaining, tail, offset)
+            .ok_or_else(|| storage("stream floor state is inconsistent"))?;
+        Ok(Self { offset, prefix })
     }
 
     fn refuse_below(&self, from: u64) -> Result<()> {
@@ -1086,18 +1152,16 @@ impl Floor {
     }
 }
 
-/// The floor this device's confirmed-state mirror records for `stream`; zero
-/// when the device has no mirror or the mirror does not list the stream.
-fn mirror_floor(
+fn local_floor(
     store: &engram_store::EngramStore,
     session_ref: [u8; 16],
     stream: &str,
 ) -> Result<Floor> {
     match store
-        .session_confirmed_state(session_ref)
+        .session_stream_read_floor(session_ref, stream)
         .map_err(storage)?
     {
-        Some(mirror) => Floor::of(&mirror.streams, stream),
+        Some((offset, state)) => Floor::from_parts(offset, state.sha_chaining, &state.sha_tail),
         None => Ok(Floor::zero()),
     }
 }
@@ -1121,7 +1185,9 @@ fn cloud_head(state: &EngramState, session_ref: [u8; 16]) -> Result<Option<Cloud
             body,
         }));
     }
-    let ks = checked_enrollment(state)?.ok_or_else(|| refusal("lease_unavailable"))?;
+    let Some(ks) = checked_enrollment(state)? else {
+        return Ok(None);
+    };
     let target = state
         .cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
         .ok_or_else(|| refusal("lease_unavailable"))?;
@@ -1153,10 +1219,9 @@ fn read_range(
     }
     let limit = cut_end.map_or(limit, |end| limit.min(end.saturating_sub(from) as usize));
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
-    // Bytes below the committed floor are refused even when this device still
-    // holds them. A local read takes the floor from the confirmed-state
-    // mirror; a cloud read below replaces it with the floor its commit signs.
-    let mut floor = mirror_floor(store, session_ref, stream)?;
+    // Even when this device still has the bytes, its local floor bounds reads.
+    // A cloud replay also checks the floor signed in the commit it reads.
+    let mut floor = local_floor(store, session_ref, stream)?;
     floor.refuse_below(from)?;
     let mut end = store
         .session_stream_offsets(session_ref)
@@ -1344,7 +1409,7 @@ mod tests {
         include!("session_door/offsets_watch_tests.rs");
     }
     use super::*;
-    fn fixture() -> (session::TestDirectory, EngramState) {
+    fn local_fixture() -> (session::TestDirectory, EngramState) {
         let mut id = [0; 16];
         getrandom::getrandom(&mut id).unwrap();
         let unique = crate::hex16(&id);
@@ -1362,63 +1427,215 @@ mod tests {
         let state = EngramState {
             store: Some(store),
             connection_file_path: dir.0.join("connection.json"),
+            keystore: Some(crate::keystore::KeystoreFile::new(&dir.0)),
             ..Default::default()
         };
         (dir, state)
     }
+    fn fixture() -> (session::TestDirectory, EngramState) {
+        let (dir, state) = local_fixture();
+        state.keystore.as_ref().unwrap().enroll_for_test();
+        (dir, state)
+    }
     fn active(state: &EngramState, id: [u8; 16]) {
-        state
-            .store
-            .as_ref()
-            .unwrap()
-            .put_lease_state(&engram_store::LeaseRow {
-                session_ref: id,
-                state: LeaseState::Active,
-                pub_ok: engram_store::LeasePubOk::Ok,
-                classification_term: Some(1),
-                classification_token_hash: Some([0; 32]),
-                classification_cloud_durable: Some(false),
-                last_token_hash: None,
-                acquire_id: None,
-                ack_through_seq: 0,
-                renewal_deadline_unix_ms: None,
-            })
-            .unwrap();
+        crate::test_support::activate_session_lease(state, id);
     }
     fn params(id: [u8; 16], from: u64, bytes: &[u8]) -> Value {
         json!({"sessionRef":crate::hex16(&id),"fromOffset":from,"bytes":crate::hex_bytes(bytes)})
     }
 
     #[test]
-    fn cover_fresh_session_needs_no_cloud_and_allows_admit_from_zero() {
-        let (dir, mut state) = fixture();
+    fn local_admit_and_cover_need_neither_a_lease_nor_the_upload_lane() {
+        let (_dir, state) = local_fixture();
         let id = [84; 16];
         let request = json!({"sessionRef":crate::hex16(&id)});
-        // No enrollment means no cloud transport can be constructed. Cover must
-        // answer before attempting the writer's enrollment or target lookup.
-        assert!(state.enrollment().is_none());
-        assert!(plane_target(&state).is_none());
         assert_eq!(
             execute(&state, S, COVER, &request).unwrap(),
-            json!({"durableOffset":0,"cloudOffset":0})
+            json!({"durableOffset":0,"cloudOffset":0,"cloudBackup":false})
         );
-        assert!(!state
-            .store
+        let store = state.store.as_ref().unwrap();
+        assert!(!store.session_has_local_state(id).unwrap());
+        assert_eq!(
+            answered_while_lane_held(&state, id, |state| {
+                execute(state, S, ADMIT, &params(id, 0, b"abc"))
+            })
+            .expect("local admission waited for the upload lane")
+            .unwrap(),
+            json!({"durableOffset":3,"cloudOffset":0})
+        );
+        let expected = json!({"durableOffset":3,"cloudOffset":0,"cloudBackup":false});
+        assert_eq!(execute(&state, S, OFFSETS, &request).unwrap(), expected);
+        assert_eq!(
+            answered_while_lane_held(&state, id, |state| execute(state, S, COVER, &request))
+                .expect("local cover waited for the upload lane")
+                .unwrap(),
+            expected
+        );
+        assert_eq!(store.locally_held_containers().unwrap(), vec![id]);
+        assert!(store.get_lease_state(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn local_admit_cannot_cross_an_enrollment_install() {
+        let (_dir, state) = local_fixture();
+        let id = [105; 16];
+        let store = state.store.as_ref().unwrap();
+        let kf = state.keystore.as_ref().unwrap();
+        let (admitted, wal_at_install) = std::thread::scope(|scope| {
+            let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            let state = &state;
+            let admit = scope.spawn(move || {
+                ADMIT_BEFORE_APPEND.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        paused_tx.send(()).unwrap();
+                        resume_rx.recv().unwrap();
+                    }));
+                });
+                execute(state, S, ADMIT, &params(id, 0, b"abc"))
+            });
+            paused_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (installed_tx, installed_rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                crate::keystore::ENROLL_BEFORE_COMMIT.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || ready_tx.send(()).unwrap()));
+                });
+                kf.enroll_for_test();
+                installed_tx
+                    .send(store.session_wal_watermark(id).unwrap())
+                    .unwrap();
+            });
+            let ready = ready_rx.recv_timeout(std::time::Duration::from_secs(10));
+            // If installation is not fenced, it can finish while the append
+            // is paused and observe a WAL without the admitted record.
+            let early_install = ready
+                .is_ok()
+                .then(|| {
+                    installed_rx
+                        .recv_timeout(std::time::Duration::from_secs(1))
+                        .ok()
+                })
+                .flatten();
+            resume_tx.send(()).unwrap();
+            ready.unwrap();
+            let admitted = admit.join().unwrap();
+            let wal_at_install = early_install.unwrap_or_else(|| {
+                installed_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap()
+            });
+            (admitted, wal_at_install)
+        });
+        let retry_at = match admitted {
+            Ok(_) => {
+                assert_eq!(
+                    wal_at_install, 1,
+                    "local authority admitted a record after enrollment was active"
+                );
+                3
+            }
+            Err(error) => {
+                assert_eq!(error["error"], "unavailable");
+                assert_eq!(store.session_wal_watermark(id).unwrap(), 0);
+                0
+            }
+        };
+        assert_eq!(
+            execute(&state, S, ADMIT, &params(id, retry_at, b"d")).unwrap_err()["error"],
+            "lease_unavailable"
+        );
+    }
+
+    #[test]
+    fn participant_door_distinguishes_purged_and_unreadable_enrollment() {
+        let (dir, state) = fixture();
+        let id = [100; 16];
+        let request = json!({"sessionRef":crate::hex16(&id),"start":0,"end":3,"floor":0});
+        let store = state.store.as_ref().unwrap();
+        state
+            .keystore
             .as_ref()
             .unwrap()
-            .session_has_local_state(id)
-            .unwrap());
-
-        // Seed a successful lease grant so this cover-focused test can admit
-        // locally. Fresh acquisition on admit is covered by
-        // `session_door_holder_reads_back_after_fold_prunes_its_wal_from_real_worker`.
-        state.keystore = Some(crate::keystore::KeystoreFile::new(&dir.0));
-        crate::test_support::enroll_local_only(&state);
-        crate::test_support::activate_session_lease(&state, id);
+            .mark_cloud_purged()
+            .unwrap();
         assert_eq!(
             execute(&state, S, ADMIT, &params(id, 0, b"abc")).unwrap(),
             json!({"durableOffset":3,"cloudOffset":0})
         );
+        let local = json!({"durableOffset":3,"cloudOffset":0,"cloudBackup":false});
+        for method in [OFFSETS, COVER] {
+            assert_eq!(execute(&state, S, method, &request).unwrap(), local);
+        }
+        for method in [CHECKPOINT, TRIM] {
+            assert_eq!(
+                execute(&state, S, method, &request).unwrap_err()["error"],
+                "cloud_backup_off"
+            );
+        }
+        assert!(store.get_lease_state(id).unwrap().is_none());
+
+        std::fs::write(dir.0.join("keystore.json"), b"unreadable enrollment").unwrap();
+        assert_eq!(
+            execute(&state, S, ADMIT, &params(id, 3, b"d")).unwrap_err()["error"],
+            "unavailable"
+        );
+        for method in [OFFSETS, COVER, CHECKPOINT, TRIM] {
+            assert_eq!(
+                execute(&state, S, method, &request).unwrap_err()["error"],
+                "unavailable",
+                "{method}"
+            );
+        }
+        assert_eq!(store.session_wal_watermark(id).unwrap(), 1);
+    }
+
+    #[test]
+    fn unenrolled_health_reports_live_sessions_are_saved_locally_only() {
+        let (_dir, state) = local_fixture();
+        let id = [101; 16];
+        admit(&state, id, S, 0, b"abc");
+        state.refresh_startup_health_cache();
+        let (status, detail, _) = state.health_report();
+        assert!(matches!(status, crate::HealthStatus::Ok), "{detail}");
+        assert_eq!(detail, "Sessions are saved locally only.");
+    }
+
+    #[test]
+    fn promoted_local_floor_bounds_reads_and_digest_but_is_not_cloud_coverage() {
+        let (_dir, state) = fixture();
+        let id = [102; 16];
+        active(&state, id);
+        admit(&state, id, S, 0, b"abc");
+        admit(&state, id, S, 3, b"def");
+        let store = state.store.as_ref().unwrap();
+        prune_wal_below(&state, id, 2, 2);
+        store.wipe_backup_plane().unwrap();
+        assert!(store.session_floor_is_local_only(id, S).unwrap());
+
+        let request = json!({"sessionRef":crate::hex16(&id)});
+        assert_eq!(
+            execute(&state, S, OFFSETS, &request).unwrap(),
+            json!({"durableOffset":6,"cloudOffset":0,"cloudBackup":true})
+        );
+        let read = |from| {
+            execute(
+                &state,
+                S,
+                "session.read",
+                &json!({"sessionRef":crate::hex16(&id),"fromOffset":from,"limit":3}),
+            )
+        };
+        let below = read(0).unwrap_err();
+        assert_eq!(below["error"], "below_floor");
+        assert_eq!(below["floor"], 3);
+        assert_eq!(read(3).unwrap()["bytes"], crate::hex_bytes(b"def"));
+        let digest = execute(&state, S, DIGEST, &request).unwrap();
+        assert_eq!(digest["floor"], 3);
+        assert_eq!(digest["digest"], crate::hex_bytes(&sha256(b"abcdef")));
     }
 
     #[test]
@@ -1437,7 +1654,7 @@ mod tests {
         }
         assert_eq!(
             execute(&state, S, OFFSETS, &request).unwrap(),
-            json!({"durableOffset":3,"cloudOffset":0})
+            json!({"durableOffset":3,"cloudOffset":0,"cloudBackup":true})
         );
     }
 
@@ -1607,6 +1824,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read["bytes"], "");
+        let server = crate::cloud::object_test_server::Server::new();
+        let _cloud = use_cloud(&server, None);
         let error = execute(
             &state,
             "reserved:mc",
@@ -1788,15 +2007,18 @@ mod tests {
             execute(state, "reserved:mc", "session.offsets", &request)
         })
         .expect("session.offsets waited for the upload lane");
-        assert_eq!(offsets.unwrap(), json!({"durableOffset":3,"cloudOffset":3}));
+        assert_eq!(
+            offsets.unwrap(),
+            json!({"durableOffset":3,"cloudOffset":3,"cloudBackup":true})
+        );
         assert_eq!(
             execute(&state, "reserved:broca", "session.offsets", &request).unwrap(),
-            json!({"durableOffset":1,"cloudOffset":0}),
+            json!({"durableOffset":1,"cloudOffset":0,"cloudBackup":true}),
             "each caller sees only its own stream"
         );
         assert_eq!(
             execute(&state, "reserved:other", "session.offsets", &request).unwrap(),
-            json!({"durableOffset":0,"cloudOffset":0})
+            json!({"durableOffset":0,"cloudOffset":0,"cloudBackup":true})
         );
     }
 

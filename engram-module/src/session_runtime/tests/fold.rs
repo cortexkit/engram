@@ -98,7 +98,7 @@ fn session_v3_f1_competing_creators_expired_takeover_and_delayed_release_real_wo
         .lock()
         .unwrap()
         .expire_for_test();
-    let refused = session_door::writable_using(&state, session, Some(current)).unwrap_err();
+    let refused = session_door::require_writable_lease(&state, session, Some(current)).unwrap_err();
     assert_eq!(refused["error"], "lease_held_elsewhere", "{refused}");
     assert_eq!(
         state.session_force_take(&params).unwrap_err().0,
