@@ -15,6 +15,9 @@ pub const MAX_RECORD_BYTES: usize = TAIL_BYTE_BUDGET;
 pub const FOLD_BARRIERS: u64 = 64;
 pub const FOLD_IDLE: Duration = Duration::from_secs(30 * 60);
 pub const FOLD_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+// A direct fold holds decoded records and sealed objects for this suffix at
+// the same time. Bound it independently of the number of slab slots.
+pub(crate) const LOCAL_BACKLOG_FOLD_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PersistedFoldState {
@@ -472,7 +475,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         self.uploaded_through()
     }
 
-    /// Read a large, unpublished suffix without claiming tails first. Reserve
+    /// Read a bounded prefix of the unpublished suffix without claiming tails. Reserve
     /// one slab slot for the previous fold's open slab; greedy packing of the
     /// concatenated records cannot need more slots than these packed chunks.
     /// Missing local rows leave the ordinary tail recovery path in charge.
@@ -484,12 +487,17 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         let mut last_seq = first_seq.checked_sub(1)?;
         let mut bytes = Vec::new();
         for _ in 0..engram_core::cloud::token::MAX_FOLD_RECORD_OBJECTS - 1 {
-            if last_seq >= self.durable_watermark {
+            let remaining = LOCAL_BACKLOG_FOLD_BYTES - bytes.len();
+            if last_seq >= self.durable_watermark || remaining == 0 {
                 break;
             }
             let increment = self
                 .wal
-                .read_packed(last_seq + 1, self.durable_watermark, self.tail_byte_budget)
+                .read_packed(
+                    last_seq + 1,
+                    self.durable_watermark,
+                    self.tail_byte_budget.min(remaining),
+                )
                 .ok()?;
             if increment.first_seq != last_seq + 1
                 || increment.last_seq < increment.first_seq
@@ -497,6 +505,11 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                 || increment.bytes.len() > self.tail_byte_budget
             {
                 return None;
+            }
+            // A packed read always returns at least its first whole record.
+            // Leave that record for the next fold if it doesn't fit here.
+            if increment.bytes.len() > remaining {
+                break;
             }
             last_seq = increment.last_seq;
             bytes.extend(increment.bytes);
@@ -1078,6 +1091,33 @@ mod tests {
                 bytes: vec![1; self.record_bytes],
             })
         }
+    }
+
+    #[test]
+    fn direct_fold_input_stops_at_the_byte_cap() {
+        let mut writer = WriterLoop::new(
+            [1; 16],
+            SizedWal {
+                watermark: 70,
+                record_bytes: 1024 * 1024,
+            },
+            Upload {
+                calls: 0,
+                floor: false,
+            },
+            Instant::now(),
+        );
+        writer.barrier().unwrap();
+        let input = writer.local_backlog().unwrap();
+        assert!(
+            input.bytes.len() <= LOCAL_BACKLOG_FOLD_BYTES,
+            "direct fold input was {} bytes, above the {} byte cap",
+            input.bytes.len(),
+            LOCAL_BACKLOG_FOLD_BYTES,
+        );
+        assert_eq!((input.first_seq, input.last_seq), (1, 64));
+        assert_eq!(input.bytes.len(), LOCAL_BACKLOG_FOLD_BYTES);
+        assert_eq!(writer.uploaded_through(), 0);
     }
 
     #[test]

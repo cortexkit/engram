@@ -63,6 +63,7 @@ worker_runtime_skips() {
     tests::session_history_unrepairable_stops_after_bounded_rebuild_and_scheduler_tick_real_worker \
     tests::session_real_worker_batch_floor_survives_writer_restart_and_retry \
     tests::session_writer_deferrals_surface_through_admit_and_status_real_worker \
+    session_runtime::tests::format::session_v3_writer_recovery::direct_folds_drain_large_backlog_on_successive_writer_passes_real_worker \
     tests::uncertain_handoff_tests::required_fold_resolves_uncertain_renewal_real_worker \
     tests::uncertain_handoff_tests::session_handoff_resolves_uncertain_renewal_real_worker \
     tests::uncertain_handoff_tests::session_handoff_uncertain_foreign_holder_refuses_real_worker \
