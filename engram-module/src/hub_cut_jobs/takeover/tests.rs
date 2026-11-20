@@ -122,11 +122,13 @@ fn ample(_: &Path) -> std::io::Result<u64> {
     Ok(u64::MAX)
 }
 
-async fn drive(state: &EngramState, hub: &Hub, root: &Path) {
+async fn drive(state: &EngramState, hub: &impl TakeoverAccess, root: &Path) {
     tick(state, state.store.as_ref().unwrap(), hub, root, ample)
         .await
         .unwrap();
 }
+
+mod continuation;
 
 fn item(
     index: usize,

@@ -933,11 +933,9 @@ pub(crate) fn verified_session_headers_cached(
         }
         Ok(())
     };
-    add_headers(read_session_header_interval(
-        target,
-        ks.account_id,
-        session_ref,
-    )?)?;
+    // A concurrent fold can replace the live interval. Read it from the same
+    // snapshot as the head and archive index we are about to authenticate.
+    add_headers(session_header_interval(status)?)?;
     // The live interval normally proves an immediate publication. Resolve
     // indexes only when the walk reaches an archived predecessor, avoiding
     // readback of a fold's freshly written commit, indexes and archive.

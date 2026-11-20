@@ -1,0 +1,328 @@
+use super::*;
+use crate::hub_cut_jobs::Driver;
+use std::result::Result;
+
+#[derive(Default)]
+struct MoveHub(MemoryHubObjects);
+
+#[async_trait::async_trait]
+impl HubAccess for MoveHub {
+    async fn objects(&self) -> Result<&dyn HubObjects, HubError> {
+        Ok(&self.0)
+    }
+
+    async fn receiver_key(&self, receiver: [u8; 16]) -> Result<[u8; 32], &'static str> {
+        assert!(matches!(receiver, AUTHOR | RECEIVER));
+        Ok(x25519_dalek::x25519(
+            [receiver[0] + 8; 32],
+            x25519_dalek::X25519_BASEPOINT_BYTES,
+        ))
+    }
+
+    fn fixture_content_key(&self) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        // The in-memory vault returns the uploader's fixture key. The live
+        // vault instead opens the envelope with the recipient's key.
+        Some(zeroize::Zeroizing::new(KEY))
+    }
+}
+
+#[async_trait::async_trait]
+impl TakeoverAccess for MoveHub {
+    async fn objects(&self) -> Result<&dyn HubObjects, HubError> {
+        Ok(&self.0)
+    }
+
+    async fn open_key(
+        &self,
+        _: &SealedKey,
+        identity: &CutIdentity,
+    ) -> Result<zeroize::Zeroizing<[u8; 32]>, hub_keys::KeyFailure> {
+        assert!(matches!(
+            (identity.author_box, identity.receiver_box),
+            (AUTHOR, RECEIVER) | (RECEIVER, AUTHOR)
+        ));
+        Ok(self.fixture_content_key().unwrap())
+    }
+}
+
+fn as_box(state: &EngramState, own_box: [u8; 16], method: &str, params: &Value) -> Value {
+    cut_ops::execute_with_identity(state, "reserved:entorhinal", method, params, || Ok(own_box))
+        .unwrap()
+}
+
+fn seal_two_streams(
+    state: &EngramState,
+    cut: [u8; 16],
+    (author, receiver): ([u8; 16], [u8; 16]),
+    first: &[u8],
+    second: &[u8],
+) -> Value {
+    let items = [(A, first), (B, second)].map(|(stream, bytes)| {
+        json!({
+            "sessionRef":crate::hex16(&SESSION),"stream":stream,"endOffset":bytes.len(),
+            "digest":crate::hex_bytes(&Sha256::digest(bytes))
+        })
+    });
+    let params = json!({"cutId":crate::hex16(&cut),"receiver":crate::hex16(&receiver),
+        "items":items
+    });
+    assert_eq!(
+        as_box(state, author, "cut.seal", &params)["state"],
+        "pending"
+    );
+    params
+}
+
+fn offer(source: &EngramState, id: [u8; 16], author: [u8; 16]) -> Value {
+    let sealed = super::super::super::source_status(source.store.as_ref().unwrap(), id).unwrap();
+    assert_eq!(sealed["state"], "sealed");
+    json!({"cutId":crate::hex16(&id),"author":crate::hex16(&author),
+        "manifestSha256":sealed["manifestSha256"],"sealedKey":sealed["sealedKey"]})
+}
+
+fn admit(state: &EngramState, stream: &str, from: usize, bytes: &[u8]) {
+    assert_eq!(crate::session_door::execute(state, stream, "session.admit", &json!({
+        "sessionRef":crate::hex16(&SESSION),"fromOffset":from,"bytes":crate::hex_bytes(bytes)
+    })).unwrap()["durableOffset"], from + bytes.len());
+}
+
+#[test]
+fn unenrolled_hub_round_trip_keeps_two_streams_bytes_digests_floor_and_sequence_head() {
+    let proxy =
+        engram_worker_harness::proxy::RecordingProxy::start("http://127.0.0.1:1".into()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(round_trip(&proxy));
+    assert!(
+        proxy.take_requests().is_empty(),
+        "hub moves must never reach the cloud"
+    );
+}
+
+async fn round_trip(proxy: &engram_worker_harness::proxy::RecordingProxy) {
+    for floor in [0, 3] {
+        let (a_dir, descriptor, mut a) = setup();
+        let (b_dir, _, mut b) = setup();
+        for state in [&mut a, &mut b] {
+            state.settings = crate::settings::Current::for_test(crate::config::EngramConfig {
+                worker_url: Some(proxy.url()),
+                ..Default::default()
+            });
+            assert!(state.enrollment_checked().unwrap().is_none());
+        }
+        admit(&a, A, 0, b"one");
+        admit(&a, B, 0, b"two");
+        admit(&a, A, 3, b"three");
+        admit(&a, B, 3, b"four");
+        if floor > 0 {
+            let mut prefix = RunningSha256::new();
+            prefix.update(b"one");
+            let sql = db(&descriptor);
+            sql.execute(
+                "INSERT INTO session_stream_floors VALUES(?1,?2,?3,?4,?5)",
+                rusqlite::params![
+                    SESSION,
+                    A,
+                    floor as u64,
+                    prefix.chaining_value(),
+                    prefix.tail()
+                ],
+            )
+            .unwrap();
+            sql.execute(
+                "INSERT INTO session_local_only_floors VALUES (?1,?2)",
+                rusqlite::params![SESSION, A],
+            )
+            .unwrap();
+        }
+        a.store
+            .as_ref()
+            .unwrap()
+            .raise_session_sequence_floor(SESSION, 70)
+            .unwrap();
+        let hub = MoveHub::default();
+        let mut first = b"onethree".to_vec();
+        let mut second = b"twofour".to_vec();
+        for (i, ((source, source_box), (receiver, receiver_box, root))) in [
+            ((&a, AUTHOR), (&b, RECEIVER, &b_dir.0)),
+            ((&b, RECEIVER), (&a, AUTHOR, &a_dir.0)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = [0x8a + i as u8; 16];
+            let source_store = source.store.as_ref().unwrap();
+            let receiver_store = receiver.store.as_ref().unwrap();
+            let first_seq = 70 + i as u64;
+            seal_two_streams(source, id, (source_box, receiver_box), &first, &second);
+            Driver::default().tick(source_store, &hub).await.unwrap();
+            let request = offer(source, id, source_box);
+            assert_eq!(
+                as_box(source, source_box, "cut.handoff", &request)["state"],
+                "released"
+            );
+            assert_eq!(
+                as_box(receiver, receiver_box, "cut.takeover", &request),
+                started()
+            );
+            drive(receiver, &hub, root).await;
+            assert_eq!(cut_status(receiver, &request)["takeover"]["state"], "taken");
+            for (stream, bytes, floor) in [(A, &first, floor), (B, &second, 0)] {
+                let read = read_session(receiver, id, stream, floor as u64).unwrap();
+                assert_eq!(read["floor"], floor);
+                assert_eq!(read["bytes"], crate::hex_bytes(&bytes[floor..]));
+                assert_eq!(read["digest"], crate::hex_bytes(&Sha256::digest(bytes)));
+                if floor > 0 {
+                    assert_eq!(
+                        read_session(receiver, id, stream, 0).unwrap_err()["error"],
+                        "below_floor"
+                    );
+                    assert!(receiver_store
+                        .session_floor_is_local_only(SESSION, stream)
+                        .unwrap());
+                }
+            }
+            let expected_lifted = if i == 0 {
+                json!([])
+            } else {
+                json!([crate::hex16(&SESSION)])
+            };
+            assert_eq!(
+                as_box(receiver, receiver_box, "cut.accept", &request)["lifted"],
+                expected_lifted
+            );
+            assert_eq!(
+                as_box(receiver, receiver_box, "cut.release", &request),
+                released()
+            );
+            assert_eq!(
+                as_box(source, source_box, "cut.release", &request),
+                released()
+            );
+            assert_eq!(
+                receiver_store.session_sequence_floor(SESSION).unwrap(),
+                first_seq
+            );
+            assert_eq!(
+                receiver_store.writer_uploaded_through(SESSION).unwrap(),
+                None
+            );
+            let (stream, bytes) = if i == 0 {
+                (B, &mut second)
+            } else {
+                (A, &mut first)
+            };
+            admit(receiver, stream, bytes.len(), b"!");
+            bytes.extend_from_slice(b"!");
+            assert_eq!(
+                receiver_store
+                    .session_wal_page(SESSION, first_seq + 1, 1)
+                    .unwrap()[0]
+                    .0,
+                first_seq + 1
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Clear {
+    Unenroll,
+    Wipe,
+    Purge,
+}
+
+impl Clear {
+    fn apply(self, state: &EngramState, store: &EngramStore) {
+        state
+            .with_session_clear(store, || match self {
+                Self::Unenroll => store.clear_for_unenroll(),
+                Self::Wipe => store.wipe_backup_plane(),
+                Self::Purge => {
+                    let account_id = [0x55; 16];
+                    store.put_pending_purge(engram_store::PendingPurge { account_id })?;
+                    store.complete_pending_purge(account_id)
+                }
+            })
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_clears_leave_live_hub_uploads_and_takeovers_alone() {
+    for clear in [Clear::Unenroll, Clear::Wipe, Clear::Purge] {
+        let (_source_dir, source_descriptor, source) = setup();
+        let (receiver_dir, _, receiver) = setup();
+        let source_store = source.store.as_ref().unwrap();
+        let receiver_store = receiver.store.as_ref().unwrap();
+        let hub = MoveHub::default();
+        admit(&source, A, 0, b"first");
+        admit(&source, B, 0, b"second");
+        let params = seal_two_streams(&source, ID, (AUTHOR, RECEIVER), b"first", b"second");
+
+        let chunk = Arc::new(Gate::default());
+        hub.0.inject(Operation::Chunk, Fault::Block(chunk.clone()));
+        let mut driver = Driver::default();
+        let (upload, ()) = tokio::join!(driver.tick(source_store, &hub), async {
+            chunk.entered().await;
+            let before = as_box(&source, AUTHOR, "cut.status", &params);
+            assert_eq!(before["state"], "pending");
+            let sql = db(&source_descriptor);
+            assert_eq!(count(&sql, "session_hub_object_tokens"), 1);
+            clear.apply(&source, source_store);
+            assert_eq!(
+                as_box(&source, AUTHOR, "cut.status", &params),
+                before,
+                "{clear:?}"
+            );
+            assert_eq!(count(&sql, "session_hub_object_tokens"), 1);
+            assert!(source_store.hub_outstanding_deletes().unwrap().is_empty());
+            chunk.release();
+        });
+        upload.unwrap();
+
+        let params = offer(&source, ID, AUTHOR);
+        assert_eq!(
+            as_box(&receiver, RECEIVER, "cut.takeover", &params),
+            started()
+        );
+        let manifest = Arc::new(Gate::default());
+        let stream = Arc::new(Gate::default());
+        hub.0.inject(Operation::Get, Fault::Block(manifest.clone()));
+        hub.0.inject(Operation::Get, Fault::Block(stream.clone()));
+        tokio::join!(drive(&receiver, &hub, &receiver_dir.0), async {
+            manifest.entered().await;
+            manifest.release();
+            stream.entered().await;
+            let before = cut_status(&receiver, &params);
+            assert_eq!(before["takeover"]["state"], "in_progress");
+            assert_eq!(before["takeover"]["manifestVerified"], true);
+            assert_eq!(
+                receiver_store.session_cut_fence(SESSION).unwrap(),
+                Some((ID, false))
+            );
+            clear.apply(&receiver, receiver_store);
+            assert_eq!(cut_status(&receiver, &params), before, "{clear:?}");
+            assert_eq!(
+                receiver_store.session_cut_fence(SESSION).unwrap(),
+                Some((ID, false))
+            );
+            assert!(receiver_store.hub_outstanding_deletes().unwrap().is_empty());
+            stream.release();
+        });
+        assert_eq!(cut_status(&receiver, &params)["takeover"]["state"], "taken");
+        assert_eq!(
+            read_session(&receiver, ID, A, 0).unwrap()["bytes"],
+            crate::hex_bytes(b"first")
+        );
+        assert_eq!(
+            read_session(&receiver, ID, B, 0).unwrap()["bytes"],
+            crate::hex_bytes(b"second")
+        );
+        for store in [source_store, receiver_store] {
+            assert!(store.hub_outstanding_deletes().unwrap().is_empty());
+        }
+    }
+}

@@ -179,6 +179,10 @@ impl<T: LeaseTransport> LeaseDriver<T> {
     }
 
     fn persist(&mut self) -> Result<(), DriverError> {
+        self.persist_acquisition(false)
+    }
+
+    fn persist_acquisition(&mut self, force: bool) -> Result<(), DriverError> {
         let row = to_row(
             self.session_ref,
             self.state,
@@ -186,7 +190,13 @@ impl<T: LeaseTransport> LeaseDriver<T> {
             self.persisted.ack_through_seq,
             self.renewal_deadline_unix_ms,
         );
-        if !self.store.compare_lease_state(&self.persisted, &row)? {
+        let changed = if force {
+            self.store
+                .compare_forced_lease_acquisition(&self.persisted, &row)?
+        } else {
+            self.store.compare_lease_state(&self.persisted, &row)?
+        };
+        if !changed {
             return Err(DriverError::AdmissionRefused);
         }
         self.persisted = row;
@@ -209,7 +219,7 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         let mut acquire_id = [0u8; 16];
         getrandom::getrandom(&mut acquire_id).expect("OS CSPRNG");
         self.acquire_id = Some(acquire_id);
-        self.persist()?;
+        self.persist_acquisition(force)?;
         match self.transport.acquire(self.session_ref, acquire_id, force) {
             Ok(reply) => self.complete_acquire(reply),
             Err(TransportError::Acquiring) => {
@@ -350,13 +360,15 @@ impl<T: LeaseTransport> LeaseDriver<T> {
     }
 
     pub fn acquire_takeover(&mut self, force: bool) -> Result<AcquireReply, DriverError> {
-        if self.state.lease != LeaseState::TakeoverVerify {
+        if force {
+            self.state.lease = LeaseState::TakeoverVerify;
+        } else if self.state.lease != LeaseState::TakeoverVerify {
             return Err(DriverError::AdmissionRefused);
         }
         let mut acquire_id = [0u8; 16];
         getrandom::getrandom(&mut acquire_id).expect("OS CSPRNG");
         self.acquire_id = Some(acquire_id);
-        self.persist()?;
+        self.persist_acquisition(force)?;
         match self.transport.acquire(self.session_ref, acquire_id, force) {
             Ok(reply) => self.complete_acquire(reply),
             Err(error) => {
@@ -797,16 +809,13 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         self.admission()
     }
 
-    pub fn operator_retry(&mut self) -> Result<(), DriverError> {
-        self.apply(LeaseEvent::OperatorRetry)
-    }
-
     pub fn operator_abandon(&mut self) -> Result<(), DriverError> {
         self.apply(LeaseEvent::OperatorAbandon)
     }
 
     /// §16.4 steps 2-3 succeeded: the cloud token chain verified against
     /// the roster (or the session is empty). TAKEOVER_VERIFY → ACTIVE.
+    #[cfg(test)]
     pub fn takeover_verified(&mut self) -> Result<(), DriverError> {
         if self.state.lease != LeaseState::TakeoverVerify {
             return Err(DriverError::AdmissionRefused);
@@ -823,17 +832,6 @@ impl<T: LeaseTransport> LeaseDriver<T> {
             return Err(DriverError::AdmissionRefused);
         }
         self.apply(LeaseEvent::TakeoverVerificationFailed)
-    }
-
-    /// The publication axis cleared: quota headroom was confirmed against
-    /// the account state, so ships are allowed again.
-    pub fn publication_cleared(&mut self) -> Result<(), DriverError> {
-        self.apply(LeaseEvent::PublicationCleared)
-    }
-
-    /// The account is out of reservation headroom; ships stay blocked.
-    pub fn publication_quota_blocked(&mut self) -> Result<(), DriverError> {
-        self.apply(LeaseEvent::PublicationQuotaBlocked)
     }
 }
 

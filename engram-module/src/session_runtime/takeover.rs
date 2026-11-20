@@ -625,7 +625,11 @@ pub(crate) fn read_session_header_interval(
     let token = target
         .session_status(account_id, session_ref)
         .map_err(|error| format!("session token read failed: {error:?}"))?;
-    token["headerInterval"]
+    session_header_interval(&token)
+}
+
+pub(crate) fn session_header_interval(status: &serde_json::Value) -> Result<Vec<Vec<u8>>, String> {
+    status["headerInterval"]
         .as_array()
         .ok_or_else(|| "session token has no header interval".to_string())?
         .iter()

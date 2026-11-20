@@ -144,6 +144,8 @@ fn verified_takeover_activation_failure_rolls_back_confirmed_mirror() {
     let f = Fixture::new();
     let s = &f.store;
     lease(s, LeaseState::TakeoverVerify);
+    let cut = seed_accepted_import(s);
+    assert_eq!(s.accepted_hub_import_cut(SESSION).unwrap(), Some(cut));
     let before = s.get_lease_state(SESSION).unwrap();
     let db = rusqlite::Connection::open(f.dir.join("store.db")).unwrap();
     db.execute_batch(
@@ -157,7 +159,7 @@ fn verified_takeover_activation_failure_rolls_back_confirmed_mirror() {
         reservations: vec![],
     };
     let error = s
-        .finish_verified_takeover(SESSION, 1, Some(&mirror), 70, LeasePubOk::Ok)
+        .finish_verified_takeover(SESSION, 1, Some(&mirror), Some(70), LeasePubOk::Ok)
         .unwrap_err();
     assert!(
         error.to_string().contains("injected activation failure"),
@@ -167,15 +169,132 @@ fn verified_takeover_activation_failure_rolls_back_confirmed_mirror() {
     assert_eq!(s.session_confirmed_state(SESSION).unwrap(), None);
     assert_eq!(s.session_stream_read_floor(SESSION, STREAM).unwrap(), None);
     assert_eq!(s.writer_uploaded_through(SESSION).unwrap(), None);
+    assert_eq!(s.accepted_hub_import_cut(SESSION).unwrap(), Some(cut));
 
     db.execute_batch("DROP TRIGGER fail_activation;").unwrap();
-    s.finish_verified_takeover(SESSION, 1, Some(&mirror), 70, LeasePubOk::Ok)
+    s.finish_verified_takeover(SESSION, 1, Some(&mirror), Some(70), LeasePubOk::Ok)
         .unwrap();
     assert_eq!(
         s.get_lease_state(SESSION).unwrap().unwrap().state,
         LeaseState::Active
     );
     assert_eq!(s.session_confirmed_state(SESSION).unwrap(), Some(mirror));
+    assert_eq!(s.accepted_hub_import_cut(SESSION).unwrap(), None);
+}
+
+fn seed_accepted_import(s: &EngramStore) -> [u8; 16] {
+    let cut = [0xb1; 16];
+    s.seal_session_cut(cut, &[], [0xb2; 16]).unwrap();
+    s.inner
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO session_accepted_hub_imports(session_ref,cut_id) VALUES (?1,?2)",
+                params![SESSION, cut],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    cut
+}
+
+#[test]
+fn forced_lease_intent_survives_resume_but_not_leaving_takeover() {
+    let mut f = Fixture::new();
+    f.keep_dir = true;
+    let s = &f.store;
+    let cut = seed_accepted_import(s);
+    lease(s, LeaseState::Parked);
+    let parked = s.get_lease_state(SESSION).unwrap().unwrap();
+    let mut pending = parked.clone();
+    pending.state = LeaseState::TakeoverVerify;
+    pending.acquire_id = Some([1; 16]);
+    assert!(s
+        .compare_forced_lease_acquisition(&parked, &pending)
+        .unwrap());
+    assert!(s
+        .finish_verified_takeover(SESSION, 1, None, None, LeasePubOk::Ok)
+        .is_err());
+    assert_eq!(s.accepted_hub_import_cut(SESSION).unwrap(), Some(cut));
+    let mut ambiguous = pending.clone();
+    ambiguous.state = LeaseState::AcquireAmbiguous;
+    assert!(s.compare_lease_state(&pending, &ambiguous).unwrap());
+    let mut landed = pending.clone();
+    landed.acquire_id = None;
+    assert!(s.compare_lease_state(&ambiguous, &landed).unwrap());
+
+    let dir = f.dir.clone();
+    drop(f);
+    let reopened = EngramStore::open(&descriptor(&dir)).unwrap();
+    reopened
+        .finish_verified_takeover(SESSION, 1, None, None, LeasePubOk::Ok)
+        .unwrap();
+    assert_eq!(
+        reopened.accepted_hub_import_cut(SESSION).unwrap(),
+        Some(cut)
+    );
+    let active = reopened.get_lease_state(SESSION).unwrap().unwrap();
+    assert_eq!(active.state, LeaseState::Active);
+    let forced = || {
+        reopened
+            .inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT forced FROM lease_state WHERE session_ref=?1",
+                    [SESSION],
+                    |row| row.get::<_, bool>(0),
+                )
+            })
+            .unwrap()
+    };
+    assert!(!forced());
+    assert!(reopened
+        .compare_forced_lease_acquisition(&active, &pending)
+        .unwrap());
+    assert!(forced());
+    assert!(reopened.compare_lease_state(&pending, &parked).unwrap());
+    assert!(!forced());
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn migration_62_defaults_old_lease_rows_to_unforced_and_older_reader_still_opens() {
+    let mut f = Fixture::new();
+    f.keep_dir = true;
+    let dir = f.dir.clone();
+    let descriptor = descriptor(&dir);
+    drop(f);
+    // Use a separate, genuinely pre-migration database for the upgrade.
+    let mut old_descriptor = descriptor.clone();
+    old_descriptor.backend = StorageBackend::Sqlite {
+        path: dir.join("old.db").to_string_lossy().into(),
+    };
+    let old_chain = &crate::MIGRATIONS[..crate::MIGRATIONS.len() - 1];
+    assert_eq!(old_chain.last().unwrap().version, 61);
+    let old = EngramStore::open_with_chain(&old_descriptor, old_chain).unwrap();
+    old.inner.with_conn(|conn| {
+        conn.execute("INSERT INTO lease_state(session_ref,state,classification_term,updated_at) VALUES(?1,'takeover_verify',1,0)", [SESSION])?;
+        Ok(())
+    }).unwrap();
+    let before = old.get_lease_state(SESSION).unwrap();
+    drop(old);
+    let upgraded = EngramStore::open(&old_descriptor).unwrap();
+    assert_eq!(upgraded.get_lease_state(SESSION).unwrap(), before);
+    assert!(!upgraded
+        .inner
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT forced FROM lease_state WHERE session_ref=?1",
+                [SESSION],
+                |row| row.get::<_, bool>(0),
+            )
+        })
+        .unwrap());
+    drop(upgraded);
+    let old_reader = EngramStore::open_with_chain(&old_descriptor, old_chain).unwrap();
+    assert_eq!(old_reader.get_lease_state(SESSION).unwrap(), before);
+    drop(old_reader);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -31,6 +31,9 @@ type DoorResult<T> = Result<T, Value>;
 type HandoffDefects = BTreeMap<([u8; 16], [u8; 16]), String>;
 
 mod handoff;
+
+#[cfg(test)]
+pub(crate) use handoff::pass as test_handoff_pass;
 pub(crate) mod takeover;
 
 #[derive(Default)]
@@ -270,6 +273,11 @@ pub(crate) fn read_source(
 trait HubAccess: Sync {
     async fn objects(&self) -> Result<&dyn HubObjects, HubError>;
     async fn receiver_key(&self, receiver: [u8; 16]) -> Result<[u8; 32], &'static str>;
+
+    #[cfg(test)]
+    fn fixture_content_key(&self) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        None
+    }
 }
 
 #[async_trait::async_trait]
@@ -463,7 +471,12 @@ async fn upload(
     if info.max_bytes > 0 && info.bytes_used.saturating_add(estimate) > info.max_bytes as u64 {
         return Err(UploadStop::Failed("cut_store_full"));
     }
-    let key = hub_cut::generate_content_key().map_err(|_| UploadStop::Failed("unavailable"))?;
+    let generate_key =
+        || hub_cut::generate_content_key().map_err(|_| UploadStop::Failed("unavailable"));
+    #[cfg(not(test))]
+    let key = generate_key()?;
+    #[cfg(test)]
+    let key = access.fixture_content_key().map_or_else(generate_key, Ok)?;
     let peer = access
         .receiver_key(source.receiver)
         .await

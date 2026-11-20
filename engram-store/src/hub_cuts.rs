@@ -1288,7 +1288,7 @@ impl EngramStore {
             if updated != 0 && matches!(result, HubHandoffResult::Released | HubHandoffResult::TakenOver) {
                 // Close the local authority only for the term this job recorded.
                 let closed = conn.execute(
-                    "UPDATE lease_state SET state='local_only',acquire_id=NULL,renewal_deadline_unix_ms=NULL,loss_cause=?3
+                    "UPDATE lease_state SET state='local_only',acquire_id=NULL,renewal_deadline_unix_ms=NULL,loss_cause=?3,forced=0
                      WHERE session_ref=?1 AND classification_term=?2",
                     params![step.session_ref, step.lease_term, if result == HubHandoffResult::TakenOver { "foreign_holder" } else { "expired" }],
                 )?;
@@ -1989,6 +1989,24 @@ impl EngramStore {
     ) -> Result<Option<&'static str>, EngramStoreError> {
         self.inner
             .with_conn(|conn| hub_writer_refusal(conn, session))
+            .map_err(Into::into)
+    }
+
+    /// The admission path uses this cut ID to recognize imported history it
+    /// must leave intact while the source device holds the cloud lease.
+    pub fn accepted_hub_import_cut(
+        &self,
+        session: [u8; 16],
+    ) -> Result<Option<[u8; 16]>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT cut_id FROM session_accepted_hub_imports WHERE session_ref=?1",
+                    params![session],
+                    |row| fixed_bytes(row.get(0)?, "invalid accepted hub cut id"),
+                )
+                .optional()
+            })
             .map_err(Into::into)
     }
 

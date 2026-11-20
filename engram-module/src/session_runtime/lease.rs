@@ -300,9 +300,6 @@ impl EngramState {
             // FORCE. The driver persists the takeover state and acquire id
             // before the signed account/session request is issued.
             let target_for_verify = target.clone();
-            row.state = engram_store::LeaseState::TakeoverVerify;
-            row.acquire_id = None;
-            store.put_lease_state(&row).map_err(store_error)?;
             let transport = session::lease_driver::CloudLeaseTransport {
                 target,
                 account_id: ks.account_id,
@@ -327,11 +324,20 @@ impl EngramState {
                 json!({ "sessionRef": hex16(&session_ref), "leaseState": lease_state, "term": reply.term, "force": true }),
             );
         }
+        let expected = row.clone();
         row.state = engram_store::LeaseState::TakeoverVerify;
         let mut acquire_id = [0u8; 16];
         fill_random(&mut acquire_id)?;
         row.acquire_id = Some(acquire_id);
-        store.put_lease_state(&row).map_err(store_error)?;
+        if !store
+            .compare_forced_lease_acquisition(&expected, &row)
+            .map_err(store_error)?
+        {
+            return Err((
+                "lease_acquiring".into(),
+                "session lease changed before force take".into(),
+            ));
+        }
         Ok(
             json!({ "sessionRef": hex16(&session_ref), "leaseState": row.state.as_str(), "acquireId": hex16(&acquire_id), "force": true, "publication": "pending_cloud_takeover" }),
         )
@@ -473,8 +479,7 @@ impl EngramState {
             .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
         if retry.is_some() {
             driver
-                .operator_retry()
-                .and_then(|_| driver.acquire_takeover(true).map(|_| ()))
+                .acquire_takeover(true)
                 .map_err(|error| ("park_retry_failed".into(), format!("{error:?}")))?;
             self.complete_takeover_verify(&target_for_verify, &ks, session_ref)?;
         } else {
@@ -763,29 +768,6 @@ impl EngramState {
         ))?;
         let mut fence = TakeoverImportFence::new(store, target, ks, session_ref, expected_head);
         fence.check(true)?;
-        if extension.is_none() {
-            let _lease = session_door::VERIFY_LEASE_LANE
-                .lock()
-                .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
-            let transport = session::lease_driver::CloudLeaseTransport {
-                target: target.clone(),
-                account_id: ks.account_id,
-                session_ref,
-                holder: ks.device_pseudonym,
-            };
-            let mut driver =
-                session::lease_driver::LeaseDriver::load(store, session_ref, transport)
-                    .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
-            if used < quota {
-                driver
-                    .publication_cleared()
-                    .map_err(|error| ("publication_axis_failed".into(), format!("{error:?}")))?;
-            } else {
-                driver
-                    .publication_quota_blocked()
-                    .map_err(|error| ("publication_axis_failed".into(), format!("{error:?}")))?;
-            }
-        }
         cache
             .clear()
             .map_err(|error| ("takeover_verification_failed".into(), error))?;
@@ -821,27 +803,21 @@ impl EngramState {
                 "the acquired lease lapsed during takeover verification".into(),
             ));
         }
-        if let Some(extension) = extension {
-            let term = fence.checked.expect("authority checked above").0;
-            let publication = if used < quota {
-                engram_store::LeasePubOk::Ok
-            } else {
-                engram_store::LeasePubOk::QuotaBlocked
-            };
-            store
-                .finish_verified_takeover(
-                    session_ref,
-                    term,
-                    extension.state.as_ref(),
-                    extension.last_seq,
-                    publication,
-                )
-                .map_err(store_error)?;
+        let term = fence.checked.expect("authority checked above").0;
+        let publication = if used < quota {
+            engram_store::LeasePubOk::Ok
         } else {
-            driver
-                .takeover_verified()
-                .map_err(|error| ("takeover_verify_failed".into(), format!("{error:?}")))?;
-        }
+            engram_store::LeasePubOk::QuotaBlocked
+        };
+        store
+            .finish_verified_takeover(
+                session_ref,
+                term,
+                extension.as_ref().and_then(|e| e.state.as_ref()),
+                extension.as_ref().map(|e| e.last_seq),
+                publication,
+            )
+            .map_err(store_error)?;
         if let Ok(mut progress) = self.session_progress_health.lock() {
             progress.renewal_errors.remove(&session_ref);
         }

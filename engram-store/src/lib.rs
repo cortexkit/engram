@@ -1414,6 +1414,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 61,
         statements: hub_cuts::MIGRATION_61,
     },
+    Migration {
+        version: 62,
+        statements: "ALTER TABLE lease_state ADD COLUMN forced INTEGER NOT NULL DEFAULT 0;",
+    },
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.
@@ -4707,11 +4711,13 @@ impl EngramStore {
                    classification_token_hash = excluded.classification_token_hash,
                    classification_cloud_durable = excluded.classification_cloud_durable,
                    last_token_hash = excluded.last_token_hash,
-                   acquire_id = excluded.acquire_id,
-                   ack_through_seq = excluded.ack_through_seq,
-                   pub_ok = excluded.pub_ok,
-                   renewal_deadline_unix_ms = excluded.renewal_deadline_unix_ms,
-                   updated_at = excluded.updated_at",
+                    acquire_id = excluded.acquire_id,
+                    ack_through_seq = excluded.ack_through_seq,
+                    pub_ok = excluded.pub_ok,
+                    renewal_deadline_unix_ms = excluded.renewal_deadline_unix_ms,
+                    forced = CASE WHEN excluded.state IN ('takeover_verify','acquire_ambiguous')
+                        AND lease_state.state IN ('takeover_verify','acquire_ambiguous') THEN forced ELSE 0 END,
+                    updated_at = excluded.updated_at",
                 params![
                     row.session_ref,
                     row.state.as_str(),
@@ -4759,47 +4765,6 @@ impl EngramStore {
                 ],
             )?;
             Ok(())
-        })
-    }
-
-    /// Replace only the lease snapshot the driver loaded. Renewal does not hold
-    /// the upload lane, so a concurrent release or publication must win over a
-    /// stale network reply. The acknowledgement cursor is owned separately.
-    pub fn compare_lease_state(
-        &self,
-        expected: &LeaseRow,
-        row: &LeaseRow,
-    ) -> Result<bool, EngramStoreError> {
-        self.with_session_change(Some(row.session_ref), |conn| {
-            let changed = conn.execute(
-                "UPDATE lease_state SET state=?2, classification_term=?3,
-                 classification_token_hash=?4, classification_cloud_durable=?5,
-                 last_token_hash=?6, acquire_id=?7, pub_ok=?8,
-                 renewal_deadline_unix_ms=?9, updated_at=unixepoch()
-                 WHERE session_ref=?1 AND state=?10 AND classification_term IS ?11
-                 AND classification_token_hash IS ?12 AND pub_ok=?13
-                 AND acquire_id IS ?14 AND renewal_deadline_unix_ms IS ?15
-                 AND last_token_hash IS ?16",
-                params![
-                    row.session_ref,
-                    row.state.as_str(),
-                    row.classification_term.map(sql_u64).transpose()?,
-                    row.classification_token_hash,
-                    row.classification_cloud_durable.map(i64::from),
-                    row.last_token_hash,
-                    row.acquire_id,
-                    row.pub_ok.as_str(),
-                    row.renewal_deadline_unix_ms.map(sql_u64).transpose()?,
-                    expected.state.as_str(),
-                    expected.classification_term.map(sql_u64).transpose()?,
-                    expected.classification_token_hash,
-                    expected.pub_ok.as_str(),
-                    expected.acquire_id,
-                    expected.renewal_deadline_unix_ms.map(sql_u64).transpose()?,
-                    expected.last_token_hash
-                ],
-            )?;
-            Ok(changed == 1)
         })
     }
 
@@ -5167,7 +5132,7 @@ impl EngramStore {
         foreign: bool,
     ) -> Result<bool, EngramStoreError> {
         self.with_conn_fenced(|conn| {
-            Ok(conn.execute("UPDATE lease_state SET state='local_only',classification_term=?2,classification_token_hash=?3,classification_cloud_durable=NULL,acquire_id=NULL,renewal_deadline_unix_ms=NULL,loss_cause=?4 WHERE session_ref=?1 AND state=?5 AND classification_term IS ?6 AND acquire_id IS ?7 AND renewal_deadline_unix_ms IS ?8 AND last_token_hash IS ?9 AND pub_ok=?10",params![expected.session_ref,sql_u64(term)?,token_hash,if foreign {"foreign_holder"} else {"expired"},expected.state.as_str(),expected.classification_term.map(sql_u64).transpose()?,expected.acquire_id,expected.renewal_deadline_unix_ms.map(sql_u64).transpose()?,expected.last_token_hash,expected.pub_ok.as_str()])?==1)
+            Ok(conn.execute("UPDATE lease_state SET state='local_only',classification_term=?2,classification_token_hash=?3,classification_cloud_durable=NULL,acquire_id=NULL,renewal_deadline_unix_ms=NULL,loss_cause=?4,forced=0 WHERE session_ref=?1 AND state=?5 AND classification_term IS ?6 AND acquire_id IS ?7 AND renewal_deadline_unix_ms IS ?8 AND last_token_hash IS ?9 AND pub_ok=?10",params![expected.session_ref,sql_u64(term)?,token_hash,if foreign {"foreign_holder"} else {"expired"},expected.state.as_str(),expected.classification_term.map(sql_u64).transpose()?,expected.acquire_id,expected.renewal_deadline_unix_ms.map(sql_u64).transpose()?,expected.last_token_hash,expected.pub_ok.as_str()])?==1)
         })
     }
 
@@ -10270,6 +10235,11 @@ mod tests {
         let mut tables = module_tables(conn)?;
         tables.sort_by_key(|table| table != "session_cuts");
         for table in &tables {
+            if table == "lease_state" {
+                // Adding a column to a STRICT table revalidates existing rows.
+                conn.execute("INSERT INTO lease_state(session_ref,state,updated_at) VALUES(zeroblob(16),'inactive',0)", [])?;
+                continue;
+            }
             let mut statement =
                 conn.prepare("SELECT name, type FROM pragma_table_info(?1) ORDER BY cid")?;
             let columns = statement

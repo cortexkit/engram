@@ -73,7 +73,7 @@ pub(crate) fn read_current_session_token_classified(
     use TokenReadError::{Unavailable, Untrusted};
     let writer_cache = session::read_cache::writer_cache();
     let cache = cache.or(writer_cache.as_ref());
-    let (blob, was_cached) = if let Some(cache) = cache {
+    let (blob, was_cached, status) = if let Some(cache) = cache {
         let value = target
             .session_status(ks.account_id, session_ref)
             .map_err(|error| Unavailable(format!("session token read failed: {error:?}")))?;
@@ -94,6 +94,7 @@ pub(crate) fn read_current_session_token_classified(
             engram_core::cloud::token::TokenBlob::from_wire(object_id, wire)
                 .map_err(|error| Untrusted(format!("current token is malformed: {error:?}")))?,
             was_cached,
+            value,
         )
     } else {
         let value = target
@@ -108,6 +109,7 @@ pub(crate) fn read_current_session_token_classified(
             engram_core::cloud::token::TokenBlob::decode(&bytes)
                 .map_err(|error| Untrusted(format!("current token is malformed: {error:?}")))?,
             false,
+            value,
         )
     };
     let header = engram_core::envelope::parse_header(&blob.wire)
@@ -148,9 +150,6 @@ pub(crate) fn read_current_session_token_classified(
         ));
     }
     {
-        let status = target
-            .session_status(ks.account_id, session_ref)
-            .map_err(|e| Unavailable(format!("{e:?}")))?;
         // Reading the ancestry fetches archive objects as well as checking
         // signatures, and its errors do not say which failed. Takeover
         // verification already retries this same check on failure, so it is

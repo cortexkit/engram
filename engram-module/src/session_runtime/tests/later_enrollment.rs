@@ -619,6 +619,386 @@ fn hub_accept_enrolled_receiver_takes_existing_history_and_uploads_only_the_suff
     hub_accept_runs_writer(false);
 }
 
+#[test]
+fn failed_hub_handoff_retries_without_foreign_verification_even_after_cut_release() {
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = [0xca; 16];
+    let cut = [0xcb; 16];
+    let Some((worker, source_path, mut source, target, _)) = held_fixture(3, id) else {
+        return;
+    };
+    let (path, mut receiver) = ceremony_test_state();
+    let store = receiver.store.as_ref().unwrap();
+    let source_store = source.store.as_ref().unwrap();
+    let keys = fold_scale_worker::second_device(&worker, &source);
+    let source_keys = source.enrollment().unwrap();
+    session_fix_acquire(&source, &target, id);
+    session_fix_pub(&source, id, engram_store::LeasePubOk::Ok);
+    admit(&source, id, A, 0, b"prefix").unwrap();
+    source
+        .drive_session_writer(&target, &source_keys, id, false)
+        .unwrap();
+    admit(&source, id, A, 6, b"suffix").unwrap();
+    sealed_hub_source(
+        source_store,
+        cut,
+        &engram_core::cut::CutItem {
+            session_ref: id,
+            stream: A.into(),
+            end_offset: 12,
+            digest: <sha2::Sha256 as sha2::Digest>::digest(b"prefixsuffix").into(),
+        },
+        [1; 16],
+        [4; 16],
+    );
+
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let config = config::EngramConfig {
+        worker_url: Some(proxy.url()),
+        ..Default::default()
+    };
+    source.settings = settings::Current::for_test(config.clone());
+    receiver.settings = settings::Current::for_test(config);
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    install_enrollment(&receiver, &keys);
+    observed.ensure_worker_token(&keys).unwrap();
+    assert_eq!(
+        session_door::require_writable_lease(&receiver, id, Some(observed.clone())).unwrap_err()
+            ["error"],
+        "lease_held_elsewhere"
+    );
+    assert!(
+        proxy
+            .take_requests()
+            .iter()
+            .any(|r| r.method == "GET" && r.path.starts_with("/o/")),
+        "the ordinary ForeignHolder path verifies the published token"
+    );
+
+    proxy.set_fault(Some(Box::new(|request| {
+        request
+            .json_body
+            .as_ref()
+            .is_some_and(|b| b["operation"] == "v3.container_release")
+            .then_some(ProxyFault::InternalError)
+    })));
+    cut_command(&source, "cut.handoff", cut).unwrap();
+    crate::hub_cut_jobs::test_handoff_pass(&source, source_store).unwrap();
+    assert_eq!(
+        cut_command(&source, "cut.status", cut).unwrap()["handoff"]["state"],
+        "failed"
+    );
+    assert!(proxy
+        .take_requests()
+        .iter()
+        .any(|r| r.fault == Some(ProxyFault::InternalError)));
+
+    take_verified_hub_stream(
+        &receiver,
+        cut,
+        id,
+        &[b"prefix", b"suffix"],
+        ([1; 16], [4; 16]),
+    );
+    cut_command(&receiver, "cut.accept", cut).unwrap();
+    let preserved = store.session_wal_page(id, 1, 8).unwrap();
+    assert_eq!(preserved.len(), 2);
+    let mut scheduler = SessionWriterScheduler::default();
+    for released in [false, true] {
+        if released {
+            cut_command(&receiver, "cut.release", cut).unwrap();
+            scheduler.retry_after.insert(id, 0);
+        }
+        assert!(
+            proxy.take_requests().is_empty(),
+            "receiver cut calls must stay local"
+        );
+        assert_eq!(
+            session_door::require_writable_lease(&receiver, id, Some(observed.clone()))
+                .unwrap_err()["error"],
+            "lease_acquiring"
+        );
+        receiver.session_writer_scheduler_tick(&observed, &mut scheduler);
+        assert_eq!(
+            store.lease_loss_cause(id).unwrap(),
+            Some(engram_store::LeaseLossCause::ForeignHolder)
+        );
+        assert_eq!(store.accepted_hub_import_cut(id).unwrap(), Some(cut));
+        assert_eq!(store.session_wal_page(id, 1, 8).unwrap(), preserved);
+        assert_eq!(store.writer_uploaded_through(id).unwrap(), None);
+        let requests = proxy.take_requests();
+        assert!(!requests.is_empty());
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.method != "PUT" && !r.path.starts_with("/o/")),
+            "foreign history must not be read or uploaded: {requests:?}"
+        );
+        let wait = scheduler.retry_after[&id].saturating_sub(session_wall_now_ms());
+        assert!(
+            (if released { 1_500..=2_000 } else { 500..=1_000 }).contains(&wait),
+            "retry remaining {wait}ms"
+        );
+        receiver.session_writer_scheduler_tick(&observed, &mut scheduler);
+        assert!(
+            proxy.take_requests().is_empty(),
+            "writer retries must back off"
+        );
+    }
+
+    proxy.set_fault(None);
+    cut_command(&source, "cut.handoff", cut).unwrap();
+    crate::hub_cut_jobs::test_handoff_pass(&source, source_store).unwrap();
+    assert_eq!(
+        cut_command(&source, "cut.status", cut).unwrap()["handoff"]["state"],
+        "released"
+    );
+    let handoff = proxy.take_requests();
+    let operations: Vec<_> = handoff
+        .iter()
+        .filter_map(|r| r.json_body.as_ref()?.get("operation")?.as_str())
+        .filter(|op| *op != "v3.container_read")
+        .collect();
+    assert_eq!(operations, ["v3.container_release"]);
+    assert!(handoff
+        .iter()
+        .all(|r| r.method != "PUT" && !r.path.starts_with("/o/")));
+    scheduler.retry_after.insert(id, 0);
+    receiver.session_writer_scheduler_tick(&observed, &mut scheduler);
+    let tick = proxy.take_requests();
+    let take: Vec<_> = tick
+        .iter()
+        .filter_map(|r| r.json_body.as_ref())
+        .filter(|body| body["operation"] == "v3.container_take")
+        .collect();
+    assert_eq!(take.len(), 1);
+    assert_eq!(take[0]["force"], false);
+    assert_eq!(
+        store.get_lease_state(id).unwrap().unwrap().state,
+        LeaseState::Active
+    );
+    assert_eq!(store.accepted_hub_import_cut(id).unwrap(), None);
+    assert_eq!(store.writer_uploaded_through(id).unwrap(), Some(2));
+    assert_eq!(store.session_wal_page(id, 1, 8).unwrap(), preserved);
+    assert_eq!(
+        admit(&receiver, id, A, 12, b"!").unwrap()["durableOffset"],
+        13
+    );
+    assert!(
+        proxy.take_requests().is_empty(),
+        "first admit uses the lease acquired by the tick"
+    );
+    drop((receiver, source));
+    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(source_path).unwrap();
+}
+
+#[test]
+fn writer_passes_skip_a_partly_imported_container_and_its_abort_latch() {
+    use engram_store::{HubImportItem, HubManifestInstall, HubTakeoverRequest};
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = [0xcc; 16];
+    let cut = [0xcd; 16];
+    let Some((worker, path, state, target, _)) = held_fixture(3, id) else {
+        return;
+    };
+    let keys = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt, None);
+    observed.ensure_worker_token(&keys).unwrap();
+    store
+        .start_hub_takeover(
+            cut,
+            &HubTakeoverRequest {
+                author: [1; 16],
+                manifest_sha256: [2; 32],
+                sealed_key: [3; 80],
+            },
+            [4; 16],
+        )
+        .unwrap();
+    let items = [
+        (A, b"first".as_slice(), &[(1, 5)][..]),
+        (B, b"second".as_slice(), &[(2, 6)][..]),
+    ]
+    .map(|(stream, data, records)| HubImportItem {
+        index: usize::from(stream == B),
+        session_ref: id,
+        stream,
+        end_offset: data.len() as u64,
+        digest: <sha2::Sha256 as sha2::Digest>::digest(data).into(),
+        floor: 0,
+        chaining: RunningSha256::new().chaining_value(),
+        tail: &[],
+        records,
+        seq_head: 9,
+    });
+    assert_eq!(
+        store
+            .install_hub_manifest(cut, &items, "aaaaaaaaaaaaaaaaaaaaaa")
+            .unwrap(),
+        HubManifestInstall::Ready
+    );
+    assert!(store
+        .import_hub_takeover_stream(cut, &items[0], "bbbbbbbbbbbbbbbbbbbbbb", 1024, || Ok(
+            std::io::Cursor::new(b"first")
+        ))
+        .unwrap());
+    assert_eq!(store.session_wal_page(id, 1, 8).unwrap().len(), 1);
+    // Exercise both scheduler eligibility lists: a local-authority row may
+    // predate the fence installed when the receiver verifies the manifest.
+    store.mark_session_local_authority(id).unwrap();
+    request_session_flush(&state, id).unwrap();
+    proxy.take_requests();
+    for (abort, expected) in [
+        (false, "cut_pending_handoff"),
+        (true, "container_handed_off"),
+    ] {
+        if abort {
+            cut_command(&state, "cut.abort", cut).unwrap();
+        }
+        state.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
+        assert_eq!(
+            state
+                .drive_session_writer_once(&observed, &keys, id, true)
+                .err()
+                .expect("writer must refuse")
+                .0,
+            expected
+        );
+        let rejected = store.put_writer_uploaded_through(id, 1).unwrap_err();
+        assert!(rejected.to_string().contains(expected), "{rejected}");
+        let rejected = store
+            .complete_session_cas_v3(id, b"request", [7; 16], 1, &[], b"{}")
+            .unwrap_err();
+        assert!(rejected.to_string().contains(expected), "{rejected}");
+        assert!(store.session_protected_union(id).unwrap().is_none());
+        assert_eq!(store.writer_uploaded_through(id).unwrap(), None);
+        assert_eq!(store.session_wal_page(id, 1, 8).unwrap().len(), 1);
+        assert!(
+            proxy.take_requests().is_empty(),
+            "writer must make no per-session call: {expected}"
+        );
+    }
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn ordinary_writer_resumes_a_forced_take_without_retiring_the_accepted_import() {
+    use session::lease_driver::{CloudLeaseTransport, LeaseDriver};
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = [0xce; 16];
+    let cut = [0xcf; 16];
+    let Some((_worker, path, state, target, _)) = held_fixture(3, id) else {
+        return;
+    };
+    let keys = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    target.ensure_worker_token(&keys).unwrap();
+    take_verified_hub_stream(&state, cut, id, &[b"accepted"], ([1; 16], [4; 16]));
+    cut_command(&state, "cut.accept", cut).unwrap();
+    // Leave the durable state a process crash after the forced acquire, but
+    // before activation, would leave for the normal scheduler to recover.
+    LeaseDriver::load(
+        store,
+        id,
+        CloudLeaseTransport {
+            target: target.clone(),
+            account_id: keys.account_id,
+            session_ref: id,
+            holder: keys.device_pseudonym,
+        },
+    )
+    .unwrap()
+    .acquire_takeover(true)
+    .unwrap();
+    assert_eq!(
+        store.get_lease_state(id).unwrap().unwrap().state,
+        LeaseState::TakeoverVerify
+    );
+    assert_eq!(store.accepted_hub_import_cut(id).unwrap(), Some(cut));
+    state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+    assert_eq!(
+        store.get_lease_state(id).unwrap().unwrap().state,
+        LeaseState::Active
+    );
+    assert_eq!(store.accepted_hub_import_cut(id).unwrap(), Some(cut));
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn token_read_uses_one_snapshot_for_the_signed_head_and_header_interval() {
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = [0xd0; 16];
+    let Some((worker, path, state, target, _)) = held_fixture(3, id) else {
+        return;
+    };
+    let keys = state.enrollment().unwrap();
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    admit(&state, id, A, 0, b"record").unwrap();
+    state
+        .drive_session_writer(&target, &keys, id, true)
+        .unwrap();
+
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt, None);
+    observed.ensure_worker_token(&keys).unwrap();
+    let cache = session_door::read_cache(&state, &keys, id).unwrap();
+    for cache in [None, Some(&cache)] {
+        let mut snapshots = 0;
+        proxy.take_requests();
+        proxy.set_fault(Some(Box::new(move |request| {
+            if request
+                .json_body
+                .as_ref()
+                .is_some_and(|body| body["operation"] == "v3.container_read")
+            {
+                snapshots += 1;
+                // A second snapshot after a fold could name a different head
+                // and omit the interval that authenticates the first one.
+                return (snapshots > 1).then_some(ProxyFault::InternalError);
+            }
+            None
+        })));
+        let (_, token) = read_current_session_token_classified(&observed, &keys, id, cache)
+            .unwrap()
+            .unwrap();
+        assert_eq!(token.body.last_seq, 1);
+        assert_eq!(
+            proxy
+                .take_requests()
+                .iter()
+                .filter(|r| {
+                    r.json_body
+                        .as_ref()
+                        .is_some_and(|body| body["operation"] == "v3.container_read")
+                })
+                .count(),
+            1
+        );
+    }
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 fn sealed_hub_source(
     store: &EngramStore,
     cut: [u8; 16],
@@ -853,7 +1233,7 @@ fn hub_rows_skip_cloud_reads_and_a_delayed_cloud_accept_cannot_lift_a_hub_latch(
     command(&receiver, "cut.handoff", hub_out).unwrap();
 
     let miss = [0xa5; 16];
-    for method in ["cut.read", "cut.status"] {
+    for method in ["cut.read", "cut.status", "cut.abort"] {
         assert_eq!(
             command(&receiver, method, miss).unwrap_err()["error"],
             "not_found"

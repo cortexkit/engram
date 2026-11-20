@@ -550,6 +550,73 @@ thread_local! { static COMPACTION_PLAN_INTERLEAVE: std::cell::RefCell<Option<Box
 thread_local! { static COMPACTION_CHECKED_INTERLEAVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None); }
 
 impl EngramStore {
+    /// Replace only the lease snapshot the driver loaded. Renewal does not hold
+    /// the upload lane, so a concurrent release or publication must win over a
+    /// stale network reply. The acknowledgement cursor is owned separately.
+    pub fn compare_lease_state(
+        &self,
+        expected: &LeaseRow,
+        row: &LeaseRow,
+    ) -> Result<bool, EngramStoreError> {
+        self.compare_lease_state_inner(expected, row, false)
+    }
+
+    /// The lease driver uses this for an operator's forced take or retry of
+    /// a parked lease. The intent and the fact that it is forced commit together.
+    pub fn compare_forced_lease_acquisition(
+        &self,
+        expected: &LeaseRow,
+        row: &LeaseRow,
+    ) -> Result<bool, EngramStoreError> {
+        self.compare_lease_state_inner(expected, row, true)
+    }
+
+    fn compare_lease_state_inner(
+        &self,
+        expected: &LeaseRow,
+        row: &LeaseRow,
+        force: bool,
+    ) -> Result<bool, EngramStoreError> {
+        // A lost reply can move a forced take between the two acquisition
+        // states. Neither reconciliation nor renewal starts a new takeover.
+        self.with_session_change(Some(row.session_ref), |conn| {
+            let changed = conn.execute(
+                "UPDATE lease_state SET state=?2, classification_term=?3,
+                 classification_token_hash=?4, classification_cloud_durable=?5,
+                 last_token_hash=?6, acquire_id=?7, pub_ok=?8,
+                  renewal_deadline_unix_ms=?9, updated_at=unixepoch(),
+                  forced=CASE WHEN ?2 NOT IN ('takeover_verify','acquire_ambiguous') THEN 0
+                              WHEN ?17 THEN 1
+                              WHEN state IN ('takeover_verify','acquire_ambiguous') THEN forced
+                              ELSE 0 END
+                 WHERE session_ref=?1 AND state=?10 AND classification_term IS ?11
+                 AND classification_token_hash IS ?12 AND pub_ok=?13
+                 AND acquire_id IS ?14 AND renewal_deadline_unix_ms IS ?15
+                 AND last_token_hash IS ?16",
+                params![
+                    row.session_ref,
+                    row.state.as_str(),
+                    row.classification_term.map(sql_u64).transpose()?,
+                    row.classification_token_hash,
+                    row.classification_cloud_durable.map(i64::from),
+                    row.last_token_hash,
+                    row.acquire_id,
+                    row.pub_ok.as_str(),
+                    row.renewal_deadline_unix_ms.map(sql_u64).transpose()?,
+                    expected.state.as_str(),
+                    expected.classification_term.map(sql_u64).transpose()?,
+                    expected.classification_token_hash,
+                    expected.pub_ok.as_str(),
+                    expected.acquire_id,
+                    expected.renewal_deadline_unix_ms.map(sql_u64).transpose()?,
+                    expected.last_token_hash,
+                    force,
+                ],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
     pub fn session_confirmed_state(
         &self,
         session: [u8; 16],
@@ -575,17 +642,20 @@ impl EngramStore {
         })
     }
 
-    /// Commit a verified takeover without importing records. The caller has
-    /// compared the local history and rechecked the cloud head under this term.
+    /// The module's takeover verifier activates the rechecked lease and
+    /// retires its accepted import marker together, but never retires the
+    /// marker for a forced acquisition. A verified local extension may also
+    /// adopt the cloud prefix without importing any records.
     pub fn finish_verified_takeover(
         &self,
         session: [u8; 16],
         term: u64,
         state: Option<&SessionConfirmedState>,
-        last_seq: u64,
+        last_seq: Option<u64>,
         publication: LeasePubOk,
     ) -> Result<(), EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
+            hub_cuts::check_hub_writer(conn, session)?;
             if let Some(state) = state {
                 write_confirmed_state_inner(conn, session, state, true)?;
                 conn.execute(
@@ -594,13 +664,22 @@ impl EngramStore {
                     params![session, state.streams.iter().any(|s| s.floor > 0).then_some(1i64)],
                 )?;
             }
+            if let Some(last_seq) = last_seq {
+                conn.execute(
+                    "INSERT INTO writer_upload_watermarks(session_ref,uploaded_through) VALUES(?1,?2)
+                     ON CONFLICT(session_ref) DO UPDATE SET uploaded_through=MAX(uploaded_through,excluded.uploaded_through)",
+                    params![session, sql_u64(last_seq)?],
+                )?;
+            }
             conn.execute(
-                "INSERT INTO writer_upload_watermarks(session_ref,uploaded_through) VALUES(?1,?2)
-                 ON CONFLICT(session_ref) DO UPDATE SET uploaded_through=MAX(uploaded_through,excluded.uploaded_through)",
-                params![session, sql_u64(last_seq)?],
+                "DELETE FROM session_accepted_hub_imports WHERE session_ref=?1 AND EXISTS (
+                   SELECT 1 FROM lease_state WHERE session_ref=?1 AND forced=0
+                     AND state='takeover_verify' AND acquire_id IS NULL AND classification_term=?2
+                 )",
+                params![session, sql_u64(term)?],
             )?;
             let changed = conn.execute(
-                "UPDATE lease_state SET state='active',pub_ok=?3,loss_cause=NULL
+                "UPDATE lease_state SET state='active',pub_ok=?3,loss_cause=NULL,forced=0
                  WHERE session_ref=?1 AND state='takeover_verify' AND acquire_id IS NULL AND classification_term=?2",
                 params![session, sql_u64(term)?, publication.as_str()],
             )?;

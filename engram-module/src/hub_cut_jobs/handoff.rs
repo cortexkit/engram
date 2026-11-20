@@ -155,7 +155,10 @@ fn release(
     (outcome, None)
 }
 
-fn pass(state: &EngramState, store: &EngramStore) -> Result<(), engram_store::EngramStoreError> {
+pub(crate) fn pass(
+    state: &EngramState,
+    store: &EngramStore,
+) -> Result<(), engram_store::EngramStoreError> {
     pass_with(state, store, Instant::now, |step| {
         attempt(state, store, step)
     })

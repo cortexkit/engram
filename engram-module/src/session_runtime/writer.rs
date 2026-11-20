@@ -411,6 +411,12 @@ impl EngramState {
         force_fold: bool,
         store: &engram_store::EngramStore,
     ) -> Result<session::WriterOutcome, (String, String)> {
+        if let Some(code) = store
+            .session_hub_writer_refusal(session_ref)
+            .map_err(store_error)?
+        {
+            return Err((code.into(), "container is not held here".into()));
+        }
         let cache = session_door::read_cache(self, ks, session_ref)?;
         let _cache = session::read_cache::writer_scope(cache);
         // Final folds must finish before handoff; ordinary admission and timer

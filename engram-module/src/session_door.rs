@@ -779,6 +779,13 @@ fn writable_using(
             acquired,
             Err(session::lease_driver::DriverError::ForeignHolder)
         ) {
+            if store
+                .accepted_hub_import_cut(session_ref)
+                .map_err(storage)?
+                .is_some()
+            {
+                return Err(refusal("lease_acquiring"));
+            }
             state
                 .verify_foreign_session(&target, &ks, session_ref)
                 .map_err(route_error)?;

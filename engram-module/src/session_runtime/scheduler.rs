@@ -13,6 +13,7 @@ pub(crate) struct SessionWriterScheduler {
     pub(crate) recovery_cursor: Option<[u8; 16]>,
     pub(crate) deferrals: std::collections::HashMap<[u8; 16], Option<session::WriterDeferral>>,
     pub(crate) retry_after: std::collections::HashMap<[u8; 16], u64>,
+    hub_retry_delay_ms: std::collections::HashMap<[u8; 16], u64>,
 }
 
 pub(crate) async fn session_scheduler_loop(state: Arc<EngramState>) {
@@ -27,23 +28,25 @@ pub(crate) async fn session_scheduler_loop(state: Arc<EngramState>) {
 
 pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
-    let mut writer_job: Option<tokio::task::JoinHandle<()>> = None;
     let scheduler = Arc::new(std::sync::Mutex::new(SessionWriterScheduler::default()));
+    let mut hub_retry_at = None;
     loop {
         tokio::select! {
             _ = ticker.tick() => {},
             _ = SESSION_WRITER_WAKE.notified() => {},
-        }
-        if let Some(job) = writer_job.take() {
-            let _ = job.await;
+            _ = async {
+                if let Some(deadline) = hub_retry_at {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {},
         }
         {
             let writer_state = Arc::clone(&state);
             let scheduler = Arc::clone(&scheduler);
-            writer_job = Some(tokio::task::spawn_blocking(move || {
-                let Some(target) = writer_state.cloud_target(&json!({})) else {
-                    return;
-                };
+            hub_retry_at = tokio::task::spawn_blocking(move || {
+                let target = writer_state.cloud_target(&json!({}))?;
                 let mut scheduler = scheduler.lock().unwrap_or_else(|error| {
                     eprintln!("engram: recovering poisoned session writer scheduler");
                     scheduler.clear_poison();
@@ -61,7 +64,23 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
                     }
                 };
                 writer_state.session_writer_scheduler_tick(&target, &mut scheduler);
-            }));
+                let now = session_wall_now_ms();
+                scheduler
+                    .hub_retry_delay_ms
+                    .keys()
+                    .filter_map(|session| scheduler.retry_after.get(session))
+                    .min()
+                    .map(|deadline| {
+                        tokio::time::Instant::now()
+                            + std::time::Duration::from_millis(
+                                // A busy upload lane can postpone an already-due retry.
+                                deadline.saturating_sub(now).max(1_000),
+                            )
+                    })
+            })
+            .await
+            .ok()
+            .flatten();
         }
     }
 }
@@ -565,7 +584,11 @@ impl EngramState {
         scheduler: &mut SessionWriterScheduler,
     ) -> Result<(), (String, String)> {
         let now = session_wall_now_ms();
-        for session in store.locally_held_containers().map_err(store_error)? {
+        let held = store.locally_held_containers().map_err(store_error)?;
+        scheduler
+            .hub_retry_delay_ms
+            .retain(|session, _| held.binary_search(session).is_ok());
+        for session in held {
             let lane = self.session_lane_for(session);
             let Ok(_lane) = lane.try_lock() else {
                 continue;
@@ -587,6 +610,7 @@ impl EngramState {
                 .map_err(store_error)?
                 .is_some()
             {
+                scheduler.hub_retry_delay_ms.remove(&session);
                 continue;
             }
             let active = || {
@@ -607,9 +631,26 @@ impl EngramState {
                 let result =
                     session_door::require_writable_lease(self, session, Some(target.clone()));
                 if !active().map_err(store_error)? {
+                    let waiting_for_source = result
+                        .as_ref()
+                        .is_err_and(|error| error["error"] == "lease_acquiring")
+                        && store
+                            .accepted_hub_import_cut(session)
+                            .map_err(store_error)?
+                            .is_some()
+                        && store.lease_loss_cause(session).map_err(store_error)?
+                            == Some(engram_store::LeaseLossCause::ForeignHolder);
+                    let delay = if waiting_for_source {
+                        let delay = scheduler.hub_retry_delay_ms.entry(session).or_default();
+                        *delay = (*delay * 2).clamp(1_000, 60_000);
+                        *delay
+                    } else {
+                        scheduler.hub_retry_delay_ms.remove(&session);
+                        30_000
+                    };
                     scheduler
                         .retry_after
-                        .insert(session, now.saturating_add(30_000));
+                        .insert(session, session_wall_now_ms().saturating_add(delay));
                     if let Err(error) = result {
                         self.log_session_recovery_failure(session, &error.to_string());
                     }
@@ -630,6 +671,7 @@ impl EngramState {
                 .clear_session_local_authority(session)
                 .map_err(store_error)?;
             scheduler.retry_after.remove(&session);
+            scheduler.hub_retry_delay_ms.remove(&session);
         }
         Ok(())
     }
@@ -640,6 +682,7 @@ impl EngramState {
         scheduler: &mut SessionWriterScheduler,
     ) {
         let Some(ks) = self.enrollment().filter(|ks| !ks.cloud_purged) else {
+            scheduler.hub_retry_delay_ms.clear();
             return;
         };
         if ensure_worker_token_resyncing(target, &ks, self.keystore.as_ref()).is_err() {
