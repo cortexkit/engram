@@ -1150,6 +1150,7 @@ mod transport_tests {
             session_lane: Default::default(),
             session_handoff_fence: Default::default(),
             session_progress_health: Default::default(),
+            hub_cuts: Default::default(),
             agent_sync_chain: Default::default(),
             agent_records: Default::default(),
             agent_routes: Default::default(),

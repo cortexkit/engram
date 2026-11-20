@@ -1,0 +1,313 @@
+use super::*;
+use crate::hub_cut_jobs::{
+    source_status,
+    tests::{append, append_to, lifecycle::call, seal, setup, FixtureHub, A, ID, SESSION},
+    Driver,
+};
+use engram_store::{LeasePubOk, LeaseRow, LeaseState};
+use serde_json::json;
+
+const SECOND: [u8; 16] = [8; 16];
+const DEVICE: [u8; 16] = [9; 16];
+const RECORDED: u64 = 17;
+
+fn lease(store: &EngramStore, session_ref: [u8; 16], term: u64) {
+    store
+        .put_lease_state(&LeaseRow {
+            session_ref,
+            state: LeaseState::Active,
+            classification_term: Some(term),
+            classification_token_hash: None,
+            classification_cloud_durable: None,
+            pub_ok: LeasePubOk::Ok,
+            last_token_hash: None,
+            acquire_id: None,
+            ack_through_seq: 0,
+            renewal_deadline_unix_ms: None,
+        })
+        .unwrap();
+}
+
+fn container(device: [u8; 16], term: u64) -> Container {
+    Container {
+        holder_device: Hex(device),
+        holder_term: term,
+        holder_instance_id: Hex([5; 16]),
+        holder_lease_expires_at: 500,
+        holder_lease_unexpired: true,
+        released: false,
+        bind_gen: 16,
+        head: device_lease::empty_head(),
+        set_version: 0,
+        set: vec![],
+        closure_digest: Hex([0; 16]),
+        header_interval: vec![],
+        cumulative_archive_index: vec![],
+        last_cas_was_fold: false,
+        plane: 2,
+        handoff_to: None,
+        cut_id: None,
+        parked: false,
+        forked: false,
+    }
+}
+
+struct Fake {
+    container: Container,
+    fail: Option<[u8; 16]>,
+    reads: Vec<[u8; 16]>,
+    releases: Vec<([u8; 16], u64)>,
+}
+
+impl Fake {
+    fn new() -> Self {
+        Self {
+            container: container(DEVICE, RECORDED),
+            fail: None,
+            reads: vec![],
+            releases: vec![],
+        }
+    }
+    fn drive(&mut self, state: &EngramState, store: &EngramStore) {
+        pass_with(state, store, |step| {
+            Ok(release(step, step.lease_term.unwrap(), self))
+        })
+        .unwrap();
+    }
+}
+
+impl Binding for Fake {
+    fn device(&self) -> [u8; 16] {
+        DEVICE
+    }
+    fn read(&mut self, session: [u8; 16]) -> Result<Option<Container>, ()> {
+        self.reads.push(session);
+        Ok(Some(self.container.clone()))
+    }
+    fn release(&mut self, session: [u8; 16], term: u64, _: &Container) -> Result<(), ()> {
+        self.releases.push((session, term));
+        if self.fail == Some(session) {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_second_release_retries_only_that_container_after_restart_or_expires_after_unenroll()
+{
+    for unenroll in [false, true] {
+        let (_dir, descriptor, state) = setup();
+        let store = state.store.as_ref().unwrap();
+        let hub = FixtureHub::default();
+        lease(store, SESSION, RECORDED);
+        lease(store, SECOND, RECORDED);
+        seal(
+            &state,
+            ID,
+            &[
+                append(store, A, b"first"),
+                append_to(store, SECOND, A, b"second"),
+            ],
+        )
+        .unwrap();
+        Driver::default().tick(store, &hub).await.unwrap();
+        // Even when release arrives first, both containers become handed off.
+        store.release_hub_source(ID, true, false).unwrap();
+        assert_eq!(
+            source_status(store, ID).unwrap(),
+            json!({"state":"released","handoff":{"state":"in_progress"}})
+        );
+        let mut fake = Fake::new();
+        fake.fail = Some(SECOND);
+        fake.drive(&state, store);
+        assert_eq!(fake.releases, [(SESSION, RECORDED), (SECOND, RECORDED)]);
+        assert_eq!(
+            source_status(store, ID).unwrap(),
+            json!({"state":"released","handoff":{"state":"failed","sessionRef":crate::hex16(&SECOND),"code":"unavailable"}})
+        );
+        assert!(store.session_reserving_cuts(SECOND).unwrap().is_empty());
+        assert_eq!(store.session_cut_fence(SECOND).unwrap(), Some((ID, true)));
+        drop(state);
+        let state = EngramState {
+            store: Some(EngramStore::open(&descriptor).unwrap()),
+            ..Default::default()
+        };
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(
+            store
+                .hub_source_cut(ID)
+                .unwrap()
+                .unwrap()
+                .handoff
+                .get(&crate::hex16(&SESSION))
+                .unwrap(),
+            "released"
+        );
+        if unenroll {
+            store.clear_for_unenroll().unwrap();
+            pass(&state, store).unwrap();
+            assert_eq!(
+                call(&state, "cut.handoff", ID).unwrap(),
+                json!({"state":"expiring"})
+            );
+            assert_eq!(store.session_cut_fence(SECOND).unwrap(), Some((ID, true)));
+        } else {
+            assert_eq!(store.pending_hub_handoffs().unwrap()[0].session_ref, SECOND);
+            fake.fail = None;
+            fake.drive(&state, store);
+            assert_eq!(
+                fake.releases,
+                [(SESSION, RECORDED), (SECOND, RECORDED), (SECOND, RECORDED)]
+            );
+            assert_eq!(
+                call(&state, "cut.handoff", ID).unwrap(),
+                json!({"state":"released"})
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn newer_local_term_is_never_released_and_reports_health_until_foreign_takeover() {
+    let (_dir, _, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    lease(store, SESSION, RECORDED);
+    seal(&state, ID, &[append(store, A, b"a")]).unwrap();
+    Driver::default()
+        .tick(store, &FixtureHub::default())
+        .await
+        .unwrap();
+    store.start_hub_source_handoff(ID, true).unwrap();
+    assert_eq!(
+        store.pending_hub_handoffs().unwrap()[0].lease_term,
+        Some(RECORDED)
+    );
+    lease(store, SESSION, RECORDED + 1);
+    let mut fake = Fake::new();
+    fake.container.holder_term = RECORDED + 1;
+    fake.container.holder_instance_id = Hex(device_lease::instance_id());
+    fake.drive(&state, store);
+    assert!(fake.releases.is_empty());
+    assert_eq!(
+        call(&state, "cut.handoff", ID).unwrap(),
+        json!({"state":"in_progress"})
+    );
+    let metrics = state.health_report().2;
+    let detail = metrics["hubCutHandoffErrors"][0].as_str().unwrap();
+    assert!(
+        detail.contains(&crate::hex16(&SESSION)) && detail.contains("17") && detail.contains("18")
+    );
+    assert_eq!(store.session_cut_fence(SESSION).unwrap(), Some((ID, true)));
+    fake.container.holder_device = Hex([20; 16]);
+    fake.drive(&state, store);
+    assert_eq!(fake.reads, [SESSION, SESSION]);
+    assert!(fake.releases.is_empty());
+    assert_eq!(
+        call(&state, "cut.handoff", ID).unwrap(),
+        json!({"state":"taken_over"})
+    );
+    assert_eq!(
+        store
+            .get_lease_state(SESSION)
+            .unwrap()
+            .unwrap()
+            .classification_term,
+        Some(RECORDED + 1)
+    );
+    assert!(state.health_report().2.get("hubCutHandoffErrors").is_none());
+}
+
+#[test]
+fn restarted_handoff_releases_the_old_instance_and_rereads_after_a_fence_refusal() {
+    use crate::test_support::{mock_read_request, mock_respond};
+    use std::{io::Write, net::TcpListener};
+
+    let _kdf_slot = crate::test_support::kdf();
+    let (_path, enrolled) = crate::test_support::ceremony_test_state();
+    enrolled.keystore.as_ref().unwrap().enroll_for_test();
+    let ks = enrolled.enrollment_checked().unwrap().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let old_instance = [5; 16];
+    assert_ne!(old_instance, device_lease::instance_id());
+    let mut old = container(ks.device_pseudonym, RECORDED);
+    assert_eq!(old.holder_instance_id.0, old_instance);
+    let server = std::thread::spawn(move || {
+        let accept = || {
+            let mut socket = listener.accept().unwrap().0;
+            let (_, path, body) = mock_read_request(&mut socket);
+            (socket, path, body)
+        };
+        let (mut socket, path, _) = accept();
+        assert!(path.ends_with("/auth"));
+        use base64::Engine;
+        let claims =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"exp":4102444800}"#);
+        let token = json!({"token":format!("header.{claims}.signature")});
+        mock_respond(
+            &mut socket,
+            "application/json",
+            &serde_json::to_vec(&token).unwrap(),
+        );
+        for head in [32, 33] {
+            old.head.seq = head;
+            let (mut socket, _, body) = accept();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["operation"], "v3.container_read");
+            assert_eq!(body["session_ref"], crate::hex16(&SESSION));
+            let response = SessionReply::ContainerRead {
+                now_do_ms: 100,
+                container: Some(old.clone()),
+            };
+            mock_respond(
+                &mut socket,
+                "application/json",
+                &serde_json::to_vec(&response).unwrap(),
+            );
+            let (mut socket, _, body) = accept();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                body,
+                json!({"operation":"v3.container_release","session_ref":crate::hex16(&SESSION),
+                "term":RECORDED,"instance_id":crate::hex16(&old_instance),"expected_seq":head,"expected_bind_gen":16})
+            );
+            if head == 32 {
+                let body = r#"{"error":"head_conflict"}"#;
+                write!(socket, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            } else {
+                let reply = SessionReply::ContainerReleased {
+                    head: old.head.clone(),
+                    bind_gen: 17,
+                };
+                mock_respond(
+                    &mut socket,
+                    "application/json",
+                    &serde_json::to_vec(&reply).unwrap(),
+                );
+            }
+        }
+    });
+    let target = CloudTarget::new(url, String::new(), None);
+    target.ensure_worker_token(&ks).unwrap();
+    let mut binding = CloudBinding {
+        target,
+        account: ks.account_id,
+        device: ks.device_pseudonym,
+    };
+    let step = HubHandoffStep {
+        cut_id: ID,
+        session_ref: SESSION,
+        lease_term: Some(RECORDED),
+    };
+    assert_eq!(
+        release(&step, RECORDED, &mut binding),
+        (Outcome::Unavailable, None)
+    );
+    assert_eq!(
+        release(&step, RECORDED, &mut binding),
+        (Outcome::Released, None)
+    );
+    server.join().unwrap();
+}

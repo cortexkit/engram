@@ -1,10 +1,8 @@
-//! Runs the jobs that move an agent's sessions through the hub: sealing,
-//! uploading and deleting cut objects. These jobs need no cloud backup
-//! account and run separately from the cloud session writer.
+//! Runs the hub source upload, lease handoff and object reclamation jobs.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{atomic::AtomicU64, Arc, Mutex},
     time::Duration,
 };
 
@@ -16,11 +14,11 @@ use engram_core::{
     },
     wire_hex,
 };
-use engram_store::{CutState, EngramStore, HubSourceCut};
+use engram_store::{CutOutcome, CutState, EngramStore, HubSourceCut};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subc_client_rs::SubcConsumer;
-use tokio::sync::OnceCell;
+use tokio::sync::{Notify, OnceCell};
 
 use crate::{
     hub_keys,
@@ -30,6 +28,31 @@ use crate::{
 
 const STEP_UNAVAILABLE: &str = "hub_cut_step_unavailable";
 type DoorResult<T> = Result<T, Value>;
+type HandoffDefects = BTreeMap<([u8; 16], [u8; 16]), String>;
+
+mod handoff;
+
+#[derive(Default)]
+pub(crate) struct Runtime {
+    // Closing a cut must know whether the uploader can still publish to it.
+    // Neither holds this lock while waiting on the network.
+    uploading: Mutex<Option<[u8; 16]>>,
+    pub(crate) deletes_outstanding: AtomicU64,
+    delete_wake: Notify,
+    handoff_wake: Notify,
+    handoff_defects: Mutex<HandoffDefects>,
+}
+
+impl Runtime {
+    pub(crate) fn handoff_defects(&self) -> Vec<String> {
+        self.handoff_defects
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect()
+    }
+}
 
 pub(crate) fn step_unavailable() -> Value {
     json!({"error":STEP_UNAVAILABLE})
@@ -85,11 +108,82 @@ fn handoff(cut: &HubSourceCut) -> Value {
     json!({"state":state})
 }
 
+fn source_row(outcome: CutOutcome) -> DoorResult<engram_store::CutRow> {
+    match outcome {
+        CutOutcome::Row(row) => Ok(row),
+        CutOutcome::Refused { code, .. } => Err(json!({"error":code})),
+    }
+}
+
+pub(crate) fn abort_source(
+    state: &EngramState,
+    store: &EngramStore,
+    id: [u8; 16],
+) -> DoorResult<Value> {
+    let uploading = state.hub_cuts.uploading.lock().unwrap();
+    let row = source_row(
+        store
+            .abort_hub_source(id, *uploading == Some(id))
+            .map_err(door_store)?,
+    )?;
+    state.hub_cuts.delete_wake.notify_one();
+    let outcome = if row.state == CutState::Failed {
+        "failed"
+    } else {
+        "aborted"
+    };
+    Ok(json!({"outcome":outcome,"reservationDropped":true}))
+}
+
+pub(crate) fn handoff_source(
+    state: &EngramState,
+    store: &EngramStore,
+    id: [u8; 16],
+) -> DoorResult<Value> {
+    // Unreadable keys do not prove there is no enrollment. Still record the
+    // current lease term in the transaction that fences off local writes.
+    let check_lease = !matches!(state.enrollment_checked(), Ok(None));
+    source_row(
+        store
+            .start_hub_source_handoff(id, check_lease)
+            .map_err(door_store)?,
+    )?;
+    let cut = store
+        .hub_source_cut(id)
+        .map_err(door_store)?
+        .ok_or_else(|| json!({"error":"not_found"}))?;
+    let reply = handoff(&cut);
+    state.hub_cuts.handoff_wake.notify_one();
+    Ok(reply)
+}
+
+pub(crate) fn release_source(
+    state: &EngramState,
+    store: &EngramStore,
+    id: [u8; 16],
+) -> DoorResult<Value> {
+    let check_lease = !matches!(state.enrollment_checked(), Ok(None));
+    let uploading = state.hub_cuts.uploading.lock().unwrap();
+    let row = source_row(
+        store
+            .release_hub_source(id, check_lease, *uploading == Some(id))
+            .map_err(door_store)?,
+    )?;
+    state.hub_cuts.delete_wake.notify_one();
+    state.hub_cuts.handoff_wake.notify_one();
+    let outcome = if row.state == CutState::Published {
+        "published"
+    } else {
+        "aborted"
+    };
+    Ok(json!({"outcome":outcome,"reservationDropped":true}))
+}
+
 pub(crate) fn source_status(store: &EngramStore, id: [u8; 16]) -> DoorResult<Value> {
     let cut = store
         .hub_source_cut(id)
         .map_err(door_store)?
-        .ok_or_else(step_unavailable)?;
+        .ok_or_else(|| json!({"error":"not_found"}))?;
     let handoff = handoff(&cut);
     if cut.release_outcome.is_some() {
         return Ok(json!({"state":"released","handoff":handoff}));
@@ -119,7 +213,7 @@ pub(crate) fn sealed_source(store: &EngramStore, id: [u8; 16]) -> DoorResult<Hub
     let cut = store
         .hub_source_cut(id)
         .map_err(door_store)?
-        .ok_or_else(step_unavailable)?;
+        .ok_or_else(|| json!({"error":"not_found"}))?;
     if cut.row.state != CutState::Published
         || cut.row.abort_requested
         || cut.release_outcome.is_some()
@@ -329,7 +423,9 @@ async fn upload(
             sum.saturating_add(estimate(item.plain_length))
         });
     let hub = access.objects().await?;
+    gate(store.hub_source_upload_pending(id)?)?;
     let info = hub.stream_info().await?;
+    gate(store.hub_source_upload_pending(id)?)?;
     if info.max_bytes > 0 && info.bytes_used.saturating_add(estimate) > info.max_bytes as u64 {
         return Err(UploadStop::Failed("cut_store_full"));
     }
@@ -378,19 +474,29 @@ async fn delete_objects(store: &EngramStore, access: &impl HubAccess) -> Result<
         return Ok(());
     }
     let hub = access.objects().await?;
+    let confirmed = |result| match result {
+        Ok(()) | Err(HubError::NotFound) => Ok(()),
+        Err(error) => Err(error),
+    };
+    let mut failure = None;
     for delete in deletes {
         let token = ChunkToken::parse(&delete.chunk_token)?;
-        match hub.delete(&delete.name, &token).await {
-            Ok(()) | Err(HubError::NotFound) => {}
-            Err(error) => return Err(error.into()),
-        }
-        // A token can have chunks even if its metadata never landed.
-        match hub.purge_chunks(&token).await {
-            Ok(()) | Err(HubError::NotFound) => store.complete_hub_outstanding_delete(&delete)?,
-            Err(error) => return Err(error.into()),
+        let object = confirmed(hub.delete(&delete.name, &token).await);
+        // Metadata can be missing even when the recorded token has chunks.
+        let chunks = confirmed(hub.purge_chunks(&token).await);
+        let meta = if delete.complete {
+            Ok(())
+        } else {
+            confirmed(hub.purge_meta(&delete.name).await)
+        };
+        match object.and(chunks).and(meta) {
+            Ok(()) => store.complete_hub_outstanding_delete(&delete)?,
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
         }
     }
-    Ok(())
+    failure.map_or(Ok(()), |error| Err(error.into()))
 }
 
 #[derive(Default)]
@@ -398,72 +504,106 @@ struct Driver {
     // If local storage refused a failure transaction, retry only that
     // transaction. Reusing the object names would race with delayed deletes.
     failures: BTreeMap<[u8; 16], &'static str>,
-    reported_parked: BTreeSet<[u8; 16]>,
+    stopped: BTreeSet<[u8; 16]>,
 }
 
 impl Driver {
-    async fn dispatch(
-        store: &EngramStore,
-        access: &impl HubAccess,
-        source: &HubSourceCut,
-    ) -> UploadResult<()> {
-        if source
-            .handoff
-            .values()
-            .any(|status| !matches!(status.as_str(), "released" | "taken_over" | "expiring"))
-        {
-            return Err(UploadStop::Failed(STEP_UNAVAILABLE));
-        }
-        if source.row.state == CutState::Pending && !source.row.abort_requested {
-            upload(store, access, source).await?;
-        }
-        Ok(())
-    }
-
+    #[cfg(test)]
     async fn tick(&mut self, store: &EngramStore, access: &impl HubAccess) -> UploadResult<()> {
         if let Err(error) = delete_objects(store, access).await {
             eprintln!("hub cut deletes deferred: {error:?}");
         }
+        self.uploads(store, access, &Runtime::default()).await
+    }
+
+    async fn uploads(
+        &mut self,
+        store: &EngramStore,
+        access: &impl HubAccess,
+        runtime: &Runtime,
+    ) -> UploadResult<()> {
+        for id in &self.stopped {
+            store.unhold_hub_source_deletes(*id)?;
+        }
+        self.stopped.clear();
+        for (id, code) in &self.failures {
+            store.fail_hub_source_upload(*id, code)?;
+            runtime.delete_wake.notify_one();
+        }
+        self.failures.clear();
         for source in store.hub_source_cuts()? {
             let id = source.row.cut_id;
-            let result = match self.failures.get(&id) {
-                Some(&code) => Err(UploadStop::Failed(code)),
-                None => Self::dispatch(store, access, &source).await,
-            };
-            match result {
-                Err(UploadStop::Failed(STEP_UNAVAILABLE)) => {
-                    if self.reported_parked.insert(id) {
-                        eprintln!("hub cut {}: {STEP_UNAVAILABLE}", crate::hex16(&id));
-                    }
+            if source.row.state != CutState::Pending || source.row.abort_requested {
+                continue;
+            }
+            {
+                let mut live = runtime.uploading.lock().unwrap();
+                if !store.hub_source_upload_pending(id)? {
+                    continue;
                 }
-                Err(UploadStop::Failed(code)) => {
-                    self.failures.insert(id, code);
-                    store.fail_hub_source_upload(id, code)?;
-                    self.failures.remove(&id);
-                }
-                Ok(()) | Err(UploadStop::Closed) => {}
+                *live = Some(id);
+            }
+            let result = upload(store, access, &source).await;
+            {
+                let mut live = runtime.uploading.lock().unwrap();
+                *live = None;
+                self.stopped.insert(id);
+                store.unhold_hub_source_deletes(id)?;
+                self.stopped.remove(&id);
+                runtime.delete_wake.notify_one();
+            }
+            if let Err(UploadStop::Failed(code)) = result {
+                self.failures.insert(id, code);
+                store.fail_hub_source_upload(id, code)?;
+                self.failures.remove(&id);
+                runtime.delete_wake.notify_one();
             }
         }
         Ok(())
     }
 }
 
-pub(crate) async fn run(state: Arc<EngramState>) {
-    let Some(store) = &state.store else {
-        return;
-    };
+async fn run_uploads(state: &EngramState, store: &EngramStore) {
     let mut driver = Driver::default();
     loop {
         let access = LiveHub {
-            state: &state,
+            state,
             consumer: OnceCell::new(),
             objects: OnceCell::new(),
         };
-        if let Err(error) = driver.tick(store, &access).await {
+        if let Err(error) = driver.uploads(store, &access, &state.hub_cuts).await {
             eprintln!("hub cut driver: {error:?}");
         }
-        state.refresh_hub_cut_delete_count();
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn run_deletes(state: &EngramState, store: &EngramStore) {
+    loop {
+        state.refresh_hub_cut_delete_count();
+        let access = LiveHub {
+            state,
+            consumer: OnceCell::new(),
+            objects: OnceCell::new(),
+        };
+        if let Err(error) = delete_objects(store, &access).await {
+            eprintln!("hub cut deletes deferred: {error:?}");
+        }
+        state.refresh_hub_cut_delete_count();
+        tokio::select! {
+            () = state.hub_cuts.delete_wake.notified() => {},
+            () = tokio::time::sleep(Duration::from_secs(1)) => {},
+        }
+    }
+}
+
+pub(crate) async fn run(state: Arc<EngramState>) {
+    if let Some(store) = &state.store {
+        tokio::join!(
+            run_uploads(&state, store),
+            run_deletes(&state, store),
+            handoff::run(Arc::clone(&state))
+        );
     }
 }
 

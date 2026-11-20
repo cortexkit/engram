@@ -4,6 +4,8 @@
 //! the local WAL usable when cloud bookkeeping is cleared, and keep hub moves
 //! independent of that cloud lifecycle.
 
+use std::collections::BTreeSet;
+
 use super::*;
 
 pub(crate) const MIGRATION_61: &str = r#"
@@ -324,7 +326,15 @@ pub(crate) fn preserve_local_session_state(conn: &rusqlite::Connection) -> rusql
          SELECT session_ref,stream FROM session_stream_floors WHERE floor>0",
         [],
     )?;
-    record_dropped_lease_authority(conn)
+    record_dropped_lease_authority(conn)?;
+    // Remember the loss even if a later enrollment installs a lease row before
+    // the handoff job resumes. The old cloud binding can only expire now.
+    conn.execute(
+        "UPDATE session_hub_handoff_progress SET state='expiring',failure_code=NULL
+         WHERE state IN ('in_progress','failed') AND lease_term IS NOT NULL",
+        [],
+    )?;
+    Ok(())
 }
 
 /// Clear only cloud-route cuts. Hub rows and their child state remain usable
@@ -543,6 +553,34 @@ pub struct HubOutstandingDelete {
     pub cut_id: [u8; 16],
     pub name: String,
     pub chunk_token: String,
+    pub complete: bool,
+}
+
+pub struct HubHandoffStep {
+    pub cut_id: [u8; 16],
+    pub session_ref: [u8; 16],
+    pub lease_term: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubHandoffResult {
+    Released,
+    TakenOver,
+    Expiring,
+    Unavailable,
+    Pending,
+}
+
+impl HubHandoffResult {
+    fn state(self) -> &'static str {
+        match self {
+            Self::Released => "released",
+            Self::TakenOver => "taken_over",
+            Self::Expiring => "expiring",
+            Self::Unavailable => "failed",
+            Self::Pending => "in_progress",
+        }
+    }
 }
 
 fn cut_receiver(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result<Option<[u8; 16]>> {
@@ -965,16 +1003,101 @@ fn pending_source(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result
         .filter(|row| row.local && row.state == CutState::Pending && !row.abort_requested))
 }
 
+fn queue_source_deletes(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+    held: bool,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO session_hub_outstanding_deletes(cut_id,name,chunk_token,complete,held)
+         SELECT cut_id,name,chunk_token,complete,?2 FROM session_hub_object_tokens WHERE cut_id=?1
+         ON CONFLICT(cut_id,name,chunk_token) DO NOTHING",
+        params![id, held],
+    )?;
+    Ok(())
+}
+
+fn drop_source_reservation(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM session_cut_containers WHERE cut_id=?1",
+        params![id],
+    )?;
+    Ok(())
+}
+
+fn abort_source(conn: &rusqlite::Connection, row: &mut CutRow, held: bool) -> rusqlite::Result<()> {
+    if row.abort_requested {
+        return Ok(());
+    }
+    // An upload failure is useful to the mover even after cleanup is requested.
+    if row.state != CutState::Failed {
+        row.state = CutState::Aborted;
+    }
+    row.abort_requested = true;
+    row.fenced = false;
+    cut_save(conn, row)?;
+    drop_source_reservation(conn, row.cut_id)?;
+    // Failure cleanup may already have deleted these tokens. Do not enqueue
+    // them again or disturb any outstanding rows from that attempt.
+    if row.state != CutState::Failed {
+        queue_source_deletes(conn, row.cut_id, held)?;
+    }
+    Ok(())
+}
+
+fn latch_source(
+    conn: &rusqlite::Connection,
+    row: &mut CutRow,
+    check_lease: bool,
+) -> rusqlite::Result<()> {
+    if row.handoff_started {
+        return Ok(());
+    }
+    for session in cut_items(row)?
+        .into_iter()
+        .map(|item| item.session_ref)
+        .collect::<BTreeSet<_>>()
+    {
+        conn.execute(
+            "INSERT INTO session_handed_off(session_ref,cut_id) VALUES(?1,?2)
+             ON CONFLICT(session_ref) DO UPDATE SET cut_id=excluded.cut_id",
+            params![session, row.cut_id],
+        )?;
+        conn.execute(
+            "INSERT INTO session_hub_latches(session_ref,cut_id) VALUES(?1,?2)
+             ON CONFLICT(session_ref) DO UPDATE SET cut_id=excluded.cut_id",
+            params![session, row.cut_id],
+        )?;
+        conn.execute(
+            "DELETE FROM session_accepted_hub_imports WHERE session_ref=?1",
+            params![session],
+        )?;
+        conn.execute(
+            "INSERT INTO session_hub_handoff_progress(cut_id,session_ref,state,lease_term)
+             VALUES(?1,?2,?3,CASE WHEN ?4 THEN
+                (SELECT classification_term FROM lease_state WHERE session_ref=?2) END)",
+            params![
+                row.cut_id,
+                session,
+                if check_lease {
+                    "in_progress"
+                } else {
+                    "released"
+                },
+                check_lease
+            ],
+        )?;
+    }
+    row.handoff_started = true;
+    row.fenced = false;
+    cut_save(conn, row)
+}
+
 fn fail_source(conn: &rusqlite::Connection, id: [u8; 16], code: &str) -> rusqlite::Result<()> {
     let Some(mut row) = pending_source(conn, id)? else {
         return Ok(());
     };
-    conn.execute(
-        "INSERT INTO session_hub_outstanding_deletes(cut_id,name,chunk_token,complete,held)
-        SELECT cut_id,name,chunk_token,complete,0 FROM session_hub_object_tokens WHERE cut_id=?1
-        ON CONFLICT(cut_id,name,chunk_token) DO NOTHING",
-        params![id],
-    )?;
+    queue_source_deletes(conn, id, false)?;
     conn.execute(
         "UPDATE session_hub_upload_jobs SET state='failed',failure_code=?2 WHERE cut_id=?1",
         params![id, code],
@@ -982,11 +1105,7 @@ fn fail_source(conn: &rusqlite::Connection, id: [u8; 16], code: &str) -> rusqlit
     row.state = CutState::Failed;
     row.fenced = false;
     cut_save(conn, &row)?;
-    conn.execute(
-        "DELETE FROM session_cut_containers WHERE cut_id=?1",
-        params![id],
-    )?;
-    Ok(())
+    drop_source_reservation(conn, id)
 }
 
 impl EngramStore {
@@ -1045,6 +1164,138 @@ impl EngramStore {
 
     pub fn fail_hub_source_upload(&self, id: [u8; 16], code: &str) -> Result<(), EngramStoreError> {
         self.with_session_change(None, |conn| fail_source(conn, id, code))
+    }
+
+    pub fn abort_hub_source(
+        &self,
+        id: [u8; 16],
+        upload_live: bool,
+    ) -> Result<CutOutcome, EngramStoreError> {
+        self.with_session_change(None, |conn| {
+            let Some(mut row) = cut_load(conn, id)?.filter(|row| row.local) else {
+                return Ok(CutOutcome::refused("not_found"));
+            };
+            if !is_hub_cut(conn, id)? {
+                return Ok(CutOutcome::refused("not_found"));
+            }
+            if row.handoff_started {
+                return Ok(CutOutcome::refused("cut_handoff_started"));
+            }
+            let held = upload_live && row.state == CutState::Pending;
+            abort_source(conn, &mut row, held)?;
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    pub fn unhold_hub_source_deletes(&self, id: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE session_hub_outstanding_deletes SET held=0 WHERE cut_id=?1 AND held=1",
+                params![id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn start_hub_source_handoff(
+        &self,
+        id: [u8; 16],
+        check_lease: bool,
+    ) -> Result<CutOutcome, EngramStoreError> {
+        self.with_session_change(None, |conn| {
+            let Some(mut row) = cut_load(conn, id)?.filter(|row| row.local) else {
+                return Ok(CutOutcome::refused("not_found"));
+            };
+            if !is_hub_cut(conn, id)? {
+                return Ok(CutOutcome::refused("not_found"));
+            }
+            if row.state != CutState::Published {
+                return Ok(CutOutcome::refused("cut_not_published"));
+            }
+            latch_source(conn, &mut row, check_lease)?;
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    pub fn release_hub_source(
+        &self,
+        id: [u8; 16],
+        check_lease: bool,
+        upload_live: bool,
+    ) -> Result<CutOutcome, EngramStoreError> {
+        self.with_session_change(None, |conn| {
+            let Some(mut row) = cut_load(conn, id)?.filter(|row| row.local) else {
+                return Ok(CutOutcome::refused("not_found"));
+            };
+            if !is_hub_cut(conn, id)? {
+                return Ok(CutOutcome::refused("not_found"));
+            }
+            if row.state != CutState::Published {
+                let held = upload_live && row.state == CutState::Pending;
+                abort_source(conn, &mut row, held)?;
+            } else {
+                latch_source(conn, &mut row, check_lease)?;
+                if conn.execute(
+                    "UPDATE session_hub_upload_jobs SET release_outcome='published' WHERE cut_id=?1 AND release_outcome IS NULL",
+                    params![id],
+                )? == 1 {
+                    drop_source_reservation(conn, id)?;
+                    queue_source_deletes(conn, id, false)?;
+                }
+            }
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    pub fn pending_hub_handoffs(&self) -> Result<Vec<HubHandoffStep>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let mut q = conn.prepare("SELECT cut_id,session_ref,lease_term FROM session_hub_handoff_progress WHERE state IN ('in_progress','failed') ORDER BY cut_id,session_ref")?;
+            let steps = q.query_map([], |r| Ok(HubHandoffStep {
+                cut_id: fixed_bytes(r.get(0)?, "bad hub handoff cut id")?,
+                session_ref: fixed_bytes(r.get(1)?, "bad hub handoff session ref")?,
+                lease_term: r.get(2)?,
+            }))?.collect();
+            steps
+        }).map_err(Into::into)
+    }
+
+    pub fn hub_handoff_pending(&self, step: &HubHandoffStep) -> Result<bool, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_hub_handoff_progress
+             WHERE cut_id=?1 AND session_ref=?2 AND state IN ('in_progress','failed'))",
+                    params![step.cut_id, step.session_ref],
+                    |r| r.get(0),
+                )
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn record_hub_handoff_result(
+        &self,
+        step: &HubHandoffStep,
+        result: HubHandoffResult,
+    ) -> Result<(), EngramStoreError> {
+        self.with_session_change(Some(step.session_ref), |conn| {
+            let updated = conn.execute(
+                "UPDATE session_hub_handoff_progress SET state=?3,failure_code=?4
+                 WHERE cut_id=?1 AND session_ref=?2 AND state IN ('in_progress','failed')",
+                params![step.cut_id, step.session_ref, result.state(), (result == HubHandoffResult::Unavailable).then_some("unavailable")],
+            )?;
+            if updated != 0 && matches!(result, HubHandoffResult::Released | HubHandoffResult::TakenOver) {
+                // Close the local authority only for the term this job recorded.
+                let closed = conn.execute(
+                    "UPDATE lease_state SET state='local_only',acquire_id=NULL,renewal_deadline_unix_ms=NULL,loss_cause=?3
+                     WHERE session_ref=?1 AND classification_term=?2",
+                    params![step.session_ref, step.lease_term, if result == HubHandoffResult::TakenOver { "foreign_holder" } else { "expired" }],
+                )?;
+                if closed != 0 {
+                    clear_session_authority_v3_rows(conn, Some(step.session_ref))?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn record_hub_source_token(
@@ -1117,9 +1368,9 @@ impl EngramStore {
 
     pub fn hub_outstanding_deletes(&self) -> Result<Vec<HubOutstandingDelete>, EngramStoreError> {
         self.inner.with_conn(|conn| {
-            let mut q = conn.prepare("SELECT cut_id,name,chunk_token FROM session_hub_outstanding_deletes WHERE held=0 ORDER BY cut_id,name,chunk_token")?;
+            let mut q = conn.prepare("SELECT cut_id,name,chunk_token,complete FROM session_hub_outstanding_deletes WHERE held=0 ORDER BY cut_id,name,chunk_token")?;
             let deletes = q.query_map([], |r| Ok(HubOutstandingDelete {
-                cut_id: fixed_bytes(r.get(0)?, "bad hub delete cut id")?, name: r.get(1)?, chunk_token: r.get(2)?,
+                cut_id: fixed_bytes(r.get(0)?, "bad hub delete cut id")?, name: r.get(1)?, chunk_token: r.get(2)?, complete: r.get(3)?,
             }))?.collect();
             deletes
         }).map_err(Into::into)

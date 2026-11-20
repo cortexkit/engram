@@ -59,7 +59,6 @@ pub(crate) struct HealthSnapshot {
     pub(crate) last_journal: Option<LastJournal>,
     pub(crate) session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
     pub(crate) session_backup_blocked: bool,
-    pub(crate) hub_cut_deletes_outstanding: u64,
     pub(crate) local_sessions_only: bool,
     pub(crate) enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
@@ -661,7 +660,6 @@ pub(crate) fn install_health_refresh(
         snapshot
             .session_history_errors
             .extend(guard.session_history_errors.clone());
-        snapshot.hub_cut_deletes_outstanding = guard.hub_cut_deletes_outstanding;
         *guard = snapshot;
     }
 }
@@ -673,9 +671,9 @@ impl EngramState {
             .as_ref()
             .and_then(|store| store.hub_outstanding_delete_count().ok())
         {
-            if let Ok(mut snap) = self.health_cache.write() {
-                snap.hub_cut_deletes_outstanding = count;
-            }
+            self.hub_cuts
+                .deletes_outstanding
+                .store(count, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -844,7 +842,6 @@ impl EngramState {
             "repoBackupSkips": snap.repo_limit_skips.iter().map(repo_budget::skip_json).collect::<Vec<_>>(),
             "sessionHistoryErrors": snap.session_history_errors.iter().map(|(session, message)| json!({"sessionRef":hex16(session),"code":session_writer_stop_code(message),"message":message})).collect::<Vec<_>>(),
             "sessionBackupBlocked": snap.session_backup_blocked,
-            "hubCutDeletesOutstanding": snap.hub_cut_deletes_outstanding,
             "capturesRunning": captures_running,
             "stagedUnpublished": snap.staged_unpublished,
             "captureHalted": capture_halted,
@@ -887,6 +884,17 @@ impl EngramState {
         if let Some((method, age_ms)) = oldest_op {
             metrics["oldestOpMethod"] = json!(method);
             metrics["oldestOpAgeMs"] = json!(age_ms);
+        }
+        let deletes = self
+            .hub_cuts
+            .deletes_outstanding
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if deletes != 0 {
+            metrics["hubCutDeletesOutstanding"] = json!(deletes);
+        }
+        let handoff_defects = self.hub_cuts.handoff_defects();
+        if !handoff_defects.is_empty() {
+            metrics["hubCutHandoffErrors"] = json!(handoff_defects);
         }
         metrics["readinessRefused"] = json!(readiness_refusal);
         metrics["restoreRecoveryFailures"] = self.restore_recovery_failures_json();
@@ -1349,7 +1357,6 @@ impl EngramState {
             last_journal,
             session_history_errors: self.session_history_errors(),
             session_backup_blocked: self.session_backup_blocked(),
-            hub_cut_deletes_outstanding: 0,
             local_sessions_only,
             enrolled: enrollment.is_some(),
             keystore_error,

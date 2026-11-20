@@ -216,6 +216,7 @@ pub(crate) struct EngramState {
     pub(crate) session_handoff_fence:
         std::sync::Mutex<std::collections::HashMap<[u8; 16], Arc<std::sync::Mutex<()>>>>,
     pub(crate) session_progress_health: std::sync::Mutex<SessionProgressHealth>,
+    pub(crate) hub_cuts: hub_cut_jobs::Runtime,
     pub(crate) agent_sync_chain: agent_sync::ChainCache,
     pub(crate) agent_records: agent_sync::LocalRecords,
     pub(crate) agent_routes: std::sync::Mutex<std::collections::HashMap<u16, agent_sync::Binding>>,
@@ -269,6 +270,7 @@ impl Default for EngramState {
             session_lane: Default::default(),
             session_handoff_fence: Default::default(),
             session_progress_health: Default::default(),
+            hub_cuts: Default::default(),
             agent_sync_chain: Default::default(),
             agent_records: Default::default(),
             agent_routes: Default::default(),

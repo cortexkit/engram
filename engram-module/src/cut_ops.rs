@@ -200,6 +200,9 @@ fn read(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
             items: items(&source.row)?,
         });
     }
+    if store.session_cut(id).map_err(storage)?.is_none() {
+        return agent_sync::cut_read_unknown(state, id);
+    }
     read_cloud(state, id)
 }
 fn incoming(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
@@ -255,13 +258,20 @@ pub(crate) fn execute_with_identity(
     }
     let id = id(params)?;
     let store = store(state)?;
+    if method == "cut.takeover" && params.get("sealedKey").is_some() {
+        return Err(crate::hub_cut_jobs::step_unavailable());
+    }
     if matches!(
         method,
         "cut.release" | "cut.abort" | "cut.handoff" | "cut.takeover" | "cut.accept"
-    ) && (store.session_cut_is_hub(id).map_err(storage)?
-        || (method == "cut.takeover" && params.get("sealedKey").is_some()))
+    ) && store.session_cut_is_hub(id).map_err(storage)?
     {
-        return Err(crate::hub_cut_jobs::step_unavailable());
+        return match method {
+            "cut.abort" => crate::hub_cut_jobs::abort_source(state, store, id),
+            "cut.handoff" => crate::hub_cut_jobs::handoff_source(state, store, id),
+            "cut.release" => crate::hub_cut_jobs::release_source(state, store, id),
+            _ => Err(crate::hub_cut_jobs::step_unavailable()),
+        };
     }
     match method {
         "cut.seal" => {
@@ -354,7 +364,7 @@ pub(crate) fn execute_with_identity(
         "cut.status" => match store.session_cut(id).map_err(storage)? {
             Some(row) => Ok(status(&row)),
             None => {
-                agent_sync::cut_read(state, id)?;
+                agent_sync::cut_read_unknown(state, id)?;
                 Ok(json!({"state":"published"}))
             }
         },
@@ -2157,5 +2167,103 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(path);
+    }
+    #[test]
+    fn hub_and_cloud_cuts_agree_on_unsealed_handoff_and_abandonment_release() {
+        let (_dir, store, cloud) = fixture();
+        let state = EngramState {
+            store: Some(store),
+            ..Default::default()
+        };
+        let store = state.store.as_ref().unwrap();
+        let hub = [211; 16];
+        store
+            .seal_hub_session_cut(hub, &[], cloud.author, [212; 16])
+            .unwrap();
+        let call = |method, id: [u8; 16]| {
+            execute(
+                &state,
+                "reserved:entorhinal",
+                method,
+                &json!({"cutId":crate::hex16(&id)}),
+            )
+        };
+        assert_eq!(
+            call("cut.handoff", cloud.cut_id).unwrap_err()["error"],
+            "cut_not_published"
+        );
+        assert_eq!(
+            call("cut.handoff", hub).unwrap_err()["error"],
+            "cut_not_published"
+        );
+
+        for failed in [false, true] {
+            let cloud_id = [if failed { 213 } else { 214 }; 16];
+            let hub_id = [if failed { 215 } else { 216 }; 16];
+            store.seal_session_cut(cloud_id, &[], cloud.author).unwrap();
+            store
+                .seal_hub_session_cut(hub_id, &[], cloud.author, [212; 16])
+                .unwrap();
+            if failed {
+                store
+                    .resolve_session_cut(cloud_id, CutState::Failed, Some("unavailable".into()))
+                    .unwrap();
+                store
+                    .fail_hub_source_upload(hub_id, "hub_unavailable")
+                    .unwrap();
+            }
+            let legacy = release_with(
+                store,
+                cloud_id,
+                engram_core::session_plane::SESSION_RETENTION_PLANE_VERSION,
+                cloud.author,
+                || panic!("a held cloud cut should not need a read"),
+                |_| Ok(json!({})),
+                |_| panic!("no reservations to fold"),
+            )
+            .unwrap();
+            let expected = json!({"outcome":"aborted","reservationDropped":true});
+            assert_eq!(legacy, expected);
+            assert_eq!(call("cut.release", hub_id).unwrap(), legacy);
+            assert_eq!(call("cut.release", hub_id).unwrap(), legacy);
+        }
+    }
+
+    #[test]
+    fn unknown_cut_is_not_found_without_enrollment_but_vault_outages_retry() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (_, state) = crate::test_support::ceremony_test_state();
+        let call = |method| {
+            execute(
+                &state,
+                "reserved:entorhinal",
+                method,
+                &json!({"cutId":crate::hex16(&[42; 16])}),
+            )
+            .unwrap_err()
+        };
+        for method in ["cut.read", "cut.status", "cut.abort", "cut.handoff"] {
+            assert_eq!(call(method)["error"], "not_found", "{method}");
+        }
+        assert_eq!(call("cut.release")["error"], "unavailable");
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(
+            release_with(
+                store,
+                [42; 16],
+                engram_core::session_plane::SESSION_RETENTION_PLANE_VERSION,
+                [1; 16],
+                || Err(refusal("not_found")),
+                |_| panic!("a missing cut should not be written"),
+                |_| panic!("a missing cut is not folded")
+            )
+            .unwrap_err()["error"],
+            "cut_release_unknown"
+        );
+        state.keystore.as_ref().unwrap().enroll_for_test();
+        state.keystore.as_ref().unwrap().simulate_vault_outage();
+        for method in ["cut.read", "cut.status"] {
+            assert_eq!(call(method)["error"], "unavailable", "{method}");
+        }
     }
 }

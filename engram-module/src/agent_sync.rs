@@ -693,6 +693,24 @@ pub(crate) fn cut_read(state: &crate::EngramState, cut_id: [u8; 16]) -> Result<w
     })
 }
 
+pub(crate) fn cut_read_unknown(
+    state: &crate::EngramState,
+    cut_id: [u8; 16],
+) -> Result<wire::CutBody> {
+    // Only a definitely absent enrollment is a miss. A failure to load keys
+    // or to read an enrolled cloud remains a failure, not a missing cut.
+    let ks = checked_enrollment(state).map_err(|error| {
+        if error["error"] == "key_unavailable" {
+            refusal("not_found")
+        } else {
+            error
+        }
+    })?;
+    cut_cloud_enrolled(state, ks, |context, transport| {
+        context.read_cut(transport, cut_id)
+    })
+}
+
 pub(crate) fn cut_write(
     state: &crate::EngramState,
     cut_id: [u8; 16],
@@ -736,6 +754,14 @@ fn cut_cloud<T>(
     operation: impl Fn(&Context<'_>, &dyn Transport) -> Result<T>,
 ) -> Result<T> {
     let ks = checked_enrollment(state)?;
+    cut_cloud_enrolled(state, ks, operation)
+}
+
+fn cut_cloud_enrolled<T>(
+    state: &crate::EngramState,
+    ks: crate::keystore::Keystore,
+    operation: impl Fn(&Context<'_>, &dyn Transport) -> Result<T>,
+) -> Result<T> {
     let kf = state
         .keystore
         .as_ref()

@@ -8,12 +8,12 @@ use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 
 const AUTHOR: [u8; 16] = [1; 16];
 const RECEIVER: [u8; 16] = [2; 16];
-const SESSION: [u8; 16] = [3; 16];
-const ID: [u8; 16] = [4; 16];
-const A: &str = "reserved:a";
+pub(super) const SESSION: [u8; 16] = [3; 16];
+pub(super) const ID: [u8; 16] = [4; 16];
+pub(super) const A: &str = "reserved:a";
 
 #[derive(Default)]
-struct FixtureHub {
+pub(super) struct FixtureHub {
     objects: MemoryHubObjects,
     key_calls: std::sync::atomic::AtomicUsize,
 }
@@ -35,7 +35,7 @@ impl HubAccess for FixtureHub {
     }
 }
 
-fn setup() -> (
+pub(super) fn setup() -> (
     crate::session::TestDirectory,
     StorageDescriptor,
     EngramState,
@@ -61,9 +61,18 @@ fn setup() -> (
     (dir, descriptor, state)
 }
 
-fn append(store: &EngramStore, stream: &str, bytes: &[u8]) -> CutItem {
+pub(super) fn append(store: &EngramStore, stream: &str, bytes: &[u8]) -> CutItem {
+    append_to(store, SESSION, stream, bytes)
+}
+
+pub(super) fn append_to(
+    store: &EngramStore,
+    session: [u8; 16],
+    stream: &str,
+    bytes: &[u8],
+) -> CutItem {
     store
-        .append_session_record(SESSION, stream, Some(0), bytes.len() as u64, |offset| {
+        .append_session_record(session, stream, Some(0), bytes.len() as u64, |offset| {
             crate::session::records::encode(&crate::session::records::Record {
                 stream: stream.into(),
                 offset,
@@ -72,7 +81,7 @@ fn append(store: &EngramStore, stream: &str, bytes: &[u8]) -> CutItem {
         })
         .unwrap();
     CutItem {
-        session_ref: SESSION,
+        session_ref: session,
         stream: stream.into(),
         end_offset: bytes.len() as u64,
         digest: Sha256::digest(bytes).into(),
@@ -85,7 +94,7 @@ fn params(id: [u8; 16], items: &[CutItem]) -> Value {
     })).collect::<Vec<_>>()})
 }
 
-fn seal(state: &EngramState, id: [u8; 16], items: &[CutItem]) -> DoorResult<Value> {
+pub(super) fn seal(state: &EngramState, id: [u8; 16], items: &[CutItem]) -> DoorResult<Value> {
     cut_ops::execute_with_identity(
         state,
         "reserved:entorhinal",
@@ -283,6 +292,12 @@ async fn mid_upload_refusal_leaves_receipts_and_deletes_even_the_incomplete_obje
     state.refresh_hub_cut_delete_count();
     assert_eq!(state.health_report().2["hubCutDeletesOutstanding"], 2);
     driver.tick(store, &access).await.unwrap();
+    state.refresh_hub_cut_delete_count();
+    assert!(state
+        .health_report()
+        .2
+        .get("hubCutDeletesOutstanding")
+        .is_none());
     assert!(store.hub_outstanding_deletes().unwrap().is_empty());
     assert!(tokens.iter().all(|t| !access.objects.has_chunks(t)));
     assert!(matches!(
@@ -520,60 +535,4 @@ fn seal_checks_whole_containers_and_self_receiver_and_fences_unlisted_new_stream
     );
 }
 
-#[tokio::test]
-async fn deferred_handoff_keeps_parked_state_and_reports_persisted_terminal_shapes() {
-    let (_dir, descriptor, state) = setup();
-    let store = state.store.as_ref().unwrap();
-    let access = FixtureHub::default();
-    seal(&state, ID, &[append(store, A, b"a")]).unwrap();
-    Driver::default().tick(store, &access).await.unwrap();
-    let conn = db(&descriptor);
-    // Exercise status and driver routing with persisted lifecycle rows.
-    conn.execute(
-        "UPDATE session_hub_upload_jobs SET release_outcome='published' WHERE cut_id=?1",
-        [ID],
-    )
-    .unwrap();
-    conn.execute("INSERT INTO session_hub_handoff_progress(cut_id,session_ref,state,lease_term,failure_code) VALUES(?1,?2,'failed',17,'unavailable')", rusqlite::params![ID,SESSION]).unwrap();
-    let parked = store.hub_source_cut(ID).unwrap().unwrap();
-    assert_eq!(
-        source_status(store, ID).unwrap(),
-        json!({"state":"released","handoff":{"state":"failed","sessionRef":crate::hex16(&SESSION),"code":"unavailable"}})
-    );
-    let calls = access.objects.calls();
-    assert_eq!(
-        Driver::dispatch(store, &access, &parked).await,
-        Err(UploadStop::Failed(STEP_UNAVAILABLE))
-    );
-    Driver::default().tick(store, &access).await.unwrap();
-    assert_eq!(store.hub_source_cut(ID).unwrap().unwrap(), parked);
-    assert_eq!(
-        cut_ops::execute(
-            &state,
-            "reserved:entorhinal",
-            "cut.handoff",
-            &params(ID, &[])
-        )
-        .unwrap_err()["error"],
-        STEP_UNAVAILABLE
-    );
-    assert_eq!(
-        read(&state, ID, A, 1).unwrap_err()["error"],
-        "cut_not_published"
-    );
-    let aborted = [9; 16];
-    seal(&state, aborted, &[]).unwrap();
-    conn.execute("UPDATE session_cuts SET data=CAST(json_set(CAST(data AS TEXT),'$.state','aborted','$.abort_requested',json('true'),'$.fenced',json('false')) AS BLOB) WHERE cut_id=?1", [aborted]).unwrap();
-    drop(state);
-    let store = EngramStore::open(&descriptor).unwrap();
-    store.recover_hub_source_uploads().unwrap();
-    Driver::default().tick(&store, &access).await.unwrap();
-    assert_eq!(store.hub_source_cut(ID).unwrap().unwrap(), parked);
-    let lease_term: u64 = conn.query_row("SELECT lease_term FROM session_hub_handoff_progress WHERE cut_id=?1 AND session_ref=?2", rusqlite::params![ID, SESSION], |r| r.get(0)).unwrap();
-    assert_eq!(lease_term, 17);
-    assert_eq!(access.objects.calls(), calls);
-    assert_eq!(
-        source_status(&store, aborted).unwrap(),
-        json!({"state":"aborted","handoff":{"state":"not_started"}})
-    );
-}
+pub(super) mod lifecycle;

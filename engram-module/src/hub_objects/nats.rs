@@ -204,15 +204,26 @@ fn wire_meta(name: &str, token: &ChunkToken, meta: Option<&ObjectMeta>) -> Objec
     }
 }
 
-async fn purge(js: &jetstream::Context, token: &ChunkToken) -> Result<(), HubError> {
+async fn purge_subject(js: &jetstream::Context, subject: String) -> Result<(), HubError> {
     let result = js
         .get_stream_no_info(CUTS_STREAM)
         .await
         .map_err(|_| HubError::Unavailable)?
         .purge()
-        .filter(chunk_subject(token))
+        .filter(subject)
         .await
-        .map_err(|_| HubError::Unavailable)?;
+        .map_err(|error| {
+            match error
+                .source()
+                .and_then(|source| source.downcast_ref::<jetstream::Error>())
+                .map(jetstream::Error::error_code)
+            {
+                Some(ErrorCode::STREAM_NOT_FOUND | ErrorCode::NO_MESSAGE_FOUND) => {
+                    HubError::NotFound
+                }
+                _ => HubError::Unavailable,
+            }
+        })?;
     if result.success {
         Ok(())
     } else {
@@ -297,7 +308,7 @@ impl HubObjects for NatsHubObjects {
         match raw_info(&js, name).await {
             Ok(info) if info.deleted => {
                 // The previous attempt may have stopped after writing the tombstone.
-                purge(&js, token).await?;
+                purge_subject(&js, chunk_subject(token)).await?;
                 return Err(HubError::NotFound);
             }
             Ok(_) | Err(HubError::VerifyFailed) => {}
@@ -310,12 +321,17 @@ impl HubObjects for NatsHubObjects {
         if self.fail_after_tombstone.swap(false, Ordering::Relaxed) {
             return Err(HubError::Unavailable);
         }
-        purge(&js, token).await
+        purge_subject(&js, chunk_subject(token)).await
     }
 
     async fn purge_chunks(&self, token: &ChunkToken) -> Result<(), HubError> {
         let (_, js) = self.snapshot()?;
-        purge(&js, token).await
+        purge_subject(&js, chunk_subject(token)).await
+    }
+
+    async fn purge_meta(&self, name: &str) -> Result<(), HubError> {
+        let (_, js) = self.snapshot()?;
+        purge_subject(&js, meta_subject(name)).await
     }
 
     async fn stream_info(&self) -> Result<StreamInfo, HubError> {

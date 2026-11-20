@@ -19,6 +19,7 @@ pub(crate) enum Operation {
     Tombstone,
     DeletePurge,
     Purge,
+    PurgeMeta,
     StreamInfo,
 }
 
@@ -44,6 +45,7 @@ impl Gate {
 pub(crate) enum Fault {
     /// Dispatch waits here; dropping the pending operation prevents its effect.
     Block(Arc<Gate>),
+    BlockFail(Arc<Gate>, HubError),
     /// The caller sees a lost reply, but the dispatched effect can still land.
     DelayEffect(Arc<Gate>),
     Fail(HubError),
@@ -135,6 +137,12 @@ impl MemoryHubObjects {
                 let result = effect(&mut self.0.lock().unwrap());
                 gate.finished.notify_one();
                 result
+            }
+            Some(Fault::BlockFail(gate, error)) => {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+                gate.finished.notify_one();
+                Err(error)
             }
             Some(Fault::DelayEffect(gate)) => {
                 let state = self.0.clone();
@@ -242,6 +250,18 @@ impl HubObjects for MemoryHubObjects {
 
     async fn purge_chunks(&self, token: &ChunkToken) -> Result<(), HubError> {
         self.purge(Operation::Purge, token).await
+    }
+
+    async fn purge_meta(&self, name: &str) -> Result<(), HubError> {
+        let name = name.to_owned();
+        self.step(Operation::PurgeMeta, move |state| {
+            state
+                .objects
+                .remove(&name)
+                .map(|_| ())
+                .ok_or(HubError::NotFound)
+        })
+        .await
     }
 
     async fn stream_info(&self) -> Result<StreamInfo, HubError> {

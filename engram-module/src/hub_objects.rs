@@ -86,6 +86,7 @@ pub(crate) trait HubObjects: Send + Sync {
     /// on `NotFound`.
     async fn delete(&self, name: &str, token: &ChunkToken) -> Result<(), HubError>;
     async fn purge_chunks(&self, token: &ChunkToken) -> Result<(), HubError>;
+    async fn purge_meta(&self, name: &str) -> Result<(), HubError>;
     async fn stream_info(&self) -> Result<StreamInfo, HubError>;
 }
 

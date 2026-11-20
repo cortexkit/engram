@@ -37,7 +37,7 @@ use std::collections::BTreeMap;
 mod retention;
 pub use retention::*;
 mod enrollment;
-mod hub_cuts;
+pub mod hub_cuts;
 pub use hub_cuts::{HubOutstandingDelete, HubSourceCut, HubSourceRange};
 
 const NS: &str = "engram";
