@@ -13,7 +13,7 @@ repository.workspace = true
 # client-side machinery. "client" gates everything that compresses or
 # touches disk (zstd), "capture-db" additionally links bundled SQLite.
 default = ["client", "capture-db"]
-client = ["dep:zstd", "dep:rmp-serde", "dep:cortexkit-lease"]
+client = ["dep:zstd", "dep:rmp-serde", "dep:cortexkit-lease", "dep:hpke", "dep:base64"]
 capture-db = ["client", "dep:rusqlite"]
 # Test-only hooks other crates' tests need (for example, sealing page-db slabs
 # Raw to reproduce heads written before slabs were compressed). Enabled only
@@ -23,6 +23,8 @@ test-support = ["capture-db"]
 [dependencies]
 blake3 = { workspace = true }
 chacha20poly1305 = { workspace = true }
+hpke = { workspace = true, optional = true }
+base64 = { version = "0.22", optional = true }
 ed25519-dalek = { workspace = true }
 x25519-dalek = { workspace = true }
 hkdf = { workspace = true }

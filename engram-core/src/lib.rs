@@ -33,6 +33,8 @@ pub mod enrollment;
 pub mod envelope;
 #[cfg(feature = "client")]
 pub mod filetree_pack;
+#[cfg(feature = "client")]
+pub mod hub_cut;
 pub mod jwt;
 #[cfg(feature = "client")]
 pub mod native_paths;

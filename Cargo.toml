@@ -25,6 +25,7 @@ engram-core = { path = "engram-core", default-features = false }
 # Crypto — boring on purpose (design §4 E7): RustCrypto + BLAKE3 + dalek.
 blake3 = "1"
 chacha20poly1305 = "0.10"
+hpke = { version = "0.12", default-features = false, features = ["alloc", "x25519"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 hkdf = "0.12"
