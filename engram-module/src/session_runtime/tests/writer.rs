@@ -1,24 +1,27 @@
 use crate::test_support::*;
 use crate::*;
 
-/// A purge followed by unenroll and a fresh enrolment must not hand the new
-/// account anything from the old one: no handed-off latch or pending cut
-/// refusing admits, no persisted cut row for the background cut driver to
-/// resume, and no cached ciphertext on disk. The test holds
-/// `cut_ops::JOB_LANE`, the mutex the cut driver holds while it works
-/// through its jobs, for the whole unenroll. That simulates a job in
-/// progress and shows unenroll never waits for one.
+fn session_history_digest(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
+}
+
+/// Unenroll clears account-bound cloud coordination and cached ciphertext but
+/// leaves local participant records, offsets, indexes, and sequence history
+/// intact. The test holds `cut_ops::JOB_LANE`, the mutex the cut driver holds
+/// while it works through its jobs, for the whole unenroll. That simulates a job
+/// in progress and shows unenroll never waits for one.
 #[test]
-fn unenroll_clears_session_door_state_and_read_cache_before_re_enrolment() {
+fn unenroll_clears_cloud_state_and_read_cache_while_local_history_continues() {
     let _kdf_slot = crate::test_support::kdf();
     let (path, state) = ceremony_test_state();
     enroll_local_only(&state);
     let old_account = state.enrollment().unwrap().account_id;
     let cache_dir = build_session_door_state(&state);
     // Set only the keystore's cloud-purged flag, which is what unenroll
-    // requires, instead of running the purge path. The purge path clears
-    // door state of its own (tested separately), and running it here
-    // would hide whether unenroll clears anything itself.
+    // requires, instead of running the purge path. The purge path clears cloud
+    // coordination of its own (tested separately), and running it here would
+    // hide whether unenroll clears anything itself.
     state
         .keystore
         .as_ref()
@@ -57,21 +60,44 @@ fn unenroll_clears_session_door_state_and_read_cache_before_re_enrolment() {
     let store = state.store.as_ref().unwrap();
     assert!(
         store.session_cuts().unwrap().is_empty(),
-        "a persisted cut job would resume under the new enrolment"
+        "a persisted cloud cut job would resume under the new enrolment"
     );
     for session in [[1; 16], [2; 16]] {
         assert_eq!(store.session_cut_fence(session).unwrap(), None);
+        assert!(store.get_lease_state(session).unwrap().is_none());
+        assert_eq!(
+            store.session_stream_offsets(session).unwrap()["reserved:mc"],
+            3
+        );
+        assert_eq!(store.session_wal_watermark(session).unwrap(), 1);
+        assert_eq!(store.session_sequence_floor(session).unwrap(), 1);
+        assert!(store.read_held_session_wal(session, 1).unwrap().is_some());
+        assert_eq!(
+            store
+                .session_stream_digest(session, "reserved:mc", 3)
+                .unwrap()
+                .unwrap()
+                .digest,
+            session_history_digest(b"abc")
+        );
+
         activate_session_lease(&state, session);
         assert_eq!(
-            door_admit(&state, session, 0, b"fresh").unwrap()["durableOffset"],
-            5,
-            "the new enrolment's stream must start at offset 0"
+            door_admit(&state, session, 3, b"d").unwrap()["durableOffset"],
+            4,
+            "the retained stream must continue at its durable offset"
+        );
+        assert_eq!(store.session_wal_watermark(session).unwrap(), 2);
+        assert!(store.read_held_session_wal(session, 2).unwrap().is_some());
+        assert_eq!(
+            store.session_stream_offsets(session).unwrap()["reserved:mc"],
+            4
         );
     }
     assert_eq!(
-        door_seal(&state, [9; 16], [1; 16], b"fresh").unwrap()["state"],
+        door_seal(&state, [9; 16], [1; 16], b"abcd").unwrap()["state"],
         "pending",
-        "a reused cut id must seal anew, not answer with the old account's cut"
+        "a reused cloud cut id must seal anew, not answer with the old account's cut"
     );
     assert!(cache_files(&cache_dir).is_empty());
     drop(state);
@@ -79,10 +105,11 @@ fn unenroll_clears_session_door_state_and_read_cache_before_re_enrolment() {
 }
 
 /// The device stays enrolled in local-only mode after a purge, so the purge
-/// path drops only what pointed at the deleted cloud account: cut rows,
-/// latches, and the cached ciphertext. The session's own bytes stay.
+/// path removes cloud cut rows, leases, the markers that block writes after a
+/// cloud handoff, and cached ciphertext. Local history and its sequence stay
+/// intact.
 #[test]
-fn completed_purge_clears_cut_coordination_and_read_cache_but_keeps_session_bytes() {
+fn completed_purge_keeps_session_history_and_continues_sequence_after_cloud_clear() {
     let _kdf_slot = crate::test_support::kdf();
     let (path, state) = ceremony_test_state();
     enroll_local_only(&state);
@@ -110,10 +137,44 @@ fn completed_purge_clears_cut_coordination_and_read_cache_but_keeps_session_byte
     );
     assert!(store.session_cuts().unwrap().is_empty());
     for session in [[1; 16], [2; 16]] {
+        assert_eq!(store.session_cut_fence(session).unwrap(), None);
+        assert!(store.get_lease_state(session).unwrap().is_none());
+        assert_eq!(
+            store.session_stream_offsets(session).unwrap()["reserved:mc"],
+            3
+        );
+        assert_eq!(store.session_wal_watermark(session).unwrap(), 1);
+        assert_eq!(store.session_sequence_floor(session).unwrap(), 1);
+        assert!(store.read_held_session_wal(session, 1).unwrap().is_some());
+        assert_eq!(
+            store
+                .session_stream_digest(session, "reserved:mc", 3)
+                .unwrap()
+                .unwrap()
+                .digest,
+            session_history_digest(b"abc")
+        );
+
+        // Lease activation stands in for local authority (lease-free local writes); remove it when the door supports that directly.
+        activate_session_lease(&state, session);
         assert_eq!(
             door_admit(&state, session, 3, b"d").unwrap()["durableOffset"],
             4,
-            "a purged cut must not keep refusing local admits"
+            "a purged cloud cut must not block the retained local history"
+        );
+        assert_eq!(store.session_wal_watermark(session).unwrap(), 2);
+        assert!(store.read_held_session_wal(session, 2).unwrap().is_some());
+        assert_eq!(
+            store.session_stream_offsets(session).unwrap()["reserved:mc"],
+            4
+        );
+        assert_eq!(
+            store
+                .session_stream_digest(session, "reserved:mc", 4)
+                .unwrap()
+                .unwrap()
+                .digest,
+            session_history_digest(b"abcd")
         );
     }
     drop(state);

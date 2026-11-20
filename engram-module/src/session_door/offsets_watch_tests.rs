@@ -142,33 +142,90 @@ async fn offsets_watch_handoff_ends_with_the_documented_stop_code() {
 }
 
 #[tokio::test]
-async fn offsets_watch_handoff_then_clear_before_reread_reports_current_reset_pair() {
+async fn offsets_watch_handoff_then_clear_keeps_durable_offset_and_stays_open() {
     let (_dir, state) = fixture();
     let state = Arc::new(state);
-    let id = [88;16];
+    let id = [88; 16];
     active(&state, id);
     admit(&state, id, "reserved:mc", 0, b"abc");
+    crate::confirm_session_coverage(state.store.as_ref().unwrap(), id, 1).unwrap();
     let (tx, mut rx) = open(&state, id).await;
-    assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":0}));
+    assert_eq!(
+        pair(&mut rx).await,
+        json!({"durableOffset":3,"cloudOffset":3})
+    );
     let store = state.store.as_ref().unwrap();
-    store.seal_session_cut([9;16], &[engram_core::cut::CutItem {
-        session_ref:id, stream:"reserved:mc".into(), end_offset:3, digest:sha256(b"abc"),
-    }], [10;16]).unwrap();
-    store.resolve_session_cut([9;16], engram_store::CutState::Published, None).unwrap();
+    store
+        .seal_session_cut(
+            [9; 16],
+            &[engram_core::cut::CutItem {
+                session_ref: id,
+                stream: "reserved:mc".into(),
+                end_offset: 3,
+                digest: sha256(b"abc"),
+            }],
+            [10; 16],
+        )
+        .unwrap();
+    store
+        .resolve_session_cut([9; 16], engram_store::CutState::Published, None)
+        .unwrap();
     // This single-threaded runtime cannot poll the watch between the two
-    // synchronous commits, so the watch must observe the cleared pair next.
-    store.start_cut_handoff([9;16]).unwrap();
+    // synchronous commits, so the watch observes the cleared cloud pair next.
+    store.start_cut_handoff([9; 16]).unwrap();
     store.wipe_backup_plane().unwrap();
-    assert_eq!(pair(&mut rx).await, json!({"durableOffset":0,"cloudOffset":0}));
-    assert!(tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await.is_err());
-    let error = execute(&state, "reserved:mc", "session.admit", &params(id, 3, b"d")).unwrap_err();
-    assert_eq!(error["error"], "offset_mismatch");
-    assert_eq!(error["expectedOffset"], 0);
+    assert_eq!(
+        pair(&mut rx).await,
+        json!({"durableOffset":3,"cloudOffset":0})
+    );
+    assert!(store.session_cuts().unwrap().is_empty());
+    assert_eq!(store.session_cut_fence(id).unwrap(), None);
+    assert!(store.get_lease_state(id).unwrap().is_none());
+    assert_eq!(store.writer_fold_recovery_journal(id).unwrap(), None);
+    assert_eq!(store.session_stream_offsets(id).unwrap()["reserved:mc"], 3);
+    assert_eq!(store.session_wal_watermark(id).unwrap(), 1);
+    assert!(store.read_held_session_wal(id, 1).unwrap().is_some());
+    assert_eq!(
+        store
+            .session_stream_digest(id, "reserved:mc", 3)
+            .unwrap()
+            .unwrap()
+            .digest,
+        sha256(b"abc")
+    );
+
+    // A repeated clear leaves the pair unchanged, so the open watch suppresses
+    // a duplicate frame.
+    store.wipe_backup_plane().unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv())
+            .await
+            .is_err()
+    );
+
+    active(&state, id);
+    admit(&state, id, "reserved:mc", 3, b"d");
+    assert_eq!(store.session_wal_watermark(id).unwrap(), 2);
+    assert!(store.read_held_session_wal(id, 2).unwrap().is_some());
+    assert_eq!(store.session_stream_offsets(id).unwrap()["reserved:mc"], 4);
+    assert_eq!(
+        store
+            .session_stream_digest(id, "reserved:mc", 4)
+            .unwrap()
+            .unwrap()
+            .digest,
+        sha256(b"abcd")
+    );
+    assert_eq!(
+        pair(&mut rx).await,
+        json!({"durableOffset":4,"cloudOffset":0})
+    );
     cancel(&state, &tx, &mut rx).await;
 }
 
+
 #[tokio::test]
-async fn offsets_watch_clears_push_zero_and_stay_open() {
+async fn offsets_watch_clears_keep_durable_offset_reset_cloud_and_stay_open() {
     for cleanup in ["wipe", "unenroll", "journaled_wipe", "adopted_wipe"] {
         let (_dir, state) = fixture();
         let state = Arc::new(state);
@@ -177,29 +234,61 @@ async fn offsets_watch_clears_push_zero_and_stay_open() {
         admit(&state, id, "reserved:mc", 0, b"abc");
         crate::confirm_session_coverage(state.store.as_ref().unwrap(), id, 1).unwrap();
         let (tx, mut rx) = open(&state, id).await;
-        assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":3}));
+        assert_eq!(
+            pair(&mut rx).await,
+            json!({"durableOffset":3,"cloudOffset":3})
+        );
         let store = state.store.as_ref().unwrap();
         match cleanup {
             "unenroll" => store.clear_for_unenroll().unwrap(),
             "wipe" => store.wipe_backup_plane().unwrap(),
             "journaled_wipe" => {
-                store.prepare_backup_wipe([1;16], b"local act", false).unwrap();
-                store.advance_backup_wipe(&store.backup_wipe_journal().unwrap().unwrap(), None).unwrap();
-                store.advance_backup_wipe(&store.backup_wipe_journal().unwrap().unwrap(), None).unwrap();
+                store
+                    .prepare_backup_wipe([1; 16], b"local act", false)
+                    .unwrap();
+                store
+                    .advance_backup_wipe(&store.backup_wipe_journal().unwrap().unwrap(), None)
+                    .unwrap();
+                store
+                    .advance_backup_wipe(&store.backup_wipe_journal().unwrap().unwrap(), None)
+                    .unwrap();
             }
-            "adopted_wipe" => { assert!(store.adopt_backup_wipe([1;16], b"foreign act", "{}").unwrap()); }
+            "adopted_wipe" => {
+                assert!(store.adopt_backup_wipe([1; 16], b"foreign act", "{}").unwrap());
+            }
             _ => unreachable!(),
         }
-        assert_eq!(pair(&mut rx).await, json!({"durableOffset":0,"cloudOffset":0}));
-        let error = execute(&state, "reserved:mc", "session.admit", &params(id, 3, b"d")).unwrap_err();
-        assert_eq!(error["error"], "offset_mismatch");
-        assert_eq!(error["expectedOffset"], 0);
+        assert_eq!(
+            pair(&mut rx).await,
+            json!({"durableOffset":3,"cloudOffset":0})
+        );
+        assert!(store.get_lease_state(id).unwrap().is_none());
+        assert_eq!(store.writer_fold_recovery_journal(id).unwrap(), None);
+        assert_eq!(store.session_stream_offsets(id).unwrap()["reserved:mc"], 3);
+        assert_eq!(store.session_wal_watermark(id).unwrap(), 1);
+        assert!(store.read_held_session_wal(id, 1).unwrap().is_some());
+        assert_eq!(
+            store
+                .session_stream_digest(id, "reserved:mc", 3)
+                .unwrap()
+                .unwrap()
+                .digest,
+            sha256(b"abc")
+        );
+
         active(&state, id);
-        admit(&state, id, "reserved:mc", 0, b"z");
-        assert_eq!(pair(&mut rx).await, json!({"durableOffset":1,"cloudOffset":0}));
+        admit(&state, id, "reserved:mc", 3, b"z");
+        assert_eq!(store.session_wal_watermark(id).unwrap(), 2);
+        assert!(store.read_held_session_wal(id, 2).unwrap().is_some());
+        assert_eq!(store.session_stream_offsets(id).unwrap()["reserved:mc"], 4);
+        assert_eq!(
+            pair(&mut rx).await,
+            json!({"durableOffset":4,"cloudOffset":0})
+        );
         cancel(&state, &tx, &mut rx).await;
     }
 }
+
 
 #[tokio::test]
 async fn offsets_watch_refuses_non_attested_scoped_and_stale_callers() {
