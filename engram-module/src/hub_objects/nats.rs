@@ -1,0 +1,355 @@
+use std::{error::Error as _, sync::Arc, time::Duration};
+
+use async_nats::{
+    header::{HeaderMap, NATS_ROLLUP},
+    jetstream::{
+        self,
+        consumer::push::{Ordered, OrderedConfig},
+        context::{PublishError, PublishErrorKind},
+        object_store::{InfoError, InfoErrorKind, ObjectInfo, ObjectOptions},
+        stream::LastRawMessageError,
+        ErrorCode,
+    },
+};
+use base64::{engine::general_purpose::URL_SAFE, Engine};
+use cortexkit_bus_client::{BusClientOptions, HubClient};
+use cortexkit_bus_naming::federation::{CUTS_BUCKET, CUTS_STREAM};
+use futures_util::{stream, StreamExt};
+use subc_client_rs::SubcConsumer;
+
+use super::*;
+
+const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+// Stock ObjectStore defaults to 128 KiB chunks; Engram writes 512 KiB frames.
+const MAX_CHUNKS: u64 = MAX_OBJECT_BYTES / (128 * 1024);
+const READ_DEADLINE: Duration = Duration::from_secs(10);
+
+pub(crate) struct NatsHubObjects {
+    connection: Connection,
+}
+
+enum Connection {
+    Hub(Box<HubClient>),
+    #[cfg(test)]
+    Direct(async_nats::Client),
+}
+
+impl NatsHubObjects {
+    pub(crate) async fn connect(consumer: Arc<SubcConsumer>) -> Result<Self, HubError> {
+        let options = BusClientOptions::new("engram").map_err(map_connection)?;
+        let hub = HubClient::connect(consumer, options)
+            .await
+            .map_err(map_connection)?;
+        Ok(Self {
+            connection: Connection::Hub(Box::new(hub)),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn direct(client: async_nats::Client) -> Self {
+        Self {
+            connection: Connection::Direct(client),
+        }
+    }
+
+    fn snapshot(&self) -> Result<(async_nats::Client, jetstream::Context), HubError> {
+        // Both the deliver inbox and JetStream context must use the same
+        // credential generation, even when the hub rotates credentials.
+        let js = match &self.connection {
+            Connection::Hub(hub) => hub.jetstream().map_err(map_connection)?,
+            #[cfg(test)]
+            Connection::Direct(client) => jetstream::with_domain(client.clone(), "hub"),
+        };
+        Ok((js.client(), js))
+    }
+}
+
+fn map_connection(error: cortexkit_bus_client::Error) -> HubError {
+    match error {
+        cortexkit_bus_client::Error::HubNotGranted => HubError::NotGranted,
+        _ => HubError::Unavailable,
+    }
+}
+
+fn map_publish(error: PublishError) -> HubError {
+    let code = error
+        .source()
+        .and_then(|source| source.downcast_ref::<jetstream::Error>())
+        .map(jetstream::Error::error_code);
+    match code {
+        Some(
+            ErrorCode::STREAM_STORE_FAILED
+            | ErrorCode::STORAGE_RESOURCES_EXCEEDED
+            | ErrorCode::MEMORY_RESOURCES_EXCEEDED
+            | ErrorCode::ACCOUNT_RESOURCES_EXCEEDED
+            | ErrorCode::INSUFFICIENT_RESOURCES
+            | ErrorCode::STREAM_SEALED
+            | ErrorCode::STREAM_MAX_STREAM_BYTES_EXCEEDED
+            | ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM,
+        ) => HubError::StorageRefused,
+        _ if error.kind() == PublishErrorKind::MaxPayloadExceeded => HubError::StorageRefused,
+        _ => HubError::Unavailable,
+    }
+}
+
+fn map_info(error: InfoError) -> HubError {
+    match error.kind() {
+        InfoErrorKind::NotFound => HubError::NotFound,
+        InfoErrorKind::InvalidName => HubError::VerifyFailed,
+        // ObjectStore::info wraps failed requests in LastRawMessageError,
+        // and only uses a plain error message for invalid JSON metadata.
+        InfoErrorKind::Other
+            if error
+                .source()
+                .is_some_and(|source| !source.is::<LastRawMessageError>()) =>
+        {
+            HubError::VerifyFailed
+        }
+        _ => HubError::Unavailable,
+    }
+}
+
+fn chunk_subject(token: &ChunkToken) -> String {
+    format!("$O.{CUTS_BUCKET}.C.{}", token.as_str())
+}
+
+fn meta_subject(name: &str) -> String {
+    format!("$O.{CUTS_BUCKET}.M.{}", URL_SAFE.encode(name))
+}
+
+fn check_meta(name: &str, info: ObjectInfo) -> Result<ObjectMeta, HubError> {
+    if info.name != name
+        || info.bucket != CUTS_BUCKET
+        || info.options.is_some_and(|options| options.link.is_some())
+    {
+        return Err(HubError::VerifyFailed);
+    }
+    if info.deleted {
+        return Err(HubError::NotFound);
+    }
+    let token = ChunkToken::parse(&info.nuid)?;
+    let (size, chunks) = (info.size as u64, info.chunks as u64);
+    if size > MAX_OBJECT_BYTES
+        || chunks > MAX_CHUNKS
+        || chunks > size
+        || size > chunks * FRAME_WIRE_LEN as u64
+    {
+        return Err(HubError::VerifyFailed);
+    }
+    let digest = info
+        .digest
+        .as_deref()
+        .and_then(|digest| digest.strip_prefix("SHA-256="))
+        .and_then(|encoded| URL_SAFE.decode(encoded).ok())
+        .and_then(|digest| <[u8; 32]>::try_from(digest).ok())
+        .ok_or(HubError::VerifyFailed)?;
+    Ok(ObjectMeta {
+        token,
+        size,
+        chunks,
+        sha256: digest,
+    })
+}
+
+async fn raw_info(js: &jetstream::Context, name: &str) -> Result<ObjectInfo, HubError> {
+    js.get_object_store(CUTS_BUCKET)
+        .await
+        .map_err(|_| HubError::Unavailable)?
+        .info(name)
+        .await
+        .map_err(map_info)
+}
+
+async fn publish_info(js: &jetstream::Context, info: ObjectInfo) -> Result<(), HubError> {
+    let payload = serde_json::to_vec(&info).map_err(|_| HubError::VerifyFailed)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(NATS_ROLLUP, "sub");
+    js.publish_with_headers(meta_subject(&info.name), headers, payload.into())
+        .await
+        .map_err(map_publish)?
+        .await
+        .map_err(map_publish)?;
+    Ok(())
+}
+
+fn wire_meta(name: &str, token: &ChunkToken, meta: Option<&ObjectMeta>) -> ObjectInfo {
+    ObjectInfo {
+        name: name.to_owned(),
+        description: None,
+        metadata: Default::default(),
+        headers: None,
+        options: Some(ObjectOptions {
+            link: None,
+            max_chunk_size: Some(FRAME_WIRE_LEN),
+        }),
+        bucket: CUTS_BUCKET.to_owned(),
+        nuid: token.as_str().to_owned(),
+        size: meta.map_or(0, |meta| meta.size as usize),
+        chunks: meta.map_or(0, |meta| meta.chunks as usize),
+        modified: None,
+        digest: meta.map(|meta| format!("SHA-256={}", URL_SAFE.encode(meta.sha256))),
+        deleted: meta.is_none(),
+    }
+}
+
+async fn purge(js: &jetstream::Context, token: &ChunkToken) -> Result<(), HubError> {
+    let result = js
+        .get_stream_no_info(CUTS_STREAM)
+        .await
+        .map_err(|_| HubError::Unavailable)?
+        .purge()
+        .filter(chunk_subject(token))
+        .await
+        .map_err(|_| HubError::Unavailable)?;
+    if result.success {
+        Ok(())
+    } else {
+        Err(HubError::Unavailable)
+    }
+}
+
+#[async_trait]
+impl HubObjects for NatsHubObjects {
+    async fn publish_chunk(&self, token: &RecordedToken, bytes: Vec<u8>) -> Result<(), HubError> {
+        let (_, js) = self.snapshot()?;
+        js.publish(chunk_subject(&token.0), bytes.into())
+            .await
+            .map_err(map_publish)?
+            .await
+            .map_err(map_publish)?;
+        Ok(())
+    }
+
+    async fn publish_meta(
+        &self,
+        name: &str,
+        token: &RecordedToken,
+        meta: &ObjectMeta,
+    ) -> Result<(), HubError> {
+        let (_, js) = self.snapshot()?;
+        publish_info(&js, wire_meta(name, &token.0, Some(meta))).await
+    }
+
+    async fn info(&self, name: &str) -> Result<ObjectMeta, HubError> {
+        let (_, js) = self.snapshot()?;
+        check_meta(name, raw_info(&js, name).await?)
+    }
+
+    async fn get(&self, name: &str) -> Result<HubObject, HubError> {
+        let (client, js) = self.snapshot()?;
+        let meta = check_meta(name, raw_info(&js, name).await?)?;
+        if meta.chunks == 0 {
+            if Sha256::digest([]).as_slice() != meta.sha256 {
+                return Err(HubError::VerifyFailed);
+            }
+            return Ok(HubObject {
+                meta,
+                chunks: Box::pin(stream::empty()),
+            });
+        }
+        let subject = chunk_subject(&meta.token);
+        let consumer = js
+            .get_stream_no_info(CUTS_STREAM)
+            .await
+            .map_err(|_| HubError::Unavailable)?
+            .create_consumer(OrderedConfig {
+                deliver_subject: client.new_inbox(),
+                filter_subject: subject.clone(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|_| HubError::Unavailable)?;
+        if consumer.cached_info().num_pending != meta.chunks {
+            return Err(HubError::VerifyFailed);
+        }
+        let messages = consumer
+            .messages()
+            .await
+            .map_err(|_| HubError::Unavailable)?;
+        let reader = ChunkReader {
+            subject,
+            remaining_chunks: meta.chunks,
+            remaining_size: meta.size,
+            expected_sha256: meta.sha256,
+            sha256: Sha256::new(),
+            messages,
+        };
+        Ok(HubObject {
+            meta,
+            chunks: Box::pin(stream::try_unfold(reader, ChunkReader::next)),
+        })
+    }
+
+    async fn delete(&self, name: &str, token: &ChunkToken) -> Result<(), HubError> {
+        let (_, js) = self.snapshot()?;
+        match raw_info(&js, name).await {
+            Ok(info) if info.deleted => return Err(HubError::NotFound),
+            Ok(_) | Err(HubError::VerifyFailed) => {}
+            Err(error) => return Err(error),
+        }
+        // The name and token come from the delete row, not hub metadata.
+        // A malformed token in the old metadata cannot widen the purge.
+        publish_info(&js, wire_meta(name, token, None)).await?;
+        purge(&js, token).await
+    }
+
+    async fn purge_chunks(&self, token: &ChunkToken) -> Result<(), HubError> {
+        let (_, js) = self.snapshot()?;
+        purge(&js, token).await
+    }
+
+    async fn stream_info(&self) -> Result<StreamInfo, HubError> {
+        let (_, js) = self.snapshot()?;
+        let stream = js
+            .get_stream(CUTS_STREAM)
+            .await
+            .map_err(|_| HubError::Unavailable)?;
+        let info = stream.cached_info();
+        Ok(StreamInfo {
+            bytes_used: info.state.bytes,
+            max_bytes: info.config.max_bytes,
+        })
+    }
+}
+
+struct ChunkReader {
+    messages: Ordered,
+    subject: String,
+    remaining_chunks: u64,
+    remaining_size: u64,
+    expected_sha256: [u8; 32],
+    sha256: Sha256,
+}
+
+impl ChunkReader {
+    async fn next(mut self) -> Result<Option<(Vec<u8>, Self)>, HubError> {
+        if self.remaining_chunks == 0 {
+            return Ok(None);
+        }
+        let message = tokio::time::timeout(READ_DEADLINE, self.messages.next())
+            .await
+            .map_err(|_| HubError::Unavailable)?
+            .ok_or(HubError::Unavailable)?
+            .map_err(|_| HubError::Unavailable)?;
+        let len = message.payload.len();
+        let pending = message.info().map_err(|_| HubError::VerifyFailed)?.pending;
+        if message.subject.as_str() != self.subject
+            || len == 0
+            || len > FRAME_WIRE_LEN
+            || len as u64 > self.remaining_size
+            || pending != self.remaining_chunks - 1
+        {
+            return Err(HubError::VerifyFailed);
+        }
+        self.remaining_size -= len as u64;
+        self.remaining_chunks -= 1;
+        self.sha256.update(&message.payload);
+        if self.remaining_chunks == 0
+            && (self.remaining_size != 0
+                || self.sha256.clone().finalize().as_slice() != self.expected_sha256)
+        {
+            return Err(HubError::VerifyFailed);
+        }
+        Ok(Some((message.payload.to_vec(), self)))
+    }
+}

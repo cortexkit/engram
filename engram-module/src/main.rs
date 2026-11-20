@@ -28,6 +28,13 @@ mod config;
 mod cut_ops;
 mod export;
 mod fleet;
+// The hub cut jobs will use these adapters when they are connected to cut management requests.
+#[allow(dead_code)]
+mod hub_keys;
+#[allow(dead_code)]
+mod hub_objects;
+#[cfg(test)]
+mod hub_test_vectors;
 mod keystore;
 mod operator_confirm;
 mod outgoing;
