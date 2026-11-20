@@ -43,6 +43,20 @@ impl TakeoverAccess for Hub {
     }
 }
 
+#[async_trait::async_trait]
+impl HubAccess for Hub {
+    async fn objects(&self) -> std::result::Result<&dyn HubObjects, HubError> {
+        Ok(&self.objects)
+    }
+
+    async fn receiver_key(&self, _: [u8; 16]) -> std::result::Result<[u8; 32], &'static str> {
+        Ok(x25519_dalek::x25519(
+            [8; 32],
+            x25519_dalek::X25519_BASEPOINT_BYTES,
+        ))
+    }
+}
+
 fn db(descriptor: &StorageDescriptor) -> rusqlite::Connection {
     let StorageBackend::Sqlite { path } = &descriptor.backend else {
         unreachable!()
@@ -58,6 +72,32 @@ fn command(state: &EngramState, method: &str, params: &Value) -> DoorResult<Valu
 
 fn cut_status(state: &EngramState, params: &Value) -> Value {
     command(state, "cut.status", params).unwrap()
+}
+
+fn read_session(state: &EngramState, id: [u8; 16], stream: &str, from: u64) -> DoorResult<Value> {
+    crate::session_door::execute(
+        state,
+        stream,
+        "session.read",
+        &json!({
+            "cutId":crate::hex16(&id), "sessionRef":crate::hex16(&SESSION),
+            "fromOffset":from,"limit":64,
+        }),
+    )
+}
+
+fn start_abort(state: &Arc<EngramState>, params: &Value) -> tokio::task::JoinHandle<Value> {
+    let state = Arc::clone(state);
+    let params = params.clone();
+    tokio::task::spawn_blocking(move || command(&state, "cut.abort", &params).unwrap())
+}
+
+fn aborted() -> Value {
+    json!({"outcome":"aborted","reservationDropped":true})
+}
+
+fn released() -> Value {
+    json!({"outcome":"published","reservationDropped":true})
 }
 
 fn request(id: [u8; 16], manifest_hash: [u8; 32]) -> Value {
@@ -414,9 +454,10 @@ async fn unlisted_stream_or_another_receivers_fence_installs_nothing() {
 #[tokio::test]
 async fn blocked_download_does_not_hold_the_store_and_aborted_job_commits_nothing() {
     let (dir, descriptor, state) = setup();
+    let state = Arc::new(state);
     let db = db(&descriptor);
     let hub = Hub::default();
-    let params = publish_manifest(&hub, ID, vec![item(0, A, b"", &[], 0)]).await;
+    let params = publish_manifest(&hub, ID, vec![]).await;
     command(&state, "cut.takeover", &params).unwrap();
     let gate = Arc::new(Gate::default());
     hub.objects
@@ -426,8 +467,27 @@ async fn blocked_download_does_not_hold_the_store_and_aborted_job_commits_nothin
         gate.entered().await;
         assert_eq!(cut_status(&state, &params), initial_status());
         assert_eq!(count(&db, "session_hub_receiver_fences"), 0);
-        db.execute("UPDATE session_hub_takeover_jobs SET phase='aborted'", [])
-            .unwrap();
+        assert_eq!(
+            command(&state, "cut.read", &params).unwrap_err(),
+            json!({"error":"cut_not_published"})
+        );
+        assert_eq!(
+            read_session(&state, ID, A, 0).unwrap_err()["error"],
+            "cut_import_pending"
+        );
+        assert_eq!(
+            command(&state, "cut.accept", &params).unwrap_err()["error"],
+            "cut_takeover_incomplete"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), start_abort(&state, &params))
+                .await
+                .unwrap()
+                .unwrap(),
+            aborted()
+        );
+        // Aborting does not need the hub to answer. Releasing the gate late
+        // cannot verify the manifest or take the cut.
         gate.release();
     };
     tokio::join!(run, abort);
@@ -440,8 +500,60 @@ async fn blocked_download_does_not_hold_the_store_and_aborted_job_commits_nothin
         json!({"takeover":"aborted","index":null,"code":null,"detail":null})
     );
     assert_eq!(count(&db, "session_hub_object_receipts"), 0);
+    assert_eq!(count(&db, "session_hub_latches"), 0);
+    assert_eq!(
+        command(&state, "cut.read", &params).unwrap_err(),
+        json!({"error":"cut_not_published"})
+    );
+    assert_eq!(command(&state, "cut.release", &params).unwrap(), aborted());
+    assert_eq!(command(&state, "cut.abort", &params).unwrap(), aborted());
     drive(&state, &hub, &dir.0).await;
     assert_eq!(hub.opens.load(Ordering::Relaxed), 1);
+    drop(state);
+    let restarted = EngramState {
+        store: Some(EngramStore::open(&descriptor).unwrap()),
+        ..Default::default()
+    };
+    assert_eq!(
+        command(&restarted, "cut.accept", &params).unwrap_err()["error"],
+        "cut_takeover_closed"
+    );
+    assert_eq!(
+        read_session(&restarted, ID, A, 0).unwrap_err()["error"],
+        "cut_not_published"
+    );
+}
+
+#[tokio::test]
+async fn manifest_fetch_finishing_after_abort_transaction_cannot_install_protections() {
+    let (dir, descriptor, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    let hub = Hub::default();
+    let params = publish_manifest(&hub, ID, vec![item(0, A, b"", &[], 0)]).await;
+    command(&state, "cut.takeover", &params).unwrap();
+    let gate = Arc::new(Gate::default());
+    hub.objects
+        .inject(Operation::Get, Fault::Block(Arc::clone(&gate)));
+    tokio::join!(drive(&state, &hub, &dir.0), async {
+        gate.entered().await;
+        // Let the network reply win the race with the cancellation signal.
+        // The committed abort still has to fence off the manifest transaction.
+        store.abort_hub_takeover(ID).unwrap();
+        gate.release();
+    });
+    let db = db(&descriptor);
+    assert_eq!(
+        cut_status(&state, &params),
+        json!({"state":"pending","takeover":{"state":"aborted","manifestVerified":false}})
+    );
+    for table in [
+        "session_hub_receiver_fences",
+        "session_hub_receiver_reservations",
+        "session_hub_payload_pins",
+        "session_hub_object_receipts",
+    ] {
+        assert_eq!(count(&db, table), 0, "{table}");
+    }
 }
 
 #[tokio::test]
@@ -713,18 +825,59 @@ async fn an_empty_cut_is_taken_as_soon_as_the_manifest_verifies() {
     let (dir, descriptor, state) = setup();
     let hub = Hub::default();
     let params = publish_manifest(&hub, ID, vec![]).await;
-    command(&state, "cut.takeover", &params).unwrap();
+    assert_eq!(command(&state, "cut.takeover", &params).unwrap(), started());
     drive(&state, &hub, &dir.0).await;
     assert_eq!(
         cut_status(&state, &params),
         json!({"state":"sealed","takeover":{"state":"taken","manifestVerified":true,"streams":[]}})
     );
     assert_eq!(count(&db(&descriptor), "session_hub_object_receipts"), 1);
+    assert_eq!(
+        command(&state, "cut.takeover", &params).unwrap(),
+        json!({"takeover":"taken","index":null,"code":null,"detail":null})
+    );
+    assert_eq!(
+        command(&state, "cut.read", &params).unwrap(),
+        json!({"author":crate::hex16(&AUTHOR),"items":[]})
+    );
+    assert_eq!(
+        read_session(&state, ID, A, 0).unwrap_err(),
+        json!({"error":"cut_item_missing"})
+    );
+    assert_eq!(
+        command(&state, "cut.release", &params).unwrap_err(),
+        json!({"error":"cut_takeover_incomplete"})
+    );
+    assert_eq!(
+        command(&state, "cut.accept", &params).unwrap(),
+        json!({"lifted":[]})
+    );
+    assert_eq!(command(&state, "cut.release", &params).unwrap(), released());
+    assert_eq!(
+        command(&state, "cut.read", &params).unwrap_err(),
+        json!({"error":"cut_not_published"})
+    );
+    assert_eq!(
+        command(&state, "cut.accept", &params).unwrap(),
+        json!({"lifted":[]})
+    );
+    let unknown = json!({"cutId":crate::hex16(&[99; 16])});
+    for method in ["cut.read", "cut.status", "cut.abort"] {
+        assert_eq!(
+            command(&state, method, &unknown).unwrap_err()["error"],
+            "not_found"
+        );
+    }
+    assert_eq!(
+        read_session(&state, [99; 16], A, 0).unwrap_err(),
+        json!({"error":"cut_not_published"})
+    );
 }
 
 #[tokio::test]
 async fn abort_during_a_stream_discards_its_spool_and_never_records_the_receipt() {
     let (dir, descriptor, state) = setup();
+    let state = Arc::new(state);
     let root = dir.0.join("hub-import");
     let spool = root.join(crate::hex16(&ID));
     let hub = Hub::default();
@@ -739,8 +892,13 @@ async fn abort_during_a_stream_discards_its_spool_and_never_records_the_receipt(
     tokio::join!(drive(&state, &hub, &root), async {
         gate.entered().await;
         assert!(spool.join("stream.frames").is_file());
-        db.execute("UPDATE session_hub_takeover_jobs SET phase='aborted'", [])
-            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), start_abort(&state, &params))
+                .await
+                .unwrap()
+                .unwrap(),
+            aborted()
+        );
         gate.release();
     });
     assert_eq!(
@@ -750,6 +908,229 @@ async fn abort_during_a_stream_discards_its_spool_and_never_records_the_receipt(
     assert_eq!(count(&db, "session_hub_object_receipts"), 1);
     assert_eq!(count(&db, "session_wal_records"), 0);
     assert!(!spool.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abort_waits_for_a_slow_local_import_step_then_cleans_up() {
+    let (dir, descriptor, state) = setup();
+    let state = Arc::new(state);
+    let root = dir.0.join("hub-import");
+    let hub = Hub::default();
+    let params = publish_manifest(&hub, ID, vec![item(0, A, b"", &[(1, b"data")], 1)]).await;
+    publish(&hub, ID, ObjectIndex::Stream(0), b"data").await;
+    command(&state, "cut.takeover", &params).unwrap();
+    let entered = Arc::new(Notify::new());
+    let (resume, slow) = std::sync::mpsc::channel();
+    let worker = tokio::spawn({
+        let state = Arc::clone(&state);
+        let entered = Arc::clone(&entered);
+        let root = root.clone();
+        async move {
+            let slow = Mutex::new(slow);
+            tick(&state, state.store.as_ref().unwrap(), &hub, &root, |_| {
+                entered.notify_one();
+                slow.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+                Ok(u64::MAX)
+            })
+            .await
+            .unwrap();
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    let mut abort = start_abort(&state, &params);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cut_status(&state, &params)["takeover"]["state"] != "aborted" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut abort)
+        .await
+        .is_err());
+    resume.send(()).unwrap();
+    assert_eq!(abort.await.unwrap(), aborted());
+    worker.await.unwrap();
+    assert_eq!(count(&db(&descriptor), "session_wal_records"), 0);
+    assert!(!root.join(crate::hex16(&ID)).exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn accept_and_cut_reads_follow_import_progress_and_abort_keeps_imported_rows() {
+    let (dir, descriptor, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    let db = db(&descriptor);
+    let hub = Hub::default();
+    // The manifest's object order does not have to match the cut item's sort order.
+    let params = publish_manifest(
+        &hub,
+        ID,
+        vec![
+            item(0, B, b"", &[], 2),
+            item(1, A, b"", &[(2, b"missing")], 2),
+        ],
+    )
+    .await;
+    publish(&hub, ID, ObjectIndex::Stream(0), b"").await;
+    command(&state, "cut.takeover", &params).unwrap();
+    let gate = Arc::new(Gate::default());
+    hub.objects
+        .inject(Operation::Get, Fault::Block(Arc::clone(&gate)));
+    tokio::join!(drive(&state, &hub, &dir.0), async {
+        gate.entered().await;
+        assert_eq!(
+            command(&state, "cut.accept", &params).unwrap_err()["error"],
+            "cut_takeover_incomplete"
+        );
+        assert_eq!(
+            read_session(&state, ID, A, 0).unwrap_err()["error"],
+            "cut_import_pending"
+        );
+        gate.release();
+    });
+    assert_eq!(
+        cut_status(&state, &params),
+        failure(true, Some(1), "cut_object_missing")
+    );
+    assert_eq!(
+        command(&state, "cut.accept", &params).unwrap_err()["error"],
+        "cut_takeover_closed"
+    );
+    assert_eq!(
+        command(&state, "cut.release", &params).unwrap_err()["error"],
+        "cut_takeover_closed"
+    );
+    assert_eq!(
+        read_session(&state, ID, A, 0).unwrap_err()["error"],
+        "cut_takeover_closed"
+    );
+    assert_eq!(
+        command(&state, "cut.read", &params).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        read_session(&state, ID, B, 0).unwrap(),
+        json!({"bytes":"","fromOffset":0,"endOffset":0,"streamEnd":0,
+        "digest":crate::hex_bytes(&Sha256::digest([])),"floor":0,
+        "midstate":{"chaining":crate::hex_bytes(&RunningSha256::new().chaining_value()),"tail":""}})
+    );
+    assert_eq!(command(&state, "cut.abort", &params).unwrap(), aborted());
+    for table in [
+        "session_hub_receiver_fences",
+        "session_hub_receiver_reservations",
+        "session_hub_payload_pins",
+        "session_hub_outstanding_deletes",
+    ] {
+        assert_eq!(count(&db, table), 0, "{table}");
+    }
+    assert_eq!(count(&db, "session_stream_offsets"), 1);
+    assert_eq!(count(&db, "session_hub_latches"), 1);
+    assert_eq!(
+        store.session_hub_writer_refusal(SESSION).unwrap(),
+        Some("container_handed_off")
+    );
+    assert_eq!(
+        read_session(&state, ID, B, 0).unwrap_err()["error"],
+        "cut_not_published"
+    );
+    assert!(!hub.objects.calls().iter().any(|op| matches!(
+        op,
+        Operation::Tombstone | Operation::DeletePurge | Operation::Purge | Operation::PurgeMeta
+    )));
+}
+
+#[tokio::test]
+async fn receiver_release_after_restart_queues_exact_receipts_once_and_drops_reservation_and_pin() {
+    let (dir, descriptor, state) = setup();
+    let hub = Hub::default();
+    let params = publish_manifest(&hub, ID, vec![item(0, A, b"old", &[(4, b"new")], 4)]).await;
+    publish(&hub, ID, ObjectIndex::Stream(0), b"new").await;
+    command(&state, "cut.takeover", &params).unwrap();
+    drive(&state, &hub, &dir.0).await;
+    let store = state.store.as_ref().unwrap();
+    let db = db(&descriptor);
+    assert_eq!(
+        command(&state, "cut.release", &params).unwrap_err()["error"],
+        "cut_takeover_incomplete"
+    );
+    assert_eq!(store.hub_outstanding_delete_count().unwrap(), 0);
+    assert_eq!(
+        read_session(&state, ID, A, 3).unwrap(),
+        json!({"bytes":"6e6577","fromOffset":3,"endOffset":6,"streamEnd":6,
+        "digest":crate::hex_bytes(&Sha256::digest(b"oldnew")), "floor":3,
+        "midstate":{"chaining":crate::hex_bytes(&RunningSha256::new().chaining_value()),"tail":"6f6c64"}})
+    );
+    assert_eq!(
+        command(&state, "cut.accept", &params).unwrap(),
+        json!({"lifted":[]})
+    );
+    assert_eq!(
+        command(&state, "cut.abort", &params).unwrap_err()["error"],
+        "cut_takeover_closed"
+    );
+    assert_eq!(count(&db, "session_hub_receiver_fences"), 0);
+    assert_eq!(count(&db, "session_hub_receiver_reservations"), 1);
+    assert_eq!(count(&db, "session_hub_payload_pins"), 1);
+    assert_eq!(count(&db, "session_accepted_hub_imports"), 1);
+    drop(state);
+    let state = EngramState {
+        store: Some(EngramStore::open(&descriptor).unwrap()),
+        ..Default::default()
+    };
+    let store = state.store.as_ref().unwrap();
+    let before = hub.objects.calls();
+    assert_eq!(command(&state, "cut.release", &params).unwrap(), released());
+    assert_eq!(hub.objects.calls(), before);
+    assert_eq!(count(&db, "session_hub_receiver_reservations"), 0);
+    assert_eq!(count(&db, "session_hub_payload_pins"), 0);
+    assert_eq!(count(&db, "session_accepted_hub_imports"), 1);
+    assert_eq!(
+        read_session(&state, ID, A, 3).unwrap_err()["error"],
+        "cut_not_published"
+    );
+    let deletes = store.hub_outstanding_deletes().unwrap();
+    let mut receipts = db
+        .prepare("SELECT name,chunk_token FROM session_hub_object_receipts ORDER BY name")
+        .unwrap();
+    let receipts = receipts
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(deletes.len(), 2);
+    for (delete, (name, token)) in deletes.iter().zip(receipts) {
+        assert_eq!((&delete.name, &delete.chunk_token), (&name, &token));
+        assert!(delete.complete);
+    }
+    delete_objects(store, &hub).await.unwrap();
+    drop(state);
+    let restarted = EngramState {
+        store: Some(EngramStore::open(&descriptor).unwrap()),
+        ..Default::default()
+    };
+    assert_eq!(
+        command(&restarted, "cut.release", &params).unwrap(),
+        released()
+    );
+    assert_eq!(
+        restarted
+            .store
+            .as_ref()
+            .unwrap()
+            .hub_outstanding_delete_count()
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test]

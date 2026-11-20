@@ -176,6 +176,18 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
+        code: "cut_import_pending",
+        methods: &[READ],
+        meaning: "The receiver has not imported this stream yet; retry after takeover progresses.",
+        next: RefusalNext::Retry,
+    },
+    RetentionRefusal {
+        code: "cut_takeover_closed",
+        methods: &[READ],
+        meaning: "The receiver's takeover failed permanently before importing this stream; do not retry this cut.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
         code: "cut_range_not_local",
         methods: &[READ],
         meaning: "This computer no longer holds the hub cut's full stream range; stop reading it here and use the receiving computer once it has imported the cut.",
@@ -1086,7 +1098,12 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
             .ok_or_else(|| invalid_field("cutId"))?;
         let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
         if store.session_cut_is_hub(id).map_err(storage)? {
-            return crate::hub_cut_jobs::read_source(store, id, session_ref, stream, from, limit);
+            use crate::hub_cut_jobs::{self, takeover};
+            return match store.hub_takeover(id).map_err(storage)? {
+                Some(job) => takeover::read(store, &job, session_ref, stream, from, limit),
+                None => hub_cut_jobs::read_source(store, id, session_ref, stream, from, limit)
+                    .map_err(crate::cut_ops::cut_not_published_on_miss),
+            };
         }
         // `cut_ops::read_cloud` returns only a published manifest that verified
         // against its signature, the roster at its own control head and the
@@ -2573,6 +2590,8 @@ mod tests {
                     "offset_out_of_range",
                     "below_floor",
                     "cut_not_published",
+                    "cut_import_pending",
+                    "cut_takeover_closed",
                     "cut_range_not_local",
                     "verify_failed",
                     "cut_item_missing",
@@ -2621,7 +2640,7 @@ mod tests {
                 row.next,
                 if matches!(
                     row.code,
-                    "unavailable" | "lease_acquiring" | "lease_unavailable"
+                    "unavailable" | "lease_acquiring" | "lease_unavailable" | "cut_import_pending"
                 ) {
                     RefusalNext::Retry
                 } else {

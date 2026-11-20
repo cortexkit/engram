@@ -166,17 +166,14 @@ fn view(body: &CutBody) -> Value {
     json!({"author":crate::hex16(&body.author),"items":body.items.iter().map(|i|json!({"sessionRef":crate::hex16(&i.session_ref),"stream":i.stream,"endOffset":i.end_offset,"digest":crate::hex_bytes(&i.digest)})).collect::<Vec<_>>()})
 }
 pub(crate) fn read_cloud(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
-    if let Some(row) = store(state)?
-        .session_cut(id)
-        .map_err(storage)?
-        .filter(|r| r.local)
-    {
-        if row.state != CutState::Published {
-            return Err(refusal("cut_not_published"));
+    match store(state)?.session_cut(id).map_err(storage)? {
+        Some(row) if row.local && row.state != CutState::Published => {
+            Err(refusal("cut_not_published"))
         }
         // A seal row, even with a publication flag, is not an authenticated manifest.
+        Some(_) => agent_sync::cut_read(state, id),
+        None => agent_sync::cut_read_unknown(state, id),
     }
-    agent_sync::cut_read(state, id)
 }
 
 /// `session.read` reports a cut the cloud doesn't hold as `cut_not_published`,
@@ -191,20 +188,6 @@ pub(crate) fn cut_not_published_on_miss(error: Value) -> Value {
     }
 }
 
-fn read(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
-    let store = store(state)?;
-    if store.session_cut_is_hub(id).map_err(storage)? {
-        let source = crate::hub_cut_jobs::sealed_source(store, id)?;
-        return Ok(CutBody {
-            author: source.row.author,
-            items: items(&source.row)?,
-        });
-    }
-    if store.session_cut(id).map_err(storage)?.is_none() {
-        return agent_sync::cut_read_unknown(state, id);
-    }
-    read_cloud(state, id)
-}
 fn incoming(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
     incoming_with(state, id, || agent_sync::cut_read(state, id))
 }
@@ -263,14 +246,40 @@ pub(crate) fn execute_with_identity(
     }
     if matches!(
         method,
-        "cut.release" | "cut.abort" | "cut.handoff" | "cut.takeover" | "cut.accept"
+        "cut.release"
+            | "cut.abort"
+            | "cut.handoff"
+            | "cut.takeover"
+            | "cut.accept"
+            | "cut.read"
+            | "cut.status"
     ) && store.session_cut_is_hub(id).map_err(storage)?
     {
+        use crate::hub_cut_jobs::{self, takeover};
+        if let Some(job) = store.hub_takeover(id).map_err(storage)? {
+            return match method {
+                "cut.abort" => takeover::abort(state, store, id),
+                "cut.accept" => takeover::accept(store, id),
+                "cut.release" => takeover::release(state, store, id),
+                "cut.read" => takeover::manifest(job).map(|body| view(&body)),
+                "cut.status" => Ok(takeover::status(&job)),
+                "cut.handoff" => Err(refusal("not_found")),
+                _ => Err(hub_cut_jobs::step_unavailable()),
+            };
+        }
         return match method {
-            "cut.abort" => crate::hub_cut_jobs::abort_source(state, store, id),
-            "cut.handoff" => crate::hub_cut_jobs::handoff_source(state, store, id),
-            "cut.release" => crate::hub_cut_jobs::release_source(state, store, id),
-            _ => Err(crate::hub_cut_jobs::step_unavailable()),
+            "cut.abort" => hub_cut_jobs::abort_source(state, store, id),
+            "cut.handoff" => hub_cut_jobs::handoff_source(state, store, id),
+            "cut.release" => hub_cut_jobs::release_source(state, store, id),
+            "cut.read" => {
+                let source = hub_cut_jobs::sealed_source(store, id)?;
+                Ok(view(&CutBody {
+                    author: source.row.author,
+                    items: items(&source.row)?,
+                }))
+            }
+            "cut.status" => hub_cut_jobs::source_status(store, id),
+            _ => Err(hub_cut_jobs::step_unavailable()),
         };
     }
     match method {
@@ -357,13 +366,7 @@ pub(crate) fn execute_with_identity(
                 |session| forced_fold(state, &target, &ks, session),
             )
         }
-        "cut.read" => Ok(view(&read(state, id)?)),
-        "cut.status" if store.session_cut_is_hub(id).map_err(storage)? => {
-            if let Some(job) = store.hub_takeover(id).map_err(storage)? {
-                return Ok(crate::hub_cut_jobs::takeover::status(&job));
-            }
-            crate::hub_cut_jobs::source_status(store, id)
-        }
+        "cut.read" => Ok(view(&read_cloud(state, id)?)),
         "cut.status" => match store.session_cut(id).map_err(storage)? {
             Some(row) => Ok(status(&row)),
             None => {

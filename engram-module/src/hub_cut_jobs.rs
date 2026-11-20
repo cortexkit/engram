@@ -42,6 +42,7 @@ pub(crate) struct Runtime {
     delete_wake: Notify,
     handoff_wake: Notify,
     takeover_wake: Notify,
+    importing: takeover::ActiveImport,
     handoff_defects: Mutex<HandoffDefects>,
     handoff_retries: Mutex<handoff::RetrySchedule>,
 }

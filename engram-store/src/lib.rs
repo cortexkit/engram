@@ -1509,6 +1509,8 @@ pub struct CutRow {
     hub_seq_heads: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     hub_floors: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hub_stream_indexes: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5387,6 +5389,7 @@ impl EngramStore {
                 handoff_started: false,
                 hub_seq_heads: BTreeMap::new(),
                 hub_floors: BTreeMap::new(),
+                hub_stream_indexes: BTreeMap::new(),
             };
             cut_save(conn, &row)?;
             Ok(CutOutcome::Row(row))
@@ -5419,28 +5422,6 @@ impl EngramStore {
                 cut_save(conn, &row)?;
             }
             Ok(CutOutcome::Row(row))
-        })
-    }
-
-    /// Only a signature-verified incoming cut may clear the per-container handoff
-    /// latches, which reject local appends after handoff. Clearing them allows
-    /// the containers to be written here again after a move back.
-    pub fn accept_cut_containers(
-        &self,
-        items: &[engram_core::cut::CutItem],
-    ) -> Result<Vec<[u8; 16]>, EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            let mut lifted = Vec::new();
-            for item in items {
-                if conn.execute(
-                    "DELETE FROM session_handed_off WHERE session_ref=?1",
-                    params![item.session_ref],
-                )? != 0
-                {
-                    lifted.push(item.session_ref);
-                }
-            }
-            Ok(lifted)
         })
     }
 

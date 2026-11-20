@@ -1,15 +1,72 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    future::Future,
+    path::Path,
+    sync::{Arc, Condvar},
+};
 
-use engram_core::hub_cut::{FrameOpener, SealedKey};
+use engram_core::{
+    agent_sync::CutBody,
+    hub_cut::{FrameOpener, SealedKey},
+    session_index::RunningSha256,
+};
 use engram_store::{
     EngramStoreError, HubImportItem, HubManifestInstall, HubTakeover, HubTakeoverFailure,
-    HubTakeoverPhase, HubTakeoverRequest,
+    HubTakeoverPhase, HubTakeoverRequest, ReleasedCutOutcome,
 };
+use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::agent_sync::invalid_field;
 
 mod spool;
+
+#[derive(Default)]
+pub(super) struct ActiveImport {
+    running: Mutex<Option<([u8; 16], CancellationToken)>>,
+    done: Condvar,
+}
+
+impl ActiveImport {
+    fn start(&self, id: [u8; 16]) -> ImportGuard<'_> {
+        let cancel = CancellationToken::new();
+        *self.running.lock().unwrap() = Some((id, cancel.clone()));
+        ImportGuard {
+            active: self,
+            cancel,
+        }
+    }
+
+    fn stop(&self, id: [u8; 16]) {
+        let running = self.running.lock().unwrap();
+        if let Some((_, cancel)) = running.as_ref().filter(|(cut, _)| *cut == id) {
+            cancel.cancel();
+            let (_running, waited) = self
+                .done
+                .wait_timeout_while(running, Duration::from_secs(30), |running| {
+                    running.as_ref().is_some_and(|(cut, _)| *cut == id)
+                })
+                .unwrap();
+            if waited.timed_out() {
+                eprintln!(
+                    "hub takeover {}: abort committed but import teardown timed out",
+                    crate::hex16(&id)
+                );
+            }
+        }
+    }
+}
+
+struct ImportGuard<'a> {
+    active: &'a ActiveImport,
+    cancel: CancellationToken,
+}
+
+impl Drop for ImportGuard<'_> {
+    fn drop(&mut self) {
+        *self.active.running.lock().unwrap() = None;
+        self.active.done.notify_all();
+    }
+}
 
 fn import_item(item: &ManifestItem) -> HubImportItem<'_> {
     HubImportItem {
@@ -100,6 +157,111 @@ pub(crate) fn status(job: &HubTakeover) -> Value {
     json!({"state":if verified {"sealed"} else {"pending"},"takeover":takeover})
 }
 
+fn call_error(error: EngramStoreError) -> Value {
+    match &error {
+        EngramStoreError::Conflict(conflict) => json!({"error":conflict.reason}),
+        _ => door_store(error),
+    }
+}
+
+pub(crate) fn abort(state: &EngramState, store: &EngramStore, id: [u8; 16]) -> DoorResult<Value> {
+    store.abort_hub_takeover(id).map_err(call_error)?;
+    // The phase transaction prevents any in-flight blocking store operation
+    // from committing late, even if teardown takes longer than the door waits.
+    state.hub_cuts.importing.stop(id);
+    Ok(json!({"outcome":"aborted","reservationDropped":true}))
+}
+
+pub(crate) fn accept(store: &EngramStore, id: [u8; 16]) -> DoorResult<Value> {
+    let lifted = store.accept_hub_takeover(id).map_err(call_error)?;
+    Ok(json!({"lifted":lifted.iter().map(crate::hex16).collect::<Vec<_>>()}))
+}
+
+pub(crate) fn release(state: &EngramState, store: &EngramStore, id: [u8; 16]) -> DoorResult<Value> {
+    let outcome = match store.release_hub_takeover(id).map_err(call_error)? {
+        ReleasedCutOutcome::Published => {
+            state.hub_cuts.delete_wake.notify_one();
+            "published"
+        }
+        ReleasedCutOutcome::Aborted => "aborted",
+    };
+    Ok(json!({"outcome":outcome,"reservationDropped":true}))
+}
+
+fn readable(job: &HubTakeover) -> bool {
+    matches!(
+        job.phase,
+        HubTakeoverPhase::Importing | HubTakeoverPhase::Taken | HubTakeoverPhase::Accepted
+    )
+}
+
+pub(crate) fn manifest(job: HubTakeover) -> DoorResult<CutBody> {
+    if !readable(&job) || !job.manifest_verified {
+        return Err(json!({"error":"cut_not_published"}));
+    }
+    Ok(CutBody {
+        author: job.request.author,
+        items: job.items,
+    })
+}
+
+pub(crate) fn read(
+    store: &EngramStore,
+    job: &HubTakeover,
+    session_ref: [u8; 16],
+    stream: &str,
+    from: u64,
+    limit: usize,
+) -> DoorResult<Value> {
+    if !readable(job) {
+        return Err(json!({"error":"cut_not_published"}));
+    }
+    let pending = || {
+        json!({"error":if job.incomplete_refusal() == "cut_takeover_closed" {
+            "cut_takeover_closed"
+        } else {
+            "cut_import_pending"
+        }})
+    };
+    if !job.manifest_verified {
+        return Err(pending());
+    }
+    let (item, imported) = job
+        .items
+        .iter()
+        .zip(&job.imported)
+        .find(|(item, _)| item.session_ref == session_ref && item.stream == stream)
+        .ok_or_else(|| json!({"error":"cut_item_missing"}))?;
+    if !imported {
+        return Err(pending());
+    }
+    if from > item.end_offset {
+        return Err(json!({"error":"offset_out_of_range","streamEnd":item.end_offset}));
+    }
+    // An imported [0, 0) has no WAL rows. The manifest supplies its digest,
+    // and verification only accepts the canonical SHA-256 state at floor 0.
+    if item.end_offset == 0 {
+        return Ok(
+            json!({"bytes":"","fromOffset":0,"endOffset":0,"streamEnd":0,
+            "digest":crate::hex_bytes(&item.digest),"floor":0,
+            "midstate":Midstate { chaining: RunningSha256::new().chaining_value(), tail: Vec::new() }}),
+        );
+    }
+    let to = from.saturating_add(limit as u64).min(item.end_offset);
+    let range = store
+        .read_hub_receiver_range(job.id, item, from..to)
+        .map_err(door_store)?
+        .ok_or_else(|| json!({"error":"unavailable"}))?;
+    if from < range.floor {
+        return Err(json!({"error":"below_floor","floor":range.floor}));
+    }
+    Ok(
+        json!({"bytes":crate::hex_bytes(&range.bytes),"fromOffset":from,"endOffset":to,
+        "streamEnd":item.end_offset,"digest":crate::hex_bytes(&item.digest),"floor":range.floor,
+        "midstate":Midstate { chaining: range.chaining, tail: range.tail }}),
+    )
+}
+
 #[derive(Debug)]
 enum Stop {
     Closed,
@@ -184,6 +346,7 @@ fn live(store: &EngramStore, id: [u8; 16]) -> Result<()> {
 async fn retry_hub<T, F: std::future::Future<Output = Result<T>>>(
     store: &EngramStore,
     id: [u8; 16],
+    cancel: &CancellationToken,
     mut attempt: impl FnMut() -> F,
 ) -> Result<T> {
     // Give a lost hub link time to reconnect before reporting a failed move.
@@ -197,11 +360,15 @@ async fn retry_hub<T, F: std::future::Future<Output = Result<T>>>(
                 let Some(seconds) = backoff.next() else {
                     return Err(Stop::code("hub_unavailable"));
                 };
-                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                cancellable(cancel, tokio::time::sleep(Duration::from_secs(seconds))).await?;
             }
             result => return result,
         }
     }
+}
+
+async fn cancellable<T>(cancel: &CancellationToken, io: impl Future<Output = T>) -> Result<T> {
+    cancel.run_until_cancelled(io).await.ok_or(Stop::Closed)
 }
 
 async fn receive_manifest(
@@ -210,12 +377,13 @@ async fn receive_manifest(
     identity: &CutIdentity,
     key: &[u8; 32],
     hash: &[u8; 32],
+    cancel: &CancellationToken,
 ) -> Result<(Manifest, ChunkToken)> {
     let name = format!("{}/manifest", crate::hex16(&identity.cut_id));
-    let mut download = spool::Download::new(hub.get(&name).await?)?;
+    let mut download = spool::Download::new(cancellable(cancel, hub.get(&name)).await??)?;
     let mut opener = FrameOpener::new(key, &identity.cut_id, ObjectIndex::Manifest);
     let mut bytes = Vec::new();
-    while let Some((wire, last)) = download.next().await? {
+    while let Some((wire, last)) = cancellable(cancel, download.next()).await?? {
         live(store, identity.cut_id)?;
         bytes.extend(opener.open_frame(&wire, last)?);
     }
@@ -262,6 +430,7 @@ async fn verify_manifest(
 struct Disk<'a, F> {
     root: &'a Path,
     free_space: F,
+    cancel: &'a CancellationToken,
 }
 
 async fn import_stream(
@@ -275,14 +444,14 @@ async fn import_stream(
 ) -> Result<()> {
     let item = &manifest.items[index];
     let name = format!("{}/{index}", crate::hex16(&job.id));
-    let mut download = spool::Download::new(hub.get(&name).await?)?;
+    let mut download = spool::Download::new(cancellable(disk.cancel, hub.get(&name)).await??)?;
     live(store, job.id)?;
     download.check_stream_length(item.plain_length)?;
     let (spool, mut file) =
         spool::Spool::create(disk.root, job.id, download.size(), &disk.free_space)?;
     let mut opener = FrameOpener::new(key, &job.id, ObjectIndex::Stream(index));
     let mut running = item.running_at_floor()?;
-    while let Some((wire, last)) = download.next().await? {
+    while let Some((wire, last)) = cancellable(disk.cancel, download.next()).await?? {
         live(store, job.id)?;
         running.update(&opener.open_frame(&wire, last)?);
         spool::write_frame(&mut file, &wire).await?;
@@ -322,8 +491,7 @@ async fn takeover(
     store: &EngramStore,
     access: &impl TakeoverAccess,
     job: &HubTakeover,
-    spool_root: &Path,
-    free_space: impl Fn(&Path) -> std::io::Result<u64>,
+    disk: &Disk<'_, impl Fn(&Path) -> std::io::Result<u64>>,
 ) -> Result<()> {
     live(store, job.id)?;
     let identity = CutIdentity {
@@ -333,24 +501,31 @@ async fn takeover(
     };
     let sealed = SealedKey::from_hex(&crate::hex_bytes(&job.request.sealed_key))
         .ok_or_else(|| Stop::code("verify_failed"))?;
-    let key = access.open_key(&sealed, &identity).await?;
-    let hub = retry_hub(store, job.id, || async move { Ok(access.objects().await?) }).await?;
-    let (manifest, token) = retry_hub(store, job.id, || {
-        receive_manifest(store, hub, &identity, &key, &job.request.manifest_sha256)
+    let cancel = disk.cancel;
+    let key = cancellable(cancel, access.open_key(&sealed, &identity)).await??;
+    let hub = retry_hub(store, job.id, cancel, || async {
+        Ok(cancellable(cancel, access.objects()).await??)
+    })
+    .await?;
+    let (manifest, token) = retry_hub(store, job.id, cancel, || {
+        receive_manifest(
+            store,
+            hub,
+            &identity,
+            &key,
+            &job.request.manifest_sha256,
+            cancel,
+        )
     })
     .await?;
     let manifest = Arc::new(manifest);
     verify_manifest(state, store, job.id, Arc::clone(&manifest), token).await?;
-    let disk = Disk {
-        root: spool_root,
-        free_space,
-    };
     for index in 0..manifest.items.len() {
         if job.imported.get(index) == Some(&true) {
             continue;
         }
-        retry_hub(store, job.id, || {
-            import_stream(store, hub, job, Arc::clone(&manifest), index, &key, &disk)
+        retry_hub(store, job.id, cancel, || {
+            import_stream(store, hub, job, Arc::clone(&manifest), index, &key, disk)
         })
         .await
         .map_err(|stop| stop.at(index))?;
@@ -366,12 +541,16 @@ async fn tick(
     free_space: impl Fn(&Path) -> std::io::Result<u64>,
 ) -> std::result::Result<(), EngramStoreError> {
     for id in store.running_hub_takeovers()? {
+        let importing = state.hub_cuts.importing.start(id);
         let Some(job) = store.hub_takeover(id)? else {
             continue;
         };
-        if let Err(Stop::Failure(failure)) =
-            takeover(state, store, access, &job, spool_root, &free_space).await
-        {
+        let disk = Disk {
+            root: spool_root,
+            free_space: &free_space,
+            cancel: &importing.cancel,
+        };
+        if let Err(Stop::Failure(failure)) = takeover(state, store, access, &job, &disk).await {
             store.fail_hub_takeover(id, &failure)?;
         }
     }

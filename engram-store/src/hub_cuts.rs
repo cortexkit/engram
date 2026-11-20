@@ -856,7 +856,7 @@ impl EngramStore {
                     }
                 }
             }
-            let row = CutRow { cut_id: id, items: encoded, digest, author, local: true, state: CutState::Pending, publish_sent: false, fenced: true, abort_requested: false, failure: None, handoff: BTreeMap::new(), takeover: BTreeMap::new(), handoff_started: false, hub_seq_heads, hub_floors };
+            let row = CutRow { cut_id: id, items: encoded, digest, author, local: true, state: CutState::Pending, publish_sent: false, fenced: true, abort_requested: false, failure: None, handoff: BTreeMap::new(), takeover: BTreeMap::new(), handoff_started: false, hub_seq_heads, hub_floors, hub_stream_indexes: BTreeMap::new() };
             cut_save(conn, &row)?;
             if let Some(receiver) = receiver {
                 conn.execute("UPDATE session_cuts SET route='hub',receiver=?2 WHERE cut_id=?1", params![id, receiver])?;
@@ -1497,8 +1497,21 @@ pub struct HubTakeover {
     pub receiver: [u8; 16],
     pub phase: HubTakeoverPhase,
     pub manifest_verified: bool,
+    /// Verified items in hub object order, paired by index with `imported`.
+    pub items: Vec<CutItem>,
     pub imported: Vec<bool>,
     pub failure: Option<HubTakeoverFailure>,
+}
+
+impl HubTakeover {
+    /// A terminal failure cannot resume; running and retryable jobs can.
+    pub fn incomplete_refusal(&self) -> &'static str {
+        if self.failure.as_ref().is_some_and(|f| !f.retryable()) {
+            "cut_takeover_closed"
+        } else {
+            "cut_takeover_incomplete"
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1645,6 +1658,7 @@ fn receiver_cut(
                         _ => return Err(index_error("invalid takeover phase")),
                     },
                     manifest_verified: r.get(5)?,
+                    items: Vec::new(),
                     imported: Vec::new(),
                     failure,
                 })
@@ -1656,6 +1670,19 @@ fn receiver_cut(
         job.imported = q
             .query_map(params![id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
+        if job.manifest_verified {
+            let row = cut_load(conn, id)?.ok_or_else(|| index_error("missing takeover cut"))?;
+            job.items = cut_items(&row)?;
+            // Older rows came from the source uploader's canonical cut order.
+            // Keep the actual object order for newly installed manifests.
+            if !row.hub_stream_indexes.is_empty() {
+                job.items
+                    .sort_by_key(|item| row.hub_stream_indexes.get(&hub_floor_key(item)).copied());
+            }
+            if job.items.len() != job.imported.len() {
+                return Err(index_error("takeover stream count differs from manifest"));
+            }
+        }
     }
     Ok(job)
 }
@@ -1679,6 +1706,17 @@ fn record_receipt(
     )?;
     if changed == 0 {
         return Err(store_conflict("verify_failed"));
+    }
+    Ok(())
+}
+
+fn drop_receiver_protections(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result<()> {
+    for table in [
+        "session_hub_receiver_fences",
+        "session_hub_receiver_reservations",
+        "session_hub_payload_pins",
+    ] {
+        conn.execute(&format!("DELETE FROM {table} WHERE cut_id=?1"), params![id])?;
     }
     Ok(())
 }
@@ -1744,6 +1782,7 @@ impl EngramStore {
                 handoff_started: false,
                 hub_seq_heads: BTreeMap::new(),
                 hub_floors: BTreeMap::new(),
+                hub_stream_indexes: BTreeMap::new(),
             };
             cut_save(conn, &row)?;
             conn.execute("UPDATE session_cuts SET route='hub',receiver=?2 WHERE cut_id=?1", params![id, receiver])?;
@@ -1756,6 +1795,162 @@ impl EngramStore {
     pub fn hub_takeover(&self, id: [u8; 16]) -> Result<Option<HubTakeover>, EngramStoreError> {
         self.inner
             .with_conn(|conn| receiver_cut(conn, id))
+            .map_err(Into::into)
+    }
+
+    /// A signature-verified cloud cut may clear cloud handoff latches. A hub
+    /// latch can only be lifted by accepting a hub cut, not a delayed cloud move.
+    pub fn accept_cut_containers(
+        &self,
+        items: &[CutItem],
+    ) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let mut lifted = Vec::new();
+            for item in items {
+                if conn.execute(
+                    "DELETE FROM session_handed_off WHERE session_ref=?1
+                     AND NOT EXISTS (SELECT 1 FROM session_hub_latches WHERE session_ref=?1)",
+                    params![item.session_ref],
+                )? != 0
+                {
+                    lifted.push(item.session_ref);
+                }
+            }
+            Ok(lifted)
+        })
+    }
+
+    pub fn abort_hub_takeover(&self, id: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.with_session_change(None, |conn| {
+            let job = receiver_cut(conn, id)?.ok_or_else(|| store_conflict("not_found"))?;
+            match job.phase {
+                HubTakeoverPhase::Aborted => return Ok(()),
+                HubTakeoverPhase::Accepted | HubTakeoverPhase::Released => {
+                    return Err(store_conflict("cut_takeover_closed"));
+                }
+                HubTakeoverPhase::Importing | HubTakeoverPhase::Taken => {}
+            }
+            let imported = job
+                .items
+                .iter()
+                .zip(job.imported)
+                .filter_map(|(item, imported)| imported.then_some(item.session_ref))
+                .collect::<BTreeSet<_>>();
+            for session in imported {
+                if conn.execute(
+                    "INSERT OR IGNORE INTO session_handed_off(session_ref,cut_id) VALUES(?1,?2)",
+                    params![session, id],
+                )? != 0
+                {
+                    conn.execute(
+                        "INSERT INTO session_hub_latches(session_ref,cut_id) VALUES(?1,?2)",
+                        params![session, id],
+                    )?;
+                }
+            }
+            conn.execute(
+                "UPDATE session_hub_takeover_jobs SET phase='aborted' WHERE cut_id=?1",
+                params![id],
+            )?;
+            drop_receiver_protections(conn, id)
+        })
+    }
+
+    /// Persist the first accept's lifted latches so a replay cannot lift a
+    /// latch written by a later handoff of the same container.
+    pub fn accept_hub_takeover(&self, id: [u8; 16]) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        self.with_session_change(None, |conn| {
+            let job = receiver_cut(conn, id)?.ok_or_else(|| store_conflict("not_found"))?;
+            match job.phase {
+                HubTakeoverPhase::Accepted | HubTakeoverPhase::Released => {
+                    let saved: String = conn.query_row(
+                        "SELECT accept_outcome FROM session_hub_takeover_jobs WHERE cut_id=?1",
+                        params![id], |r| r.get(0),
+                    )?;
+                    return serde_json::from_str(&saved).map_err(|e| index_error(&e.to_string()));
+                }
+                HubTakeoverPhase::Importing => return Err(store_conflict(job.incomplete_refusal())),
+                HubTakeoverPhase::Aborted => return Err(store_conflict("cut_takeover_closed")),
+                HubTakeoverPhase::Taken => {}
+            }
+            let sessions = job.items.iter().map(|item| item.session_ref).collect::<BTreeSet<_>>();
+            let mut lifted = Vec::new();
+            for session in sessions {
+                if conn.execute("DELETE FROM session_handed_off WHERE session_ref=?1", params![session])? != 0 {
+                    lifted.push(session);
+                }
+                conn.execute("DELETE FROM session_hub_latches WHERE session_ref=?1", params![session])?;
+                conn.execute(
+                    "INSERT INTO session_accepted_hub_imports(session_ref,cut_id) VALUES(?1,?2)
+                     ON CONFLICT(session_ref) DO UPDATE SET cut_id=excluded.cut_id",
+                    params![session, id],
+                )?;
+                mark_local_authority(conn, session)?;
+                // Drop only the returned container's old hub handoff reservations.
+                // Other containers in the same earlier cut may still need them.
+                conn.execute(
+                    "DELETE FROM session_cut_containers AS r WHERE r.session_ref=?1 AND EXISTS (
+                       SELECT 1 FROM session_hub_handoff_progress h
+                       WHERE h.cut_id=r.cut_id AND h.session_ref=r.session_ref
+                     )", params![session],
+                )?;
+            }
+            conn.execute("DELETE FROM session_hub_receiver_fences WHERE cut_id=?1", params![id])?;
+            let saved = serde_json::to_string(&lifted).map_err(|e| index_error(&e.to_string()))?;
+            conn.execute(
+                "UPDATE session_hub_takeover_jobs SET phase='accepted',accept_outcome=?2 WHERE cut_id=?1",
+                params![id, saved],
+            )?;
+            Ok(lifted)
+        })
+    }
+
+    pub fn release_hub_takeover(
+        &self,
+        id: [u8; 16],
+    ) -> Result<ReleasedCutOutcome, EngramStoreError> {
+        self.with_session_change(None, |conn| {
+            let job = receiver_cut(conn, id)?.ok_or_else(|| store_conflict("not_found"))?;
+            match job.phase {
+                HubTakeoverPhase::Aborted => return Ok(ReleasedCutOutcome::Aborted),
+                HubTakeoverPhase::Released => return Ok(ReleasedCutOutcome::Published),
+                HubTakeoverPhase::Importing | HubTakeoverPhase::Taken => {
+                    return Err(store_conflict(job.incomplete_refusal()));
+                }
+                HubTakeoverPhase::Accepted => {}
+            }
+            conn.execute(
+                "INSERT OR IGNORE INTO session_hub_outstanding_deletes(cut_id,name,chunk_token,complete,held)
+                 SELECT cut_id,name,chunk_token,1,0 FROM session_hub_object_receipts WHERE cut_id=?1",
+                params![id],
+            )?;
+            drop_receiver_protections(conn, id)?;
+            conn.execute(
+                "UPDATE session_hub_takeover_jobs SET phase='released',release_outcome='published' WHERE cut_id=?1",
+                params![id],
+            )?;
+            Ok(ReleasedCutOutcome::Published)
+        })
+    }
+
+    pub fn read_hub_receiver_range(
+        &self,
+        id: [u8; 16],
+        item: &CutItem,
+        take: std::ops::Range<u64>,
+    ) -> Result<Option<HubSourceRange>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let row = cut_load(conn, id)?.ok_or_else(|| index_error("missing takeover cut"))?;
+                let seq_head = row
+                    .hub_seq_heads
+                    .get(&cut_hex(&item.session_ref))
+                    .copied()
+                    .ok_or_else(|| index_error("missing takeover sequence head"))?;
+                // A receiver that held this history before the move may retain a
+                // local floor above the manifest's, after verifying that they agree.
+                read_source_range(conn, item, seq_head, None, take)
+            })
             .map_err(Into::into)
     }
 
@@ -1854,6 +2049,7 @@ impl EngramStore {
             row.state = CutState::Published;
             for (item, cut_item) in manifest.iter().zip(&items) {
                 row.hub_floors.insert(hub_floor_key(cut_item), item.floor);
+                row.hub_stream_indexes.insert(hub_floor_key(cut_item), item.index);
                 row.hub_seq_heads.insert(cut_hex(&item.session_ref), item.seq_head);
                 conn.execute("INSERT INTO session_hub_takeover_streams(cut_id,object_index,state) VALUES(?1,?2,'pending')", params![id, item.index])?;
             }
