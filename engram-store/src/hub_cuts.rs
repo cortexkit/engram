@@ -1029,7 +1029,9 @@ fn abort_source(conn: &rusqlite::Connection, row: &mut CutRow, held: bool) -> ru
     if row.abort_requested {
         return Ok(());
     }
-    // An upload failure is useful to the mover even after cleanup is requested.
+    // Keep a failed cut marked failed after cleanup is requested, so
+    // `cut.status` still reports why the upload failed to the agent-move
+    // service (Entorhinal) that started the move.
     if row.state != CutState::Failed {
         row.state = CutState::Aborted;
     }
