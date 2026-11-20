@@ -103,28 +103,52 @@ pub fn seal_frames<'a>(
     })
 }
 
-/// Open the whole object before returning any plaintext. A frame at EOF must
-/// authenticate as final, even when it has the same size as a non-final frame.
-pub fn open_frames(
-    key: &[u8; 32],
-    cut_id: &[u8; 16],
+/// Open an object one wire frame at a time without retaining previous frames.
+///
+/// Set `last` only on the frame ending at the object's reported wire length.
+/// Call [`Self::finish`] at EOF. Even authenticated frame plaintext is only
+/// provisional: the receiver must not commit an import until the final frame
+/// has verified and the stream digest matches the manifest.
+pub struct FrameOpener {
+    cipher: XChaCha20Poly1305,
+    cut_id: [u8; 16],
     index: ObjectIndex,
-    wire: &[u8],
-) -> Result<Vec<u8>, Error> {
-    if wire.is_empty() {
-        return Err(Error::VerifyFailed);
+    state: FrameState,
+}
+
+enum FrameState {
+    Next(usize),
+    Final,
+    Failed,
+}
+
+impl FrameOpener {
+    pub fn new(key: &[u8; 32], cut_id: &[u8; 16], index: ObjectIndex) -> Self {
+        Self {
+            cipher: XChaCha20Poly1305::new(key.into()),
+            cut_id: *cut_id,
+            index,
+            state: FrameState::Next(0),
+        }
     }
-    let cipher = XChaCha20Poly1305::new(key.into());
-    let frames = wire.chunks(FRAME_WIRE_LEN);
-    let count = frames.len();
-    let mut plaintext = Vec::new();
-    for (number, frame) in frames.enumerate() {
-        if frame.len() < FRAME_OVERHEAD {
+
+    /// Open exactly one frame. Any error makes the opener unusable for the
+    /// rest of the object, including an attempt to feed data after the final frame.
+    pub fn open_frame(&mut self, wire: &[u8], last: bool) -> Result<Vec<u8>, Error> {
+        let FrameState::Next(number) = std::mem::replace(&mut self.state, FrameState::Failed)
+        else {
+            return Err(Error::VerifyFailed);
+        };
+        if !(FRAME_OVERHEAD..=FRAME_WIRE_LEN).contains(&wire.len())
+            || (!last && wire.len() != FRAME_WIRE_LEN)
+        {
             return Err(Error::VerifyFailed);
         }
-        let (nonce, ciphertext) = frame.split_at(NONCE_LEN);
-        let aad = frame_aad(cut_id, index, number, number + 1 == count);
-        let opened = cipher
+
+        let (nonce, ciphertext) = wire.split_at(NONCE_LEN);
+        let aad = frame_aad(&self.cut_id, self.index, number, last);
+        let plaintext = self
+            .cipher
             .decrypt(
                 XNonce::from_slice(nonce),
                 Payload {
@@ -133,8 +157,39 @@ pub fn open_frames(
                 },
             )
             .map_err(|_| Error::VerifyFailed)?;
-        plaintext.extend_from_slice(&opened);
+        self.state = if last {
+            FrameState::Final
+        } else {
+            FrameState::Next(number.checked_add(1).ok_or(Error::VerifyFailed)?)
+        };
+        Ok(plaintext)
     }
+
+    /// Refuse an empty, truncated, or failed object rather than accepting EOF
+    /// without an authenticated final frame.
+    pub fn finish(self) -> Result<(), Error> {
+        match self.state {
+            FrameState::Final => Ok(()),
+            FrameState::Next(_) | FrameState::Failed => Err(Error::VerifyFailed),
+        }
+    }
+}
+
+/// Open a manifest or another small object before returning any plaintext.
+pub fn open_frames(
+    key: &[u8; 32],
+    cut_id: &[u8; 16],
+    index: ObjectIndex,
+    wire: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let mut opener = FrameOpener::new(key, cut_id, index);
+    let frames = wire.chunks(FRAME_WIRE_LEN);
+    let count = frames.len();
+    let mut plaintext = Vec::new();
+    for (number, frame) in frames.enumerate() {
+        plaintext.extend(opener.open_frame(frame, number + 1 == count)?);
+    }
+    opener.finish()?;
     Ok(plaintext)
 }
 

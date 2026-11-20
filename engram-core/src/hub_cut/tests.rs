@@ -38,11 +38,76 @@ fn frame_boundaries_round_trip() {
         let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
         let frames = seal(index, &bytes);
         assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), sizes);
-        assert_eq!(
-            open_frames(&KEY, &IDENTITY.cut_id, index, &frames.concat()).unwrap(),
-            bytes
-        );
+        let all = open_frames(&KEY, &IDENTITY.cut_id, index, &frames.concat()).unwrap();
+        assert_eq!(all, bytes);
+
+        let mut opener = FrameOpener::new(&KEY, &IDENTITY.cut_id, index);
+        let mut streaming = Vec::new();
+        for (n, frame) in frames.iter().enumerate() {
+            let part = opener.open_frame(frame, n + 1 == frames.len()).unwrap();
+            let offset = n * FRAME_PLAIN_LEN;
+            assert_eq!(part, bytes[offset..(offset + FRAME_PLAIN_LEN).min(len)]);
+            streaming.extend(part);
+        }
+        assert_eq!(opener.finish(), Ok(()));
+        assert_eq!(streaming, all);
     }
+}
+
+#[test]
+fn frame_opener_refuses_eof_without_a_final_frame() {
+    let index = ObjectIndex::Stream(2);
+    let frames = seal(index, &vec![7; FRAME_PLAIN_LEN + 1]);
+    let mut opener = FrameOpener::new(&KEY, &IDENTITY.cut_id, index);
+    assert_eq!(
+        opener.open_frame(&frames[0], false).unwrap().len(),
+        FRAME_PLAIN_LEN
+    );
+    // The reported length included the missing last frame, so the prefix
+    // opens but is not a complete object at EOF.
+    assert_eq!(opener.finish(), Err(Error::VerifyFailed));
+}
+
+#[test]
+fn frame_opener_authenticates_both_values_of_the_last_flag() {
+    let index = ObjectIndex::Stream(2);
+    // Both frames are full-size, so a mislabeled frame passes the length
+    // check and must fail authentication.
+    let frames = seal(index, &vec![7; 2 * FRAME_PLAIN_LEN]);
+    let mut short = FrameOpener::new(&KEY, &IDENTITY.cut_id, index);
+    assert_eq!(short.open_frame(&frames[0], true), Err(Error::VerifyFailed));
+    assert_eq!(short.finish(), Err(Error::VerifyFailed));
+
+    let mut long = FrameOpener::new(&KEY, &IDENTITY.cut_id, index);
+    long.open_frame(&frames[0], false).unwrap();
+    assert_eq!(long.open_frame(&frames[1], false), Err(Error::VerifyFailed));
+    assert_eq!(long.finish(), Err(Error::VerifyFailed));
+}
+
+#[test]
+fn frame_opener_refuses_reordered_frames_and_cannot_resume_after_failure() {
+    let index = ObjectIndex::Stream(2);
+    let frames = seal(index, &vec![7; 2 * FRAME_PLAIN_LEN + 1]);
+    let mut opener = FrameOpener::new(&KEY, &IDENTITY.cut_id, index);
+    assert_eq!(
+        opener.open_frame(&frames[1], false),
+        Err(Error::VerifyFailed)
+    );
+    assert_eq!(
+        opener.open_frame(&frames[0], false),
+        Err(Error::VerifyFailed)
+    );
+    assert_eq!(opener.finish(), Err(Error::VerifyFailed));
+}
+
+#[test]
+fn frame_opener_refuses_any_input_after_the_final_frame() {
+    let index = ObjectIndex::Stream(2);
+    let frame = seal(index, b"finished").pop().unwrap();
+    let mut opener = FrameOpener::new(&KEY, &IDENTITY.cut_id, index);
+    assert_eq!(opener.open_frame(&frame, true).unwrap(), b"finished");
+    assert_eq!(opener.open_frame(&frame, true), Err(Error::VerifyFailed));
+    assert_eq!(opener.finish(), Err(Error::VerifyFailed));
 }
 
 #[test]
