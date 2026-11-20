@@ -267,16 +267,27 @@ fn write_confirmed_state_inner(
     Ok(())
 }
 
-/// Pending cut rows and confirmed reservations, minus released cut IDs.
-/// A published local row alone never re-adds a reservation after its release.
+/// Local trim protection for trim admission, compaction and local pruning.
+/// Hub reservations outlive the upload and never go into a cloud commit.
 pub(crate) fn reserving_cuts(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<BTreeSet<[u8; 16]>> {
+    let mut ids = cloud_commit_reservations(conn, session)?;
+    ids.extend(super::hub_cuts::local_hub_reservations(conn, session)?);
+    Ok(ids)
+}
+
+/// Reservations the cloud fold signer may publish: pending cloud cuts and
+/// confirmed reservations, minus releases. A hub cut protects only local data.
+pub(crate) fn cloud_commit_reservations(
     conn: &rusqlite::Connection,
     session: [u8; 16],
 ) -> rusqlite::Result<BTreeSet<[u8; 16]>> {
     let mut ids: BTreeSet<_> = confirmed_state(conn, session)?
         .map(|v| v.reservations.into_iter().collect())
         .unwrap_or_default();
-    let mut q = conn.prepare("SELECT c.data FROM session_cuts c JOIN session_cut_containers i ON c.cut_id=i.cut_id WHERE i.session_ref=?1")?;
+    let mut q = conn.prepare("SELECT c.data FROM session_cuts c JOIN session_cut_containers i ON c.cut_id=i.cut_id WHERE i.session_ref=?1 AND c.route='cloud'")?;
     for bytes in q.query_map(params![session], |r| r.get::<_, Vec<u8>>(0))? {
         let row: CutRow =
             serde_json::from_slice(&bytes?).map_err(|e| index_error(&e.to_string()))?;
@@ -287,6 +298,9 @@ pub(crate) fn reserving_cuts(
     let mut released = conn.prepare("SELECT cut_id FROM session_released_cuts")?;
     for id in released.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
         ids.remove(&fixed_bytes::<16>(id?, "bad released cut id")?);
+    }
+    for id in super::hub_cuts::local_hub_reservations(conn, session)? {
+        ids.remove(&id);
     }
     Ok(ids)
 }
@@ -870,6 +884,7 @@ impl EngramStore {
     ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             plane(plane_version)?;
+            if super::hub_cuts::is_hub_cut(conn,id)? { return Err(store_conflict("hub_cut_step_unavailable")); }
             if let Some(previous) = released_cut(conn,id)? {
                 return if previous==outcome {Ok(())} else {Err(store_conflict("cut_release_outcome_conflict"))};
             }

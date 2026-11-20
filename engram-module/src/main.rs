@@ -28,7 +28,8 @@ mod config;
 mod cut_ops;
 mod export;
 mod fleet;
-// The hub cut jobs will use these adapters when they are connected to cut management requests.
+mod hub_cut_jobs;
+// Receiver-side key opening and object reads are not yet dispatched.
 #[allow(dead_code)]
 mod hub_keys;
 #[allow(dead_code)]
@@ -303,7 +304,13 @@ where
         consecutive_stale_dedup_self_heals: Default::default(),
         readiness_refusal: Default::default(),
     });
+    if let Some(store) = &state.store {
+        store
+            .recover_hub_source_uploads()
+            .map_err(|e| ModuleError::Message(format!("hub cut startup recovery: {e}")))?;
+    }
     state.refresh_startup_health_cache();
+    state.refresh_hub_cut_delete_count();
     // The guard is claimed before the frame loop reads its first request, so
     // no run can start ahead of the recovery it would race.
     let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel::<()>();
@@ -337,7 +344,10 @@ where
     // claims that outgoing calls such as the vault's mint.
     outgoing::mark_serving();
     let mut boot_finished = false;
-    let mut background_tasks = vec![tokio::spawn(Arc::clone(&state).retry_vault())];
+    let mut background_tasks = vec![
+        tokio::spawn(Arc::clone(&state).retry_vault()),
+        tokio::spawn(hub_cut_jobs::run(Arc::clone(&state))),
+    ];
     background_tasks.extend(settings_task);
     let boot_outcome = |joined: Result<Result<(), ModuleError>, tokio::task::JoinError>| {
         let result = joined

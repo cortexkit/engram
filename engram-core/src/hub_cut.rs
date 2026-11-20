@@ -78,20 +78,55 @@ pub fn seal_frames<'a>(
     index: ObjectIndex,
     plaintext: &'a [u8],
 ) -> impl Iterator<Item = Result<Vec<u8>, Error>> + 'a {
-    let cipher = XChaCha20Poly1305::new(key.into());
-    let cut_id = *cut_id;
+    let mut sealer = FrameSealer::new(key, cut_id, index);
     let count = plaintext.len().div_ceil(FRAME_PLAIN_LEN).max(1);
     (0..count).map(move |frame| {
         let start = frame * FRAME_PLAIN_LEN;
         let end = start + (plaintext.len() - start).min(FRAME_PLAIN_LEN);
-        let aad = frame_aad(&cut_id, index, frame, frame + 1 == count);
+        sealer.seal_frame(&plaintext[start..end], frame + 1 == count)
+    })
+}
+
+/// Seal an object from a stream of plaintext frames without buffering it.
+pub struct FrameSealer {
+    cipher: XChaCha20Poly1305,
+    cut_id: [u8; 16],
+    index: ObjectIndex,
+    state: FrameState,
+}
+
+impl FrameSealer {
+    pub fn new(key: &[u8; 32], cut_id: &[u8; 16], index: ObjectIndex) -> Self {
+        Self {
+            cipher: XChaCha20Poly1305::new(key.into()),
+            cut_id: *cut_id,
+            index,
+            state: FrameState::Next(0),
+        }
+    }
+
+    /// Set `last` on the final frame. An empty object has one empty final
+    /// frame; a nonempty object has no empty frames. An error closes the sealer.
+    pub fn seal_frame(&mut self, plaintext: &[u8], last: bool) -> Result<Vec<u8>, Error> {
+        let FrameState::Next(number) = std::mem::replace(&mut self.state, FrameState::Failed)
+        else {
+            return Err(Error::SealFailed);
+        };
+        if plaintext.len() > FRAME_PLAIN_LEN
+            || (!last && plaintext.len() != FRAME_PLAIN_LEN)
+            || (number != 0 && plaintext.is_empty())
+        {
+            return Err(Error::SealFailed);
+        }
+        let aad = frame_aad(&self.cut_id, self.index, number, last);
         let mut nonce = [0; NONCE_LEN];
         getrandom::getrandom(&mut nonce).map_err(|_| Error::SealFailed)?;
-        let ciphertext = cipher
+        let ciphertext = self
+            .cipher
             .encrypt(
                 XNonce::from_slice(&nonce),
                 Payload {
-                    msg: &plaintext[start..end],
+                    msg: plaintext,
                     aad: aad.as_bytes(),
                 },
             )
@@ -99,8 +134,13 @@ pub fn seal_frames<'a>(
         let mut wire = Vec::with_capacity(NONCE_LEN + ciphertext.len());
         wire.extend_from_slice(&nonce);
         wire.extend_from_slice(&ciphertext);
+        self.state = if last {
+            FrameState::Final
+        } else {
+            FrameState::Next(number.checked_add(1).ok_or(Error::SealFailed)?)
+        };
         Ok(wire)
-    })
+    }
 }
 
 /// Open an object one wire frame at a time without retaining previous frames.

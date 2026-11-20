@@ -38,6 +38,7 @@ mod retention;
 pub use retention::*;
 mod enrollment;
 mod hub_cuts;
+pub use hub_cuts::{HubOutstandingDelete, HubSourceCut, HubSourceRange};
 
 const NS: &str = "engram";
 // Published generation manifests use the v1 whole-object encoding on the wire.
@@ -1499,6 +1500,11 @@ pub struct CutRow {
     /// for them: their non-empty `handoff` map already records the start.
     #[serde(default)]
     pub handoff_started: bool,
+    /// Source sequence heads at the hub freeze, shared by a container's streams.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hub_seq_heads: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hub_floors: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5229,54 +5235,7 @@ impl EngramStore {
         items: &[engram_core::cut::CutItem],
         author: [u8; 16],
     ) -> Result<SealSessionCut, EngramStoreError> {
-        let encoded = engram_core::cut::encode_items(items)
-            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
-        let digest = engram_core::cut::items_digest(items)
-            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
-        let mut cancelled_floors = Vec::new();
-        let outcome = self.with_conn_fenced(|conn| {
-            if let Some(row) = cut_load(conn, id)? { return Ok(if row.digest == digest && row.local { CutOutcome::Row(row) } else { CutOutcome::refused("id_reused") }); }
-            for session in items.iter().map(|item| item.session_ref).collect::<std::collections::BTreeSet<_>>() {
-                if retention::has_compaction_plan(conn, session)? { return Ok(CutOutcome::refused("cut_trim_in_flight")); }
-                if retention::reserving_cuts(conn, session)?.len() >= 16 { return Ok(CutOutcome::refused("cut_reservations_full")); }
-            }
-            for item in items {
-                let end: Option<i64> = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2", params![item.session_ref, item.stream], |r| r.get(0)).optional()?;
-                let fail = |code: &str| CutOutcome::Refused { code: code.into(), session_ref: Some(item.session_ref), stream: Some(item.stream.clone()), end: end.map(|v| v as u64) };
-                let Some(end) = end else { return Ok(fail("cut_item_unknown")); };
-                if end as u64 != item.end_offset { return Ok(fail("cut_end_mismatch")); }
-                let Some((_,chaining,tail)) = retention::indexed_state(conn,item.session_ref,&item.stream,item.end_offset)? else { return Ok(fail("cut_item_unknown")); };
-                let running = engram_core::session_index::RunningSha256::from_parts(chaining.try_into().map_err(|_| index_error("bad chaining"))?, &tail, item.end_offset).ok_or_else(|| index_error("bad running hash"))?;
-                if running.finish() != item.digest { return Ok(fail("cut_digest_mismatch")); }
-            }
-            let row = CutRow { cut_id: id, items: encoded.clone(), digest, author, local: true, state: CutState::Pending, publish_sent: false, fenced: true, abort_requested: false, failure: None, handoff: BTreeMap::new(), takeover: BTreeMap::new(), handoff_started: false };
-            cut_save(conn, &row)?;
-            for item in items { conn.execute("INSERT OR IGNORE INTO session_cut_containers(cut_id,session_ref) VALUES(?1,?2)", params![id,item.session_ref])?; }
-            cancelled_floors = retention::cancel_unplanned_floors(conn, items)?;
-            conn.execute("INSERT INTO session_cut_cancelled_floors(cut_id,data) VALUES(?1,?2)", params![id,serde_json::to_vec(&cancelled_floors).map_err(|e| index_error(&e.to_string()))?])?;
-            Ok(CutOutcome::Row(row))
-        })?;
-        if matches!(outcome, CutOutcome::Row(_)) && cancelled_floors.is_empty() {
-            cancelled_floors = self.inner.with_conn(|conn| {
-                let bytes: Option<Vec<u8>> = conn
-                    .query_row(
-                        "SELECT data FROM session_cut_cancelled_floors WHERE cut_id=?1",
-                        params![id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                bytes
-                    .map(|bytes| {
-                        serde_json::from_slice(&bytes).map_err(|e| index_error(&e.to_string()))
-                    })
-                    .transpose()
-                    .map(|v| v.unwrap_or_default())
-            })?;
-        }
-        Ok(SealSessionCut {
-            outcome,
-            cancelled_floors,
-        })
+        self.seal_cut_on_route(id, items, author, None)
     }
 
     /// Recheck local stream ends, including ends imported from cloud during lease
@@ -5342,6 +5301,9 @@ impl EngramStore {
     /// that reservation needs no cloud write.
     pub fn abort_session_cut(&self, id: [u8; 16]) -> Result<CutOutcome, EngramStoreError> {
         self.with_conn_fenced(|conn| {
+            if hub_cuts::is_hub_cut(conn, id)? {
+                return Ok(CutOutcome::refused("hub_cut_step_unavailable"));
+            }
             let Some(mut row) = cut_load(conn, id)? else {
                 return Ok(CutOutcome::refused("not_found"));
             };
@@ -5386,6 +5348,7 @@ impl EngramStore {
 
     pub fn start_cut_handoff(&self, id: [u8; 16]) -> Result<CutOutcome, EngramStoreError> {
         self.with_session_change(None, |conn| {
+            if hub_cuts::is_hub_cut(conn, id)? { return Ok(CutOutcome::refused("hub_cut_step_unavailable")); }
             let Some(mut row) = cut_load(conn,id)? else { return Ok(CutOutcome::refused("not_found")); };
             if !row.local { return Ok(CutOutcome::refused("not_found")); }
             if row.state != CutState::Published { return Ok(CutOutcome::refused("cut_not_published")); }
@@ -5445,6 +5408,8 @@ impl EngramStore {
                 handoff: BTreeMap::new(),
                 takeover,
                 handoff_started: false,
+                hub_seq_heads: BTreeMap::new(),
+                hub_floors: BTreeMap::new(),
             };
             cut_save(conn, &row)?;
             Ok(CutOutcome::Row(row))
@@ -6747,7 +6712,7 @@ impl EngramStore {
             if plan.kind == WriterFoldKind::Compaction {
                 conn.execute("UPDATE writer_fold_state SET pending_fold=NULL,cas_sent=0,barrier_count=barrier_count+1,compaction_cursor=?2 WHERE session_ref=?1", params![session_ref,plan.next_compaction_seq.map(sql_u64).transpose()?])?;
             } else {
-                conn.execute("DELETE FROM session_wal_records WHERE session_ref=?1 AND seq < ?2", params![session_ref, sql_u64(plan.retention_floor)?])?;
+                hub_cuts::prune_uploaded_wal(conn, session_ref, plan.retention_floor)?;
                 conn.execute("UPDATE writer_fold_state SET pending_fold=NULL,cas_sent=0,barrier_count=0,tail_bytes=0 WHERE session_ref=?1", params![session_ref])?;
             }
             Ok(())

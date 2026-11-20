@@ -172,13 +172,13 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_not_published",
         methods: &[READ],
-        meaning: "The local cut is pending, aborted or failed; use a cut with a published, verified cloud manifest.",
+        meaning: "No published or sealed cut is available under this ID; use a published or sealed cut that includes this stream.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
-        code: "not_found",
+        code: "cut_range_not_local",
         methods: &[READ],
-        meaning: "The cut has no cloud manifest; stop this import and obtain a published cut.",
+        meaning: "This computer no longer holds the hub cut's full stream range; stop reading it here and use the receiving computer once it has imported the cut.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -925,11 +925,11 @@ fn stream_error(method: &str, error: Value) -> Value {
 }
 
 /// A cloud reply's validation or authorization failure is not a bad door
-/// request. Keep `cut_not_published`, `not_found`, `verify_failed` and
+/// request. Keep `cut_not_published`, `verify_failed` and
 /// `unavailable`; every other cloud failure becomes `unavailable`.
 fn cut_read_error(error: Value) -> Value {
     match error["error"].as_str() {
-        Some("cut_not_published" | "not_found" | "verify_failed" | "unavailable") => error,
+        Some("cut_not_published" | "verify_failed" | "unavailable") => error,
         _ => storage(error),
     }
 }
@@ -1084,11 +1084,15 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
             .as_str()
             .and_then(engram_core::wire_hex::decode)
             .ok_or_else(|| invalid_field("cutId"))?;
-        // `cut_ops::read` returns only a published manifest that verified
+        let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+        if store.session_cut_is_hub(id).map_err(storage)? {
+            return crate::hub_cut_jobs::read_source(store, id, session_ref, stream, from, limit);
+        }
+        // `cut_ops::read_cloud` returns only a published manifest that verified
         // against its signature, the roster at its own control head and the
         // cutId binding, so the digest returned below is one the participant
         // can trust; a pending or unknown cut is refused before this point.
-        let cut = crate::cut_ops::read(state, id).map_err(cut_read_error)?;
+        let cut = crate::cut_ops::read_cloud(state, id).map_err(cut_read_error)?;
         let item = cut
             .items
             .iter()
@@ -2567,7 +2571,7 @@ mod tests {
                     "offset_out_of_range",
                     "below_floor",
                     "cut_not_published",
-                    "not_found",
+                    "cut_range_not_local",
                     "verify_failed",
                     "cut_item_missing",
                 ][..],
@@ -2592,6 +2596,7 @@ mod tests {
             // method must not be exposed as new refusal codes to callers.
             for error in [
                 json!({"error":"internal_store_conflict"}),
+                json!({"error":"not_found"}),
                 json!({"error":"trim_cut_reserved"}),
                 json!({"error":"writer_upload_failed"}),
                 json!({"error":"takeover_verification_failed"}),
@@ -2633,15 +2638,11 @@ mod tests {
                 row.code
             );
         }
-        for code in [
-            "cut_not_published",
-            "not_found",
-            "verify_failed",
-            "unavailable",
-        ] {
+        for code in ["cut_not_published", "verify_failed", "unavailable"] {
             assert_eq!(cut_read_error(refusal(code)), refusal(code));
         }
         for code in [
+            "not_found",
             "invalid_request",
             "caller_forbidden",
             "too_large",

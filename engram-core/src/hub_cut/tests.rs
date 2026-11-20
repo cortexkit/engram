@@ -1,5 +1,24 @@
 use super::*;
 
+#[test]
+fn incremental_sealer_matches_object_reader_and_refuses_misuse() {
+    let index = ObjectIndex::Stream(3);
+    let mut sealer = FrameSealer::new(&KEY, &IDENTITY.cut_id, index);
+    let first = vec![3; FRAME_PLAIN_LEN];
+    let mut wire = sealer.seal_frame(&first, false).unwrap();
+    wire.extend(sealer.seal_frame(b"last", true).unwrap());
+    let mut expected = first;
+    expected.extend(b"last");
+    assert_eq!(
+        open_frames(&KEY, &IDENTITY.cut_id, index, &wire).unwrap(),
+        expected
+    );
+    assert_eq!(sealer.seal_frame(b"late", true), Err(Error::SealFailed));
+    let mut sealer = FrameSealer::new(&KEY, &IDENTITY.cut_id, index);
+    assert_eq!(sealer.seal_frame(b"short", false), Err(Error::SealFailed));
+    assert_eq!(sealer.seal_frame(b"late", true), Err(Error::SealFailed));
+}
+
 const KEY: [u8; 32] = [0x42; 32];
 const IDENTITY: CutIdentity = CutIdentity {
     author_box: [0xab; 16],

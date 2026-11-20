@@ -55,6 +55,8 @@ pub(crate) struct MemoryHubObjects(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     calls: Vec<Operation>,
+    published_names: Vec<String>,
+    max_bytes: Option<i64>,
     faults: HashMap<Operation, VecDeque<Fault>>,
     objects: HashMap<String, StoredMeta>,
     chunks: HashMap<ChunkToken, Vec<Vec<u8>>>,
@@ -77,6 +79,14 @@ impl State {
 }
 
 impl MemoryHubObjects {
+    pub(crate) fn set_max_bytes(&self, max_bytes: i64) {
+        self.0.lock().unwrap().max_bytes = Some(max_bytes);
+    }
+
+    pub(crate) fn published_names(&self) -> Vec<String> {
+        self.0.lock().unwrap().published_names.clone()
+    }
+
     pub(crate) fn inject(&self, operation: Operation, fault: Fault) {
         self.0
             .lock()
@@ -169,6 +179,7 @@ impl HubObjects for MemoryHubObjects {
         let (name, token, mut meta) = (name.to_owned(), token.0.clone(), meta.clone());
         meta.token = token;
         self.step(Operation::Meta, move |state| {
+            state.published_names.push(name.clone());
             state.objects.insert(name, StoredMeta::Live(meta));
             Ok(())
         })
@@ -242,7 +253,7 @@ impl HubObjects for MemoryHubObjects {
                     .flatten()
                     .map(|v| v.len() as u64)
                     .sum(),
-                max_bytes: -1,
+                max_bytes: state.max_bytes.unwrap_or(-1),
             })
         })
         .await

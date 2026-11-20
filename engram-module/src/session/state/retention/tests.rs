@@ -409,6 +409,59 @@ fn fold(f: &Fixture, records: &[Record], plane: u64) -> RetentionFoldPlan {
 }
 
 #[test]
+fn signed_fold_excludes_pending_hub_cut_but_keeps_cloud_reservation() {
+    let mut f = Fixture::new();
+    let stream = "reserved:a";
+    append(&f, stream, b"x");
+    f.body.last_seq = 1;
+    let item = engram_core::cut::CutItem {
+        session_ref: f.body.session_ref,
+        stream: stream.into(),
+        end_offset: 1,
+        digest: f
+            .store
+            .session_stream_digest(f.body.session_ref, stream, 1)
+            .unwrap()
+            .unwrap()
+            .digest,
+    };
+    let hub = [12; 16];
+    let cloud = [13; 16];
+    assert!(matches!(
+        f.store
+            .seal_hub_session_cut(hub, std::slice::from_ref(&item), [14; 16], [15; 16])
+            .unwrap()
+            .outcome,
+        engram_store::CutOutcome::Row(_)
+    ));
+    assert!(matches!(
+        f.store.seal_session_cut(cloud, &[item], [14; 16]).unwrap(),
+        engram_store::CutOutcome::Row(_)
+    ));
+    assert_eq!(
+        f.store.session_reserving_cuts(f.body.session_ref).unwrap(),
+        [hub, cloud].into()
+    );
+    let plan = fold(&f, &[record(stream, 0, b"x")], 3);
+    for upload in &plan.uploads {
+        f.server
+            .objects
+            .lock()
+            .unwrap()
+            .insert(path(&upload.object_id), upload.bytes.clone());
+    }
+    let DecodedSessionCommit::V2(signed) =
+        read_authenticated_commit(&f.server.target, &f.ks, &plan.commit_ref, None).unwrap()
+    else {
+        panic!("expected a signed retention commit");
+    };
+    assert_eq!(
+        signed.body.reservations,
+        [engram_core::commit::SessionCutReservation { cut_id: cloud }]
+    );
+}
+
+#[test]
 fn first_esc2_fold_requires_every_index_and_signs_only_the_folded_end() {
     let mut f = Fixture::new();
     for _ in 0..4 {

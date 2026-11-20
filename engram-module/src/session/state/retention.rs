@@ -201,7 +201,7 @@ pub(super) fn fold_state(
         return Ok(None);
     }
     let cuts = store
-        .session_reserving_cuts(body.session_ref)
+        .session_cloud_commit_reservations(body.session_ref)
         .map_err(|e| e.to_string())?;
     if cuts.len() > SESSION_CUT_RESERVATIONS {
         return if seed_floors {

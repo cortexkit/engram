@@ -533,8 +533,8 @@ carried in the protocol error's `detail` object.
 | `cut_pending_handoff` | `session.admit` | A cut fences admission while awaiting handoff; stop this writer. Before handoff starts, the device holding the local cut record can abandon the handoff with `cut.abort` and clear the fence. | Stop |
 | `offset_out_of_range` | `session.read` | The read starts past the stream or cut end; resend at or below `detail.streamEnd`. | Stop |
 | `below_floor` | `session.read` | The read starts below the committed trim floor; stop a cut-bound import because the requested bytes are no longer available through the door. For an unbound read, restart at `detail.floor` using its authenticated midstate. | Stop |
-| `cut_not_published` | `session.read` | The local cut is pending, aborted or failed; use a cut with a published, verified cloud manifest. | Stop |
-| `not_found` | `session.read` | The cut has no cloud manifest; stop this import and obtain a published cut. | Stop |
+| `cut_not_published` | `session.read` | No published or sealed cut is available under this ID; use a published or sealed cut that includes this stream. | Stop |
+| `cut_range_not_local` | `session.read` | This computer no longer holds the hub cut's full stream range; stop reading it here and use the receiving computer once it has imported the cut. | Stop |
 | `verify_failed` | `session.read` | The cut manifest fails authentication, historical roster or cutId binding checks; do not import it. | Stop |
 | `cut_item_missing` | `session.read` | The verified manifest has no item for this session and caller's stream; use a cut that includes it. | Stop |
 

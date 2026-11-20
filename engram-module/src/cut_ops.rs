@@ -165,7 +165,7 @@ fn status(row: &CutRow) -> Value {
 fn view(body: &CutBody) -> Value {
     json!({"author":crate::hex16(&body.author),"items":body.items.iter().map(|i|json!({"sessionRef":crate::hex16(&i.session_ref),"stream":i.stream,"endOffset":i.end_offset,"digest":crate::hex_bytes(&i.digest)})).collect::<Vec<_>>()})
 }
-pub(crate) fn read(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
+pub(crate) fn read_cloud(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
     if let Some(row) = store(state)?
         .session_cut(id)
         .map_err(storage)?
@@ -176,7 +176,27 @@ pub(crate) fn read(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
         }
         // A seal row, even with a publication flag, is not an authenticated manifest.
     }
-    agent_sync::cut_read(state, id)
+    agent_sync::cut_read(state, id).map_err(cut_not_published_on_miss)
+}
+
+fn cut_not_published_on_miss(error: Value) -> Value {
+    if error["error"] == "not_found" {
+        refusal("cut_not_published")
+    } else {
+        error
+    }
+}
+
+fn read(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
+    let store = store(state)?;
+    if store.session_cut_is_hub(id).map_err(storage)? {
+        let source = crate::hub_cut_jobs::sealed_source(store, id)?;
+        return Ok(CutBody {
+            author: source.row.author,
+            items: items(&source.row)?,
+        });
+    }
+    read_cloud(state, id)
 }
 fn incoming(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
     incoming_with(state, id, || agent_sync::cut_read(state, id))
@@ -214,14 +234,61 @@ fn incoming_with(
 }
 
 pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) -> Result<Value> {
+    execute_with_identity(state, stream, method, params, || {
+        crate::hub_cut_jobs::own_box_id(state)
+    })
+}
+
+pub(crate) fn execute_with_identity(
+    state: &EngramState,
+    stream: &str,
+    method: &str,
+    params: &Value,
+    own_box_id: impl FnOnce() -> Result<[u8; 16]>,
+) -> Result<Value> {
     if stream != "reserved:entorhinal" {
         return Err(refusal("caller_forbidden"));
     }
     let id = id(params)?;
     let store = store(state)?;
+    if matches!(
+        method,
+        "cut.release" | "cut.abort" | "cut.handoff" | "cut.takeover" | "cut.accept"
+    ) && (store.session_cut_is_hub(id).map_err(storage)?
+        || (method == "cut.takeover" && params.get("sealedKey").is_some()))
+    {
+        return Err(crate::hub_cut_jobs::step_unavailable());
+    }
     match method {
         "cut.seal" => {
             let items = parse_items(params)?;
+            let receiver = params
+                .get("receiver")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .and_then(engram_core::wire_hex::decode)
+                        .ok_or_else(|| invalid_field("receiver"))
+                })
+                .transpose()?;
+            if let Some(sealed) = store
+                .replay_session_seal(id, &items, receiver)
+                .map_err(storage)?
+                .filter(|sealed| {
+                    receiver.is_some() || !matches!(sealed.outcome, CutOutcome::Row(_))
+                })
+            {
+                return seal_reply(store, sealed, receiver.is_some());
+            }
+            let hub_author = receiver
+                .map(|receiver| {
+                    let author = own_box_id()?;
+                    if receiver == author {
+                        return Err(invalid_field("receiver"));
+                    }
+                    Ok(author)
+                })
+                .transpose()?;
             // Reserve containers under their upload lanes, in canonical order,
             // so idle release cannot pass its reservation check during a seal.
             let sessions: std::collections::BTreeSet<_> =
@@ -234,6 +301,12 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
                 .iter()
                 .map(|lane| lane.lock().map_err(storage))
                 .collect::<Result<_>>()?;
+            if let (Some(author), Some(receiver)) = (hub_author, receiver) {
+                let sealed = store
+                    .seal_hub_session_cut(id, &items, author, receiver)
+                    .map_err(storage)?;
+                return seal_reply(store, sealed, true);
+            }
             let author = state
                 .enrollment()
                 .ok_or_else(|| refusal("unavailable"))?
@@ -271,10 +344,13 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
             )
         }
         "cut.read" => Ok(view(&read(state, id)?)),
+        "cut.status" if store.session_cut_is_hub(id).map_err(storage)? => {
+            crate::hub_cut_jobs::source_status(store, id)
+        }
         "cut.status" => match store.session_cut(id).map_err(storage)? {
             Some(row) => Ok(status(&row)),
             None => {
-                agent_sync::cut_read(state, id)?;
+                agent_sync::cut_read(state, id).map_err(cut_not_published_on_miss)?;
                 Ok(json!({"state":"published"}))
             }
         },
@@ -316,7 +392,20 @@ fn seal(store: &EngramStore, id: [u8; 16], items: &[CutItem], author: [u8; 16]) 
     let sealed = store
         .seal_session_cut_with_cancelled_floors(id, items, author)
         .map_err(storage)?;
-    let mut reply = status(&row(sealed.outcome)?);
+    seal_reply(store, sealed, false)
+}
+
+fn seal_reply(
+    store: &EngramStore,
+    sealed: engram_store::SealSessionCut,
+    hub: bool,
+) -> Result<Value> {
+    let row = row(sealed.outcome)?;
+    let mut reply = if hub {
+        crate::hub_cut_jobs::source_status(store, row.cut_id)?
+    } else {
+        status(&row)
+    };
     reply["cancelledFloors"] = sealed
         .cancelled_floors
         .iter()
@@ -356,6 +445,11 @@ fn listing_containers(store: &EngramStore, id: [u8; 16]) -> Result<Vec<([u8; 16]
 /// method's refusal set stays closed.
 fn release_error(error: engram_store::EngramStoreError) -> Value {
     match &error {
+        engram_store::EngramStoreError::Conflict(conflict)
+            if conflict.reason == "hub_cut_step_unavailable" =>
+        {
+            crate::hub_cut_jobs::step_unavailable()
+        }
         engram_store::EngramStoreError::Conflict(conflict)
             if crate::session_door::RETENTION_REFUSALS
                 .iter()
@@ -632,7 +726,7 @@ pub(crate) fn tick_in_lane<T: session::lease_driver::LeaseTransport>(
     let Ok(store) = store.enrollment_scope() else {
         return;
     };
-    let Ok(rows) = store.session_cuts() else {
+    let Ok(rows) = store.cloud_session_cuts() else {
         return;
     };
     for row in rows {

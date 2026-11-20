@@ -59,6 +59,7 @@ pub(crate) struct HealthSnapshot {
     pub(crate) last_journal: Option<LastJournal>,
     pub(crate) session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
     pub(crate) session_backup_blocked: bool,
+    pub(crate) hub_cut_deletes_outstanding: u64,
     pub(crate) local_sessions_only: bool,
     pub(crate) enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
@@ -660,11 +661,24 @@ pub(crate) fn install_health_refresh(
         snapshot
             .session_history_errors
             .extend(guard.session_history_errors.clone());
+        snapshot.hub_cut_deletes_outstanding = guard.hub_cut_deletes_outstanding;
         *guard = snapshot;
     }
 }
 
 impl EngramState {
+    pub(crate) fn refresh_hub_cut_delete_count(&self) {
+        if let Some(count) = self
+            .store
+            .as_ref()
+            .and_then(|store| store.hub_outstanding_delete_count().ok())
+        {
+            if let Ok(mut snap) = self.health_cache.write() {
+                snap.hub_cut_deletes_outstanding = count;
+            }
+        }
+    }
+
     /// Health answers from the cached snapshot and atomics only: no store,
     /// keystore, or config I/O. Degraded service is reported without asking
     /// the supervisor to restart a responsive module or interrupt an upload.
@@ -830,6 +844,7 @@ impl EngramState {
             "repoBackupSkips": snap.repo_limit_skips.iter().map(repo_budget::skip_json).collect::<Vec<_>>(),
             "sessionHistoryErrors": snap.session_history_errors.iter().map(|(session, message)| json!({"sessionRef":hex16(session),"code":session_writer_stop_code(message),"message":message})).collect::<Vec<_>>(),
             "sessionBackupBlocked": snap.session_backup_blocked,
+            "hubCutDeletesOutstanding": snap.hub_cut_deletes_outstanding,
             "capturesRunning": captures_running,
             "stagedUnpublished": snap.staged_unpublished,
             "captureHalted": capture_halted,
@@ -1334,6 +1349,7 @@ impl EngramState {
             last_journal,
             session_history_errors: self.session_history_errors(),
             session_backup_blocked: self.session_backup_blocked(),
+            hub_cut_deletes_outstanding: 0,
             local_sessions_only,
             enrolled: enrollment.is_some(),
             keystore_error,

@@ -509,3 +509,697 @@ impl EngramStore {
             .map_err(Into::into)
     }
 }
+
+use engram_core::{cut::CutItem, session_index::RunningSha256};
+
+/// A held source range. `bytes` contains only the requested slice, but the
+/// whole frozen range is checked against its index and digest.
+pub struct HubSourceRange {
+    pub floor: u64,
+    pub chaining: [u8; 32],
+    pub tail: Vec<u8>,
+    pub records: Vec<(u64, u64)>,
+    pub seq_head: u64,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HubSourceCut {
+    pub row: CutRow,
+    pub receiver: [u8; 16],
+    pub upload_state: String,
+    pub objects: u64,
+    pub object_count: u64,
+    pub bytes: u64,
+    pub manifest_sha256: Option<[u8; 32]>,
+    pub sealed_key: Option<[u8; 80]>,
+    pub failure_code: Option<String>,
+    pub release_outcome: Option<String>,
+    pub handoff: BTreeMap<String, String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HubOutstandingDelete {
+    pub cut_id: [u8; 16],
+    pub name: String,
+    pub chunk_token: String,
+}
+
+fn cut_receiver(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result<Option<[u8; 16]>> {
+    conn.query_row(
+        "SELECT receiver FROM session_cuts WHERE cut_id=?1",
+        params![id],
+        |r| r.get::<_, Option<Vec<u8>>>(0),
+    )
+    .optional()?
+    .flatten()
+    .map(|receiver| fixed_bytes(receiver, "bad hub receiver"))
+    .transpose()
+}
+
+pub(crate) fn is_hub_cut(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_cuts WHERE cut_id=?1 AND route='hub')",
+        params![id],
+        |r| r.get(0),
+    )
+}
+
+fn seal_replay(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+    digest: [u8; 32],
+    receiver: Option<[u8; 16]>,
+) -> rusqlite::Result<Option<CutOutcome>> {
+    let Some(row) = cut_load(conn, id)? else {
+        return Ok(None);
+    };
+    let matches = row.local
+        && row.digest == digest
+        && is_hub_cut(conn, id)? == receiver.is_some()
+        && cut_receiver(conn, id)? == receiver;
+    Ok(Some(if matches {
+        CutOutcome::Row(row)
+    } else {
+        CutOutcome::refused("id_reused")
+    }))
+}
+
+fn sealed_reply(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+    outcome: CutOutcome,
+) -> rusqlite::Result<SealSessionCut> {
+    let cancelled_floors = if matches!(outcome, CutOutcome::Row(_)) {
+        conn.query_row(
+            "SELECT data FROM session_cut_cancelled_floors WHERE cut_id=?1",
+            params![id],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .optional()?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|e| index_error(&e.to_string())))
+        .transpose()?
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(SealSessionCut {
+        outcome,
+        cancelled_floors,
+    })
+}
+
+fn read_source_range(
+    conn: &rusqlite::Connection,
+    item: &CutItem,
+    seq_head: u64,
+    frozen_floor: Option<u64>,
+    take: std::ops::Range<u64>,
+) -> rusqlite::Result<Option<HubSourceRange>> {
+    let (floor, chaining, tail) =
+        match retention::floor_state(conn, item.session_ref, &item.stream)? {
+            Some((floor, chaining, tail)) => {
+                (floor, fixed_bytes(chaining, "bad floor chaining")?, tail)
+            }
+            None => (0, RunningSha256::new().chaining_value(), Vec::new()),
+        };
+    let Some(mut hash) = RunningSha256::from_parts(chaining, &tail, floor) else {
+        return Ok(None);
+    };
+    if frozen_floor.is_some_and(|expected| floor != expected)
+        || floor > item.end_offset
+        || seq_head >= i64::MAX as u64
+        || (floor == 0 && chaining != RunningSha256::new().chaining_value())
+    {
+        return Ok(None);
+    }
+    // Walking the index, rather than scanning the container's other streams,
+    // detects an index-only record and a missing middle record the same way.
+    let mut q = conn.prepare(
+        "SELECT i.seq,i.start_offset,i.end_offset,w.bytes
+        FROM session_record_index i LEFT JOIN session_wal_records w
+            ON w.session_ref=i.session_ref AND w.seq=i.seq
+        WHERE i.session_ref=?1 AND i.stream=?2 AND i.end_offset>?3 AND i.end_offset<=?4
+        ORDER BY i.seq",
+    )?;
+    let mut rows = q.query(params![
+        item.session_ref,
+        item.stream,
+        sql_u64(floor)?,
+        sql_u64(item.end_offset)?
+    ])?;
+    let mut records = Vec::new();
+    let mut bytes = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (seq, start, end) = (
+            row.get::<_, u64>(0)?,
+            row.get::<_, u64>(1)?,
+            row.get::<_, u64>(2)?,
+        );
+        let Some(raw) = row.get::<_, Option<Vec<u8>>>(3)? else {
+            return Ok(None);
+        };
+        let Ok(record) = engram_core::session_index::parse_record_frame(&raw) else {
+            return Ok(None);
+        };
+        if start != hash.len()
+            || start >= end
+            || seq == 0
+            || seq > seq_head
+            || record.offset != start
+            || record.stream != item.stream
+            || record.payload.len() as u64 != end - start
+        {
+            return Ok(None);
+        }
+        hash.update(record.payload);
+        records.push((seq, end));
+        let from = start.max(take.start);
+        let to = end.min(take.end);
+        if from < to {
+            bytes
+                .extend_from_slice(&record.payload[(from - start) as usize..(to - start) as usize]);
+        }
+    }
+    if hash.len() != item.end_offset || hash.finish() != item.digest {
+        return Ok(None);
+    }
+    Ok(Some(HubSourceRange {
+        floor,
+        chaining,
+        tail,
+        records,
+        seq_head,
+        bytes,
+    }))
+}
+
+fn hub_floor_key(item: &CutItem) -> String {
+    format!("{}/{}", cut_hex(&item.session_ref), item.stream)
+}
+
+fn whole_containers(
+    conn: &rusqlite::Connection,
+    items: &[CutItem],
+    sessions: &std::collections::BTreeSet<[u8; 16]>,
+) -> rusqlite::Result<bool> {
+    let mut q = conn.prepare("SELECT stream FROM session_stream_offsets WHERE session_ref=?1")?;
+    for session in sessions {
+        for stream in q.query_map(params![session], |r| r.get::<_, String>(0))? {
+            let stream = stream?;
+            if !items
+                .iter()
+                .any(|item| item.session_ref == *session && item.stream == stream)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+impl EngramStore {
+    pub fn session_cut_is_hub(&self, id: [u8; 16]) -> Result<bool, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| is_hub_cut(conn, id))
+            .map_err(Into::into)
+    }
+
+    pub fn replay_session_seal(
+        &self,
+        id: [u8; 16],
+        items: &[CutItem],
+        receiver: Option<[u8; 16]>,
+    ) -> Result<Option<SealSessionCut>, EngramStoreError> {
+        let digest = engram_core::cut::items_digest(items)
+            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        self.inner
+            .with_conn(|conn| {
+                seal_replay(conn, id, digest, receiver)?
+                    .map(|outcome| sealed_reply(conn, id, outcome))
+                    .transpose()
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn seal_hub_session_cut(
+        &self,
+        id: [u8; 16],
+        items: &[CutItem],
+        author: [u8; 16],
+        receiver: [u8; 16],
+    ) -> Result<SealSessionCut, EngramStoreError> {
+        self.seal_cut_on_route(id, items, author, Some(receiver))
+    }
+
+    pub(crate) fn seal_cut_on_route(
+        &self,
+        id: [u8; 16],
+        items: &[CutItem],
+        author: [u8; 16],
+        receiver: Option<[u8; 16]>,
+    ) -> Result<SealSessionCut, EngramStoreError> {
+        let encoded = engram_core::cut::encode_items(items)
+            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        let digest = engram_core::cut::items_digest(items)
+            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        self.with_conn_fenced(|conn| {
+            let refused = |outcome| Ok(SealSessionCut { outcome, cancelled_floors: Vec::new() });
+            if receiver == Some(author) {
+                return refused(CutOutcome::refused("invalid_request"));
+            }
+            if let Some(outcome) = seal_replay(conn, id, digest, receiver)? {
+                return sealed_reply(conn, id, outcome);
+            }
+            let sessions: std::collections::BTreeSet<_> = items.iter().map(|item| item.session_ref).collect();
+            let mut hub_seq_heads = BTreeMap::new();
+            let mut hub_floors = BTreeMap::new();
+            if receiver.is_some() && !whole_containers(conn, items, &sessions)? {
+                return refused(CutOutcome::refused("cut_container_incomplete"));
+            }
+            for &session in &sessions {
+                if retention::has_compaction_plan(conn, session)? {
+                    return refused(CutOutcome::refused("cut_trim_in_flight"));
+                }
+                if retention::reserving_cuts(conn, session)?.len() >= 16 {
+                    return refused(CutOutcome::refused("cut_reservations_full"));
+                }
+                if receiver.is_some() {
+                    let seq: u64 = conn.query_row(SESSION_WAL_HEAD_SQL, params![session], |r| r.get(0))?;
+                    hub_seq_heads.insert(cut_hex(&session), seq);
+                }
+            }
+            for item in items {
+                let end: Option<u64> = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2", params![item.session_ref, item.stream], |r| r.get(0)).optional()?;
+                let fail = |code: &str| refused(CutOutcome::Refused { code: code.into(), session_ref: Some(item.session_ref), stream: Some(item.stream.clone()), end });
+                if end.is_none() && (receiver.is_none() || item.end_offset != 0) {
+                    return fail("cut_item_unknown");
+                }
+                if end.unwrap_or(0) != item.end_offset {
+                    return fail("cut_end_mismatch");
+                }
+                if receiver.is_some() {
+                    if let Some((_, chaining, tail)) = retention::indexed_state(conn, item.session_ref, &item.stream, item.end_offset)? {
+                        let indexed = RunningSha256::from_parts(fixed_bytes(chaining, "bad chaining")?, &tail, item.end_offset).ok_or_else(|| index_error("bad running hash"))?;
+                        if indexed.finish() != item.digest {
+                            return fail("cut_digest_mismatch");
+                        }
+                    }
+                    let seq_head = hub_seq_heads[&cut_hex(&item.session_ref)];
+                    let Some(range) = read_source_range(conn, item, seq_head, None, 0..0)? else {
+                        return fail("cut_range_not_local");
+                    };
+                    hub_floors.insert(hub_floor_key(item), range.floor);
+                } else {
+                    let Some((_, chaining, tail)) = retention::indexed_state(conn, item.session_ref, &item.stream, item.end_offset)? else { return fail("cut_item_unknown"); };
+                    let running = RunningSha256::from_parts(fixed_bytes(chaining, "bad chaining")?, &tail, item.end_offset).ok_or_else(|| index_error("bad running hash"))?;
+                    if running.finish() != item.digest {
+                        return fail("cut_digest_mismatch");
+                    }
+                }
+            }
+            let row = CutRow { cut_id: id, items: encoded, digest, author, local: true, state: CutState::Pending, publish_sent: false, fenced: true, abort_requested: false, failure: None, handoff: BTreeMap::new(), takeover: BTreeMap::new(), handoff_started: false, hub_seq_heads, hub_floors };
+            cut_save(conn, &row)?;
+            if let Some(receiver) = receiver {
+                conn.execute("UPDATE session_cuts SET route='hub',receiver=?2 WHERE cut_id=?1", params![id, receiver])?;
+                conn.execute("INSERT INTO session_hub_upload_jobs(cut_id,state,object_count) VALUES(?1,'queued',?2)", params![id, items.len() + 1])?;
+            }
+            for session in sessions {
+                conn.execute("INSERT INTO session_cut_containers(cut_id,session_ref) VALUES(?1,?2)", params![id,session])?;
+            }
+            let cancelled_floors = retention::cancel_unplanned_floors(conn, items)?;
+            conn.execute("INSERT INTO session_cut_cancelled_floors(cut_id,data) VALUES(?1,?2)", params![id,serde_json::to_vec(&cancelled_floors).map_err(|e| index_error(&e.to_string()))?])?;
+            Ok(SealSessionCut { outcome: CutOutcome::Row(row), cancelled_floors })
+        })
+    }
+
+    pub fn read_hub_source_range(
+        &self,
+        row: &CutRow,
+        item: &CutItem,
+        take: std::ops::Range<u64>,
+    ) -> Result<Option<HubSourceRange>, EngramStoreError> {
+        let seq_head = row
+            .hub_seq_heads
+            .get(&cut_hex(&item.session_ref))
+            .copied()
+            .ok_or_else(|| EngramStoreError::InvalidData("missing hub freeze sequence".into()))?;
+        // A later lifecycle clear can promote the local floor over pruned
+        // bytes. That must not silently shorten the source's sealed range.
+        let floor = row
+            .hub_floors
+            .get(&hub_floor_key(item))
+            .copied()
+            .ok_or_else(|| EngramStoreError::InvalidData("missing hub freeze floor".into()))?;
+        self.inner
+            .with_conn(|conn| read_source_range(conn, item, seq_head, Some(floor), take))
+            .map_err(Into::into)
+    }
+
+    /// Reread a bounded piece of a verified range during upload. Each sequence
+    /// and record boundary comes from the pre-check's local range walk.
+    pub fn read_hub_source_frame(
+        &self,
+        session_ref: [u8; 16],
+        stream: &str,
+        floor: u64,
+        records: &[(u64, u64)],
+        take: std::ops::Range<u64>,
+    ) -> Result<Option<Vec<u8>>, EngramStoreError> {
+        if take.start < floor
+            || take.end > records.last().map_or(floor, |&(_, end)| end)
+            || take.start > take.end
+        {
+            return Ok(None);
+        }
+        self.inner
+            .with_conn(|conn| {
+                let mut q = conn.prepare(
+                    "SELECT bytes FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
+                )?;
+                let first = records.partition_point(|&(_, end)| end <= take.start);
+                let mut start = first.checked_sub(1).map_or(floor, |i| records[i].1);
+                let mut out = Vec::new();
+                for &(seq, end) in &records[first..] {
+                    if start >= take.end {
+                        break;
+                    }
+                    let raw: Option<Vec<u8>> = q
+                        .query_row(params![session_ref, sql_u64(seq)?], |r| r.get(0))
+                        .optional()?;
+                    let Some(raw) = raw else {
+                        return Ok(None);
+                    };
+                    let Ok(record) = engram_core::session_index::parse_record_frame(&raw) else {
+                        return Ok(None);
+                    };
+                    if end <= start
+                        || record.stream != stream
+                        || record.offset != start
+                        || record.payload.len() as u64 != end - start
+                    {
+                        return Ok(None);
+                    }
+                    let from = start.max(take.start);
+                    let to = end.min(take.end);
+                    out.extend_from_slice(
+                        &record.payload[(from - start) as usize..(to - start) as usize],
+                    );
+                    start = end;
+                }
+                Ok((out.len() as u64 == take.end - take.start).then_some(out))
+            })
+            .map_err(Into::into)
+    }
+}
+
+fn cut_rows(conn: &rusqlite::Connection, route: &str) -> rusqlite::Result<Vec<CutRow>> {
+    let mut q = conn.prepare("SELECT data FROM session_cuts WHERE route=?1 ORDER BY cut_id")?;
+    let rows = q
+        .query_map(params![route], |r| {
+            let data: Vec<u8> = r.get(0)?;
+            serde_json::from_slice(&data).map_err(|e| index_error(&e.to_string()))
+        })?
+        .collect();
+    rows
+}
+
+fn source_cut(conn: &rusqlite::Connection, row: CutRow) -> rusqlite::Result<Option<HubSourceCut>> {
+    if !row.local {
+        return Ok(None);
+    }
+    let Some(receiver) = cut_receiver(conn, row.cut_id)? else {
+        return Ok(None);
+    };
+    let mut handoff_q = conn.prepare("SELECT session_ref,state,failure_code FROM session_hub_handoff_progress WHERE cut_id=?1 ORDER BY session_ref")?;
+    let handoff = handoff_q
+        .query_map(params![row.cut_id], |r| {
+            let session = r.get::<_, Vec<u8>>(0)?;
+            let state: String = r.get(1)?;
+            let code: Option<String> = r.get(2)?;
+            Ok((
+                cut_hex(&session),
+                code.filter(|_| state == "failed")
+                    .map_or(state, |v| format!("failed:{v}")),
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let id = row.cut_id;
+    conn.query_row("SELECT state,objects,object_count,bytes,manifest_sha256,sealed_key,failure_code,release_outcome FROM session_hub_upload_jobs WHERE cut_id=?1", params![id], |r| {
+        let hash = r.get::<_, Option<Vec<u8>>>(4)?;
+        let key = r.get::<_, Option<Vec<u8>>>(5)?;
+        Ok(HubSourceCut {
+            row, receiver, handoff, upload_state: r.get(0)?, objects: r.get(1)?, object_count: r.get(2)?, bytes: r.get(3)?,
+            manifest_sha256: hash.map(|v| fixed_bytes(v, "bad hub manifest hash")).transpose()?,
+            sealed_key: key.map(|v| fixed_bytes(v, "bad hub sealed key")).transpose()?,
+            failure_code: r.get(6)?, release_outcome: r.get(7)?,
+        })
+    }).optional()
+}
+
+fn pending_source(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result<Option<CutRow>> {
+    if !is_hub_cut(conn, id)? {
+        return Ok(None);
+    }
+    Ok(cut_load(conn, id)?
+        .filter(|row| row.local && row.state == CutState::Pending && !row.abort_requested))
+}
+
+fn fail_source(conn: &rusqlite::Connection, id: [u8; 16], code: &str) -> rusqlite::Result<()> {
+    let Some(mut row) = pending_source(conn, id)? else {
+        return Ok(());
+    };
+    conn.execute(
+        "INSERT INTO session_hub_outstanding_deletes(cut_id,name,chunk_token,complete,held)
+        SELECT cut_id,name,chunk_token,complete,0 FROM session_hub_object_tokens WHERE cut_id=?1
+        ON CONFLICT(cut_id,name,chunk_token) DO NOTHING",
+        params![id],
+    )?;
+    conn.execute(
+        "UPDATE session_hub_upload_jobs SET state='failed',failure_code=?2 WHERE cut_id=?1",
+        params![id, code],
+    )?;
+    row.state = CutState::Failed;
+    row.fenced = false;
+    cut_save(conn, &row)?;
+    conn.execute(
+        "DELETE FROM session_cut_containers WHERE cut_id=?1",
+        params![id],
+    )?;
+    Ok(())
+}
+
+impl EngramStore {
+    pub fn cloud_session_cuts(&self) -> Result<Vec<CutRow>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| cut_rows(conn, "cloud"))
+            .map_err(Into::into)
+    }
+
+    pub fn hub_source_cuts(&self) -> Result<Vec<HubSourceCut>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut sources = Vec::new();
+                for row in cut_rows(conn, "hub")? {
+                    sources.extend(source_cut(conn, row)?);
+                }
+                Ok(sources)
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn hub_source_cut(&self, id: [u8; 16]) -> Result<Option<HubSourceCut>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                if !is_hub_cut(conn, id)? {
+                    return Ok(None);
+                }
+                cut_load(conn, id)?
+                    .map(|row| source_cut(conn, row))
+                    .transpose()
+                    .map(Option::flatten)
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn hub_source_upload_pending(&self, id: [u8; 16]) -> Result<bool, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| Ok(pending_source(conn, id)?.is_some()))
+            .map_err(Into::into)
+    }
+
+    pub fn recover_hub_source_uploads(&self) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            for row in cut_rows(conn, "hub")? {
+                if row.local && row.state == CutState::Pending {
+                    fail_source(conn, row.cut_id, "cut_upload_interrupted")?;
+                }
+            }
+            conn.execute(
+                "UPDATE session_hub_outstanding_deletes SET held=0 WHERE held=1",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn fail_hub_source_upload(&self, id: [u8; 16], code: &str) -> Result<(), EngramStoreError> {
+        self.with_session_change(None, |conn| fail_source(conn, id, code))
+    }
+
+    pub fn record_hub_source_token(
+        &self,
+        id: [u8; 16],
+        name: &str,
+        token: &str,
+    ) -> Result<bool, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            if pending_source(conn, id)?.is_none() {
+                return Ok(false);
+            }
+            conn.execute(
+                "INSERT INTO session_hub_object_tokens(cut_id,name,chunk_token) VALUES(?1,?2,?3)",
+                params![id, name, token],
+            )?;
+            Ok(true)
+        })
+    }
+
+    pub fn record_hub_source_chunk(
+        &self,
+        id: [u8; 16],
+        name: &str,
+        bytes: u64,
+    ) -> Result<bool, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            if pending_source(conn, id)?.is_none() { return Ok(false); }
+            if conn.execute("UPDATE session_hub_object_tokens SET bytes=bytes+?3 WHERE cut_id=?1 AND name=?2 AND complete=0", params![id,name,sql_u64(bytes)?])? != 1 {
+                return Err(index_error("hub upload chunk has no live object token"));
+            }
+            conn.execute("UPDATE session_hub_upload_jobs SET state='uploading',bytes=bytes+?2 WHERE cut_id=?1", params![id,sql_u64(bytes)?])?;
+            Ok(true)
+        })
+    }
+
+    pub fn complete_hub_source_object(
+        &self,
+        id: [u8; 16],
+        name: &str,
+    ) -> Result<bool, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            if pending_source(conn, id)?.is_none() { return Ok(false); }
+            if conn.execute("UPDATE session_hub_object_tokens SET complete=1 WHERE cut_id=?1 AND name=?2 AND complete=0 AND bytes>0", params![id,name])? != 1 {
+                return Err(index_error("hub upload completion has no live object token"));
+            }
+            conn.execute("UPDATE session_hub_upload_jobs SET objects=objects+1 WHERE cut_id=?1", params![id])?;
+            Ok(true)
+        })
+    }
+
+    pub fn finish_hub_source_upload(
+        &self,
+        id: [u8; 16],
+        hash: [u8; 32],
+        key: [u8; 80],
+    ) -> Result<bool, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let Some(mut row) = pending_source(conn, id)? else { return Ok(false); };
+            if conn.execute("UPDATE session_hub_upload_jobs SET manifest_sha256=?2,sealed_key=?3 WHERE cut_id=?1 AND objects=object_count AND manifest_sha256 IS NULL", params![id,hash,key.as_slice()])? != 1 {
+                return Err(index_error("hub upload cannot seal before every object completes"));
+            }
+            // `Published` is the shared store state for a completed source
+            // manifest; the hub door renders it as `sealed`.
+            row.state = CutState::Published;
+            cut_save(conn, &row)?;
+            Ok(true)
+        })
+    }
+
+    pub fn hub_outstanding_deletes(&self) -> Result<Vec<HubOutstandingDelete>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let mut q = conn.prepare("SELECT cut_id,name,chunk_token FROM session_hub_outstanding_deletes WHERE held=0 ORDER BY cut_id,name,chunk_token")?;
+            let deletes = q.query_map([], |r| Ok(HubOutstandingDelete {
+                cut_id: fixed_bytes(r.get(0)?, "bad hub delete cut id")?, name: r.get(1)?, chunk_token: r.get(2)?,
+            }))?.collect();
+            deletes
+        }).map_err(Into::into)
+    }
+
+    pub fn hub_outstanding_delete_count(&self) -> Result<u64, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM session_hub_outstanding_deletes",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn complete_hub_outstanding_delete(
+        &self,
+        delete: &HubOutstandingDelete,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM session_hub_outstanding_deletes WHERE cut_id=?1 AND name=?2 AND chunk_token=?3 AND held=0", params![delete.cut_id,delete.name,delete.chunk_token])?;
+            Ok(())
+        })
+    }
+
+    /// Only the fold/commit signer uses this set: hub reservations protect
+    /// local bytes and must never appear in a signed cloud commit.
+    pub fn session_cloud_commit_reservations(
+        &self,
+        session: [u8; 16],
+    ) -> Result<std::collections::BTreeSet<[u8; 16]>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| retention::cloud_commit_reservations(conn, session))
+            .map_err(Into::into)
+    }
+}
+
+pub(crate) fn local_hub_reservations(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<Vec<[u8; 16]>> {
+    let mut q = conn.prepare("SELECT cut_id FROM session_cut_containers i JOIN session_cuts c USING(cut_id) WHERE i.session_ref=?1 AND c.route='hub'")?;
+    let ids = q
+        .query_map(params![session], |r| {
+            fixed_bytes(r.get(0)?, "bad hub reservation cut id")
+        })?
+        .collect();
+    ids
+}
+
+pub(crate) fn prune_uploaded_wal(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    retention_floor: u64,
+) -> rusqlite::Result<()> {
+    if !local_session_schema_ready(conn)? {
+        // Historical stores can complete an older fold before the hub schema
+        // exists. That schema could not have installed a payload pin yet.
+        conn.execute(
+            "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq<?2",
+            params![session, sql_u64(retention_floor)?],
+        )?;
+        return Ok(());
+    }
+    // A pending hub cut covers every nonempty stream in its fenced container.
+    // Only post-floor records belong to the cut; lower payloads may still be
+    // pruned by ordinary folds. The upload commit saves the manifest hash and
+    // sealed key, ending the payload pin without dropping the trim reservation.
+    conn.execute(
+        "DELETE FROM session_wal_records AS w WHERE w.session_ref=?1 AND w.seq<?2
+        AND NOT EXISTS (
+            SELECT 1 FROM session_cut_containers i JOIN session_hub_upload_jobs j USING(cut_id)
+            JOIN session_record_index r ON r.session_ref=i.session_ref AND r.seq=w.seq
+            LEFT JOIN session_stream_floors f ON f.session_ref=r.session_ref AND f.stream=r.stream
+            WHERE i.session_ref=w.session_ref AND j.manifest_sha256 IS NULL AND j.state<>'failed'
+                AND r.end_offset>COALESCE(f.floor,0)
+        )",
+        params![session, sql_u64(retention_floor)?],
+    )?;
+    Ok(())
+}
