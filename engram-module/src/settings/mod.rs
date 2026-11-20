@@ -1,5 +1,5 @@
 //! Engram's user settings. Managed delivery uses the last usable snapshot;
-//! while activation is disabled, each operation still reads the legacy file.
+//! older daemons without settings delivery use a single startup file read.
 
 mod conversion;
 mod migration;
@@ -8,7 +8,7 @@ mod session;
 mod tests;
 
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, OnceLock, RwLock},
 };
 
@@ -22,9 +22,7 @@ use subc_protocol::config::{
 use crate::config::{self, ConfigError, EngramConfig};
 pub(crate) use session::Session;
 
-// Keep the legacy live reader untouched until managed delivery is activated.
-// The enabled startup path converts the user file before its first declaration.
-pub(crate) const ENABLE_MANAGED_SETTINGS: bool = false;
+pub(crate) const ENABLE_MANAGED_SETTINGS: bool = true;
 
 const SCHEMA_JSON: &str = include_str!("schema.json");
 const FIELDS: [&str; 3] = ["/meteredUploadOptin", "/restoreKinds", "/workerUrl"];
@@ -67,32 +65,10 @@ struct View {
 #[derive(Default)]
 pub(crate) struct Current {
     view: RwLock<View>,
-    live_file: OnceLock<PathBuf>,
 }
 
 impl Current {
     pub(crate) fn get(&self) -> Result<Arc<EngramConfig>, String> {
-        if let Some(path) = self.live_file.get() {
-            let result = read_file(path).map(Arc::new);
-            // The health probe reads the last observation without waiting on
-            // filesystem I/O. Unlike delivery, an invalid file refuses work
-            // instead of allowing the previous settings to remain in use.
-            let previous_error = {
-                let mut view = self.view.write().unwrap();
-                let previous_error = view.error.take();
-                *view = View {
-                    usable: result.as_ref().ok().cloned(),
-                    error: result.as_ref().err().cloned(),
-                };
-                previous_error
-            };
-            if let Err(reason) = &result {
-                if previous_error.as_ref() != Some(reason) {
-                    eprintln!("engram: config_invalid: {reason}");
-                }
-            }
-            return result;
-        }
         let view = self.view.read().unwrap();
         view.usable.clone().ok_or_else(|| {
             view.error
@@ -103,12 +79,6 @@ impl Current {
 
     pub(crate) fn error(&self) -> Option<String> {
         self.view.read().unwrap().error.clone()
-    }
-
-    pub(crate) fn refresh_file(&self) {
-        if self.live_file.get().is_some() {
-            let _ = self.get();
-        }
     }
 
     pub(crate) fn health_state(&self) -> (bool, Option<String>) {
@@ -147,29 +117,10 @@ impl Current {
     }
 }
 
-pub(crate) fn config_files(current: &Current, path: Option<&Path>) {
-    let Some(path) = path else {
-        eprintln!(
-            "engram: config home unresolvable; legacy settings cannot be read, running local-only"
-        );
-        current.replace(EngramConfig::default());
-        return;
-    };
+pub(crate) fn config_files(current: &Current, path: &Path) {
     match read_file(path) {
         Ok(config) => current.replace(config),
         Err(reason) => current.refuse(reason),
-    }
-}
-
-fn config_files_live(current: &Current, path: Option<&Path>) {
-    if let Some(path) = path {
-        current
-            .live_file
-            .set(path.to_owned())
-            .expect("settings source is selected once at startup");
-        current.refresh_file();
-    } else {
-        config_files(current, None);
     }
 }
 

@@ -1114,7 +1114,6 @@ impl EngramState {
     /// (or orphaned) across a process restart: the rows survive, so the
     /// derivation does.
     pub(crate) fn refresh_health_cache(&self) {
-        self.settings.refresh_file();
         self.refresh_health(true);
     }
 

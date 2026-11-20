@@ -137,6 +137,14 @@ pub(crate) struct TestDaemon {
 }
 
 impl TestDaemon {
+    /// Seed the file before launching Engram. This harness has no settings
+    /// delivery service, so Engram takes its one-time startup fallback.
+    pub(crate) fn write_startup_settings(&self, settings: Value) {
+        let path = self.temp_dir.join("config/cortexkit/engram.jsonc");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
+    }
+
     /// Share the router's control-channel (channel 0) request forwarding table.
     /// Supervised health probes need it to route RPCs to the modules they check.
     pub(crate) fn forwarding(&self) -> std::sync::Arc<subc_daemon::ForwardingTable> {
@@ -840,11 +848,24 @@ pub(crate) async fn open_engram_route_with_storage(
     open_route_on(start_daemon_with_storage().await).await
 }
 
+pub(crate) async fn open_engram_route_with_settings(
+    settings: Value,
+) -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32)) {
+    let daemon = start_daemon_with_storage().await;
+    daemon.write_startup_settings(settings);
+    open_route_on(daemon).await
+}
+
 /// `open_engram_route_with_storage` whose module's stderr is kept in the
 /// returned `ModuleLog`, for tests that assert on what the module logs.
 pub(crate) async fn open_engram_route_with_storage_logged(
 ) -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32), ModuleLog) {
-    let daemon = start_daemon_with_storage().await;
+    open_route_on_logged(start_daemon_with_storage().await).await
+}
+
+pub(crate) async fn open_route_on_logged(
+    daemon: TestDaemon,
+) -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32), ModuleLog) {
     let log = ModuleLog::default();
     let (module, consumer, route) = start_module_route_with(&daemon, Some(&log)).await;
     (daemon, module, consumer, route, log)

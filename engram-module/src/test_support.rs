@@ -108,7 +108,7 @@ fn hostile_home_config_is_not_read_by_module_unit_tests() {
     if std::env::var_os("ENGRAM_TEST_HOSTILE_HOME_CHILD").is_some() {
         let config = crate::config::default_path().unwrap();
         let state = crate::EngramState::default();
-        crate::settings::config_files(&state.settings, Some(&config));
+        crate::settings::config_files(&state.settings, &config);
         assert!(state.settings.error().is_none(), "read hostile HOME config");
         let status = state.status(&serde_json::json!({}));
         assert!(status.is_object());

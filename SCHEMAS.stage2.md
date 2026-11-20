@@ -99,19 +99,18 @@ ladder: `$XDG_CONFIG_HOME`; then, on Windows only, `%APPDATA%` or
 `%USERPROFILE%\AppData\Roaming`; then `$HOME/.config`. Empty variables count as
 unset. The daemon refuses a relative managed declaration path with
 `path_invalid`, and Engram reports that the settings need attention. All
-settings apply live; none are workspace or project settings. Managed settings
-delivery remains disabled. While managed delivery is disabled, Engram reads the
-file whenever work needs settings, so edits take effect without a restart.
+settings apply live; none are workspace or project settings. Engram uses the
+daemon's settings snapshot and applies new deliveries without a restart. On
+older daemons that do not support settings delivery, Engram reads the file
+once at startup.
 
-When managed settings delivery is enabled, startup converts a recognized old
-file in place before sending the daemon declaration: comments stay in place,
-the old `restoreKinds` map and retired keys are replaced, and the original bytes
-are saved owner-only in Engram's module data directory with a UTC-stamped
-`engram.jsonc.pre-settings-conversion-*` name. Replacement is atomic and keeps
-the user file's permissions. An unrecognized or unwritable file is left alone
-and reported in health without preventing startup. After managed delivery is
-enabled, Engram uses the daemon's snapshot, or reads once at startup on older
-daemons that do not support settings delivery.
+Startup converts a recognized old file in place before sending the daemon
+declaration or reading the file on an older daemon. Conversion preserves comments,
+replaces the old `restoreKinds` map with an array, and removes retired keys.
+It saves the original bytes owner-only in Engram's module data directory with
+a UTC-stamped `engram.jsonc.pre-settings-conversion-*` name. Replacement is
+atomic and keeps the user file's permissions. An unrecognized or unwritable
+file is left alone and reported in health without preventing startup.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

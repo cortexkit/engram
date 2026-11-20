@@ -324,10 +324,9 @@ fn parse_template(value: &serde_json::Value, field: &str) -> Result<String, Conf
 /// the daemon's `non_empty_os_var` does.
 ///
 /// `cortexkit_store_types::resolve_config_home` now publishes the daemon's
-/// ladder, but it returns a relative `.config` when no rung is set. This legacy
-/// reader instead returns `None`, and it accepts relative XDG values for
-/// compatibility. Replacing this function would change those behaviors, so the
-/// legacy copy remains while the managed path below uses the published helper.
+/// ladder, but it returns a relative `.config` when no rung is set. Capture
+/// and status lookups instead return `None` in this case, and accept relative
+/// XDG values for compatibility. Managed settings use the published helper.
 /// The platform guard is a parameter so both arms are testable from any host.
 #[cfg(not(test))]
 pub fn config_home() -> Option<PathBuf> {
@@ -360,7 +359,8 @@ pub(crate) fn config_home_from(
     env("HOME").map(|home| PathBuf::from(home).join(".config"))
 }
 
-/// The conventional config path: ~/.config/cortexkit/engram.jsonc.
+/// The settings file under the test's isolated config home.
+#[cfg(test)]
 pub fn default_path() -> Option<PathBuf> {
     Some(config_home()?.join("cortexkit/engram.jsonc"))
 }
