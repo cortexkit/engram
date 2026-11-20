@@ -1947,8 +1947,9 @@ impl EngramStore {
                     .get(&cut_hex(&item.session_ref))
                     .copied()
                     .ok_or_else(|| index_error("missing takeover sequence head"))?;
-                // A receiver that held this history before the move may retain a
-                // local floor above the manifest's, after verifying that they agree.
+                // A receiver that held this history before the move may keep a
+                // local floor above the manifest's floor. That's allowed once its
+                // local history has been checked to agree with the manifest.
                 read_source_range(conn, item, seq_head, None, take)
             })
             .map_err(Into::into)
