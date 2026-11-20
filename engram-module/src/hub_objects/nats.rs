@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{error::Error as _, sync::Arc, time::Duration};
 
 use async_nats::{
@@ -26,6 +28,8 @@ const READ_DEADLINE: Duration = Duration::from_secs(10);
 
 pub(crate) struct NatsHubObjects {
     connection: Connection,
+    #[cfg(test)]
+    fail_after_tombstone: AtomicBool,
 }
 
 enum Connection {
@@ -42,6 +46,8 @@ impl NatsHubObjects {
             .map_err(map_connection)?;
         Ok(Self {
             connection: Connection::Hub(Box::new(hub)),
+            #[cfg(test)]
+            fail_after_tombstone: AtomicBool::new(false),
         })
     }
 
@@ -49,7 +55,13 @@ impl NatsHubObjects {
     pub(super) fn direct(client: async_nats::Client) -> Self {
         Self {
             connection: Connection::Direct(client),
+            fail_after_tombstone: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_delete_after_tombstone(&self) {
+        self.fail_after_tombstone.store(true, Ordering::Relaxed);
     }
 
     fn snapshot(&self) -> Result<(async_nats::Client, jetstream::Context), HubError> {
@@ -283,13 +295,21 @@ impl HubObjects for NatsHubObjects {
     async fn delete(&self, name: &str, token: &ChunkToken) -> Result<(), HubError> {
         let (_, js) = self.snapshot()?;
         match raw_info(&js, name).await {
-            Ok(info) if info.deleted => return Err(HubError::NotFound),
+            Ok(info) if info.deleted => {
+                // The previous attempt may have stopped after writing the tombstone.
+                purge(&js, token).await?;
+                return Err(HubError::NotFound);
+            }
             Ok(_) | Err(HubError::VerifyFailed) => {}
             Err(error) => return Err(error),
         }
         // The name and token come from the delete row, not hub metadata.
         // A malformed token in the old metadata cannot widen the purge.
         publish_info(&js, wire_meta(name, token, None)).await?;
+        #[cfg(test)]
+        if self.fail_after_tombstone.swap(false, Ordering::Relaxed) {
+            return Err(HubError::Unavailable);
+        }
         purge(&js, token).await
     }
 

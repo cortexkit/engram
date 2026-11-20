@@ -210,17 +210,23 @@ impl HubObjects for MemoryHubObjects {
 
     async fn delete(&self, name: &str, token: &ChunkToken) -> Result<(), HubError> {
         let name = name.to_owned();
-        self.step(Operation::Tombstone, move |state| {
-            match state.objects.get_mut(&name) {
-                Some(meta @ (StoredMeta::Live(_) | StoredMeta::Malformed)) => {
-                    *meta = StoredMeta::Deleted
+        let already_deleted = self
+            .step(Operation::Tombstone, move |state| {
+                match state.objects.get_mut(&name) {
+                    Some(meta @ (StoredMeta::Live(_) | StoredMeta::Malformed)) => {
+                        *meta = StoredMeta::Deleted;
+                        Ok(false)
+                    }
+                    Some(StoredMeta::Deleted) => Ok(true),
+                    None => Err(HubError::NotFound),
                 }
-                None | Some(StoredMeta::Deleted) => return Err(HubError::NotFound),
-            }
-            Ok(())
-        })
-        .await?;
-        self.purge(Operation::DeletePurge, token).await
+            })
+            .await?;
+        self.purge(Operation::DeletePurge, token).await?;
+        if already_deleted {
+            return Err(HubError::NotFound);
+        }
+        Ok(())
     }
 
     async fn purge_chunks(&self, token: &ChunkToken) -> Result<(), HubError> {

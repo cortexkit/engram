@@ -130,7 +130,22 @@ async fn delayed_delete_and_disconnect_after_tombstone_are_distinct_faults() {
     gate.release();
     gate.finished().await;
     assert_eq!(hub.delete(NAME, &meta.token).await, Err(HubError::NotFound));
-    hub.purge_chunks(&meta.token).await.unwrap();
+    assert!(!hub.has_chunks(&meta.token));
+}
+
+#[tokio::test]
+async fn retry_delete_finishes_purge_after_tombstone_in_memory() {
+    let hub = MemoryHubObjects::default();
+    let meta = write(&hub, NAME, &[vec![7]]).await;
+    hub.inject(Operation::DeletePurge, Fault::Fail(HubError::Unavailable));
+    assert_eq!(
+        hub.delete(NAME, &meta.token).await,
+        Err(HubError::Unavailable)
+    );
+    assert_eq!(hub.info(NAME).await, Err(HubError::NotFound));
+    assert!(hub.has_chunks(&meta.token));
+
+    assert_eq!(hub.delete(NAME, &meta.token).await, Err(HubError::NotFound));
     assert!(!hub.has_chunks(&meta.token));
 }
 

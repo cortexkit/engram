@@ -9,7 +9,7 @@ use async_nats::{
     jetstream::{
         self,
         object_store::{GetErrorKind, ObjectInfo},
-        stream::{Config, DiscardPolicy},
+        stream::{Config, DiscardPolicy, LastRawMessageErrorKind},
     },
 };
 use base64::{engine::general_purpose::URL_SAFE, Engine};
@@ -277,6 +277,48 @@ async fn replace_meta(admin: &jetstream::Context, info: &ObjectInfo) {
         .unwrap()
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn retry_delete_finishes_purge_after_tombstone_on_nats() {
+    let (_servers, client, admin) = Server::launch().await;
+    let stream = admin.create_stream(cuts_config()).await.unwrap();
+    let adapter = NatsHubObjects::direct(client);
+    let meta = write(&adapter, NAME, &[vec![7]]).await;
+    let subject = format!("$O.cuts.C.{}", meta.token.as_str());
+    adapter.fail_next_delete_after_tombstone();
+    assert_eq!(
+        adapter.delete(NAME, &meta.token).await,
+        Err(HubError::Unavailable)
+    );
+    let stock = admin.get_object_store("cuts").await.unwrap();
+    assert!(stock.info(NAME).await.unwrap().deleted);
+    assert_eq!(
+        stream
+            .get_last_raw_message_by_subject(&subject)
+            .await
+            .unwrap()
+            .payload
+            .as_ref(),
+        &[7]
+    );
+
+    assert_eq!(
+        adapter.delete(NAME, &meta.token).await,
+        Err(HubError::NotFound)
+    );
+    assert_eq!(
+        stream
+            .get_last_raw_message_by_subject(&subject)
+            .await
+            .unwrap_err()
+            .kind(),
+        LastRawMessageErrorKind::NoMessageFound
+    );
+    assert_eq!(
+        adapter.delete(NAME, &meta.token).await,
+        Err(HubError::NotFound)
+    );
 }
 
 #[tokio::test]

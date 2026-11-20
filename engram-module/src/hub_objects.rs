@@ -80,8 +80,10 @@ pub(crate) trait HubObjects: Send + Sync {
     ) -> Result<(), HubError>;
     async fn get(&self, name: &str) -> Result<HubObject, HubError>;
     async fn info(&self, name: &str) -> Result<ObjectMeta, HubError>;
-    /// Tombstone the name and attempt to purge its recorded chunks. Even if
-    /// this reports not found, cleanup must still call `purge_chunks`.
+    /// Tombstone the name and purge its recorded chunks. A retry against a
+    /// tombstone finishes the purge before returning `NotFound`. Chunks can
+    /// also exist without metadata, so cleanup must still call `purge_chunks`
+    /// on `NotFound`.
     async fn delete(&self, name: &str, token: &ChunkToken) -> Result<(), HubError>;
     async fn purge_chunks(&self, token: &ChunkToken) -> Result<(), HubError>;
     async fn stream_info(&self) -> Result<StreamInfo, HubError>;
