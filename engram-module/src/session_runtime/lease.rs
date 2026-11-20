@@ -614,6 +614,7 @@ impl EngramState {
         }
         let cache = session_door::read_cache(self, ks, session_ref)?;
         let mut expected_head = None;
+        let mut extension = None;
         let verified =
             match read_current_session_token_classified(target, ks, session_ref, Some(&cache)) {
                 // An empty session has no existing cloud token or records to verify.
@@ -671,24 +672,45 @@ impl EngramState {
                             session_ref,
                             Some(identity),
                         );
-                        import_verified_session_head(
+                        extension = verify_local_session_extension(
                             store,
                             target,
                             ks,
                             session_ref,
-                            (&blob, &token),
+                            &token,
                             &cache,
-                            &mut |force| {
-                                fence.check(force)?;
-                                #[cfg(test)]
-                                TAKEOVER_VERIFY_WRITE_AUTHORITY.with(|hook| {
-                                    if let Some(hook) = hook.borrow_mut().as_mut() {
-                                        hook();
-                                    }
-                                });
-                                Ok(force.then(|| fence.status.clone().unwrap()))
-                            },
                         )?;
+                        let mut before_write = |force| {
+                            fence.check(force)?;
+                            #[cfg(test)]
+                            TAKEOVER_VERIFY_WRITE_AUTHORITY.with(|hook| {
+                                if let Some(hook) = hook.borrow_mut().as_mut() {
+                                    hook();
+                                }
+                            });
+                            Ok(force.then(|| fence.status.clone().unwrap()))
+                        };
+                        if extension.is_some() {
+                            save_takeover_binding(
+                                store,
+                                target,
+                                ks,
+                                session_ref,
+                                (&blob, &token),
+                                &cache,
+                                &mut before_write,
+                            )?;
+                        } else {
+                            import_verified_session_head(
+                                store,
+                                target,
+                                ks,
+                                session_ref,
+                                (&blob, &token),
+                                &cache,
+                                &mut before_write,
+                            )?;
+                        }
                         expected_head = Some(identity);
                         true
                     } else {
@@ -741,7 +763,7 @@ impl EngramState {
         ))?;
         let mut fence = TakeoverImportFence::new(store, target, ks, session_ref, expected_head);
         fence.check(true)?;
-        {
+        if extension.is_none() {
             let _lease = session_door::VERIFY_LEASE_LANE
                 .lock()
                 .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
@@ -799,9 +821,27 @@ impl EngramState {
                 "the acquired lease lapsed during takeover verification".into(),
             ));
         }
-        driver
-            .takeover_verified()
-            .map_err(|error| ("takeover_verify_failed".into(), format!("{error:?}")))?;
+        if let Some(extension) = extension {
+            let term = fence.checked.expect("authority checked above").0;
+            let publication = if used < quota {
+                engram_store::LeasePubOk::Ok
+            } else {
+                engram_store::LeasePubOk::QuotaBlocked
+            };
+            store
+                .finish_verified_takeover(
+                    session_ref,
+                    term,
+                    extension.state.as_ref(),
+                    extension.last_seq,
+                    publication,
+                )
+                .map_err(store_error)?;
+        } else {
+            driver
+                .takeover_verified()
+                .map_err(|error| ("takeover_verify_failed".into(), format!("{error:?}")))?;
+        }
         if let Ok(mut progress) = self.session_progress_health.lock() {
             progress.renewal_errors.remove(&session_ref);
         }

@@ -407,14 +407,20 @@ impl DeviceLease {
             .and_then(|c| c.bind_gen.checked_sub(1));
         // Taking requires an existing row. Even an operator-confirmed first
         // acquisition creates the container with the sole creation operation.
-        let request = if force && container.is_some() {
+        let request = if container.as_ref().is_some_and(|c| {
+            force
+                || self
+                    .key
+                    .as_ref()
+                    .is_some_and(|(_, _, device, _)| c.holder_device.0 != *device)
+        }) {
             SessionRequest::ContainerTake {
                 session_ref: Hex(session),
                 term: self.term,
                 instance_id: Hex(instance_id()),
                 expected_seq: head.seq,
                 expected_bind_gen: generation,
-                force: true,
+                force,
             }
         } else {
             SessionRequest::ContainerBind {

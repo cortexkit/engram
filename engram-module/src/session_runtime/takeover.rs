@@ -144,6 +144,195 @@ impl<'a> TakeoverImportFence<'a> {
     }
 }
 
+pub(crate) struct VerifiedSessionExtension {
+    pub(crate) state: Option<engram_store::SessionConfirmedState>,
+    pub(crate) last_seq: u64,
+}
+
+fn verified_retention_state(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    token: &engram_core::cloud::token::SignedToken,
+    cache: &session::read_cache::ReadCache,
+) -> Result<Option<engram_core::commit::SessionCommitV2>, (String, String)> {
+    let Some(reference) = &token.body.folded_commit else {
+        return Ok(None);
+    };
+    match session::state::read_authenticated_commit(target, ks, reference, Some(cache))
+        .map_err(takeover_mismatch)?
+    {
+        engram_core::commit::DecodedSessionCommit::V2(commit) => Ok(Some(commit.body)),
+        engram_core::commit::DecodedSessionCommit::V1(_) => Ok(None),
+    }
+}
+
+fn takeover_mismatch(detail: impl Into<String>) -> (String, String) {
+    ("takeover_verification_failed".into(), detail.into())
+}
+
+#[cfg(test)]
+fn before_takeover_record() {
+    TAKEOVER_VERIFY_BEFORE_RECORD.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+/// Compare the authenticated cloud prefix without making any local writes.
+/// A shorter history can still use the import path after its overlap agrees.
+pub(crate) fn verify_local_session_extension(
+    store: &engram_store::EngramStore,
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+    token: &engram_core::cloud::token::SignedToken,
+    cache: &session::read_cache::ReadCache,
+) -> Result<Option<VerifiedSessionExtension>, (String, String)> {
+    use engram_core::session_index::RunningSha256;
+    use std::collections::BTreeMap;
+
+    if store
+        .writer_uploaded_through(session_ref)
+        .map_err(store_error)?
+        .unwrap_or(0)
+        > token.body.last_seq
+    {
+        return Err(takeover_mismatch("cloud session coverage regressed"));
+    }
+    let retention = verified_retention_state(target, ks, token, cache)?;
+    let local_ends = store
+        .session_stream_offsets(session_ref)
+        .map_err(store_error)?;
+    let mut local_floors = BTreeMap::new();
+    for label in local_ends.keys() {
+        if let Some((floor, state)) = store
+            .session_stream_read_floor(session_ref, label)
+            .map_err(store_error)?
+        {
+            local_floors.insert(label.as_str(), (floor, state));
+        }
+    }
+    let mut running = BTreeMap::new();
+    for stream in retention.iter().flat_map(|state| &state.streams) {
+        let seed = RunningSha256::from_parts(stream.sha_chaining, &stream.sha_tail, stream.floor)
+            .ok_or_else(|| takeover_mismatch("invalid signed stream floor"))?;
+        if stream.floor > 0
+            && local_floors
+                .get(stream.label.as_str())
+                .is_none_or(|(floor, _)| *floor <= stream.floor)
+            && local_ends
+                .get(&stream.label)
+                .is_some_and(|end| *end >= stream.floor)
+        {
+            let local = store
+                .session_stream_midstate(session_ref, &stream.label, stream.floor)
+                .map_err(store_error)?;
+            if local.is_none_or(|state| {
+                state.sha_chaining != seed.chaining_value() || state.sha_tail != seed.tail()
+            }) {
+                return Err(takeover_mismatch(
+                    "local prefix disagrees with the signed cloud floor",
+                ));
+            }
+        }
+        running.insert(stream.label.clone(), seed);
+    }
+    let mut matched_floors = std::collections::BTreeSet::new();
+    for (label, (floor, local)) in &local_floors {
+        if let Some(seed) = running.get(*label).filter(|seed| seed.len() == *floor) {
+            if local.sha_chaining != seed.chaining_value() || local.sha_tail != seed.tail() {
+                return Err(takeover_mismatch(
+                    "local floor disagrees with the cloud floor",
+                ));
+            }
+            matched_floors.insert((*label).to_owned());
+        }
+    }
+    let heads =
+        session::state::visit_records(target, ks, &token.body, Some(cache), |seq, record| {
+            let sha = running.entry(record.stream.clone()).or_default();
+            sha.update(&record.bytes);
+            let end = sha.len();
+            let local_end = local_ends.get(&record.stream).copied().unwrap_or(0);
+            if let Some((floor, state)) = local_floors.get(record.stream.as_str()) {
+                if end == *floor {
+                    if state.sha_chaining != sha.chaining_value() || state.sha_tail != sha.tail() {
+                        return Err("local floor disagrees with cloud history".into());
+                    }
+                    matched_floors.insert(record.stream.clone());
+                }
+                if end <= *floor {
+                    return Ok(());
+                }
+                if record.offset < *floor {
+                    return Err("cloud record straddles the local floor".into());
+                }
+            }
+            let held = store
+                .read_held_session_wal(session_ref, seq)
+                .map_err(|error| error.to_string())?;
+            let agrees = if let Some(held) = held {
+                held == session::records::encode(&record)?
+            } else if local_end <= record.offset {
+                return Ok(());
+            } else {
+                store
+                    .session_record_index_matches(
+                        session_ref,
+                        seq,
+                        &record.stream,
+                        record.offset,
+                        sha,
+                    )
+                    .map_err(|error| error.to_string())?
+            };
+            if !agrees {
+                return Err("local session records diverge from cloud".into());
+            }
+            Ok(())
+        })
+        .map_err(takeover_mismatch)?;
+    for (label, (floor, _)) in local_floors {
+        if floor > heads.get(label).copied().unwrap_or(0) {
+            return Err(takeover_mismatch("local floor is above the cloud head"));
+        }
+        let cloud_floor = retention
+            .iter()
+            .flat_map(|state| &state.streams)
+            .find(|stream| stream.label == label)
+            .map_or(0, |stream| stream.floor);
+        if floor > cloud_floor && !matched_floors.contains(label) {
+            return Err(takeover_mismatch(
+                "local floor is not a cloud record boundary",
+            ));
+        }
+    }
+    for label in local_ends.keys() {
+        // A local suffix must start after the cloud sequence head, not occupy
+        // a gap that the cloud has already signed as covered by its floors.
+        let covered = store
+            .session_stream_covered_offset(session_ref, label, token.body.last_seq)
+            .map_err(store_error)?
+            .unwrap_or(0);
+        if covered > heads.get(label).copied().unwrap_or(0) {
+            return Err(takeover_mismatch("local suffix reuses a cloud sequence"));
+        }
+    }
+    if heads
+        .iter()
+        .any(|(label, head)| local_ends.get(label).copied().unwrap_or(0) < *head)
+    {
+        return Ok(None);
+    }
+    Ok(Some(VerifiedSessionExtension {
+        state: retention
+            .as_ref()
+            .map(|state| confirmed_session_state(state, token.body.last_seq)),
+        last_seq: token.body.last_seq,
+    }))
+}
+
 /// Import immutable authenticated records, fencing every local write batch.
 /// Retention-aware session commits (ESC2) retain original sequences and signed
 /// stream floors, including gaps left by compaction. Older commits (ESC1)
@@ -160,7 +349,7 @@ pub(crate) fn import_verified_session_head(
     cache: &session::read_cache::ReadCache,
     before_write: &mut impl FnMut(bool) -> Result<Option<serde_json::Value>, (String, String)>,
 ) -> Result<(), (String, String)> {
-    let (blob, token) = head;
+    let (_, token) = head;
     let local_end = store
         .session_wal_watermark(session_ref)
         .map_err(store_error)?;
@@ -178,17 +367,7 @@ pub(crate) fn import_verified_session_head(
     // them as the confirmed mirror and floor rows before importing, so
     // imported records chain from the signed floor state and trim refusals
     // work offline from the moment the lease is active.
-    let retention = match &token.body.folded_commit {
-        Some(reference) => {
-            match session::state::read_authenticated_commit(target, ks, reference, Some(cache))
-                .map_err(|error| ("takeover_verification_failed".into(), error))?
-            {
-                engram_core::commit::DecodedSessionCommit::V2(commit) => Some(commit.body),
-                engram_core::commit::DecodedSessionCommit::V1(_) => None,
-            }
-        }
-        None => None,
-    };
+    let retention = verified_retention_state(target, ks, token, cache)?;
     before_write(true)?;
     if let Some(state) = &retention {
         store
@@ -201,11 +380,7 @@ pub(crate) fn import_verified_session_head(
     let offsets =
         session::state::visit_records(target, ks, &token.body, Some(cache), |seq, record| {
             #[cfg(test)]
-            TAKEOVER_VERIFY_BEFORE_RECORD.with(|hook| {
-                if let Some(hook) = hook.borrow_mut().as_mut() {
-                    hook();
-                }
-            });
+            before_takeover_record();
             before_write(false).map_err(|(_, detail)| detail)?;
             if store
                 .get_lease_state(session_ref)
@@ -250,6 +425,22 @@ pub(crate) fn import_verified_session_head(
     store
         .put_writer_uploaded_through(session_ref, token.body.last_seq)
         .map_err(store_error)?;
+    save_takeover_binding(store, target, ks, session_ref, head, cache, before_write)
+}
+
+pub(crate) fn save_takeover_binding(
+    store: &engram_store::EngramStore,
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+    head: (
+        &engram_core::cloud::token::TokenBlob,
+        &engram_core::cloud::token::SignedToken,
+    ),
+    cache: &session::read_cache::ReadCache,
+    before_write: &mut impl FnMut(bool) -> Result<Option<serde_json::Value>, (String, String)>,
+) -> Result<(), (String, String)> {
+    let (blob, token) = head;
     let mut union = engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
         &token.body,
         None,

@@ -1596,6 +1596,7 @@ pub(crate) mod fold_scale_worker {
                 })
                 .collect(),
             input_first_seq: saved.retention_floor,
+            sparse_sequences: None,
             input_records: vec![],
         };
         let mut slabs: BTreeSet<_> = plan

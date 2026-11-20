@@ -6,6 +6,7 @@ struct Replay<'a, F> {
     seq: u64,
     offsets: BTreeMap<String, u64>,
     streams: Option<&'a [SessionStream]>,
+    folded_limit: Option<u64>,
     visit: F,
 }
 
@@ -19,13 +20,16 @@ impl<F: FnMut(u64, super::super::records::Record) -> Result<(), String>> Replay<
     ) -> Result<(), String> {
         let records = super::super::records::decode(raw)?;
         let first = first.unwrap_or(self.seq.checked_add(1).ok_or("session_sequence_overflow")?);
-        if first <= self.seq {
+        if first <= self.seq || (self.streams.is_none() && first != self.seq + 1) {
             return Err("session_fold_sequence_invalid".into());
         }
         let last = first
             .checked_add(records.len() as u64)
             .and_then(|v| v.checked_sub(1))
             .ok_or("session_sequence_overflow")?;
+        if folded && self.folded_limit.is_some_and(|limit| last > limit) {
+            return Err("session_fold_record_count_invalid".into());
+        }
         if let Some(summary) = summary {
             if last != summary.last_seq {
                 return Err("session_summary_record_count_invalid".into());
@@ -92,6 +96,7 @@ pub(super) fn visit_records(
             .map(|s| (s.label.clone(), s.floor))
             .collect(),
         streams,
+        folded_limit: decoded.as_ref().map(|c| c.history().folded_seq),
         visit,
     };
     if let Some(decoded) = &decoded {
@@ -148,7 +153,7 @@ pub(super) fn visit_records(
             let raw = read_reference_cached(target, ks, reference, ObjectType::Slab, cache)?;
             replay.slab(&raw, streams.map(|_| commit.retention_floor), None, true)?;
         }
-        if replay.seq != commit.folded_seq {
+        if (streams.is_none() || commit.open_slab.is_some()) && replay.seq != commit.folded_seq {
             return Err("session_fold_record_count_invalid".into());
         }
         if let Some(streams) = streams {
@@ -157,6 +162,10 @@ pub(super) fn visit_records(
                     return Err("session_stream_signed_end_mismatch".into());
                 }
             }
+            // The signed head can include sequences whose payload ended at or
+            // below a signed floor. Continuity through every signed stream end
+            // above proves the fold did not omit any readable bytes.
+            replay.seq = commit.folded_seq;
         }
     }
     for reference in &body.tails {

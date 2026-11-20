@@ -172,12 +172,6 @@ impl EngramState {
                 BACKUP_WIPE_PENDING_SESSION_DETAIL.into(),
             ));
         }
-        if Self::session_needs_floor_upload(store, session_ref).map_err(store_error)? {
-            return Err((
-                "unavailable".into(),
-                "waiting for a later engram build to upload history whose start was trimmed".into(),
-            ));
-        }
         {
             let _guard = FOLD_RECOVERY_LANE
                 .lock()
@@ -229,7 +223,7 @@ impl EngramState {
             }
         }
         if let Err((code, reason)) = &result {
-            if reason.starts_with("writer_defect:") {
+            if reason.starts_with("writer_defect:") || reason.starts_with("first_copy_floor_") {
                 return Err(self.persist_session_writer_stop(store, session_ref, reason.clone()));
             }
             if matches!(
@@ -679,6 +673,8 @@ impl EngramState {
         );
         let base = read_current_session_token(target, ks, session_ref)
             .map_err(|error| ("writer_token_failed".into(), error))?;
+        let first_copy_floor = base.is_none()
+            && Self::session_has_nonzero_floor(store, session_ref).map_err(store_error)?;
         let head_last_seq = base.as_ref().map_or(0, |(_, token)| token.body.last_seq);
         let no_completed_tails = !store
             .completed_tail_uploads(session_ref)
@@ -697,14 +693,15 @@ impl EngramState {
             .map_err(|error| ("writer_barrier_failed".into(), error.to_string()))?;
         writer.persist_watermark(store).map_err(store_error)?;
         let pending_tail = store.pending_tail_claim(session_ref).map_err(store_error)?;
-        let local_backlog = if no_completed_tails
+        let local_backlog = if !first_copy_floor
+            && no_completed_tails
             && !pending_tail.is_some_and(|claim| claim.last_seq > head_last_seq)
         {
             writer.local_backlog()
         } else {
             None
         };
-        let uploaded = if local_backlog.is_some() {
+        let uploaded = if first_copy_floor || local_backlog.is_some() {
             0
         } else {
             writer
@@ -721,7 +718,12 @@ impl EngramState {
         let fold_for_trim = writer.fold_due(now)
             && session_trim_pending(store, session_ref)
                 .map_err(|error| ("writer_fold_failed".into(), error))?;
-        if local_backlog.is_none() && completed.is_empty() && !force_fold && !fold_for_trim {
+        if !first_copy_floor
+            && local_backlog.is_none()
+            && completed.is_empty()
+            && !force_fold
+            && !fold_for_trim
+        {
             writer.persist_fold_state(store).map_err(store_error)?;
             // No ordinary fold is due, so this pass may take one bounded
             // compaction step. Each pass and each completed step raise the
@@ -817,7 +819,8 @@ impl EngramState {
         // for example after a takeover inherits a long interval or after a
         // crash before the counters were saved. The cloud refuses a header
         // past the limit unless it is a fold, so a full interval forces one.
-        let fold_due = local_backlog.is_some()
+        let fold_due = first_copy_floor
+            || local_backlog.is_some()
             || writer.fold_due(now)
             || force_fold
             || header_interval_full(&status);
@@ -853,6 +856,32 @@ impl EngramState {
             // the cloud plane to the retention version; until then the fold
             // stays ESC1 exactly as before.
             let plane_version = session_plane_version(target);
+            let input = if first_copy_floor {
+                if engram_core::session_plane::require_session_retention_plane(plane_version)
+                    .is_err()
+                {
+                    return Err((
+                        "writer_fold_failed".into(),
+                        "first_copy_floor_plane_version_unsupported".into(),
+                    ));
+                }
+                body.last_seq = store
+                    .session_wal_watermark(session_ref)
+                    .map_err(store_error)?;
+                let records = session::state::first_copy_records(
+                    store,
+                    session_ref,
+                    body.last_seq,
+                    writer_fold_limits().tail_byte_budget,
+                )
+                .map_err(|reason| ("writer_fold_failed".into(), reason))?;
+                session::state::FoldInput::FirstCopy(records)
+            } else {
+                local_backlog.map_or(
+                    session::state::FoldInput::UploadedTails,
+                    session::state::FoldInput::LocalBacklog,
+                )
+            };
             let incremental = session::state::plan_incremental_fold_with_plane(
                 target,
                 ks,
@@ -861,10 +890,7 @@ impl EngramState {
                 store,
                 &archive_refs,
                 writer_fold_limits(),
-                local_backlog.map_or(
-                    session::state::FoldInput::UploadedTails,
-                    session::state::FoldInput::LocalBacklog,
-                ),
+                input,
                 plane_version,
             )
             .map_err(session_fold_error)?;

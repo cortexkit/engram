@@ -241,7 +241,10 @@ pub(crate) fn persistable_writer_fold(
         .enumerate()
         .map(|(at, record)| {
             Ok((
-                incremental.input_first_seq + at as u64,
+                incremental
+                    .sparse_sequences
+                    .as_ref()
+                    .map_or(incremental.input_first_seq + at as u64, |seqs| seqs[at]),
                 session::records::encode(record)?,
             ))
         })
