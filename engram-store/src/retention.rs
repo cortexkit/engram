@@ -644,8 +644,11 @@ impl EngramStore {
 
     /// The module's takeover verifier activates the rechecked lease and
     /// retires its accepted import marker together, but never retires the
-    /// marker for a forced acquisition. A verified local extension may also
-    /// adopt the cloud prefix without importing any records.
+    /// marker for a forced acquisition. When the local history already holds
+    /// everything in the cloud copy and more (checked record by record before
+    /// this call), activation records the cloud's position as already
+    /// uploaded and imports no records; only the local suffix past it is
+    /// uploaded afterwards.
     pub fn finish_verified_takeover(
         &self,
         session: [u8; 16],
