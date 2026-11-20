@@ -1076,7 +1076,7 @@ fn release_without_a_lease_changes_the_row_but_keeps_the_confirmed_reservation()
 }
 
 #[test]
-fn all_retention_tables_are_account_scoped_and_checkpoint_rows_are_not_imported() {
+fn cloud_retention_tables_are_account_scoped_and_checkpoint_rows_are_not_imported() {
     let f = fixture();
     let s = &f.store;
     s.seal_session_cut([1; 16], &[item(s)], [2; 16]).unwrap();
@@ -1086,7 +1086,6 @@ fn all_retention_tables_are_account_scoped_and_checkpoint_rows_are_not_imported(
     s.clear_for_unenroll().unwrap();
     for table in [
         "session_confirmed_state",
-        "session_stream_floors",
         "session_checkpoints",
         "session_trim_requests",
         "session_released_cuts",
@@ -1104,6 +1103,14 @@ fn all_retention_tables_are_account_scoped_and_checkpoint_rows_are_not_imported(
             "{table}"
         );
     }
+    assert_eq!(
+        s.inner
+            .with_conn(|conn| floor_state(conn, SESSION, STREAM))
+            .unwrap()
+            .map(|floor| floor.0),
+        Some(0),
+        "the local floor survives unenroll"
+    );
     mirror(
         s,
         &SessionConfirmedState {

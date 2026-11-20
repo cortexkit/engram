@@ -36,6 +36,8 @@ use std::collections::BTreeMap;
 
 mod retention;
 pub use retention::*;
+mod enrollment;
+mod hub_cuts;
 
 const NS: &str = "engram";
 // Published generation manifests use the v1 whole-object encoding on the wire.
@@ -126,7 +128,7 @@ where
 }
 
 // Payload pruning must not rewind either the allocator or the admission head.
-const SESSION_WAL_HEAD_SQL: &str = "SELECT MAX(COALESCE((SELECT MAX(seq) FROM session_wal_records WHERE session_ref=?1),0),COALESCE((SELECT uploaded_through FROM writer_upload_watermarks WHERE session_ref=?1),0))";
+const SESSION_WAL_HEAD_SQL: &str = "SELECT MAX(COALESCE((SELECT MAX(seq) FROM session_wal_records WHERE session_ref=?1),0),COALESCE((SELECT uploaded_through FROM writer_upload_watermarks WHERE session_ref=?1),0),COALESCE((SELECT floor FROM session_sequence_floors WHERE session_ref=?1),0))";
 
 const GENERATION_COLUMNS: &str = "device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy, entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json, created_at, published, generation_closure_objects, generation_closure_entries_json, reused_objects, new_objects, new_bytes, generation_entry_new_json";
 
@@ -191,24 +193,13 @@ const STORE_OWNED_TABLE_PREFIX: &str = "cortexkit_";
 /// not have.
 const UNENROLL_FLOORED_TABLE: &str = "generation_seq_watermark";
 
-/// Tables holding session-cut state that is only meaningful while the cloud
-/// account exists, cleared when a purge completes. Listed child-first:
-/// `session_cut_containers` references `session_cuts`.
-const CUT_COORDINATION_TABLES: [&str; 5] = [
-    "session_cut_cancelled_floors",
-    "session_released_cuts",
-    "session_cut_containers",
-    "session_handed_off",
-    "session_cuts",
-];
-
 /// The daemon half of the backup wipe keeps these tables untouched: the
 /// enrollment and key-rotation intents, the restore journal, the verify
 /// history, the capture-attempt gauge and the account's purge markers. Agent
 /// sync has no tables in this store. The generation
 /// allocator row is kept but reset; see `wipe_backup_plane_rows`. The
 /// pending-wipe marker is removed by the transaction that performs the wipe.
-const BACKUP_WIPE_KEPT_TABLES: [&str; 15] = [
+const BACKUP_WIPE_KEPT_TABLES: [&str; 16] = [
     "backup_plane_wipe_pending",
     "backup_wipe_journal",
     "capture_attempt_latch",
@@ -224,6 +215,7 @@ const BACKUP_WIPE_KEPT_TABLES: [&str; 15] = [
     "restore_unit_runs",
     "rotation_wal",
     "scheduled_verify_runs",
+    "session_hub_outstanding_deletes",
 ];
 
 /// Backup-plane tables the backup wipe empties by name: published and staged
@@ -234,9 +226,9 @@ const BACKUP_WIPE_KEPT_TABLES: [&str; 15] = [
 ///
 /// Session and container state is not listed here: every table with a
 /// `session_ref` column is emptied, so a session table a later migration adds
-/// is wiped without being named. `root_store` and the cut tables without a
-/// `session_ref` column are covered by `BACKUP_WIPE_SESSION_TABLES` and
-/// `CUT_COORDINATION_TABLES`.
+/// is wiped without being named. `root_store` is covered by
+/// `BACKUP_WIPE_SESSION_TABLES`; shared cut tables are classified for
+/// route-aware clearing in `hub_cuts`.
 const BACKUP_WIPE_PLANE_TABLES: [&str; 17] = [
     "generations",
     "generation_status_counts",
@@ -1412,6 +1404,10 @@ const MIGRATIONS: &[Migration] = &[
             CHECK((phase = 'complete') = (result_json IS NOT NULL))
         ) STRICT;
         "#,
+    },
+    Migration {
+        version: 61,
+        statements: hub_cuts::MIGRATION_61,
     },
 ];
 
@@ -2873,12 +2869,15 @@ fn has_session_ref_column(
 /// the wipe rather than guessing, so a table a later migration adds without a
 /// `session_ref` column has to be placed in one of the lists above.
 fn backup_wipe_tables(conn: &rusqlite::Connection) -> Result<Vec<String>, rusqlite::Error> {
+    let local_schema = hub_cuts::local_session_schema_ready(conn)?;
     let mut session_tables = Vec::new();
     for table in module_tables(conn)? {
-        let listed = BACKUP_WIPE_KEPT_TABLES.contains(&table.as_str())
+        let route_cut = hub_cuts::is_route_cleared_cut_table(&table);
+        let listed = (local_schema && (hub_cuts::is_kept_local_session_table(&table) || route_cut))
+            || (!local_schema && route_cut)
+            || BACKUP_WIPE_KEPT_TABLES.contains(&table.as_str())
             || BACKUP_WIPE_PLANE_TABLES.contains(&table.as_str())
-            || BACKUP_WIPE_SESSION_TABLES.contains(&table.as_str())
-            || CUT_COORDINATION_TABLES.contains(&table.as_str());
+            || BACKUP_WIPE_SESSION_TABLES.contains(&table.as_str());
         if listed {
             continue;
         }
@@ -2887,12 +2886,14 @@ fn backup_wipe_tables(conn: &rusqlite::Connection) -> Result<Vec<String>, rusqli
         }
         session_tables.push(table);
     }
-    // Cut children before `session_cuts`, which they reference; then the
-    // derived per-session tables, and the backup plane last.
-    Ok(CUT_COORDINATION_TABLES
+    // With hub routes, shared cut tables are cleared row-by-row. An older
+    // migration prefix retains the original whole-table wipe, including WAL.
+    Ok(hub_cuts::ROUTE_CLEARED_CUT_TABLES
         .iter()
-        .chain(BACKUP_WIPE_SESSION_TABLES.iter())
-        .map(|table| (*table).to_string())
+        .filter(|_| !local_schema)
+        .copied()
+        .chain(BACKUP_WIPE_SESSION_TABLES.iter().copied())
+        .map(str::to_string)
         .chain(session_tables)
         .chain(
             BACKUP_WIPE_PLANE_TABLES
@@ -2915,6 +2916,10 @@ fn backup_wipe_tables(conn: &rusqlite::Connection) -> Result<Vec<String>, rusqli
 /// device stays enrolled to the same account.
 fn wipe_backup_plane_rows(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
     let tables = backup_wipe_tables(conn)?;
+    if hub_cuts::local_session_schema_ready(conn)? {
+        hub_cuts::preserve_local_session_state(conn)?;
+        hub_cuts::clear_cloud_cut_coordination(conn)?;
+    }
     clear_session_authority_v3_rows(conn, None)?;
     for table in tables {
         conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
@@ -7242,370 +7247,6 @@ impl EngramStore {
         Ok(())
     }
 
-    // ---- lifecycle ceremony state ---------------------------------------
-
-    pub fn put_pending_enrollment(
-        &self,
-        row: &PendingEnrollmentRow,
-    ) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            let existing: Option<Vec<u8>> = conn
-                .query_row("SELECT request_digest FROM pending_enrollment WHERE id = 1", [], |r| r.get(0))
-                .optional()?;
-            if existing.is_some() {
-                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                    std::io::Error::other("an enrollment request is already active"),
-                )));
-            }
-            conn.execute(
-                "INSERT INTO pending_enrollment(id,account_id,request_digest,request_blob,ephemeral_secret,device_seed,created_at)
-                 VALUES(1,?1,?2,?3,?4,?5,unixepoch())",
-                params![row.account_id, row.request_digest, row.request_blob, row.ephemeral_secret, row.device_seed],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    pub fn pending_enrollment(&self) -> Result<Option<PendingEnrollmentRow>, EngramStoreError> {
-        self.inner.with_conn(|conn| {
-            let row = conn.query_row(
-                "SELECT account_id,request_digest,request_blob,ephemeral_secret,device_seed FROM pending_enrollment WHERE id = 1",
-                [],
-                |r| Ok((
-                    r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?,
-                    r.get::<_, Vec<u8>>(3)?, r.get::<_, Vec<u8>>(4)?,
-                )),
-            ).optional()?;
-            row.map(|(account, digest, blob, ephemeral, device)| {
-                fn fixed<const N: usize>(value: Vec<u8>, label: &str) -> Result<[u8; N], rusqlite::Error> {
-                    value.try_into().map_err(|_| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(label))))
-                }
-                Ok(PendingEnrollmentRow {
-                    account_id: fixed(account, "invalid pending account")?,
-                    request_digest: fixed(digest, "invalid pending digest")?,
-                    request_blob: blob,
-                    ephemeral_secret: fixed(ephemeral, "invalid pending ephemeral secret")?,
-                    device_seed: fixed(device, "invalid pending device seed")?,
-                })
-            }).transpose()
-        }).map_err(Into::into)
-    }
-
-    pub fn clear_pending_enrollment(
-        &self,
-        request_digest: [u8; 32],
-    ) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            conn.execute(
-                "DELETE FROM pending_enrollment WHERE request_digest = ?1",
-                params![request_digest],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    pub fn put_enrollment_challenge(
-        &self,
-        row: &EnrollmentChallengeRow,
-    ) -> Result<(), EngramStoreError> {
-        let now = unix_now();
-        self.with_conn_fenced(|conn| {
-            conn.execute(
-                "DELETE FROM enrollment_challenges WHERE expires_at <= ?1",
-                params![now],
-            )?;
-            conn.execute(
-                "DELETE FROM enrollment_intents WHERE expires_at <= ?1",
-                params![now],
-            )?;
-            let active: i64 =
-                conn.query_row("SELECT COUNT(*) FROM enrollment_challenges", [], |r| {
-                    r.get(0)
-                })?;
-            if active >= MAX_ACTIVE_ENROLLMENT_CHALLENGES {
-                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                    std::io::Error::other("too many enrollment ceremonies are active"),
-                )));
-            }
-            conn.execute(
-                "INSERT INTO enrollment_challenges(
-                    challenge_id,account_id,request_digest,request_blob,challenge_blob,
-                    responder_ephemeral_secret,transcript_hash,responder_signing_public,
-                    created_at,expires_at
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                params![
-                    row.challenge_id,
-                    row.account_id,
-                    row.request_digest,
-                    row.request_blob,
-                    row.challenge_blob,
-                    row.responder_ephemeral_secret,
-                    row.transcript_hash,
-                    row.responder_signing_public,
-                    row.created_at,
-                    row.expires_at,
-                ],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    pub fn enrollment_challenge_for_request(
-        &self,
-        request_digest: [u8; 32],
-    ) -> Result<Option<EnrollmentChallengeRow>, EngramStoreError> {
-        let now = unix_now();
-        let challenge_id = self
-            .inner
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT challenge_id FROM enrollment_challenges
-                     WHERE request_digest=?1 AND expires_at > ?2
-                     ORDER BY created_at DESC LIMIT 1",
-                    params![request_digest, now],
-                    |row| row.get::<_, Vec<u8>>(0),
-                )
-                .optional()
-            })?
-            .map(|value| fixed_bytes(value, "challenge id"))
-            .transpose()?;
-        challenge_id
-            .map(|id| self.enrollment_challenge(id))
-            .transpose()
-            .map(|value| value.flatten())
-    }
-
-    pub fn enrollment_challenge(
-        &self,
-        challenge_id: [u8; 32],
-    ) -> Result<Option<EnrollmentChallengeRow>, EngramStoreError> {
-        let now = unix_now();
-        self.inner
-            .with_conn(|conn| {
-                let row = conn
-                    .query_row(
-                        "SELECT challenge_id,account_id,request_digest,request_blob,challenge_blob,
-                                responder_ephemeral_secret,transcript_hash,responder_signing_public,
-                                created_at,expires_at
-                         FROM enrollment_challenges
-                         WHERE challenge_id=?1 AND expires_at > ?2",
-                        params![challenge_id, now],
-                        |r| {
-                            Ok((
-                                r.get::<_, Vec<u8>>(0)?,
-                                r.get::<_, Vec<u8>>(1)?,
-                                r.get::<_, Vec<u8>>(2)?,
-                                r.get::<_, Vec<u8>>(3)?,
-                                r.get::<_, Vec<u8>>(4)?,
-                                r.get::<_, Vec<u8>>(5)?,
-                                r.get::<_, Vec<u8>>(6)?,
-                                r.get::<_, Vec<u8>>(7)?,
-                                r.get::<_, i64>(8)?,
-                                r.get::<_, i64>(9)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
-                row.map(
-                    |(
-                        challenge_id,
-                        account_id,
-                        request_digest,
-                        request_blob,
-                        challenge_blob,
-                        responder_ephemeral_secret,
-                        transcript_hash,
-                        responder_signing_public,
-                        created_at,
-                        expires_at,
-                    )| {
-                        Ok(EnrollmentChallengeRow {
-                            challenge_id: fixed_bytes(challenge_id, "challenge id")?,
-                            account_id: fixed_bytes(account_id, "challenge account")?,
-                            request_digest: fixed_bytes(
-                                request_digest,
-                                "challenge request digest",
-                            )?,
-                            request_blob,
-                            challenge_blob,
-                            responder_ephemeral_secret: fixed_bytes(
-                                responder_ephemeral_secret,
-                                "challenge ephemeral secret",
-                            )?,
-                            transcript_hash: fixed_bytes(transcript_hash, "challenge transcript")?,
-                            responder_signing_public: fixed_bytes(
-                                responder_signing_public,
-                                "challenge responder key",
-                            )?,
-                            created_at,
-                            expires_at,
-                        })
-                    },
-                )
-                .transpose()
-            })
-            .map_err(Into::into)
-    }
-
-    /// Persist one ceremony and consume its matching challenge atomically.
-    /// Retries must preserve every intent field, not merely its signed record.
-    pub fn put_enrollment_intent(&self, row: &EnrollmentIntentRow) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            let values = params![row.challenge_id, row.account_id, row.request_digest, row.request_blob,
-                row.challenge_blob, row.responder_ephemeral_secret, row.transcript_hash,
-                row.responder_signing_public, row.initiator_signing_public, row.initiator_ephemeral_public,
-                row.expected_head, sql_u64(row.expected_seq)?, row.new_pseudonym, row.record_wire,
-                row.created_at, row.expires_at];
-            let exists = conn.query_row("SELECT EXISTS(SELECT 1 FROM enrollment_intents WHERE challenge_id=?1)", params![row.challenge_id], |r| r.get::<_, bool>(0))?;
-            if exists {
-                let identical = conn.query_row("SELECT EXISTS(SELECT 1 FROM enrollment_intents WHERE
-                    challenge_id=?1 AND account_id=?2 AND request_digest=?3 AND request_blob=?4
-                    AND challenge_blob=?5 AND responder_ephemeral_secret=?6 AND transcript_hash=?7
-                    AND responder_signing_public=?8 AND initiator_signing_public=?9 AND initiator_ephemeral_public=?10
-                    AND expected_head=?11 AND expected_seq=?12 AND new_pseudonym=?13 AND record_wire=?14
-                    AND created_at=?15 AND expires_at=?16)", values, |r| r.get::<_, bool>(0))?;
-                return if identical { Ok(()) } else { Err(store_conflict("enrollment intent ceremony changed")) };
-            }
-            let consumed = conn.execute("DELETE FROM enrollment_challenges WHERE challenge_id=?1
-                AND account_id=?2 AND request_digest=?3 AND request_blob=?4 AND challenge_blob=?5
-                AND responder_ephemeral_secret=?6 AND transcript_hash=?7 AND responder_signing_public=?8",
-                params![row.challenge_id, row.account_id, row.request_digest, row.request_blob, row.challenge_blob,
-                    row.responder_ephemeral_secret, row.transcript_hash, row.responder_signing_public])?;
-            if consumed != 1 { return Err(store_conflict("enrollment challenge absent or ceremony changed")); }
-            conn.execute("INSERT INTO enrollment_intents(challenge_id,account_id,request_digest,request_blob,
-                challenge_blob,responder_ephemeral_secret,transcript_hash,responder_signing_public,
-                initiator_signing_public,initiator_ephemeral_public,expected_head,expected_seq,new_pseudonym,
-                record_wire,created_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)", values)?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    pub fn enrollment_intent(
-        &self,
-        challenge_id: [u8; 32],
-    ) -> Result<Option<EnrollmentIntentRow>, EngramStoreError> {
-        let now = unix_now();
-        self.inner
-            .with_conn(|conn| {
-                let row = conn
-                    .query_row(
-                        "SELECT challenge_id,account_id,request_digest,request_blob,challenge_blob,
-                                responder_ephemeral_secret,transcript_hash,responder_signing_public,
-                                initiator_signing_public,initiator_ephemeral_public,expected_head,
-                                expected_seq,new_pseudonym,record_wire,created_at,expires_at
-                         FROM enrollment_intents
-                         WHERE challenge_id=?1 AND expires_at > ?2",
-                        params![challenge_id, now],
-                        |r| {
-                            Ok((
-                                r.get::<_, Vec<u8>>(0)?,
-                                r.get::<_, Vec<u8>>(1)?,
-                                r.get::<_, Vec<u8>>(2)?,
-                                r.get::<_, Vec<u8>>(3)?,
-                                r.get::<_, Vec<u8>>(4)?,
-                                r.get::<_, Vec<u8>>(5)?,
-                                r.get::<_, Vec<u8>>(6)?,
-                                r.get::<_, Vec<u8>>(7)?,
-                                r.get::<_, Vec<u8>>(8)?,
-                                r.get::<_, Vec<u8>>(9)?,
-                                r.get::<_, Vec<u8>>(10)?,
-                                r.get::<_, i64>(11)?,
-                                r.get::<_, Vec<u8>>(12)?,
-                                r.get::<_, Vec<u8>>(13)?,
-                                r.get::<_, i64>(14)?,
-                                r.get::<_, i64>(15)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
-                row.map(
-                    |(
-                        challenge_id,
-                        account_id,
-                        request_digest,
-                        request_blob,
-                        challenge_blob,
-                        responder_ephemeral_secret,
-                        transcript_hash,
-                        responder_signing_public,
-                        initiator_signing_public,
-                        initiator_ephemeral_public,
-                        expected_head,
-                        expected_seq,
-                        new_pseudonym,
-                        record_wire,
-                        created_at,
-                        expires_at,
-                    )| {
-                        Ok(EnrollmentIntentRow {
-                            challenge_id: fixed_bytes(challenge_id, "intent challenge id")?,
-                            account_id: fixed_bytes(account_id, "intent account")?,
-                            request_digest: fixed_bytes(request_digest, "intent request digest")?,
-                            request_blob,
-                            challenge_blob,
-                            responder_ephemeral_secret: fixed_bytes(
-                                responder_ephemeral_secret,
-                                "intent ephemeral secret",
-                            )?,
-                            transcript_hash: fixed_bytes(transcript_hash, "intent transcript")?,
-                            responder_signing_public: fixed_bytes(
-                                responder_signing_public,
-                                "intent responder key",
-                            )?,
-                            initiator_signing_public: fixed_bytes(
-                                initiator_signing_public,
-                                "intent initiator key",
-                            )?,
-                            initiator_ephemeral_public: fixed_bytes(
-                                initiator_ephemeral_public,
-                                "intent initiator ephemeral",
-                            )?,
-                            expected_head: fixed_bytes(expected_head, "intent expected head")?,
-                            expected_seq: expected_seq as u64,
-                            new_pseudonym: fixed_bytes(new_pseudonym, "intent pseudonym")?,
-                            record_wire,
-                            created_at,
-                            expires_at,
-                        })
-                    },
-                )
-                .transpose()
-            })
-            .map_err(Into::into)
-    }
-
-    pub fn mark_cloud_purged(&self) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            conn.execute("INSERT INTO cloud_state(id,purged) VALUES(1,1) ON CONFLICT(id) DO UPDATE SET purged=1", [])?;
-            conn.execute("DELETE FROM publication_upload_receipts", [])?;
-            conn.execute("DELETE FROM publication_sources", [])?;
-            conn.execute("DELETE FROM backup_wipe_journal", [])?;
-            conn.execute("DELETE FROM session_upload_receipts_v3", [])?;
-            conn.execute("DELETE FROM session_activity_v3", [])?;
-            conn.execute("DELETE FROM session_cas_intents_v3", [])?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    pub fn cloud_purged(&self) -> Result<bool, EngramStoreError> {
-        self.inner
-            .with_conn(|conn| {
-                Ok(conn
-                    .query_row("SELECT purged FROM cloud_state WHERE id = 1", [], |r| {
-                        r.get::<_, i64>(0)
-                    })
-                    .optional()?
-                    .unwrap_or(0)
-                    != 0)
-            })
-            .map_err(Into::into)
-    }
-
     /// Remove every row whose meaning is bound to the enrolled account.
     ///
     /// A fresh genesis must not inherit sequence numbers, ciphertext caches,
@@ -7622,8 +7263,9 @@ impl EngramStore {
     /// error is worse, because a table added later would simply never be
     /// cleared and account state would survive an unenrolment silently.
     /// Deriving the list inverts that failure direction: a new table is
-    /// forgotten by default, which is what unenroll means, and anything that
-    /// must survive has to satisfy `STORE_OWNED_TABLE_PREFIX` explicitly.
+    /// forgotten by default, which is what unenroll means. Store-owned tables
+    /// and the named local-session exceptions survive; the prefix is not
+    /// widened to cover module data.
     pub fn clear_for_unenroll(&self) -> Result<(), EngramStoreError> {
         self.with_session_change(None, |conn| {
             let generation: i64 = conn.query_row(
@@ -7644,8 +7286,13 @@ impl EngramStore {
                     tables.push(row.get::<_, String>(0)?);
                 }
             }
+            hub_cuts::preserve_local_session_state(conn)?;
+            hub_cuts::clear_cloud_cut_coordination(conn)?;
             for table in tables {
-                if table.starts_with(STORE_OWNED_TABLE_PREFIX) {
+                if table.starts_with(STORE_OWNED_TABLE_PREFIX)
+                    || hub_cuts::is_kept_local_session_table(&table)
+                    || hub_cuts::is_route_cleared_cut_table(&table)
+                {
                     continue;
                 }
                 conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
@@ -7707,7 +7354,7 @@ impl EngramStore {
     }
 
     pub fn complete_pending_purge(&self, account_id: [u8; 16]) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_session_change(None, |conn| {
             let pending = conn
                 .query_row(
                     "SELECT account_id FROM pending_purge WHERE id=1 AND state='DISPATCHED'",
@@ -7725,22 +7372,8 @@ impl EngramStore {
             )?;
             conn.execute("DELETE FROM pending_purge WHERE id=1", [])?;
             conn.execute("DELETE FROM backup_wipe_journal", [])?;
-            // Cut rows, their container index and the handed-off latches all
-            // describe coordination with the cloud: manifests, abort receipts,
-            // and leases moved to another device. A completed purge deleted
-            // every one of those, so a surviving latch would refuse local
-            // admits forever and a surviving coverage or movement job would
-            // chase a cut that no longer exists. Deleting the rows abandons
-            // such a job: each cut mutation reloads its row and stops with
-            // not_found once the row is gone. The session WAL and its record
-            // index stay, because they are this device's own data and remain
-            // readable in local-only mode.
-            for table in CUT_COORDINATION_TABLES {
-                conn.execute(&format!("DELETE FROM {table}"), [])?;
-            }
-            conn.execute("DELETE FROM session_upload_receipts_v3", [])?;
-            conn.execute("DELETE FROM session_activity_v3", [])?;
-            conn.execute("DELETE FROM session_cas_intents_v3", [])?;
+            hub_cuts::preserve_local_session_state(conn)?;
+            hub_cuts::clear_cloud_session_bookkeeping(conn)?;
             Ok(())
         })?;
         Ok(())
@@ -8824,49 +8457,53 @@ mod tests {
         (first, second)
     }
 
-    /// Re-enrolment under the same account or another one must not reuse the
-    /// previous account's participant records, stream indexes/offsets, cut jobs
-    /// or per-container handoff latches. Stale cuts or latches would reject new
-    /// appends, jobs could resume under the wrong account, and an old stream hash
-    /// could attach new bytes to old history.
+    /// Unenroll drops cloud coordination but keeps the participant's local
+    /// records, offsets and index so local admission continues their history.
     #[test]
-    fn unenroll_clears_every_session_door_table_across_restart() {
+    fn unenroll_drops_cloud_coordination_and_keeps_local_session_data() {
         let (dir, s) = store();
         let (item, _) = populate_session_door(&s);
+        let before = session_door_counts(&s);
 
         s.clear_for_unenroll().unwrap();
         drop(s);
         let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
 
-        let counts = session_door_counts(&s);
-        assert!(
-            counts.values().all(|n| *n == 0),
-            "session-door state survived an unenrolment: {counts:?}"
-        );
-        assert!(s.session_cuts().unwrap().is_empty());
+        let after = session_door_counts(&s);
+        for table in hub_cuts::ROUTE_CLEARED_CUT_TABLES {
+            assert_eq!(after[*table], 0, "cloud cut state survived: {table}");
+        }
+        for table in [
+            "session_record_index",
+            "session_wal_records",
+            "session_stream_offsets",
+        ] {
+            assert_eq!(after[table], before[table], "{table} is local data");
+        }
         assert_eq!(s.session_cut_fence([1; 16]).unwrap(), None);
         assert_eq!(s.session_cut_fence([2; 16]).unwrap(), None);
-        // The stream starts again at offset 0 and is indexed afresh, so the
-        // same cut id seals as a new cut rather than answering id_reused.
         lease_in(&s, [1; 16], LeaseState::Active);
         assert_eq!(
             s.append_session_door_record(
                 [1; 16],
                 "reserved:mc",
-                0,
                 3,
+                1,
                 || true,
-                esr("reserved:mc", b"abc")
+                esr("reserved:mc", b"d")
             )
             .unwrap(),
             DoorAppend::Record(SessionRecordAppend::Appended {
-                seq: 1,
-                offset: 0,
-                end_offset: 3
+                seq: 2,
+                offset: 3,
+                end_offset: 4
             })
         );
+        let mut current = item;
+        current.end_offset = 4;
+        current.digest = one_pass_sha256(b"abcd");
         assert_eq!(
-            cut_row(s.seal_session_cut([9; 16], &[item], [5; 16]).unwrap()).author,
+            cut_row(s.seal_session_cut([9; 16], &[current], [5; 16]).unwrap()).author,
             [5; 16]
         );
         drop(s);
@@ -8892,8 +8529,8 @@ mod tests {
 
         assert!(s.cloud_purged().unwrap());
         let after = session_door_counts(&s);
-        for table in CUT_COORDINATION_TABLES {
-            assert_eq!(after[table], 0, "{table} survived a completed purge");
+        for table in hub_cuts::ROUTE_CLEARED_CUT_TABLES {
+            assert_eq!(after[*table], 0, "{table} survived a completed purge");
         }
         for table in [
             "session_record_index",
@@ -10733,6 +10370,7 @@ mod tests {
                 [],
             )?;
         }
+        conn.execute("UPDATE writer_fold_state SET fold_recovery_journal=X''", [])?;
         conn.execute_batch("PRAGMA ignore_check_constraints=OFF;")?;
         Ok(())
     }
@@ -10756,8 +10394,8 @@ mod tests {
     /// The test's expected daemon backup wipe inventory is written separately
     /// from the constants the wipe uses so it can detect incorrect deletions:
     /// enrollment and key-rotation intents, the restore journal, verify state
-    /// and account markers are kept; everything else in the store is backup
-    /// or session state and is emptied.
+    /// and account markers are kept. Local session and hub tables are named by
+    /// `KEPT_LOCAL_SESSION_TABLES`; other state is emptied.
     const KEPT_BY_BACKUP_WIPE: [&str; 13] = [
         "capture_attempt_latch",
         "cloud_state",
@@ -10793,7 +10431,8 @@ mod tests {
                     let tables = module_tables(conn)?;
                     for table in &tables {
                         assert!(!table_rows(conn, table)?.is_empty(), "{table} was not seeded");
-                        if KEPT_BY_BACKUP_WIPE.contains(&table.as_str())
+                        if (KEPT_BY_BACKUP_WIPE.contains(&table.as_str())
+                            || hub_cuts::is_kept_local_session_table(table))
                             && table != "generation_seq_watermark"
                         {
                             kept_before.insert(table.clone(), table_rows(conn, table)?);
@@ -10820,7 +10459,9 @@ mod tests {
                     let rows = table_rows(conn, &table)?;
                     if let Some(before) = kept_before.get(&table) {
                         assert_eq!(&rows, before, "kept table {table} changed");
-                    } else if !KEPT_BY_BACKUP_WIPE.contains(&table.as_str()) {
+                    } else if !KEPT_BY_BACKUP_WIPE.contains(&table.as_str())
+                        && !hub_cuts::is_kept_local_session_table(&table)
+                    {
                         assert!(rows.is_empty(), "{table} survived the backup wipe");
                     }
                 }
@@ -14346,119 +13987,413 @@ mod tests {
         drop(s);
     }
 
-    /// The KEEP rule is the auditable half of `clear_for_unenroll`: everything
-    /// else is derived from `sqlite_master`, so a DROPPED table fails loudly,
-    /// but widening what is kept would let account state survive an
-    /// unenrolment with no error anywhere.
-    ///
-    /// Three arms, because the combination is what makes it non-vacuous: the
-    /// prefix is what the store actually owns; the fixture must populate at
-    /// least one account-owned table before clearing (or the check below proves
-    /// nothing); and after clearing, every table that is neither store-owned
-    /// nor the floored allocator is empty. The last arm enumerates from the
-    /// schema, so a table added by a later migration is checked without anyone
-    /// remembering to add it here.
+    #[derive(Clone, Copy)]
+    enum LocalClear {
+        Unenroll,
+        BackupWipe,
+        Purge,
+    }
+
+    const LOCAL_CLEARS: [LocalClear; 3] = [
+        LocalClear::Unenroll,
+        LocalClear::BackupWipe,
+        LocalClear::Purge,
+    ];
+
+    fn run_local_clear(s: &EngramStore, clear: LocalClear) {
+        match clear {
+            LocalClear::Unenroll => s.clear_for_unenroll().unwrap(),
+            LocalClear::BackupWipe => s.wipe_backup_plane().unwrap(),
+            LocalClear::Purge => {
+                s.put_pending_purge(PendingPurge {
+                    account_id: [6; 16],
+                })
+                .unwrap();
+                s.complete_pending_purge([6; 16]).unwrap();
+            }
+        }
+    }
+
+    fn seed_complete_inventory(s: &EngramStore) {
+        s.inner
+            .with_conn_fenced(|conn| {
+                seed_every_table(conn)?;
+                // Generic placeholder blobs are not encoded module journals.
+                conn.execute("UPDATE writer_fold_state SET fold_recovery_journal=X''", [])?;
+                // The generic fixture gives every hub child the same cut id.
+                // Make that parent a hub row so the inventory is consistent.
+                conn.execute(
+                    "UPDATE session_cuts SET route='hub',receiver=zeroblob(16)",
+                    [],
+                )?;
+                conn.execute("DELETE FROM pending_purge", [])?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn kept_local_rows(
+        s: &EngramStore,
+    ) -> BTreeMap<&'static str, Vec<Vec<rusqlite::types::Value>>> {
+        s.inner
+            .with_conn(|conn| {
+                hub_cuts::KEPT_LOCAL_SESSION_TABLES
+                    .iter()
+                    .map(|table| Ok((*table, table_rows(conn, table)?)))
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    fn store_owned_rows(s: &EngramStore) -> BTreeMap<String, Vec<Vec<rusqlite::types::Value>>> {
+        s.inner
+            .with_conn(|conn| {
+                let names = conn
+                    .prepare(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'cortexkit_%' ORDER BY name",
+                    )?
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                names
+                    .into_iter()
+                    .map(|name| {
+                        let rows = table_rows(conn, &name)?;
+                        Ok((name, rows))
+                    })
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    fn assert_kept_inventory_survives(clear: LocalClear) {
+        let (_dir, s) = store();
+        seed_complete_inventory(&s);
+        let before = kept_local_rows(&s);
+        assert!(before.values().all(|rows| !rows.is_empty()));
+
+        run_local_clear(&s, clear);
+
+        assert_eq!(kept_local_rows(&s), before);
+    }
+
     #[test]
     fn unenroll_keep_set_is_exactly_the_store_owned_tables() {
         assert_eq!(STORE_OWNED_TABLE_PREFIX, "cortexkit_");
-
-        let (dir, s) = store();
-        s.put_pending_purge(PendingPurge {
-            account_id: [7u8; 16],
-        })
-        .unwrap();
-        s.record_capture_attempt_with_cost(
-            Some("nothing_to_capture"),
-            None,
-            None,
-            None,
-            CaptureCaller::Scheduler,
-        )
-        .ok();
-
-        let counts = |s: &EngramStore| -> Vec<(String, i64)> {
-            s.inner
-                .with_conn_fenced(|conn| {
-                    let mut names = Vec::new();
-                    {
-                        let mut st = conn.prepare(
-                            "SELECT name FROM sqlite_master WHERE type='table' \
-                             AND name NOT LIKE 'sqlite_%' ORDER BY name",
-                        )?;
-                        let mut rows = st.query([])?;
-                        while let Some(row) = rows.next()? {
-                            names.push(row.get::<_, String>(0)?);
-                        }
-                    }
-                    let mut out = Vec::new();
-                    for name in names {
-                        let n: i64 = conn.query_row(
-                            &format!("SELECT count(*) FROM \"{name}\""),
-                            [],
-                            |row| row.get(0),
-                        )?;
-                        out.push((name, n));
-                    }
-                    Ok(out)
-                })
-                .unwrap()
-        };
-        let account_owned = |name: &str| {
-            !name.starts_with(STORE_OWNED_TABLE_PREFIX) && name != UNENROLL_FLOORED_TABLE
-        };
-
-        let before = counts(&s);
-        assert!(
-            before.iter().any(|(name, n)| *n > 0 && account_owned(name)),
-            "fixture populated no account-owned table, so the check below proves nothing"
-        );
-        let store_owned_before: Vec<_> = before
-            .into_iter()
-            .filter(|(name, _)| name.starts_with(STORE_OWNED_TABLE_PREFIX))
-            .collect();
-        assert!(
-            store_owned_before.iter().any(|(_, n)| *n > 0),
-            "fixture populated no store-owned table"
-        );
-
-        s.clear_for_unenroll().unwrap();
-
-        let after = counts(&s);
-        let survivors: Vec<&(String, i64)> = after
-            .iter()
-            .filter(|(name, n)| *n > 0 && account_owned(name))
-            .collect();
-        assert!(
-            survivors.is_empty(),
-            "account state survived an unenrolment: {survivors:?}"
-        );
-        let store_owned_after: Vec<_> = after
-            .into_iter()
-            .filter(|(name, _)| name.starts_with(STORE_OWNED_TABLE_PREFIX))
-            .collect();
-        // Keeping just the lease row can hide an erased migration ledger.
-        // Each store-owned table must retain its own rows, not merely leave
-        // some other store-owned table populated.
         assert_eq!(
-            store_owned_after, store_owned_before,
-            "the store's own ledger must survive, or every migration re-runs"
+            hub_cuts::KEPT_LOCAL_SESSION_TABLES,
+            [
+                "session_wal_records",
+                "session_stream_offsets",
+                "session_stream_floors",
+                "session_record_index",
+                "session_sequence_floors",
+                "session_local_authority",
+                "session_local_only_floors",
+                "session_hub_latches",
+                "session_hub_upload_jobs",
+                "session_hub_object_tokens",
+                "session_hub_handoff_progress",
+                "session_hub_takeover_jobs",
+                "session_hub_takeover_streams",
+                "session_hub_object_receipts",
+                "session_hub_receiver_fences",
+                "session_hub_receiver_reservations",
+                "session_hub_payload_pins",
+                "session_accepted_hub_imports",
+                "session_hub_outstanding_deletes",
+            ]
         );
-        // The floored table survives with its VALUE reset, which is a different
-        // claim from "it has a row": a surviving high-water mark is the
-        // sequence-reuse defect this floor exists to prevent.
-        let floor: i64 = s
+
+        let (_dir, s) = store();
+        seed_complete_inventory(&s);
+        let before = kept_local_rows(&s);
+        assert!(before.values().all(|rows| !rows.is_empty()));
+        let store_owned_before = store_owned_rows(&s);
+        assert!(store_owned_before.values().any(|rows| !rows.is_empty()));
+        let route_rows = s
             .inner
-            .with_conn_fenced(|conn| {
+            .with_conn(|conn| {
+                hub_cuts::ROUTE_CLEARED_CUT_TABLES
+                    .iter()
+                    .map(|table| Ok((*table, table_rows(conn, table)?)))
+                    .collect::<rusqlite::Result<BTreeMap<_, _>>>()
+            })
+            .unwrap();
+        run_local_clear(&s, LocalClear::Unenroll);
+        assert_eq!(kept_local_rows(&s), before);
+        assert_eq!(store_owned_rows(&s), store_owned_before);
+
+        s.inner
+            .with_conn(|conn| {
+                for table in module_tables(conn)? {
+                    if hub_cuts::is_kept_local_session_table(&table)
+                        || table == UNENROLL_FLOORED_TABLE
+                    {
+                        continue;
+                    }
+                    if hub_cuts::is_route_cleared_cut_table(&table) {
+                        assert_eq!(
+                            table_rows(conn, &table)?,
+                            route_rows[table.as_str()],
+                            "hub-route rows changed in {table}"
+                        );
+                    } else {
+                        assert!(
+                            table_rows(conn, &table)?.is_empty(),
+                            "account state survived unenroll in {table}"
+                        );
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let allocator = s
+            .inner
+            .with_conn(|conn| {
                 conn.query_row(
-                    &format!("SELECT reserved_through FROM {UNENROLL_FLOORED_TABLE} WHERE id=1"),
+                    "SELECT reserved_through FROM generation_seq_watermark WHERE id=1",
                     [],
-                    |row| row.get(0),
+                    |row| row.get::<_, i64>(0),
                 )
             })
             .unwrap();
-        assert_eq!(floor, 0, "the generation allocator must be floored to 0");
-        drop(s);
-        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(allocator, 0);
+    }
+
+    #[test]
+    fn kept_local_session_tables_survive_backup_wipe_and_purge() {
+        assert_kept_inventory_survives(LocalClear::BackupWipe);
+        assert_kept_inventory_survives(LocalClear::Purge);
+    }
+
+    #[test]
+    fn every_clear_removes_the_same_cloud_session_bookkeeping() {
+        const CLOUD_TABLES: &[&str] = &[
+            "lease_state",
+            "writer_claim_watermarks",
+            "writer_upload_watermarks",
+            "writer_fold_state",
+            "writer_fold_watermarks",
+            "pending_tail_claims",
+            "completed_tail_uploads",
+            "session_roots",
+            "root_store",
+            "session_watermarks",
+            "fork_nonces",
+            "session_protected_unions",
+            "session_confirmed_state",
+            "session_checkpoints",
+            "session_trim_requests",
+            "session_writer_schedule",
+            "session_upload_receipts_v3",
+            "session_activity_v3",
+            "session_cas_intents_v3",
+        ];
+        for clear in LOCAL_CLEARS {
+            let (_dir, s) = store();
+            seed_complete_inventory(&s);
+            run_local_clear(&s, clear);
+            s.inner
+                .with_conn(|conn| {
+                    for table in CLOUD_TABLES {
+                        assert!(
+                            table_rows(conn, table)?.is_empty(),
+                            "{table} survived the clear"
+                        );
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn clears_keep_hub_cuts_and_latches_but_clear_cloud_routes() {
+        for clear in LOCAL_CLEARS {
+            let (_dir, s) = store();
+            let cloud_item = cut_fixture(&s, [1; 16]);
+            let hub_item = cut_fixture(&s, [2; 16]);
+            lease_in(&s, [1; 16], LeaseState::Active);
+            lease_in(&s, [2; 16], LeaseState::Active);
+            lease_in(&s, [3; 16], LeaseState::Active);
+            s.seal_session_cut([9; 16], &[cloud_item], [3; 16]).unwrap();
+            s.resolve_session_cut([9; 16], CutState::Published, None)
+                .unwrap();
+            s.start_cut_handoff([9; 16]).unwrap();
+            s.seal_session_cut([10; 16], &[hub_item], [3; 16]).unwrap();
+            s.resolve_session_cut([10; 16], CutState::Published, None)
+                .unwrap();
+            s.start_cut_handoff([10; 16]).unwrap();
+            s.inner
+                .with_conn_fenced(|conn| {
+                    conn.execute(
+                        "UPDATE session_cuts SET route='hub',receiver=?1 WHERE cut_id=?2",
+                        params![[4u8; 16], [10u8; 16]],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO session_hub_latches(session_ref,cut_id) VALUES(?1,?2)",
+                        params![[2u8; 16], [10u8; 16]],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO session_hub_receiver_fences(cut_id,session_ref) VALUES(?1,?2)",
+                        params![[10u8; 16], [3u8; 16]],
+                    )?;
+                    retention::save_released_cut(conn, [9; 16], ReleasedCutOutcome::Published)?;
+                    retention::save_released_cut(conn, [10; 16], ReleasedCutOutcome::Published)?;
+                    Ok(())
+                })
+                .unwrap();
+
+            run_local_clear(&s, clear);
+
+            assert!(s.session_cut([9; 16]).unwrap().is_none());
+            assert!(s.session_cut([10; 16]).unwrap().is_some());
+            assert!(s.locally_held_containers().unwrap().is_empty());
+            assert_eq!(s.session_cut_fence([1; 16]).unwrap(), None);
+            assert_eq!(
+                s.session_cut_fence([2; 16]).unwrap(),
+                Some(([10; 16], true))
+            );
+            assert_eq!(s.released_session_cut([9; 16]).unwrap(), None);
+            assert_eq!(
+                s.released_session_cut([10; 16]).unwrap(),
+                Some(ReleasedCutOutcome::Published)
+            );
+            s.inner
+                .with_conn(|conn| {
+                    for table in ["session_cut_containers", "session_cut_cancelled_floors"] {
+                        let cloud: i64 = conn.query_row(
+                            &format!("SELECT count(*) FROM {table} WHERE cut_id=?1"),
+                            params![[9u8; 16]],
+                            |row| row.get(0),
+                        )?;
+                        let hub: i64 = conn.query_row(
+                            &format!("SELECT count(*) FROM {table} WHERE cut_id=?1"),
+                            params![[10u8; 16]],
+                            |row| row.get(0),
+                        )?;
+                        assert_eq!((cloud, hub), (0, 1), "{table}");
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn pruned_history_and_sequence_survive_repeated_clears() {
+        for clear in LOCAL_CLEARS {
+            let (_dir, s) = store();
+            let session = [0xD1; 16];
+            lease_in(&s, session, LeaseState::Active);
+            s.append_session_record(session, "reserved:a", Some(0), 3, esr("reserved:a", b"abc"))
+                .unwrap();
+            s.append_session_record(session, "reserved:b", Some(0), 2, esr("reserved:b", b"xy"))
+                .unwrap();
+            s.append_session_record(session, "reserved:a", Some(3), 2, esr("reserved:a", b"de"))
+                .unwrap();
+            s.append_session_record(session, "reserved:a", Some(5), 2, esr("reserved:a", b"fg"))
+                .unwrap();
+            let mut plan = sample_fold_plan();
+            plan.covered_through = 2;
+            plan.last_seq = 4;
+            plan.retention_floor = 3;
+            s.put_writer_fold_plan(session, &plan, &[]).unwrap();
+            s.complete_writer_fold_plan(session, plan.token_header_hash)
+                .unwrap();
+            s.put_writer_fold_recovery_journal(session, br#"{"confirmed_last_seq":8}"#)
+                .unwrap();
+
+            run_local_clear(&s, clear);
+
+            assert_eq!(s.session_sequence_floor(session).unwrap(), 8);
+            assert_eq!(s.writer_uploaded_through(session).unwrap(), None);
+            assert_eq!(s.writer_fold_recovery_journal(session).unwrap(), None);
+            assert!(s.get_lease_state(session).unwrap().is_none());
+            assert_eq!(s.locally_held_containers().unwrap(), vec![session]);
+            s.inner
+                .with_conn(|conn| {
+                    assert_eq!(
+                        retention::floor_state(conn, session, "reserved:a")?.map(|v| v.0),
+                        Some(3)
+                    );
+                    assert_eq!(
+                        retention::floor_state(conn, session, "reserved:b")?.map(|v| v.0),
+                        Some(2)
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            assert!(s
+                .session_floor_is_local_only(session, "reserved:a")
+                .unwrap());
+            assert!(s
+                .session_floor_is_local_only(session, "reserved:b")
+                .unwrap());
+            assert_eq!(s.read_held_session_wal(session, 1).unwrap(), None);
+            assert_eq!(s.read_held_session_wal(session, 2).unwrap(), None);
+            assert_eq!(
+                s.read_held_session_wal(session, 3).unwrap(),
+                Some(esr("reserved:a", b"de")(3).unwrap())
+            );
+            assert_eq!(
+                s.read_held_session_wal(session, 4).unwrap(),
+                Some(esr("reserved:a", b"fg")(5).unwrap())
+            );
+            assert_eq!(
+                s.session_stream_digest(session, "reserved:a", 3)
+                    .unwrap()
+                    .unwrap()
+                    .digest,
+                one_pass_sha256(b"abc")
+            );
+            assert_eq!(
+                s.session_stream_digest(session, "reserved:a", 7)
+                    .unwrap()
+                    .unwrap()
+                    .digest,
+                one_pass_sha256(b"abcdefg")
+            );
+            assert_eq!(
+                s.append_session_record(session, "reserved:a", Some(7), 1, esr("reserved:a", b"h"))
+                    .unwrap(),
+                SessionRecordAppend::Appended {
+                    seq: 9,
+                    offset: 7,
+                    end_offset: 8
+                }
+            );
+
+            run_local_clear(&s, clear);
+            assert_eq!(s.session_sequence_floor(session).unwrap(), 9);
+            assert_eq!(
+                s.append_session_record(session, "reserved:a", Some(8), 1, esr("reserved:a", b"i"))
+                    .unwrap(),
+                SessionRecordAppend::Appended {
+                    seq: 10,
+                    offset: 8,
+                    end_offset: 9
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn sequence_floor_only_rises_and_bounds_the_next_wal_seq() {
+        let (_dir, s) = store();
+        let session = [0xD2; 16];
+        s.raise_session_sequence_floor(session, 12).unwrap();
+        s.raise_session_sequence_floor(session, 4).unwrap();
+        assert_eq!(s.session_sequence_floor(session).unwrap(), 12);
+        assert_eq!(
+            s.append_session_record(session, "reserved:a", Some(0), 1, esr("reserved:a", b"x"))
+                .unwrap(),
+            SessionRecordAppend::Appended {
+                seq: 13,
+                offset: 0,
+                end_offset: 1
+            }
+        );
     }
 
     #[test]
