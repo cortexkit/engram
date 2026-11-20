@@ -54,8 +54,10 @@ fn install_enrollment(state: &EngramState, keys: &keystore::Keystore) {
     );
 }
 
-// Seed the floor, end and seq head an accepted hub import leaves, and use
-// store APIs to write its retained frames at their original sequences.
+// Seed the state an agent move leaves on its receiving computer once the
+// move is accepted: the stream floor, end and sequence head copied from the
+// source. Then write the moved records at their original sequences through
+// the store APIs.
 fn import_floor(
     path: &Path,
     store: &EngramStore,
