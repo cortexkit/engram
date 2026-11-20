@@ -1893,15 +1893,10 @@ mod tests {
         forced
     }
 
-    /// A sealed, pending cut over one 50-byte record whose lease is Active and
-    /// whose fold journal confirms that record in the cloud.
+    /// An enrolled device with a pending cloud cut over one 50-byte record.
+    /// The fold journal confirms coverage, but there is no manifest transport.
     fn covered_cut(with_mirror: bool) -> (session::TestDirectory, EngramState) {
         let (dir, store) = container(1);
-        if with_mirror {
-            confirm(&store, 1, 50, &[], LeaseState::Active);
-        } else {
-            lease(&store, LeaseState::Active);
-        }
         crate::write_fold_journal(
             &store,
             SESSION,
@@ -1914,16 +1909,29 @@ mod tests {
         store
             .seal_session_cut(ID, &[item(&store)], [2; 16])
             .unwrap();
+        let keystore = crate::keystore::KeystoreFile::new(&dir.0);
+        keystore.enroll_for_test();
         let state = EngramState {
             store: Some(store),
+            keystore: Some(keystore),
             ..Default::default()
         };
+        crate::test_support::activate_session_lease(&state, SESSION);
+        if with_mirror {
+            confirm(
+                state.store.as_ref().unwrap(),
+                1,
+                50,
+                &[],
+                LeaseState::Active,
+            );
+        }
         (dir, state)
     }
 
     fn cover_pass(state: &EngramState, target: &crate::cloud::CloudTarget) -> CutRow {
         let store = state.store.as_ref().unwrap();
-        let ks = session::state::tests::keystore();
+        let ks = state.enrollment_checked().unwrap().unwrap();
         let current = store.session_cut(ID).unwrap().unwrap();
         cover(
             state,
@@ -1962,7 +1970,7 @@ mod tests {
         assert!(store.session_reserving_cuts(SESSION).unwrap().contains(&ID));
 
         // The next fold lands the reservation, so coverage reserves the
-        // manifest write. That write needs an enrolled device, so the cut
+        // manifest write. With no manifest transport configured, the cut
         // stays pending with publish_sent set.
         confirm(store, 1, 50, &[ID], LeaseState::Active);
         let current = cover_pass(&state, &server.target);
