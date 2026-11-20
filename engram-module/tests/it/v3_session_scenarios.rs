@@ -397,7 +397,7 @@ fn session_door_offsets_watch_uses_declared_management_delivery_for_module_route
             );
             assert_eq!(
                 serde_json::from_slice::<Value>(&notice.body).unwrap(),
-                json!({"durableOffset":0,"cloudOffset":0})
+                json!({"durableOffset":0,"cloudOffset":0,"cloudBackup":false})
             );
             let cancel = subc_protocol::Frame::build(
                 FrameType::Cancel,
@@ -2057,7 +2057,7 @@ fn cut_reads_use_published_bytes_after_two_device_divergence_real_worker() {
         let covered=rpc(&mut a_stream,a_stream_route,110,"session.cover",json!({"sessionRef":hex(&session)})).await;
         let offsets=rpc(&mut a_stream,a_stream_route,111,"session.offsets",json!({"sessionRef":hex(&session)})).await;
         assert_eq!(offsets["result"],covered["result"]);
-        assert_eq!(offsets["result"],json!({"durableOffset":3,"cloudOffset":3}));
+        assert_eq!(offsets["result"],json!({"durableOffset":3,"cloudOffset":3,"cloudBackup":true}));
         // A keeps an offline suffix while B replaces the writer from the shared prefix.
         proxy.set_refusal(Some(Box::new(|_|true)));
         rpc(&mut a_stream,a_stream_route,12,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":3,"bytes":hex(b"XXXX")})).await;
