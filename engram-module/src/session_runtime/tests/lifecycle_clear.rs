@@ -304,14 +304,20 @@ fn kept_rows(path: &Path) -> Vec<(&'static str, TableRows)> {
 }
 
 #[test]
-fn lifecycle_backup_wipe_reuploads_held_history_and_defers_trimmed_history_real_worker() {
+fn lifecycle_backup_wipe_reuploads_held_history_with_its_signed_floor_real_worker() {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let session = [0xe5; 16];
     let trimmed = [0xe6; 16];
-    let Some((worker, path, state, target, mut params)) = session_fix_worker(session) else {
+    let Some((worker, path, state, target, mut params)) = session_fix_worker_with_bindings(
+        session,
+        engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        },
+    ) else {
         return;
     };
     let store = state.store.as_ref().unwrap();
@@ -385,13 +391,25 @@ fn lifecycle_backup_wipe_reuploads_held_history_and_defers_trimmed_history_real_
     );
     assert_eq!(store.session_wal_watermark(session).unwrap(), 3);
 
-    assert!(session::device_lease::read(&target, ks.account_id, trimmed)
+    let (_, token) = read_current_session_token(&target, &ks, trimmed)
         .unwrap()
-        .1
-        .is_none());
-    assert!(store.get_lease_state(trimmed).unwrap().is_none());
-    assert!(store.writer_uploaded_through(trimmed).unwrap().is_none());
-    assert!(store
+        .unwrap();
+    assert_eq!(token.body.last_seq, 2);
+    let signed = session::state::read_authenticated_commit(
+        &target,
+        &ks,
+        token.body.folded_commit.as_ref().unwrap(),
+        None,
+    )
+    .unwrap();
+    let engram_core::commit::DecodedSessionCommit::V2(signed) = signed else {
+        panic!("trimmed first copy must sign its floor");
+    };
+    let s = &signed.body.streams[0];
+    assert_eq!((s.floor, s.end), (3, 7));
+    assert_eq!(s.sha_tail, b"old");
+    assert_eq!(store.writer_uploaded_through(trimmed).unwrap(), Some(2));
+    assert!(!store
         .session_floor_is_local_only(trimmed, "reserved:mc")
         .unwrap());
     let read = |from| {
@@ -411,17 +429,6 @@ fn lifecycle_backup_wipe_reuploads_held_history_and_defers_trimmed_history_real_
         8
     );
     assert_eq!(store.session_wal_watermark(trimmed).unwrap(), 3);
-    state.refresh_health_cache();
-    assert_eq!(state.health_cache.read().unwrap().held_trimmed_sessions, 1);
-    assert!(state.health_report().1.contains(
-        "1 session is waiting for a later engram build to upload history whose start was trimmed"
-    ));
-    assert!(state
-        .session_progress_health
-        .lock()
-        .unwrap()
-        .trimmed_history_logged
-        .contains(&trimmed));
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }

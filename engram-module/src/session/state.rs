@@ -430,6 +430,7 @@ pub struct IncrementalFoldPlan {
     /// slab. Saving these in the WAL makes a resumed fallback download-free.
     pub input_first_seq: u64,
     pub input_records: Vec<super::records::Record>,
+    pub sparse_sequences: Option<Vec<u64>>,
 }
 
 /// Layout limits are explicit so small fixtures exercise the same packing and
@@ -454,29 +455,37 @@ impl FoldLimits {
 
 fn repack(
     records: &[super::records::Record],
-    first_seq: u64,
+    sequences: impl Iterator<Item = u64>,
     budget: usize,
-) -> Result<Vec<(u64, u64, Vec<u8>)>, String> {
-    let mut slabs: Vec<(u64, u64, Vec<u8>)> = Vec::new();
-    for (at, record) in records.iter().enumerate() {
+) -> Result<Vec<PackedSlab>, String> {
+    let mut slabs: Vec<PackedSlab> = Vec::new();
+    for (at, (seq, record)) in sequences.zip(records).enumerate() {
         let encoded = super::records::encode(record)?;
         if encoded.len() > budget {
             return Err("session_record_exceeds_slab_budget".into());
         }
-        let seq = first_seq
-            .checked_add(at as u64)
-            .ok_or("session_sequence_overflow")?;
-        if slabs
-            .last()
-            .is_none_or(|(_, _, slab)| slab.len() + encoded.len() > budget)
-        {
-            slabs.push((seq, seq, Vec::new()));
+        if slabs.last().is_none_or(|slab| {
+            slab.last.checked_add(1) != Some(seq) || slab.raw.len() + encoded.len() > budget
+        }) {
+            slabs.push(PackedSlab {
+                first: seq,
+                last: seq,
+                start: at,
+                raw: Vec::new(),
+            });
         }
-        let (_, last, slab) = slabs.last_mut().unwrap();
-        *last = seq;
-        slab.extend(encoded);
+        let slab = slabs.last_mut().unwrap();
+        slab.last = seq;
+        slab.raw.extend(encoded);
     }
     Ok(slabs)
+}
+
+struct PackedSlab {
+    first: u64,
+    last: u64,
+    start: usize,
+    raw: Vec<u8>,
 }
 
 fn empty_state() -> SessionCommit {
@@ -548,7 +557,12 @@ pub enum FoldInput {
     UploadedTails,
     /// Preflighted durable records with no cloud copy to fall back to.
     LocalBacklog(super::writer::SealedIncrement),
+    /// A first copy seeded from local stream floors; seqs below those floors
+    /// need not have payloads, but the signed sequence head still covers them.
+    FirstCopy(Vec<(u64, super::records::Record)>),
 }
+
+pub(crate) use retention::first_copy_records;
 
 /// Preserve the existing fold result and also carry authenticated stream floors,
 /// ends and reservations for the driver to persist alongside the confirmed head.
@@ -650,6 +664,11 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
             .ok_or("session_sequence_overflow")?
     };
     let mut input = Vec::new();
+    let mut sparse = None;
+    let seeds_local_floors = matches!(&source, FoldInput::FirstCopy(_));
+    if seeds_local_floors && (previous.is_some() || !body.tails.is_empty()) {
+        return Err("first_copy_floor_nonempty_cloud_head".into());
+    }
     if let Some(reference) = &state.open_slab {
         let raw = store
             .read_session_wal(body.session_ref, first_seq, state.folded_seq)
@@ -678,6 +697,10 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
                 .read_session_wal(body.session_ref, state.folded_seq + 1, body.last_seq)
                 .ok()
                 .filter(|raw| tails_match(raw, &body.tails)),
+            FoldInput::FirstCopy(records) => {
+                sparse = Some(records);
+                Some(Vec::new())
+            }
         };
         match local {
             Some(raw) => input.extend(raw),
@@ -687,18 +710,35 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
                 }
             }
         }
-    } else if !body.tails.is_empty() {
-        return Err("session_fold_sequence_invalid".into());
+    } else {
+        if !body.tails.is_empty() {
+            return Err("session_fold_sequence_invalid".into());
+        }
+        if let FoldInput::FirstCopy(records) = source {
+            sparse = Some(records);
+        }
     }
-    let records = super::records::decode(&input)?;
-    let expected_count = body
-        .last_seq
-        .checked_add(1)
-        .and_then(|end| end.checked_sub(first_seq))
-        .ok_or("session_fold_sequence_invalid")?;
-    if records.len() as u64 != expected_count {
-        return Err("session_fold_record_count_invalid".into());
-    }
+    let (sequences, records): (Option<Vec<_>>, Vec<_>) = if let Some(sparse) = sparse {
+        let (sequences, records): (Vec<_>, Vec<_>) = sparse.into_iter().unzip();
+        if sequences.first() == Some(&0)
+            || sequences.last().is_some_and(|seq| *seq > body.last_seq)
+            || sequences.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err("first_copy_floor_sequence_invalid".into());
+        }
+        (Some(sequences), records)
+    } else {
+        let records = super::records::decode(&input)?;
+        let expected_count = body
+            .last_seq
+            .checked_add(1)
+            .and_then(|end| end.checked_sub(first_seq))
+            .ok_or("session_fold_sequence_invalid")?;
+        if records.len() as u64 != expected_count {
+            return Err("session_fold_record_count_invalid".into());
+        }
+        (None, records)
+    };
     let mut retention = retention::fold_state(
         store,
         body,
@@ -706,12 +746,24 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
         &records,
         first_seq,
         plane_version,
+        seeds_local_floors,
     )?;
-    let slabs = repack(&records, first_seq, limits.tail_byte_budget)?;
+    let seqs = sequences.iter().flatten().copied();
+    let slabs = if seeds_local_floors {
+        repack(&records, seqs, limits.tail_byte_budget)?
+    } else {
+        repack(&records, first_seq..=body.last_seq, limits.tail_byte_budget)?
+    };
     if slabs.len() > engram_core::cloud::token::MAX_FOLD_RECORD_OBJECTS {
+        if seeds_local_floors {
+            return Err("first_copy_floor_history_too_large".into());
+        }
         return Err("session_fold_input_exceeded".into());
     }
-    let full_count = slabs.len().saturating_sub(1);
+    // Do not leave an open slab behind a trailing gap: a successor fold
+    // extends its open slab contiguously, starting after the signed head.
+    let has_open = slabs.last().is_some_and(|slab| slab.last == body.last_seq);
+    let full_count = slabs.len() - usize::from(has_open);
     // Refuse an exhausted super-slot budget before any side effects, leaving
     // the last published head and all its protection unchanged.
     let changed_super = rollover(
@@ -771,17 +823,23 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
         .checked_add(1)
         .ok_or("session_sequence_overflow")?;
     let slab_count = slabs.len();
-    for (at, (first, last, raw)) in slabs.into_iter().enumerate() {
+    for (
+        at,
+        PackedSlab {
+            first,
+            last,
+            start,
+            raw,
+        },
+    ) in slabs.into_iter().enumerate()
+    {
         let reference = seal(&raw, first, last, b"engram/fold-slab", Encoding::Raw)?;
-        if at + 1 == slab_count {
+        if has_open && at + 1 == slab_count {
             state.open_slab = Some(reference);
             state.retention_floor = first;
         } else {
             if let Some(state) = &retention {
-                let start =
-                    usize::try_from(first - first_seq).map_err(|_| "session_sequence_overflow")?;
-                let end = usize::try_from(last - first_seq + 1)
-                    .map_err(|_| "session_sequence_overflow")?;
+                let end = start + (last - first + 1) as usize;
                 summaries.insert(
                     reference.object_id,
                     retention::summarize(&records[start..end], first, &state.streams)?,
@@ -854,6 +912,7 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
             uploads,
             indexes,
             input_first_seq: first_seq,
+            sparse_sequences: sequences,
             input_records: records,
         },
     })
@@ -1436,10 +1495,18 @@ pub(crate) mod tests {
                 bytes: vec![1],
             },
         ];
-        let slabs = repack(&records, 71, TAIL_BYTE_BUDGET).unwrap();
+        let slabs = repack(&records, 71.., TAIL_BYTE_BUDGET).unwrap();
         assert_eq!(slabs.len(), 2);
-        assert_eq!(slabs[0].2.len(), TAIL_BYTE_BUDGET);
-        assert_eq!((slabs[1].0, slabs[1].1), (72, 72));
+        assert_eq!(slabs[0].raw.len(), TAIL_BYTE_BUDGET);
+        assert_eq!((slabs[1].first, slabs[1].last), (72, 72));
+        assert_eq!(
+            slabs[0].raw,
+            super::super::records::encode(&records[0]).unwrap()
+        );
+        assert_eq!(
+            slabs[1].raw,
+            super::super::records::encode(&records[1]).unwrap()
+        );
         let context = ObjectContext {
             account_id: [1; 16],
             keyset_id: [2; 16],
@@ -1448,7 +1515,7 @@ pub(crate) mod tests {
             key_epoch: 0,
             encoding: Encoding::Raw,
         };
-        let sealed = envelope::seal(&[9; 32], &context, &[0; 24], &slabs[0].2).unwrap();
+        let sealed = envelope::seal(&[9; 32], &context, &[0; 24], &slabs[0].raw).unwrap();
         assert!(sealed.len() <= 3_407_915);
     }
 }

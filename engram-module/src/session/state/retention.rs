@@ -92,6 +92,92 @@ fn stream(label: String, end: u64) -> SessionStream {
     }
 }
 
+/// Retain exactly the readable suffix of every stream. Use original WAL
+/// sequences rather than walking the (possibly very sparse) sequence space.
+pub(crate) fn first_copy_records(
+    store: &engram_store::EngramStore,
+    session: [u8; 16],
+    through: u64,
+    budget: usize,
+) -> Result<Vec<(u64, super::super::records::Record)>, String> {
+    let ends = store
+        .session_stream_offsets(session)
+        .map_err(|e| e.to_string())?;
+    let mut offsets = ends
+        .keys()
+        .map(|label| {
+            let floor = store
+                .session_stream_read_floor(session, label)
+                .map_err(|e| e.to_string())?
+                .map_or(0, |(floor, _)| floor);
+            Ok((label.clone(), (floor, floor)))
+        })
+        .collect::<Result<BTreeMap<_, _>, String>>()?;
+    let mut records = Vec::new();
+    let mut first = 1;
+    let mut last = 0u64;
+    let mut slabs = 0;
+    let mut slab_bytes = 0;
+    // An active lease can take new appends during publication. The sequence
+    // snapshot bounds both the payloads and their indexed stream ends.
+    'pages: loop {
+        let page = store
+            .session_wal_page(session, first, 16)
+            .map_err(|e| e.to_string())?;
+        if page.is_empty() {
+            break;
+        }
+        for (seq, raw) in page {
+            if seq > through {
+                break 'pages;
+            }
+            first = seq
+                .checked_add(1)
+                .ok_or("first_copy_floor_sequence_invalid")?;
+            let mut decoded = super::super::records::decode(&raw)?;
+            if decoded.len() != 1 {
+                return Err("first_copy_floor_invalid_record".into());
+            }
+            let record = decoded.pop().unwrap();
+            let (floor, covered) = offsets
+                .get_mut(&record.stream)
+                .ok_or("first_copy_floor_stream_missing")?;
+            let end = record
+                .offset
+                .checked_add(record.bytes.len() as u64)
+                .ok_or("first_copy_floor_offset_overflow")?;
+            if end <= *floor {
+                continue;
+            }
+            if record.offset != *covered {
+                return Err("first_copy_floor_history_incomplete".into());
+            }
+            *covered = end;
+            if records.is_empty() || seq != last + 1 || slab_bytes + raw.len() > budget {
+                slabs += 1;
+                slab_bytes = 0;
+            }
+            if raw.len() > budget || slabs > engram_core::cloud::token::MAX_FOLD_RECORD_OBJECTS {
+                return Err("first_copy_floor_history_too_large".into());
+            }
+            slab_bytes += raw.len();
+            last = seq;
+            records.push((seq, record));
+        }
+    }
+    for (label, (floor, seen)) in offsets {
+        let covered = store
+            .session_stream_covered_offset(session, &label, through)
+            .map_err(|e| e.to_string())?
+            .unwrap_or(0)
+            .max(floor);
+        if covered != seen {
+            return Err("first_copy_floor_history_incomplete".into());
+        }
+    }
+    Ok(records)
+}
+
 pub(super) fn fold_state(
     store: &engram_store::EngramStore,
     body: &engram_core::cloud::token::TokenBody,
@@ -99,12 +185,16 @@ pub(super) fn fold_state(
     records: &[super::super::records::Record],
     first_seq: u64,
     plane: u64,
+    seed_floors: bool,
 ) -> Result<Option<SessionCommitV2>, FoldError> {
     let old = match previous {
         Some(DecodedSessionCommit::V2(c)) => Some(&c.body),
         _ => None,
     };
     if engram_core::session_plane::require_session_retention_plane(plane).is_err() {
+        if seed_floors {
+            return Err("first_copy_floor_plane_version_unsupported".into());
+        }
         if old.is_some() {
             return Err("plane_version_unsupported".into());
         }
@@ -114,7 +204,9 @@ pub(super) fn fold_state(
         .session_reserving_cuts(body.session_ref)
         .map_err(|e| e.to_string())?;
     if cuts.len() > SESSION_CUT_RESERVATIONS {
-        return if old.is_some() {
+        return if seed_floors {
+            Err("first_copy_floor_cut_reservations_full".into())
+        } else if old.is_some() {
             Err("cut_reservations_full".into())
         } else {
             Ok(None)
@@ -127,7 +219,11 @@ pub(super) fn fold_state(
             .session_stream_offsets(body.session_ref)
             .map_err(|e| e.to_string())?;
         if offsets.len() > SESSION_STREAM_SLOTS {
-            return Ok(None);
+            return if seed_floors {
+                Err("first_copy_floor_stream_table_full".into())
+            } else {
+                Ok(None)
+            };
         }
         let mut streams = Vec::new();
         for (label, durable) in offsets {
@@ -138,7 +234,29 @@ pub(super) fn fold_state(
                 .map_err(|e| e.to_string())?
                 .is_none()
             {
-                return Ok(None);
+                return if seed_floors {
+                    Err("first_copy_floor_digest_unknown".into())
+                } else {
+                    Ok(None)
+                };
+            }
+            if seed_floors {
+                let end = store
+                    .session_stream_covered_offset(body.session_ref, &label, body.last_seq)
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or(0);
+                let mut stream = stream(label, end);
+                if let Some((floor, midstate)) = store
+                    .session_stream_read_floor(body.session_ref, &stream.label)
+                    .map_err(|e| e.to_string())?
+                {
+                    stream.floor = floor;
+                    stream.end = stream.end.max(floor);
+                    stream.sha_chaining = midstate.sha_chaining;
+                    stream.sha_tail = midstate.sha_tail;
+                }
+                streams.push(stream);
+                continue;
             }
             let end = store
                 .session_stream_covered_offset(body.session_ref, &label, body.last_seq)

@@ -123,7 +123,6 @@ impl Drop for RunGuard<'_> {
 
 #[derive(Default)]
 pub(crate) struct SessionProgressHealth {
-    pub(crate) trimmed_history_logged: std::collections::HashSet<[u8; 16]>,
     pub(crate) renewal_errors: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) upload_errors: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) skip_logged_at: std::collections::BTreeMap<[u8; 16], std::time::Instant>,

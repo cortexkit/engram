@@ -118,6 +118,15 @@ fn fold_staging_archives_prior_interval() {
 
 #[test]
 fn long_takeover_verification_reacquires_without_reverifying_real_worker() {
+    long_takeover(false);
+}
+
+#[test]
+fn long_takeover_import_reacquires_before_writing_a_missing_record_real_worker() {
+    long_takeover(true);
+}
+
+fn long_takeover(import: bool) {
     use session::lease_driver::{CloudLeaseTransport, LeaseDriver, LeaseTransport};
     struct ResetClock;
     impl Drop for ResetClock {
@@ -149,6 +158,31 @@ fn long_takeover_verification_reacquires_without_reverifying_real_worker() {
     door_admit(&state, id, 2, b"bb").unwrap();
     state.drive_session_writer(&target, &ks, id, true).unwrap();
     let confirmed = store.session_protected_union(id).unwrap().unwrap();
+    if import {
+        let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        // Leave the cloud with one more record than this computer so the
+        // verifier must take its import path, including a real WAL append.
+        db.execute(
+            "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=2",
+            [id],
+        )
+        .unwrap();
+        db.execute(
+            "DELETE FROM session_record_index WHERE session_ref=?1 AND seq=2",
+            [id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE session_stream_offsets SET end_offset=2 WHERE session_ref=?1",
+            [id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE writer_upload_watermarks SET uploaded_through=1 WHERE session_ref=?1",
+            [id],
+        )
+        .unwrap();
+    }
     store
         .put_session_protected_union(id, [0xee; 16], confirmed.token_seq + 1, &[[0xee; 16]])
         .unwrap();
@@ -183,6 +217,7 @@ fn long_takeover_verification_reacquires_without_reverifying_real_worker() {
     });
     let records = std::rc::Rc::new(std::cell::Cell::new(0));
     let observed = records.clone();
+    let refreshed_for_missing = std::rc::Rc::new(std::cell::Cell::new(false));
     let runtime = target.session_runtime(ks.account_id).unwrap();
     TAKEOVER_VERIFY_BEFORE_RECORD.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
@@ -206,6 +241,8 @@ fn long_takeover_verification_reacquires_without_reverifying_real_worker() {
     let holder = ks.device_pseudonym;
     let checks = std::rc::Rc::new(std::cell::Cell::new(0));
     let observed = checks.clone();
+    let compare_records = records.clone();
+    let refreshed = refreshed_for_missing.clone();
     TAKEOVER_VERIFY_WRITE_AUTHORITY.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
             let status = audit_target.session_status(account, id).unwrap();
@@ -222,6 +259,12 @@ fn long_takeover_verification_reacquires_without_reverifying_real_worker() {
                     .unwrap()
                     .classification_term
             );
+            if import
+                && compare_records.get() == 2
+                && audit_store.read_held_session_wal(id, 2).unwrap().is_none()
+            {
+                refreshed.set(true);
+            }
             observed.set(observed.get() + 1);
         }));
     });
@@ -245,7 +288,10 @@ fn long_takeover_verification_reacquires_without_reverifying_real_worker() {
         .filter_map(|r| r.json_body.as_ref())
         .filter(|b| b["operation"] == "v3.device_lease")
         .collect();
-    assert_eq!(acquisitions.len(), 3);
+    // Only the import path also reacquires immediately before the second
+    // record write. The full match has no per-record writes to fence.
+    let expected_acquisitions = if import { 3 } else { 2 };
+    assert_eq!(acquisitions.len(), expected_acquisitions);
     assert!(!requests
         .iter()
         .filter_map(|r| r.json_body.as_ref())
@@ -256,18 +302,34 @@ fn long_takeover_verification_reacquires_without_reverifying_real_worker() {
         );
     let row = store.get_lease_state(id).unwrap().unwrap();
     assert_eq!(row.state, engram_store::LeaseState::Active);
-    assert_eq!(row.classification_term, Some(old.term + 3));
+    assert_eq!(
+        row.classification_term,
+        Some(old.term + expected_acquisitions as u64)
+    );
     assert_eq!(
         calls.get(),
         1,
         "verified history must not be replayed after reacquisition"
     );
     let read = transport().signed_read(id).unwrap();
-    assert_eq!(read.term, old.term + 3);
+    assert_eq!(read.term, old.term + expected_acquisitions as u64);
     assert!(read.unexpired);
     assert!(read.expiry_do_ms > now + elapsed * 3);
-    assert!(records.get() >= 2);
-    assert!(checks.get() >= records.get() + 3);
+    if import {
+        assert!(records.get() >= 2);
+        assert!(
+            refreshed_for_missing.get(),
+            "missing record was written before refreshing its lease"
+        );
+        assert!(checks.get() >= records.get() + 3);
+        assert_eq!(store.session_wal_watermark(id).unwrap(), 2);
+        let imported =
+            session::records::decode(&store.read_session_wal(id, 2, 2).unwrap()).unwrap();
+        assert_eq!(imported[0].bytes, b"bb");
+    } else {
+        assert_eq!(records.get(), 0);
+        assert_eq!(checks.get(), 1);
+    }
     assert_eq!(store.session_protected_union(id).unwrap(), Some(confirmed));
     assert_eq!(
         door_admit(&state, id, 4, b"cc").unwrap()["durableOffset"],

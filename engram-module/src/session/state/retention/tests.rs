@@ -277,6 +277,73 @@ fn replay_checks_signed_ends_and_complete_stream_table() {
 }
 
 #[test]
+fn replay_sparse_fold_checks_middle_and_last_readable_records() {
+    let mut f = Fixture::new();
+    let mut s = state(vec![floor_stream("S", 1, 4), floor_stream("T", 2, 3)]);
+    let first = f.slab(&[record("S", 1, b"a")], Some(2), &s.streams);
+    let middle = f.slab(&[record("S", 2, b"b")], Some(4), &s.streams);
+    let last = f.slab(
+        &[record("T", 2, b"x"), record("S", 3, b"c")],
+        Some(6),
+        &s.streams,
+    );
+    s.history.folded_seq = 70;
+    s.history.retention_floor = 71;
+    s.history.open_leaf = Some(f.leaf(vec![first.clone(), middle.clone(), last.clone()], false));
+    f.install(&s);
+    f.body.tails = vec![f.slab(&[record("S", 4, b"d")], None, &s.streams).obj];
+    f.body.last_seq = 71;
+    assert_eq!(
+        f.replay()
+            .unwrap()
+            .into_iter()
+            .map(|(seq, _)| seq)
+            .collect::<Vec<_>>(),
+        [2, 4, 6, 7, 71]
+    );
+    f.body.tails.clear();
+
+    s.history.open_leaf = Some(f.leaf(vec![first.clone(), last], false));
+    f.install(&s);
+    assert_eq!(
+        f.replay().unwrap_err(),
+        "session stream offset is discontinuous"
+    );
+
+    let s_only = f.slab(&[record("S", 3, b"c")], Some(7), &s.streams);
+    s.history.open_leaf = Some(f.leaf(vec![first, middle, s_only], false));
+    f.install(&s);
+    assert_eq!(
+        f.replay().unwrap_err(),
+        "session_stream_signed_end_mismatch"
+    );
+}
+
+#[test]
+fn replay_esc1_still_rejects_a_fold_with_a_trailing_sequence_gap() {
+    let mut f = Fixture::new();
+    let mut history = empty_state();
+    let slab = f.slab(&[record("S", 0, b"a")], None, &[]);
+    history.open_leaf = Some(f.leaf(vec![slab], true));
+    history.folded_seq = 3;
+    history.retention_floor = 4;
+    let signed = SignedSessionCommit::build(
+        history,
+        &ed25519_dalek::SigningKey::from_bytes(&f.ks.device_seed),
+    )
+    .unwrap();
+    let object = f.object(&signed.to_plaintext().unwrap(), ObjectType::Slab);
+    f.body.folded_commit = Some(CommitRef {
+        object_id: object.object_id,
+        commit_hash: signed.commit_hash().unwrap(),
+        key_epoch: 0,
+        encoding_id: 0,
+    });
+    f.body.last_seq = 3;
+    assert_eq!(f.replay().unwrap_err(), "session_fold_record_count_invalid");
+}
+
+#[test]
 fn replay_refuses_straddles_and_summary_or_open_slab_count_mismatches() {
     let mut f = Fixture::new();
     let mut s = state(vec![floor_stream("S", 2, 3)]);

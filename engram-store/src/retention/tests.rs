@@ -138,6 +138,61 @@ impl Drop for Fixture {
         }
     }
 }
+
+#[test]
+fn verified_takeover_activation_failure_rolls_back_confirmed_mirror() {
+    let f = Fixture::new();
+    let s = &f.store;
+    lease(s, LeaseState::TakeoverVerify);
+    let before = s.get_lease_state(SESSION).unwrap();
+    let db = rusqlite::Connection::open(f.dir.join("store.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_activation BEFORE UPDATE OF state ON lease_state
+         WHEN NEW.state='active' BEGIN SELECT RAISE(ABORT,'injected activation failure'); END;",
+    )
+    .unwrap();
+    let mirror = SessionConfirmedState {
+        last_seq: 70,
+        streams: vec![stream(STREAM, b"abc", 3)],
+        reservations: vec![],
+    };
+    let error = s
+        .finish_verified_takeover(SESSION, 1, Some(&mirror), 70, LeasePubOk::Ok)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("injected activation failure"),
+        "{error}"
+    );
+    assert_eq!(s.get_lease_state(SESSION).unwrap(), before);
+    assert_eq!(s.session_confirmed_state(SESSION).unwrap(), None);
+    assert_eq!(s.session_stream_read_floor(SESSION, STREAM).unwrap(), None);
+    assert_eq!(s.writer_uploaded_through(SESSION).unwrap(), None);
+
+    db.execute_batch("DROP TRIGGER fail_activation;").unwrap();
+    s.finish_verified_takeover(SESSION, 1, Some(&mirror), 70, LeasePubOk::Ok)
+        .unwrap();
+    assert_eq!(
+        s.get_lease_state(SESSION).unwrap().unwrap().state,
+        LeaseState::Active
+    );
+    assert_eq!(s.session_confirmed_state(SESSION).unwrap(), Some(mirror));
+}
+
+#[test]
+fn session_wal_page_seeks_over_a_sparse_sequence_gap() {
+    let f = Fixture::new();
+    let s = &f.store;
+    append(s, STREAM, b"a");
+    let far = i64::MAX as u64 - 2;
+    let raw = frame(STREAM, 1, b"b");
+    s.import_session_record(SESSION, far, &raw).unwrap();
+    assert_eq!(
+        s.session_wal_page(SESSION, 1, 1).unwrap(),
+        [(1, frame(STREAM, 0, b"a"))]
+    );
+    assert_eq!(s.session_wal_page(SESSION, 2, 1).unwrap(), [(far, raw)]);
+    assert!(s.session_wal_page(SESSION, far + 1, 1).unwrap().is_empty());
+}
 fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
     StorageDescriptor {
         module_id: "engram-test".into(),

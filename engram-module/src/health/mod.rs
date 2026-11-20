@@ -59,7 +59,6 @@ pub(crate) struct HealthSnapshot {
     pub(crate) last_journal: Option<LastJournal>,
     pub(crate) session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
     pub(crate) session_backup_blocked: bool,
-    pub(crate) held_trimmed_sessions: usize,
     pub(crate) local_sessions_only: bool,
     pub(crate) enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
@@ -499,17 +498,6 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
     } else if !snap.session_history_errors.is_empty() {
         conditions.push("Session backup is blocked".into());
     }
-    if snap.held_trimmed_sessions > 0 {
-        let count = snap.held_trimmed_sessions;
-        let subject = if count == 1 {
-            "session is"
-        } else {
-            "sessions are"
-        };
-        conditions.push(format!(
-            "{count} {subject} waiting for a later engram build to upload history whose start was trimmed"
-        ));
-    }
     if journal_size_warning(snap.last_journal.as_ref().and_then(|last| last.sizes)) {
         conditions.push("The backup journal is nearing its size limit".into());
     }
@@ -781,7 +769,6 @@ impl EngramState {
             && !journal_large
             && snap.session_history_errors.is_empty()
             && !snap.session_backup_blocked
-            && snap.held_trimmed_sessions == 0
             && snap.descriptor_rejections.is_empty()
             && !absent_sources_degrade_health(&snap.absent_sources)
             && snap.refused_exclusions.is_empty()
@@ -1340,20 +1327,6 @@ impl EngramState {
                     .locally_held_containers()
                     .is_ok_and(|sessions| !sessions.is_empty())
             });
-        let held_trimmed_sessions = self.store.as_ref().map_or(0, |store| {
-            if enrollment.as_ref().is_none_or(|ks| ks.state.cloud_purged) {
-                return 0;
-            }
-            store
-                .locally_held_containers()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|session| {
-                    matches!(store.session_cut_fence(*session), Ok(None))
-                        && Self::session_needs_floor_upload(store, *session).unwrap_or(false)
-                })
-                .count()
-        });
         let snapshot = HealthSnapshot {
             account_id: enrollment
                 .as_ref()
@@ -1361,7 +1334,6 @@ impl EngramState {
             last_journal,
             session_history_errors: self.session_history_errors(),
             session_backup_blocked: self.session_backup_blocked(),
-            held_trimmed_sessions,
             local_sessions_only,
             enrolled: enrollment.is_some(),
             keystore_error,

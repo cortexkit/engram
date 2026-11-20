@@ -67,12 +67,15 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
 }
 
 impl EngramState {
-    pub(crate) fn session_needs_floor_upload(
+    pub(crate) fn session_has_nonzero_floor(
         store: &engram_store::EngramStore,
         session: [u8; 16],
     ) -> Result<bool, engram_store::EngramStoreError> {
         for stream in store.session_stream_offsets(session)?.keys() {
-            if store.session_floor_is_local_only(session, stream)? {
+            if store
+                .session_stream_read_floor(session, stream)?
+                .is_some_and(|(floor, _)| floor > 0)
+            {
                 return Ok(true);
             }
         }
@@ -586,17 +589,6 @@ impl EngramState {
             {
                 continue;
             }
-            if Self::session_needs_floor_upload(store, session).map_err(store_error)? {
-                if let Ok(mut progress) = self.session_progress_health.lock() {
-                    if progress.trimmed_history_logged.insert(session) {
-                        eprintln!(
-                            "engram: session {} is waiting for a later engram build to upload history whose start was trimmed",
-                            hex16(&session)
-                        );
-                    }
-                }
-                continue;
-            }
             let active = || {
                 store
                     .get_lease_state(session)
@@ -624,11 +616,12 @@ impl EngramState {
                     continue;
                 }
             }
-            if store.session_wal_watermark(session).map_err(store_error)?
-                > store
-                    .writer_uploaded_through(session)
-                    .map_err(store_error)?
-                    .unwrap_or(0)
+            if Self::session_has_nonzero_floor(store, session).map_err(store_error)?
+                || store.session_wal_watermark(session).map_err(store_error)?
+                    > store
+                        .writer_uploaded_through(session)
+                        .map_err(store_error)?
+                        .unwrap_or(0)
             {
                 request_session_flush(self, session)
                     .map_err(|detail| ("writer_fold_failed".into(), detail))?;

@@ -211,6 +211,15 @@ pub(crate) fn write_confirmed_state(
     session: [u8; 16],
     state: &SessionConfirmedState,
 ) -> rusqlite::Result<()> {
+    write_confirmed_state_inner(conn, session, state, false)
+}
+
+fn write_confirmed_state_inner(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    state: &SessionConfirmedState,
+    preserve_floors: bool,
+) -> rusqlite::Result<()> {
     validate_state(state)?;
     if let Some(old) = confirmed_state(conn, session)? {
         validate_successor(state, &old)?;
@@ -239,7 +248,7 @@ pub(crate) fn write_confirmed_state(
     }
     for s in &state.streams {
         let local_only = super::hub_cuts::floor_is_local_only(conn, session, &s.label)?;
-        let keep_local = local_only
+        let keep_local = (local_only || preserve_floors)
             && floor_state(conn, session, &s.label)?.is_some_and(|(floor, _, _)| floor > s.floor);
         if !keep_local {
             conn.execute("INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail", params![session,s.label,sql_u64(s.floor)?,s.sha_chaining,s.sha_tail])?;
@@ -550,6 +559,80 @@ impl EngramStore {
             conn.execute("INSERT INTO writer_fold_state(session_ref,compaction_cursor) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET compaction_cursor=excluded.compaction_cursor",params![session,if state.streams.iter().any(|s|s.floor>0) {Some(1i64)} else {None}])?;
             Ok(())
         })
+    }
+
+    /// Commit a verified takeover without importing records. The caller has
+    /// compared the local history and rechecked the cloud head under this term.
+    pub fn finish_verified_takeover(
+        &self,
+        session: [u8; 16],
+        term: u64,
+        state: Option<&SessionConfirmedState>,
+        last_seq: u64,
+        publication: LeasePubOk,
+    ) -> Result<(), EngramStoreError> {
+        self.with_session_change(Some(session), |conn| {
+            if let Some(state) = state {
+                write_confirmed_state_inner(conn, session, state, true)?;
+                conn.execute(
+                    "INSERT INTO writer_fold_state(session_ref,compaction_cursor) VALUES(?1,?2)
+                     ON CONFLICT(session_ref) DO UPDATE SET compaction_cursor=excluded.compaction_cursor",
+                    params![session, state.streams.iter().any(|s| s.floor > 0).then_some(1i64)],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO writer_upload_watermarks(session_ref,uploaded_through) VALUES(?1,?2)
+                 ON CONFLICT(session_ref) DO UPDATE SET uploaded_through=MAX(uploaded_through,excluded.uploaded_through)",
+                params![session, sql_u64(last_seq)?],
+            )?;
+            let changed = conn.execute(
+                "UPDATE lease_state SET state='active',pub_ok=?3,loss_cause=NULL
+                 WHERE session_ref=?1 AND state='takeover_verify' AND acquire_id IS NULL AND classification_term=?2",
+                params![session, sql_u64(term)?, publication.as_str()],
+            )?;
+            if changed != 1 {
+                return Err(store_conflict("takeover_lease_changed"));
+            }
+            Ok(())
+        })
+    }
+
+    /// A pruned payload may still be compared by original seq, frame boundaries,
+    /// and the running SHA state after that record.
+    pub fn session_record_index_matches(
+        &self,
+        session: [u8; 16],
+        seq: u64,
+        stream: &str,
+        start: u64,
+        state: &RunningSha256,
+    ) -> Result<bool, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_record_index WHERE session_ref=?1 AND seq=?2
+                  AND stream=?3 AND start_offset=?4 AND end_offset=?5 AND sha_chaining=?6 AND sha_tail=?7)",
+                params![session, sql_u64(seq)?, stream, sql_u64(start)?, sql_u64(state.len())?, state.chaining_value(), state.tail()],
+                |row| row.get(0),
+            )
+        }).map_err(Into::into)
+    }
+
+    /// Page held records using the WAL's sequence key, not the size of a gap.
+    pub fn session_wal_page(
+        &self,
+        session: [u8; 16],
+        first: u64,
+        limit: u32,
+    ) -> Result<Vec<(u64, Vec<u8>)>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let mut q = conn.prepare(
+                "SELECT seq,bytes FROM session_wal_records WHERE session_ref=?1 AND seq>=?2 ORDER BY seq LIMIT ?3",
+            )?;
+            let rows = q.query_map(params![session,sql_u64(first)?,limit.min(256)], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            rows.collect()
+        }).map_err(Into::into)
     }
 
     /// Import a visited cloud record at its original sequence, including gaps.
