@@ -3082,7 +3082,13 @@ fn second_device_enrollment(complete: bool) {
     runtime.block_on(async {
         // The approving device: enroll, confirm the code, and publish once so
         // the genesis record exists cloud-side and the device can mint tokens.
-        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let daemon = support::start_daemon_with_storage().await;
+        if complete {
+            daemon.write_startup_settings(json!({
+                "workerUrl": worker_url.replace("127.0.0.1", "localhost")
+            }));
+        }
+        let (daemon, _module, mut consumer, route) = support::open_route_on(daemon).await;
         let enrolled = rpc(
             &mut consumer,
             route,
@@ -3132,31 +3138,10 @@ fn second_device_enrollment(complete: bool) {
         let approver_pseudonym = bytes::<16>(&before, "device_pseudonym");
         assert_eq!(before["control_seq"], 0, "{before}");
 
-        if complete {
-            let config_dir = daemon.temp_dir.join("config/cortexkit");
-            std::fs::create_dir_all(&config_dir).unwrap();
-            std::fs::write(
-                config_dir.join("engram.jsonc"),
-                serde_json::to_vec(&json!({
-                    "workerUrl": worker_url.replace("127.0.0.1", "localhost")
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-        }
-
         // The new device asks; the enrolled device challenges and approves.
-        let (daemon2, _module2, mut consumer2, route2) = open_engram_route_with_storage().await;
-        let config_dir = daemon2.temp_dir.join("config/cortexkit");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(
-            config_dir.join("engram.jsonc"),
-            serde_json::to_vec(&json!({
-                "workerUrl": proxy.url().replace("127.0.0.1", "localhost")
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        let (daemon2, _module2, mut consumer2, route2) = support::open_engram_route_with_settings(
+            json!({"workerUrl": proxy.url().replace("127.0.0.1", "localhost")}),
+        ).await;
         let requested = rpc(
             &mut consumer2,
             route2,
@@ -5868,7 +5853,9 @@ fn deliberate_module_assertion_keeps_panic_and_rpc_reply() {
 // The regular management fixtures launch modules without a supervisor. This
 // variant adds supervisor-issued launch nonces to authenticate module callers
 // opening the session-door route, while reusing daemon storage and recovery.
-async fn open_supervised_engram_for_door() -> (
+async fn open_supervised_engram_for_door(
+    worker_url: Option<&str>,
+) -> (
     support::TestDaemon,
     subc_daemon::SupervisedModule,
     tokio::net::TcpStream,
@@ -5877,6 +5864,9 @@ async fn open_supervised_engram_for_door() -> (
 ) {
     let handle = subc_daemon::SupervisorHandle::new();
     let daemon = support::start_daemon_with_storage_and_supervisor(handle.clone()).await;
+    if let Some(url) = worker_url {
+        daemon.write_startup_settings(json!({"workerUrl": url.replace("127.0.0.1", "localhost")}));
+    }
     let (module, stream, route) = start_supervised_door(&daemon, &handle).await;
     (daemon, module, stream, route, handle)
 }
@@ -6141,16 +6131,6 @@ async fn open_service_route(
     )
 }
 
-fn configure_door_cloud(daemon: &support::TestDaemon, url: &str) {
-    let dir = daemon.temp_dir.join("config/cortexkit");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("engram.jsonc"),
-        serde_json::to_vec(&json!({"workerUrl":url.replace("127.0.0.1","localhost")})).unwrap(),
-    )
-    .unwrap();
-}
-
 #[test]
 fn session_door_digest_daemon_dispatch_refuses_a_direct_caller() {
     if crate::support::run_as_ckdev_test() {
@@ -6162,7 +6142,7 @@ fn session_door_digest_daemon_dispatch_refuses_a_direct_caller() {
         .build()
         .unwrap()
         .block_on(async {
-            let (daemon, module, operator, _, handle) = open_supervised_engram_for_door().await;
+            let (daemon, module, operator, _, handle) = open_supervised_engram_for_door(None).await;
             let mut direct = support::connect_consumer(&daemon.connection_file_path).await;
             let route = open_door_route(&mut direct, None).await;
             let error = rpc_error(
@@ -6263,11 +6243,10 @@ fn cut_zero_item_move_two_device_real_worker() {
         .unwrap()
         .block_on(async {
             let (a, a_module, mut operator, a_route, a_handle) =
-                open_supervised_engram_for_door().await;
+                open_supervised_engram_for_door(Some(&url)).await;
             let (code, a_keys) =
                 enroll_and_publish_for_recovery(&mut operator, a_route, &a.temp_dir, &url, &jwt)
                     .await;
-            configure_door_cloud(&a, &url);
             let (a_ent, mut a_cut, a_cut_route) =
                 open_door_participant(&a, &a_handle, "entorhinal").await;
             let cut_id = [0x91; 16];
@@ -6321,10 +6300,9 @@ fn cut_zero_item_move_two_device_real_worker() {
                 json!({"state":"published","handoff":{"state":"not_started"}})
             );
             let (b, b_module, mut b_operator, b_route, b_handle) =
-                open_supervised_engram_for_door().await;
+                open_supervised_engram_for_door(Some(&url)).await;
             let _diagnostics = CutModuleDiagnostics(vec![a_module.clone(), b_module.clone()]);
             recover_on_fresh_machine(&mut b_operator, b_route, &url, &jwt, account, &code).await;
-            configure_door_cloud(&b, &url);
             let (b_ent, mut b_cut, b_cut_route) =
                 open_door_participant(&b, &b_handle, "entorhinal").await;
             // Zero items, and no digest anywhere: a cut-bound session.read carries

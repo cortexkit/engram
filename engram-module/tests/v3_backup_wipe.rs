@@ -749,15 +749,10 @@ async fn two_devices(proxy_url: &str, jwt: &str, account: [u8; 16]) -> (Device, 
     .await;
     a.backup().await;
 
-    let (daemon, module, stream, route) = support::open_engram_route_with_storage().await;
-    let config_dir = daemon.temp_dir.join("config/cortexkit");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::write(
-        config_dir.join("engram.jsonc"),
-        serde_json::to_vec(&json!({"workerUrl": proxy_url.replace("127.0.0.1", "localhost")}))
-            .unwrap(),
+    let (daemon, module, stream, route) = support::open_engram_route_with_settings(
+        json!({"workerUrl": proxy_url.replace("127.0.0.1", "localhost")}),
     )
-    .unwrap();
+    .await;
     let (source, descriptor) = backup_source(&daemon, 0x7b);
     let mut b = Device {
         backup: json!({"descriptorPath":descriptor,"sourceRoot":source,"workerUrl":proxy_url}),

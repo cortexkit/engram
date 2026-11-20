@@ -11,7 +11,7 @@ fn cloud_enrollment_requires_per_call_account_jwt_unless_local_only() {
         json!({"workerUrl": "https://worker.example", "jwtPath": config_path.parent()}).to_string(),
     )
     .unwrap();
-    settings::config_files(&state.settings, Some(&config_path));
+    settings::config_files(&state.settings, &config_path);
     std::fs::remove_file(config_path).unwrap();
     let error = state
         .enroll(&json!({"localOnly": false, "quotaBytes": 1024}))

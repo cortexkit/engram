@@ -48,8 +48,19 @@ async fn fixture(
     script: &str,
     limits: Option<subc_daemon::operator_confirm::OperatorLimits>,
 ) -> (TestDaemon, ModuleProcess, TcpStream, Route) {
+    fixture_with_settings(script, limits, None).await
+}
+
+async fn fixture_with_settings(
+    script: &str,
+    limits: Option<subc_daemon::operator_confirm::OperatorLimits>,
+    settings: Option<Value>,
+) -> (TestDaemon, ModuleProcess, TcpStream, Route) {
     let daemon =
         support::start_daemon_with_operator_script(true, None, None, Some(script), limits).await;
+    if let Some(settings) = settings {
+        daemon.write_startup_settings(settings);
+    }
     support::open_route_on(daemon).await
 }
 
@@ -234,11 +245,6 @@ async fn setup(
             b"not in backup",
         )
         .unwrap();
-        if matches!(kind, Setup::UnitRestore) {
-            let config = daemon.temp_dir.join("config/cortexkit/engram.jsonc");
-            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-            std::fs::write(config, r#"{"restoreKinds":{"session":[{"module":"magic-context","paths":["magic-context/store"],"source":"magic-context/store"}]}}"#).unwrap();
-        }
     }
     if matches!(kind, Setup::Session | Setup::Parked) {
         rpc(
@@ -351,7 +357,12 @@ fn shows_path(text: &str, path: &Value) -> bool {
 
 async fn decline_preserves_state(method: &str, kind: Setup) {
     let script = format!("{}decline\n", "approve\n".repeat(kind.approvals()));
-    let (daemon, _module, mut stream, route) = fixture(&script, None).await;
+    let settings = matches!(kind, Setup::UnitRestore).then(|| {
+        json!({"restoreKinds":[{"kind":"session", "participants":[{
+            "module":"magic-context", "paths":["magic-context/store"], "source":"magic-context/store"
+        }]}]})
+    });
+    let (daemon, _module, mut stream, route) = fixture_with_settings(&script, None, settings).await;
     let code = setup(&daemon, &mut stream, route, kind).await;
     let params = if matches!(kind, Setup::Transfer) {
         transfer_params(&mut stream, route).await

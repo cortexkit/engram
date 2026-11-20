@@ -12,7 +12,7 @@ fn configured_worker_url_builds_an_empty_bearer_target() {
             .to_string(),
     )
     .unwrap();
-    settings::config_files(&state.settings, Some(&config_path));
+    settings::config_files(&state.settings, &config_path);
     std::fs::remove_file(config_path).unwrap();
     let target = state.cloud_target_for_publish(&json!({})).unwrap().unwrap();
     assert_eq!(target.base_url, "https://worker.example");

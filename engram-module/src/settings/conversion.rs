@@ -1,11 +1,10 @@
 //! One-time, comment-preserving conversion of the user's settings file.
 //!
-//! Conversion runs only while managed settings activation is enabled, before
-//! the daemon declaration or the one-time startup settings read used with older
-//! daemons that do not support settings delivery. Every validation and edit
-//! finishes before the original bytes are backed up or the file is replaced, so
-//! an unrecognized document or failed edit cannot leave a partial conversion
-//! behind.
+//! Conversion runs before the daemon declaration or the one-time startup read
+//! used with older daemons that do not support settings delivery. Every
+//! validation and edit finishes before the original bytes are backed up or the
+//! file is replaced, so an unrecognized document or failed edit cannot leave
+//! a partial conversion behind.
 
 use std::{
     fs,

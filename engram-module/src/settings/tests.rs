@@ -22,7 +22,9 @@ async fn declaration_schema_and_sdk_wire_bytes() {
     let path = crate::test_support::short_test_dir("declare").join("engram.jsonc");
     let mut rig = Rig::managed(&path);
     let declare = rig.next().await;
-    let schema = Schema::new(serde_json::from_str(SCHEMA_JSON).unwrap()).unwrap();
+    let request: ConfigDeclareRequest = serde_json::from_slice(&declare.body).unwrap();
+    // The SDK re-exports the same subc-config Schema the daemon uses.
+    let schema = Schema::new(request.schema).expect("the daemon must accept the declared schema");
     assert_eq!(
         schema.defaults(),
         json!({"workerUrl":"", "meteredUploadOptin":false, "restoreKinds":[]})
@@ -37,19 +39,11 @@ async fn declaration_schema_and_sdk_wire_bytes() {
         connection_file_path: path,
         module_id: MODULE.into(),
     };
-    assert!(crate::hello_with_settings(&startup, true)
+    assert!(crate::hello_body(&startup)
         .control_ops
         .unwrap()
         .iter()
-        .any(|op| op == "config.review"));
-    assert_eq!(
-        crate::hello_body(&startup)
-            .control_ops
-            .unwrap()
-            .iter()
-            .any(|op| op == "config.review"),
-        ENABLE_MANAGED_SETTINGS
-    );
+        .any(|op| op == subc_protocol::config::CONFIG_REVIEW_OP));
     rig.finish().await;
 }
 
@@ -346,7 +340,7 @@ async fn old_daemon_loads_legacy_map_once_but_managed_refusal_does_not() {
     }"#).unwrap();
     let state = new_state();
     let (writer, mut outgoing) = mpsc::channel(4);
-    let session = Session::new(MODULE.into(), PROTOCOL_VERSION, &[], true);
+    let session = Session::new(MODULE.into(), PROTOCOL_VERSION, &[]);
     assert!(session
         .start_in_data_dir(Arc::clone(&state), writer, Some(&path), &root.join("data"),)
         .is_none());
@@ -380,84 +374,46 @@ async fn old_daemon_loads_legacy_map_once_but_managed_refusal_does_not() {
 }
 
 #[tokio::test]
-async fn disabled_settings_reads_file_edits_and_repairs_on_the_next_get() {
-    let root = crate::test_support::short_test_dir("live-legacy");
+async fn managed_settings_change_on_delivery_not_on_direct_file_edits() {
+    let root = crate::test_support::short_test_dir("managed-live");
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("engram.jsonc");
-    let first = r#"{"workerUrl":"https://one.example","meteredUploadOptin":true }"#;
-    let second = r#"{"workerUrl":"https://two.example","meteredUploadOptin":false}"#;
-    assert_eq!(first.len(), second.len());
-    std::fs::write(&path, first).unwrap();
-    let state = new_state();
-    let (writer, mut outgoing) = mpsc::channel(4);
-    let session = Session::new(
-        MODULE.into(),
-        PROTOCOL_VERSION,
-        &[CONFIG_GATE_CAPABILITY.into()],
-        false,
-    );
-    assert!(session
-        .start(Arc::clone(&state), writer, Some(&path))
-        .is_none());
-    assert!(outgoing.try_recv().is_err());
+    std::fs::write(&path, r#"{"workerUrl":"https://local.example"}"#).unwrap();
+    let mut rig = Rig::managed(&path);
+    assert!(rig.state.settings.get().is_err());
+    rig.declare().await;
 
-    let before = state.settings.get().unwrap();
+    let mut first = view(1, ConfigStatus::Pending, "https://one.example");
+    first.attempt = Some(101);
+    first.effective["meteredUploadOptin"] = json!(true);
+    rig.reply_get(json!({"op":"config.get", "pending":first}))
+        .await;
+    let ack = rig.next().await;
+    assert_eq!(
+        ack.body,
+        br#"{"op":"config.applied","generation":1,"attempt":101,"result":"ack","reasons":[]}"#
+    );
+    rig.reply(&ack, FrameType::Response, json!({"op":"config.applied"}));
+
+    std::fs::write(&path, r#"{"workerUrl":"https://edited.example"}"#).unwrap();
+    let before = rig.state.settings.get().unwrap();
     assert_eq!(before.worker_url.as_deref(), Some("https://one.example"));
     assert!(before.metered_upload_optin);
 
-    std::fs::write(&path, second).unwrap();
-    let after = state.settings.get().unwrap();
+    rig.hint(2);
+    let mut second = view(2, ConfigStatus::Pending, "https://two.example");
+    second.attempt = Some(102);
+    rig.reply_get(json!({"op":"config.get", "pending":second}))
+        .await;
+    let ack = rig.next().await;
+    assert_eq!(
+        ack.body,
+        br#"{"op":"config.applied","generation":2,"attempt":102,"result":"ack","reasons":[]}"#
+    );
+    let after = rig.state.settings.get().unwrap();
     assert_eq!(after.worker_url.as_deref(), Some("https://two.example"));
     assert!(!after.metered_upload_optin);
-
-    std::fs::write(&path, r#"{"meteredUploadOptin":null}"#).unwrap();
-    assert!(state
-        .settings
-        .get()
-        .unwrap_err()
-        .contains("meteredUploadOptin"));
-    assert!(state.settings.error().is_some());
-    std::fs::write(&path, first).unwrap();
-    assert!(state.settings.get().unwrap().metered_upload_optin);
-    assert!(state.settings.error().is_none());
-
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(*state.settings.get().unwrap(), EngramConfig::default());
-    std::fs::create_dir(&path).unwrap();
-    assert!(state.settings.get().unwrap_err().contains("Unreadable"));
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn disabled_activation_never_converts_an_old_file() {
-    let root = crate::test_support::short_test_dir("conversion-disabled");
-    let path = root.join("engram.jsonc");
-    let data_dir = root.join("data/cortexkit/engram");
-    std::fs::create_dir_all(&root).unwrap();
-    let original = r#"{
-        "jwtPath":"retired.jwt",
-        "restoreKinds":{"session":[{"module":"broca"}]}
-    }"#;
-    std::fs::write(&path, original).unwrap();
-    let state = new_state();
-    let (writer, _outgoing) = mpsc::channel(1);
-    let session = Session::new(
-        MODULE.into(),
-        PROTOCOL_VERSION,
-        &[CONFIG_GATE_CAPABILITY.into()],
-        false,
-    );
-
-    assert!(session
-        .start_in_data_dir(Arc::clone(&state), writer, Some(&path), &data_dir)
-        .is_none());
-
-    assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
-    assert!(!data_dir.exists());
-    assert_eq!(
-        state.settings.get().unwrap().restore_kinds["session"][0].module,
-        "broca"
-    );
+    rig.finish().await;
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -469,7 +425,6 @@ fn relative_managed_path_is_refused_as_needing_attention() {
         MODULE.into(),
         PROTOCOL_VERSION,
         &[CONFIG_GATE_CAPABILITY.into()],
-        true,
     );
 
     assert!(session
@@ -487,7 +442,7 @@ fn relative_managed_path_is_refused_as_needing_attention() {
 }
 
 #[tokio::test]
-async fn old_jsonc_converts_once_with_comments_and_private_original_backup() {
+async fn old_jsonc_converts_once_before_declaration_and_keeps_a_private_backup() {
     let root = crate::test_support::short_test_dir("convert-once");
     let config_dir = root.join("config");
     let data_dir = root.join("data/cortexkit/engram");
@@ -511,14 +466,14 @@ async fn old_jsonc_converts_once_with_comments_and_private_original_backup() {
     }
 
     let mut first = Rig::managed_at(&path, &data_dir);
-    let _declaration = first.next().await;
-    first.finish().await;
-
+    let declaration = first.next().await;
+    let declaration: ConfigDeclareRequest = serde_json::from_slice(&declaration.body).unwrap();
+    assert_eq!(Path::new(&declaration.user_file), path);
     let converted = std::fs::read(&path).unwrap();
     assert_ne!(
         converted,
         original.as_bytes(),
-        "managed startup must convert the old settings file"
+        "the file must already be converted when the daemon receives config.declare"
     );
     let text = std::str::from_utf8(&converted).unwrap();
     assert!(text.contains("// keep the root comment"));
@@ -530,6 +485,7 @@ async fn old_jsonc_converts_once_with_comments_and_private_original_backup() {
         value["restoreKinds"],
         json!([{"kind":"session", "participants":[{"module":"broca"}]}])
     );
+    first.finish().await;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -657,7 +613,6 @@ impl Rig {
             MODULE.into(),
             PROTOCOL_VERSION,
             &[CONFIG_GATE_CAPABILITY.into()],
-            true,
         );
         let (writer, outgoing) = mpsc::channel(8);
         let task = session

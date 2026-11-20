@@ -224,7 +224,6 @@ where
         config.module_id.clone(),
         ack.negotiated_ver,
         &ack.subc_capabilities,
-        settings::ENABLE_MANAGED_SETTINGS,
     );
 
     // Open the module store from the daemon-resolved descriptor
@@ -326,11 +325,7 @@ where
     // route.open as `module_warming` (retryable) instead of relaying binds
     // that would sit unread through the store open and migrations above.
     declare_ready(&writer, config).await?;
-    let settings_task = settings.start(
-        Arc::clone(&state),
-        writer.clone(),
-        crate::config::default_path().as_deref(),
-    );
+    let settings_task = settings.start(Arc::clone(&state), writer.clone());
     // From here the loop below reads every reply, including those to the self
     // claims that outgoing calls such as the vault's mint.
     outgoing::mark_serving();
@@ -433,13 +428,6 @@ where
 /// The private registration channel proves the supervised spawn's identity;
 /// HELLO carries no launch nonce.
 pub(crate) fn hello_body(config: &ModuleConfig) -> ModuleHelloBody {
-    hello_with_settings(config, settings::ENABLE_MANAGED_SETTINGS)
-}
-
-pub(crate) fn hello_with_settings(
-    config: &ModuleConfig,
-    settings_enabled: bool,
-) -> ModuleHelloBody {
     let mut manifest = manifest(&config.module_id);
     // Registered but not yet routable. The daemon registers the module when it
     // answers this HELLO, but the module can only open its store from the
@@ -450,7 +438,7 @@ pub(crate) fn hello_with_settings(
     // daemon's bind budget. `declare_ready` flips this once the frame loop runs.
     manifest.ready = Some(false);
     let mut control_ops = vec![MODULE_CONTROL_OP_HEALTH_CHECK.to_string()];
-    if settings_enabled {
+    if settings::ENABLE_MANAGED_SETTINGS {
         control_ops.push(subc_protocol::config::CONFIG_REVIEW_OP.into());
     }
     ModuleHelloBody {

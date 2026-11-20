@@ -22,8 +22,8 @@ use tokio::{
 };
 
 use super::{
-    config_apply, config_declaration, config_files, config_files_live, config_review, conversion,
-    managed_settings_path_error,
+    config_apply, config_declaration, config_files, config_review, conversion,
+    managed_settings_path_error, ENABLE_MANAGED_SETTINGS,
 };
 use crate::{control_flags, EngramState};
 
@@ -32,7 +32,6 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct Session {
     module: String,
     version: u8,
-    enabled: bool,
     managed: bool,
     changed: Notify,
     calls: Mutex<Calls>,
@@ -44,17 +43,12 @@ struct Calls {
 }
 
 impl Session {
-    pub(crate) fn new(
-        module: String,
-        version: u8,
-        capabilities: &[String],
-        enabled: bool,
-    ) -> Arc<Self> {
+    pub(crate) fn new(module: String, version: u8, capabilities: &[String]) -> Arc<Self> {
         Arc::new(Self {
             module,
             version,
-            enabled,
-            managed: enabled && capabilities.iter().any(|cap| cap == CONFIG_GATE_CAPABILITY),
+            managed: ENABLE_MANAGED_SETTINGS
+                && capabilities.iter().any(|cap| cap == CONFIG_GATE_CAPABILITY),
             changed: Notify::new(),
             // 1/2 are HELLO/readiness; operator confirmations use multiples of
             // three and claim mints use 4, 7, 10, ... . Settings use 5, 8, 11, ... .
@@ -69,12 +63,11 @@ impl Session {
         self: &Arc<Self>,
         state: Arc<EngramState>,
         writer: mpsc::Sender<Frame>,
-        path: Option<&Path>,
     ) -> Option<JoinHandle<()>> {
         let data_dir =
             std::path::PathBuf::from(cortexkit_store_types::module_data_dir(&self.module));
         let canonical_path = crate::config::managed_settings_path();
-        self.start_with_paths(state, writer, path, canonical_path.as_deref(), &data_dir)
+        self.start_with_paths(state, writer, canonical_path.as_deref(), &data_dir)
     }
 
     #[cfg(test)]
@@ -85,25 +78,20 @@ impl Session {
         path: Option<&Path>,
         data_dir: &Path,
     ) -> Option<JoinHandle<()>> {
-        self.start_with_paths(state, writer, path, path, data_dir)
+        self.start_with_paths(state, writer, path, data_dir)
     }
 
     fn start_with_paths(
         self: &Arc<Self>,
         state: Arc<EngramState>,
         writer: mpsc::Sender<Frame>,
-        legacy_path: Option<&Path>,
         managed_path: Option<&Path>,
         data_dir: &Path,
     ) -> Option<JoinHandle<()>> {
-        if !self.enabled {
-            config_files_live(&state.settings, legacy_path);
-            return None;
-        }
         if !self.managed {
             if let Some(path) = managed_path {
                 if conversion::convert_user_file(&state.settings, path, data_dir) {
-                    config_files(&state.settings, Some(path));
+                    config_files(&state.settings, path);
                 }
             } else {
                 state.settings.refuse(managed_settings_path_error());
