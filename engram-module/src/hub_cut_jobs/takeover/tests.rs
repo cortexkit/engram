@@ -753,7 +753,7 @@ async fn abort_during_a_stream_discards_its_spool_and_never_records_the_receipt(
 }
 
 #[tokio::test]
-async fn stream_transaction_rolls_back_even_when_the_first_record_was_inserted() {
+async fn transient_store_failure_rolls_back_the_stream_and_retries_on_the_next_tick() {
     let (dir, descriptor, state) = setup();
     let store = state.store.as_ref().unwrap();
     let db = db(&descriptor);
@@ -774,7 +774,8 @@ async fn stream_transaction_rolls_back_even_when_the_first_record_was_inserted()
     drive(&state, &hub, &dir.0).await;
     assert_eq!(
         cut_status(&state, &params),
-        failure(true, Some(0), "unavailable")
+        json!({"state":"sealed","takeover":{"state":"in_progress","manifestVerified":true,
+            "streams":[{"index":0,"state":"pending"}]}})
     );
     for table in [
         "session_stream_floors",
@@ -790,9 +791,107 @@ async fn stream_transaction_rolls_back_even_when_the_first_record_was_inserted()
     assert_eq!(store.hub_takeover(ID).unwrap().unwrap().imported, [false]);
     assert!(!dir.0.join(crate::hex16(&ID)).exists());
     db.execute("DROP TRIGGER reject_second_record", []).unwrap();
-    assert_eq!(command(&state, "cut.takeover", &params).unwrap(), started());
     drive(&state, &hub, &dir.0).await;
     assert_eq!(cut_status(&state, &params)["takeover"]["state"], "taken");
     assert_eq!(count(&db, "session_hub_object_receipts"), 2);
     assert_eq!(store.session_sequence_floor(SESSION).unwrap(), 9);
+}
+
+#[tokio::test]
+async fn a_never_enrolled_receiver_imports_with_only_the_bus_seal_key() {
+    let (dir, _, mut state) = setup();
+    // Startup creates the handle for every SQLite store, even without keys.
+    state.keystore = Some(crate::keystore::KeystoreFile::for_module(
+        &dir.0,
+        &state.connection_file_path,
+    ));
+    assert!(state.enrollment_checked().unwrap().is_none());
+    let hub = Hub::default();
+    let params = publish_manifest(&hub, ID, vec![item(0, A, b"", &[(1, b"local")], 1)]).await;
+    publish(&hub, ID, ObjectIndex::Stream(0), b"local").await;
+    command(&state, "cut.takeover", &params).unwrap();
+    drive(&state, &hub, &dir.0.join("hub-import")).await;
+    assert_eq!(cut_status(&state, &params)["takeover"]["state"], "taken");
+    assert_eq!(hub.opens.load(Ordering::Relaxed), 1);
+    assert!(state.enrollment_checked().unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn hub_stream_restarts_after_blips_and_only_fails_once_retries_are_exhausted() {
+    for (errors, waits) in [(2, 5), (4, 20)] {
+        let (dir, descriptor, state) = setup();
+        let store = state.store.as_ref().unwrap();
+        let hub = Hub::default();
+        let payload = vec![b'x'; FRAME_PLAIN_LEN + 4];
+        let params = publish_manifest(&hub, ID, vec![item(0, A, b"", &[(1, &payload)], 1)]).await;
+        publish(&hub, ID, ObjectIndex::Stream(0), &payload).await;
+        for _ in 0..errors {
+            hub.objects
+                .fail_read(format!("{}/0", crate::hex16(&ID)), 1, HubError::Unavailable);
+        }
+        command(&state, "cut.takeover", &params).unwrap();
+        let started = tokio::time::Instant::now();
+        drive(&state, &hub, &dir.0).await;
+        assert!(started.elapsed() >= Duration::from_secs(waits));
+        // The manifest and key are reused, but each failed stream starts
+        // a fresh get, including after one frame was already spooled.
+        let gets = hub
+            .objects
+            .calls()
+            .iter()
+            .filter(|&&op| op == Operation::Get)
+            .count();
+        assert_eq!(gets, if errors == 2 { 4 } else { 5 });
+        assert_eq!(hub.opens.load(Ordering::Relaxed), 1);
+        assert!(!dir.0.join(crate::hex16(&ID)).exists());
+        let wal = store.session_wal_page(SESSION, 1, 1).unwrap();
+        if errors == 2 {
+            assert_eq!(cut_status(&state, &params)["takeover"]["state"], "taken");
+            assert_eq!(
+                crate::session::records::decode(&wal[0].1).unwrap()[0].bytes,
+                payload
+            );
+            assert_eq!(count(&db(&descriptor), "session_hub_object_receipts"), 2);
+        } else {
+            assert_eq!(
+                cut_status(&state, &params),
+                failure(true, Some(0), "hub_unavailable")
+            );
+            assert!(wal.is_empty());
+            assert_eq!(count(&db(&descriptor), "session_hub_object_receipts"), 1);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_during_hub_backoff_prevents_the_next_attempt() {
+    let (dir, descriptor, state) = setup();
+    let hub = Hub::default();
+    let params = publish_manifest(&hub, ID, vec![]).await;
+    command(&state, "cut.takeover", &params).unwrap();
+    let gate = Arc::new(Gate::default());
+    hub.objects.inject(
+        Operation::Get,
+        Fault::BlockFail(Arc::clone(&gate), HubError::Unavailable),
+    );
+    let mut driver = Box::pin(drive(&state, &hub, &dir.0));
+    tokio::select! {
+        () = gate.entered() => {},
+        () = &mut driver => panic!("manifest get did not wait for the test gate"),
+    }
+    gate.release();
+    assert!(futures_util::poll!(&mut driver).is_pending());
+    db(&descriptor)
+        .execute("UPDATE session_hub_takeover_jobs SET phase='aborted'", [])
+        .unwrap();
+    driver.await;
+    assert_eq!(
+        hub.objects
+            .calls()
+            .iter()
+            .filter(|&&op| op == Operation::Get)
+            .count(),
+        1
+    );
+    assert_eq!(cut_status(&state, &params)["takeover"]["state"], "aborted");
 }

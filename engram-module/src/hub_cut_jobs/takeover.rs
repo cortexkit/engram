@@ -104,6 +104,7 @@ pub(crate) fn status(job: &HubTakeover) -> Value {
 enum Stop {
     Closed,
     Deferred,
+    HubUnavailable,
     Failure(HubTakeoverFailure),
 }
 
@@ -127,6 +128,11 @@ impl Stop {
             stop => stop,
         }
     }
+
+    fn defer(context: &str, error: impl std::fmt::Display) -> Self {
+        eprintln!("hub takeover {context}: {error}");
+        Self::Deferred
+    }
 }
 
 impl From<HubError> for Stop {
@@ -135,7 +141,7 @@ impl From<HubError> for Stop {
             HubError::NotFound => "cut_object_missing",
             HubError::NotGranted => "hub_not_granted",
             HubError::VerifyFailed => "verify_failed",
-            HubError::StorageRefused | HubError::Unavailable => "hub_unavailable",
+            HubError::StorageRefused | HubError::Unavailable => return Self::HubUnavailable,
         })
     }
 }
@@ -163,8 +169,7 @@ impl From<EngramStoreError> for Stop {
                 return Self::code(conflict.reason);
             }
         }
-        eprintln!("hub takeover journal: {error}");
-        Self::code("unavailable")
+        Self::defer("journal", error)
     }
 }
 
@@ -173,6 +178,29 @@ fn live(store: &EngramStore, id: [u8; 16]) -> Result<()> {
         Ok(())
     } else {
         Err(Stop::Closed)
+    }
+}
+
+async fn retry_hub<T, F: std::future::Future<Output = Result<T>>>(
+    store: &EngramStore,
+    id: [u8; 16],
+    mut attempt: impl FnMut() -> F,
+) -> Result<T> {
+    // Give a lost hub link time to reconnect before reporting a failed move.
+    // Each attempt owns its download and any partial spool.
+    let mut backoff = [1, 4, 15].into_iter();
+    loop {
+        live(store, id)?;
+        match attempt().await {
+            Err(Stop::HubUnavailable) => {
+                live(store, id)?;
+                let Some(seconds) = backoff.next() else {
+                    return Err(Stop::code("hub_unavailable"));
+                };
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+            }
+            result => return result,
+        }
     }
 }
 
@@ -214,7 +242,10 @@ async fn verify_manifest(
             .map(|lane| match lane.try_lock() {
                 Ok(guard) => Ok(guard),
                 Err(std::sync::TryLockError::WouldBlock) => Err(Stop::Deferred),
-                Err(std::sync::TryLockError::Poisoned(_)) => Err(Stop::code("unavailable")),
+                Err(std::sync::TryLockError::Poisoned(error)) => {
+                    lane.clear_poison();
+                    Err(Stop::defer("container upload lane", error))
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         let items: Vec<_> = manifest.items.iter().map(import_item).collect();
@@ -225,7 +256,7 @@ async fn verify_manifest(
         }
     })
     .await
-    .map_err(|_| Stop::code("unavailable"))?
+    .map_err(|error| Stop::defer("manifest verification task", error))?
 }
 
 struct Disk<'a, F> {
@@ -283,7 +314,7 @@ async fn import_stream(
         }
     })
     .await
-    .map_err(|_| Stop::code("unavailable"))?
+    .map_err(|error| Stop::defer("stream import task", error))?
 }
 
 async fn takeover(
@@ -303,11 +334,11 @@ async fn takeover(
     let sealed = SealedKey::from_hex(&crate::hex_bytes(&job.request.sealed_key))
         .ok_or_else(|| Stop::code("verify_failed"))?;
     let key = access.open_key(&sealed, &identity).await?;
-    live(store, job.id)?;
-    let hub = access.objects().await?;
-    live(store, job.id)?;
-    let (manifest, token) =
-        receive_manifest(store, hub, &identity, &key, &job.request.manifest_sha256).await?;
+    let hub = retry_hub(store, job.id, || async move { Ok(access.objects().await?) }).await?;
+    let (manifest, token) = retry_hub(store, job.id, || {
+        receive_manifest(store, hub, &identity, &key, &job.request.manifest_sha256)
+    })
+    .await?;
     let manifest = Arc::new(manifest);
     verify_manifest(state, store, job.id, Arc::clone(&manifest), token).await?;
     let disk = Disk {
@@ -318,10 +349,11 @@ async fn takeover(
         if job.imported.get(index) == Some(&true) {
             continue;
         }
-        live(store, job.id)?;
-        import_stream(store, hub, job, Arc::clone(&manifest), index, &key, &disk)
-            .await
-            .map_err(|stop| stop.at(index))?;
+        retry_hub(store, job.id, || {
+            import_stream(store, hub, job, Arc::clone(&manifest), index, &key, &disk)
+        })
+        .await
+        .map_err(|stop| stop.at(index))?;
     }
     Ok(())
 }
@@ -346,11 +378,8 @@ async fn tick(
     Ok(())
 }
 
-pub(super) async fn run(state: &EngramState, store: &EngramStore) {
-    let Some(keystore) = &state.keystore else {
-        return;
-    };
-    let spool_root = keystore.data_dir().join("hub-import");
+pub(super) async fn run(state: &EngramState, store: &EngramStore, data_dir: &Path) {
+    let spool_root = data_dir.join("hub-import");
     // No spool survives a process restart: a partial download must be fetched
     // again, and completed or abandoned jobs have no use for their ciphertext.
     spool::sweep(&spool_root);

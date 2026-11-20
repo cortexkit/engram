@@ -630,13 +630,17 @@ async fn run_deletes(state: &EngramState, store: &EngramStore) {
     }
 }
 
-pub(crate) async fn run(state: Arc<EngramState>) {
+pub(crate) async fn run(state: Arc<EngramState>, data_dir: Option<std::path::PathBuf>) {
     if let Some(store) = &state.store {
         tokio::join!(
             run_uploads(&state, store),
             run_deletes(&state, store),
             handoff::run(Arc::clone(&state)),
-            takeover::run(&state, store),
+            async {
+                if let Some(dir) = data_dir {
+                    takeover::run(&state, store, &dir).await;
+                }
+            },
         );
     }
 }

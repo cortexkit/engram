@@ -80,7 +80,7 @@ impl Spool {
         private_fs::create_dir_all(root).map_err(disk_error)?;
         let metadata = fs::symlink_metadata(root).map_err(disk_error)?;
         if !metadata.is_dir() || engram_core::native_paths::is_link(&metadata) {
-            return Err(Stop::code("unavailable"));
+            return Err(Stop::defer("spool", "root is not a plain directory"));
         }
         if free_space(root).map_err(disk_error)? < bytes.saturating_add(DISK_MARGIN) {
             return Err(Stop::code("receiver_disk_full"));
@@ -161,8 +161,7 @@ fn disk_error(error: io::Error) -> Stop {
     if error.kind() == io::ErrorKind::StorageFull {
         Stop::code("receiver_disk_full")
     } else {
-        eprintln!("hub takeover spool: {error}");
-        Stop::code("unavailable")
+        Stop::defer("spool", error)
     }
 }
 

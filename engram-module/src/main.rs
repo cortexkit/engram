@@ -238,28 +238,29 @@ where
     // (managed storage). A missing descriptor is served honestly as
     // storeReady=false; a FAILING open is a startup error — a module
     // that cannot hold its journals must not pretend otherwise.
-    let (store, keystore) = match ack.storage {
+    let (store, data_dir) = match ack.storage {
         Some(raw) => {
             let descriptor: cortexkit_store_types::StorageDescriptor =
                 serde_json::from_value(raw).map_err(ModuleError::Json)?;
             let store = engram_store::EngramStore::open(&descriptor)
                 .map_err(|e| ModuleError::Message(format!("open store: {e}")))?;
-            // The keystore lives NEXT TO the module store (engram's own
-            // data dir) — outside every catalog root by construction.
-            let keystore = match &descriptor.backend {
+            // The SQLite parent is engram's private data directory, not a
+            // source of files to back up. It exists independently of enrollment.
+            let data_dir = match &descriptor.backend {
                 cortexkit_store_types::StorageBackend::Sqlite { path } => {
-                    std::path::Path::new(path).parent().map(|dir| {
-                        keystore::KeystoreFile::for_module(dir, &config.connection_file_path)
-                    })
+                    std::path::Path::new(path)
+                        .parent()
+                        .map(std::path::Path::to_path_buf)
                 }
-                // Non-file backends have no adjacent dir; the keystore
-                // gains a vault custodian before any such backend ships.
                 _ => None,
             };
-            (Some(store), keystore)
+            (Some(store), data_dir)
         }
         None => (None, None),
     };
+    let keystore = data_dir
+        .as_ref()
+        .map(|dir| keystore::KeystoreFile::for_module(dir, &config.connection_file_path));
     let catalog_write_error = keystore
         .as_ref()
         .and_then(|keystore| initialize_catalog(&keystore.data_dir()));
@@ -347,7 +348,7 @@ where
     let mut boot_finished = false;
     let mut background_tasks = vec![
         tokio::spawn(Arc::clone(&state).retry_vault()),
-        tokio::spawn(hub_cut_jobs::run(Arc::clone(&state))),
+        tokio::spawn(hub_cut_jobs::run(Arc::clone(&state), data_dir)),
     ];
     background_tasks.extend(settings_task);
     let boot_outcome = |joined: Result<Result<(), ModuleError>, tokio::task::JoinError>| {
