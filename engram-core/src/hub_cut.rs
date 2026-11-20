@@ -383,7 +383,9 @@ impl Manifest {
         serde_json::to_vec(self).map_err(|_| Error::VerifyFailed)
     }
 
-    /// Check the signed plaintext hash before interpreting any manifest field.
+    /// Check the plaintext against the expected hash before interpreting any
+    /// manifest field. The caller takes that hash from the signed move message,
+    /// which is what makes the manifest tamper-evident.
     pub fn decode(
         plaintext: &[u8],
         identity: &CutIdentity,
