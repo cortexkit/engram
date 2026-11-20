@@ -172,6 +172,12 @@ impl EngramState {
                 BACKUP_WIPE_PENDING_SESSION_DETAIL.into(),
             ));
         }
+        if Self::session_needs_floor_upload(store, session_ref).map_err(store_error)? {
+            return Err((
+                "unavailable".into(),
+                "waiting for a later engram build to upload history whose start was trimmed".into(),
+            ));
+        }
         {
             let _guard = FOLD_RECOVERY_LANE
                 .lock()

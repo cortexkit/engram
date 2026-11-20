@@ -121,6 +121,7 @@ fn completed_purge_keeps_session_history_and_continues_sequence_after_cloud_clea
         .unwrap();
 
     let purged = complete_local_purge(
+        &state,
         state.keystore.as_ref().unwrap(),
         store,
         account_id,

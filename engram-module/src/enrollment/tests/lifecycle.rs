@@ -78,6 +78,7 @@ fn purge_response_lost_after_commit_finalizes_both_local_markers_and_status() {
         .put_pending_purge(engram_store::PendingPurge { account_id })
         .unwrap();
     let result = complete_local_purge(
+        &state,
         state.keystore.as_ref().unwrap(),
         store,
         account_id,

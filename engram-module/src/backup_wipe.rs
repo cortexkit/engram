@@ -3,9 +3,9 @@
 //! The op appends a signed `BackupWipe` act. The Worker then deletes every
 //! backup and session copy it holds for the account, in pages run by its
 //! alarm, while it keeps the account, roster and agent sync.
-//! When the Worker reports the wipe finished, this device forgets its own copy
-//! of the same plane (`EngramStore::wipe_backup_plane`), so its next
-//! generation is rank 1 with an empty journal, as the emptied account expects.
+//! When the Worker reports the wipe finished, this device clears its local
+//! backup state so its next generation starts at rank 1 with an empty journal.
+//! Locally held sessions stay here and the session writer backs them up again.
 //! The approval summary in `approval.rs` makes the person confirm all of this
 //! before the op runs.
 
@@ -227,9 +227,11 @@ pub(crate) fn handle(
                 .keep_local_after_backup_wipe(&journal)
                 .map_err(store_error)?;
         } else {
-            store
-                .advance_backup_wipe(&journal, None)
-                .map_err(store_error)?;
+            state.with_session_clear(store, || {
+                store.advance_backup_wipe(&journal, None)?;
+                session::device_lease::forget_account(ks.account_id, ks.device_pseudonym);
+                Ok(())
+            })?;
         }
         journal.phase = "local_cleared".into();
     }
@@ -243,11 +245,12 @@ pub(crate) fn handle(
         "complete": true,
         "resumed": resumed,
         "stagingDirsRemoved": staging_removed,
-        "detail": "the recorded cloud and local backup wipe completed; subsequent backups are not wiped by resuming this operation",
+        "detail": "the recorded cloud and local backup wipe completed; locally held sessions will be uploaded again, and subsequent backups are not wiped by resuming this operation",
     });
     store
         .advance_backup_wipe(&journal, Some(&result.to_string()))
         .map_err(store_error)?;
+    SESSION_WRITER_WAKE.notify_one();
     Ok(result)
 }
 
@@ -313,12 +316,17 @@ pub(crate) fn adopt_wipe_by_another_device(
         "complete": true,
         "resumed": false,
         "adopted": true,
-        "detail": "another device of this account wiped the cloud backup plane; this device cleared its own copy to match",
+        "detail": "another device of this account wiped the cloud backup plane; this device cleared its local backup state and will upload locally held sessions again",
     });
-    let adopted = store
-        .adopt_backup_wipe(ks.account_id, &wire, &result.to_string())
-        .map_err(store_error)?;
+    let adopted = state.with_session_clear(store, || {
+        let adopted = store.adopt_backup_wipe(ks.account_id, &wire, &result.to_string())?;
+        if adopted {
+            session::device_lease::forget_account(ks.account_id, ks.device_pseudonym);
+        }
+        Ok(adopted)
+    })?;
     if adopted {
+        SESSION_WRITER_WAKE.notify_one();
         let staging_removed = state.reclaim_unindexed_staging().len();
         eprintln!(
             "engram: another device wiped this account's cloud backups; cleared this device's local backup state to match ({staging_removed} staging directories removed); the next generation publishes fresh"

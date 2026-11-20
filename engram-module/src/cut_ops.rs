@@ -670,6 +670,13 @@ fn cover<T: session::lease_driver::LeaseTransport>(
                 return Ok(());
             };
             if store
+                .session_cut(current.cut_id)
+                .map_err(storage)?
+                .is_none()
+            {
+                return Ok(());
+            }
+            if store
                 .get_lease_state(session)
                 .map_err(storage)?
                 .is_some_and(|r| {
@@ -867,6 +874,13 @@ fn move_containers<T: session::lease_driver::LeaseTransport>(
         let Ok(_lane) = lane.try_lock() else {
             continue;
         };
+        if store
+            .session_cut(current.cut_id)
+            .map_err(storage)?
+            .is_none()
+        {
+            return Ok(());
+        }
         let result = (|| -> Result<&str> {
             let mut transport = transport(target, ks, session);
             let signed = transport

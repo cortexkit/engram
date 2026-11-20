@@ -67,6 +67,18 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
 }
 
 impl EngramState {
+    pub(crate) fn session_needs_floor_upload(
+        store: &engram_store::EngramStore,
+        session: [u8; 16],
+    ) -> Result<bool, engram_store::EngramStoreError> {
+        for stream in store.session_stream_offsets(session)?.keys() {
+            if store.session_floor_is_local_only(session, stream)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn session_scheduler_tick(
         &self,
         refused_identity: &mut Option<[u8; 32]>,
@@ -241,6 +253,52 @@ impl EngramState {
             error.into_inner()
         });
         Arc::clone(lanes.entry(session_ref).or_default())
+    }
+
+    /// Serialize the local lifecycle transaction with cloud work on sessions.
+    /// Take lanes in the same order as a multi-container cut seal.
+    pub(crate) fn with_session_clear<T>(
+        &self,
+        store: &engram_store::EngramStore,
+        clear: impl FnOnce() -> Result<T, engram_store::EngramStoreError>,
+    ) -> Result<T, (String, String)> {
+        for row in store.lease_states().map_err(store_error)? {
+            self.session_lane_for(row.session_ref);
+        }
+        let registry = || {
+            self.session_lane.lock().unwrap_or_else(|error| {
+                self.session_lane.clear_poison();
+                error.into_inner()
+            })
+        };
+        for _ in 0..16 {
+            // A first acquire already holds its lane before its lease row
+            // exists, so a snapshot of only persisted rows would miss it.
+            let mut lanes: Vec<_> = registry()
+                .iter()
+                .map(|(session, lane)| (*session, Arc::clone(lane)))
+                .collect();
+            lanes.sort_unstable_by_key(|(session, _)| *session);
+            let _guards: Vec<_> = lanes
+                .iter()
+                .map(|(_, lane)| {
+                    lane.lock().unwrap_or_else(|error| {
+                        lane.clear_poison();
+                        error.into_inner()
+                    })
+                })
+                .collect();
+            // Registry entries never disappear. Check for newly registered
+            // lanes and exclude registration until the transaction commits.
+            let registered = registry();
+            if registered.len() == lanes.len() {
+                return clear().map_err(store_error);
+            }
+        }
+        Err((
+            "unavailable".into(),
+            "session lanes changed while preparing the local clear; retry the operation".into(),
+        ))
     }
 
     /// The session's handoff fence; see the `session_handoff_fence` field for
@@ -496,18 +554,105 @@ impl EngramState {
         Ok(IdleSessionRelease::Released)
     }
 
+    fn bind_locally_held_sessions(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        store: &engram_store::EngramStore,
+        scheduler: &mut SessionWriterScheduler,
+    ) -> Result<(), (String, String)> {
+        let now = session_wall_now_ms();
+        for session in store.locally_held_containers().map_err(store_error)? {
+            let lane = self.session_lane_for(session);
+            let Ok(_lane) = lane.try_lock() else {
+                continue;
+            };
+            // A clear may have run since the tick took its enrollment and
+            // local-authority snapshots. Recheck before making a cloud call.
+            let Some(current) = self.enrollment_checked()?.filter(|ks| !ks.cloud_purged) else {
+                return Ok(());
+            };
+            if current.account_id != ks.account_id
+                || current.device_pseudonym != ks.device_pseudonym
+                || current.control_head != ks.control_head
+                || store.backup_wipe_unfinished().map_err(store_error)?
+            {
+                return Ok(());
+            }
+            if store
+                .session_cut_fence(session)
+                .map_err(store_error)?
+                .is_some()
+            {
+                continue;
+            }
+            if Self::session_needs_floor_upload(store, session).map_err(store_error)? {
+                if let Ok(mut progress) = self.session_progress_health.lock() {
+                    if progress.trimmed_history_logged.insert(session) {
+                        eprintln!(
+                            "engram: session {} is waiting for a later engram build to upload history whose start was trimmed",
+                            hex16(&session)
+                        );
+                    }
+                }
+                continue;
+            }
+            let active = || {
+                store
+                    .get_lease_state(session)
+                    .map(|row| row.is_some_and(|row| row.state == engram_store::LeaseState::Active))
+            };
+            if !active().map_err(store_error)? {
+                if scheduler
+                    .retry_after
+                    .get(&session)
+                    .is_some_and(|retry| now < *retry)
+                {
+                    continue;
+                }
+                // The door asks the participant to retry even when its slow
+                // path successfully acquired and verified the lease.
+                let result =
+                    session_door::require_writable_lease(self, session, Some(target.clone()));
+                if !active().map_err(store_error)? {
+                    scheduler
+                        .retry_after
+                        .insert(session, now.saturating_add(30_000));
+                    if let Err(error) = result {
+                        self.log_session_recovery_failure(session, &error.to_string());
+                    }
+                    continue;
+                }
+            }
+            if store.session_wal_watermark(session).map_err(store_error)?
+                > store
+                    .writer_uploaded_through(session)
+                    .map_err(store_error)?
+                    .unwrap_or(0)
+            {
+                request_session_flush(self, session)
+                    .map_err(|detail| ("writer_fold_failed".into(), detail))?;
+            }
+            store
+                .clear_session_local_authority(session)
+                .map_err(store_error)?;
+            scheduler.retry_after.remove(&session);
+        }
+        Ok(())
+    }
+
     pub(crate) fn session_writer_scheduler_tick(
         &self,
         target: &cloud::CloudTarget,
         scheduler: &mut SessionWriterScheduler,
     ) {
-        let Some(ks) = self.enrollment() else {
+        let Some(ks) = self.enrollment().filter(|ks| !ks.cloud_purged) else {
             return;
         };
         if ensure_worker_token_resyncing(target, &ks, self.keystore.as_ref()).is_err() {
             return;
         }
-        let Some(ks) = self.enrollment() else {
+        let Some(ks) = self.enrollment().filter(|ks| !ks.cloud_purged) else {
             return;
         };
         if let Some(kf) = self.keystore.as_ref() {
@@ -516,7 +661,14 @@ impl EngramState {
         let Some(store) = self.store.as_ref() else {
             return;
         };
+        if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
+            return;
+        }
         cut_ops::tick(self, target, &ks);
+        if let Err((code, reason)) = self.bind_locally_held_sessions(target, &ks, store, scheduler)
+        {
+            eprintln!("engram: could not back up locally held sessions: [{code}] {reason}");
+        }
         let Ok(mut rows) = store.lease_states() else {
             return;
         };
@@ -548,6 +700,9 @@ impl EngramState {
                     error.into_inner()
                 }
             };
+            if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
+                continue;
+            }
             match self.release_idle_session(target, &ks, row.session_ref) {
                 Ok(IdleSessionRelease::Released | IdleSessionRelease::Deferred) => continue,
                 Ok(IdleSessionRelease::NotReady) => {}

@@ -138,6 +138,7 @@ pub(crate) fn purge_account_absent(
 }
 
 pub(crate) fn complete_local_purge(
+    state: &EngramState,
     keystore: &keystore::KeystoreFile,
     store: &engram_store::EngramStore,
     account_id: [u8; 16],
@@ -146,9 +147,7 @@ pub(crate) fn complete_local_purge(
     keystore
         .mark_cloud_purged()
         .map_err(crate::keystore::ceremony_failure)?;
-    store
-        .complete_pending_purge(account_id)
-        .map_err(store_error)?;
+    state.with_session_clear(store, || store.complete_pending_purge(account_id))?;
     // The cached session objects are ciphertext of the account the purge just
     // deleted. They go after the purge is recorded, so a failure here leaves a
     // finished purge plus files nothing refers to; re-running engram.purge
@@ -306,6 +305,7 @@ impl EngramState {
                 .map_err(cloud_route_error)?
             {
                 return complete_local_purge(
+                    self,
                     kf,
                     store,
                     ks.account_id,
@@ -341,6 +341,7 @@ impl EngramState {
                     })
                     .map_err(store_error)?;
                 return complete_local_purge(
+                    self,
                     kf,
                     store,
                     ks.account_id,
@@ -389,6 +390,7 @@ impl EngramState {
                 Ok(result) => result,
                 Err(cloud::CloudError::Rejected(412, _)) => {
                     return complete_local_purge(
+                        self,
                         kf,
                         store,
                         ks.account_id,
@@ -399,6 +401,7 @@ impl EngramState {
                     match purge_account_absent(&target, ks.account_id, ks.device_pseudonym) {
                         Ok(true) => {
                             return complete_local_purge(
+                                self,
                                 kf,
                                 store,
                                 ks.account_id,
@@ -424,7 +427,7 @@ impl EngramState {
                 || result["terminal"].as_bool() == Some(true)
                 || result["complete"].as_bool() == Some(true);
             if terminal {
-                return complete_local_purge(kf, store, ks.account_id, result);
+                return complete_local_purge(self, kf, store, ks.account_id, result);
             }
             let status = match target.purge_status(ks.account_id) {
                 Ok(status) => status,
@@ -479,11 +482,7 @@ impl EngramState {
         }
 
         let account_id = ks.account_id;
-        // The store clear also abandons any persisted cut coverage or movement
-        // job: the rows are deleted without waiting for the background cut
-        // driver. Its enrolment-scoped store handle refuses subsequent writes
-        // in their transactions, including lease registration after this clear.
-        store.clear_for_unenroll().map_err(store_error)?;
+        self.with_session_clear(store, || store.clear_for_unenroll())?;
         let staging_root = kf.data_dir().join("staging");
         if staging_root.exists() {
             std::fs::remove_dir_all(&staging_root).map_err(|error| {

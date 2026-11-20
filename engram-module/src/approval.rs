@@ -152,7 +152,7 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             } else {
                 "resume or start a wipe of"
             };
-            format!("{action} every backup and conversation-stream copy in the cloud and in this machine's engram store; keep the account, enrolled devices, agent records and memory streams")
+            format!("{action} cloud backups and conversation-stream copies; clear local backup state; keep the account, enrolled devices, agent records and memory streams; re-upload locally held sessions")
         }
         UNENROLL_OP => {
             phrase(params, "confirmPhrase", "delete my local engram enrollment")?;
@@ -583,13 +583,13 @@ mod tests {
             "operator summaries must fit the daemon's prompt: {effect}"
         );
         for named in [
-            "every backup and conversation-stream copy",
-            "in the cloud",
-            "this machine's engram store",
+            "cloud backups and conversation-stream copies",
+            "clear local backup state",
             "keep the account",
             "enrolled devices",
             "agent records",
             "memory streams",
+            "re-upload locally held sessions",
         ] {
             assert!(effect.contains(named), "{named}: {effect}");
         }

@@ -52,6 +52,24 @@ pub(crate) fn runtime(
         .clone()
 }
 
+/// A wipe resets the server's device lease as well as its container bindings.
+/// The next bind must not reuse the old term or the cached upload receipts.
+pub(crate) fn forget_account(account: [u8; 16], device: [u8; 16]) {
+    let keep = |key: &Key| key.1 != account || key.2 != device;
+    if let Some(leases) = LEASES.get() {
+        leases
+            .lock()
+            .expect("device lease registry")
+            .retain(|key, _| keep(key));
+    }
+    if let Some(admission) = ADMISSION.get() {
+        admission
+            .lock()
+            .expect("admission cache")
+            .retain(|key, _| keep(key));
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn bind_fixture(
     target: &CloudTarget,

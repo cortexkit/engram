@@ -327,16 +327,16 @@ fn unenroll_fences_inflight_cut_lease_writes_before_fresh_enrolment() {
                 done.send(()).unwrap();
                 result
             });
-            let outcome = finished.recv_timeout(std::time::Duration::from_secs(60));
-            if outcome.is_err() {
-                resume.send(()).unwrap();
-                panic!("unenroll waited for an in-flight cut driver");
-            }
+            let outcome = finished.recv_timeout(std::time::Duration::from_millis(250));
+            resume.send(()).unwrap();
+            worker.join().unwrap();
+            assert!(
+                outcome.is_err(),
+                "unenroll overtook an in-flight lease operation"
+            );
             assert_eq!(unenroll.join().unwrap().unwrap()["unenrolled"], true);
             enroll_local_only(state);
             assert_ne!(state.enrollment().unwrap().account_id, ks.account_id);
-            resume.send(()).unwrap();
-            worker.join().unwrap();
         });
         assert!(
             store.get_lease_state([1; 16]).unwrap().is_none(),

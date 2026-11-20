@@ -305,7 +305,7 @@ async fn offsets_watch_notices_enrollment_without_offset_changes_and_survives_pu
     assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":0,"cloudBackup":true}));
     let account_id = state.enrollment_checked().unwrap().unwrap().account_id;
     store.put_pending_purge(engram_store::PendingPurge { account_id }).unwrap();
-    crate::complete_local_purge(kf, store, account_id, json!({})).unwrap();
+    crate::complete_local_purge(&state, kf, store, account_id, json!({})).unwrap();
     assert_eq!(pair(&mut rx).await, local);
 
     // Unenroll requires an already-purged account. Removing that enrollment

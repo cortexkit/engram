@@ -123,6 +123,7 @@ impl Drop for RunGuard<'_> {
 
 #[derive(Default)]
 pub(crate) struct SessionProgressHealth {
+    pub(crate) trimmed_history_logged: std::collections::HashSet<[u8; 16]>,
     pub(crate) renewal_errors: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) upload_errors: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) skip_logged_at: std::collections::BTreeMap<[u8; 16], std::time::Instant>,
@@ -198,6 +199,8 @@ pub(crate) struct EngramState {
     /// records appended under it, because it uploads and folds only through
     /// the WAL watermark it read at its barrier; later records get higher
     /// sequence numbers and go in the next pass.
+    /// Entries are never removed. A lifecycle clear uses the registry to
+    /// also fence first acquisitions that don't have a lease row yet.
     pub(crate) session_lane:
         std::sync::Mutex<std::collections::HashMap<[u8; 16], Arc<std::sync::Mutex<()>>>>,
     /// Per-session handoff fence (`session_handoff_fence_for`). It keeps door

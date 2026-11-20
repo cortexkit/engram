@@ -686,6 +686,14 @@ fn writable_using(
         .get_lease_state(session_ref)
         .map_err(storage)?
         .map_or(LeaseState::Inactive, |row| row.state);
+    // The local floor is the first readable byte after pruning. Keep appends
+    // local until the cloud can record that boundary in the first backup;
+    // backing it up with a zero floor would misstate which bytes are readable.
+    if lease == LeaseState::Inactive
+        && EngramState::session_needs_floor_upload(store, session_ref).map_err(storage)?
+    {
+        return Ok(Some(WriteAuthority::Local));
+    }
     let grant = session::device_lease::admits(ks.account_id, ks.device_pseudonym, session_ref);
     let checking_only = matches!(access, LeaseAccess::CheckOnly);
     if (lease != LeaseState::TakeoverVerify || checking_only && grant)
@@ -700,6 +708,9 @@ fn writable_using(
     let LeaseAccess::Acquire(supplied) = access else {
         return Ok(None);
     };
+    if store.backup_wipe_unfinished().map_err(storage)? {
+        return Err(refusal("lease_acquiring"));
+    }
     let target = supplied
         .or_else(|| state.cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref()))
         .ok_or_else(|| {
