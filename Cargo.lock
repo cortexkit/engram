@@ -934,6 +934,7 @@ dependencies = [
  "engram-core",
  "engram-store",
  "engram-worker-harness",
+ "fs4",
  "futures-util",
  "getrandom 0.2.17",
  "nuid",

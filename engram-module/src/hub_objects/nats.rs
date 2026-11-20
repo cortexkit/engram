@@ -6,7 +6,6 @@ use async_nats::{
     header::{HeaderMap, NATS_ROLLUP},
     jetstream::{
         self,
-        consumer::push::{Ordered, OrderedConfig},
         context::{PublishError, PublishErrorKind},
         object_store::{InfoError, InfoErrorKind, ObjectInfo, ObjectOptions},
         stream::LastRawMessageError,
@@ -16,7 +15,7 @@ use async_nats::{
 use base64::{engine::general_purpose::URL_SAFE, Engine};
 use cortexkit_bus_client::{BusClientOptions, HubClient};
 use cortexkit_bus_naming::federation::{CUTS_BUCKET, CUTS_STREAM};
-use futures_util::{stream, StreamExt};
+use futures_util::stream;
 use subc_client_rs::SubcConsumer;
 
 use super::*;
@@ -270,32 +269,14 @@ impl HubObjects for NatsHubObjects {
                 chunks: Box::pin(stream::empty()),
             });
         }
-        let subject = chunk_subject(&meta.token);
-        let consumer = js
-            .get_stream_no_info(CUTS_STREAM)
-            .await
-            .map_err(|_| HubError::Unavailable)?
-            .create_consumer(OrderedConfig {
-                deliver_subject: client.new_inbox(),
-                filter_subject: subject.clone(),
-                ..Default::default()
-            })
-            .await
-            .map_err(|_| HubError::Unavailable)?;
-        if consumer.cached_info().num_pending != meta.chunks {
-            return Err(HubError::VerifyFailed);
-        }
-        let messages = consumer
-            .messages()
-            .await
-            .map_err(|_| HubError::Unavailable)?;
         let reader = ChunkReader {
-            subject,
+            client,
+            subject: chunk_subject(&meta.token),
+            next_seq: 1,
             remaining_chunks: meta.chunks,
             remaining_size: meta.size,
             expected_sha256: meta.sha256,
             sha256: Sha256::new(),
-            messages,
         };
         Ok(HubObject {
             meta,
@@ -349,8 +330,9 @@ impl HubObjects for NatsHubObjects {
 }
 
 struct ChunkReader {
-    messages: Ordered,
+    client: async_nats::Client,
     subject: String,
+    next_seq: u64,
     remaining_chunks: u64,
     remaining_size: u64,
     expected_sha256: [u8; 32],
@@ -359,24 +341,46 @@ struct ChunkReader {
 
 impl ChunkReader {
     async fn next(mut self) -> Result<Option<(Vec<u8>, Self)>, HubError> {
-        if self.remaining_chunks == 0 {
-            return Ok(None);
+        // Each direct get requests one chunk; there is no push subscription
+        // that can buffer the entire object while the importer is busy.
+        let request = serde_json::json!({"seq":self.next_seq,"next_by_subj":self.subject});
+        let message = tokio::time::timeout(
+            READ_DEADLINE,
+            self.client.request(
+                format!("$JS.hub.API.DIRECT.GET.{CUTS_STREAM}"),
+                request.to_string().into(),
+            ),
+        )
+        .await
+        .map_err(|_| HubError::Unavailable)?
+        .map_err(|_| HubError::Unavailable)?;
+        if let Some(status) = message.status {
+            return if status == async_nats::StatusCode::NOT_FOUND {
+                if self.remaining_chunks == 0 {
+                    Ok(None)
+                } else {
+                    Err(HubError::VerifyFailed)
+                }
+            } else {
+                Err(HubError::Unavailable)
+            };
         }
-        let message = tokio::time::timeout(READ_DEADLINE, self.messages.next())
-            .await
-            .map_err(|_| HubError::Unavailable)?
-            .ok_or(HubError::Unavailable)?
-            .map_err(|_| HubError::Unavailable)?;
         let len = message.payload.len();
-        let pending = message.info().map_err(|_| HubError::VerifyFailed)?.pending;
-        if message.subject.as_str() != self.subject
+        let headers = message.headers.as_ref().ok_or(HubError::VerifyFailed)?;
+        let seq: u64 = headers
+            .get("Nats-Sequence")
+            .and_then(|v| v.as_str().parse().ok())
+            .ok_or(HubError::VerifyFailed)?;
+        if headers.get("Nats-Subject").map(|v| v.as_str()) != Some(self.subject.as_str())
+            || seq < self.next_seq
+            || self.remaining_chunks == 0
             || len == 0
             || len > FRAME_WIRE_LEN
             || len as u64 > self.remaining_size
-            || pending != self.remaining_chunks - 1
         {
             return Err(HubError::VerifyFailed);
         }
+        self.next_seq = seq.checked_add(1).ok_or(HubError::VerifyFailed)?;
         self.remaining_size -= len as u64;
         self.remaining_chunks -= 1;
         self.sha256.update(&message.payload);

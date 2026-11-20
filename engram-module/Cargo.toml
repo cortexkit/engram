@@ -44,6 +44,7 @@ cortexkit-bus-naming = { workspace = true }
 async-nats = { workspace = true }
 async-trait = "0.1"
 base64 = "0.22"
+fs4 = "=1.1.0"
 futures-util = "0.3"
 nuid = "0.5"
 thiserror = { workspace = true }

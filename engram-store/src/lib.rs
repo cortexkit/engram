@@ -38,7 +38,11 @@ mod retention;
 pub use retention::*;
 mod enrollment;
 pub mod hub_cuts;
-pub use hub_cuts::{HubOutstandingDelete, HubSourceCut, HubSourceRange};
+use hub_cuts::cut_fence;
+pub use hub_cuts::{
+    HubImportItem, HubManifestInstall, HubOutstandingDelete, HubSourceCut, HubSourceRange,
+    HubTakeover, HubTakeoverFailure, HubTakeoverPhase, HubTakeoverRequest,
+};
 
 const NS: &str = "engram";
 // Published generation manifests use the v1 whole-object encoding on the wire.
@@ -1647,34 +1651,6 @@ fn cut_save(conn: &rusqlite::Connection, row: &CutRow) -> rusqlite::Result<()> {
 fn cut_items(row: &CutRow) -> rusqlite::Result<Vec<engram_core::cut::CutItem>> {
     engram_core::cut::decode_items(&row.items).map_err(|e| index_error(&e.to_string()))
 }
-fn cut_fence(
-    conn: &rusqlite::Connection,
-    session: [u8; 16],
-) -> rusqlite::Result<Option<([u8; 16], bool)>> {
-    let latch: Option<Vec<u8>> = conn
-        .query_row(
-            "SELECT cut_id FROM session_handed_off WHERE session_ref=?1",
-            params![session],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(id) = latch {
-        return Ok(Some((
-            id.try_into().map_err(|_| index_error("bad cut latch"))?,
-            true,
-        )));
-    }
-    let mut q = conn.prepare("SELECT c.data FROM session_cuts c JOIN session_cut_containers i ON i.cut_id=c.cut_id WHERE i.session_ref=?1 ORDER BY c.cut_id")?;
-    for data in q.query_map(params![session], |r| r.get::<_, Vec<u8>>(0))? {
-        let row: CutRow =
-            serde_json::from_slice(&data?).map_err(|e| index_error(&e.to_string()))?;
-        if row.fenced && matches!(row.state, CutState::Pending | CutState::Published) {
-            return Ok(Some((row.cut_id, false)));
-        }
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 thread_local! { static CUT_ADMISSION_INTERLEAVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None); }
 fn cut_admission_interleave() {
@@ -2748,6 +2724,7 @@ pub struct PublishedHistory {
     pub intervals_valid: bool,
 }
 
+#[derive(Clone)]
 pub struct EngramStore {
     inner: std::sync::Arc<SqliteStore>,
     enrollment_generation: Option<i64>,
@@ -5695,6 +5672,7 @@ impl EngramStore {
         uploaded_through: u64,
     ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
+            hub_cuts::check_hub_writer(conn, session_ref)?;
             conn.execute(
                 "INSERT INTO writer_upload_watermarks(session_ref,uploaded_through) VALUES(?1,?2)
                  ON CONFLICT(session_ref) DO UPDATE SET uploaded_through=MAX(uploaded_through,excluded.uploaded_through)",
@@ -6689,6 +6667,7 @@ impl EngramStore {
         token_header_hash: [u8; 32],
     ) -> Result<(), EngramStoreError> {
         self.with_session_change(Some(session_ref), |conn| {
+            hub_cuts::check_hub_writer(conn, session_ref)?;
             let bytes: Option<Vec<u8>> = conn.query_row("SELECT pending_fold FROM writer_fold_state WHERE session_ref=?1", params![session_ref], |row| row.get(0)).optional()?.flatten();
             let Some(bytes) = bytes else {
                 let completed: Option<Vec<u8>> = conn.query_row("SELECT completed_header_hash FROM writer_fold_watermarks WHERE session_ref=?1", params![session_ref], |row| row.get(0)).optional()?;
@@ -6873,6 +6852,7 @@ impl EngramStore {
         let bytes =
             serde_json::to_vec(tail).map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
         self.with_session_change(Some(tail.claim.session_ref), |conn| {
+            hub_cuts::check_hub_writer(conn, tail.claim.session_ref)?;
             if let Some(receipt) = receipt {
                 if receipt.object_id.0 != tail.claim.object_id { return Err(store_conflict("receipt names a different tail")); }
                 insert_session_receipt_v3(conn, tail.claim.session_ref, receipt)?;
@@ -7123,6 +7103,7 @@ impl EngramStore {
         roots.dedup();
         let roots: Vec<u8> = roots.into_iter().flatten().collect();
         self.with_session_change(Some(session), |conn| {
+            hub_cuts::check_hub_writer(conn, session)?;
             let current: Option<Vec<u8>> = conn.query_row("SELECT request FROM session_cas_intents_v3 WHERE session_ref=?1", params![session], |row| row.get(0)).optional()?;
             if current.as_deref().is_some_and(|bytes| bytes != request) { return Err(store_conflict("session CAS intent changed")); }
             let changed = conn.execute("INSERT INTO session_protected_unions(session_ref,token_object_id,token_seq,roots) VALUES(?1,?2,?3,?4) ON CONFLICT(session_ref) DO UPDATE SET token_object_id=excluded.token_object_id,token_seq=excluded.token_seq,roots=excluded.roots WHERE excluded.token_seq>token_seq OR (excluded.token_seq=token_seq AND excluded.token_object_id=token_object_id AND excluded.roots=roots)", params![session,token,sql_u64(seq)?,roots])?;

@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use futures_util::stream;
+use futures_util::{stream, StreamExt};
 use tokio::sync::Notify;
 
 use super::*;
@@ -60,6 +60,7 @@ struct State {
     published_names: Vec<String>,
     max_bytes: Option<i64>,
     faults: HashMap<Operation, VecDeque<Fault>>,
+    pause_read: Option<(String, usize, Arc<Gate>)>,
     objects: HashMap<String, StoredMeta>,
     chunks: HashMap<ChunkToken, Vec<Vec<u8>>>,
 }
@@ -97,6 +98,10 @@ impl MemoryHubObjects {
             .entry(operation)
             .or_default()
             .push_back(fault);
+    }
+
+    pub(crate) fn pause_read(&self, name: String, index: usize, gate: Arc<Gate>) {
+        self.0.lock().unwrap().pause_read = Some((name, index, gate));
     }
 
     pub(crate) fn set_malformed_meta(&self, name: &str) {
@@ -213,9 +218,33 @@ impl HubObjects for MemoryHubObjects {
             {
                 return Err(HubError::VerifyFailed);
             }
+            let pause = if state
+                .pause_read
+                .as_ref()
+                .is_some_and(|(wanted, _, _)| wanted == &name)
+            {
+                state.pause_read.take()
+            } else {
+                None
+            };
             Ok(HubObject {
                 meta,
-                chunks: Box::pin(stream::iter(chunks.into_iter().map(Ok))),
+                chunks: Box::pin(stream::iter(chunks.into_iter().enumerate()).then(
+                    move |(index, bytes)| {
+                        let gate = pause
+                            .as_ref()
+                            .filter(|(_, at, _)| *at == index)
+                            .map(|(_, _, gate)| Arc::clone(gate));
+                        async move {
+                            if let Some(gate) = gate {
+                                gate.entered.notify_one();
+                                gate.release.notified().await;
+                                gate.finished.notify_one();
+                            }
+                            Ok(bytes)
+                        }
+                    },
+                )),
             })
         })
         .await

@@ -259,7 +259,7 @@ pub(crate) fn execute_with_identity(
     let id = id(params)?;
     let store = store(state)?;
     if method == "cut.takeover" && params.get("sealedKey").is_some() {
-        return Err(crate::hub_cut_jobs::step_unavailable());
+        return crate::hub_cut_jobs::takeover::start(state, store, id, params, own_box_id);
     }
     if matches!(
         method,
@@ -359,6 +359,9 @@ pub(crate) fn execute_with_identity(
         }
         "cut.read" => Ok(view(&read(state, id)?)),
         "cut.status" if store.session_cut_is_hub(id).map_err(storage)? => {
+            if let Some(job) = store.hub_takeover(id).map_err(storage)? {
+                return Ok(crate::hub_cut_jobs::takeover::status(&job));
+            }
             crate::hub_cut_jobs::source_status(store, id)
         }
         "cut.status" => match store.session_cut(id).map_err(storage)? {
@@ -778,6 +781,13 @@ fn cover<T: session::lease_driver::LeaseTransport>(
                 return Ok(());
             };
             if store
+                .session_hub_writer_refusal(session)
+                .map_err(storage)?
+                .is_some()
+            {
+                return Ok(());
+            }
+            if store
                 .session_cut(current.cut_id)
                 .map_err(storage)?
                 .is_none()
@@ -982,6 +992,13 @@ fn move_containers<T: session::lease_driver::LeaseTransport>(
         let Ok(_lane) = lane.try_lock() else {
             continue;
         };
+        if store
+            .session_hub_writer_refusal(session)
+            .map_err(storage)?
+            .is_some()
+        {
+            continue;
+        }
         if store
             .session_cut(current.cut_id)
             .map_err(storage)?
