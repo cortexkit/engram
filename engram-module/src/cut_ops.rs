@@ -176,10 +176,14 @@ pub(crate) fn read_cloud(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
         }
         // A seal row, even with a publication flag, is not an authenticated manifest.
     }
-    agent_sync::cut_read(state, id).map_err(cut_not_published_on_miss)
+    agent_sync::cut_read(state, id)
 }
 
-fn cut_not_published_on_miss(error: Value) -> Value {
+/// `session.read` reports a cut the cloud doesn't hold as `cut_not_published`,
+/// the same Stop it gives a local cut that never published. `cut.read`,
+/// `cut.status` and `cut.abort` keep `not_found`, because Entorhinal's
+/// receiver drops an inbox entry for good only on that code.
+pub(crate) fn cut_not_published_on_miss(error: Value) -> Value {
     if error["error"] == "not_found" {
         refusal("cut_not_published")
     } else {
@@ -350,7 +354,7 @@ pub(crate) fn execute_with_identity(
         "cut.status" => match store.session_cut(id).map_err(storage)? {
             Some(row) => Ok(status(&row)),
             None => {
-                agent_sync::cut_read(state, id).map_err(cut_not_published_on_miss)?;
+                agent_sync::cut_read(state, id)?;
                 Ok(json!({"state":"published"}))
             }
         },

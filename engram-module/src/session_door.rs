@@ -1092,7 +1092,9 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
         // against its signature, the roster at its own control head and the
         // cutId binding, so the digest returned below is one the participant
         // can trust; a pending or unknown cut is refused before this point.
-        let cut = crate::cut_ops::read_cloud(state, id).map_err(cut_read_error)?;
+        let cut = crate::cut_ops::read_cloud(state, id)
+            .map_err(crate::cut_ops::cut_not_published_on_miss)
+            .map_err(cut_read_error)?;
         let item = cut
             .items
             .iter()

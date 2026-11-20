@@ -1,4 +1,6 @@
-//! Runs hub cut jobs without a cloud enrollment or cloud writer lane.
+//! Runs the jobs that move an agent's sessions through the hub: sealing,
+//! uploading and deleting cut objects. These jobs need no cloud backup
+//! account and run separately from the cloud session writer.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

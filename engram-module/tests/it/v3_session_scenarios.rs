@@ -1687,7 +1687,7 @@ fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
             if status["result"]["state"]=="failed" {assert_eq!(status["result"]["failure"]["code"],"cut_end_stale");break}
             assert!(tokio::time::Instant::now()<deadline,"seal failed to detect stale imported end: {status}");tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        assert_eq!(rpc_error(&mut b_cut,b_cut_route,69,"cut.read",json!({"cutId":hex(&stale_cut)})).await["code"],"cut_not_published");
+        assert_eq!(rpc_error(&mut b_cut,b_cut_route,69,"cut.read",json!({"cutId":hex(&stale_cut)})).await["code"],"not_found");
         // Cut reads verify the author against the identity-log roster at the
         // cut's signed control head, not today's roster. Revoking A later does
         // not change that historical roster or invalidate the sealed cut.
@@ -1842,7 +1842,7 @@ fn cut_abort_delayed_put_and_lost_receipts_restart_real_worker() {
                             break;
                         }
                         let refusal: Value = serde_json::from_slice(&frame.body).unwrap();
-                        assert_eq!(refusal["code"], "cut_not_published");
+                        assert_eq!(refusal["code"], "not_found");
                         assert!(
                             tokio::time::Instant::now() < deadline,
                             "manifest did not commit before crash"
@@ -1979,7 +1979,7 @@ fn cut_abort_delayed_put_and_lost_receipts_restart_real_worker() {
                             json!({"cutId":hex(&id)})
                         )
                         .await["code"],
-                        "cut_not_published"
+                        "not_found"
                     );
                 }
                 if scenario == 3 {
