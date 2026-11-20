@@ -92,6 +92,7 @@ mod module_reader_tests {
         }
         std::fs::remove_dir(&piece_path).unwrap();
         std::fs::write(piece_path, wire).unwrap();
+        drop(state);
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -186,6 +187,7 @@ mod module_reader_tests {
                 0
             );
         }
+        drop(state);
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -220,6 +222,7 @@ mod module_reader_tests {
             assert!(report["reads"]["cloud"].as_u64().unwrap() >= 3);
             std::fs::write(staged, &wire).unwrap();
         }
+        drop(state);
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -267,6 +270,7 @@ mod module_reader_tests {
                 assert!(error.1.contains(expected), "{source}: {error:?}");
             }
         }
+        drop(state);
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -301,6 +305,7 @@ mod module_reader_tests {
         assert_eq!(calls, vec![piece]);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].entry_id, "alpha/state");
+        drop(state);
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -459,6 +464,8 @@ mod module_reader_tests {
                 .unwrap_err()
                 .contains("no cloud target"));
         }
+        // Windows refuses to delete a folder while the store is still open.
+        drop(state);
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -500,6 +507,9 @@ mod module_reader_tests {
             Ok(Some(b"cloud".to_vec()))
         );
         assert_eq!(source.reads_json(), json!({"local": 0, "cloud": 1}));
+        // Windows refuses to delete a folder while the store is still open.
+        drop(source);
+        drop(state);
         std::fs::remove_dir_all(home).unwrap();
     }
 }
