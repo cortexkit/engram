@@ -1416,7 +1416,10 @@ pub(crate) fn local_hub_reservations(
     conn: &rusqlite::Connection,
     session: [u8; 16],
 ) -> rusqlite::Result<Vec<[u8; 16]>> {
-    let mut q = conn.prepare("SELECT cut_id FROM session_cut_containers i JOIN session_cuts c USING(cut_id) WHERE i.session_ref=?1 AND c.route='hub'")?;
+    let mut q = conn.prepare(
+        "SELECT cut_id FROM session_cut_containers i JOIN session_cuts c USING(cut_id) WHERE i.session_ref=?1 AND c.route='hub'
+         UNION SELECT cut_id FROM session_hub_receiver_reservations WHERE session_ref=?1",
+    )?;
     let ids = q
         .query_map(params![session], |r| {
             fixed_bytes(r.get(0)?, "bad hub reservation cut id")
@@ -1445,6 +1448,7 @@ pub(crate) fn prune_uploaded_wal(
     // sealed key, ending the payload pin without dropping the trim reservation.
     conn.execute(
         "DELETE FROM session_wal_records AS w WHERE w.session_ref=?1 AND w.seq<?2
+        AND NOT EXISTS (SELECT 1 FROM session_hub_payload_pins p WHERE p.session_ref=w.session_ref)
         AND NOT EXISTS (
             SELECT 1 FROM session_cut_containers i JOIN session_hub_upload_jobs j USING(cut_id)
             JOIN session_record_index r ON r.session_ref=i.session_ref AND r.seq=w.seq
@@ -1455,4 +1459,634 @@ pub(crate) fn prune_uploaded_wal(
         params![session, sql_u64(retention_floor)?],
     )?;
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubTakeoverRequest {
+    pub author: [u8; 16],
+    pub manifest_sha256: [u8; 32],
+    pub sealed_key: [u8; 80],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HubTakeoverPhase {
+    Importing,
+    Taken,
+    Accepted,
+    Released,
+    Aborted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubTakeoverFailure {
+    pub index: Option<usize>,
+    pub code: String,
+    pub detail: Option<serde_json::Value>,
+}
+
+impl HubTakeoverFailure {
+    pub fn retryable(&self) -> bool {
+        matches!(self.code.as_str(), "unavailable" | "hub_unavailable")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubTakeover {
+    pub id: [u8; 16],
+    pub request: HubTakeoverRequest,
+    pub receiver: [u8; 16],
+    pub phase: HubTakeoverPhase,
+    pub manifest_verified: bool,
+    pub imported: Vec<bool>,
+    pub failure: Option<HubTakeoverFailure>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HubManifestInstall {
+    Ready,
+    Closed,
+    CompactionInFlight,
+}
+
+/// Local store coordinates from an authenticated hub manifest item.
+pub struct HubImportItem<'a> {
+    pub index: usize,
+    pub session_ref: [u8; 16],
+    pub stream: &'a str,
+    pub end_offset: u64,
+    pub digest: [u8; 32],
+    pub floor: u64,
+    pub chaining: [u8; 32],
+    pub tail: &'a [u8],
+    pub records: &'a [(u64, u64)],
+    pub seq_head: u64,
+}
+
+pub(crate) fn cut_fence(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<Option<([u8; 16], bool)>> {
+    if let Some(id) = receiver_fence(conn, session)? {
+        return Ok(Some((id, false)));
+    }
+    let latch: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT cut_id FROM session_handed_off WHERE session_ref=?1",
+            params![session],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = latch {
+        return Ok(Some((fixed_bytes(id, "bad cut latch")?, true)));
+    }
+    let mut q = conn.prepare("SELECT c.data FROM session_cuts c JOIN session_cut_containers i ON i.cut_id=c.cut_id WHERE i.session_ref=?1 ORDER BY c.cut_id")?;
+    for data in q.query_map(params![session], |r| r.get::<_, Vec<u8>>(0))? {
+        let row: CutRow =
+            serde_json::from_slice(&data?).map_err(|e| index_error(&e.to_string()))?;
+        if row.fenced && matches!(row.state, CutState::Pending | CutState::Published) {
+            return Ok(Some((row.cut_id, false)));
+        }
+    }
+    Ok(None)
+}
+
+fn receiver_fence(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<Option<[u8; 16]>> {
+    if !local_session_schema_ready(conn)? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT f.cut_id FROM session_hub_receiver_fences f JOIN session_hub_takeover_jobs j USING(cut_id)
+         WHERE f.session_ref=?1 AND j.phase IN ('importing','taken') ORDER BY f.cut_id LIMIT 1",
+        params![session],
+        |r| fixed_bytes(r.get(0)?, "invalid takeover fence"),
+    ).optional()
+}
+
+fn hub_writer_refusal(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<Option<&'static str>> {
+    if !local_session_schema_ready(conn)? {
+        return Ok(None);
+    }
+    if receiver_fence(conn, session)?.is_some() {
+        return Ok(Some("cut_pending_handoff"));
+    }
+    let handed_off: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_hub_latches WHERE session_ref=?1)",
+        params![session],
+        |r| r.get(0),
+    )?;
+    Ok(handed_off.then_some("container_handed_off"))
+}
+
+pub(crate) fn check_hub_writer(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<()> {
+    match hub_writer_refusal(conn, session)? {
+        Some(code) => Err(store_conflict(code)),
+        None => Ok(()),
+    }
+}
+
+fn takeover_live(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result<bool> {
+    let running: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_hub_takeover_jobs
+         WHERE cut_id=?1 AND phase='importing' AND job_state='running')",
+        params![id],
+        |r| r.get(0),
+    )?;
+    Ok(running && cut_load(conn, id)?.is_some_and(|row| !row.abort_requested))
+}
+
+fn receiver_cut(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+) -> rusqlite::Result<Option<HubTakeover>> {
+    let mut job = conn
+        .query_row(
+            "SELECT j.author,j.manifest_sha256,j.sealed_key,c.receiver,j.phase,j.manifest_verified,
+                j.failure_index,j.failure_code,j.failure_detail
+         FROM session_hub_takeover_jobs j JOIN session_cuts c USING(cut_id) WHERE j.cut_id=?1",
+            params![id],
+            |r| {
+                let failure = if let Some(code) = r.get::<_, Option<String>>(7)? {
+                    let detail = r
+                        .get::<_, Option<String>>(8)?
+                        .map(|s| serde_json::from_str(&s))
+                        .transpose()
+                        .map_err(|e| index_error(&e.to_string()))?;
+                    Some(HubTakeoverFailure {
+                        index: r.get(6)?,
+                        code,
+                        detail,
+                    })
+                } else {
+                    None
+                };
+                Ok(HubTakeover {
+                    id,
+                    request: HubTakeoverRequest {
+                        author: fixed_bytes(r.get(0)?, "invalid takeover author")?,
+                        manifest_sha256: fixed_bytes(r.get(1)?, "invalid takeover manifest hash")?,
+                        sealed_key: fixed_bytes(r.get(2)?, "invalid takeover sealed key")?,
+                    },
+                    receiver: fixed_bytes(r.get(3)?, "invalid takeover receiver")?,
+                    phase: match r.get::<_, String>(4)?.as_str() {
+                        "importing" => HubTakeoverPhase::Importing,
+                        "taken" => HubTakeoverPhase::Taken,
+                        "accepted" => HubTakeoverPhase::Accepted,
+                        "released" => HubTakeoverPhase::Released,
+                        "aborted" => HubTakeoverPhase::Aborted,
+                        _ => return Err(index_error("invalid takeover phase")),
+                    },
+                    manifest_verified: r.get(5)?,
+                    imported: Vec::new(),
+                    failure,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(job) = &mut job {
+        let mut q = conn.prepare("SELECT state='imported' FROM session_hub_takeover_streams WHERE cut_id=?1 ORDER BY object_index")?;
+        job.imported = q
+            .query_map(params![id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+    Ok(job)
+}
+
+fn record_receipt(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+    index: Option<usize>,
+    token: &str,
+) -> rusqlite::Result<()> {
+    if token.len() != 22 || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(store_conflict("verify_failed"));
+    }
+    let suffix = index.map_or_else(|| "manifest".into(), |i| i.to_string());
+    let name = format!("{}/{suffix}", cut_hex(&id));
+    let changed = conn.execute(
+        "INSERT INTO session_hub_object_receipts(cut_id,name,chunk_token) VALUES(?1,?2,?3)
+         ON CONFLICT(cut_id,name) DO UPDATE SET chunk_token=excluded.chunk_token
+         WHERE chunk_token=excluded.chunk_token",
+        params![id, name, token],
+    )?;
+    if changed == 0 {
+        return Err(store_conflict("verify_failed"));
+    }
+    Ok(())
+}
+
+fn visit_unindexed_wal(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    mut visit: impl FnMut(u64, engram_core::session_index::RecordFrame<'_>) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    // Unindexed WAL rows still count as local history and must be compared.
+    let mut q = conn.prepare_cached(
+        "SELECT w.seq,w.bytes FROM session_wal_records w WHERE w.session_ref=?1
+         AND NOT EXISTS (SELECT 1 FROM session_record_index i WHERE i.session_ref=w.session_ref AND i.seq=w.seq)",
+    )?;
+    let mut rows = q.query(params![session])?;
+    while let Some(row) = rows.next()? {
+        let raw: Vec<u8> = row.get(1)?;
+        let frame = engram_core::session_index::parse_record_frame(&raw)
+            .map_err(|_| store_conflict("cut_import_conflict"))?;
+        visit(row.get(0)?, frame)?;
+    }
+    Ok(())
+}
+
+impl EngramStore {
+    pub fn start_hub_takeover(
+        &self,
+        id: [u8; 16],
+        request: &HubTakeoverRequest,
+        receiver: [u8; 16],
+    ) -> Result<HubTakeover, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            if let Some(previous) = receiver_cut(conn, id)? {
+                if previous.request != *request {
+                    return Err(store_conflict("id_reused"));
+                }
+                if previous.phase == HubTakeoverPhase::Importing
+                    && previous.failure.as_ref().is_some_and(HubTakeoverFailure::retryable) {
+                    conn.execute("UPDATE session_hub_takeover_jobs SET job_state='running',failure_index=NULL,failure_code=NULL,failure_detail=NULL WHERE cut_id=?1", params![id])?;
+                    return Ok(HubTakeover { failure: None, ..previous });
+                }
+                return Ok(previous);
+            }
+            if cut_load(conn, id)?.is_some() {
+                return Err(store_conflict("id_reused"));
+            }
+            if request.author == receiver {
+                return Err(store_conflict("invalid_request"));
+            }
+            let row = CutRow {
+                cut_id: id,
+                items: engram_core::cut::encode_items(&[]).map_err(|e| index_error(&e.to_string()))?,
+                digest: engram_core::cut::items_digest(&[]).map_err(|e| index_error(&e.to_string()))?,
+                author: request.author,
+                local: false,
+                state: CutState::Pending,
+                publish_sent: false,
+                fenced: false,
+                abort_requested: false,
+                failure: None,
+                handoff: BTreeMap::new(),
+                takeover: BTreeMap::new(),
+                handoff_started: false,
+                hub_seq_heads: BTreeMap::new(),
+                hub_floors: BTreeMap::new(),
+            };
+            cut_save(conn, &row)?;
+            conn.execute("UPDATE session_cuts SET route='hub',receiver=?2 WHERE cut_id=?1", params![id, receiver])?;
+            conn.execute("INSERT INTO session_hub_takeover_jobs(cut_id,author,manifest_sha256,sealed_key,phase,job_state)
+                          VALUES(?1,?2,?3,?4,'importing','running')", params![id, request.author, request.manifest_sha256, request.sealed_key])?;
+            receiver_cut(conn, id)?.ok_or_else(|| index_error("missing new takeover"))
+        })
+    }
+
+    pub fn hub_takeover(&self, id: [u8; 16]) -> Result<Option<HubTakeover>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| receiver_cut(conn, id))
+            .map_err(Into::into)
+    }
+
+    pub fn running_hub_takeovers(&self) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let mut q = conn.prepare("SELECT cut_id FROM session_hub_takeover_jobs
+                                      WHERE phase='importing' AND job_state='running' ORDER BY cut_id")?;
+            let rows = q.query_map([], |r| fixed_bytes(r.get(0)?, "invalid takeover id"))?.collect();
+            rows
+        }).map_err(Into::into)
+    }
+
+    pub fn hub_takeover_running(&self, id: [u8; 16]) -> Result<bool, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| takeover_live(conn, id))
+            .map_err(Into::into)
+    }
+
+    pub fn fail_hub_takeover(
+        &self,
+        id: [u8; 16],
+        failure: &HubTakeoverFailure,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            if takeover_live(conn, id)? {
+                conn.execute("UPDATE session_hub_takeover_jobs SET job_state='failed',failure_index=?2,failure_code=?3,failure_detail=?4 WHERE cut_id=?1", params![id, failure.index, failure.code, failure.detail.as_ref().map(serde_json::Value::to_string)])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn session_hub_writer_refusal(
+        &self,
+        session: [u8; 16],
+    ) -> Result<Option<&'static str>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| hub_writer_refusal(conn, session))
+            .map_err(Into::into)
+    }
+
+    pub fn install_hub_manifest(
+        &self,
+        id: [u8; 16],
+        manifest: &[HubImportItem<'_>],
+        token: &str,
+    ) -> Result<HubManifestInstall, EngramStoreError> {
+        let items: Vec<_> = manifest
+            .iter()
+            .map(|i| CutItem {
+                session_ref: i.session_ref,
+                stream: i.stream.to_owned(),
+                end_offset: i.end_offset,
+                digest: i.digest,
+            })
+            .collect();
+        let sessions: BTreeSet<_> = items.iter().map(|i| i.session_ref).collect();
+        self.with_conn_fenced(|conn| {
+            if !takeover_live(conn, id)? {
+                return Ok(HubManifestInstall::Closed);
+            }
+            let job = receiver_cut(conn, id)?.ok_or_else(|| index_error("missing takeover"))?;
+            if job.manifest_verified {
+                record_receipt(conn, id, None, token)?;
+                return Ok(HubManifestInstall::Ready);
+            }
+            for &session in &sessions {
+                if retention::has_compaction_plan(conn, session)? {
+                    return Ok(HubManifestInstall::CompactionInFlight);
+                }
+            }
+            let mut inventory = conn.prepare(
+                "SELECT stream FROM session_record_index WHERE session_ref=?1
+                 UNION SELECT stream FROM session_stream_floors WHERE session_ref=?1 AND floor>0
+                 UNION SELECT stream FROM session_stream_offsets WHERE session_ref=?1 AND end_offset>0",
+            )?;
+            for &session in &sessions {
+                if receiver_fence(conn, session)?.is_some_and(|other| other != id) {
+                    return Err(store_conflict("cut_import_conflict"));
+                }
+                for stream in inventory.query_map(params![session], |r| r.get::<_, String>(0))? {
+                    let stream = stream?;
+                    if !items.iter().any(|i| i.session_ref == session && i.stream == stream) {
+                        return Err(store_conflict("cut_import_conflict"));
+                    }
+                }
+                visit_unindexed_wal(conn, session, |_, frame| {
+                    if !items.iter().any(|i| i.session_ref == session && i.stream == frame.stream) {
+                        return Err(store_conflict("cut_import_conflict"));
+                    }
+                    Ok(())
+                })?;
+            }
+            let mut row = cut_load(conn, id)?.ok_or_else(|| index_error("missing takeover cut"))?;
+            row.items = engram_core::cut::encode_items(&items).map_err(|e| index_error(&e.to_string()))?;
+            row.digest = engram_core::cut::items_digest(&items).map_err(|e| index_error(&e.to_string()))?;
+            row.state = CutState::Published;
+            for (item, cut_item) in manifest.iter().zip(&items) {
+                row.hub_floors.insert(hub_floor_key(cut_item), item.floor);
+                row.hub_seq_heads.insert(cut_hex(&item.session_ref), item.seq_head);
+                conn.execute("INSERT INTO session_hub_takeover_streams(cut_id,object_index,state) VALUES(?1,?2,'pending')", params![id, item.index])?;
+            }
+            cut_save(conn, &row)?;
+            retention::cancel_unplanned_floors(conn, &items)?;
+            for session in sessions {
+                for table in ["session_hub_receiver_fences", "session_hub_receiver_reservations", "session_hub_payload_pins"] {
+                    conn.execute(&format!("INSERT INTO {table}(cut_id,session_ref) VALUES(?1,?2)"), params![id, session])?;
+                }
+            }
+            record_receipt(conn, id, None, token)?;
+            conn.execute("UPDATE session_hub_takeover_jobs SET manifest_verified=1,phase=CASE WHEN ?2=0 THEN 'taken' ELSE phase END WHERE cut_id=?1", params![id, items.len()])?;
+            Ok(HubManifestInstall::Ready)
+        })
+    }
+}
+
+fn io_import_error(error: std::io::Error) -> rusqlite::Error {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::InvalidData | ErrorKind::UnexpectedEof => store_conflict("verify_failed"),
+        _ => index_error(&format!("hub takeover spool: {error}")),
+    }
+}
+
+/// Reads one bounded WAL record at a time. The reader authenticates the local
+/// spool frames; the running digest authenticates the stream and its floor.
+fn visit_takeover_records(
+    item: &HubImportItem<'_>,
+    mut stream: impl std::io::Read,
+    max_record_bytes: usize,
+    mut visit: impl FnMut(u64, u64, &[u8], &RunningSha256) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    let invalid = || store_conflict("verify_failed");
+    let mut running =
+        RunningSha256::from_parts(item.chaining, item.tail, item.floor).ok_or_else(invalid)?;
+    let mut raw = b"ESR1".to_vec();
+    raw.push(u8::try_from(item.stream.len()).map_err(|_| invalid())?);
+    raw.extend_from_slice(item.stream.as_bytes());
+    let header_prefix = raw.len();
+    let header_len = header_prefix + 12;
+    let mut start = item.floor;
+    for &(seq, end) in item.records {
+        let payload_len = end
+            .checked_sub(start)
+            .and_then(|len| u32::try_from(len).ok())
+            .ok_or_else(invalid)?;
+        let record_len = header_len
+            .checked_add(payload_len as usize)
+            .filter(|&len| len <= max_record_bytes)
+            .ok_or_else(invalid)?;
+        raw.truncate(header_prefix);
+        raw.extend_from_slice(&start.to_le_bytes());
+        raw.extend_from_slice(&payload_len.to_le_bytes());
+        raw.resize(record_len, 0);
+        stream
+            .read_exact(&mut raw[header_len..])
+            .map_err(io_import_error)?;
+        running.update(&raw[header_len..]);
+        visit(seq, start, &raw, &running)?;
+        start = end;
+    }
+    if stream.read(&mut [0]).map_err(io_import_error)? != 0 || running.finish() != item.digest {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn verify_takeover_overlap(
+    conn: &rusqlite::Connection,
+    item: &HubImportItem<'_>,
+    stream: impl std::io::Read,
+    max_record_bytes: usize,
+) -> rusqlite::Result<u64> {
+    let conflict = || store_conflict("cut_import_conflict");
+    let session = item.session_ref;
+    let label = item.stream;
+    let local_end: Option<u64> = conn
+        .query_row(
+            "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
+            params![session, label],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if local_end.is_some_and(|end| end > item.end_offset) {
+        return Err(conflict());
+    }
+    let local_floor = retention::floor_state(conn, session, label)?;
+    let local_offset = local_floor.as_ref().map_or(0, |v| v.0);
+    if let Some((offset, chaining, tail)) = &local_floor {
+        if *offset == item.floor && (chaining.as_slice() != item.chaining || *tail != item.tail) {
+            return Err(conflict());
+        }
+    }
+    let mut found_floor = local_offset <= item.floor;
+    visit_unindexed_wal(conn, session, |seq, frame| {
+        if frame.stream != label {
+            return Ok(());
+        }
+        let end = frame
+            .offset
+            .checked_add(frame.payload.len() as u64)
+            .ok_or_else(conflict)?;
+        if end > item.floor {
+            let i = item
+                .records
+                .binary_search_by_key(&seq, |&(seq, _)| seq)
+                .map_err(|_| conflict())?;
+            let start = if i == 0 {
+                item.floor
+            } else {
+                item.records[i - 1].1
+            };
+            if frame.offset != start || end != item.records[i].1 {
+                return Err(conflict());
+            }
+        }
+        Ok(())
+    })?;
+    let expected_matches: u64 = conn.query_row(
+        "SELECT COUNT(*) FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset>?3",
+        params![session, label, sql_u64(item.floor)?], |r| r.get(0),
+    )?;
+    let mut matches = 0;
+    let mut indexed = conn.prepare_cached(
+        "SELECT stream,start_offset,end_offset,sha_chaining,sha_tail FROM session_record_index WHERE session_ref=?1 AND seq=?2",
+    )?;
+    let mut held = conn.prepare_cached(
+        "SELECT bytes=?3 FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
+    )?;
+    visit_takeover_records(
+        item,
+        stream,
+        max_record_bytes,
+        |seq, start, raw, running| {
+            let end = running.len();
+            if indexed
+                .query_row(params![session, sql_u64(seq)?], |r| {
+                    Ok(r.get::<_, String>(0)? == label
+                        && r.get::<_, u64>(1)? == start
+                        && r.get::<_, u64>(2)? == end
+                        && r.get::<_, Vec<u8>>(3)? == running.chaining_value()
+                        && r.get::<_, Vec<u8>>(4)? == running.tail())
+                })
+                .optional()?
+                .inspect(|_| matches += 1)
+                == Some(false)
+                || held
+                    .query_row(params![session, sql_u64(seq)?, raw], |r| {
+                        r.get::<_, bool>(0)
+                    })
+                    .optional()?
+                    == Some(false)
+            {
+                return Err(conflict());
+            }
+            if !found_floor && end == local_offset {
+                let (_, chaining, tail) = local_floor.as_ref().ok_or_else(conflict)?;
+                if chaining.as_slice() != running.chaining_value() || *tail != running.tail() {
+                    return Err(conflict());
+                }
+                found_floor = true;
+            }
+            Ok(())
+        },
+    )?;
+    if !found_floor || matches != expected_matches {
+        return Err(conflict());
+    }
+    Ok(local_offset)
+}
+
+impl EngramStore {
+    /// The stream source is a local ciphertext spool, never a network reader.
+    /// Open it twice so the entire overlap is checked before the first write,
+    /// without retaining an owning copy of all plaintext or WAL records.
+    pub fn import_hub_takeover_stream<R: std::io::Read>(
+        &self,
+        id: [u8; 16],
+        item: &HubImportItem<'_>,
+        token: &str,
+        max_record_bytes: usize,
+        mut open_stream: impl FnMut() -> std::io::Result<R>,
+    ) -> Result<bool, EngramStoreError> {
+        let imported = self.with_conn_fenced(|conn| {
+            if !takeover_live(conn, id)? {
+                return Ok(false);
+            }
+            let pending = conn.query_row(
+                "SELECT state='pending' FROM session_hub_takeover_streams WHERE cut_id=?1 AND object_index=?2",
+                params![id, item.index], |r| r.get::<_, bool>(0),
+            ).optional()?;
+            if pending != Some(true) || receiver_fence(conn, item.session_ref)? != Some(id) {
+                return Ok(false);
+            }
+            let local_floor = verify_takeover_overlap(conn, item, open_stream().map_err(io_import_error)?, max_record_bytes)?;
+            let session = item.session_ref;
+            let label = item.stream;
+            if item.floor > local_floor {
+                conn.execute(
+                    "INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5)
+                     ON CONFLICT(session_ref,stream) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail",
+                     params![session, label, sql_u64(item.floor)?, item.chaining, item.tail],
+                )?;
+                conn.execute("INSERT OR IGNORE INTO session_local_only_floors(session_ref,stream) VALUES(?1,?2)", params![session, label])?;
+            }
+            let mut wal = conn.prepare_cached("INSERT OR IGNORE INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)")?;
+            let mut index = conn.prepare_cached(
+                "INSERT INTO session_record_index(session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session_ref,seq) DO NOTHING",
+            )?;
+            visit_takeover_records(item, open_stream().map_err(io_import_error)?, max_record_bytes, |seq, start, raw, running| {
+                if running.len() > local_floor {
+                    wal.execute(params![session, sql_u64(seq)?, raw])?;
+                    index.execute(params![session, sql_u64(seq)?, label, sql_u64(start)?, sql_u64(running.len())?, running.chaining_value(), running.tail()])?;
+                }
+                Ok(())
+            })?;
+            conn.execute(
+                "INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3)
+                 ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset",
+                params![session, label, sql_u64(item.end_offset)?],
+            )?;
+            raise_sequence_floor(conn, session, item.seq_head)?;
+            record_receipt(conn, id, Some(item.index), token)?;
+            conn.execute("UPDATE session_hub_takeover_streams SET state='imported' WHERE cut_id=?1 AND object_index=?2", params![id, item.index])?;
+            conn.execute("UPDATE session_hub_takeover_jobs SET phase='taken' WHERE cut_id=?1 AND NOT EXISTS (
+                          SELECT 1 FROM session_hub_takeover_streams WHERE cut_id=?1 AND state='pending')", params![id])?;
+            Ok(true)
+        })?;
+        if imported {
+            self.session_changes.notify(Some(item.session_ref));
+        }
+        Ok(imported)
+    }
 }

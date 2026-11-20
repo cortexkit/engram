@@ -1,4 +1,4 @@
-//! Runs the hub source upload, lease handoff and object reclamation jobs.
+//! Runs hub uploads, takeovers, lease handoffs and object reclamation.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,6 +31,7 @@ type DoorResult<T> = Result<T, Value>;
 type HandoffDefects = BTreeMap<([u8; 16], [u8; 16]), String>;
 
 mod handoff;
+pub(crate) mod takeover;
 
 #[derive(Default)]
 pub(crate) struct Runtime {
@@ -40,6 +41,7 @@ pub(crate) struct Runtime {
     pub(crate) deletes_outstanding: AtomicU64,
     delete_wake: Notify,
     handoff_wake: Notify,
+    takeover_wake: Notify,
     handoff_defects: Mutex<HandoffDefects>,
     handoff_retries: Mutex<handoff::RetrySchedule>,
 }
@@ -269,6 +271,16 @@ trait HubAccess: Sync {
     async fn receiver_key(&self, receiver: [u8; 16]) -> Result<[u8; 32], &'static str>;
 }
 
+#[async_trait::async_trait]
+trait TakeoverAccess: Sync {
+    async fn objects(&self) -> Result<&dyn HubObjects, HubError>;
+    async fn open_key(
+        &self,
+        sealed: &hub_cut::SealedKey,
+        identity: &CutIdentity,
+    ) -> Result<zeroize::Zeroizing<[u8; 32]>, hub_keys::KeyFailure>;
+}
+
 struct LiveHub<'a> {
     state: &'a EngramState,
     consumer: OnceCell<Arc<SubcConsumer>>,
@@ -301,6 +313,21 @@ impl HubAccess for LiveHub<'_> {
         hub_keys::receiver_key(consumer, receiver)
             .await
             .map_err(|error| error.code)
+    }
+}
+
+#[async_trait::async_trait]
+impl TakeoverAccess for LiveHub<'_> {
+    async fn objects(&self) -> Result<&dyn HubObjects, HubError> {
+        HubAccess::objects(self).await
+    }
+
+    async fn open_key(
+        &self,
+        sealed: &hub_cut::SealedKey,
+        identity: &CutIdentity,
+    ) -> Result<zeroize::Zeroizing<[u8; 32]>, hub_keys::KeyFailure> {
+        hub_keys::open_key(self.consumer().await?, sealed, identity).await
     }
 }
 
@@ -603,12 +630,17 @@ async fn run_deletes(state: &EngramState, store: &EngramStore) {
     }
 }
 
-pub(crate) async fn run(state: Arc<EngramState>) {
+pub(crate) async fn run(state: Arc<EngramState>, data_dir: Option<std::path::PathBuf>) {
     if let Some(store) = &state.store {
         tokio::join!(
             run_uploads(&state, store),
             run_deletes(&state, store),
-            handoff::run(Arc::clone(&state))
+            handoff::run(Arc::clone(&state)),
+            async {
+                if let Some(dir) = data_dir {
+                    takeover::run(&state, store, &dir).await;
+                }
+            },
         );
     }
 }

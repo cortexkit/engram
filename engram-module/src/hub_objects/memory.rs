@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use futures_util::stream;
+use futures_util::{stream, StreamExt};
 use tokio::sync::Notify;
 
 use super::*;
@@ -51,6 +51,12 @@ pub(crate) enum Fault {
     Fail(HubError),
 }
 
+#[derive(Clone)]
+enum ReadFault {
+    Pause(Arc<Gate>),
+    Fail(HubError),
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct MemoryHubObjects(Arc<Mutex<State>>);
 
@@ -60,6 +66,7 @@ struct State {
     published_names: Vec<String>,
     max_bytes: Option<i64>,
     faults: HashMap<Operation, VecDeque<Fault>>,
+    read_faults: HashMap<String, VecDeque<(usize, ReadFault)>>,
     objects: HashMap<String, StoredMeta>,
     chunks: HashMap<ChunkToken, Vec<Vec<u8>>>,
 }
@@ -97,6 +104,24 @@ impl MemoryHubObjects {
             .entry(operation)
             .or_default()
             .push_back(fault);
+    }
+
+    pub(crate) fn pause_read(&self, name: String, index: usize, gate: Arc<Gate>) {
+        self.inject_read(name, index, ReadFault::Pause(gate));
+    }
+
+    pub(crate) fn fail_read(&self, name: String, index: usize, error: HubError) {
+        self.inject_read(name, index, ReadFault::Fail(error));
+    }
+
+    fn inject_read(&self, name: String, index: usize, fault: ReadFault) {
+        self.0
+            .lock()
+            .unwrap()
+            .read_faults
+            .entry(name)
+            .or_default()
+            .push_back((index, fault));
     }
 
     pub(crate) fn set_malformed_meta(&self, name: &str) {
@@ -213,9 +238,32 @@ impl HubObjects for MemoryHubObjects {
             {
                 return Err(HubError::VerifyFailed);
             }
+            let fault = state
+                .read_faults
+                .get_mut(&name)
+                .and_then(VecDeque::pop_front);
             Ok(HubObject {
                 meta,
-                chunks: Box::pin(stream::iter(chunks.into_iter().map(Ok))),
+                chunks: Box::pin(stream::iter(chunks.into_iter().enumerate()).then(
+                    move |(index, bytes)| {
+                        let fault = fault
+                            .as_ref()
+                            .filter(|(at, _)| *at == index)
+                            .map(|(_, fault)| fault.clone());
+                        async move {
+                            match fault {
+                                Some(ReadFault::Pause(gate)) => {
+                                    gate.entered.notify_one();
+                                    gate.release.notified().await;
+                                    gate.finished.notify_one();
+                                }
+                                Some(ReadFault::Fail(error)) => return Err(error),
+                                None => {}
+                            }
+                            Ok(bytes)
+                        }
+                    },
+                )),
             })
         })
         .await

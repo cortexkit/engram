@@ -696,6 +696,9 @@ impl EngramState {
             if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
                 continue;
             }
+            if !matches!(store.session_hub_writer_refusal(row.session_ref), Ok(None)) {
+                continue;
+            }
             match self.release_idle_session(target, &ks, row.session_ref) {
                 Ok(IdleSessionRelease::Released | IdleSessionRelease::Deferred) => continue,
                 Ok(IdleSessionRelease::NotReady) => {}

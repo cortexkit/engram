@@ -201,10 +201,38 @@ fn cuts_config() -> Config {
     }
 }
 
+async fn create_ready_stream(
+    admin: &jetstream::Context,
+    client: &async_nats::Client,
+    config: Config,
+) -> jetstream::stream::Stream {
+    let stream = admin.create_stream(config).await.unwrap();
+    let leaf = jetstream::with_domain(client.clone(), "hub");
+    let subject = format!("$O.cuts.C.{}", nuid::next());
+    // The stream's new chunk interest must reach the restricted leaf before
+    // the first product publish. An API reply alone doesn't prove that.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let probe = async { leaf.publish(subject.clone(), vec![0].into()).await?.await };
+            if matches!(
+                tokio::time::timeout(Duration::from_millis(250), probe).await,
+                Ok(Ok(_))
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("OBJ_cuts chunk publish did not receive an ack through the restricted leaf");
+    assert!(stream.purge().filter(subject).await.unwrap().success);
+    stream
+}
+
 #[tokio::test]
 async fn stock_and_engram_object_stores_interoperate_under_the_pinned_grant() {
     let (_server, client, admin) = Server::launch().await;
-    let stream = admin.create_stream(cuts_config()).await.unwrap();
+    let stream = create_ready_stream(&admin, &client, cuts_config()).await;
     let adapter = NatsHubObjects::direct(client.clone());
     let stock = jetstream::with_domain(client, "hub")
         .get_object_store("cuts")
@@ -265,11 +293,15 @@ async fn stock_and_engram_object_stores_interoperate_under_the_pinned_grant() {
 }
 
 async fn replace_meta(admin: &jetstream::Context, info: &ObjectInfo) {
+    replace_meta_at(admin, &info.name, info).await;
+}
+
+async fn replace_meta_at(admin: &jetstream::Context, name: &str, info: &ObjectInfo) {
     let mut headers = async_nats::HeaderMap::new();
     headers.insert(NATS_ROLLUP, "sub");
     admin
         .publish_with_headers(
-            format!("$O.cuts.M.{}", URL_SAFE.encode(&info.name)),
+            format!("$O.cuts.M.{}", URL_SAFE.encode(name)),
             headers,
             serde_json::to_vec(info).unwrap().into(),
         )
@@ -282,7 +314,7 @@ async fn replace_meta(admin: &jetstream::Context, info: &ObjectInfo) {
 #[tokio::test]
 async fn retry_delete_finishes_purge_after_tombstone_on_nats() {
     let (_servers, client, admin) = Server::launch().await;
-    let stream = admin.create_stream(cuts_config()).await.unwrap();
+    let stream = create_ready_stream(&admin, &client, cuts_config()).await;
     let adapter = NatsHubObjects::direct(client);
     let meta = write(&adapter, NAME, &[vec![7]]).await;
     let subject = format!("$O.cuts.C.{}", meta.token.as_str());
@@ -324,7 +356,7 @@ async fn retry_delete_finishes_purge_after_tombstone_on_nats() {
 #[tokio::test]
 async fn malformed_hub_token_cannot_purge_neighbouring_cut_chunks() {
     let (_server, client, admin) = Server::launch().await;
-    let stream = admin.create_stream(cuts_config()).await.unwrap();
+    let stream = create_ready_stream(&admin, &client, cuts_config()).await;
     let adapter = NatsHubObjects::direct(client);
     let stock = admin.get_object_store("cuts").await.unwrap();
     let ours = write(&adapter, NAME, &[vec![1]]).await;
@@ -355,7 +387,7 @@ async fn stream_discard_new_is_a_typed_storage_refusal() {
     let (_server, client, admin) = Server::launch().await;
     let mut cfg = cuts_config();
     cfg.max_bytes = 1024;
-    admin.create_stream(cfg).await.unwrap();
+    create_ready_stream(&admin, &client, cfg).await;
     let adapter = NatsHubObjects::direct(client);
     let mut writer = ObjectWriter::begin(&adapter, NAME.into(), |_, _| Ok::<_, ()>(())).unwrap();
     assert_eq!(
@@ -367,7 +399,7 @@ async fn stream_discard_new_is_a_typed_storage_refusal() {
 #[tokio::test]
 async fn invalid_hub_size_digest_link_and_short_reads_fail_verification() {
     let (_servers, client, admin) = Server::launch().await;
-    admin.create_stream(cuts_config()).await.unwrap();
+    create_ready_stream(&admin, &client, cuts_config()).await;
     let adapter = NatsHubObjects::direct(client);
     let stock = admin.get_object_store("cuts").await.unwrap();
     let meta = write(&adapter, NAME, &[vec![12, 34]]).await;
@@ -376,6 +408,11 @@ async fn invalid_hub_size_digest_link_and_short_reads_fail_verification() {
     let mut bad_size = original.clone();
     bad_size.size = FRAME_WIRE_LEN + 1;
     replace_meta(&admin, &bad_size).await;
+    assert_eq!(adapter.get(NAME).await.err(), Some(HubError::VerifyFailed));
+
+    let mut wrong_name = original.clone();
+    wrong_name.name = "ffffffffffffffffffffffffffffffff/0".into();
+    replace_meta_at(&admin, NAME, &wrong_name).await;
     assert_eq!(adapter.get(NAME).await.err(), Some(HubError::VerifyFailed));
 
     let mut link = original.clone();
@@ -394,5 +431,46 @@ async fn invalid_hub_size_digest_link_and_short_reads_fail_verification() {
 
     replace_meta(&admin, &original).await;
     adapter.purge_chunks(&meta.token).await.unwrap();
-    assert_eq!(adapter.get(NAME).await.err(), Some(HubError::VerifyFailed));
+    let mut short = adapter.get(NAME).await.unwrap().chunks;
+    assert_eq!(short.next().await, Some(Err(HubError::VerifyFailed)));
+}
+
+#[tokio::test]
+async fn a_large_object_download_requests_only_one_chunk_per_poll() {
+    use std::sync::atomic::Ordering;
+
+    let (_server, client, admin) = Server::launch().await;
+    let mut stream = create_ready_stream(&admin, &client, cuts_config()).await;
+    let adapter = NatsHubObjects::direct(client.clone());
+    let mut writer =
+        ObjectWriter::begin(&adapter, NAME.to_string(), |_, _| Ok::<(), ()>(())).unwrap();
+    const CHUNKS: u8 = 16;
+    for index in 0..CHUNKS {
+        writer
+            .write_chunk(vec![index; FRAME_WIRE_LEN])
+            .await
+            .unwrap();
+    }
+    writer.finish().await.unwrap();
+    let mut reader = adapter.get(NAME).await.unwrap().chunks;
+    let stats = client.statistics();
+    let baseline = stats.in_bytes.load(Ordering::Relaxed);
+    for index in 0..CHUNKS {
+        let chunk = reader.next().await.unwrap().unwrap();
+        assert_eq!(chunk.len(), FRAME_WIRE_LEN);
+        assert!(chunk.iter().all(|&value| value == index));
+        if index == 0 {
+            // Give any unsolicited traffic time to reach the client while the
+            // caller holds the first frame and does not poll the download.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(stream.info().await.unwrap().state.consumer_count, 0);
+        }
+        let received = stats.in_bytes.load(Ordering::Relaxed) - baseline;
+        let frames = u64::from(index + 1);
+        assert!(
+            (frames * FRAME_WIRE_LEN as u64..=frames * (FRAME_WIRE_LEN as u64 + 1024))
+                .contains(&received)
+        );
+    }
+    assert!(reader.next().await.is_none());
 }

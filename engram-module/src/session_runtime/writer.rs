@@ -172,6 +172,12 @@ impl EngramState {
                 BACKUP_WIPE_PENDING_SESSION_DETAIL.into(),
             ));
         }
+        if let Some(code) = store
+            .session_hub_writer_refusal(session_ref)
+            .map_err(store_error)?
+        {
+            return Err((code.into(), "container is not held here".into()));
+        }
         {
             let _guard = FOLD_RECOVERY_LANE
                 .lock()
