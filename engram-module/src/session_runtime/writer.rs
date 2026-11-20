@@ -958,6 +958,7 @@ impl EngramState {
                 .chain(incremental.state.open_leaf.iter())
                 .map(|reference| reference.object_id)
                 .collect();
+            drop(incremental);
             index_ids.sort_unstable();
             let payload = request
                 .encode_with_index_ids(&index_ids)
@@ -979,6 +980,7 @@ impl EngramState {
                     .put_writer_fold_plan(session_ref, &plan, &fallback)
                     .map_err(store_error)?;
             }
+            drop(fallback);
             // Both the exact publication and fallback WAL input are durable
             // before the first declaration, claim or PUT of a fold object.
             writer_fold_crash_point("after_plan")?;

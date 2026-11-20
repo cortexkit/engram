@@ -703,6 +703,7 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
             }
         };
         match local {
+            Some(raw) if input.is_empty() => input = raw,
             Some(raw) => input.extend(raw),
             None => {
                 for reference in &body.tails {
@@ -729,6 +730,7 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
         (Some(sequences), records)
     } else {
         let records = super::records::decode(&input)?;
+        drop(input);
         let expected_count = body
             .last_seq
             .checked_add(1)

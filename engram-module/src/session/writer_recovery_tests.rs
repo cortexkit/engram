@@ -89,6 +89,109 @@ mod session_v3_writer_recovery {
             .unwrap()
     }
 
+    #[test]
+    fn direct_folds_drain_large_backlog_on_successive_writer_passes_real_worker() {
+        let _serial = serial();
+        let id = [0x79; 16];
+        let Some((_worker, proxy, path, state, target, _params)) = proxied(id, retention_plane()) else {
+            return;
+        };
+        let _dir = session::TestDirectory(path);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        // Each slab holds one record. The next fold must close the previous
+        // open slab without changing its plaintext digest.
+        const RECORD_BYTES: usize = 2_500_000;
+        const CAP: usize = session::writer::LOCAL_BACKLOG_FOLD_BYTES;
+        const RECORDS: u64 = 3 * (CAP / (RECORD_BYTES + 1)) as u64 + 2;
+        fn bytes_for(seq: u64) -> Vec<u8> {
+            let mut bytes = vec![seq as u8; RECORD_BYTES];
+            bytes[..8].copy_from_slice(&seq.to_le_bytes());
+            bytes
+        }
+
+        let mut expected_digest = blake3::Hasher::new();
+        for seq in 1..=RECORDS {
+            let offset = (seq - 1) * RECORD_BYTES as u64;
+            let bytes = bytes_for(seq);
+            expected_digest.update(&bytes);
+            store
+                .append_session_record(id, "s", Some(offset), RECORD_BYTES as u64, |offset| {
+                    session::records::encode(&session::records::Record {
+                        stream: "s".into(),
+                        offset,
+                        bytes: bytes.clone(),
+                    })
+                })
+                .unwrap();
+        }
+        proxy.take_requests();
+        state.drive_session_writer(&target, &ks, id, false).unwrap();
+
+        let mut scheduler = SessionWriterScheduler::default();
+        let mut last_seq = 0;
+        let mut previous_open = None;
+        for pass in 1..=4 {
+            let (_, token) = read_current_session_token(&target, &ks, id).unwrap().unwrap();
+            assert_eq!(token.body.token_seq, pass);
+            assert!(token.body.tails.is_empty());
+            assert!(token.body.last_seq > last_seq);
+            assert!((token.body.last_seq - last_seq) as usize * RECORD_BYTES <= CAP);
+            last_seq = token.body.last_seq;
+            let commit = session::state::read_authenticated_commit(
+                &target,
+                &ks,
+                token.body.folded_commit.as_ref().unwrap(),
+                None,
+            )
+            .unwrap();
+            let history = commit.history();
+            assert_eq!(history.folded_seq, last_seq);
+            assert_eq!(history.retention_floor, last_seq);
+            if let Some(previous) = previous_open {
+                let leaf = session::state::read_index(
+                    &target,
+                    &ks,
+                    history.open_leaf.as_ref().unwrap(),
+                    engram_core::commit::SessionIndexLevel::Leaf,
+                )
+                .unwrap();
+                assert!(leaf.entries.iter().any(|entry| entry.obj.digest == previous));
+            }
+            previous_open = Some(history.open_slab.as_ref().unwrap().digest);
+            let journal = read_fold_journal(store, id).unwrap();
+            assert_eq!(journal.confirmed_last_seq, last_seq);
+            assert_eq!(journal.flush_backlog, pass < 4);
+            if pass < 4 {
+                assert!(last_seq < RECORDS);
+                assert!(!journal.flush_requested);
+                assert!(session_wall_now_ms() - journal.cycle_started_unix_ms.unwrap() < 300_000);
+                state.session_writer_scheduler_tick(&target, &mut scheduler);
+            } else {
+                assert_eq!(last_seq, RECORDS);
+                let mut actual_digest = blake3::Hasher::new();
+                let mut visited = 0;
+                session::state::visit_records(&target, &ks, &token.body, None, |seq, record| {
+                    visited += 1;
+                    assert_eq!(seq, visited);
+                    assert_eq!(record.offset, (seq - 1) * RECORD_BYTES as u64);
+                    assert_eq!(record.stream, "s");
+                    assert_eq!(record.bytes, bytes_for(seq));
+                    actual_digest.update(&record.bytes);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(visited, RECORDS);
+                assert_eq!(actual_digest.finalize(), expected_digest.finalize());
+            }
+        }
+        let cas = sent_cas(&proxy);
+        assert_eq!(cas.len(), 4);
+        assert!(cas.iter().skip(1).all(|body| !body["fold_marker"].is_null()));
+        let (_, container) = session::device_lease::read(&target, ks.account_id, id).unwrap();
+        assert_eq!(container.unwrap().header_interval.len(), 1);
+    }
+
     /// Publish real checkpoint CASes outside the writer until the container's
     /// header interval holds `until` headers. The writer's local fold counters
     /// do not see these headers, as after a takeover of a long interval.
