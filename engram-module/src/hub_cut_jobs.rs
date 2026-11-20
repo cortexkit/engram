@@ -41,9 +41,15 @@ pub(crate) struct Runtime {
     delete_wake: Notify,
     handoff_wake: Notify,
     handoff_defects: Mutex<HandoffDefects>,
+    handoff_retries: Mutex<handoff::RetrySchedule>,
 }
 
 impl Runtime {
+    fn retry_handoff_now(&self, id: [u8; 16]) {
+        self.handoff_retries.lock().unwrap().reset_cut(id);
+        self.handoff_wake.notify_one();
+    }
+
     pub(crate) fn handoff_defects(&self) -> Vec<String> {
         self.handoff_defects
             .lock()
@@ -153,7 +159,7 @@ pub(crate) fn handoff_source(
         .map_err(door_store)?
         .ok_or_else(|| json!({"error":"not_found"}))?;
     let reply = handoff(&cut);
-    state.hub_cuts.handoff_wake.notify_one();
+    state.hub_cuts.retry_handoff_now(id);
     Ok(reply)
 }
 

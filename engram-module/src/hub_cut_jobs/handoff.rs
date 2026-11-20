@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use engram_core::cloud::v3::session::{Container, Hex, SessionReply, SessionRequest};
 use engram_store::{
@@ -7,6 +11,57 @@ use engram_store::{
 };
 
 use crate::{cloud::CloudTarget, session::device_lease, EngramState};
+
+type StepKey = ([u8; 16], [u8; 16]);
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const MAX_RETRY: Duration = Duration::from_secs(5 * 60);
+
+struct Retry {
+    delay: Duration,
+    due: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct RetrySchedule {
+    steps: BTreeMap<StepKey, Retry>,
+    reset_cuts: BTreeSet<[u8; 16]>,
+}
+
+impl RetrySchedule {
+    pub(super) fn reset_cut(&mut self, cut_id: [u8; 16]) {
+        // Consume resets on the next pass so a request arriving during an
+        // in-flight attempt also cancels the delay that attempt may set.
+        self.reset_cuts.insert(cut_id);
+    }
+
+    fn begin_pass(&mut self, pending: &BTreeSet<StepKey>) {
+        let resets = std::mem::take(&mut self.reset_cuts);
+        self.steps
+            .retain(|key, _| pending.contains(key) && !resets.contains(&key.0));
+    }
+
+    fn due(&self, key: &StepKey, now: Instant) -> bool {
+        self.steps.get(key).is_none_or(|retry| now >= retry.due)
+    }
+
+    fn record(&mut self, key: StepKey, outcome: Outcome, now: Instant) {
+        if matches!(outcome, Outcome::Pending | Outcome::Unavailable) {
+            let delay = self
+                .steps
+                .get(&key)
+                .map_or(FIRST_RETRY, |retry| (retry.delay * 2).min(MAX_RETRY));
+            self.steps.insert(
+                key,
+                Retry {
+                    delay,
+                    due: now + delay,
+                },
+            );
+        } else {
+            self.steps.remove(&key);
+        }
+    }
+}
 
 /// The handoff can only read and release. It never acquires or rebinds a lease
 /// to make release possible, even when the recorded lease belongs to an older
@@ -101,12 +156,15 @@ fn release(
 }
 
 fn pass(state: &EngramState, store: &EngramStore) -> Result<(), engram_store::EngramStoreError> {
-    pass_with(state, store, |step| attempt(state, store, step))
+    pass_with(state, store, Instant::now, |step| {
+        attempt(state, store, step)
+    })
 }
 
 fn pass_with(
     state: &EngramState,
     store: &EngramStore,
+    now: impl Fn() -> Instant,
     mut attempt: impl FnMut(
         &HubHandoffStep,
     ) -> Result<(Outcome, Option<String>), engram_store::EngramStoreError>,
@@ -122,7 +180,23 @@ fn pass_with(
         .lock()
         .unwrap()
         .retain(|key, _| pending.contains(key));
+    state
+        .hub_cuts
+        .handoff_retries
+        .lock()
+        .unwrap()
+        .begin_pass(&pending);
     for step in steps {
+        let key = (step.cut_id, step.session_ref);
+        if !state
+            .hub_cuts
+            .handoff_retries
+            .lock()
+            .unwrap()
+            .due(&key, now())
+        {
+            continue;
+        }
         let lane = state.session_lane_for(step.session_ref);
         let Ok(_lane) = lane.try_lock() else {
             continue;
@@ -132,7 +206,12 @@ fn pass_with(
             continue;
         }
         let (outcome, defect) = attempt(&step)?;
-        let key = (step.cut_id, step.session_ref);
+        state
+            .hub_cuts
+            .handoff_retries
+            .lock()
+            .unwrap()
+            .record(key, outcome, now());
         {
             let mut defects = state.hub_cuts.handoff_defects.lock().unwrap();
             if let Some(detail) = defect {

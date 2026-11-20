@@ -54,6 +54,7 @@ fn container(device: [u8; 16], term: u64) -> Container {
 
 struct Fake {
     container: Container,
+    fail_read: Option<[u8; 16]>,
     fail: Option<[u8; 16]>,
     reads: Vec<[u8; 16]>,
     releases: Vec<([u8; 16], u64)>,
@@ -63,15 +64,23 @@ impl Fake {
     fn new() -> Self {
         Self {
             container: container(DEVICE, RECORDED),
+            fail_read: None,
             fail: None,
             reads: vec![],
             releases: vec![],
         }
     }
     fn drive(&mut self, state: &EngramState, store: &EngramStore) {
-        pass_with(state, store, |step| {
-            Ok(release(step, step.lease_term.unwrap(), self))
-        })
+        self.drive_at(state, store, Instant::now());
+    }
+
+    fn drive_at(&mut self, state: &EngramState, store: &EngramStore, now: Instant) {
+        pass_with(
+            state,
+            store,
+            || now,
+            |step| Ok(release(step, step.lease_term.unwrap(), self)),
+        )
         .unwrap();
     }
 }
@@ -82,7 +91,11 @@ impl Binding for Fake {
     }
     fn read(&mut self, session: [u8; 16]) -> Result<Option<Container>, ()> {
         self.reads.push(session);
-        Ok(Some(self.container.clone()))
+        if self.fail_read == Some(session) {
+            Err(())
+        } else {
+            Ok(Some(self.container.clone()))
+        }
     }
     fn release(&mut self, session: [u8; 16], term: u64, _: &Container) -> Result<(), ()> {
         self.releases.push((session, term));
@@ -217,6 +230,73 @@ async fn newer_local_term_is_never_released_and_reports_health_until_foreign_tak
         Some(RECORDED + 1)
     );
     assert!(state.health_report().2.get("hubCutHandoffErrors").is_none());
+}
+
+#[tokio::test]
+async fn handoff_retries_back_off_to_five_minutes_and_only_wake_the_requested_cut() {
+    const OTHER_CUT: [u8; 16] = [12; 16];
+    let (_dir, _, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    for (cut, session) in [(ID, SESSION), (OTHER_CUT, SECOND)] {
+        lease(store, session, RECORDED);
+        seal(&state, cut, &[append_to(store, session, A, b"a")]).unwrap();
+    }
+    Driver::default()
+        .tick(store, &FixtureHub::default())
+        .await
+        .unwrap();
+    store.start_hub_source_handoff(ID, true).unwrap();
+    store.start_hub_source_handoff(OTHER_CUT, true).unwrap();
+
+    let mut fake = Fake::new();
+    fake.container.holder_term = RECORDED + 1;
+    fake.fail_read = Some(SECOND);
+    let start = Instant::now();
+    let tick = |seconds, expected: &[[u8; 16]], fake: &mut Fake| {
+        let before = fake.reads.len();
+        fake.drive_at(&state, store, start + Duration::from_secs(seconds));
+        assert_eq!(&fake.reads[before..], expected, "reads at second {seconds}");
+    };
+    // The first cut is Pending (newer term); the second is Unavailable.
+    // Both cap at one read every five minutes rather than every local scan.
+    for second in 0..1200 {
+        let expected: &[[u8; 16]] = match second {
+            0 | 1 | 3 | 7 | 15 | 31 | 63 | 127 | 255 | 511 | 811 | 1111 => &[SESSION, SECOND],
+            _ => &[],
+        };
+        tick(second, expected, &mut fake);
+    }
+    assert!(fake.releases.is_empty());
+    assert_eq!(
+        source_status(store, ID).unwrap()["handoff"]["state"],
+        "in_progress"
+    );
+    assert_eq!(
+        source_status(store, OTHER_CUT).unwrap()["handoff"]["state"],
+        "failed"
+    );
+
+    assert_eq!(
+        call(&state, "cut.handoff", ID).unwrap(),
+        json!({"state":"in_progress"})
+    );
+    tick(1199, &[SESSION], &mut fake);
+    tick(1200, &[SESSION], &mut fake);
+    tick(1201, &[], &mut fake);
+    fake.container.holder_device = Hex([20; 16]);
+    tick(1202, &[SESSION], &mut fake);
+    assert_eq!(
+        source_status(store, ID).unwrap()["handoff"]["state"],
+        "taken_over"
+    );
+    assert!(!state
+        .hub_cuts
+        .handoff_retries
+        .lock()
+        .unwrap()
+        .steps
+        .contains_key(&(ID, SESSION)));
+    tick(1411, &[SECOND], &mut fake);
 }
 
 #[test]
