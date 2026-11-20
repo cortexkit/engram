@@ -72,6 +72,38 @@ worker_runtime_skips() {
   done
 }
 
+# A runner without pinned NATS can omit only these named tests. Running
+# Cargo directly still requires the binary; the Rust tests never skip.
+nats_runtime_skips() {
+  for skip in \
+    hub_cut_jobs::tests::real_nats::discard_new_after_the_first_chunk_fails_the_cut_and_reclaims_the_token \
+    hub_cut_jobs::tests::real_nats::engram_hub_grant_denies_unrelated_object_publish_and_cuts_stream_delete \
+    hub_cut_jobs::tests::real_nats::losing_the_leaf_after_the_first_chunk_fails_the_cut_and_reclaims_the_token \
+    hub_cut_jobs::tests::real_nats::three_frame_streams_round_trip_and_abort_and_release_reclaim_objects \
+    hub_objects::tests::nats::a_large_object_download_requests_only_one_chunk_per_poll \
+    hub_objects::tests::nats::invalid_hub_size_digest_link_and_short_reads_fail_verification \
+    hub_objects::tests::nats::malformed_hub_token_cannot_purge_neighbouring_cut_chunks \
+    hub_objects::tests::nats::retry_delete_finishes_purge_after_tombstone_on_nats \
+    hub_objects::tests::nats::stock_and_engram_object_stores_interoperate_under_the_pinned_grant \
+    hub_objects::tests::nats::stream_discard_new_is_a_typed_storage_refusal; do
+    printf '%s\n' "$skip"
+  done
+}
+
+install_ci_nats() {
+  local archive=nats-server-v2.15.3-linux-amd64.tar.gz
+  local checksum=32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797
+  nats_dir="$(mktemp -d)"
+  trap 'rm -rf "$nats_dir"' EXIT
+  (
+    cd "$nats_dir"
+    curl -fsSLO "https://github.com/nats-io/nats-server/releases/download/v2.15.3/$archive"
+    printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c
+    tar -xzf "$archive"
+  )
+  export ENGRAM_NATS_SERVER="$nats_dir/${archive%.tar.gz}/nats-server"
+}
+
 case "$suite" in
   core) cargo test -p engram-core --features test-support --locked ;;
   store) cargo test -p engram-store --locked ;;
@@ -89,6 +121,16 @@ case "$suite" in
     if is_windows; then
       # One --skip per name: a single argument would be read as one filter.
       while IFS= read -r skip; do skip_args+=(--skip "$skip"); done < <(worker_runtime_skips)
+    fi
+    if [ -z "${ENGRAM_NATS_SERVER:-}" ] && [ "$(nats-server -v 2>/dev/null || true)" != 'nats-server: v2.15.3' ]; then
+      if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$(uname -sm)" = 'Linux x86_64' ]; then
+        install_ci_nats
+      else
+        while IFS= read -r skip; do
+          echo "skipping $skip: nats-server 2.15.3 not installed" >&2
+          skip_args+=(--skip "$skip")
+        done < <(nats_runtime_skips)
+      fi
     fi
     # The +-expansion keeps an empty array legal under set -u on bash 3.2
     # (macOS), where a bare "${args[@]}" counts as unbound.

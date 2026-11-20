@@ -4,7 +4,7 @@
 pub(crate) mod memory;
 pub(crate) mod nats;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::pin::Pin;
 

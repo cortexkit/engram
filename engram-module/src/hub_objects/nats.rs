@@ -1,5 +1,8 @@
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 use std::{error::Error as _, sync::Arc, time::Duration};
 
 use async_nats::{
@@ -17,6 +20,8 @@ use cortexkit_bus_client::{BusClientOptions, HubClient};
 use cortexkit_bus_naming::federation::{CUTS_BUCKET, CUTS_STREAM};
 use futures_util::stream;
 use subc_client_rs::SubcConsumer;
+#[cfg(test)]
+use tokio::sync::oneshot;
 
 use super::*;
 
@@ -25,10 +30,15 @@ const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_CHUNKS: u64 = MAX_OBJECT_BYTES / (128 * 1024);
 const READ_DEADLINE: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
+type PausedChunk = (ChunkToken, oneshot::Sender<()>);
+
 pub(crate) struct NatsHubObjects {
     connection: Connection,
     #[cfg(test)]
     fail_after_tombstone: AtomicBool,
+    #[cfg(test)]
+    pause_chunk: Mutex<Option<oneshot::Sender<PausedChunk>>>,
 }
 
 enum Connection {
@@ -47,15 +57,25 @@ impl NatsHubObjects {
             connection: Connection::Hub(Box::new(hub)),
             #[cfg(test)]
             fail_after_tombstone: AtomicBool::new(false),
+            #[cfg(test)]
+            pause_chunk: Mutex::new(None),
         })
     }
 
     #[cfg(test)]
-    pub(super) fn direct(client: async_nats::Client) -> Self {
+    pub(crate) fn direct(client: async_nats::Client) -> Self {
         Self {
             connection: Connection::Direct(client),
             fail_after_tombstone: AtomicBool::new(false),
+            pause_chunk: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_after_chunk_ack(&self) -> oneshot::Receiver<PausedChunk> {
+        let (tx, rx) = oneshot::channel();
+        assert!(self.pause_chunk.lock().unwrap().replace(tx).is_none());
+        rx
     }
 
     #[cfg(test)]
@@ -239,6 +259,18 @@ impl HubObjects for NatsHubObjects {
             .map_err(map_publish)?
             .await
             .map_err(map_publish)?;
+        #[cfg(test)]
+        {
+            // Let the fixture interrupt the next write only once the server
+            // has persisted this chunk and sent its real publish ack.
+            let pause = self.pause_chunk.lock().unwrap().take();
+            if let Some(pause) = pause {
+                let (resume, wait) = oneshot::channel();
+                if pause.send((token.0.clone(), resume)).is_ok() {
+                    let _ = wait.await;
+                }
+            }
+        }
         Ok(())
     }
 

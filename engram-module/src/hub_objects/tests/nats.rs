@@ -1,188 +1,33 @@
-use std::{
-    fs,
-    process::{Child, Command, Stdio},
-    time::Duration,
-};
+mod fixture;
+mod jwt;
+
+pub(crate) use fixture::Federation;
+
+use std::time::Duration;
 
 use async_nats::{
     header::NATS_ROLLUP,
     jetstream::{
         self,
         object_store::{GetErrorKind, ObjectInfo},
-        stream::{Config, DiscardPolicy, LastRawMessageErrorKind},
+        stream::{Config, DiscardPolicy, LastRawMessageErrorKind, StorageType},
     },
 };
 use base64::{engine::general_purpose::URL_SAFE, Engine};
-use cortexkit_bus_naming::federation::{hub_module_grant, module_deliver_prefix, BoxId};
-use cortexkit_test_support::ScratchDir;
-use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
 use super::super::nats::NatsHubObjects;
 use super::{write, *};
-
 const PACK: &str = "commons-federation-76ed125e";
 
-struct Server {
-    child: Child,
-    root: ScratchDir,
+async fn launch() -> (Federation, async_nats::Client, jetstream::Context) {
+    let federation = Federation::launch().await;
+    let (client, _) = federation.engram().await;
+    let admin = federation.admin.clone();
+    (federation, client, admin)
 }
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if std::thread::panicking() {
-            eprintln!(
-                "{}",
-                fs::read_to_string(self.root.path().join("server.log")).unwrap_or_default()
-            );
-        }
-    }
-}
-
-impl Server {
-    async fn launch() -> ((Self, Self), async_nats::Client, jetstream::Context) {
-        let grant_fixture = crate::hub_test_vectors::json(PACK, "hub-module-grants.json");
-        let box_id = BoxId::parse(grant_fixture["box_id"].as_str().unwrap()).unwrap();
-        let grant = hub_module_grant(&box_id, "engram").unwrap();
-        let denies: Vec<_> = grant
-            .denies
-            .iter()
-            .map(|deny| {
-                json!({
-                    "operation": deny.operation.as_str(), "subject": deny.subject,
-                })
-            })
-            .collect();
-        assert_eq!(
-            grant_fixture["grants"]["engram"],
-            json!({
-                "publish": grant.publish, "subscribe": grant.subscribe, "denies": denies,
-            })
-        );
-        let forbidden = json!(["fedlocal.>", "fedout.>", "fedsend.>"]);
-        let (hub, hub_ports) = Self::spawn(
-            r#"
-            listen: "127.0.0.1:-1"
-            jetstream { domain: hub }
-            accounts {
-              SYS {}
-              FED { jetstream: enabled, users: [{ user: admin, password: test-only }] }
-            }
-            system_account: SYS
-            leafnodes {
-              listen: "127.0.0.1:-1"
-              authorization { user: federate, password: test-only, account: FED }
-            }
-        "#,
-        )
-        .await;
-        // The ports file does not list leaf listeners. The hub logs the bound
-        // address before writing that file, so no reserved test port is needed.
-        let hub_log = fs::read_to_string(hub.root.path().join("server.log")).unwrap();
-        let leaf_authority = hub_log
-            .lines()
-            .find_map(|line| {
-                line.split_once("Listening for leafnode connections on ")
-                    .map(|(_, address)| address)
-            })
-            .expect("hub leaf address");
-        let (leaf, leaf_ports) = Self::spawn(&format!(r#"
-            listen: "127.0.0.1:-1"
-            accounts {{ FED {{ users: [
-                {{ user: engram, password: test-only, permissions: {{
-                  publish: {{ allow: {}, deny: {forbidden} }},
-                  subscribe: {{ allow: {}, deny: {forbidden} }}
-                }} }}
-            ] }} }}
-            leafnodes {{ remotes: [ {{ url: "nats-leaf://federate:test-only@{leaf_authority}", account: FED }} ] }}
-        "#, json!(grant.publish), json!(grant.subscribe))).await;
-        let admin = async_nats::ConnectOptions::new()
-            .user_and_password("admin".into(), "test-only".into())
-            .connect(hub_ports["nats"][0].as_str().unwrap())
-            .await
-            .unwrap();
-        let engram = async_nats::ConnectOptions::new()
-            .user_and_password("engram".into(), "test-only".into())
-            .custom_inbox_prefix(module_deliver_prefix(&box_id, "engram").unwrap())
-            .connect(leaf_ports["nats"][0].as_str().unwrap())
-            .await
-            .unwrap();
-        // Wait for the federation route before the first JetStream operation.
-        let stream_info = "$JS.hub.API.STREAM.INFO.OBJ_cuts";
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if matches!(
-                    tokio::time::timeout(
-                        Duration::from_millis(100),
-                        engram.request(stream_info, "".into())
-                    )
-                    .await,
-                    Ok(Ok(_))
-                ) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("federation leaf did not route the granted JetStream request");
-        ((leaf, hub), engram, jetstream::with_domain(admin, "hub"))
-    }
-
-    async fn spawn(config: &str) -> (Self, Value) {
-        let root = ScratchDir::new("engram-nats-objects");
-        let config_path = root.path().join("server.conf");
-        fs::write(&config_path, config).unwrap();
-        let executable =
-            std::env::var_os("ENGRAM_NATS_SERVER").unwrap_or_else(|| "nats-server".into());
-        let log = root.path().join("server.log");
-        let child = Command::new(executable)
-            .arg("-c")
-            .arg(&config_path)
-            .arg("-sd")
-            .arg(root.path().join("jetstream"))
-            .arg("--ports_file_dir")
-            .arg(root.path())
-            .arg("-l")
-            .arg(&log)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("nats-server is required for the ObjectStore interoperability test");
-        let mut server = Self { child, root };
-        let ports = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                for entry in fs::read_dir(server.root.path()).unwrap() {
-                    let path = entry.unwrap().path();
-                    if path
-                        .extension()
-                        .is_some_and(|extension| extension == "ports")
-                    {
-                        if let Ok(ports) = serde_json::from_slice::<Value>(&fs::read(path).unwrap())
-                        {
-                            if ports["nats"][0].is_string() {
-                                return ports;
-                            }
-                        }
-                    }
-                }
-                assert!(
-                    server.child.try_wait().unwrap().is_none(),
-                    "NATS exited: {}",
-                    fs::read_to_string(&log).unwrap_or_default()
-                );
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("NATS did not publish its test listen address");
-        (server, ports)
-    }
-}
-
-fn cuts_config() -> Config {
+pub(crate) fn cuts_config() -> Config {
     let golden = crate::hub_test_vectors::json(PACK, "hub.json");
     assert_eq!(golden["domain"], "hub");
     let spec = &golden["streams"]["cuts"];
@@ -194,6 +39,7 @@ fn cuts_config() -> Config {
         max_bytes: spec["max_bytes"].as_i64().unwrap(),
         max_age: Duration::from_secs(spec["max_age_seconds"].as_u64().unwrap()),
         discard: DiscardPolicy::New,
+        storage: StorageType::File,
         allow_rollup: spec["allow_rollup_hdrs"].as_bool().unwrap(),
         allow_direct: spec["allow_direct"].as_bool().unwrap(),
         deny_delete: spec["deny_delete"].as_bool().unwrap(),
@@ -201,7 +47,7 @@ fn cuts_config() -> Config {
     }
 }
 
-async fn create_ready_stream(
+pub(crate) async fn create_ready_stream(
     admin: &jetstream::Context,
     client: &async_nats::Client,
     config: Config,
@@ -231,7 +77,7 @@ async fn create_ready_stream(
 
 #[tokio::test]
 async fn stock_and_engram_object_stores_interoperate_under_the_pinned_grant() {
-    let (_server, client, admin) = Server::launch().await;
+    let (_server, client, admin) = launch().await;
     let stream = create_ready_stream(&admin, &client, cuts_config()).await;
     let adapter = NatsHubObjects::direct(client.clone());
     let stock = jetstream::with_domain(client, "hub")
@@ -313,7 +159,7 @@ async fn replace_meta_at(admin: &jetstream::Context, name: &str, info: &ObjectIn
 
 #[tokio::test]
 async fn retry_delete_finishes_purge_after_tombstone_on_nats() {
-    let (_servers, client, admin) = Server::launch().await;
+    let (_servers, client, admin) = launch().await;
     let stream = create_ready_stream(&admin, &client, cuts_config()).await;
     let adapter = NatsHubObjects::direct(client);
     let meta = write(&adapter, NAME, &[vec![7]]).await;
@@ -355,7 +201,7 @@ async fn retry_delete_finishes_purge_after_tombstone_on_nats() {
 
 #[tokio::test]
 async fn malformed_hub_token_cannot_purge_neighbouring_cut_chunks() {
-    let (_server, client, admin) = Server::launch().await;
+    let (_server, client, admin) = launch().await;
     let stream = create_ready_stream(&admin, &client, cuts_config()).await;
     let adapter = NatsHubObjects::direct(client);
     let stock = admin.get_object_store("cuts").await.unwrap();
@@ -384,7 +230,7 @@ async fn malformed_hub_token_cannot_purge_neighbouring_cut_chunks() {
 
 #[tokio::test]
 async fn stream_discard_new_is_a_typed_storage_refusal() {
-    let (_server, client, admin) = Server::launch().await;
+    let (_server, client, admin) = launch().await;
     let mut cfg = cuts_config();
     cfg.max_bytes = 1024;
     create_ready_stream(&admin, &client, cfg).await;
@@ -398,7 +244,7 @@ async fn stream_discard_new_is_a_typed_storage_refusal() {
 
 #[tokio::test]
 async fn invalid_hub_size_digest_link_and_short_reads_fail_verification() {
-    let (_servers, client, admin) = Server::launch().await;
+    let (_servers, client, admin) = launch().await;
     create_ready_stream(&admin, &client, cuts_config()).await;
     let adapter = NatsHubObjects::direct(client);
     let stock = admin.get_object_store("cuts").await.unwrap();
@@ -439,7 +285,7 @@ async fn invalid_hub_size_digest_link_and_short_reads_fail_verification() {
 async fn a_large_object_download_requests_only_one_chunk_per_poll() {
     use std::sync::atomic::Ordering;
 
-    let (_server, client, admin) = Server::launch().await;
+    let (_server, client, admin) = launch().await;
     let mut stream = create_ready_stream(&admin, &client, cuts_config()).await;
     let adapter = NatsHubObjects::direct(client.clone());
     let mut writer =

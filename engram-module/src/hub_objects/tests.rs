@@ -1,4 +1,4 @@
-mod nats;
+pub(crate) mod nats;
 
 use std::sync::Arc;
 

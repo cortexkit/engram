@@ -1,0 +1,368 @@
+use async_nats::{
+    jetstream::{
+        object_store::GetErrorKind,
+        stream::{DirectGetErrorKind, Stream},
+    },
+    Event, ServerError,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use hpke::{aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, Kem};
+use tokio::io::AsyncReadExt;
+use zeroize::Zeroizing;
+
+use super::*;
+use crate::hub_objects::tests::nats::{create_ready_stream, cuts_config, Federation};
+
+const B: &str = "reserved:b";
+const KEY: [u8; 32] = [8; 32];
+
+struct NatsAccess(NatsHubObjects);
+
+#[async_trait::async_trait]
+impl HubAccess for NatsAccess {
+    async fn objects(&self) -> Result<&dyn HubObjects, HubError> {
+        Ok(&self.0)
+    }
+
+    async fn receiver_key(&self, receiver: [u8; 16]) -> Result<[u8; 32], &'static str> {
+        assert_eq!(receiver, RECEIVER);
+        Ok(x25519_dalek::x25519(
+            KEY,
+            x25519_dalek::X25519_BASEPOINT_BYTES,
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+impl TakeoverAccess for NatsAccess {
+    async fn objects(&self) -> Result<&dyn HubObjects, HubError> {
+        Ok(&self.0)
+    }
+
+    async fn open_key(
+        &self,
+        sealed: &hub_cut::SealedKey,
+        identity: &CutIdentity,
+    ) -> Result<Zeroizing<[u8; 32]>, hub_keys::KeyFailure> {
+        // Stand in for the vault, but open the actual HPKE envelope in its
+        // credential.open request rather than passing a shared content key.
+        type KemSuite = X25519HkdfSha256;
+        let request = sealed.credential_open_request(identity);
+        let decode = |value| STANDARD.decode(value).unwrap();
+        assert_eq!(request.credential_id, "kem:bus-seal:1");
+        let secret = <KemSuite as Kem>::PrivateKey::from_bytes(&KEY).unwrap();
+        let enc = <KemSuite as Kem>::EncappedKey::from_bytes(&decode(request.enc_b64)).unwrap();
+        let mut opened = hpke::setup_receiver::<ChaCha20Poly1305, HkdfSha256, KemSuite>(
+            &hpke::OpModeR::Base,
+            &secret,
+            &enc,
+            &decode(request.info_b64),
+        )
+        .unwrap();
+        let bytes = Zeroizing::new(
+            opened
+                .open(&decode(request.ciphertext_b64), &decode(request.aad_b64))
+                .unwrap(),
+        );
+        Ok(Zeroizing::new(bytes.as_slice().try_into().unwrap()))
+    }
+}
+
+async fn ready() -> (Federation, async_nats::Client, Stream) {
+    let federation = Federation::launch().await;
+    let (client, _) = federation.engram().await;
+    let stream = create_ready_stream(&federation.admin, &client, cuts_config()).await;
+    (federation, client, stream)
+}
+
+fn command(state: &EngramState, box_id: [u8; 16], method: &str, params: &Value) -> Value {
+    cut_ops::execute_with_identity(state, "reserved:entorhinal", method, params, || Ok(box_id))
+        .unwrap()
+}
+
+fn admit_stream(state: &EngramState, stream: &str, bytes: &[u8]) -> CutItem {
+    let mut offset = 0;
+    for chunk in bytes.chunks(FRAME_PLAIN_LEN) {
+        let admit = session_door::execute(state, stream, "session.admit", &json!({
+            "sessionRef":crate::hex16(&SESSION), "fromOffset":offset, "bytes":crate::hex_bytes(chunk)
+        })).unwrap();
+        offset += chunk.len();
+        assert_eq!(admit["durableOffset"], offset);
+    }
+    CutItem {
+        session_ref: SESSION,
+        stream: stream.into(),
+        end_offset: offset as u64,
+        digest: Sha256::digest(bytes).into(),
+    }
+}
+
+fn three_frames(salt: usize) -> Vec<u8> {
+    (0..2 * FRAME_PLAIN_LEN + 19)
+        .map(|i| ((i + salt) % 251) as u8)
+        .collect()
+}
+
+async fn assert_chunks_gone(stream: &Stream, token: &str) {
+    assert_eq!(
+        stream
+            .direct_get_last_for_subject(format!("$O.cuts.C.{token}"))
+            .await
+            .unwrap_err()
+            .kind(),
+        DirectGetErrorKind::NotFound,
+        "chunk subject for {token} was not reclaimed",
+    );
+}
+
+async fn drain_and_assert_deleted(
+    store: &EngramStore,
+    access: &NatsAccess,
+    federation: &Federation,
+    stream: &Stream,
+    expected: &[String],
+) {
+    let deletes = store.hub_outstanding_deletes().unwrap();
+    assert_eq!(
+        deletes.iter().map(|d| &d.name).collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>(),
+    );
+    delete_objects(store, access).await.unwrap();
+    assert!(store.hub_outstanding_deletes().unwrap().is_empty());
+    let stock = federation.admin.get_object_store("cuts").await.unwrap();
+    for delete in deletes {
+        assert_chunks_gone(stream, &delete.chunk_token).await;
+        assert_eq!(
+            stock.get(&delete.name).await.unwrap_err().kind(),
+            GetErrorKind::NotFound
+        );
+    }
+}
+
+#[tokio::test]
+async fn three_frame_streams_round_trip_and_abort_and_release_reclaim_objects() {
+    let (federation, source_client, stream) = ready().await;
+    let source_access = NatsAccess(NatsHubObjects::direct(source_client));
+    let (receiver_client, _) = federation.engram().await;
+    let receiver_access = NatsAccess(NatsHubObjects::direct(receiver_client));
+    let (_source_dir, _, source) = setup();
+    let (receiver_dir, _, receiver) = setup();
+    let source_store = source.store.as_ref().unwrap();
+    let receiver_store = receiver.store.as_ref().unwrap();
+    let bytes = [three_frames(7), three_frames(91)];
+    let items = [
+        admit_stream(&source, A, &bytes[0]),
+        admit_stream(&source, B, &bytes[1]),
+    ];
+    let stock = federation.admin.get_object_store("cuts").await.unwrap();
+
+    for (id, abort) in [([0xb0; 16], true), ([0xb1; 16], false)] {
+        assert_eq!(seal(&source, id, &items).unwrap()["state"], "pending");
+        Driver::default()
+            .tick(source_store, &source_access)
+            .await
+            .unwrap();
+        let status = source_status(source_store, id).unwrap();
+        assert_eq!(status["state"], "sealed", "{status}");
+        let prefix = crate::hex16(&id);
+        let names = ["0", "1", "manifest"].map(|suffix| format!("{prefix}/{suffix}"));
+        for name in &names[..2] {
+            let info = stock.info(name).await.unwrap();
+            assert_eq!(info.chunks, 3);
+            assert_eq!(
+                info.size,
+                2 * FRAME_WIRE_LEN + 19 + FRAME_WIRE_LEN - FRAME_PLAIN_LEN
+            );
+        }
+        let lookup = json!({"cutId":prefix});
+        if abort {
+            assert_eq!(
+                command(&source, AUTHOR, "cut.abort", &lookup)["outcome"],
+                "aborted"
+            );
+            drain_and_assert_deleted(source_store, &source_access, &federation, &stream, &names)
+                .await;
+            continue;
+        }
+
+        assert_eq!(
+            command(&source, AUTHOR, "cut.handoff", &lookup)["state"],
+            "released"
+        );
+        let offer = json!({
+            "cutId":prefix, "author":crate::hex16(&AUTHOR),
+            "manifestSha256":status["manifestSha256"], "sealedKey":status["sealedKey"],
+        });
+        assert_eq!(
+            command(&receiver, RECEIVER, "cut.takeover", &offer)["takeover"],
+            "in_progress"
+        );
+        takeover::tick(
+            &receiver,
+            receiver_store,
+            &receiver_access,
+            &receiver_dir.0,
+            |_| Ok(u64::MAX),
+        )
+        .await
+        .unwrap();
+        let taken = command(&receiver, RECEIVER, "cut.status", &lookup);
+        assert_eq!(taken["takeover"]["state"], "taken", "{taken}");
+        for (item, expected) in items.iter().zip(&bytes) {
+            for (frame, expected) in expected.chunks(FRAME_PLAIN_LEN).enumerate() {
+                let from = frame * FRAME_PLAIN_LEN;
+                let read = read(&receiver, id, &item.stream, from, expected.len());
+                assert_eq!(read["bytes"], crate::hex_bytes(expected));
+                assert_eq!(read["digest"], crate::hex_bytes(&item.digest));
+                assert_eq!(read["endOffset"], from + expected.len());
+            }
+        }
+        command(&receiver, RECEIVER, "cut.accept", &lookup);
+        assert_eq!(
+            command(&receiver, RECEIVER, "cut.release", &lookup)["outcome"],
+            "published"
+        );
+        drain_and_assert_deleted(
+            receiver_store,
+            &receiver_access,
+            &federation,
+            &stream,
+            &names,
+        )
+        .await;
+        assert_eq!(
+            command(&source, AUTHOR, "cut.release", &lookup)["outcome"],
+            "published"
+        );
+        drain_and_assert_deleted(source_store, &source_access, &federation, &stream, &names).await;
+    }
+}
+
+fn read(state: &EngramState, id: [u8; 16], stream: &str, from: usize, limit: usize) -> Value {
+    session_door::execute(state, stream, "session.read", &json!({
+        "sessionRef":crate::hex16(&SESSION), "cutId":crate::hex16(&id), "fromOffset":from, "limit":limit
+    })).unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum Interrupt {
+    DiscardNew,
+    LostConnection,
+}
+
+async fn interrupted_upload(interrupt: Interrupt, code: &str) {
+    let (mut federation, client, mut stream) = ready().await;
+    let access = NatsAccess(NatsHubObjects::direct(client));
+    let stock = federation.admin.get_object_store("cuts").await.unwrap();
+    let live_name = "e0131122223333444455556666777700/0";
+    let live_bytes = three_frames(33);
+    let live = stock
+        .put(live_name, &mut live_bytes.as_slice())
+        .await
+        .unwrap();
+    let (_dir, _, source) = setup();
+    let store = source.store.as_ref().unwrap();
+    let item = admit_stream(&source, A, &three_frames(81));
+    assert_eq!(seal(&source, ID, &[item]).unwrap()["state"], "pending");
+
+    let paused = access.0.pause_after_chunk_ack();
+    let mut driver = Driver::default();
+    let pass = driver.tick(store, &access);
+    let interrupt_after_ack = async {
+        let (token, resume) = paused.await.unwrap();
+        assert_ne!(token.as_str(), live.nuid);
+        let raw = stream
+            .get_last_raw_message_by_subject(&format!("$O.cuts.C.{}", token.as_str()))
+            .await
+            .unwrap();
+        assert_eq!(raw.payload.len(), FRAME_WIRE_LEN);
+        match interrupt {
+            Interrupt::DiscardNew => {
+                // Shrink the stream only after the job has checked its
+                // original limit and received its first publish ack.
+                let mut config = cuts_config();
+                config.max_bytes =
+                    i64::try_from(stream.info().await.unwrap().state.bytes).unwrap() + 1024;
+                federation.admin.update_stream(config).await.unwrap();
+            }
+            Interrupt::LostConnection => federation.kill_leaf(),
+        }
+        resume.send(()).unwrap();
+        token
+    };
+    let (result, token) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(pass, interrupt_after_ack)
+    })
+    .await
+    .expect("interrupted upload did not finish");
+    result.unwrap();
+    let status = source_status(store, ID).unwrap();
+    assert_eq!(status["state"], "failed", "{status}");
+    assert_eq!(status["failure"]["code"], code, "{status}");
+    assert_eq!(status["upload"]["bytes"], FRAME_WIRE_LEN, "{status}");
+    let deletes = store.hub_outstanding_deletes().unwrap();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].chunk_token, token.as_str());
+    assert!(!deletes[0].complete);
+
+    let cleanup = match interrupt {
+        Interrupt::DiscardNew => access,
+        Interrupt::LostConnection => {
+            // The hub stayed up; only replace the dead client connection so
+            // the queued deletes run against the same JetStream data.
+            federation.start_leaf().await;
+            let (client, _) = federation.engram().await;
+            NatsAccess(NatsHubObjects::direct(client))
+        }
+    };
+    let expected = [format!("{}/0", crate::hex16(&ID))];
+    drain_and_assert_deleted(store, &cleanup, &federation, &stream, &expected).await;
+    let after = stock.info(live_name).await.unwrap();
+    assert_eq!(after.nuid, live.nuid);
+    let mut actual = Vec::new();
+    stock
+        .get(live_name)
+        .await
+        .unwrap()
+        .read_to_end(&mut actual)
+        .await
+        .unwrap();
+    assert_eq!(actual, live_bytes);
+}
+
+#[tokio::test]
+async fn discard_new_after_the_first_chunk_fails_the_cut_and_reclaims_the_token() {
+    interrupted_upload(Interrupt::DiscardNew, "cut_store_full").await;
+}
+
+#[tokio::test]
+async fn losing_the_leaf_after_the_first_chunk_fails_the_cut_and_reclaims_the_token() {
+    interrupted_upload(Interrupt::LostConnection, "hub_unavailable").await;
+}
+
+#[tokio::test]
+async fn engram_hub_grant_denies_unrelated_object_publish_and_cuts_stream_delete() {
+    let (federation, _, _) = ready().await;
+    let (client, mut events) = federation.engram().await;
+    for subject in [
+        "$O.not_cuts.C.outside",
+        "$JS.hub.API.STREAM.DELETE.OBJ_cuts",
+    ] {
+        client.publish(subject, "".into()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if let Event::ServerError(ServerError::Other(error)) = event {
+                    assert_eq!(
+                        error,
+                        format!("Permissions Violation for Publish to \"{subject}\"")
+                    );
+                    return;
+                }
+            }
+            panic!("client event channel closed before the server denied {subject}");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("server did not deny a publish to {subject}"));
+    }
+    federation.admin.get_stream("OBJ_cuts").await.unwrap();
+}

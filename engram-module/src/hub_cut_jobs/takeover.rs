@@ -533,7 +533,7 @@ async fn takeover(
     Ok(())
 }
 
-async fn tick(
+pub(super) async fn tick(
     state: &EngramState,
     store: &EngramStore,
     access: &impl TakeoverAccess,

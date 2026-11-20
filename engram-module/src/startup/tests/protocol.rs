@@ -48,6 +48,16 @@ fn manifest_declares_project_free_binds() {
     );
 }
 
+#[test]
+fn manifest_declares_hub_cuts() {
+    let manifest = serde_json::to_value(manifest("engram")).unwrap();
+    let provides = manifest["capabilities"]["provides"].as_array().unwrap();
+    assert!(
+        provides.contains(&json!("engram-hub-cuts/v1")),
+        "{provides:?}"
+    );
+}
+
 /// The manifest's provenance must carry only facts this binary can vouch
 /// for. The expected schema version comes from a real store migrated to
 /// head, not from the migration list the implementation reads, so a

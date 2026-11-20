@@ -1025,7 +1025,10 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     // Route callers are keyed by the daemon-attested principal, never by a
     // project field in the bind identity.
     .capabilities(Some(CapabilityDeclarations {
-        provides: vec![BIND_NO_PROJECT_CAPABILITY.to_string()],
+        provides: vec![
+            BIND_NO_PROJECT_CAPABILITY.to_string(),
+            "engram-hub-cuts/v1".to_string(),
+        ],
         requires: Vec::new(),
         must_never_reach: Vec::new(),
     }))
