@@ -47,7 +47,9 @@ pub enum RefusalNext {
     /// Stop this request or writer as the meaning directs; do not retry it
     /// unchanged while the condition holds.
     Stop,
-    /// Retention is switched off on this cloud; treat the call as a no-op.
+    /// Retention is unavailable here (switched off on this cloud, or this
+    /// computer has no cloud backup); treat the call as a no-op and keep
+    /// writing the stream.
     NoOp,
 }
 
@@ -247,8 +249,8 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cloud_backup_off",
         methods: &[CHECKPOINT, TRIM],
-        meaning: "This computer is unenrolled or purged. Trimming requires cloud coverage through the checkpoint end.",
-        next: RefusalNext::Stop,
+        meaning: "This computer has no cloud backup (unenrolled or purged), so nothing is trimmed; keep admitting and skip retention until `session.offsets` reports `cloudBackup: true`.",
+        next: RefusalNext::NoOp,
     },
     RetentionRefusal {
         code: "offset_out_of_range",

@@ -49,7 +49,7 @@ fn stream_and_retention_refusals_match_their_tables() {
             .iter()
             .find(|row| row.code == "cloud_backup_off")
             .map(|row| (row.methods, row.next)),
-        Some((&[CHECKPOINT, TRIM][..], RefusalNext::Stop))
+        Some((&[CHECKPOINT, TRIM][..], RefusalNext::NoOp))
     );
 }
 

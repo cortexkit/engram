@@ -562,7 +562,7 @@ carried in the protocol error's `detail` object.
 | `caller_forbidden` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | The caller is not a daemon-attested module on an unscoped door binding (cut.release additionally admits only Entorhinal). | Stop |
 | `stream_label_too_long` | `session.checkpoint`, `session.trim`, `session.digest` | The caller's module ID makes a stream label longer than 64 bytes. | Stop |
 | `unavailable` | `session.checkpoint`, `session.trim`, `cut.release`, `session.digest` | Local storage failed, or, for checkpoint and trim, enrollment is unreadable or the cloud is unreachable and no local confirmed commit proves cloud-backed retention is enabled. For `cut.release`, a cloud receipt write or manifest read/verification failed. | Retry |
-| `cloud_backup_off` | `session.checkpoint`, `session.trim` | This computer is unenrolled or purged. Trimming requires cloud coverage through the checkpoint end. | Stop |
+| `cloud_backup_off` | `session.checkpoint`, `session.trim` | This computer has no cloud backup (unenrolled or purged), so nothing is trimmed; keep admitting and skip retention until `session.offsets` reports `cloudBackup: true`. | NoOp |
 | `offset_out_of_range` | `session.digest` | The requested end exceeds the durable end; `detail.streamEnd` names it. | Stop |
 | `below_floor` | `session.digest` | The requested end precedes the committed trim floor; `detail.floor` names it. | Stop |
 | `digest_unindexed` | `session.digest` | No running-hash index row ends at the requested end, or its hash chain is unknown; verification is impossible. | Stop |
