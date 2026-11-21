@@ -249,7 +249,7 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cloud_backup_off",
         methods: &[CHECKPOINT, TRIM],
-        meaning: "This computer has no cloud backup (unenrolled or purged), so nothing is trimmed; keep admitting and skip retention until `session.offsets` reports `cloudBackup: true`.",
+        meaning: "This computer has no cloud backup (unenrolled or purged), so nothing is trimmed; keep writing with `session.admit` and skip retention until `session.offsets` reports `cloudBackup: true`.",
         next: RefusalNext::NoOp,
     },
     RetentionRefusal {
