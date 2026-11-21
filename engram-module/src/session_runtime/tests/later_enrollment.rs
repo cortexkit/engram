@@ -894,6 +894,15 @@ fn writer_passes_skip_a_partly_imported_container_and_its_abort_latch() {
 
 #[test]
 fn ordinary_writer_resumes_a_forced_take_without_retiring_the_accepted_import() {
+    recover_forced_take(false);
+}
+
+#[test]
+fn restart_recovery_preserves_forced_origin_and_accepted_import() {
+    recover_forced_take(true);
+}
+
+fn recover_forced_take(restart: bool) {
     use session::lease_driver::{CloudLeaseTransport, LeaseDriver};
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS
@@ -901,9 +910,12 @@ fn ordinary_writer_resumes_a_forced_take_without_retiring_the_accepted_import() 
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let id = [0xce; 16];
     let cut = [0xcf; 16];
-    let Some((_worker, path, state, target, _)) = held_fixture(3, id) else {
+    let Some((worker, path, state, target, _)) = held_fixture(3, id) else {
         return;
     };
+    let _clock = super::scheduler::RecoveryClock;
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
     let keys = state.enrollment().unwrap();
     let store = state.store.as_ref().unwrap();
     target.ensure_worker_token(&keys).unwrap();
@@ -929,7 +941,24 @@ fn ordinary_writer_resumes_a_forced_take_without_retiring_the_accepted_import() 
         LeaseState::TakeoverVerify
     );
     assert_eq!(store.accepted_hub_import_cut(id).unwrap(), Some(cut));
-    state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+    if restart {
+        session::device_lease::TEST_INSTANCE_ID.set(Some([0x78; 16]));
+        cloud::SESSION_TEST_NOW_MS.set(Some(started + 60_001));
+        let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
+        let observed = cloud::CloudTarget::new(proxy.url(), target.jwt, None);
+        state.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
+        let requests = proxy.take_requests();
+        assert!(requests.iter().any(|request| request
+            .json_body
+            .as_ref()
+            .is_some_and(|b| b["operation"] == "v3.container_bind")));
+        assert!(!requests.iter().any(|request| request
+            .json_body
+            .as_ref()
+            .is_some_and(|b| b["operation"] == "v3.container_take" || b["force"] == true)));
+    } else {
+        state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+    }
     assert_eq!(
         store.get_lease_state(id).unwrap().unwrap().state,
         LeaseState::Active

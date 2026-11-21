@@ -607,6 +607,9 @@ impl EngramState {
             let mut driver =
                 session::lease_driver::LeaseDriver::load(store, session_ref, transport)
                     .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            driver
+                .require_process_binding()
+                .map_err(|error| ("lease_acquiring".into(), error.to_string()))?;
             if !driver
                 .takeover_lease_is_live()
                 .map_err(|error| ("takeover_verification_failed".into(), format!("{error:?}")))?
@@ -792,6 +795,9 @@ impl EngramState {
         };
         let mut driver = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
             .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+        driver
+            .require_process_binding()
+            .map_err(|error| ("lease_acquiring".into(), error.to_string()))?;
         // Import may take most of a lease's lifetime. Do not
         // open admission if that term expired while verification was running.
         if !driver
@@ -819,6 +825,7 @@ impl EngramState {
             )
             .map_err(store_error)?;
         if let Ok(mut progress) = self.session_progress_health.lock() {
+            progress.previous_lease_waits.remove(&session_ref);
             progress.renewal_errors.remove(&session_ref);
         }
         Ok(())

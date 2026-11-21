@@ -7,6 +7,14 @@ pub(crate) fn session_wall_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn session_recovery_now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = cloud::SESSION_TEST_NOW_MS.get() {
+        return now;
+    }
+    session_wall_now_ms()
+}
+
 #[derive(Default)]
 pub(crate) struct SessionWriterScheduler {
     pub(crate) target: Option<cloud::CloudTarget>,
@@ -29,13 +37,13 @@ pub(crate) async fn session_scheduler_loop(state: Arc<EngramState>) {
 pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
     let scheduler = Arc::new(std::sync::Mutex::new(SessionWriterScheduler::default()));
-    let mut hub_retry_at = None;
+    let mut retry_at = None;
     loop {
         tokio::select! {
             _ = ticker.tick() => {},
             _ = SESSION_WRITER_WAKE.notified() => {},
             _ = async {
-                if let Some(deadline) = hub_retry_at {
+                if let Some(deadline) = retry_at {
                     tokio::time::sleep_until(deadline).await;
                 } else {
                     std::future::pending::<()>().await;
@@ -45,7 +53,7 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
         {
             let writer_state = Arc::clone(&state);
             let scheduler = Arc::clone(&scheduler);
-            hub_retry_at = tokio::task::spawn_blocking(move || {
+            retry_at = tokio::task::spawn_blocking(move || {
                 let target = writer_state.cloud_target(&json!({}))?;
                 let mut scheduler = scheduler.lock().unwrap_or_else(|error| {
                     eprintln!("engram: recovering poisoned session writer scheduler");
@@ -69,6 +77,12 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
                     .hub_retry_delay_ms
                     .keys()
                     .filter_map(|session| scheduler.retry_after.get(session))
+                    .chain(
+                        scheduler
+                            .retry_after
+                            .values()
+                            .filter(|deadline| **deadline > now),
+                    )
                     .min()
                     .map(|deadline| {
                         tokio::time::Instant::now()
@@ -229,9 +243,7 @@ impl EngramState {
                     for row in &rows {
                         if !matches!(
                             row.state,
-                            engram_store::LeaseState::Active
-                                | engram_store::LeaseState::Uncertain
-                                | engram_store::LeaseState::TakeoverVerify
+                            engram_store::LeaseState::Active | engram_store::LeaseState::Uncertain
                         ) {
                             continue;
                         }
@@ -716,7 +728,7 @@ impl EngramState {
             rows.rotate_left(start);
         }
         let mut recoveries = 0;
-        let now = session_wall_now_ms();
+        let now = session_recovery_now_ms();
         // Snapshot once: collecting errors scans every session's fold journal.
         // This is only a scheduling shortcut: drive_session_writer_in_store
         // rereads the session's stop marker before publication and returns on
@@ -761,145 +773,97 @@ impl EngramState {
                     continue;
                 }
             };
-            if row.state == engram_store::LeaseState::TakeoverVerify {
-                if row.acquire_id.is_some() {
-                    continue;
-                }
-                let acquisition = (|| -> Result<bool, String> {
-                    let _lease = session_door::VERIFY_LEASE_LANE
-                        .lock()
-                        .map_err(|error| format!("acquire takeover lease lane: {error:?}"))?;
-                    let transport = session::lease_driver::CloudLeaseTransport {
-                        target: target.clone(),
-                        account_id: ks.account_id,
-                        session_ref: row.session_ref,
-                        holder: ks.device_pseudonym,
-                    };
-                    let mut driver =
-                        session::lease_driver::LeaseDriver::load(store, row.session_ref, transport)
-                            .map_err(|error| format!("acquire takeover driver: {error:?}"))?;
-                    if !driver
-                        .takeover_lease_is_live()
-                        .map_err(|error| format!("acquire takeover read: {error:?}"))?
-                    {
-                        if recoveries >= 4
-                            || scheduler
-                                .retry_after
-                                .get(&row.session_ref)
-                                .is_some_and(|deadline| now < *deadline)
-                        {
-                            return Ok(false);
-                        }
-                        recoveries += 1;
-                        scheduler.recovery_cursor = Some(row.session_ref);
-                        scheduler
-                            .retry_after
-                            .insert(row.session_ref, now.saturating_add(30_000));
-                        // Verification cannot renew a lapsed acquisition. Use a
-                        // fresh id and term rather than replaying its old grant.
-                        driver
-                            .acquire_takeover(false)
-                            .map_err(|error| format!("acquire takeover: {error:?}"))?;
-                    }
-                    Ok(true)
-                })();
-                match acquisition {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(reason) => {
-                        self.log_session_recovery_failure(row.session_ref, &reason);
-                        continue;
-                    }
-                }
-                if let Err((code, detail)) =
-                    self.complete_takeover_verify(target, &ks, row.session_ref)
-                {
-                    self.log_session_recovery_failure(
-                        row.session_ref,
-                        &format!("verification: {code}: {detail}"),
-                    );
-                    continue;
-                }
-                row = match store.get_lease_state(row.session_ref) {
-                    Ok(Some(row)) => row,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        self.log_session_recovery_failure(
-                            row.session_ref,
-                            &format!("verified lease state read: {error}"),
-                        );
-                        continue;
-                    }
-                };
-                if store.session_wal_watermark(row.session_ref).unwrap_or(0)
-                    <= store
-                        .writer_uploaded_through(row.session_ref)
-                        .ok()
-                        .flatten()
-                        .unwrap_or(0)
-                {
-                    continue;
-                }
-            }
-            if matches!(
+            use engram_store::{LeaseLossCause, LeaseState};
+            use session::lease_driver::{
+                CloudLeaseTransport, DriverError, LeaseDriver, TransportError,
+            };
+            let verify = row.state == LeaseState::TakeoverVerify && row.acquire_id.is_none();
+            let recover = matches!(
                 row.state,
-                engram_store::LeaseState::LocalOnly
-                    | engram_store::LeaseState::AcquireAmbiguous
-                    | engram_store::LeaseState::TakeoverVerify
-            ) && store.lease_loss_cause(row.session_ref).ok().flatten()
-                == Some(engram_store::LeaseLossCause::Expired)
+                LeaseState::Active
+                    | LeaseState::Uncertain
+                    | LeaseState::TakeoverVerify
+                    | LeaseState::AcquireAmbiguous
+            ) || (row.state == LeaseState::LocalOnly
+                && store.lease_loss_cause(row.session_ref).ok().flatten()
+                    == Some(LeaseLossCause::Expired)
                 && store.session_wal_watermark(row.session_ref).unwrap_or(0)
                     > store
                         .writer_uploaded_through(row.session_ref)
                         .ok()
                         .flatten()
-                        .unwrap_or(0)
-                && recoveries < 4
-                && scheduler
-                    .retry_after
-                    .get(&row.session_ref)
-                    .is_none_or(|deadline| now >= *deadline)
-            {
-                recoveries += 1;
-                scheduler.recovery_cursor = Some(row.session_ref);
-                // Bound recovery work and back off between ticks. Renewal stays
-                // in its independent job and never waits for backlog uploads.
-                scheduler
-                    .retry_after
-                    .insert(row.session_ref, now.saturating_add(30_000));
-                let transport = session::lease_driver::CloudLeaseTransport {
+                        .unwrap_or(0));
+            if recover {
+                let transport = CloudLeaseTransport {
                     target: target.clone(),
                     account_id: ks.account_id,
                     session_ref: row.session_ref,
                     holder: ks.device_pseudonym,
                 };
-                let recovery = (|| -> Result<(), (String, String)> {
-                    {
-                        let _lease = session_door::VERIFY_LEASE_LANE.lock().map_err(|error| {
-                            ("lease_driver_failed".into(), format!("{error:?}"))
-                        })?;
-                        let mut driver = session::lease_driver::LeaseDriver::load(
-                            store,
-                            row.session_ref,
-                            transport,
-                        )
-                        .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
-                        if row.state != engram_store::LeaseState::TakeoverVerify {
-                            driver.recover_expired().map_err(|error| {
-                                ("lease_reacquire_failed".into(), format!("{error:?}"))
-                            })?;
-                        }
+                let acquisition = (|| -> Result<Option<bool>, DriverError> {
+                    let bound = transport
+                        .has_live_binding(row.classification_term.unwrap_or(0))
+                        .map_err(DriverError::Transport)?;
+                    if bound && matches!(row.state, LeaseState::Active | LeaseState::Uncertain) {
+                        return Ok(Some(false));
                     }
-                    self.complete_takeover_verify(target, &ks, row.session_ref)
+                    let _lease = session_door::VERIFY_LEASE_LANE.lock().map_err(|error| {
+                        engram_store::EngramStoreError::InvalidData(error.to_string())
+                    })?;
+                    let mut driver = LeaseDriver::load(store, row.session_ref, transport)?;
+                    if verify && bound && driver.takeover_lease_is_live()? {
+                        return Ok(Some(true));
+                    }
+                    if recoveries >= 4
+                        || scheduler
+                            .retry_after
+                            .get(&row.session_ref)
+                            .is_some_and(|deadline| now < *deadline)
+                    {
+                        return Ok(None);
+                    }
+                    recoveries += 1;
+                    scheduler.recovery_cursor = Some(row.session_ref);
+                    scheduler
+                        .retry_after
+                        .insert(row.session_ref, now.saturating_add(30_000));
+                    driver.recover_binding()?;
+                    Ok(Some(true))
                 })();
-                if let Err((code, detail)) = recovery {
-                    self.log_session_recovery_failure(
-                        row.session_ref,
-                        &format!("{code}: {detail}"),
-                    );
-                }
-                if let Ok(Some(refreshed)) = store.get_lease_state(row.session_ref) {
-                    row = refreshed;
+                match acquisition {
+                    Ok(Some(false)) => {}
+                    Ok(Some(true)) => {
+                        scheduler.retry_after.remove(&row.session_ref);
+                        if let Err((code, detail)) =
+                            self.complete_takeover_verify(target, &ks, row.session_ref)
+                        {
+                            self.log_session_recovery_failure(
+                                row.session_ref,
+                                &format!("verification: {code}: {detail}"),
+                            );
+                            continue;
+                        }
+                        let Ok(Some(verified)) = store.get_lease_state(row.session_ref) else {
+                            continue;
+                        };
+                        row = verified;
+                    }
+                    Ok(None) => continue,
+                    Err(DriverError::Transport(TransportError::PreviousInstance)) => {
+                        scheduler.retry_after.insert(
+                            row.session_ref,
+                            session_recovery_now_ms().saturating_add(5_000),
+                        );
+                        self.log_previous_lease_wait(row.session_ref);
+                        continue;
+                    }
+                    Err(error) => {
+                        self.log_session_recovery_failure(
+                            row.session_ref,
+                            &format!("lease_reacquire_failed: {error}"),
+                        );
+                        continue;
+                    }
                 }
             }
             let reason = session::WriterDeferral::for_row(&row);

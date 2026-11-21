@@ -59,6 +59,7 @@ pub(crate) struct HealthSnapshot {
     pub(crate) last_journal: Option<LastJournal>,
     pub(crate) session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
     pub(crate) session_backup_blocked: bool,
+    pub(crate) session_waiting_for_previous_lease: bool,
     pub(crate) local_sessions_only: bool,
     pub(crate) enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
@@ -493,6 +494,8 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
     }
     if snap.local_sessions_only {
         conditions.push("Sessions are saved locally only".into());
+    } else if snap.session_waiting_for_previous_lease {
+        conditions.push("Session backup is waiting for the previous lease to expire".into());
     } else if snap.session_backup_blocked {
         conditions.push("Session backup is waiting for lease recovery or upload".into());
     } else if !snap.session_history_errors.is_empty() {
@@ -702,11 +705,14 @@ impl EngramState {
             journal.error = Some(error.clone());
         }
         if let Ok(progress) = self.session_progress_health.lock() {
-            snap.session_backup_blocked |=
-                !progress.renewal_errors.is_empty() || !progress.upload_errors.is_empty();
+            snap.session_waiting_for_previous_lease = !progress.previous_lease_waits.is_empty();
+            snap.session_backup_blocked |= snap.session_waiting_for_previous_lease
+                || !progress.renewal_errors.is_empty()
+                || !progress.upload_errors.is_empty();
         }
         if snap.local_sessions_only {
             snap.session_backup_blocked = false;
+            snap.session_waiting_for_previous_lease = false;
             snap.session_history_errors.clear();
         }
         let capture_failure_gate = self.capture_failure_gate_evaluation();
@@ -1357,6 +1363,7 @@ impl EngramState {
             last_journal,
             session_history_errors: self.session_history_errors(),
             session_backup_blocked: self.session_backup_blocked(),
+            session_waiting_for_previous_lease: false,
             local_sessions_only,
             enrolled: enrollment.is_some(),
             keystore_error,

@@ -1071,7 +1071,7 @@ mod session_v3_g3b_ancestry {
             };
             session::lease_driver::LeaseDriver::load(store, id, transport)
                 .unwrap()
-                .recover_expired()
+                .recover_binding()
                 .unwrap();
             producer.complete_takeover_verify(&target, &ks, id).unwrap();
             session_fix_pub(&producer, id, engram_store::LeasePubOk::Ok);

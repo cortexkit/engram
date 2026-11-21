@@ -3163,7 +3163,7 @@ pub(crate) fn run_takeover_with_speculative_union(with_active_speculative: bool)
     };
     session::lease_driver::LeaseDriver::load(store, marker, transport)
         .unwrap()
-        .recover_expired()
+        .recover_binding()
         .unwrap();
     assert_eq!(
         store.get_lease_state(marker).unwrap().unwrap().state,

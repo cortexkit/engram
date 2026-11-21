@@ -24,7 +24,16 @@ struct Admission {
     bound: Vec<[u8; 16]>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_INSTANCE_ID: std::cell::Cell<Option<[u8; 16]>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn instance_id() -> [u8; 16] {
+    #[cfg(test)]
+    if let Some(id) = TEST_INSTANCE_ID.get() {
+        return id;
+    }
     *INSTANCE.get_or_init(|| {
         let mut id = [0; 16];
         getrandom::getrandom(&mut id).expect("OS CSPRNG");
@@ -126,6 +135,13 @@ struct Binding {
     generation: u64,
     term: u64,
     acquire_id: [u8; 16],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindMode {
+    Ordinary,
+    Forced,
+    RecoverOwn,
 }
 
 #[derive(Default)]
@@ -376,16 +392,34 @@ impl DeviceLease {
         self.bindings.get(&session).map(|b| b.generation)
     }
 
+    pub(crate) fn has_live_binding(&self, session: [u8; 16], term: u64) -> bool {
+        self.live()
+            && self.term == term
+            && self.bindings.get(&session).is_some_and(|b| b.term == term)
+    }
+
     pub(crate) fn bind(
         &mut self,
         target: &CloudTarget,
         account: [u8; 16],
         session: [u8; 16],
         acquire_id: [u8; 16],
-        force: bool,
+        mode: BindMode,
     ) -> Result<(u64, u64), CloudError> {
         self.acquire(target, account)?;
         let (_, container) = read(target, account, session)?;
+        let force = mode == BindMode::Forced;
+        let foreign = container.as_ref().is_some_and(|c| {
+            self.key
+                .as_ref()
+                .is_some_and(|(_, _, device, _)| c.holder_device.0 != *device)
+        });
+        if foreign && mode == BindMode::RecoverOwn {
+            return Err(CloudError::Rejected(
+                409,
+                "{\"code\":\"taken_over\"}".into(),
+            ));
+        }
         let head = container
             .as_ref()
             .map(|c| c.head.clone())
@@ -407,13 +441,7 @@ impl DeviceLease {
             .and_then(|c| c.bind_gen.checked_sub(1));
         // Taking requires an existing row. Even an operator-confirmed first
         // acquisition creates the container with the sole creation operation.
-        let request = if container.as_ref().is_some_and(|c| {
-            force
-                || self
-                    .key
-                    .as_ref()
-                    .is_some_and(|(_, _, device, _)| c.holder_device.0 != *device)
-        }) {
+        let request = if container.is_some() && (force || foreign) {
             SessionRequest::ContainerTake {
                 session_ref: Hex(session),
                 term: self.term,
@@ -434,7 +462,9 @@ impl DeviceLease {
         let started = Instant::now();
         let response = send(target, account, request);
         let response = match response {
-            Err(CloudError::Rejected(_, ref body)) if !force && body.contains("taken_over") => {
+            Err(CloudError::Rejected(_, ref body))
+                if mode == BindMode::Ordinary && body.contains("taken_over") =>
+            {
                 // A non-forced take is admitted only once the previous device's
                 // lease expires. The caller still runs TakeoverVerify afterwards.
                 send(

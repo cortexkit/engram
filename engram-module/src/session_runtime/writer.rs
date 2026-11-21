@@ -124,7 +124,7 @@ impl EngramState {
             match driver.resume_renewal(session_wall_now_ms()) {
                 Ok(_)
                 | Err(session::lease_driver::DriverError::Transport(_))
-                | Err(session::lease_driver::DriverError::AdmissionRefused) => {}
+                | Err(session::lease_driver::DriverError::AdmissionRefused(_)) => {}
                 Err(error) => return Err(("lease_driver_failed".into(), format!("{error:?}"))),
             }
             // Failed readback may leave Uncertain or prove LocalOnly. Use the
@@ -372,6 +372,7 @@ impl EngramState {
             .session_progress_health
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        progress.previous_lease_waits.remove(&session_ref);
         progress.renewal_errors.insert(session_ref);
         let now = std::time::Instant::now();
         if progress
@@ -382,6 +383,20 @@ impl EngramState {
             progress.recovery_logged_at.insert(session_ref, now);
             eprintln!(
                 "engram: session {} lease recovery failed: {reason}",
+                hex16(&session_ref)
+            );
+        }
+    }
+
+    pub(crate) fn log_previous_lease_wait(&self, session_ref: [u8; 16]) {
+        let mut progress = self
+            .session_progress_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        progress.renewal_errors.remove(&session_ref);
+        if progress.previous_lease_waits.insert(session_ref) {
+            eprintln!(
+                "engram: session {} waiting for the previous lease to expire",
                 hex16(&session_ref)
             );
         }

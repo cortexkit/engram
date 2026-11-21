@@ -20,6 +20,7 @@ pub enum TransportError {
     Rejected(String),
     Unavailable(String),
     Acquiring,
+    PreviousInstance,
     ForeignHolder,
     HandedOff,
 }
@@ -91,11 +92,11 @@ pub enum DriverError {
     Store(#[from] engram_store::EngramStoreError),
     #[error("transport: {0:?}")]
     Transport(TransportError),
-    #[error("lease admission refused")]
-    AdmissionRefused,
+    #[error("lease admission refused: {0}")]
+    AdmissionRefused(&'static str),
     #[error("lease reconciliation remains ambiguous")]
     Ambiguous,
-    #[error("signed readback proves a live foreign holder")]
+    #[error("the container is bound to another device")]
     ForeignHolder,
 }
 
@@ -197,7 +198,9 @@ impl<T: LeaseTransport> LeaseDriver<T> {
             self.store.compare_lease_state(&self.persisted, &row)?
         };
         if !changed {
-            return Err(DriverError::AdmissionRefused);
+            return Err(DriverError::AdmissionRefused(
+                "lease row changed before persist",
+            ));
         }
         self.persisted = row;
         Ok(())
@@ -213,7 +216,9 @@ impl<T: LeaseTransport> LeaseDriver<T> {
     pub fn acquire(&mut self, force: bool) -> Result<AcquireReply, DriverError> {
         let transition = session_lease::transition(self.state, LeaseEvent::AcquireRequested);
         if transition.effects.is_empty() {
-            return Err(DriverError::AdmissionRefused);
+            return Err(DriverError::AdmissionRefused(
+                "state does not allow acquisition",
+            ));
         }
         self.state = transition.state;
         let mut acquire_id = [0u8; 16];
@@ -248,54 +253,6 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         }
     }
 
-    /// Automatically reacquire only after authenticated readback showed this
-    /// device's lease expired. Only a live different holder proves a takeover;
-    /// a released or expired lease, even at a higher term, is free to acquire.
-    pub fn recover_expired(&mut self) -> Result<AcquireReply, DriverError> {
-        if self.store.lease_loss_cause(self.session_ref)?
-            != Some(engram_store::LeaseLossCause::Expired)
-        {
-            return Err(DriverError::AdmissionRefused);
-        }
-        if self.state.lease == LeaseState::AcquireAmbiguous {
-            let result = self.resume_acquire();
-            if result.is_ok() {
-                self.store.put_lease_loss_cause(
-                    self.session_ref,
-                    Some(engram_store::LeaseLossCause::Expired),
-                )?;
-            }
-            return result;
-        }
-        if self.state.lease != LeaseState::LocalOnly {
-            return Err(DriverError::AdmissionRefused);
-        }
-        let read = self
-            .transport
-            .signed_read(self.session_ref)
-            .map_err(DriverError::Transport)?;
-        if read.unexpired && read.holder != self.transport.holder() {
-            self.store.put_lease_loss_cause(
-                self.session_ref,
-                Some(engram_store::LeaseLossCause::ForeignHolder),
-            )?;
-            return Err(DriverError::AdmissionRefused);
-        }
-        if read.unexpired {
-            return Err(DriverError::AdmissionRefused);
-        }
-        let result = self.acquire(false);
-        if result.is_ok() {
-            // Keep the Expired cause until takeover verification authenticates
-            // the cloud token and checks its records against the local prefix.
-            self.store.put_lease_loss_cause(
-                self.session_ref,
-                Some(engram_store::LeaseLossCause::Expired),
-            )?;
-        }
-        result
-    }
-
     /// Check the completed acquisition against the server's clock. A lapsed
     /// lease at this exact term and holder can be reacquired before verification;
     /// a changed holder or term is not authority to continue the import.
@@ -306,14 +263,18 @@ impl<T: LeaseTransport> LeaseDriver<T> {
 
     fn read_takeover_lease(&mut self) -> Result<LeaseRead, DriverError> {
         if self.state.lease != LeaseState::TakeoverVerify || self.acquire_id.is_some() {
-            return Err(DriverError::AdmissionRefused);
+            return Err(DriverError::AdmissionRefused(
+                "takeover read requires a completed acquisition",
+            ));
         }
         let read = self
             .transport
             .signed_read(self.session_ref)
             .map_err(DriverError::Transport)?;
         if read.term != self.state.term || read.holder != self.transport.holder() {
-            return Err(DriverError::AdmissionRefused);
+            return Err(DriverError::AdmissionRefused(
+                "takeover read no longer names the acquired holder and term",
+            ));
         }
         Ok(read)
     }
@@ -338,7 +299,11 @@ impl<T: LeaseTransport> LeaseDriver<T> {
                 {
                     (reply.expiry_do_ms, reply.now_do_ms)
                 }
-                Ok(_) => return Err(DriverError::AdmissionRefused),
+                Ok(_) => {
+                    return Err(DriverError::AdmissionRefused(
+                        "takeover renewal did not confirm a live lease at the acquired term",
+                    ))
+                }
                 Err(error) => {
                     // A lost reply may have renewed successfully, or the old
                     // grant may have expired in transit. Signed readback tells
@@ -363,7 +328,9 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         if force {
             self.state.lease = LeaseState::TakeoverVerify;
         } else if self.state.lease != LeaseState::TakeoverVerify {
-            return Err(DriverError::AdmissionRefused);
+            return Err(DriverError::AdmissionRefused(
+                "non-forced takeover acquisition requires TakeoverVerify",
+            ));
         }
         let mut acquire_id = [0u8; 16];
         getrandom::getrandom(&mut acquire_id).expect("OS CSPRNG");
@@ -479,12 +446,15 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         }
     }
 
-    /// Resume an ACQUIRE_AMBIGUOUS row after process restart.  It reads the
-    /// persisted id rather than minting a fresh acquisition.
+    /// Reconcile an ambiguous acquisition using its persisted id. A v3 bind
+    /// from a previous instance has no matching id in the process cache;
+    /// the scheduler instead obtains a new fenced binding and verifies it.
     pub fn resume_acquire(&mut self) -> Result<AcquireReply, DriverError> {
         let acquire_id = self.acquire_id.ok_or(DriverError::Ambiguous)?;
         if self.state.lease != LeaseState::AcquireAmbiguous {
-            return Err(DriverError::AdmissionRefused);
+            return Err(DriverError::AdmissionRefused(
+                "acquisition resume requires AcquireAmbiguous",
+            ));
         }
         self.reconcile_acquire_inner(acquire_id, TransportError::Timeout)
     }
@@ -492,7 +462,7 @@ impl<T: LeaseTransport> LeaseDriver<T> {
     #[cfg(test)]
     pub fn renew(&mut self, now_unix_ms: u64) -> Result<RenewReply, DriverError> {
         if self.state.lease != LeaseState::Active {
-            return Err(DriverError::AdmissionRefused);
+            return Err(DriverError::AdmissionRefused("renewal requires Active"));
         }
         if self.renewal_deadline_unix_ms.is_none() {
             // Rows migrated from the pre-deadline schema need one signed read
@@ -528,7 +498,9 @@ impl<T: LeaseTransport> LeaseDriver<T> {
     /// proves that the original renewal did not advance the expiry.
     pub fn resume_renewal(&mut self, now_unix_ms: u64) -> Result<RenewReply, DriverError> {
         if self.state.lease != LeaseState::Uncertain {
-            return Err(DriverError::AdmissionRefused);
+            return Err(DriverError::AdmissionRefused(
+                "renewal resume requires Uncertain",
+            ));
         }
         self.reconcile_renewal_error(TransportError::Timeout, now_unix_ms, true)
     }
@@ -667,7 +639,11 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         match self.state.lease {
             LeaseState::Active => self.apply(LeaseEvent::ReleaseRequested)?,
             LeaseState::Handoff | LeaseState::Ambiguous => return self.resume_release(),
-            _ => return Err(DriverError::AdmissionRefused),
+            _ => {
+                return Err(DriverError::AdmissionRefused(
+                    "state does not allow release",
+                ))
+            }
         }
         self.send_release()
     }
@@ -768,7 +744,11 @@ impl<T: LeaseTransport> LeaseDriver<T> {
                 .state;
                 session_lease::transition(handoff, LeaseEvent::FinalCasSucceeded).state
             }
-            _ => return Err(DriverError::AdmissionRefused),
+            _ => {
+                return Err(DriverError::AdmissionRefused(
+                    "release completion requires Handoff or Ambiguous",
+                ))
+            }
         };
         self.persist()?;
         self.store.clear_session_authority_v3(self.session_ref)?;
@@ -786,7 +766,9 @@ impl<T: LeaseTransport> LeaseDriver<T> {
 
     pub fn admission(&mut self) -> Result<AdmissionClassification, DriverError> {
         let TurnAdmission::Admit(classification) = session_lease::classify_turn(self.state) else {
-            return Err(DriverError::AdmissionRefused);
+            return Err(DriverError::AdmissionRefused(
+                "lease state does not allow turn admission",
+            ));
         };
         self.store.put_classification_axis(
             self.session_ref,
@@ -818,7 +800,9 @@ impl<T: LeaseTransport> LeaseDriver<T> {
     #[cfg(test)]
     pub fn takeover_verified(&mut self) -> Result<(), DriverError> {
         if self.state.lease != LeaseState::TakeoverVerify {
-            return Err(DriverError::AdmissionRefused);
+            return Err(DriverError::AdmissionRefused(
+                "takeover success requires TakeoverVerify",
+            ));
         }
         self.apply(LeaseEvent::TakeoverVerified)?;
         self.store.put_lease_loss_cause(self.session_ref, None)?;
@@ -829,7 +813,9 @@ impl<T: LeaseTransport> LeaseDriver<T> {
     /// parks (finding 18's transition) and repair is operator-directed.
     pub fn takeover_failed(&mut self) -> Result<(), DriverError> {
         if self.state.lease != LeaseState::TakeoverVerify {
-            return Err(DriverError::AdmissionRefused);
+            return Err(DriverError::AdmissionRefused(
+                "takeover failure requires TakeoverVerify",
+            ));
         }
         self.apply(LeaseEvent::TakeoverVerificationFailed)
     }
@@ -914,6 +900,116 @@ pub struct CloudLeaseTransport {
     pub holder: [u8; 16],
 }
 
+impl LeaseDriver<CloudLeaseTransport> {
+    pub fn require_process_binding(&self) -> Result<(), DriverError> {
+        if !self
+            .transport
+            .has_live_binding(self.state.term)
+            .map_err(DriverError::Transport)?
+        {
+            return Err(DriverError::AdmissionRefused(
+                "takeover verification requires a live binding from this process",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn recover_binding(&mut self) -> Result<AcquireReply, DriverError> {
+        match self.state.lease {
+            LeaseState::LocalOnly => {
+                if self.store.lease_loss_cause(self.session_ref)?
+                    != Some(engram_store::LeaseLossCause::Expired)
+                {
+                    return Err(DriverError::AdmissionRefused(
+                        "lease loss is not classified as expired",
+                    ));
+                }
+            }
+            LeaseState::Active
+            | LeaseState::Uncertain
+            | LeaseState::AcquireAmbiguous
+            | LeaseState::TakeoverVerify => {}
+            _ => {
+                return Err(DriverError::AdmissionRefused(
+                    "state does not allow binding recovery",
+                ))
+            }
+        }
+        let read = self
+            .transport
+            .signed_read(self.session_ref)
+            .map_err(DriverError::Transport)?;
+        if read.holder != self.transport.holder() && read.holder != [0; 16] {
+            return Err(DriverError::ForeignHolder);
+        }
+
+        // `unexpired` can describe a later device lease than the container's
+        // bind. The Worker, not the read, decides whether this instance can
+        // acquire the device lease and bind at its current term.
+        let mut acquire_id = [0; 16];
+        getrandom::getrandom(&mut acquire_id).expect("OS CSPRNG");
+        self.state.lease = LeaseState::TakeoverVerify;
+        self.acquire_id = Some(acquire_id);
+        self.persist()?;
+        match self
+            .transport
+            .bind(acquire_id, super::device_lease::BindMode::RecoverOwn)
+        {
+            Ok(reply) => self.complete_acquire(reply),
+            Err(error) => {
+                // No process-local acquire id can prove a previous process's
+                // bind. Retry the fenced bind without opening admission.
+                self.apply(LeaseEvent::AcquireTimedOut)?;
+                Err(if error == TransportError::ForeignHolder {
+                    DriverError::ForeignHolder
+                } else {
+                    DriverError::Transport(error)
+                })
+            }
+        }
+    }
+}
+
+impl CloudLeaseTransport {
+    pub fn has_live_binding(&self, term: u64) -> Result<bool, TransportError> {
+        Ok(self
+            .target
+            .session_runtime(self.account_id)
+            .map_err(cloud_transport_error)?
+            .lock()
+            .expect("device lease")
+            .has_live_binding(self.session_ref, term))
+    }
+
+    fn bind(
+        &mut self,
+        acquire_id: [u8; 16],
+        mode: super::device_lease::BindMode,
+    ) -> Result<AcquireReply, TransportError> {
+        let runtime = self
+            .target
+            .session_runtime(self.account_id)
+            .map_err(cloud_transport_error)?;
+        let (term, remaining) = runtime
+            .lock()
+            .expect("device lease")
+            .bind(
+                &self.target,
+                self.account_id,
+                self.session_ref,
+                acquire_id,
+                mode,
+            )
+            .map_err(cloud_transport_error)?;
+        let now = wall_now_ms();
+        Ok(AcquireReply {
+            term,
+            expiry_do_ms: now.saturating_add(remaining),
+            now_do_ms: now,
+        })
+    }
+}
+
 impl LeaseTransport for CloudLeaseTransport {
     fn bind_generation(&self, session: [u8; 16]) -> Option<u64> {
         self.target
@@ -949,26 +1045,18 @@ impl LeaseTransport for CloudLeaseTransport {
         acquire_id: [u8; 16],
         force: bool,
     ) -> Result<AcquireReply, TransportError> {
-        let runtime = self
-            .target
-            .session_runtime(self.account_id)
-            .map_err(cloud_transport_error)?;
-        let (term, remaining) = runtime
-            .lock()
-            .expect("device lease")
-            .bind(
-                &self.target,
-                self.account_id,
-                self.session_ref,
-                acquire_id,
-                force,
-            )
-            .map_err(cloud_transport_error)?;
-        let now = wall_now_ms();
-        Ok(AcquireReply {
-            term,
-            expiry_do_ms: now.saturating_add(remaining),
-            now_do_ms: now,
+        use super::device_lease::BindMode;
+        self.bind(
+            acquire_id,
+            if force {
+                BindMode::Forced
+            } else {
+                BindMode::Ordinary
+            },
+        )
+        .map_err(|error| match error {
+            TransportError::PreviousInstance => TransportError::Acquiring,
+            error => error,
         })
     }
 
@@ -1549,6 +1637,14 @@ pub(crate) fn upload_cloud_error(error: crate::cloud::CloudError) -> UploadError
 fn cloud_transport_error(error: crate::cloud::CloudError) -> TransportError {
     match error {
         crate::cloud::CloudError::Rejected(409, ref body)
+            if serde_json::from_str::<engram_core::cloud::v3::lease_wire::DeviceLeaseRefusal>(
+                body,
+            )
+            .is_ok() =>
+        {
+            TransportError::PreviousInstance
+        }
+        crate::cloud::CloudError::Rejected(409, ref body)
             if serde_json::from_str::<serde_json::Value>(body)
                 .ok()
                 .is_some_and(|v| v["code"] == "taken_over") =>
@@ -1957,7 +2053,9 @@ mod tests {
             let before = store.get_lease_state([1; 16]).unwrap();
             assert!(matches!(
                 driver.refresh_takeover_lease(),
-                Err(DriverError::AdmissionRefused)
+                Err(DriverError::AdmissionRefused(
+                    "takeover read no longer names the acquired holder and term"
+                ))
             ));
             assert_eq!(store.get_lease_state([1; 16]).unwrap(), before);
             assert_eq!(*calls.lock().unwrap(), vec!["read"]);
