@@ -51,7 +51,7 @@ subc-os = "0.1.42"
 # Engram's keys live in the vault as one module-owned secret, reached through
 # claustrum's client on a self-claim consumer (module_secret.* methods).
 cortexkit-claustrum-client = "0.13.0"
-cortexkit-bus-client = "=0.1.10"
+cortexkit-bus-client = "=0.1.14"
 cortexkit-bus-naming = "=0.5.4"
 async-nats = { version = "0.50", default-features = false, features = ["object-store"] }
 
