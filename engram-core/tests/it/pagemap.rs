@@ -1273,15 +1273,6 @@ fn test_pagemap_step4_checks_and_pre_seal_bind_checks() {
     let dest_file = tmp.join("corrupt_restore.db");
     let source = MemorySource::new();
 
-    let tip = ObjRef {
-        object_id: [0x20; 16],
-        digest: [0x20; 32],
-        encoding_id: 1,
-        key_epoch: 1,
-        raw_len: 100,
-        wire_len: 100,
-        wire_b3: [0; 32],
-    };
     let slab_id = [0x21; 16];
     let map = PageMap {
         header: PageMapHeader {
@@ -1310,7 +1301,18 @@ fn test_pagemap_step4_checks_and_pre_seal_bind_checks() {
             offset: 0,
         }],
     };
-    source.insert(tip.object_id, ObjectType::PageMap, map.encode().unwrap());
+    let map_bytes = map.encode().unwrap();
+    // The map object itself must pass reference checks to reach the bad row.
+    let tip = ObjRef {
+        object_id: [0x20; 16],
+        digest: *blake3::hash(&map_bytes).as_bytes(),
+        encoding_id: 1,
+        key_epoch: 1,
+        raw_len: map_bytes.len() as u64,
+        wire_len: 100,
+        wire_b3: [0; 32],
+    };
+    source.insert(tip.object_id, ObjectType::PageMap, map_bytes);
     source.insert(slab_id, ObjectType::Slab, vec![0x55; 4096]); // hash does not match 0xaa
 
     let restore_res = restore_page_db(&source, &tip, &dest_file);

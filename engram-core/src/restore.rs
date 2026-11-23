@@ -699,29 +699,8 @@ pub fn page_map_tip(item: &crate::commit::Item) -> Option<&ObjRef> {
     }
 }
 
-/// Fetch a page-db map from its tip and materialize it. Materializing walks
-/// the tip's `prev` chain and every row chunk, checking each object's
-/// identity against the reference that names it.
 #[cfg(feature = "capture-db")]
-pub fn fetch_page_map(
-    source: &dyn ChunkSource,
-    tip_ref: &ObjRef,
-) -> Result<crate::capture_db::MaterializedPageMap, RestoreError> {
-    let missing_epoch = std::cell::Cell::new(None);
-    let fetch_map = |obj: &ObjRef| -> Result<Vec<u8>, crate::capture_db::PageMapError> {
-        source.fetch(obj, ObjectType::PageMap).map_err(|e| {
-            if let RestoreError::KeyUnavailable(epoch) = e {
-                missing_epoch.set(Some(epoch));
-            }
-            crate::capture_db::PageMapError::ChainBroken(format!("fetch map object: {e:?}"))
-        })
-    };
-    crate::capture_db::materialize_page_map(tip_ref, &fetch_map).map_err(|error| {
-        missing_epoch
-            .get()
-            .map_or(RestoreError::PageMap(error), RestoreError::KeyUnavailable)
-    })
-}
+pub use page_db::fetch_page_map;
 
 /// Fetch a page-db slab with the same reference checks used by restore's cache.
 #[cfg(feature = "capture-db")]

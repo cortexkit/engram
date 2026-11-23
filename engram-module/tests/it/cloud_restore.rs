@@ -12,6 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "cloud_restore/map_chain.rs"]
+mod map_chain;
+
 fn object_read(request: &ProxiedRequest) -> bool {
     request.method == "GET" && request.path.starts_with("/o/")
 }
