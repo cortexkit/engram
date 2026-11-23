@@ -1,4 +1,56 @@
 use crate::*;
+use engram_core::{commit::ObjRef, envelope::ObjectType, restore::RestoreError};
+
+/// Enough requests to overlap network round trips without buffering a
+/// large part of the database. Each lane can hold one object and its plaintext.
+pub(crate) const CLOUD_OBJECT_READS: usize = 8;
+
+pub(crate) enum ObjectRead<I, R> {
+    Ready(R),
+    Cloud(I),
+}
+
+/// Read cloud requests on threads, returning results in request order.
+/// Every request joins before callers consume bytes or clean up on failure.
+pub(crate) fn ordered_cloud_reads<I: Send, R: Send>(
+    plan: Vec<ObjectRead<I, R>>,
+    read: impl Fn(I) -> R + Sync,
+) -> Vec<R> {
+    if plan
+        .iter()
+        .filter(|r| matches!(r, ObjectRead::Cloud(_)))
+        .take(2)
+        .count()
+        < 2
+    {
+        return plan
+            .into_iter()
+            .map(|r| match r {
+                ObjectRead::Ready(result) => result,
+                ObjectRead::Cloud(input) => read(input),
+            })
+            .collect();
+    }
+    std::thread::scope(|scope| {
+        let read = &read;
+        let pending: Vec<_> = plan
+            .into_iter()
+            .map(|r| match r {
+                ObjectRead::Ready(result) => ObjectRead::Ready(result),
+                ObjectRead::Cloud(input) => ObjectRead::Cloud(scope.spawn(move || read(input))),
+            })
+            .collect();
+        pending
+            .into_iter()
+            .map(|r| match r {
+                ObjectRead::Ready(result) => result,
+                ObjectRead::Cloud(task) => task
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            })
+            .collect()
+    })
+}
 
 /// Restore chunk source: locally staged objects first, cloud GETs as
 /// fallback. Primary lookup is the generation's own staging dir; DEDUP
@@ -160,16 +212,22 @@ impl StagingSource {
     /// `Ok(None)` when no source holds the object; local I/O, cloud and pin
     /// failures are errors, not evidence that the object is missing.
     pub(crate) fn find(&self, object_id: &[u8; 16], name: &str) -> Result<Option<Vec<u8>>, String> {
+        match self.find_staged(name)? {
+            Some(wire) => Ok(Some(wire)),
+            None => self.find_cloud(object_id),
+        }
+    }
+
+    fn find_staged(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
         if let Some(pin) = &self.restore_pin {
             pin.ensure_valid()
                 .map_err(|error| format!("restore pin renewal failed: {error:?}"))?;
         }
-        if let Some(wire) = self
-            .staging_root
-            .read_optional(Some(&self.staging_dir), name)?
-        {
-            return Ok(Some(wire));
-        }
+        self.staging_root
+            .read_optional(Some(&self.staging_dir), name)
+    }
+
+    fn find_cloud(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
         let Some(cloud) = self.cloud.as_ref() else {
             return Ok(None);
         };
@@ -316,25 +374,48 @@ pub(crate) fn echo_restore_paths(
 }
 
 impl engram_core::restore::ChunkSource for StagingSource {
-    fn fetch(
-        &self,
-        object: &engram_core::commit::ObjRef,
-        object_type: engram_core::envelope::ObjectType,
-    ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
-        if let Some(pin) = &self.restore_pin {
-            pin.ensure_valid().map_err(|error| {
-                std::io::Error::other(format!("restore pin renewal failed: {error:?}"))
-            })?;
+    fn fetch(&self, object: &ObjRef, object_type: ObjectType) -> Result<Vec<u8>, RestoreError> {
+        let wire = self.find(&object.object_id, &hex16(&object.object_id));
+        self.open_fetched(object, object_type, wire)
+    }
+
+    fn read_ahead_width(&self) -> usize {
+        if self.cloud.is_some() {
+            CLOUD_OBJECT_READS
+        } else {
+            1
         }
-        let wire = self
-            .find(&object.object_id, &hex16(&object.object_id))
+    }
+
+    fn fetch_batch(&self, objects: &[(ObjRef, ObjectType)]) -> Vec<Result<Vec<u8>, RestoreError>> {
+        let plan = objects
+            .iter()
+            .map(
+                |(object, kind)| match self.find_staged(&hex16(&object.object_id)) {
+                    Ok(None) => ObjectRead::Cloud((object, *kind)),
+                    read => ObjectRead::Ready(self.open_fetched(object, *kind, read)),
+                },
+            )
+            .collect();
+        ordered_cloud_reads(plan, |(object, kind)| {
+            self.open_fetched(object, kind, self.find_cloud(&object.object_id))
+        })
+    }
+}
+
+impl StagingSource {
+    fn open_fetched(
+        &self,
+        object: &ObjRef,
+        kind: ObjectType,
+        wire: Result<Option<Vec<u8>>, String>,
+    ) -> Result<Vec<u8>, RestoreError> {
+        let wire = wire
             .map_err(|problem| {
                 std::io::Error::other(format!("object {}: {problem}", hex16(&object.object_id)))
             })?
-            .ok_or(engram_core::restore::RestoreError::ObjectCorrupt(
-                object.object_id,
-            ))?;
-        open_object_wire(&self.keystore, object, object_type, &wire)
+            .ok_or(RestoreError::ObjectCorrupt(object.object_id))?;
+        open_object_wire(&self.keystore, object, kind, &wire)
     }
 }
 

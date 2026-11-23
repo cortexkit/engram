@@ -298,6 +298,7 @@ pub struct CloudTarget {
     token: std::sync::Arc<std::sync::Mutex<Option<TokenState>>>,
     share_worker_tokens: bool,
     mint_creds: std::sync::Arc<std::sync::Mutex<Option<MintCreds>>>,
+    mint_attempt: std::sync::Arc<std::sync::Mutex<()>>,
     /// How `bearer()` recovers when its mid-run re-mint is refused for a stale
     /// control head. `None` until the module installs one.
     stale_head_resync: std::sync::Arc<std::sync::Mutex<Option<StaleHeadResync>>>,
@@ -316,6 +317,7 @@ impl CloudTarget {
             token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             share_worker_tokens: false,
             mint_creds: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            mint_attempt: std::sync::Arc::new(std::sync::Mutex::new(())),
             stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         }
@@ -564,6 +566,21 @@ impl CloudTarget {
     /// One mint, keeping a transport loss distinguishable from a refusal so
     /// the caller decides whether to retry.
     fn mint_worker_token_once(&self, creds: &MintCreds) -> Result<String, AttemptError> {
+        // Concurrent reads on one target share the refresh, not one mint per lane.
+        let _mint = self.mint_attempt.lock().expect("worker token mint mutex");
+        if let Some(state) = self
+            .token
+            .lock()
+            .expect("worker token mutex")
+            .as_ref()
+            .filter(|state| {
+                state.credentials == *creds
+                    && state.exp_unix
+                        >= (now_ms() / 1_000).saturating_add(TOKEN_REFRESH_MARGIN_SECS)
+            })
+        {
+            return Ok(state.token.clone());
+        }
         let mut transport = None;
         let minted = self.mint_worker_token_with(creds, false, |attempt| {
             attempt().map_err(|error| match error {
@@ -1924,6 +1941,7 @@ impl CloudTarget {
             token: std::sync::Arc::new(std::sync::Mutex::new(inherited)),
             share_worker_tokens: false,
             mint_creds: std::sync::Arc::new(std::sync::Mutex::new(Some(creds.clone()))),
+            mint_attempt: std::sync::Arc::new(std::sync::Mutex::new(())),
             stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         };
@@ -2097,47 +2115,9 @@ impl CloudTarget {
         status["current"] = hex(&blob.encoded()).into();
         Ok(status)
     }
-
-    /// GET one object's wire bytes (restore path). 404 → None so the
-    /// caller distinguishes absent from transport failure.
-    pub fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudError> {
-        self.get_object_with_restore_pin(object_id, None)
-    }
-
-    /// GET one object, optionally on behalf of a restore run. Only the restore
-    /// run passes its `CloudRestorePin`; the pin id then goes out in the
-    /// `x-engram-restore-pin` header, and the worker counts the body bytes as
-    /// the account's `restored_bytes` product usage. Verification, session
-    /// reads and publication readback call `get_object` (no pin) because they
-    /// are not restores, and the account must not be metered as restoring for
-    /// them.
-    pub fn get_object_with_restore_pin(
-        &self,
-        object_id: &[u8; 16],
-        pin: Option<&CloudRestorePin>,
-    ) -> Result<Option<Vec<u8>>, CloudError> {
-        let url = format!("{}/o/{}", self.base_url, hex(object_id));
-        // Immutable reads can safely resend server failures, but a typed 503
-        // remains an unavailable verdict rather than a lost reply.
-        retrying_with_policy(
-            "object read",
-            || {
-                let mut request = self.client().get(&url).bearer_auth(self.bearer()?);
-                if let Some(pin) = pin {
-                    pin.ensure_valid()?;
-                    request = request.header("x-engram-restore-pin", hex(&pin.pin_id));
-                }
-                let reply = exchange(request)?;
-                match reply.status {
-                    200 => Ok(Some(reply.body)),
-                    404 => Ok(None),
-                    status => Err(CloudError::Rejected(status, reply.error_text()).into()),
-                }
-            },
-            |error| error.http_status() != Some(503) && retryable_upload_error(error),
-        )
-    }
 }
+
+mod object_read;
 
 pub fn publish_genesis_blocking(
     target: &CloudTarget,
@@ -2184,17 +2164,14 @@ impl CloudRestorePin {
         {
             return Err(CloudError::Http("restore pin was released".into()));
         }
-        let should_renew = restore_pin_renew_due(
-            *self.last_renewed.lock().expect("restore pin mutex"),
-            std::time::Instant::now(),
-        );
-        if should_renew {
-            self.set(true)?;
-        }
-        Ok(())
+        self.set(true)
     }
 
     fn set(&self, renew: bool) -> Result<(), CloudError> {
+        let mut last = self.last_renewed.lock().expect("restore pin mutex");
+        if renew && !restore_pin_renew_due(*last, std::time::Instant::now()) {
+            return Ok(());
+        }
         let expires_at = now_ms().saturating_add(RESTORE_PIN_TTL_MS);
         if renew {
             self.released
@@ -2215,7 +2192,7 @@ impl CloudRestorePin {
                     expires_at,
                 )?;
         }
-        *self.last_renewed.lock().expect("restore pin mutex") = Some(std::time::Instant::now());
+        *last = Some(std::time::Instant::now());
         Ok(())
     }
 }
@@ -3218,7 +3195,7 @@ impl CloudTarget {
                     // timeout is the only symptom; reqwest returns a connection
                     // to the pool solely on a completed response and drops it
                     // otherwise, so the corpse cannot be handed to the retry.
-                    .pool_max_idle_per_host(4)
+                    .pool_max_idle_per_host(super::restore_runtime::source::CLOUD_OBJECT_READS)
                     .build()
                     .expect("TLS backend init")
             })

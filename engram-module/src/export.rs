@@ -825,8 +825,6 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
 /// How many payload objects are read and written at once. Most come from
 /// local staging; the ones that do not are cloud GETs, each a full round trip,
 /// so a few in flight hide the latency without competing with a publish.
-const EXPORT_LANES: usize = 4;
-
 #[derive(Default)]
 struct CopiedPayloads {
     objects: u64,
@@ -887,7 +885,7 @@ fn copy_payloads(
         }
     };
     std::thread::scope(|scope| {
-        for _ in 0..EXPORT_LANES.min(payloads.len()) {
+        for _ in 0..crate::restore_runtime::source::CLOUD_OBJECT_READS.min(payloads.len()) {
             scope.spawn(lane);
         }
     });

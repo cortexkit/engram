@@ -1,4 +1,10 @@
+use crate::restore_runtime::source::{ordered_cloud_reads, ObjectRead, CLOUD_OBJECT_READS};
 use crate::*;
+use engram_core::{
+    commit::ObjRef,
+    envelope::ObjectType,
+    restore::{ChunkSource, RestoreError},
+};
 
 /// Reads one object's sealed bytes from the cloud. `CloudTarget` is the
 /// production reader; tests substitute an in-memory copy of the cloud so a
@@ -104,6 +110,13 @@ impl VerifySource {
         &self,
         object_id: &[u8; 16],
     ) -> Result<Option<Vec<u8>>, String> {
+        match self.read_staged(object_id)? {
+            Some(wire) => Ok(Some(wire)),
+            None => self.read_cloud(object_id),
+        }
+    }
+
+    fn read_staged(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
         if self.read_source == VerifyReadSource::Local {
             if let Some(wire) = self
                 .staging_root
@@ -114,6 +127,10 @@ impl VerifySource {
                 return Ok(Some(wire));
             }
         }
+        Ok(None)
+    }
+
+    fn read_cloud(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
         let Some(cloud) = self.cloud.as_ref() else {
             return Err(match self.read_source {
                 VerifyReadSource::Local => {
@@ -187,12 +204,14 @@ impl VerifySource {
 
     pub(crate) fn read_wire(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, String> {
         self.read_wire_optional(object_id)?
-            .ok_or_else(|| match self.read_source {
-                VerifyReadSource::Local => {
-                    "object is neither staged locally nor in the cloud".into()
-                }
-                VerifyReadSource::Cloud => "object is absent from the cloud".into(),
-            })
+            .ok_or_else(|| self.absent())
+    }
+
+    fn absent(&self) -> String {
+        match self.read_source {
+            VerifyReadSource::Local => "object is neither staged locally nor in the cloud".into(),
+            VerifyReadSource::Cloud => "object is absent from the cloud".into(),
+        }
     }
 
     pub(crate) fn reads_json(&self) -> serde_json::Value {
@@ -203,25 +222,57 @@ impl VerifySource {
     }
 }
 
-impl engram_core::restore::ChunkSource for VerifySource {
-    fn fetch(
+impl ChunkSource for VerifySource {
+    fn fetch(&self, object: &ObjRef, object_type: ObjectType) -> Result<Vec<u8>, RestoreError> {
+        self.open_fetched(
+            object,
+            object_type,
+            self.read_wire_optional(&object.object_id),
+        )
+    }
+
+    fn read_ahead_width(&self) -> usize {
+        if self.cloud.is_some() {
+            CLOUD_OBJECT_READS
+        } else {
+            1
+        }
+    }
+
+    fn fetch_batch(&self, objects: &[(ObjRef, ObjectType)]) -> Vec<Result<Vec<u8>, RestoreError>> {
+        let plan = objects
+            .iter()
+            .map(|(object, kind)| match self.read_staged(&object.object_id) {
+                Ok(None) => ObjectRead::Cloud((object, *kind)),
+                read => ObjectRead::Ready(self.open_fetched(object, *kind, read)),
+            })
+            .collect();
+        ordered_cloud_reads(plan, |(object, kind)| {
+            self.open_fetched(object, kind, self.read_cloud(&object.object_id))
+        })
+    }
+}
+
+impl VerifySource {
+    fn open_fetched(
         &self,
-        object: &engram_core::commit::ObjRef,
-        object_type: engram_core::envelope::ObjectType,
-    ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
-        let wire = self.read_wire(&object.object_id).map_err(|problem| {
-            engram_core::restore::RestoreError::ValidationFailed(format!(
-                "object {}: {problem}",
-                hex16(&object.object_id)
-            ))
-        })?;
-        open_object_wire(&self.keystore, object, object_type, &wire).map_err(|error| match error {
-            engram_core::restore::RestoreError::ObjectCorrupt(object_id) => {
-                engram_core::restore::RestoreError::ValidationFailed(format!(
-                    "object {}: failed authenticated decryption as a {object_type:?} object",
-                    hex16(&object_id)
+        object: &ObjRef,
+        object_type: ObjectType,
+        wire: Result<Option<Vec<u8>>, String>,
+    ) -> Result<Vec<u8>, RestoreError> {
+        let wire = wire
+            .and_then(|wire| wire.ok_or_else(|| self.absent()))
+            .map_err(|problem| {
+                RestoreError::ValidationFailed(format!(
+                    "object {}: {problem}",
+                    hex16(&object.object_id)
                 ))
-            }
+            })?;
+        open_object_wire(&self.keystore, object, object_type, &wire).map_err(|error| match error {
+            RestoreError::ObjectCorrupt(object_id) => RestoreError::ValidationFailed(format!(
+                "object {}: failed authenticated decryption as a {object_type:?} object",
+                hex16(&object_id)
+            )),
             other => other,
         })
     }
@@ -442,39 +493,47 @@ impl EngramState {
             skipped += (plan.objects.len() - chosen.len()) as u64;
             let mut entry_checked = 0u64;
             let mut entry_encodings = std::collections::BTreeMap::<String, u64>::new();
-            for index in chosen {
-                let object = &plan.objects[index];
-                match engram_core::restore::verify_object(&source, object) {
-                    Ok(()) => {
-                        entry_checked += 1;
-                        let encoding_id = match object {
-                            engram_core::restore::VerifyObject::Data { object, .. } => {
-                                object.encoding_id
-                            }
-                            engram_core::restore::VerifyObject::PageSlab { slab, .. } => {
-                                slab.encoding_id
-                            }
-                        };
-                        let encoding = match encoding_id {
-                            id if id == engram_core::envelope::Encoding::Raw as u8 => {
-                                "raw".to_string()
-                            }
-                            id if id == engram_core::envelope::Encoding::Zstd as u8 => {
-                                "zstd".to_string()
-                            }
-                            id => id.to_string(),
-                        };
-                        *entry_encodings.entry(encoding.clone()).or_default() += 1;
-                        *encodings.entry(encoding).or_default() += 1;
+            let chosen = chosen
+                .iter()
+                .map(|&index| &plan.objects[index])
+                .collect::<Vec<_>>();
+            for batch in chosen.chunks(source.read_ahead_width()) {
+                for (object, result) in batch
+                    .iter()
+                    .zip(engram_core::restore::verify_objects(&source, batch))
+                {
+                    match result {
+                        Ok(()) => {
+                            entry_checked += 1;
+                            let encoding_id = match object {
+                                engram_core::restore::VerifyObject::Data { object, .. } => {
+                                    object.encoding_id
+                                }
+                                engram_core::restore::VerifyObject::PageSlab { slab, .. } => {
+                                    slab.encoding_id
+                                }
+                            };
+                            let encoding = match encoding_id {
+                                id if id == engram_core::envelope::Encoding::Raw as u8 => {
+                                    "raw".to_string()
+                                }
+                                id if id == engram_core::envelope::Encoding::Zstd as u8 => {
+                                    "zstd".to_string()
+                                }
+                                id => id.to_string(),
+                            };
+                            *entry_encodings.entry(encoding.clone()).or_default() += 1;
+                            *encodings.entry(encoding).or_default() += 1;
+                        }
+                        // The failure names the item whose bytes failed, which for
+                        // a pack is the member, not the first item of the pack.
+                        Err(failed) => failures.push(source.failure(
+                            &entry.entry_id,
+                            &failed.item_path,
+                            &failed.object_id,
+                            failed.problem,
+                        )),
                     }
-                    // The failure names the item whose bytes failed, which for
-                    // a pack is the member, not the first item of the pack.
-                    Err(failed) => failures.push(source.failure(
-                        &entry.entry_id,
-                        &failed.item_path,
-                        &failed.object_id,
-                        failed.problem,
-                    )),
                 }
             }
             checked += entry_checked;

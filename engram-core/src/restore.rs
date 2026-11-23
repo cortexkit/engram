@@ -90,7 +90,31 @@ pub enum RestoreState {
 /// the engine re-verifies digests regardless — never trust the source).
 pub trait ChunkSource {
     fn fetch(&self, object: &ObjRef, object_type: ObjectType) -> Result<Vec<u8>, RestoreError>;
+
+    /// Maximum number of independent objects to read ahead. A source that
+    /// does not benefit from overlapping reads need not buffer any objects.
+    fn read_ahead_width(&self) -> usize {
+        1
+    }
+
+    /// Read independent objects in request order. Each result belongs to the
+    /// corresponding request, including failures.
+    fn fetch_batch(&self, objects: &[(ObjRef, ObjectType)]) -> Vec<Result<Vec<u8>, RestoreError>> {
+        objects
+            .iter()
+            .map(|(object, kind)| self.fetch(object, *kind))
+            .collect()
+    }
 }
+
+#[path = "restore/read_ahead.rs"]
+mod read_ahead;
+use read_ahead::{data_requests, ReadAhead};
+#[cfg(feature = "capture-db")]
+#[path = "restore/page_db.rs"]
+mod page_db;
+#[cfg(feature = "capture-db")]
+use page_db::restore_page_db_with_mode;
 
 #[derive(Debug)]
 pub enum RestoreError {
@@ -455,7 +479,10 @@ pub fn fetch_verified_object(
     object: &ObjRef,
     object_type: ObjectType,
 ) -> Result<Vec<u8>, RestoreError> {
-    let bytes = source.fetch(object, object_type)?;
+    check_object_bytes(object, source.fetch(object, object_type)?)
+}
+
+fn check_object_bytes(object: &ObjRef, bytes: Vec<u8>) -> Result<Vec<u8>, RestoreError> {
     if bytes.len() as u64 != object.raw_len {
         return Err(RestoreError::ValidationFailed(format!(
             "object {}: plaintext is {} bytes, its reference records {}",
@@ -485,26 +512,26 @@ impl std::ops::Deref for DataPiece {
     }
 }
 
-fn fetch_data_piece(
-    source: &dyn ChunkSource,
+fn slice_data_piece(
+    bytes: std::rc::Rc<Vec<u8>>,
     data: &DataRef,
     item_path: &str,
 ) -> Result<DataPiece, RestoreError> {
-    let (object, object_type, offset, length) = data_ref_parts(data);
-    // Restore collapses every unreadable or mismatched object into one error
-    // (design §4.6); only a missing key epoch keeps its own variant.
-    let bytes = match fetch_verified_object(source, object, object_type) {
-        Ok(bytes) => bytes,
-        Err(RestoreError::KeyUnavailable(epoch)) => {
-            return Err(RestoreError::KeyUnavailable(epoch))
-        }
-        Err(_) => return Err(RestoreError::ObjectCorrupt(object.object_id)),
-    };
+    let (_, _, offset, length) = data_ref_parts(data);
     let range = data_piece_range(&bytes, offset, length, item_path)?;
     let end = offset as usize + range.len();
     Ok(DataPiece {
-        bytes: std::rc::Rc::new(bytes),
+        bytes,
         range: offset as usize..end,
+    })
+}
+
+fn restore_bytes<T>(object: &ObjRef, result: Result<T, RestoreError>) -> Result<T, RestoreError> {
+    // Restore reports unreadable and mismatched objects as corrupt, but
+    // distinguishes a missing key for an older generation.
+    result.map_err(|error| match error {
+        RestoreError::KeyUnavailable(_) => error,
+        _ => RestoreError::ObjectCorrupt(object.object_id),
     })
 }
 
@@ -526,41 +553,41 @@ struct SlabCache {
 struct CachedSlab {
     slab: ObjRef,
     bytes: std::rc::Rc<Vec<u8>>,
-    /// Page slots of this copy already hashed and found to hold the digest
-    /// recorded here. Many page-map rows can name one slot (every zeroed page
-    /// of a database may share a single slot), so a restore hashes each slot
-    /// of a cached slab once instead of once per row.
-    #[cfg(feature = "capture-db")]
-    verified_pages: BTreeMap<u16, [u8; 32]>,
 }
 
 impl SlabCache {
-    /// The bytes `data` names, like [`fetch_data_piece`], except that a slice
-    /// of a slab is cut from a cached copy of the slab when one is held.
+    /// Fetch and slice the bytes `data` names, reusing a slab already held.
     fn piece(
         &mut self,
         source: &dyn ChunkSource,
+        ahead: &mut ReadAhead<impl Iterator<Item = Option<(ObjRef, ObjectType)>>>,
         data: &DataRef,
         item_path: &str,
     ) -> Result<DataPiece, RestoreError> {
-        let DataRef::Slice { slab, offset, len } = data else {
-            return fetch_data_piece(source, data, item_path);
+        let (object, kind, _, _) = data_ref_parts(data);
+        let prefetched = ahead.next(source, self, object, kind)?;
+        let bytes = match data {
+            DataRef::Whole { .. } => match prefetched {
+                Some(bytes) => bytes,
+                None => restore_bytes(
+                    object,
+                    fetch_verified_object(source, object, kind).map(std::rc::Rc::new),
+                )?,
+            },
+            DataRef::Slice { slab, .. } => {
+                std::rc::Rc::clone(&self.cached(source, slab, prefetched)?.bytes)
+            }
         };
-        let bytes = self.bytes(source, slab)?;
-        let range = data_piece_range(&bytes, *offset, Some(*len), item_path)?;
-        let end = *offset as usize + range.len();
-        Ok(DataPiece {
-            bytes,
-            range: *offset as usize..end,
-        })
+        slice_data_piece(bytes, data, item_path)
     }
 
+    #[cfg(test)]
     fn bytes(
         &mut self,
         source: &dyn ChunkSource,
         slab: &ObjRef,
     ) -> Result<std::rc::Rc<Vec<u8>>, RestoreError> {
-        Ok(std::rc::Rc::clone(&self.cached(source, slab)?.bytes))
+        Ok(std::rc::Rc::clone(&self.cached(source, slab, None)?.bytes))
     }
 
     /// The cached copy of `slab`, fetched and verified on a miss, and made the
@@ -569,6 +596,7 @@ impl SlabCache {
         &mut self,
         source: &dyn ChunkSource,
         slab: &ObjRef,
+        prefetched: Option<std::rc::Rc<Vec<u8>>>,
     ) -> Result<&mut CachedSlab, RestoreError> {
         match self.slabs.iter().position(|cached| &cached.slab == slab) {
             Some(position) => {
@@ -576,12 +604,12 @@ impl SlabCache {
                 self.slabs.push(hit);
             }
             None => {
-                let bytes = match fetch_verified_object(source, slab, ObjectType::Slab) {
-                    Ok(bytes) => std::rc::Rc::new(bytes),
-                    Err(RestoreError::KeyUnavailable(epoch)) => {
-                        return Err(RestoreError::KeyUnavailable(epoch))
-                    }
-                    Err(_) => return Err(RestoreError::ObjectCorrupt(slab.object_id)),
+                let bytes = match prefetched {
+                    Some(bytes) => bytes,
+                    None => restore_bytes(
+                        slab,
+                        fetch_verified_object(source, slab, ObjectType::Slab).map(std::rc::Rc::new),
+                    )?,
                 };
                 if self.slabs.len() == SLAB_CACHE_CAPACITY {
                     self.slabs.remove(0);
@@ -589,8 +617,6 @@ impl SlabCache {
                 self.slabs.push(CachedSlab {
                     slab: slab.clone(),
                     bytes,
-                    #[cfg(feature = "capture-db")]
-                    verified_pages: BTreeMap::new(),
                 });
             }
         }
@@ -598,28 +624,6 @@ impl SlabCache {
             .slabs
             .last_mut()
             .expect("the slab was just made the most recent entry"))
-    }
-
-    /// The bytes of the page `row` names in `slab`, checked against the row's
-    /// digest. A slot of the cached copy already found to hold that digest is
-    /// not hashed again; a row naming the same slot with another digest is
-    /// checked, and refused, on its own.
-    #[cfg(feature = "capture-db")]
-    fn page(
-        &mut self,
-        source: &dyn ChunkSource,
-        slab: &ObjRef,
-        page_bytes: usize,
-        row: &crate::capture_db::PageMapRow,
-    ) -> Result<(std::rc::Rc<Vec<u8>>, std::ops::Range<usize>), RestoreError> {
-        let cached = self.cached(source, slab)?;
-        if cached.verified_pages.get(&row.offset) != Some(&row.page_digest) {
-            crate::capture_db::verify_page_row(page_bytes, &cached.bytes, row)
-                .map_err(RestoreError::PageMap)?;
-            cached.verified_pages.insert(row.offset, row.page_digest);
-        }
-        let start = row.offset as usize * page_bytes;
-        Ok((std::rc::Rc::clone(&cached.bytes), start..start + page_bytes))
     }
 }
 
@@ -734,63 +738,6 @@ pub fn restore_page_db(
     dest: &Path,
 ) -> Result<(), RestoreError> {
     restore_page_db_with_mode(source, tip_ref, dest, None).map(|_| ())
-}
-
-#[cfg(feature = "capture-db")]
-fn restore_page_db_with_mode(
-    source: &dyn ChunkSource,
-    tip_ref: &ObjRef,
-    dest: &Path,
-    mode: Option<u16>,
-) -> Result<PreparedNode, RestoreError> {
-    let map = fetch_page_map(source, tip_ref)?;
-
-    let page_bytes = map.header.page_bytes as usize;
-
-    if let Some(parent) = dest.parent() {
-        crate::private_fs::create_dir_all(parent)?;
-        set_private_dir(parent)?;
-    }
-
-    let mut file =
-        std::io::BufWriter::with_capacity(1024 * 1024, crate::private_fs::create_file(dest)?);
-    set_private_file(dest)?;
-
-    let mut slab_cache = SlabCache::default();
-
-    let result = (|| -> Result<PreparedNode, RestoreError> {
-        let mut hasher = blake3::Hasher::new();
-        let mut bytes = 0u64;
-        for idx in 0..map.header.page_count {
-            let (row, slab_ref) = page_map_row(&map, idx)?;
-
-            let (slab_bytes, page) =
-                slab_cache.page(source, &slab_ref.to_obj_ref(), page_bytes, row)?;
-            use std::io::Write as _;
-            let page = &slab_bytes[page];
-            hasher.update(page);
-            bytes += page.len() as u64;
-            file.write_all(page)?;
-        }
-
-        use std::io::Write as _;
-        file.flush()?;
-        if let Some(mode) = mode {
-            set_item_mode(dest, mode)?;
-        }
-        crate::durability::flush_writer(file.get_ref())?;
-        verify_page_db(dest)?;
-        Ok(PreparedNode {
-            digest: *hasher.finalize().as_bytes(),
-            bytes,
-            symlink: false,
-        })
-    })();
-    if result.is_err() {
-        drop(file);
-        let _ = crate::restore_fs::remove_file(dest);
-    }
-    result
 }
 
 /// The row for page `idx` of a materialized map and the slab holding it. The
@@ -1022,6 +969,50 @@ fn plan_page_db_item(
 /// The failure names the item whose range failed; a failure of the object as
 /// a whole names the first item that reads it.
 pub fn verify_object(source: &dyn ChunkSource, object: &VerifyObject) -> Result<(), VerifyFailure> {
+    let (reference, kind) = verify_request(object);
+    verify_fetched_object(object, source.fetch(&reference, kind))
+}
+
+/// Check a bounded group of independent objects, returning results in plan order.
+pub fn verify_objects(
+    source: &dyn ChunkSource,
+    objects: &[&VerifyObject],
+) -> Vec<Result<(), VerifyFailure>> {
+    if objects.len() <= 1 {
+        return objects
+            .iter()
+            .map(|object| verify_object(source, object))
+            .collect();
+    }
+    let requests: Vec<_> = objects
+        .iter()
+        .map(|object| verify_request(object))
+        .collect();
+    let results = source.fetch_batch(&requests);
+    assert_eq!(objects.len(), results.len(), "one result per fetch request");
+    objects
+        .iter()
+        .zip(results)
+        .map(|(object, result)| verify_fetched_object(object, result))
+        .collect()
+}
+
+fn verify_request(object: &VerifyObject) -> (ObjRef, ObjectType) {
+    match object {
+        VerifyObject::Data {
+            object,
+            object_type,
+            ..
+        } => (object.clone(), *object_type),
+        #[cfg(feature = "capture-db")]
+        VerifyObject::PageSlab { slab, .. } => (slab.to_obj_ref(), ObjectType::Slab),
+    }
+}
+
+fn verify_fetched_object(
+    object: &VerifyObject,
+    fetched: Result<Vec<u8>, RestoreError>,
+) -> Result<(), VerifyFailure> {
     let failure = |item_path: &str, problem: String| VerifyFailure {
         item_path: item_path.to_owned(),
         object_id: object.object_id(),
@@ -1031,10 +1022,11 @@ pub fn verify_object(source: &dyn ChunkSource, object: &VerifyObject) -> Result<
         VerifyObject::Data {
             item_path,
             object,
-            object_type,
             ranges,
+            ..
         } => {
-            let bytes = fetch_verified_object(source, object, *object_type)
+            let bytes = fetched
+                .and_then(|bytes| check_object_bytes(object, bytes))
                 .map_err(|error| failure(item_path, describe_verify_error(&error)))?;
             for range in ranges {
                 let piece = data_piece_range(&bytes, range.offset, range.length, &range.item_path)
@@ -1061,7 +1053,8 @@ pub fn verify_object(source: &dyn ChunkSource, object: &VerifyObject) -> Result<
             page_bytes,
             rows,
         } => {
-            let bytes = fetch_page_slab(source, slab)
+            let bytes = fetched
+                .and_then(|bytes| check_object_bytes(&slab.to_obj_ref(), bytes))
                 .map_err(|error| failure(item_path, describe_verify_error(&error)))?;
             // Rows that share a slot (every zeroed page of a database may name
             // one) need that slot hashed once: a slot already found to hold a
@@ -1173,14 +1166,17 @@ pub fn materialize_selected(
     let mut copied = Vec::new();
     let mut slabs = SlabCache::default();
     for entry in entries {
-        for index in pack_grouped_order(&entry.items) {
-            let item = &entry.items[index];
-            if wanted
-                .as_ref()
-                .is_some_and(|paths| !paths.contains(item.path.as_str()))
-            {
-                continue;
-            }
+        let order = pack_grouped_order(&entry.items);
+        let items = order
+            .iter()
+            .map(|&index| &entry.items[index])
+            .filter(|item| {
+                wanted
+                    .as_ref()
+                    .is_none_or(|paths| paths.contains(item.path.as_str()))
+            });
+        let mut ahead = ReadAhead::new(source, data_requests(items.clone()));
+        for item in items {
             let dest = prepare_item_destination(destination, &item.path)?;
             match fs::metadata(&dest) {
                 Ok(_) => {
@@ -1207,6 +1203,7 @@ pub fn materialize_selected(
 
             #[cfg(feature = "capture-db")]
             if let Some(tip) = page_map_tip(item) {
+                ahead.page_db_boundary(&mut slabs);
                 restore_page_db(source, tip, &dest)?;
                 copied.push(item.path.clone());
                 continue;
@@ -1222,7 +1219,7 @@ pub fn materialize_selected(
             let mut hasher = blake3::Hasher::new();
             let mut raw_len = 0u64;
             for data in &item.data {
-                let piece = slabs.piece(source, data, &item.path)?;
+                let piece = slabs.piece(source, &mut ahead, data, &item.path)?;
                 hasher.update(&piece);
                 raw_len = raw_len.checked_add(piece.len() as u64).ok_or_else(|| {
                     RestoreError::ValidationFailed("restore length overflow".into())
@@ -2036,8 +2033,10 @@ impl RestoreRun<'_> {
                 set_private_dir(&tmp)?;
             }
             let mut slabs = SlabCache::default();
-            for index in pack_grouped_order(&entry.items) {
-                let item = &entry.items[index];
+            let order = pack_grouped_order(&entry.items);
+            let items = order.iter().map(|&index| &entry.items[index]);
+            let mut ahead = ReadAhead::new(self.source, data_requests(items.clone()));
+            for item in items {
                 // Checked per item, not once up front: an earlier symlink item of
                 // this same manifest may have just created a link on this path.
                 let dest = if file_root {
@@ -2103,17 +2102,14 @@ impl RestoreRun<'_> {
                 }
                 #[cfg(feature = "capture-db")]
                 if let Some(tip) = page_map_tip(item) {
+                    ahead.page_db_boundary(&mut slabs);
                     let expected =
                         restore_page_db_with_mode(self.source, tip, &dest, Some(item.mode))?;
                     preparation.nodes.insert(item.path.clone(), expected);
                     continue;
                 }
-                // Stream chunk-by-chunk into the temp file with a
-                // running item hash — never hold the whole item in
-                // memory (a multi-GB whole-db restore stays flat: peak
-                // is one chunk ≤ MAX_CHUNK). The write lands in the TEMP
-                // tree, so a final digest mismatch aborts before any
-                // install touches live data.
+                // Hash and write one piece at a time. Only a bounded fetch
+                // window is buffered, regardless of the item's size.
                 use std::io::Write as _;
                 let mut incomplete = IncompleteFile {
                     path: &dest,
@@ -2124,7 +2120,7 @@ impl RestoreRun<'_> {
                 let mut hasher = blake3::Hasher::new();
                 let mut raw_len = 0u64;
                 for data in &item.data {
-                    let piece = match slabs.piece(self.source, data, &item.path) {
+                    let piece = match slabs.piece(self.source, &mut ahead, data, &item.path) {
                         Ok(piece) => piece,
                         Err(error) => {
                             // Drop the partial temp file so no fetched prefix can
@@ -4870,51 +4866,6 @@ mod tests {
         assert_eq!(cache.slabs.len(), 4);
     }
 
-    /// Many page-map rows may name one slot (a database's zeroed pages can
-    /// share a single slot). The cache hashes such a slot once, yet a row
-    /// naming it with another digest is still checked and refused.
-    #[cfg(feature = "capture-db")]
-    #[test]
-    fn page_slab_cache_checks_a_shared_slot_once_per_digest() {
-        let mut slab = vec![0u8; 2 * 4096];
-        slab[4096..].fill(1);
-        let (item, object) = item_for("slab", &slab, [7; 16]);
-        let DataRef::Whole { obj } = &item.data[0] else {
-            unreachable!()
-        };
-        let source = MemSource(HashMap::from([object]));
-        let zeros = *blake3::hash(&slab[..4096]).as_bytes();
-        let ones = *blake3::hash(&slab[4096..]).as_bytes();
-        let row = |page_index, offset, page_digest| crate::capture_db::PageMapRow {
-            page_index,
-            page_digest,
-            slab: None,
-            offset,
-        };
-        let mut cache = SlabCache::default();
-        for page in 0..3 {
-            let (bytes, range) = cache
-                .page(&source, obj, 4096, &row(page, 0, zeros))
-                .unwrap();
-            assert_eq!(&bytes[range], &slab[..4096]);
-        }
-        assert_eq!(
-            cache.slabs[0].verified_pages,
-            BTreeMap::from([(0, zeros)]),
-            "three rows on one slot record one check"
-        );
-        assert!(matches!(
-            cache.page(&source, obj, 4096, &row(3, 0, ones)),
-            Err(RestoreError::PageMap(_))
-        ));
-        let (bytes, range) = cache.page(&source, obj, 4096, &row(4, 1, ones)).unwrap();
-        assert_eq!(&bytes[range], &slab[4096..]);
-        assert!(matches!(
-            cache.page(&source, obj, 4096, &row(5, 2, zeros)),
-            Err(RestoreError::PageMap(_))
-        ));
-    }
-
     #[test]
     fn full_restore_commits_and_drops_undo() {
         let (work, live, source, entries) = run_setup("commit");
@@ -6984,374 +6935,5 @@ mod symlink_refusal_tests {
 }
 
 #[cfg(test)]
-mod regression_capture_restore {
-    use super::tests::{tempdir, MemJournal, MemSource};
-    use super::*;
-
-    fn run<'a>(work: &Path, source: &'a MemSource) -> RestoreRun<'a> {
-        RestoreRun {
-            work_dir: work.to_path_buf(),
-            scratch_dirs: Default::default(),
-            targets: BTreeMap::from([
-                ("e".into(), work.join("live")),
-                ("z".into(), work.join("live-z")),
-            ]),
-            source,
-            retain_backup_dir: None,
-            unconsented_backup_dir: None,
-        }
-    }
-
-    #[test]
-    fn journal_failure_before_install_leaves_live_untouched() {
-        struct FailJournal;
-        impl RestoreJournal for FailJournal {
-            fn preparation(&self, _: &str) -> Option<PreparedEntry> {
-                Some(PreparedEntry {
-                    nodes: BTreeMap::from([(
-                        "new".into(),
-                        PreparedNode {
-                            digest: *blake3::hash(b"restored").as_bytes(),
-                            bytes: 8,
-                            symlink: false,
-                        },
-                    )]),
-                    original_absent: false,
-                })
-            }
-            fn record_preparation(
-                &mut self,
-                entry_id: &str,
-                state: RestoreState,
-                _: PreparedEntry,
-            ) -> Result<(), RestoreError> {
-                self.record(entry_id, state)
-            }
-            fn record(&mut self, _: &str, state: RestoreState) -> Result<(), RestoreError> {
-                if state == RestoreState::Installing {
-                    return Err(RestoreError::JournalWrite(std::io::Error::other(
-                        "journal unavailable",
-                    )));
-                }
-                Ok(())
-            }
-            fn states(&self) -> BTreeMap<String, RestoreState> {
-                BTreeMap::new()
-            }
-        }
-        let work = tempdir("journal-failure");
-        let source = MemSource(Default::default());
-        let run = run(&work, &source);
-        fs::create_dir_all(work.join("live")).unwrap();
-        fs::write(work.join("live/old"), b"original").unwrap();
-        fs::create_dir_all(work.join("tmp/e")).unwrap();
-        fs::write(work.join("tmp/e/new"), b"restored").unwrap();
-        let plan = run.plan_entry("e").unwrap();
-        assert!(run
-            .install_entry("e", &plan, &mut FailJournal, &|_| Ok(()))
-            .is_err());
-        assert_eq!(fs::read(work.join("live/old")).unwrap(), b"original");
-        assert!(!work.join("undo/e").exists());
-        fs::remove_dir_all(work).unwrap();
-    }
-
-    #[test]
-    fn selected_digest_mismatch_removes_partial_file() {
-        let root = tempdir("selected-bad-digest");
-        let (mut item, object) = super::tests::item_for("f", b"content", [9; 16]);
-        item.digest = [99; 32];
-        let source = MemSource(std::collections::HashMap::from([object]));
-        assert!(materialize_selected(
-            &[super::tests::entry("e", vec![item])],
-            None,
-            &source,
-            &root
-        )
-        .is_err());
-        assert!(!root.join("f").exists());
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn verification_refuses_conflicting_references_for_one_object_id() {
-        let (first, object) = super::tests::item_for("a", b"content", [9; 16]);
-        let mut second = first.clone();
-        second.path = "b".into();
-        let DataRef::Whole { obj } = &mut second.data[0] else {
-            unreachable!()
-        };
-        obj.digest = [99; 32];
-        let entry = super::tests::entry("e", vec![first, second]);
-        let source = MemSource(std::collections::HashMap::from([object]));
-        let plan = plan_entry_verification(&entry, &source);
-        assert_eq!(plan.failures.len(), 1);
-    }
-
-    #[test]
-    fn prefix_conflicting_items_are_rejected() {
-        assert!(validate_restore_item_paths("e", ["a/b", "a"]).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn prepared_reclaim_refuses_symlinked_tmp() {
-        let work = tempdir("reclaim-link");
-        let outside = tempdir("reclaim-outside");
-        fs::create_dir(outside.join("e")).unwrap();
-        fs::write(outside.join("e/only-copy"), b"secret").unwrap();
-        std::os::unix::fs::symlink(&outside, work.join("tmp")).unwrap();
-        assert!(reclaim_prepared_temp_root(&work, "e").is_err());
-        assert_eq!(fs::read(outside.join("e/only-copy")).unwrap(), b"secret");
-        fs::remove_dir_all(work).unwrap();
-        fs::remove_dir_all(outside).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rollback_recovery_refuses_symlinked_undo_parent() {
-        let work = tempdir("recover-undo-link");
-        let outside = tempdir("recover-undo-victim");
-        let source = MemSource(Default::default());
-        let run = run(&work, &source);
-        fs::create_dir_all(outside.join("e")).unwrap();
-        fs::write(outside.join("e/only-copy"), b"external").unwrap();
-        std::os::unix::fs::symlink(&outside, work.join("undo")).unwrap();
-        let mut journal = MemJournal::from(BTreeMap::from([("e".into(), RestoreState::Installed)]));
-        assert!(matches!(
-            run.recover(&[], &mut journal),
-            Err(RestoreError::SymlinkInPath { .. })
-        ));
-        assert_eq!(fs::read(outside.join("e/only-copy")).unwrap(), b"external");
-        assert!(!work.join("live").exists());
-        fs::remove_dir_all(work).unwrap();
-        fs::remove_dir_all(outside).unwrap();
-    }
-
-    #[test]
-    fn committed_recovery_clears_marker_after_undo_retirement_crash() {
-        let work = tempdir("retired-absence");
-        let source = MemSource(Default::default());
-        let run = run(&work, &source);
-        fs::create_dir_all(work.join("absence")).unwrap();
-        fs::write(work.join("absence/e"), b"1").unwrap();
-        // Crash after removing undo but before clearing the separately durable marker.
-        let mut journal = MemJournal::from(BTreeMap::from([("e".into(), RestoreState::Committed)]));
-        run.recover(&[], &mut journal).unwrap();
-        assert!(!work.join("absence/e").exists());
-        fs::remove_dir_all(work).unwrap();
-    }
-
-    #[cfg(feature = "capture-db")]
-    #[test]
-    fn page_map_fetch_preserves_key_unavailable() {
-        struct MissingKey;
-        impl ChunkSource for MissingKey {
-            fn fetch(&self, _: &ObjRef, _: ObjectType) -> Result<Vec<u8>, RestoreError> {
-                Err(RestoreError::KeyUnavailable(7))
-            }
-        }
-        let (item, _) = super::tests::item_for("db", b"x", [1; 16]);
-        let (tip, _, _, _) = data_ref_parts(&item.data[0]);
-        assert!(matches!(
-            fetch_page_map(&MissingKey, tip),
-            Err(RestoreError::KeyUnavailable(7))
-        ));
-    }
-
-    #[test]
-    fn recovery_discards_torn_marker_before_undo_publication() {
-        let work = tempdir("torn-marker");
-        let source = MemSource(Default::default());
-        let run = run(&work, &source);
-        fs::create_dir_all(work.join("absence")).unwrap();
-        fs::write(work.join("absence/e"), b"").unwrap();
-        // Crash after create/truncate of the marker, before writing its byte
-        // or publishing undo. Nothing has replaced the original live path.
-        let mut journal =
-            MemJournal::from(BTreeMap::from([("e".into(), RestoreState::Installing)]));
-        journal.certify_absent("e");
-        run.recover(&[], &mut journal).unwrap();
-        assert!(!work.join("absence/e").exists());
-        fs::remove_dir_all(work).unwrap();
-    }
-
-    #[test]
-    fn crash_after_absence_marker_create_exposes_no_torn_marker_and_can_retry() {
-        let work = tempdir("marker-create-crash");
-        let source = MemSource(Default::default());
-        let run = run(&work, &source);
-        fs::create_dir_all(work.join("undo")).unwrap();
-        fs::create_dir_all(work.join("tmp/e")).unwrap();
-        fs::write(work.join("tmp/e/new"), b"restored").unwrap();
-        let mut journal =
-            MemJournal::from(BTreeMap::from([("e".into(), RestoreState::Installing)]));
-        journal
-            .record_preparation(
-                "e",
-                RestoreState::Installing,
-                PreparedEntry {
-                    nodes: BTreeMap::from([(
-                        "new".into(),
-                        PreparedNode {
-                            digest: *blake3::hash(b"restored").as_bytes(),
-                            bytes: 8,
-                            symlink: false,
-                        },
-                    )]),
-                    original_absent: true,
-                },
-            )
-            .unwrap();
-        let error = run.publish_absent_undo("e", |staged| {
-            // Process loss after create/truncate, before the marker byte is written.
-            assert_eq!(fs::metadata(staged.join("marker")).unwrap().len(), 0);
-            assert!(!work.join("absence/e").exists());
-            Err(std::io::Error::other("crash after marker create"))
-        });
-        assert!(error.is_err());
-        assert!(!work.join("undo/e").exists());
-        run.recover(&[], &mut journal).unwrap();
-        let plan = run.plan_entry("e").unwrap();
-        run.install_entry("e", &plan, &mut journal, &|_| Ok(()))
-            .unwrap();
-        assert_eq!(fs::read(work.join("live/new")).unwrap(), b"restored");
-        assert!(!work.join("absence/e").exists());
-        fs::remove_dir_all(work).unwrap();
-    }
-
-    #[test]
-    fn recovery_attempts_later_entries_after_io_failure() {
-        let work = tempdir("recover-all");
-        let source = MemSource(Default::default());
-        let run = run(&work, &source);
-        fs::create_dir_all(work.join("absence/e")).unwrap();
-        fs::create_dir_all(work.join("undo/e")).unwrap();
-        fs::create_dir_all(work.join("undo/z")).unwrap();
-        fs::write(work.join("undo/z/original"), b"old").unwrap();
-        let mut journal = MemJournal::from(BTreeMap::from([
-            ("e".into(), RestoreState::Installed),
-            ("z".into(), RestoreState::Installed),
-        ]));
-        assert!(run.recover(&[], &mut journal).is_err());
-        assert_eq!(fs::read(work.join("live-z/original")).unwrap(), b"old");
-        fs::remove_dir_all(work).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn plans_include_sockets_and_empty_directory_modes() {
-        use std::os::unix::fs::PermissionsExt;
-        // A short absolute root keeps the socket path under the platform's
-        // socket-name limit. On macOS `/tmp` is a symlink to `/private/tmp`,
-        // so name the real directory there; Linux has no `/private`.
-        let tmp_root = if cfg!(target_os = "macos") {
-            "/private/tmp"
-        } else {
-            "/tmp"
-        };
-        let work = PathBuf::from(format!("{tmp_root}/eg-s-{}", std::process::id()));
-        fs::create_dir_all(&work).unwrap();
-        let source = MemSource(Default::default());
-        let run = run(&work, &source);
-        fs::create_dir_all(work.join("live/empty")).unwrap();
-        fs::set_permissions(work.join("live/empty"), fs::Permissions::from_mode(0o750)).unwrap();
-        let _socket = std::os::unix::net::UnixListener::bind(work.join("live/socket")).unwrap();
-        let plan = run.plan_entry("e").unwrap();
-        assert!(plan
-            .iter()
-            .any(|c| c.path == "socket" && c.action == PlannedAction::Delete));
-        assert!(plan
-            .iter()
-            .any(|c| c.path == "empty" && c.action == PlannedAction::Delete));
-        fs::remove_dir_all(work).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn directory_mode_changes_are_destructive_plan_nodes() {
-        use std::os::unix::fs::PermissionsExt;
-        let work = tempdir("directory-mode");
-        let source = MemSource(Default::default());
-        let run = run(&work, &source);
-        fs::create_dir_all(work.join("live/empty")).unwrap();
-        fs::create_dir_all(work.join("tmp/e/empty")).unwrap();
-        fs::set_permissions(work.join("live/empty"), fs::Permissions::from_mode(0o750)).unwrap();
-        fs::set_permissions(work.join("tmp/e/empty"), fs::Permissions::from_mode(0o700)).unwrap();
-        let plan = run.plan_entry("e").unwrap();
-        assert!(plan
-            .iter()
-            .any(|c| c.path == "empty" && c.action == PlannedAction::Replace));
-        fs::remove_dir_all(work).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_utf8_live_names_are_refused_without_lossy_collisions() {
-        use std::os::unix::ffi::OsStringExt;
-        let work = tempdir("native-name");
-        let source = MemSource(Default::default());
-        let run = run(&work, &source);
-        fs::create_dir_all(work.join("live")).unwrap();
-        let invalid = work
-            .join("live")
-            .join(std::ffi::OsString::from_vec(vec![0xff]));
-        assert!(matches!(
-            fingerprint_key(&work.join("live"), &invalid),
-            Err(RestoreError::HostilePath(_))
-        ));
-        match fs::write(&invalid, b"original") {
-            Ok(()) => {
-                assert!(matches!(
-                    run.plan_entry("e"),
-                    Err(RestoreError::HostilePath(_))
-                ));
-                assert_eq!(fs::read(invalid).unwrap(), b"original");
-            }
-            // APFS rejects invalid UTF-8 filenames at creation. The native-path
-            // conversion above still exercises the refusal needed on other Unix filesystems.
-            Err(error) => assert_eq!(error.raw_os_error(), Some(92), "{error}"),
-        }
-        fs::remove_dir_all(work).unwrap();
-    }
-
-    #[test]
-    fn committed_recovery_never_replaces_an_existing_kept_backup() {
-        let work = tempdir("existing-kept");
-        let source = MemSource(Default::default());
-        let mut run = run(&work, &source);
-        run.retain_backup_dir = Some(work.join("kept"));
-        fs::create_dir_all(work.join("kept/e")).unwrap();
-        fs::write(work.join("kept/e/first"), b"first original").unwrap();
-        fs::create_dir_all(work.join("undo/e")).unwrap();
-        fs::write(work.join("undo/e/second"), b"second original").unwrap();
-        let mut journal = MemJournal::from(BTreeMap::from([("e".into(), RestoreState::Committed)]));
-        let outcome = run.recover(&[], &mut journal).unwrap();
-        assert_eq!(
-            outcome.retained_unconsented_data[0].path,
-            work.join("undo/e")
-        );
-        assert_eq!(
-            fs::read(work.join("kept/e/first")).unwrap(),
-            b"first original"
-        );
-        assert_eq!(
-            fs::read(work.join("undo/e/second")).unwrap(),
-            b"second original"
-        );
-        fs::remove_dir_all(work).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn backup_placement_stat_failure_keeps_work_local_even_without_override() {
-        let work = tempdir("backup-stat");
-        let source = MemSource(Default::default());
-        let mut run = run(&work.join("unreadable-or-removed"), &source);
-        run.retain_backup_dir = Some(work.join("configured"));
-        assert_eq!(
-            run.backup_dir("e", false),
-            Some(run.work_dir.join("restore-backups"))
-        );
-        fs::remove_dir_all(work).unwrap();
-    }
-}
+#[path = "restore/regression_tests.rs"]
+mod regression_capture_restore;

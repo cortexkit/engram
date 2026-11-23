@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use crate::support;
-
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -17,7 +16,8 @@ use engram_worker_harness::{
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use subc_protocol::FrameType;
-
+#[path = "cloud_restore.rs"]
+mod cloud_restore;
 #[path = "session_v3_f1.rs"]
 mod session_v3_f1;
 

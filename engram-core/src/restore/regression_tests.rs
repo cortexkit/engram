@@ -1,0 +1,367 @@
+use super::tests::{tempdir, MemJournal, MemSource};
+use super::*;
+
+fn run<'a>(work: &Path, source: &'a MemSource) -> RestoreRun<'a> {
+    RestoreRun {
+        work_dir: work.to_path_buf(),
+        scratch_dirs: Default::default(),
+        targets: BTreeMap::from([
+            ("e".into(), work.join("live")),
+            ("z".into(), work.join("live-z")),
+        ]),
+        source,
+        retain_backup_dir: None,
+        unconsented_backup_dir: None,
+    }
+}
+
+#[test]
+fn journal_failure_before_install_leaves_live_untouched() {
+    struct FailJournal;
+    impl RestoreJournal for FailJournal {
+        fn preparation(&self, _: &str) -> Option<PreparedEntry> {
+            Some(PreparedEntry {
+                nodes: BTreeMap::from([(
+                    "new".into(),
+                    PreparedNode {
+                        digest: *blake3::hash(b"restored").as_bytes(),
+                        bytes: 8,
+                        symlink: false,
+                    },
+                )]),
+                original_absent: false,
+            })
+        }
+        fn record_preparation(
+            &mut self,
+            entry_id: &str,
+            state: RestoreState,
+            _: PreparedEntry,
+        ) -> Result<(), RestoreError> {
+            self.record(entry_id, state)
+        }
+        fn record(&mut self, _: &str, state: RestoreState) -> Result<(), RestoreError> {
+            if state == RestoreState::Installing {
+                return Err(RestoreError::JournalWrite(std::io::Error::other(
+                    "journal unavailable",
+                )));
+            }
+            Ok(())
+        }
+        fn states(&self) -> BTreeMap<String, RestoreState> {
+            BTreeMap::new()
+        }
+    }
+    let work = tempdir("journal-failure");
+    let source = MemSource(Default::default());
+    let run = run(&work, &source);
+    fs::create_dir_all(work.join("live")).unwrap();
+    fs::write(work.join("live/old"), b"original").unwrap();
+    fs::create_dir_all(work.join("tmp/e")).unwrap();
+    fs::write(work.join("tmp/e/new"), b"restored").unwrap();
+    let plan = run.plan_entry("e").unwrap();
+    assert!(run
+        .install_entry("e", &plan, &mut FailJournal, &|_| Ok(()))
+        .is_err());
+    assert_eq!(fs::read(work.join("live/old")).unwrap(), b"original");
+    assert!(!work.join("undo/e").exists());
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[test]
+fn selected_digest_mismatch_removes_partial_file() {
+    let root = tempdir("selected-bad-digest");
+    let (mut item, object) = super::tests::item_for("f", b"content", [9; 16]);
+    item.digest = [99; 32];
+    let source = MemSource(std::collections::HashMap::from([object]));
+    assert!(materialize_selected(
+        &[super::tests::entry("e", vec![item])],
+        None,
+        &source,
+        &root
+    )
+    .is_err());
+    assert!(!root.join("f").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn verification_refuses_conflicting_references_for_one_object_id() {
+    let (first, object) = super::tests::item_for("a", b"content", [9; 16]);
+    let mut second = first.clone();
+    second.path = "b".into();
+    let DataRef::Whole { obj } = &mut second.data[0] else {
+        unreachable!()
+    };
+    obj.digest = [99; 32];
+    let entry = super::tests::entry("e", vec![first, second]);
+    let source = MemSource(std::collections::HashMap::from([object]));
+    let plan = plan_entry_verification(&entry, &source);
+    assert_eq!(plan.failures.len(), 1);
+}
+
+#[test]
+fn prefix_conflicting_items_are_rejected() {
+    assert!(validate_restore_item_paths("e", ["a/b", "a"]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn prepared_reclaim_refuses_symlinked_tmp() {
+    let work = tempdir("reclaim-link");
+    let outside = tempdir("reclaim-outside");
+    fs::create_dir(outside.join("e")).unwrap();
+    fs::write(outside.join("e/only-copy"), b"secret").unwrap();
+    std::os::unix::fs::symlink(&outside, work.join("tmp")).unwrap();
+    assert!(reclaim_prepared_temp_root(&work, "e").is_err());
+    assert_eq!(fs::read(outside.join("e/only-copy")).unwrap(), b"secret");
+    fs::remove_dir_all(work).unwrap();
+    fs::remove_dir_all(outside).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_recovery_refuses_symlinked_undo_parent() {
+    let work = tempdir("recover-undo-link");
+    let outside = tempdir("recover-undo-victim");
+    let source = MemSource(Default::default());
+    let run = run(&work, &source);
+    fs::create_dir_all(outside.join("e")).unwrap();
+    fs::write(outside.join("e/only-copy"), b"external").unwrap();
+    std::os::unix::fs::symlink(&outside, work.join("undo")).unwrap();
+    let mut journal = MemJournal::from(BTreeMap::from([("e".into(), RestoreState::Installed)]));
+    assert!(matches!(
+        run.recover(&[], &mut journal),
+        Err(RestoreError::SymlinkInPath { .. })
+    ));
+    assert_eq!(fs::read(outside.join("e/only-copy")).unwrap(), b"external");
+    assert!(!work.join("live").exists());
+    fs::remove_dir_all(work).unwrap();
+    fs::remove_dir_all(outside).unwrap();
+}
+
+#[test]
+fn committed_recovery_clears_marker_after_undo_retirement_crash() {
+    let work = tempdir("retired-absence");
+    let source = MemSource(Default::default());
+    let run = run(&work, &source);
+    fs::create_dir_all(work.join("absence")).unwrap();
+    fs::write(work.join("absence/e"), b"1").unwrap();
+    // Crash after removing undo but before clearing the separately durable marker.
+    let mut journal = MemJournal::from(BTreeMap::from([("e".into(), RestoreState::Committed)]));
+    run.recover(&[], &mut journal).unwrap();
+    assert!(!work.join("absence/e").exists());
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[cfg(feature = "capture-db")]
+#[test]
+fn page_map_fetch_preserves_key_unavailable() {
+    struct MissingKey;
+    impl ChunkSource for MissingKey {
+        fn fetch(&self, _: &ObjRef, _: ObjectType) -> Result<Vec<u8>, RestoreError> {
+            Err(RestoreError::KeyUnavailable(7))
+        }
+    }
+    let (item, _) = super::tests::item_for("db", b"x", [1; 16]);
+    let (tip, _, _, _) = data_ref_parts(&item.data[0]);
+    assert!(matches!(
+        fetch_page_map(&MissingKey, tip),
+        Err(RestoreError::KeyUnavailable(7))
+    ));
+}
+
+#[test]
+fn recovery_discards_torn_marker_before_undo_publication() {
+    let work = tempdir("torn-marker");
+    let source = MemSource(Default::default());
+    let run = run(&work, &source);
+    fs::create_dir_all(work.join("absence")).unwrap();
+    fs::write(work.join("absence/e"), b"").unwrap();
+    // Crash after create/truncate of the marker, before writing its byte
+    // or publishing undo. Nothing has replaced the original live path.
+    let mut journal = MemJournal::from(BTreeMap::from([("e".into(), RestoreState::Installing)]));
+    journal.certify_absent("e");
+    run.recover(&[], &mut journal).unwrap();
+    assert!(!work.join("absence/e").exists());
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[test]
+fn crash_after_absence_marker_create_exposes_no_torn_marker_and_can_retry() {
+    let work = tempdir("marker-create-crash");
+    let source = MemSource(Default::default());
+    let run = run(&work, &source);
+    fs::create_dir_all(work.join("undo")).unwrap();
+    fs::create_dir_all(work.join("tmp/e")).unwrap();
+    fs::write(work.join("tmp/e/new"), b"restored").unwrap();
+    let mut journal = MemJournal::from(BTreeMap::from([("e".into(), RestoreState::Installing)]));
+    journal
+        .record_preparation(
+            "e",
+            RestoreState::Installing,
+            PreparedEntry {
+                nodes: BTreeMap::from([(
+                    "new".into(),
+                    PreparedNode {
+                        digest: *blake3::hash(b"restored").as_bytes(),
+                        bytes: 8,
+                        symlink: false,
+                    },
+                )]),
+                original_absent: true,
+            },
+        )
+        .unwrap();
+    let error = run.publish_absent_undo("e", |staged| {
+        // Process loss after create/truncate, before the marker byte is written.
+        assert_eq!(fs::metadata(staged.join("marker")).unwrap().len(), 0);
+        assert!(!work.join("absence/e").exists());
+        Err(std::io::Error::other("crash after marker create"))
+    });
+    assert!(error.is_err());
+    assert!(!work.join("undo/e").exists());
+    run.recover(&[], &mut journal).unwrap();
+    let plan = run.plan_entry("e").unwrap();
+    run.install_entry("e", &plan, &mut journal, &|_| Ok(()))
+        .unwrap();
+    assert_eq!(fs::read(work.join("live/new")).unwrap(), b"restored");
+    assert!(!work.join("absence/e").exists());
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[test]
+fn recovery_attempts_later_entries_after_io_failure() {
+    let work = tempdir("recover-all");
+    let source = MemSource(Default::default());
+    let run = run(&work, &source);
+    fs::create_dir_all(work.join("absence/e")).unwrap();
+    fs::create_dir_all(work.join("undo/e")).unwrap();
+    fs::create_dir_all(work.join("undo/z")).unwrap();
+    fs::write(work.join("undo/z/original"), b"old").unwrap();
+    let mut journal = MemJournal::from(BTreeMap::from([
+        ("e".into(), RestoreState::Installed),
+        ("z".into(), RestoreState::Installed),
+    ]));
+    assert!(run.recover(&[], &mut journal).is_err());
+    assert_eq!(fs::read(work.join("live-z/original")).unwrap(), b"old");
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn plans_include_sockets_and_empty_directory_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    // A short absolute root keeps the socket path under the platform's
+    // socket-name limit. On macOS `/tmp` is a symlink to `/private/tmp`,
+    // so name the real directory there; Linux has no `/private`.
+    let tmp_root = if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    };
+    let work = PathBuf::from(format!("{tmp_root}/eg-s-{}", std::process::id()));
+    fs::create_dir_all(&work).unwrap();
+    let source = MemSource(Default::default());
+    let run = run(&work, &source);
+    fs::create_dir_all(work.join("live/empty")).unwrap();
+    fs::set_permissions(work.join("live/empty"), fs::Permissions::from_mode(0o750)).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(work.join("live/socket")).unwrap();
+    let plan = run.plan_entry("e").unwrap();
+    assert!(plan
+        .iter()
+        .any(|c| c.path == "socket" && c.action == PlannedAction::Delete));
+    assert!(plan
+        .iter()
+        .any(|c| c.path == "empty" && c.action == PlannedAction::Delete));
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_mode_changes_are_destructive_plan_nodes() {
+    use std::os::unix::fs::PermissionsExt;
+    let work = tempdir("directory-mode");
+    let source = MemSource(Default::default());
+    let run = run(&work, &source);
+    fs::create_dir_all(work.join("live/empty")).unwrap();
+    fs::create_dir_all(work.join("tmp/e/empty")).unwrap();
+    fs::set_permissions(work.join("live/empty"), fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(work.join("tmp/e/empty"), fs::Permissions::from_mode(0o700)).unwrap();
+    let plan = run.plan_entry("e").unwrap();
+    assert!(plan
+        .iter()
+        .any(|c| c.path == "empty" && c.action == PlannedAction::Replace));
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_live_names_are_refused_without_lossy_collisions() {
+    use std::os::unix::ffi::OsStringExt;
+    let work = tempdir("native-name");
+    let source = MemSource(Default::default());
+    let run = run(&work, &source);
+    fs::create_dir_all(work.join("live")).unwrap();
+    let invalid = work
+        .join("live")
+        .join(std::ffi::OsString::from_vec(vec![0xff]));
+    assert!(matches!(
+        fingerprint_key(&work.join("live"), &invalid),
+        Err(RestoreError::HostilePath(_))
+    ));
+    match fs::write(&invalid, b"original") {
+        Ok(()) => {
+            assert!(matches!(
+                run.plan_entry("e"),
+                Err(RestoreError::HostilePath(_))
+            ));
+            assert_eq!(fs::read(invalid).unwrap(), b"original");
+        }
+        // The Apple File System rejects invalid UTF-8 filenames. The native-path
+        // conversion above still exercises the refusal needed on other Unix filesystems.
+        Err(error) => assert_eq!(error.raw_os_error(), Some(92), "{error}"),
+    }
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[test]
+fn committed_recovery_never_replaces_an_existing_kept_backup() {
+    let work = tempdir("existing-kept");
+    let source = MemSource(Default::default());
+    let mut run = run(&work, &source);
+    run.retain_backup_dir = Some(work.join("kept"));
+    fs::create_dir_all(work.join("kept/e")).unwrap();
+    fs::write(work.join("kept/e/first"), b"first original").unwrap();
+    fs::create_dir_all(work.join("undo/e")).unwrap();
+    fs::write(work.join("undo/e/second"), b"second original").unwrap();
+    let mut journal = MemJournal::from(BTreeMap::from([("e".into(), RestoreState::Committed)]));
+    let outcome = run.recover(&[], &mut journal).unwrap();
+    assert_eq!(
+        outcome.retained_unconsented_data[0].path,
+        work.join("undo/e")
+    );
+    assert_eq!(
+        fs::read(work.join("kept/e/first")).unwrap(),
+        b"first original"
+    );
+    assert_eq!(
+        fs::read(work.join("undo/e/second")).unwrap(),
+        b"second original"
+    );
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_placement_stat_failure_keeps_work_local_even_without_override() {
+    let work = tempdir("backup-stat");
+    let source = MemSource(Default::default());
+    let mut run = run(&work.join("unreadable-or-removed"), &source);
+    run.retain_backup_dir = Some(work.join("configured"));
+    assert_eq!(
+        run.backup_dir("e", false),
+        Some(run.work_dir.join("restore-backups"))
+    );
+    fs::remove_dir_all(work).unwrap();
+}
