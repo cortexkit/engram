@@ -225,10 +225,11 @@ pub(crate) fn lifecycle(
     Ok(Vec::new())
 }
 
-// The pre-removal Worker at 305e5f61 defined 0–14 and 20–23; 15–19
-// and 24–99 were reserved and never written. The whole retired namespace
-// has no executor now, except usage drain/seal (20/22) and the one-time
-// retired-table cleanups (98 and 99), which we keep.
+// Task kinds below 100 belong to the retired v2 cloud plane. Older Workers
+// wrote kinds 0–14 and 20–23; 15–19 and 24–99 were reserved and never
+// written. Nothing executes this namespace now except usage drain/seal
+// (20/22) and the one-time retired-table cleanups (98 and 99), which are
+// kept; every other kind below 100 is safe for the wipe to delete.
 const LEGACY_TASK_KINDS: std::ops::RangeInclusive<i64> = 0..=99;
 
 fn delete_raw_task(kind: i64) -> R<bool> {
