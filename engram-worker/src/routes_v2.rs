@@ -79,11 +79,6 @@ pub(super) async fn dispatch_sync<B: rows_sql::SqlBackend + 'static>(
         .unwrap_or_else(|| Response::error("not found", 404))
 }
 
-#[path = "agent_sync_routes.rs"]
-mod agent_sync_routes;
-#[cfg(test)]
-#[path = "agent_sync_tests.rs"]
-mod agent_sync_tests;
 #[path = "auth_routes.rs"]
 mod auth_routes;
 #[path = "cut_routes.rs"]
@@ -235,22 +230,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
 ) -> Option<Result<Response>> {
     let path = req.path();
     if let Err(error) = rows.prepare_publish_schema() {
-        if matches!(
-            path.trim_matches('/').split('/').nth(2),
-            Some("identity-log" | "record")
-        ) {
-            worker::console_error!("agent sync schema unavailable: {error}");
-            return Some(
-                Response::from_json(&serde_json::json!({"error":"unavailable"}))
-                    .map(|r| r.with_status(503)),
-            );
-        }
         return Some(crate::internal_error(&path, &error));
     }
     if req.method() == Method::Post && path.ends_with("/meter") {
         return Some(record_edge_meter(req, rows, account_do).await);
     }
-    if matches!(req.method(), Method::Post | Method::Delete) && !crate::is_agent_sync_path(&path) {
+    if matches!(req.method(), Method::Post | Method::Delete) && !crate::is_cut_path(&path) {
         if let Some(device) = req
             .headers()
             .get(crate::DEVICE_PSEUDONYM_HEADER)
@@ -265,9 +250,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 });
             }
         }
-    }
-    if let Some(response) = agent_sync_routes::dispatch(req, rows, account_do).await {
-        return Some(response);
     }
     #[cfg(feature = "test-hooks")]
     if let Some(response) = crate::v3::hooks::dispatch(req, rows, account_do).await {

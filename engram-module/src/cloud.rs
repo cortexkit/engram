@@ -154,51 +154,6 @@ impl std::fmt::Debug for TokenState {
 /// whichever path asks for it.
 const TOKEN_REFRESH_MARGIN_SECS: u64 = 90;
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct WorkerTokenKey {
-    base_url: String,
-    account_id: [u8; 16],
-    device_pseudonym: [u8; 16],
-    control_head: [u8; 32],
-}
-
-type WorkerTokenSlot = std::sync::Arc<std::sync::Mutex<Option<TokenState>>>;
-
-/// An opted-in CloudTarget is short-lived, but a device's token is not. Keep
-/// mint results process-wide, isolated by endpoint, account, device and head.
-/// Each slot serializes matching mints when the caller allows waiting;
-/// unrelated accounts never wait on one another's network requests.
-/// Each CloudTarget's captured credentials remain independent.
-fn worker_token_slot(base_url: &str, creds: &MintCreds) -> WorkerTokenSlot {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::BTreeMap<WorkerTokenKey, WorkerTokenSlot>>,
-    > = std::sync::OnceLock::new();
-    let mut cache = CACHE
-        .get_or_init(Default::default)
-        .lock()
-        .expect("shared worker token cache mutex");
-    let now = now_ms() / 1_000;
-    // Do not retain slots with expired cached tokens indefinitely. A slot in use
-    // cannot be removed while a mint or invalidation is working with it.
-    cache.retain(|_, slot| {
-        std::sync::Arc::strong_count(slot) > 1
-            || slot
-                .lock()
-                .expect("shared worker token slot mutex")
-                .as_ref()
-                .is_some_and(|state| state.exp_unix > now)
-    });
-    cache
-        .entry(WorkerTokenKey {
-            base_url: base_url.to_owned(),
-            account_id: creds.account_id,
-            device_pseudonym: creds.device_pseudonym,
-            control_head: creds.control_head,
-        })
-        .or_default()
-        .clone()
-}
-
 /// The device seed the mint credentials carry, held once per capture.
 ///
 /// The credentials live for the whole process and are cloned on every
@@ -296,7 +251,6 @@ pub struct CloudTarget {
     /// connect-phase hang wedged a publish for 30+ minutes).
     client: std::sync::Arc<std::sync::OnceLock<reqwest::blocking::Client>>,
     token: std::sync::Arc<std::sync::Mutex<Option<TokenState>>>,
-    share_worker_tokens: bool,
     mint_creds: std::sync::Arc<std::sync::Mutex<Option<MintCreds>>>,
     mint_attempt: std::sync::Arc<std::sync::Mutex<()>>,
     /// How `bearer()` recovers when its mid-run re-mint is refused for a stale
@@ -315,17 +269,11 @@ impl CloudTarget {
             attestation,
             client: std::sync::Arc::new(std::sync::OnceLock::new()),
             token: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            share_worker_tokens: false,
             mint_creds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             mint_attempt: std::sync::Arc::new(std::sync::Mutex::new(())),
             stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         }
-    }
-
-    pub(crate) fn with_shared_worker_tokens(mut self) -> Self {
-        self.share_worker_tokens = true;
-        self
     }
 
     /// Install the sync `bearer()` runs, once, when its mid-run re-mint is
@@ -554,9 +502,7 @@ impl CloudTarget {
         retry: bool,
     ) -> Result<String, CloudError> {
         if retry {
-            self.mint_worker_token_with(creds, true, |attempt| {
-                retrying("worker token mint", attempt)
-            })
+            self.mint_worker_token_with(creds, |attempt| retrying("worker token mint", attempt))
         } else {
             self.mint_worker_token_once(creds)
                 .map_err(AttemptError::into_cloud_error)
@@ -583,7 +529,7 @@ impl CloudTarget {
             return Ok(state.token.clone());
         }
         let mut transport = None;
-        let minted = self.mint_worker_token_with(creds, false, |attempt| {
+        let minted = self.mint_worker_token_with(creds, |attempt| {
             attempt().map_err(|error| match error {
                 AttemptError::Transport(detail) => {
                     transport = Some(detail.clone());
@@ -603,31 +549,10 @@ impl CloudTarget {
     fn mint_worker_token_with(
         &self,
         creds: &MintCreds,
-        wait_for_mint: bool,
         send: impl FnOnce(
             &mut dyn FnMut() -> Result<HttpReply, AttemptError>,
         ) -> Result<HttpReply, CloudError>,
     ) -> Result<String, CloudError> {
-        let slot = self
-            .share_worker_tokens
-            .then(|| worker_token_slot(&self.base_url, creds));
-        // A single-attempt client's request deadline must not include waiting
-        // behind another CloudTarget's longer mint timeout.
-        let mut shared = match slot.as_ref() {
-            Some(slot) if wait_for_mint => {
-                Some(slot.lock().expect("shared worker token slot mutex"))
-            }
-            Some(slot) => slot.try_lock().ok(),
-            None => None,
-        };
-        let now = now_ms() / 1_000;
-        if let Some(state) = shared.as_deref().and_then(Option::as_ref).filter(|state| {
-            state.exp_unix >= now.saturating_add(TOKEN_REFRESH_MARGIN_SECS)
-                && state.credentials == *creds
-        }) {
-            *self.token.lock().expect("worker token mutex") = Some(state.clone());
-            return Ok(state.token.clone());
-        }
         let key = ed25519_dalek::SigningKey::from_bytes(creds.device_seed.bytes());
         let url = format!("{}/a/{}/auth", self.base_url, hex(&creds.account_id));
         // Every attempt signs a fresh request. The Worker records each mint's
@@ -679,10 +604,7 @@ impl CloudTarget {
             exp_unix,
             credentials: creds.clone(),
         };
-        *self.token.lock().expect("worker token mutex") = Some(state.clone());
-        if let Some(shared) = shared.as_deref_mut() {
-            *shared = Some(state);
-        }
+        *self.token.lock().expect("worker token mutex") = Some(state);
         Ok(token)
     }
 
@@ -791,18 +713,7 @@ impl CloudTarget {
     }
 
     pub fn discard_worker_token(&self) {
-        let discarded = self.token.lock().expect("worker token mutex").take();
-        if let Some(discarded) = discarded.filter(|_| self.share_worker_tokens) {
-            let slot = worker_token_slot(&self.base_url, &discarded.credentials);
-            let mut shared = slot.lock().expect("shared worker token slot mutex");
-            // A different CloudTarget may already have replaced the refused token.
-            if shared
-                .as_ref()
-                .is_some_and(|state| state.token == discarded.token)
-            {
-                *shared = None;
-            }
-        }
+        self.token.lock().expect("worker token mutex").take();
     }
 
     /// Structural stale-credential detection for cached worker tokens.
@@ -1940,7 +1851,6 @@ impl CloudTarget {
             attestation: self.attestation.clone(),
             client: std::sync::Arc::new(std::sync::OnceLock::from(client)),
             token: std::sync::Arc::new(std::sync::Mutex::new(inherited)),
-            share_worker_tokens: false,
             mint_creds: std::sync::Arc::new(std::sync::Mutex::new(Some(creds.clone()))),
             mint_attempt: std::sync::Arc::new(std::sync::Mutex::new(())),
             stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -1952,9 +1862,8 @@ impl CloudTarget {
         Ok(target)
     }
 
-    /// Send an agent-sync request. Cuts use PUT for first-write-wins receipts;
-    /// identity-log and record mutations use POST.
-    pub fn agent_sync_request(
+    /// Send a cloud cut read or first-write-wins receipt.
+    pub fn cut_request(
         &self,
         account_id: [u8; 16],
         path: &str,
@@ -1962,13 +1871,11 @@ impl CloudTarget {
     ) -> Result<serde_json::Value, CloudError> {
         let url = format!("{}/a/{}/{}", self.base_url, hex(&account_id), path);
         let request = match body {
-            Some(body) => (if path.starts_with("cut/") {
-                self.client().put(url)
-            } else {
-                self.client().post(url)
-            })
-            .header("content-type", "application/octet-stream")
-            .body(body),
+            Some(body) => self
+                .client()
+                .put(url)
+                .header("content-type", "application/octet-stream")
+                .body(body),
             None => self.client().get(url),
         };
         let reply = exchange(
@@ -1981,7 +1888,7 @@ impl CloudTarget {
             return Err(CloudError::Rejected(reply.status, reply.error_text()));
         }
         serde_json::from_slice(&reply.body)
-            .map_err(|error| CloudError::Http(format!("bad agent-sync response: {error}")))
+            .map_err(|error| CloudError::Http(format!("bad cut response: {error}")))
     }
 
     pub(crate) fn session_runtime(
@@ -2648,8 +2555,7 @@ fn retry_on_failure<T>(
 /// another name, and an operation that may be resent loses nothing by asking
 /// again. If every attempt ends that way, the last such answer is returned as
 /// is. A 503 stays a verdict: the Worker sends it itself as a typed
-/// "unavailable" answer that callers act on (agent-sync falls back to its
-/// cached claim, a purge poll reports the follow-up in progress).
+/// "unavailable" answer; for example, a purge poll reports follow-up in progress.
 fn retrying<T>(
     what: &str,
     attempt: impl FnMut() -> Result<T, AttemptError>,
@@ -4548,111 +4454,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_sync_http_contract_binary_mutations_and_reads() {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            for (method, path, payload, status, response) in [
-                (
-                    "POST",
-                    "identity-log/append",
-                    Some(vec![0, 255, 1]),
-                    "200 OK",
-                    r#"{"position":1,"replayed":false}"#,
-                ),
-                (
-                    "GET",
-                    "identity-log?after=0&limit=128",
-                    None,
-                    "200 OK",
-                    r#"{"head":0,"entries":[]}"#,
-                ),
-                (
-                    "POST",
-                    "record/cas",
-                    Some(vec![4, 0, 255]),
-                    "200 OK",
-                    r#"{"version":1,"replayed":false}"#,
-                ),
-                ("GET", "record/abcd", None, "200 OK", r#"{"version":0}"#),
-            ] {
-                let mut stream = accept_test_connection(&listener);
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .unwrap();
-                let mut request = Vec::new();
-                let header_end = loop {
-                    let mut buffer = [0; 1024];
-                    let count = stream.read(&mut buffer).unwrap();
-                    assert!(count > 0);
-                    request.extend_from_slice(&buffer[..count]);
-                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break end + 4;
-                    }
-                };
-                let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
-                assert!(headers.starts_with(&format!(
-                    "{} /a/{}/{} http/1.1",
-                    method.to_ascii_lowercase(),
-                    hex(&[2; 16]),
-                    path
-                )));
-                assert!(headers.contains("authorization: bearer worker-token"));
-                if let Some(payload) = payload {
-                    assert!(headers.contains("content-type: application/octet-stream"));
-                    while request.len() < header_end + payload.len() {
-                        let mut buffer = [0; 1024];
-                        let count = stream.read(&mut buffer).unwrap();
-                        assert!(count > 0);
-                        request.extend_from_slice(&buffer[..count]);
-                    }
-                    assert_eq!(&request[header_end..], payload);
-                }
-                write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
-            }
-        });
-        let target = CloudTarget::new(format!("http://{address}"), "expired-jwt".into(), None);
-        let credentials = MintCreds {
-            device_seed: [1; 32].into(),
-            account_id: [2; 16],
-            control_head: [3; 32],
-            account_generation: 0,
-            device_pseudonym: [3; 16],
-        };
-        *target.mint_creds.lock().unwrap() = Some(credentials.clone());
-        *target.token.lock().unwrap() = Some(TokenState {
-            token: "worker-token".into(),
-            exp_unix: u64::MAX,
-            credentials,
-        });
-        assert_eq!(
-            target
-                .agent_sync_request([2; 16], "identity-log/append", Some(vec![0, 255, 1]))
-                .unwrap()["position"],
-            1
-        );
-        assert_eq!(
-            target
-                .agent_sync_request([2; 16], "identity-log?after=0&limit=128", None)
-                .unwrap()["head"],
-            0
-        );
-        assert_eq!(
-            target
-                .agent_sync_request([2; 16], "record/cas", Some(vec![4, 0, 255]))
-                .unwrap()["version"],
-            1
-        );
-        assert_eq!(
-            target
-                .agent_sync_request([2; 16], "record/abcd", None)
-                .unwrap()["version"],
-            0
-        );
-        engram_worker_harness::join_test_thread(server).unwrap();
-    }
-
-    #[test]
     fn generation_listing_sends_only_route_accepted_parameters() {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
@@ -5314,54 +5115,6 @@ mod tests {
             account_generation: 4,
             device_pseudonym: [5; 16],
         }
-    }
-
-    #[test]
-    fn shared_worker_token_cache_mints_again_after_the_control_head_changes() {
-        let new_token = FAR_FUTURE_WORKER_TOKEN.replace(".sig", ".new");
-        let local_token = FAR_FUTURE_WORKER_TOKEN.replace(".sig", ".local");
-        let (target, server) = scripted_server(
-            [
-                FAR_FUTURE_WORKER_TOKEN,
-                new_token.as_str(),
-                local_token.as_str(),
-            ]
-            .into_iter()
-            .map(|token| json_step(200, serde_json::json!({"token": token})))
-            .collect(),
-        );
-        let target = target.with_shared_worker_tokens();
-        let old_head = keystore_at([3; 32]);
-        assert_eq!(
-            target.ensure_worker_token(&old_head).unwrap(),
-            FAR_FUTURE_WORKER_TOKEN
-        );
-        let next = CloudTarget::new(target.base_url.clone(), String::new(), None)
-            .with_shared_worker_tokens();
-        assert_eq!(
-            next.ensure_worker_token(&old_head).unwrap(),
-            FAR_FUTURE_WORKER_TOKEN
-        );
-        let changed = CloudTarget::new(target.base_url.clone(), String::new(), None)
-            .with_shared_worker_tokens();
-        assert_eq!(
-            changed.ensure_worker_token(&keystore_at([6; 32])).unwrap(),
-            new_token
-        );
-        let local = CloudTarget::new(target.base_url.clone(), String::new(), None);
-        assert_eq!(
-            local.ensure_worker_token(&keystore_at([6; 32])).unwrap(),
-            local_token
-        );
-        let seen = engram_worker_harness::join_test_thread(server).unwrap();
-        assert_eq!(
-            seen.len(),
-            3,
-            "one mint per shared head, plus the target-local mint"
-        );
-        assert!(seen
-            .iter()
-            .all(|(method, path, _)| method == "POST" && path.ends_with("/auth")));
     }
 
     #[test]

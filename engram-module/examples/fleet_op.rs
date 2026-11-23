@@ -120,7 +120,7 @@ async fn run(connection_path: &Path, method: &str, params: Value) -> OpResult<Va
         json!({
             "op": "route.open",
             // FLEET_OP_SERVICE=<service_id> opens one of engram's internal
-            // services (for example agent-sync) instead of the management surface.
+            // services (for example session-door) instead of the management surface.
             "target": match std::env::var("FLEET_OP_SERVICE") {
                 Ok(service_id) => RouteTarget::InternalService {
                     module_id: "engram".into(),

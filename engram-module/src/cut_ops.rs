@@ -2,8 +2,8 @@
 //! session containers between devices using engram's session upload and lease
 //! machinery.
 
-use crate::agent_sync::{invalid_field, unknown_method};
-use crate::{agent_sync, session, EngramState};
+use crate::cloud_cut::{invalid_field, unknown_method};
+use crate::{cloud_cut, session, EngramState};
 use engram_core::{
     agent_sync::{CutBody, CutKind},
     cut::{self, CutItem},
@@ -171,8 +171,8 @@ pub(crate) fn read_cloud(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
             Err(refusal("cut_not_published"))
         }
         // A seal row, even with a publication flag, is not an authenticated manifest.
-        Some(_) => agent_sync::cut_read(state, id),
-        None => agent_sync::cut_read_unknown(state, id),
+        Some(_) => cloud_cut::cut_read(state, id),
+        None => cloud_cut::cut_read_unknown(state, id),
     }
 }
 
@@ -189,7 +189,7 @@ pub(crate) fn cut_not_published_on_miss(error: Value) -> Value {
 }
 
 fn incoming(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
-    incoming_with(state, id, || agent_sync::cut_read(state, id))
+    incoming_with(state, id, || cloud_cut::cut_read(state, id))
 }
 /// `incoming` with the cloud manifest read supplied by the caller, so tests
 /// can hand it a manifest without a Worker.
@@ -361,8 +361,8 @@ pub(crate) fn execute_with_identity(
                 id,
                 plane,
                 ks.device_pseudonym,
-                || agent_sync::cut_read(state, id),
-                |author| agent_sync::cut_write(state, id, CutKind::Abort, &[], author),
+                || cloud_cut::cut_read(state, id),
+                |author| cloud_cut::cut_write(state, id, CutKind::Abort, &[], author),
                 |session| forced_fold(state, &target, &ks, session),
             )
         }
@@ -370,13 +370,13 @@ pub(crate) fn execute_with_identity(
         "cut.status" => match store.session_cut(id).map_err(storage)? {
             Some(row) => Ok(status(&row)),
             None => {
-                agent_sync::cut_read_unknown(state, id)?;
+                cloud_cut::cut_read_unknown(state, id)?;
                 Ok(json!({"state":"published"}))
             }
         },
         "cut.abort" => {
             let current = abort_with(store, id, |author| {
-                agent_sync::cut_write(state, id, CutKind::Abort, &[], author)
+                cloud_cut::cut_write(state, id, CutKind::Abort, &[], author)
             })?;
             Ok(json!({"handoff":"aborted","state":current.state}))
         }
@@ -899,14 +899,14 @@ fn cover<T: session::lease_driver::LeaseTransport>(
     if current.state != CutState::Pending || !current.publish_sent {
         return Ok(());
     }
-    match agent_sync::cut_write(
+    match cloud_cut::cut_write(
         state,
         current.cut_id,
         CutKind::Manifest,
         &items(&current)?,
         current.author,
     ) {
-        Ok(_) => match agent_sync::cut_read(state, current.cut_id) {
+        Ok(_) => match cloud_cut::cut_read(state, current.cut_id) {
             Ok(body) if cut::items_digest(&body.items).map_err(storage)? == current.digest => {
                 store
                     .resolve_session_cut(current.cut_id, CutState::Published, None)
@@ -1270,7 +1270,7 @@ mod tests {
         let mut bad = item.clone();
         bad["stream"] = json!("host");
         let bad_item =
-            crate::agent_sync::error_body(parse_items(&json!({"items":[bad]})).unwrap_err());
+            crate::cloud_cut::error_body(parse_items(&json!({"items":[bad]})).unwrap_err());
         assert_eq!(bad_item["code"], "invalid_request");
         assert_eq!(
             bad_item["detail"],
@@ -1282,7 +1282,7 @@ mod tests {
             vec![],
             "an empty item list is a valid cut"
         );
-        let missing = crate::agent_sync::error_body(parse_items(&json!({})).unwrap_err());
+        let missing = crate::cloud_cut::error_body(parse_items(&json!({})).unwrap_err());
         assert_eq!(missing["detail"], json!({"field":"items"}));
         let progress_rows = BTreeMap::from([
             ("a".into(), "released".into()),

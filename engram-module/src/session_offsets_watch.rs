@@ -128,10 +128,10 @@ pub(crate) async fn start(
             .ok_or_else(|| json!({"error":"caller_forbidden"}))?;
         let stream = session_door::stream(binding.principal.as_ref(), binding.scoped)?;
         if !frame.header.flags.is_subscription() {
-            return Err(crate::agent_sync::invalid_field("subscription"));
+            return Err(crate::cloud_cut::invalid_field("subscription"));
         }
         let session = EngramState::session_ref(&params)
-            .map_err(|_| crate::agent_sync::invalid_field("sessionRef"))?;
+            .map_err(|_| crate::cloud_cut::invalid_field("sessionRef"))?;
         Ok((session, stream))
     })();
     let (session, stream) = match admitted {
@@ -141,7 +141,7 @@ pub(crate) async fn start(
                 writer,
                 &frame,
                 FrameType::Error,
-                crate::agent_sync::error_body(error),
+                crate::cloud_cut::error_body(error),
             )
             .await
         }
@@ -162,7 +162,7 @@ pub(crate) async fn start(
             writer,
             &frame,
             FrameType::Error,
-            crate::agent_sync::error_body(crate::agent_sync::invalid_field("corr")),
+            crate::cloud_cut::error_body(crate::cloud_cut::invalid_field("corr")),
         )
         .await;
     }
@@ -191,7 +191,7 @@ async fn run(
             writer,
             frame,
             FrameType::Error,
-            crate::agent_sync::error_body(json!({"error":"unavailable"})),
+            crate::cloud_cut::error_body(json!({"error":"unavailable"})),
         )
         .await;
     };
@@ -225,7 +225,7 @@ async fn run(
                     writer,
                     frame,
                     FrameType::Error,
-                    crate::agent_sync::error_body(error),
+                    crate::cloud_cut::error_body(error),
                 )
                 .await
             }

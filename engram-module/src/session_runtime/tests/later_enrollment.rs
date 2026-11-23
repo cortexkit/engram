@@ -1190,7 +1190,7 @@ fn hub_rows_skip_cloud_reads_and_a_delayed_cloud_accept_cannot_lift_a_hub_latch(
         end_offset: 4,
         digest: sha.finish(),
     };
-    agent_sync::cut_write(
+    cloud_cut::cut_write(
         &source,
         cut,
         CutKind::Manifest,

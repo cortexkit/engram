@@ -6218,8 +6218,7 @@ async fn await_cut(
 /// An agent with no sessions moves with a cut naming no items. Every step of
 /// the move must work for it against the real Worker: seal and publish on A,
 /// read and status on B, handoff on A, takeover and accept on B, plus retry,
-/// id reuse and abort. Refusals for a cut call sent to the agent-sync
-/// service and for a missing cutId must name their cause on the wire.
+/// id reuse and abort. A missing cutId must name the parameter on the wire.
 #[test]
 fn cut_zero_item_move_two_device_real_worker() {
     if crate::support::run_as_ckdev_test() {
@@ -6252,22 +6251,6 @@ fn cut_zero_item_move_two_device_real_worker() {
             let cut_id = [0x91; 16];
             let cut = json!({"cutId":hex(&cut_id)});
             let seal = json!({"cutId":hex(&cut_id),"items":[]});
-            // agent-sync serves no cut methods; the refusal says so by name.
-            let identity: Value = serde_json::from_slice(
-                &std::fs::read(a.connection_file_path.with_extension("entorhinal.identity"))
-                    .unwrap(),
-            )
-            .unwrap();
-            let mut a_sync = support::connect_consumer(&a.connection_file_path).await;
-            let a_sync_route =
-                open_service_route(&mut a_sync, Some(identity), "agent-sync", None).await;
-            let wrong = rpc_error(&mut a_sync, a_sync_route, 10, "cut.seal", seal.clone()).await;
-            assert_eq!(wrong["code"], "invalid_request");
-            assert_eq!(
-                wrong["detail"],
-                json!({"method":"cut.seal","service":"agent-sync"}),
-                "wrong-service refusal: {wrong}"
-            );
             let missing =
                 rpc_error(&mut a_cut, a_cut_route, 11, "cut.seal", json!({"items":[]})).await;
             assert_eq!(missing["code"], "invalid_request");
@@ -6373,7 +6356,7 @@ fn cut_zero_item_move_two_device_real_worker() {
                 .await["result"]["handoff"]["state"],
                 "aborted"
             );
-            drop((a_module, b_module, a_ent, b_ent, a_sync));
+            drop((a_module, b_module, a_ent, b_ent));
         });
 }
 

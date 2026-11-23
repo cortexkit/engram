@@ -266,32 +266,23 @@ pub(crate) fn content_length_exceeds(declared: Option<u64>, limit: u64) -> bool 
     matches!(declared, Some(n) if n > limit)
 }
 
-pub(crate) fn is_agent_sync_path(path: &str) -> bool {
-    matches!(
-        path.trim_matches('/').split('/').nth(2),
-        Some("identity-log" | "record" | "cut")
-    )
+pub(crate) fn is_cut_path(path: &str) -> bool {
+    matches!(path.trim_matches('/').split('/').nth(2), Some("cut"))
 }
 /// Routes whose oversize bodies get a typed 413
 /// `{"error":"too_large","field":"body"}` that the module maps to its own
 /// refusal, rather than a plain-text 413.
 fn account_route_typed_too_large(route: &str) -> bool {
-    matches!(route, "identity-log" | "record" | "cut")
+    route == "cut"
 }
 
-pub(crate) fn agent_sync_unavailable() -> Result<Response> {
+pub(crate) fn cut_unavailable() -> Result<Response> {
     Ok(Response::from_json(&serde_json::json!({"error":"unavailable"}))?.with_status(503))
 }
 
 fn account_route_content_length_limit(route: &str) -> Option<u64> {
     if route == "session-index" {
         return Some(510);
-    }
-    if route == "record" {
-        return Some(engram_core::agent_sync::limits::RECORD_BODY_CAP as u64);
-    }
-    if route == "identity-log" {
-        return Some(engram_core::agent_sync::limits::WORKER_BODY_CAP as u64);
     }
     if route == "cut" {
         return Some(engram_core::agent_sync::limits::CUT_MANIFEST_BODY_CAP as u64);
@@ -355,7 +346,7 @@ mod guard_tests {
             classify_edge_route(&Method::Put, &["a", "id", "cut", &cut, "extra"]),
             EdgeRoute::NotFound
         );
-        assert!(super::is_agent_sync_path(&format!("/a/id/cut/{cut}")));
+        assert!(super::is_cut_path(&format!("/a/id/cut/{cut}")));
     }
 
     #[test]
@@ -431,9 +422,9 @@ mod guard_tests {
     }
 
     #[test]
-    fn streamed_agent_sync_body_stops_at_cap_plus_one() {
+    fn streamed_cut_body_stops_at_cap_plus_one() {
         use futures_util::{stream, StreamExt};
-        let cap = engram_core::agent_sync::limits::WORKER_BODY_CAP;
+        let cap = engram_core::agent_sync::limits::CUT_MANIFEST_BODY_CAP;
         let consumed = std::cell::Cell::new(0);
         let stream = stream::iter(vec![Ok(vec![0; cap]), Ok(vec![0; 1]), Ok(vec![0; cap * 2])])
             .inspect(|_| consumed.set(consumed.get() + 1));
@@ -454,45 +445,13 @@ mod guard_tests {
     }
 
     #[test]
-    fn agent_sync_route_policy_and_body_caps() {
-        use crate::auth::CredentialProfile;
-        let cap = engram_core::agent_sync::limits::WORKER_BODY_CAP as u64;
-        for route in ["identity-log", "record"] {
-            let expected_cap = if route == "record" {
-                engram_core::agent_sync::limits::RECORD_BODY_CAP as u64
-            } else {
-                cap
-            };
-            assert_eq!(
-                account_route_content_length_limit(route),
-                Some(expected_cap)
-            );
-            assert!(super::is_agent_sync_path(&format!("/a/id/{route}/op")));
-            assert_eq!(
-                account_route_credential_denial(CredentialProfile::AccountJwt, route),
-                Some("device_token_required")
-            );
-            assert_eq!(
-                account_route_credential_denial(CredentialProfile::WorkerToken, route),
-                None
-            );
-        }
-        assert!(!content_length_exceeds(Some(cap), cap));
-        assert!(content_length_exceeds(Some(cap + 1), cap));
-        assert!(!content_length_exceeds(None, cap));
+    fn retired_agent_sync_paths_have_no_edge_route() {
         for (method, path) in [
             (Method::Post, vec!["a", "id", "identity-log", "append"]),
             (Method::Get, vec!["a", "id", "identity-log"]),
             (Method::Get, vec!["a", "id", "record", "abcd"]),
             (Method::Post, vec!["a", "id", "record", "read_many"]),
             (Method::Post, vec!["a", "id", "record", "cas"]),
-        ] {
-            assert!(matches!(
-                classify_edge_route(&method, &path),
-                EdgeRoute::AccountDo { .. }
-            ));
-        }
-        for (method, path) in [
             (Method::Post, vec!["a", "id", "claim", "change"]),
             (Method::Get, vec!["a", "id", "claim", "abcd"]),
         ] {
@@ -501,16 +460,6 @@ mod guard_tests {
                 EdgeRoute::NotFound
             ));
         }
-        let r = engram_core::agent_sync::MutationRequest::decode(&vec![0; cap as usize + 1]);
-        assert!(matches!(
-            r,
-            Err(engram_core::agent_sync::Error::TooLarge { field: "body", .. })
-        ));
-
-        for route in ["identity-log", "record", "cut"] {
-            assert!(super::account_route_typed_too_large(route), "{route} 413");
-        }
-        assert!(!super::account_route_typed_too_large("publish"));
     }
 
     #[test]
@@ -1049,28 +998,6 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
                 operation,
             }
         }
-        (Method::Get, ["a", account_id, "identity-log"]) => EdgeRoute::AccountDo {
-            account_id,
-            route: "identity-log",
-            trailing_segment: None,
-        },
-        (Method::Post, ["a", account_id, "identity-log", "append"]) => EdgeRoute::AccountDo {
-            account_id,
-            route: "identity-log",
-            trailing_segment: Some("append"),
-        },
-        (Method::Get, ["a", account_id, "record", key]) => EdgeRoute::AccountDo {
-            account_id,
-            route: "record",
-            trailing_segment: Some(key),
-        },
-        (Method::Post, ["a", account_id, "record", operation @ ("read_many" | "cas")]) => {
-            EdgeRoute::AccountDo {
-                account_id,
-                route: "record",
-                trailing_segment: Some(operation),
-            }
-        }
         (Method::Get, ["health"]) => EdgeRoute::Health,
         (Method::Get, [".well-known", "jwks.json"]) => EdgeRoute::Jwks,
         (
@@ -1125,9 +1052,9 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let path = req.path();
     match fetch_inner(req, env, ctx).await {
         Ok(response) => Ok(response),
-        Err(error) if is_agent_sync_path(&path) => {
-            console_error!("agent sync edge request unavailable: {error}");
-            agent_sync_unavailable()
+        Err(error) if is_cut_path(&path) => {
+            console_error!("cut edge request unavailable: {error}");
+            cut_unavailable()
         }
         Err(error) => internal_error(&format!("edge {method} {path}"), &error),
     }
@@ -1235,8 +1162,8 @@ pub(crate) fn account_route_credential_denial(
         (auth::CredentialProfile::WorkerToken, "recovery") => Some("worker_token_forbidden"),
         (
             auth::CredentialProfile::AccountJwt,
-            "publish" | "roster" | "restore" | "session" | "generations" | "purge" | "identity-log"
-            | "record" | "session-index" | "cut",
+            "publish" | "roster" | "restore" | "session" | "generations" | "purge"
+            | "session-index" | "cut",
         ) => Some("device_token_required"),
         _ => None,
     }

@@ -516,7 +516,7 @@ fn seal_checks_whole_containers_and_self_receiver_and_fences_unlisted_new_stream
         .unwrap_err();
     assert_eq!(error["error"], "invalid_request");
     assert_eq!(
-        crate::agent_sync::error_body(error)["detail"]["field"],
+        crate::cloud_cut::error_body(error)["detail"]["field"],
         "receiver"
     );
     seal(&state, ID, &items).unwrap();

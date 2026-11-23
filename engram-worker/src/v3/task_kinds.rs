@@ -12,3 +12,5 @@ pub(crate) const SESSION_INDEX_EXPIRY: i64 = 121;
 pub(crate) const RETIRED_STREAM_CLEANUP: i64 = 99;
 /// Late-upload drain after a backup wipe; see `v3::wipe::drain`.
 pub(crate) const BACKUP_WIPE_DRAIN: i64 = 130;
+/// One-time cleanup of the former identity log, records and claims.
+pub(crate) const RETIRED_AGENT_SYNC_CLEANUP: i64 = 98;
