@@ -940,6 +940,7 @@ impl LeaseDriver<CloudLeaseTransport> {
             .signed_read(self.session_ref)
             .map_err(DriverError::Transport)?;
         if read.holder != self.transport.holder() && read.holder != [0; 16] {
+            self.store.invalidate_session_history(self.session_ref)?;
             return Err(DriverError::ForeignHolder);
         }
 
@@ -960,6 +961,12 @@ impl LeaseDriver<CloudLeaseTransport> {
                 // No process-local acquire id can prove a previous process's
                 // bind. Retry the fenced bind without opening admission.
                 self.apply(LeaseEvent::AcquireTimedOut)?;
+                if matches!(
+                    error,
+                    TransportError::ForeignHolder | TransportError::HandedOff
+                ) {
+                    self.store.invalidate_session_history(self.session_ref)?;
+                }
                 Err(if error == TransportError::ForeignHolder {
                     DriverError::ForeignHolder
                 } else {
@@ -1316,7 +1323,7 @@ impl CloudTokenCasPublisher<'_> {
                 && c.head.token_digest == Some(Hex(digest))
                 && c.head.header_hash == Some(Hex(hash))
         }) {
-            return self.record_v3_cas(&request);
+            return self.record_v3_cas(&request, None);
         }
         self.store
             .put_session_cas_intent_v3(self.session_ref, &encoded)
@@ -1446,7 +1453,9 @@ impl CloudTokenCasPublisher<'_> {
                     .lock()
                     .expect("device lease")
                     .traffic(started);
-                self.record_v3_cas(&request)
+                let history =
+                    self.writer_history_receipt(&request, current.as_ref(), hash, closure_digest);
+                self.record_v3_cas(&request, history.as_ref())
             }
             Err(error) => {
                 let (_, current) =
@@ -1458,7 +1467,7 @@ impl CloudTokenCasPublisher<'_> {
                         && c.head.token_digest == Some(Hex(digest))
                         && c.head.header_hash == Some(Hex(hash))
                 }) {
-                    self.record_v3_cas(&request)
+                    self.record_v3_cas(&request, None)
                 } else {
                     let error = upload_cloud_error(error);
                     if error == UploadError::ClaimExpired {
@@ -1514,9 +1523,63 @@ impl CloudTokenCasPublisher<'_> {
         Ok(())
     }
 
+    fn writer_history_receipt(
+        &self,
+        request: &engram_core::cloud::session_gateway::TokenCasRequest,
+        previous: Option<&engram_core::cloud::v3::session::Container>,
+        header_hash: [u8; 32],
+        closure_digest: [u8; 16],
+    ) -> Option<engram_store::SessionHistoryReceipt> {
+        let key = ed25519_dalek::SigningKey::from_bytes(&self.keystore.device_seed).verifying_key();
+        let header = &request.ancestry_header;
+        let device = self.keystore.device_pseudonym;
+        if header.body.holder != device || !header.verify(&key) {
+            return None;
+        }
+        // A successful compare-and-swap proves the Worker checked our upload receipts
+        // for every added object. A previous head is reusable only if its
+        // own receipt still proves the unchanged prefix in our local index.
+        let from = if header.body.token_seq == 1 && previous.is_none_or(|c| c.head.seq == 0) {
+            0
+        } else {
+            let previous = previous?;
+            let receipt = self
+                .store
+                .session_history_receipt(self.session_ref)
+                .ok()??;
+            if previous.head.seq.checked_add(1)? != header.body.token_seq
+                || previous.head.seq != receipt.token_seq
+                || previous.head.token_object_id.map(|id| id.0) != Some(receipt.token_id)
+                || previous.head.token_digest.map(|hash| hash.0) != Some(receipt.token_hash)
+                || previous.head.header_hash.map(|hash| hash.0) != Some(receipt.header_hash)
+                || previous.closure_digest.0 != receipt.closure_digest
+                || receipt.device != device
+            {
+                return None;
+            }
+            receipt.covered_seq
+        };
+        let through = header.body.last_seq;
+        let streams = self
+            .store
+            .settled_writer_history_streams(self.session_ref, from, through)
+            .ok()??;
+        Some(engram_store::SessionHistoryReceipt {
+            token_id: request.new_blob.object_id,
+            token_seq: header.body.token_seq,
+            token_hash: request.new_blob.object_b3(),
+            header_hash,
+            closure_digest,
+            device,
+            covered_seq: through,
+            streams,
+        })
+    }
+
     fn record_v3_cas(
         &self,
         request: &engram_core::cloud::session_gateway::TokenCasRequest,
+        history: Option<&engram_store::SessionHistoryReceipt>,
     ) -> Result<(), UploadError> {
         let _lane = crate::FOLD_RECOVERY_LANE
             .lock()
@@ -1586,13 +1649,14 @@ impl CloudTokenCasPublisher<'_> {
             .map_err(|e| UploadError::Rejected(e.to_string()))?;
         }
         self.store
-            .complete_session_cas_v3(
+            .complete_session_cas_with_history(
                 self.session_ref,
                 &encoded,
                 request.new_blob.object_id,
                 request.ancestry_header.body.token_seq,
                 &request.protected_union,
                 &serde_json::to_vec(&journal).map_err(|e| UploadError::Rejected(e.to_string()))?,
+                history,
             )
             .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;
         if self

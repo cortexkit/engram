@@ -151,6 +151,179 @@ fn restart_recovery_waits_only_for_previous_instance_expiry_real_worker() {
 
 #[test]
 fn restart_recovery_twelve_sessions_with_history_real_worker() {
+    restart_recovery_with_history(1, 64 * 1024, std::time::Duration::from_secs(135));
+}
+
+#[test]
+#[ignore = "production-scale history transfer and wall-clock lease expiry"]
+fn restart_recovery_twelve_large_histories_real_worker() {
+    restart_recovery_with_history(24, 100 * 1024 * 1024, std::time::Duration::from_secs(480));
+}
+
+fn restart_read_inventory(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session: [u8; 16],
+    mut add: impl FnMut([u8; 16], usize),
+) {
+    use engram_core::commit::{SessionIndexChildKind as ChildKind, SessionIndexLevel as Level};
+    let (blob, token) = read_current_session_token(target, ks, session)
+        .unwrap()
+        .unwrap();
+    add(blob.object_id, 0);
+    let status = target.session_status(ks.account_id, session).unwrap();
+    for archive in session_archive_ids(&status).unwrap() {
+        add(archive, 1);
+    }
+    for tail in token.body.tails {
+        add(tail.object_id, 2);
+    }
+    let Some(reference) = token.body.folded_commit else {
+        return;
+    };
+    add(reference.object_id, 0);
+    let commit = session::state::read_authenticated_commit(target, ks, &reference, None).unwrap();
+    let history = commit.history();
+    if let Some(slab) = &history.open_slab {
+        add(slab.object_id, 2);
+    }
+    let mut leaves = history.open_leaf.iter().cloned().collect::<Vec<_>>();
+    for super_index in history
+        .closed_super_indexes
+        .iter()
+        .chain(history.open_super_index.iter())
+    {
+        add(super_index.object_id, 1);
+        leaves.extend(
+            session::state::read_index(target, ks, super_index, Level::Super)
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|entry| entry.obj),
+        );
+    }
+    for leaf in leaves {
+        add(leaf.object_id, 1);
+        for entry in session::state::read_index(target, ks, &leaf, Level::Leaf)
+            .unwrap()
+            .entries
+        {
+            add(
+                entry.obj.object_id,
+                if entry.kind == ChildKind::Slab { 2 } else { 1 },
+            );
+        }
+    }
+}
+
+#[test]
+fn restart_recovery_walks_slabs_when_any_exact_head_condition_fails_real_worker() {
+    use engram_store::{LeasePubOk, LeaseState};
+    use engram_worker_harness::proxy::RecordingProxy;
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (index, cause) in ["different signer", "head ahead", "index digest", "forced"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = [0x68 + index as u8; 16];
+        let Some((worker, path, state, target, _)) = session_fix_worker(id) else {
+            return;
+        };
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, LeasePubOk::Ok);
+        door_admit(&state, id, 0, b"the folded history").unwrap();
+        state.drive_session_writer(&target, &ks, id, true).unwrap();
+        let receipt = store
+            .session_history_receipt(id)
+            .unwrap()
+            .expect("a confirmed own writer CAS creates a receipt");
+        let union = store.session_protected_union(id).unwrap().unwrap();
+        let mut verifier = state.enrollment().unwrap();
+        let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        match cause {
+            "different signer" => {
+                // The Worker and roster retain the genuine signer; to the
+                // verifier its key is a roster key but not the local key.
+                verifier.device_seed = [0xc1; 32];
+            }
+            "head ahead" => {
+                door_admit(&state, id, 18, b" with a new tail").unwrap();
+                state.drive_session_writer(&target, &ks, id, false).unwrap();
+                let advanced = target.session_status(ks.account_id, id).unwrap();
+                assert_eq!(advanced["tokenSeq"].as_u64(), Some(receipt.token_seq + 1));
+                // Model a process whose store still has the last confirmed
+                // older head, but whose write-ahead log already has the new record.
+                let roots: Vec<u8> = union.roots.into_iter().flatten().collect();
+                db.execute("UPDATE session_protected_unions SET token_seq=?1,token_object_id=?2,roots=?3 WHERE session_ref=?4", rusqlite::params![union.token_seq,union.token_object_id,roots,id]).unwrap();
+            }
+            "index digest" => {
+                db.execute("UPDATE session_record_index SET sha_chaining=zeroblob(32) WHERE session_ref=?1", [id]).unwrap();
+            }
+            "forced" => {}
+            _ => unreachable!(),
+        }
+        let mut row = store.get_lease_state(id).unwrap().unwrap();
+        row.state = LeaseState::TakeoverVerify;
+        store.put_lease_state(&row).unwrap();
+        if cause == "forced" {
+            db.execute("UPDATE lease_state SET forced=1 WHERE session_ref=?1", [id])
+                .unwrap();
+        }
+        // Keep a stale receipt visible even on paths that normally delete
+        // it, so the verification predicate itself has to reject it.
+        db.execute(
+            "INSERT OR REPLACE INTO session_verified_heads(session_ref,receipt) VALUES(?1,?2)",
+            rusqlite::params![id, serde_json::to_vec(&receipt).unwrap()],
+        )
+        .unwrap();
+        let mut slabs = Vec::new();
+        restart_read_inventory(&target, &ks, id, |object, kind| {
+            if kind == 2 {
+                slabs.push(format!("/o/{}", hex16(&object)));
+            }
+        });
+        assert!(!slabs.is_empty());
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+        observed.ensure_worker_token(&ks).unwrap();
+        session::device_lease::alias_fixture(&observed, ks.account_id, ks.device_pseudonym);
+        state
+            .complete_recovery_verify(&observed, &verifier, id, store)
+            .unwrap();
+        assert!(
+            proxy
+                .take_requests()
+                .iter()
+                .any(|r| r.method == "GET" && slabs.contains(&r.path)),
+            "{cause} did not replay a slab"
+        );
+        assert_eq!(
+            store.get_lease_state(id).unwrap().unwrap().state,
+            LeaseState::Active
+        );
+        if cause == "head ahead" {
+            assert_eq!(
+                store
+                    .session_history_receipt(id)
+                    .unwrap()
+                    .unwrap()
+                    .token_seq,
+                receipt.token_seq + 1,
+                "verified replay must confirm the replacement receipt"
+            );
+        }
+        drop(db);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+fn restart_recovery_with_history(folds: usize, bytes: usize, limit: std::time::Duration) {
     use engram_store::{LeasePubOk, LeaseState};
     use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
     use std::time::{Duration, Instant};
@@ -160,13 +333,15 @@ fn restart_recovery_twelve_sessions_with_history_real_worker() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let sessions = std::array::from_fn::<_, 12, _>(|index| [0x40 + index as u8; 16]);
-    let Some((worker, path, state, target, mut params)) = session_fix_worker(sessions[0]) else {
+    let Some((worker, path, state, target, mut params)) =
+        session_worker_fixture_with_quota(sessions[0], Default::default(), 8_000_000_000)
+    else {
         return;
     };
     let _clock = RecoveryClock;
     session::device_lease::TEST_INSTANCE_ID.set(Some([0x12; 16]));
     let ks = state.enrollment().unwrap();
-    let history = vec![b'x'; 64 * 1024];
+    let mut inventory = std::collections::HashMap::new();
     for (index, id) in sessions.into_iter().enumerate() {
         if index != 0 {
             params["sessionRef"] = json!(hex16(&id));
@@ -174,11 +349,42 @@ fn restart_recovery_twelve_sessions_with_history_real_worker() {
         }
         session_fix_acquire(&state, &target, id);
         session_fix_pub(&state, id, LeasePubOk::Ok);
-        door_admit(&state, id, 0, &history).unwrap();
-        state.drive_session_writer(&target, &ks, id, true).unwrap();
+        let store = state.store.as_ref().unwrap();
+        let mut random = index as u64 + 1;
+        for fold in 0..folds {
+            let stream = format!("runner:{fold}");
+            let fold_bytes = (fold + 1) * bytes / folds - fold * bytes / folds;
+            let mut offset = 0;
+            while offset < fold_bytes {
+                let len = (fold_bytes - offset).min(700_000);
+                let mut payload = vec![b'x'; len];
+                // Mix compressible transcript bytes and high-entropy blobs.
+                // Leave quota for the fixture's superseded publications.
+                for chunk in payload[..len / 4].chunks_mut(8) {
+                    random ^= random << 13;
+                    random ^= random >> 7;
+                    random ^= random << 17;
+                    chunk.copy_from_slice(&random.to_le_bytes()[..chunk.len()]);
+                }
+                store
+                    .append_session_record(id, &stream, Some(offset as u64), len as u64, |at| {
+                        session::records::encode(&session::records::Record {
+                            stream: stream.clone(),
+                            offset: at,
+                            bytes: payload.clone(),
+                        })
+                    })
+                    .unwrap();
+                offset += len;
+            }
+            state.drive_session_writer(&target, &ks, id, true).unwrap();
+        }
         let head = target.session_status(ks.account_id, id).unwrap();
         assert!(head["currentObjectId"].is_string(), "missing cloud history");
-        door_admit(&state, id, history.len() as u64, b"pending at restart").unwrap();
+        restart_read_inventory(&target, &ks, id, |object, kind| {
+            inventory.insert(format!("/o/{}", hex16(&object)), (index, kind));
+        });
+        door_admit(&state, id, 0, b"pending at restart").unwrap();
     }
     let old_term = state
         .store
@@ -195,8 +401,33 @@ fn restart_recovery_twelve_sessions_with_history_real_worker() {
     let store = restarted.store.as_ref().unwrap();
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
     // Loopback otherwise makes serial cloud round trips almost free.
-    proxy.set_fault(Some(Box::new(|_| {
-        Some(ProxyFault::DelayResponse(Duration::from_millis(30)))
+    let seen = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+        String,
+        usize,
+    >::new()));
+    let observed_store = store.enrollment_scope().unwrap();
+    let observe = Arc::clone(&seen);
+    let observe_inventory = inventory.clone();
+    proxy.set_fault(Some(Box::new(move |request| {
+        let object_get = request.method == "GET" && request.path.starts_with("/o/");
+        if object_get {
+            if let Some(&(index, _)) = observe_inventory.get(&request.path) {
+                if observed_store
+                    .get_lease_state(sessions[index])
+                    .unwrap()
+                    .is_some_and(|row| row.state == LeaseState::TakeoverVerify)
+                {
+                    *observe
+                        .lock()
+                        .unwrap()
+                        .entry(request.path.clone())
+                        .or_default() += 1;
+                }
+            }
+        }
+        Some(ProxyFault::DelayResponse(Duration::from_millis(
+            if object_get { 86 } else { 30 },
+        )))
     })));
     let observed = cloud::CloudTarget::new(proxy.url(), target.jwt, None);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -204,7 +435,6 @@ fn restart_recovery_twelve_sessions_with_history_real_worker() {
         .build()
         .unwrap();
     let started = Instant::now();
-    let limit = Duration::from_secs(135);
     let finished = std::thread::scope(|threads| {
         let monitor = threads.spawn(|| {
             let mut states = [(LeaseState::Active, Some(old_term)); 12];
@@ -269,6 +499,22 @@ fn restart_recovery_twelve_sessions_with_history_real_worker() {
         monitor.join().unwrap()
     });
     let requests = proxy.take_requests();
+    let mut seen = seen.lock().unwrap();
+    let mut reads = [[(0, 0); 3]; 12];
+    for request in &requests {
+        if request.method != "GET" {
+            continue;
+        }
+        if let Some(remaining) = seen.get_mut(&request.path).filter(|n| **n > 0) {
+            *remaining -= 1;
+            let (index, kind) = inventory[&request.path];
+            reads[index][kind].0 += 1;
+            reads[index][kind].1 += request.response_body_bytes.unwrap();
+        }
+    }
+    for (index, counts) in reads.into_iter().enumerate() {
+        eprintln!("restart session {} verification GETs/wire bytes: head+commit {:?}; indexes+archives {:?}; slabs {:?}", index+1, counts[0], counts[1], counts[2]);
+    }
     assert!(!requests
         .iter()
         .any(|request| request.json_body.as_ref().is_some_and(|body| {
@@ -282,6 +528,51 @@ fn restart_recovery_twelve_sessions_with_history_real_worker() {
             .all(|time| time.is_some_and(|time| time <= Duration::from_secs(90))),
         "each of the 12 sessions must be Active on a new term within 90s; observed: {finished:?}"
     );
+    assert!(
+        reads.iter().all(|reads| reads[2].0 == 0),
+        "an unchanged confirmed own head must not read slab payloads: {reads:?}"
+    );
+}
+
+#[test]
+fn restart_recovery_drains_siblings_before_their_wait_deadlines_real_worker() {
+    use engram_store::LeaseState;
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let first = [0x71; 16];
+    let second = [0x72; 16];
+    let Some((_worker, path, state, target, mut params)) = session_fix_worker(first) else {
+        return;
+    };
+    let _clock = RecoveryClock;
+    let start = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(start));
+    params["sessionRef"] = json!(hex16(&second));
+    state.session_register(&params).unwrap();
+    for id in [first, second] {
+        session_fix_acquire(&state, &target, id);
+        door_admit(&state, id, 0, b"not yet uploaded").unwrap();
+    }
+    let store = state.store.as_ref().unwrap();
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x73; 16]));
+    cloud::SESSION_TEST_NOW_MS.set(Some(start + 58_000));
+    let mut scheduler = SessionWriterScheduler::default();
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    assert_eq!(scheduler.retry_after[&second], start + 63_000);
+    scheduler.retry_after.insert(first, start + 60_001);
+    cloud::SESSION_TEST_NOW_MS.set(Some(start + 60_001));
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    for id in [first, second] {
+        assert_eq!(
+            store.get_lease_state(id).unwrap().unwrap().state,
+            LeaseState::Active,
+            "a waiting sibling should recover immediately once this process holds the device lease"
+        );
+    }
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]
@@ -363,6 +654,25 @@ fn restart_recovery_never_takes_a_foreign_binding_real_worker() {
                 )
             })));
     }
+    let mut expired = old.clone();
+    expired.state = LeaseState::LocalOnly;
+    store.put_lease_state(&expired).unwrap();
+    store
+        .put_lease_loss_cause(id, Some(engram_store::LeaseLossCause::Expired))
+        .unwrap();
+    state
+        .session_progress_health
+        .lock()
+        .unwrap()
+        .held_elsewhere
+        .remove(&id);
+    assert!(state.session_backup_blocked());
+    state.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
+    assert_eq!(
+        state.health_report().2["sessionBackupBlocked"],
+        false,
+        "recovery's foreign-holder refusal must suppress a stale local expiry warning"
+    );
     assert_eq!(
         foreign_target.session_status(ks.account_id, id).unwrap(),
         before

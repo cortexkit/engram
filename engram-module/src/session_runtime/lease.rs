@@ -591,6 +591,33 @@ impl EngramState {
         session_ref: [u8; 16],
         store: &engram_store::EngramStore,
     ) -> Result<(), (String, String)> {
+        self.verify_takeover(target, ks, session_ref, store, false)
+    }
+
+    pub(crate) fn complete_recovery_verify(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        store: &engram_store::EngramStore,
+    ) -> Result<(), (String, String)> {
+        let store = store.enrollment_scope().map_err(store_error)?;
+        match self.verify_takeover(target, ks, session_ref, &store, true) {
+            Err((code, _)) if code == "takeover_history_receipt_changed" => {
+                self.verify_takeover(target, ks, session_ref, &store, false)
+            }
+            result => result,
+        }
+    }
+
+    fn verify_takeover(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        store: &engram_store::EngramStore,
+        allow_exact: bool,
+    ) -> Result<(), (String, String)> {
         // A completed acquisition can expire while verification is pending.
         // Check authority before importing anything, even for an empty session
         // or a head whose protected union already matches the local binding.
@@ -624,6 +651,8 @@ impl EngramState {
         let cache = session_door::read_cache(self, ks, session_ref)?;
         let mut expected_head = None;
         let mut extension = None;
+        let mut history_receipt = None;
+        let mut exact_receipt = None;
         let verified =
             match read_current_session_token_classified(target, ks, session_ref, Some(&cache)) {
                 // An empty session has no existing cloud token or records to verify.
@@ -681,14 +710,44 @@ impl EngramState {
                             session_ref,
                             Some(identity),
                         );
-                        extension = verify_local_session_extension(
-                            store,
-                            target,
-                            ks,
-                            session_ref,
-                            &token,
-                            &cache,
-                        )?;
+                        let own_head = own_history_head(ks, &blob, &token, &ancestry_status);
+                        let exact = if allow_exact {
+                            own_head.clone().and_then(|head| {
+                                exact_history_extension(store, target, ks, &token, &cache, head)
+                            })
+                        } else {
+                            Err("not scheduler recovery")
+                        };
+                        extension = match exact {
+                            Ok(extension) => {
+                                if let Ok(mut head) = own_head {
+                                    head.streams.clone_from(&extension.streams);
+                                    exact_receipt = Some(head);
+                                }
+                                Some(extension)
+                            }
+                            Err(reason) => {
+                                eprintln!(
+                                    "engram: session {} history verification full walk: {reason}",
+                                    hex16(&session_ref)
+                                );
+                                let verified = verify_local_session_extension(
+                                    store,
+                                    target,
+                                    ks,
+                                    session_ref,
+                                    &token,
+                                    &cache,
+                                )?;
+                                if let (Ok(mut head), Some(verified)) =
+                                    (own_head, verified.as_ref())
+                                {
+                                    head.streams.clone_from(&verified.streams);
+                                    history_receipt = Some(head);
+                                }
+                                verified
+                            }
+                        };
                         let mut before_write = |force| {
                             fence.check(force)?;
                             #[cfg(test)]
@@ -816,15 +875,33 @@ impl EngramState {
         } else {
             engram_store::LeasePubOk::QuotaBlocked
         };
-        store
-            .finish_verified_takeover(
+        let history = exact_receipt
+            .as_ref()
+            .map(engram_store::TakeoverHistory::Exact)
+            .or_else(|| {
+                history_receipt
+                    .as_ref()
+                    .map(engram_store::TakeoverHistory::Replayed)
+            });
+        let activated = store
+            .finish_verified_takeover_with_history(
                 session_ref,
                 term,
                 extension.as_ref().and_then(|e| e.state.as_ref()),
                 extension.as_ref().map(|e| e.last_seq),
                 publication,
+                history,
             )
             .map_err(store_error)?;
+        if !activated {
+            return Err((
+                "takeover_history_receipt_changed".into(),
+                "local history proof changed before activation".into(),
+            ));
+        }
+        if exact_receipt.is_some() {
+            eprintln!("engram: session {} history verification exact-head: confirmed own head and local stream digests match", hex16(&session_ref));
+        }
         if let Ok(mut progress) = self.session_progress_health.lock() {
             progress.previous_lease_waits.remove(&session_ref);
             progress.renewal_errors.remove(&session_ref);

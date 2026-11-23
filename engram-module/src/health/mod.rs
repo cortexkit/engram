@@ -59,6 +59,7 @@ pub(crate) struct HealthSnapshot {
     pub(crate) last_journal: Option<LastJournal>,
     pub(crate) session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
     pub(crate) session_backup_blocked: bool,
+    pub(crate) session_held_elsewhere: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) session_waiting_for_previous_lease: usize,
     pub(crate) session_verifying_history: usize,
     pub(crate) session_uploading: usize,
@@ -736,13 +737,22 @@ impl EngramState {
             journal.error = Some(error.clone());
         }
         if let Ok(progress) = self.session_progress_health.lock() {
-            snap.session_waiting_for_previous_lease = progress.previous_lease_waits.len();
-            snap.session_verifying_history = progress.verifying.len();
-            snap.session_uploading = progress.uploading.len();
+            let owns_work = |id: &[u8; 16]| {
+                !snap.session_held_elsewhere.contains(id) && !progress.held_elsewhere.contains(id)
+            };
+            snap.session_waiting_for_previous_lease = progress
+                .previous_lease_waits
+                .iter()
+                .filter(|id| owns_work(id))
+                .count();
+            snap.session_verifying_history =
+                progress.verifying.keys().filter(|id| owns_work(id)).count();
+            snap.session_uploading = progress.uploading.keys().filter(|id| owns_work(id)).count();
             snap.session_backup_blocked |= snap.session_waiting_for_previous_lease > 0
                 || snap.session_verifying_history > 0
-                || !progress.renewal_errors.is_empty()
-                || !progress.upload_errors.is_empty();
+                || progress.renewal_errors.iter().any(owns_work)
+                || progress.upload_errors.iter().any(owns_work);
+            snap.session_history_errors.retain(|id, _| owns_work(id));
         }
         if snap.local_sessions_only {
             snap.session_backup_blocked = false;
@@ -1392,13 +1402,15 @@ impl EngramState {
                     .locally_held_containers()
                     .is_ok_and(|sessions| !sessions.is_empty())
             });
+        let (session_backup_blocked, session_held_elsewhere) = self.session_backup_status();
         let snapshot = HealthSnapshot {
             account_id: enrollment
                 .as_ref()
                 .map(|enrolled| enrolled.state.account_id),
             last_journal,
             session_history_errors: self.session_history_errors(),
-            session_backup_blocked: self.session_backup_blocked(),
+            session_backup_blocked,
+            session_held_elsewhere,
             session_waiting_for_previous_lease: 0,
             session_verifying_history: 0,
             session_uploading: 0,

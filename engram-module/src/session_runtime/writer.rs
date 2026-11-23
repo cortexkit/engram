@@ -244,6 +244,7 @@ impl EngramState {
                     .expect("device lease")
                     .invalidate(session_ref);
                 if code == "lease_held_elsewhere" {
+                    self.note_session_held_elsewhere(session_ref);
                     self.verify_foreign_session(target, ks, session_ref)?;
                 }
             }
@@ -325,15 +326,50 @@ impl EngramState {
         errors
     }
 
+    #[cfg(test)]
     pub(crate) fn session_backup_blocked(&self) -> bool {
+        self.session_backup_status().0
+    }
+
+    pub(crate) fn session_backup_status(&self) -> (bool, std::collections::BTreeSet<[u8; 16]>) {
+        use engram_store::{LeaseLossCause, LeaseState};
+        let mut held_elsewhere = std::collections::BTreeSet::new();
         let Some(store) = self.store.as_ref() else {
-            return false;
+            return (false, held_elsewhere);
         };
         let Ok(rows) = store.lease_states() else {
-            return true;
+            return (true, held_elsewhere);
         };
-        rows.iter().any(|row| {
-            (store.session_wal_watermark(row.session_ref).unwrap_or(0)
+        let observed = self
+            .session_progress_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .held_elsewhere
+            .clone();
+        let mut blocked = false;
+        for row in &rows {
+            let session = row.session_ref;
+            let handed_off = matches!(
+                store.session_hub_writer_refusal(session),
+                Ok(Some("container_handed_off"))
+            ) || store
+                .session_cut_fence(session)
+                .ok()
+                .flatten()
+                .is_some_and(|(_, handed_off)| handed_off);
+            let foreign_loss = row.state == LeaseState::LocalOnly
+                && matches!(
+                    store.lease_loss_cause(session),
+                    Ok(Some(LeaseLossCause::ForeignHolder))
+                );
+            if handed_off || foreign_loss {
+                held_elsewhere.insert(session);
+                continue;
+            }
+            if observed.contains(&session) {
+                continue;
+            }
+            blocked |= (store.session_wal_watermark(row.session_ref).unwrap_or(0)
                 > store
                     .writer_uploaded_through(row.session_ref)
                     .ok()
@@ -346,7 +382,17 @@ impl EngramState {
                 ) && row
                     .renewal_deadline_unix_ms
                     .is_some_and(|deadline| session_wall_now_ms() >= deadline))
-        })
+        }
+        (blocked, held_elsewhere)
+    }
+
+    pub(crate) fn note_session_held_elsewhere(&self, session: [u8; 16]) {
+        let mut progress = self
+            .session_progress_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        progress.previous_lease_waits.remove(&session);
+        progress.held_elsewhere.insert(session);
     }
 
     pub(crate) fn log_session_renewal_skip(&self, session_ref: [u8; 16], reason: &str) {
@@ -395,6 +441,7 @@ impl EngramState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         progress.renewal_errors.remove(&session_ref);
+        progress.held_elsewhere.remove(&session_ref);
         if progress.previous_lease_waits.insert(session_ref) {
             eprintln!(
                 "engram: session {} waiting for the previous lease to expire",

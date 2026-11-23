@@ -2627,6 +2627,14 @@ pub(crate) fn session_worker_fixture(
     marker: [u8; 16],
     bindings: engram_worker_harness::HarnessBindings,
 ) -> Option<SessionFixFixture> {
+    session_worker_fixture_with_quota(marker, bindings, 1_000_000_000)
+}
+
+pub(crate) fn session_worker_fixture_with_quota(
+    marker: [u8; 16],
+    bindings: engram_worker_harness::HarnessBindings,
+    quota: u64,
+) -> Option<SessionFixFixture> {
     use engram_worker_harness::{runtime_availability, RuntimeAvailability, WorkerHarness};
     let runtime = match runtime_availability() {
         RuntimeAvailability::Available(path) => path,
@@ -2644,7 +2652,7 @@ pub(crate) fn session_worker_fixture(
     let jwt = client.account_jwt().to_owned();
     let (path, state) = ceremony_test_state();
     let enrolled = state
-        .enroll(&json!({"accountJwt": jwt, "quotaBytes": 1_000_000_000u64}))
+        .enroll(&json!({"accountJwt": jwt, "quotaBytes": quota}))
         .unwrap();
     state
         .recovery_confirm(&json!({"recoveryCode": enrolled["recoveryCode"]}))
@@ -2656,7 +2664,7 @@ pub(crate) fn session_worker_fixture(
         ks.account_id,
         ks.device_seed,
         ks.genesis_wire.clone(),
-        1_000_000_000,
+        quota,
     )
     .unwrap();
     let params =

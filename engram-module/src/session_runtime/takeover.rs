@@ -147,6 +147,123 @@ impl<'a> TakeoverImportFence<'a> {
 pub(crate) struct VerifiedSessionExtension {
     pub(crate) state: Option<engram_store::SessionConfirmedState>,
     pub(crate) last_seq: u64,
+    pub(crate) streams: Vec<engram_store::SessionHistoryStream>,
+}
+
+pub(crate) fn own_history_head(
+    ks: &keystore::Keystore,
+    blob: &engram_core::cloud::token::TokenBlob,
+    token: &engram_core::cloud::token::SignedToken,
+    status: &serde_json::Value,
+) -> Result<engram_store::SessionHistoryReceipt, &'static str> {
+    let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed).verifying_key();
+    if token.body.holder != ks.device_pseudonym || !token.verify(&own_key) {
+        return Err("head signed by another device");
+    }
+    if !status["handoffTo"].is_null()
+        || !status["cutId"].is_null()
+        || status["parked"] == true
+        || status["forked"] == true
+    {
+        return Err("cloud reports a handoff, cut or parked lease");
+    }
+    if status["holder"].as_str().and_then(hex_to_16) != Some(ks.device_pseudonym)
+        || status["unexpired"] != true
+    {
+        return Err("cloud does not report a live own binding");
+    }
+    let token_hash = blob.object_b3();
+    let token_seq = token.body.token_seq;
+    if status["tokenSeq"].as_u64() != Some(token_seq)
+        || status["currentBlobB3"].as_str().and_then(hex_to_32) != Some(token_hash)
+        || status["currentObjectId"].as_str().and_then(hex_to_16) != Some(blob.object_id)
+    {
+        return Err("cloud head changed");
+    }
+    Ok(engram_store::SessionHistoryReceipt {
+        token_id: blob.object_id,
+        token_seq,
+        token_hash,
+        header_hash: status["currentHeaderHash"]
+            .as_str()
+            .and_then(hex_to_32)
+            .ok_or("missing header hash")?,
+        closure_digest: status["closureDigest"]
+            .as_str()
+            .and_then(hex_to_16)
+            .ok_or("missing closure digest")?,
+        device: ks.device_pseudonym,
+        covered_seq: token.body.last_seq,
+        streams: Vec::new(),
+    })
+}
+
+pub(crate) fn exact_history_extension(
+    store: &engram_store::EngramStore,
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    token: &engram_core::cloud::token::SignedToken,
+    cache: &session::read_cache::ReadCache,
+    mut head: engram_store::SessionHistoryReceipt,
+) -> Result<VerifiedSessionExtension, &'static str> {
+    let receipt = store
+        .session_history_receipt(token.body.session_ref)
+        .map_err(|_| "receipt or local index unreadable")?
+        .ok_or("missing receipt, local history differs, or local ownership changed")?;
+    head.streams.clone_from(&receipt.streams);
+    if receipt != head {
+        return Err("receipt names a different cloud head");
+    }
+    if store
+        .writer_uploaded_through(token.body.session_ref)
+        .map_err(|_| "local upload coverage unreadable")?
+        .is_some_and(|seq| seq > head.covered_seq)
+    {
+        return Err("local upload coverage exceeds the cloud head");
+    }
+    let state = verified_retention_state(target, ks, token, cache)
+        .map_err(|_| "cannot authenticate folded stream floors")?;
+    if state
+        .as_ref()
+        .is_some_and(|state| !state.reservations.is_empty())
+    {
+        return Err("head reserves a cut");
+    }
+    let has_tails = !token.body.tails.is_empty();
+    if !has_tails
+        && state
+            .as_ref()
+            .is_some_and(|state| state.streams.len() != head.streams.len())
+    {
+        return Err("local receipt disagrees with signed stream table");
+    }
+    for signed in state.iter().flat_map(|state| &state.streams) {
+        let recorded = head
+            .streams
+            .iter()
+            .find(|stream| stream.label == signed.label);
+        if recorded.is_none_or(|stream| {
+            stream.end < signed.end
+                || (!has_tails && stream.end != signed.end)
+                || stream.floor.as_ref().is_none_or(|(floor, sha)| {
+                    *floor != signed.floor
+                        || sha.sha_chaining != signed.sha_chaining
+                        || sha.sha_tail != signed.sha_tail
+                })
+        }) {
+            return Err("local receipt disagrees with signed stream floor or end");
+        }
+    }
+    // An exact-head receipt proves the unchanged history agreed at its
+    // confirmed boundary. It does not prove every slab is still intact in
+    // cloud storage; scheduled cloud verification and restore check that.
+    Ok(VerifiedSessionExtension {
+        state: state
+            .as_ref()
+            .map(|state| confirmed_session_state(state, head.covered_seq)),
+        last_seq: head.covered_seq,
+        streams: head.streams,
+    })
 }
 
 fn verified_retention_state(
@@ -325,11 +442,37 @@ pub(crate) fn verify_local_session_extension(
     {
         return Ok(None);
     }
+    let streams = heads
+        .into_iter()
+        .map(|(label, end)| {
+            let digest = running.get(&label).cloned().unwrap_or_default().finish();
+            let floor = retention
+                .iter()
+                .flat_map(|state| &state.streams)
+                .find(|stream| stream.label == label)
+                .map(|stream| {
+                    (
+                        stream.floor,
+                        engram_store::SessionStreamMidstate {
+                            sha_chaining: stream.sha_chaining,
+                            sha_tail: stream.sha_tail.clone(),
+                        },
+                    )
+                });
+            engram_store::SessionHistoryStream {
+                label,
+                end,
+                digest,
+                floor,
+            }
+        })
+        .collect();
     Ok(Some(VerifiedSessionExtension {
         state: retention
             .as_ref()
             .map(|state| confirmed_session_state(state, token.body.last_seq)),
         last_seq: token.body.last_seq,
+        streams,
     }))
 }
 
@@ -369,6 +512,9 @@ pub(crate) fn import_verified_session_head(
     // work offline from the moment the lease is active.
     let retention = verified_retention_state(target, ks, token, cache)?;
     before_write(true)?;
+    store
+        .invalidate_session_history(session_ref)
+        .map_err(store_error)?;
     if let Some(state) = &retention {
         store
             .put_takeover_confirmed_state(

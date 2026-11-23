@@ -269,7 +269,8 @@ fn migration_62_defaults_old_lease_rows_to_unforced_and_older_reader_still_opens
     old_descriptor.backend = StorageBackend::Sqlite {
         path: dir.join("old.db").to_string_lossy().into(),
     };
-    let old_chain = &crate::MIGRATIONS[..crate::MIGRATIONS.len() - 1];
+    let old_chain = &crate::MIGRATIONS
+        [..crate::MIGRATIONS.partition_point(|migration| migration.version <= 61)];
     assert_eq!(old_chain.last().unwrap().version, 61);
     let old = EngramStore::open_with_chain(&old_descriptor, old_chain).unwrap();
     old.inner.with_conn(|conn| {
@@ -345,6 +346,122 @@ fn append(s: &EngramStore, stream: &str, bytes: &[u8]) {
         Ok(frame(stream, offset, bytes))
     })
     .unwrap();
+}
+
+fn install_history_receipt(s: &EngramStore) -> SessionHistoryReceipt {
+    lease(s, LeaseState::Active);
+    append(s, STREAM, b"covered");
+    let receipt = SessionHistoryReceipt {
+        token_id: [0x10; 16],
+        token_seq: 1,
+        token_hash: [0x20; 32],
+        header_hash: [0x30; 32],
+        closure_digest: [0x40; 16],
+        device: [0x50; 16],
+        covered_seq: 1,
+        streams: s
+            .settled_writer_history_streams(SESSION, 0, 1)
+            .unwrap()
+            .unwrap(),
+    };
+    s.complete_session_cas_with_history(
+        SESSION,
+        b"cas",
+        receipt.token_id,
+        receipt.token_seq,
+        &[],
+        b"{}",
+        Some(&receipt),
+    )
+    .unwrap();
+    assert_eq!(
+        s.session_history_receipt(SESSION).unwrap().as_ref(),
+        Some(&receipt)
+    );
+    receipt
+}
+
+#[test]
+fn history_receipt_survives_own_restart_but_is_rechecked_atomically_at_activation() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let receipt = install_history_receipt(s);
+    for state in [
+        LeaseState::Uncertain,
+        LeaseState::AcquireAmbiguous,
+        LeaseState::TakeoverVerify,
+    ] {
+        lease(s, state);
+        assert!(s
+            .inner
+            .with_conn(|conn| session_verified_head::read(conn, SESSION))
+            .unwrap()
+            .is_some());
+    }
+    s.invalidate_session_history(SESSION).unwrap();
+    assert!(!s
+        .finish_verified_takeover_with_history(
+            SESSION,
+            1,
+            None,
+            Some(1),
+            LeasePubOk::Ok,
+            Some(TakeoverHistory::Exact(&receipt))
+        )
+        .unwrap());
+    assert_eq!(
+        s.get_lease_state(SESSION).unwrap().unwrap().state,
+        LeaseState::TakeoverVerify
+    );
+}
+
+#[test]
+fn history_receipt_is_deleted_after_ownership_or_history_changes() {
+    for action in [
+        "handoff",
+        "forced",
+        "foreign",
+        "import",
+        "accepted import",
+        "trim",
+        "prune",
+        "clear",
+        "wipe",
+        "different head",
+    ] {
+        let f = Fixture::new();
+        let s = &f.store;
+        install_history_receipt(s);
+        match action {
+            "handoff" => lease(s, LeaseState::Handoff),
+            "forced" => s.with_conn_fenced(|conn| {
+                conn.execute("UPDATE lease_state SET forced=1 WHERE session_ref=?1", params![SESSION])?;
+                Ok(())
+            }).unwrap(),
+            "foreign" => {
+                let row = s.get_lease_state(SESSION).unwrap().unwrap();
+                s.record_cut_lease_loss(&row, 2, [0; 32], true).unwrap();
+            }
+            "import" => s.import_session_record(SESSION, 1, &frame(STREAM, 0, b"covered")).unwrap(),
+            "accepted import" => { seed_accepted_import(s); }
+            "trim" => s.with_conn_fenced(|conn| {
+                conn.execute("INSERT INTO session_trim_requests(session_ref,stream,requested_floor) VALUES(?1,?2,7)", params![SESSION,STREAM])?;
+                Ok(())
+            }).unwrap(),
+            "prune" => s.with_conn_fenced(|conn| hub_cuts::prune_uploaded_wal(conn, SESSION, 2).map(|_| ())).unwrap(),
+            "clear" => s.clear_for_unenroll().unwrap(),
+            "wipe" => s.wipe_backup_plane().unwrap(),
+            "different head" => s.put_session_protected_union(SESSION, [0x90; 16], 2, &[]).unwrap(),
+            _ => unreachable!(),
+        }
+        assert!(
+            s.inner
+                .with_conn(|conn| session_verified_head::read(conn, SESSION))
+                .unwrap()
+                .is_none(),
+            "{action} retained the receipt"
+        );
+    }
 }
 
 #[test]

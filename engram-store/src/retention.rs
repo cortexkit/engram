@@ -657,8 +657,41 @@ impl EngramStore {
         last_seq: Option<u64>,
         publication: LeasePubOk,
     ) -> Result<(), EngramStoreError> {
+        self.finish_verified_takeover_with_history(
+            session,
+            term,
+            state,
+            last_seq,
+            publication,
+            None,
+        )
+        .map(|_| ())
+    }
+
+    pub fn finish_verified_takeover_with_history(
+        &self,
+        session: [u8; 16],
+        term: u64,
+        state: Option<&SessionConfirmedState>,
+        last_seq: Option<u64>,
+        publication: LeasePubOk,
+        history: Option<TakeoverHistory<'_>>,
+    ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
             hub_cuts::check_hub_writer(conn, session)?;
+            if let Some(TakeoverHistory::Exact(receipt)) = history {
+                // Trim or import can invalidate the proof while cloud checks
+                // are in flight. Recheck when opening the lease to writes.
+                let still_exact = (|| -> rusqlite::Result<bool> {
+                    Ok(session_verified_head::eligible(conn, session)?
+                        && session_verified_head::read(conn, session)?.as_ref() == Some(receipt)
+                        && session_verified_head::matches_head_and_index(conn, session, receipt)?)
+                })().unwrap_or(false);
+                if !still_exact { return Ok(false); }
+            }
+            let replayed = if let Some(TakeoverHistory::Replayed(receipt)) = history {
+                session_verified_head::eligible(conn, session).unwrap_or(false).then_some(receipt)
+            } else { None };
             if let Some(state) = state {
                 write_confirmed_state_inner(conn, session, state, true)?;
                 conn.execute(
@@ -689,7 +722,10 @@ impl EngramStore {
             if changed != 1 {
                 return Err(store_conflict("takeover_lease_changed"));
             }
-            Ok(())
+            if let Some(history) = replayed {
+                session_verified_head::install(conn, session, history)?;
+            }
+            Ok(true)
         })
     }
 
@@ -743,6 +779,7 @@ impl EngramStore {
             .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
         self.with_session_change(Some(session), |conn| {
             if seq==0 { return Err(store_conflict("invalid_import_sequence")); }
+            conn.execute("DELETE FROM session_verified_heads WHERE session_ref=?1", params![session])?;
             let running = session_record_running_state(conn, session, seq, &frame)?;
             // The index and WAL are committed together. Matching the frame's
             // boundaries and running SHA state proves equality without loading

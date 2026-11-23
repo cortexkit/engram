@@ -353,6 +353,73 @@ fn session_backup_wait_degrades_health_with_a_plain_sentence() {
 }
 
 #[test]
+fn session_backup_health_ignores_foreign_holders_but_not_local_backlog() {
+    use engram_store::{LeaseLossCause, LeasePubOk, LeaseRow, LeaseState};
+    let (path, state) = crate::test_support::ceremony_test_state();
+    let store = state.store.as_ref().unwrap();
+    let add_backlog = |session| {
+        store
+            .put_lease_state(&LeaseRow {
+                session_ref: session,
+                state: LeaseState::LocalOnly,
+                classification_term: Some(1),
+                classification_token_hash: None,
+                classification_cloud_durable: None,
+                last_token_hash: None,
+                acquire_id: None,
+                ack_through_seq: 0,
+                pub_ok: LeasePubOk::Ok,
+                renewal_deadline_unix_ms: None,
+            })
+            .unwrap();
+        store
+            .put_lease_loss_cause(session, Some(LeaseLossCause::Expired))
+            .unwrap();
+        store
+            .append_session_wal(session, b"pending local bytes")
+            .unwrap();
+    };
+    let refresh = || {
+        let (blocked, held_elsewhere) = state.session_backup_status();
+        let mut backup = backed_up(0);
+        backup.last_publish_unix = Some(session_wall_now_ms() / 1000);
+        backup.computed_at = Some(std::time::Instant::now());
+        backup.session_backup_blocked = blocked;
+        backup.session_held_elsewhere = held_elsewhere;
+        *state.health_cache.write().unwrap() = backup;
+        state.health_report()
+    };
+    let moved = [0x51; 16];
+    add_backlog(moved);
+    assert_eq!(refresh().0, HealthStatus::Degraded);
+
+    state.log_session_recovery_failure(moved, "container bound to another device");
+    state.note_session_held_elsewhere(moved);
+    let (status, detail, _) = refresh();
+    assert_eq!(status, HealthStatus::Ok, "{detail}");
+    assert!(!detail.contains("Session backup is waiting"), "{detail}");
+
+    // A durable loss classification must have the same effect after restart.
+    store
+        .put_lease_loss_cause(moved, Some(LeaseLossCause::ForeignHolder))
+        .unwrap();
+    state
+        .session_progress_health
+        .lock()
+        .unwrap()
+        .held_elsewhere
+        .clear();
+    assert_eq!(refresh().0, HealthStatus::Ok);
+
+    add_backlog([0x52; 16]);
+    let (status, detail, _) = refresh();
+    assert_eq!(status, HealthStatus::Degraded, "{detail}");
+    assert!(detail.contains("Session backup is waiting"), "{detail}");
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn verify_failure_survives_a_later_skipped_check() {
     let mut backup = backed_up(0);
     let failed = engram_store::ScheduledVerifyRow {

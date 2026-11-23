@@ -790,7 +790,9 @@ impl EngramState {
         match acquisition {
             Ok(Some(false)) => RecoveryAttempt::Ready,
             Ok(Some(true)) => {
-                if let Err((code, detail)) = self.complete_takeover_verify(target, ks, session) {
+                if let Err((code, detail)) =
+                    self.complete_recovery_verify(target, ks, session, store)
+                {
                     self.log_session_recovery_failure(
                         session,
                         &format!("verification: {code}: {detail}"),
@@ -811,6 +813,12 @@ impl EngramState {
                     session,
                     &format!("lease_reacquire_failed: {error}"),
                 );
+                if matches!(
+                    error,
+                    DriverError::ForeignHolder | DriverError::Transport(TransportError::HandedOff)
+                ) {
+                    self.note_session_held_elsewhere(session);
+                }
                 RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(30_000)))
             }
         }
@@ -938,7 +946,31 @@ impl EngramState {
                 })
                 .map(|row| row.session_ref)
                 .collect();
-        let deferred = self.recover_scheduled_sessions(target, &ks, store, scheduler, sessions);
+        let mut deferred = self.recover_scheduled_sessions(target, &ks, store, scheduler, sessions);
+        if !deferred.is_empty()
+            && target
+                .session_runtime(ks.account_id)
+                .is_ok_and(|runtime| runtime.lock().is_ok_and(|lease| lease.writer().is_ok()))
+        {
+            // A successful bind proves the previous instance no longer owns
+            // this device lease. Give its other waiting sessions a turn
+            // before uploads can delay their now-unnecessary wait timer.
+            let waiting: Vec<_> = self
+                .session_progress_health
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .previous_lease_waits
+                .iter()
+                .copied()
+                .filter(|session| deferred.contains(session))
+                .collect();
+            for session in &waiting {
+                scheduler.retry_after.remove(session);
+                deferred.remove(session);
+            }
+            deferred
+                .extend(self.recover_scheduled_sessions(target, &ks, store, scheduler, waiting));
+        }
         let now = session_recovery_now_ms();
         for mut row in rows {
             if history_errors.contains_key(&row.session_ref) || deferred.contains(&row.session_ref)
@@ -1036,9 +1068,10 @@ impl EngramState {
                 }
             }
         }
-        let blocked = self.session_backup_blocked();
+        let (blocked, held_elsewhere) = self.session_backup_status();
         if let Ok(mut cache) = self.health_cache.write() {
             cache.session_backup_blocked = blocked;
+            cache.session_held_elsewhere = held_elsewhere;
         }
     }
 }

@@ -1418,6 +1418,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 62,
         statements: "ALTER TABLE lease_state ADD COLUMN forced INTEGER NOT NULL DEFAULT 0;",
     },
+    Migration {
+        version: 63,
+        statements: include_str!("session_verified_head.sql"),
+    },
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.
@@ -2739,7 +2743,9 @@ pub struct EngramStore {
 
 mod session_changes;
 mod session_local_state;
+mod session_verified_head;
 pub use session_changes::SessionChangeSubscription;
+pub use session_verified_head::{SessionHistoryReceipt, SessionHistoryStream, TakeoverHistory};
 /// A persisted dedup map read back from its chunk rows: the object id it was
 /// sealed under, the chunk bodies in sequence order, and the plaintext digest
 /// the writer recorded.
@@ -6622,6 +6628,7 @@ impl EngramStore {
             let stored: StoredWriterFold = serde_json::from_slice(&bytes).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(e)))?;
             let StoredWriterFold::Plan(plan) = stored;
             if plan.token_header_hash != token_header_hash { return Err(store_conflict("fold header hash mismatch")); }
+            let verified = session_verified_head::read(conn, session_ref).ok().flatten().filter(|receipt| receipt.header_hash == token_header_hash);
             let (covered_through, retention_floor) = if plan.kind == WriterFoldKind::Compaction {
                 conn.query_row("SELECT covered_through,retention_floor FROM writer_fold_watermarks WHERE session_ref=?1",params![session_ref],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64))).optional()?.unwrap_or((plan.covered_through,plan.retention_floor))
             } else { (plan.last_seq,plan.retention_floor) };
@@ -6639,6 +6646,7 @@ impl EngramStore {
             } else {
                 hub_cuts::prune_uploaded_wal(conn, session_ref, plan.retention_floor)?;
                 conn.execute("UPDATE writer_fold_state SET pending_fold=NULL,cas_sent=0,barrier_count=0,tail_bytes=0 WHERE session_ref=?1", params![session_ref])?;
+                if let Some(receipt) = verified { session_verified_head::settle_fold(conn, session_ref, receipt)?; }
             }
             Ok(())
         })?;
@@ -7028,34 +7036,6 @@ impl EngramStore {
                 "DELETE FROM session_cas_intents_v3 WHERE session_ref=?1 AND request=?2",
                 params![session, expected],
             )?;
-            Ok(())
-        })
-    }
-
-    /// Commit the exact cloud-confirmed checkpoint and retire its send intent
-    /// together. A crash can see the pending send or its locally recorded checkpoint,
-    /// never a cleared intent with no record of what the cloud accepted.
-    pub fn complete_session_cas_v3(
-        &self,
-        session: [u8; 16],
-        request: &[u8],
-        token: [u8; 16],
-        seq: u64,
-        roots: &[[u8; 16]],
-        journal: &[u8],
-    ) -> Result<(), EngramStoreError> {
-        let mut roots = roots.to_vec();
-        roots.sort_unstable();
-        roots.dedup();
-        let roots: Vec<u8> = roots.into_iter().flatten().collect();
-        self.with_session_change(Some(session), |conn| {
-            hub_cuts::check_hub_writer(conn, session)?;
-            let current: Option<Vec<u8>> = conn.query_row("SELECT request FROM session_cas_intents_v3 WHERE session_ref=?1", params![session], |row| row.get(0)).optional()?;
-            if current.as_deref().is_some_and(|bytes| bytes != request) { return Err(store_conflict("session CAS intent changed")); }
-            let changed = conn.execute("INSERT INTO session_protected_unions(session_ref,token_object_id,token_seq,roots) VALUES(?1,?2,?3,?4) ON CONFLICT(session_ref) DO UPDATE SET token_object_id=excluded.token_object_id,token_seq=excluded.token_seq,roots=excluded.roots WHERE excluded.token_seq>token_seq OR (excluded.token_seq=token_seq AND excluded.token_object_id=token_object_id AND excluded.roots=roots)", params![session,token,sql_u64(seq)?,roots])?;
-            if changed != 1 { return Err(store_conflict("session protected union changed")); }
-            conn.execute("INSERT INTO writer_fold_state(session_ref,fold_recovery_journal) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET fold_recovery_journal=excluded.fold_recovery_journal", params![session,journal])?;
-            conn.execute("DELETE FROM session_cas_intents_v3 WHERE session_ref=?1 AND request=?2", params![session,request])?;
             Ok(())
         })
     }

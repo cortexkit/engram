@@ -126,6 +126,7 @@ pub(crate) struct SessionProgressHealth {
     pub(crate) renewal_errors: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) upload_errors: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) previous_lease_waits: std::collections::BTreeSet<[u8; 16]>,
+    pub(crate) held_elsewhere: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) verifying: std::collections::BTreeMap<[u8; 16], usize>,
     pub(crate) uploading: std::collections::BTreeMap<[u8; 16], usize>,
     pub(crate) skip_logged_at: std::collections::BTreeMap<[u8; 16], std::time::Instant>,
@@ -184,6 +185,7 @@ impl EngramState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(phase, SessionPhase::Verifying) {
             progress.previous_lease_waits.remove(&session);
+            progress.held_elsewhere.remove(&session);
         }
         *phase.counts(&mut progress).entry(session).or_default() += 1;
         SessionPhaseGuard {
