@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -939,10 +940,34 @@ pub fn verify_page_row(
     Ok(())
 }
 
+pub(crate) trait PageMapReader {
+    fn fetch(&self, object: &ObjRef) -> Result<Vec<u8>, PageMapError>;
+
+    fn chunks<'a>(
+        &'a self,
+        siblings: &'a [ObjRef],
+    ) -> impl Iterator<Item = Result<Rc<Vec<u8>>, PageMapError>> + 'a;
+}
+
+struct SerialMapReader<'a>(&'a dyn Fn(&ObjRef) -> Result<Vec<u8>, PageMapError>);
+
+impl PageMapReader for SerialMapReader<'_> {
+    fn fetch(&self, object: &ObjRef) -> Result<Vec<u8>, PageMapError> {
+        self.0(object)
+    }
+
+    fn chunks<'a>(
+        &'a self,
+        siblings: &'a [ObjRef],
+    ) -> impl Iterator<Item = Result<Rc<Vec<u8>>, PageMapError>> + 'a {
+        siblings.iter().map(|child| self.fetch(child).map(Rc::new))
+    }
+}
+
 fn read_page_map_tree(
     bytes: &[u8],
     root: &PageMapHeader,
-    fetch: &dyn Fn(&ObjRef) -> Result<Vec<u8>, PageMapError>,
+    reader: &impl PageMapReader,
     objects: &mut BTreeMap<[u8; 16], ObjRef>,
     rows: &mut Vec<PageMapRow>,
     depth: usize,
@@ -965,11 +990,13 @@ fn read_page_map_tree(
         ));
     }
     rows.extend(node.rows);
-    for child in node.header.chunks {
+    let mut reads = reader.chunks(&node.header.chunks);
+    for child in &node.header.chunks {
         if objects.insert(child.object_id, child.clone()).is_some() {
             return Err(PageMapError::ChainBroken("duplicate chunk or cycle".into()));
         }
-        read_page_map_tree(&fetch(&child)?, root, fetch, objects, rows, depth + 1)?;
+        let child_bytes = reads.next().expect("one read per chunk")?;
+        read_page_map_tree(&child_bytes, root, reader, objects, rows, depth + 1)?;
     }
     Ok(())
 }
@@ -995,6 +1022,14 @@ pub fn materialize_page_map(
 pub fn materialize_page_map_onto(
     tip_ref: &ObjRef,
     fetch_map: &dyn Fn(&ObjRef) -> Result<Vec<u8>, PageMapError>,
+    known: Option<MaterializedPageMap>,
+) -> Result<MaterializedPageMap, PageMapError> {
+    materialize_page_map_with_reader(tip_ref, &SerialMapReader(fetch_map), known)
+}
+
+pub(crate) fn materialize_page_map_with_reader(
+    tip_ref: &ObjRef,
+    reader: &impl PageMapReader,
     mut known: Option<MaterializedPageMap>,
 ) -> Result<MaterializedPageMap, PageMapError> {
     let is_known = |reference: &ObjRef| {
@@ -1019,7 +1054,7 @@ pub fn materialize_page_map_onto(
             ));
         }
         map_objects.insert(current_ref.object_id, current_ref.clone());
-        let bytes = fetch_map(&current_ref)?;
+        let bytes = reader.fetch(&current_ref)?;
         let map = PageMap::decode(&bytes)?;
         chain.push(map);
         if chain.len() > 31 {
@@ -1115,16 +1150,17 @@ pub fn materialize_page_map_onto(
     for map in chain.iter().rev() {
         let rows = if !map.header.chunks.is_empty() {
             let mut chunk_rows = Vec::new();
+            let mut reads = reader.chunks(&map.header.chunks);
             for chunk_ref in &map.header.chunks {
                 map_objects.insert(chunk_ref.object_id, chunk_ref.clone());
-                let chunk_bytes = fetch_map(chunk_ref)?;
+                let chunk_bytes = reads.next().expect("one read per chunk")?;
                 if map.header.format_version == LEGACY_PAGE_MAP_FORMAT_VERSION {
                     chunk_rows.extend(decode_page_map_rows(&chunk_bytes, &map.header.slabs)?);
                 } else {
                     read_page_map_tree(
                         &chunk_bytes,
                         &map.header,
-                        fetch_map,
+                        reader,
                         &mut map_objects,
                         &mut chunk_rows,
                         0,

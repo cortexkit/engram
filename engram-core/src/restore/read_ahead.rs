@@ -68,6 +68,18 @@ impl<I: Iterator<Item = Option<Request>>> ReadAhead<I> {
         object: &ObjRef,
         kind: ObjectType,
     ) -> Result<Option<Rc<Vec<u8>>>, RestoreError> {
+        restore_bytes(object, self.next_verified(source, cache, object, kind))
+    }
+
+    /// Return the original fetch or validation error for callers such as
+    /// cloud verification that distinguish transport failures from corruption.
+    pub(super) fn next_verified(
+        &mut self,
+        source: &dyn ChunkSource,
+        cache: &SlabCache,
+        object: &ObjRef,
+        kind: ObjectType,
+    ) -> Result<Option<Rc<Vec<u8>>>, RestoreError> {
         if self.width <= 1 {
             return Ok(None);
         }
@@ -85,7 +97,7 @@ impl<I: Iterator<Item = Option<Request>>> ReadAhead<I> {
             .expect("the materializer stops at a failed read")
         {
             Ok(bytes) => Ok(Some(Rc::clone(bytes))),
-            Err(_) => restore_bytes(object, result.take().expect("buffered failure")).map(Some),
+            Err(_) => result.take().expect("buffered failure").map(Some),
         }
     }
 

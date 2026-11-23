@@ -1,17 +1,85 @@
 use super::{
-    check_object_bytes, fetch_page_map, restore_bytes, set_item_mode, set_private_dir,
-    set_private_file, verify_page_db, ChunkSource, PreparedNode, RestoreError,
+    check_object_bytes, fetch_verified_object, read_ahead::ReadAhead, restore_bytes, set_item_mode,
+    set_private_dir, set_private_file, verify_page_db, ChunkSource, PreparedNode, RestoreError,
+    SlabCache,
 };
 use crate::{
-    capture_db::{verify_page_row, MaterializedPageMap, PageMapError, PageMapRow, SlabRef},
+    capture_db::{
+        materialize_page_map_with_reader, verify_page_row, MaterializedPageMap, PageMapError,
+        PageMapReader, PageMapRow, SlabRef,
+    },
     commit::ObjRef,
     envelope::ObjectType,
 };
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
+    rc::Rc,
 };
+
+/// Fetch a page-db map from its tip and materialize it. Materializing walks
+/// the tip's `prev` chain and every row chunk, checking each object's
+/// identity against the reference that names it.
+pub fn fetch_page_map(
+    source: &dyn ChunkSource,
+    tip_ref: &ObjRef,
+) -> Result<MaterializedPageMap, RestoreError> {
+    let reader = RestoreMapReader {
+        source,
+        missing_epoch: Cell::new(None),
+        cache: SlabCache::default(),
+    };
+    materialize_page_map_with_reader(tip_ref, &reader, None).map_err(|error| {
+        reader
+            .missing_epoch
+            .get()
+            .map_or(RestoreError::PageMap(error), RestoreError::KeyUnavailable)
+    })
+}
+
+struct RestoreMapReader<'a> {
+    source: &'a dyn ChunkSource,
+    missing_epoch: Cell<Option<u32>>,
+    cache: SlabCache,
+}
+
+impl RestoreMapReader<'_> {
+    fn map_fetch_error(&self, error: RestoreError) -> PageMapError {
+        if let RestoreError::KeyUnavailable(epoch) = error {
+            self.missing_epoch.set(Some(epoch));
+        }
+        PageMapError::ChainBroken(format!("fetch map object: {error:?}"))
+    }
+}
+
+impl PageMapReader for RestoreMapReader<'_> {
+    fn fetch(&self, object: &ObjRef) -> Result<Vec<u8>, PageMapError> {
+        fetch_verified_object(self.source, object, ObjectType::PageMap)
+            .map_err(|error| self.map_fetch_error(error))
+    }
+
+    fn chunks<'a>(
+        &'a self,
+        siblings: &'a [ObjRef],
+    ) -> impl Iterator<Item = Result<Rc<Vec<u8>>, PageMapError>> + 'a {
+        // Each active parent holds at most one window while its children are
+        // visited in order. Tree depth is capped, and there is no chain-wide
+        // queue of fetched plaintext.
+        let plan = siblings
+            .iter()
+            .map(|child| Some((child.clone(), ObjectType::PageMap)));
+        let mut ahead = ReadAhead::new(self.source, plan);
+        siblings.iter().map(move |child| {
+            match ahead.next_verified(self.source, &self.cache, child, ObjectType::PageMap) {
+                Ok(Some(bytes)) => Ok(bytes),
+                Ok(None) => self.fetch(child).map(Rc::new),
+                Err(error) => Err(self.map_fetch_error(error)),
+            }
+        })
+    }
+}
 
 struct SlabWrites<'a> {
     slab: &'a SlabRef,
@@ -154,6 +222,159 @@ pub(super) fn verified_page<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture_db::{PageMap, PageMapHeader, PageMapKind, PAGE_MAP_FORMAT_VERSION};
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct MapSource {
+        objects: BTreeMap<[u8; 16], Vec<u8>>,
+        windows: RefCell<Vec<Vec<u8>>>,
+    }
+
+    impl MapSource {
+        fn add(&mut self, id: u8, header: PageMapHeader) -> ObjRef {
+            let bytes = PageMap {
+                header,
+                rows: Vec::new(),
+            }
+            .encode()
+            .unwrap();
+            let reference = ObjRef {
+                object_id: [id; 16],
+                digest: *blake3::hash(&bytes).as_bytes(),
+                raw_len: bytes.len() as u64,
+                wire_len: 0,
+                wire_b3: [0; 32],
+                key_epoch: 1,
+                encoding_id: 0,
+            };
+            self.objects.insert(reference.object_id, bytes);
+            reference
+        }
+    }
+
+    impl ChunkSource for MapSource {
+        fn fetch(&self, object: &ObjRef, kind: ObjectType) -> Result<Vec<u8>, RestoreError> {
+            assert_eq!(kind, ObjectType::PageMap);
+            self.objects.get(&object.object_id).cloned().ok_or_else(|| {
+                RestoreError::ValidationFailed("test map unavailable from cloud".into())
+            })
+        }
+
+        fn read_ahead_width(&self) -> usize {
+            8
+        }
+
+        fn fetch_batch(
+            &self,
+            objects: &[(ObjRef, ObjectType)],
+        ) -> Vec<Result<Vec<u8>, RestoreError>> {
+            self.windows.borrow_mut().push(
+                objects
+                    .iter()
+                    .map(|(object, _)| object.object_id[0])
+                    .collect(),
+            );
+            objects
+                .iter()
+                .map(|(object, kind)| self.fetch(object, *kind))
+                .collect()
+        }
+    }
+
+    fn base_header() -> PageMapHeader {
+        PageMapHeader {
+            format_version: PAGE_MAP_FORMAT_VERSION,
+            kind: PageMapKind::Base,
+            entry_id: "pages".into(),
+            page_bytes: 4096,
+            page_count: 0,
+            seq: 0,
+            prev: None,
+            chunks: Vec::new(),
+            slabs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn page_map_batches_siblings_and_checks_plaintext_in_order() {
+        let mut source = MapSource::default();
+        let children: Vec<_> = (1..=9).map(|id| source.add(id, base_header())).collect();
+        let tip = source.add(
+            10,
+            PageMapHeader {
+                chunks: children.clone(),
+                ..base_header()
+            },
+        );
+        let result = fetch_page_map(&source, &tip).unwrap();
+        assert_eq!(result.map_object_count, 10);
+        assert_eq!(
+            *source.windows.borrow(),
+            vec![(1..=8).collect::<Vec<_>>(), vec![9]]
+        );
+
+        let first = source.objects.get_mut(&children[0].object_id).unwrap();
+        first[0] ^= 1;
+        let last_in_window = children[7].object_id;
+        source.objects.remove(&last_in_window);
+        for problem in ["plaintext digest does not match", "its reference records"] {
+            source.windows.borrow_mut().clear();
+            let result = fetch_page_map(&source, &tip);
+            assert!(
+                matches!(result, Err(RestoreError::PageMap(PageMapError::ChainBroken(message))) if message.contains(problem))
+            );
+            assert_eq!(*source.windows.borrow(), vec![(1..=8).collect::<Vec<_>>()]);
+            source
+                .objects
+                .get_mut(&children[0].object_id)
+                .unwrap()
+                .pop();
+        }
+
+        source.add(1, base_header());
+        let result = fetch_page_map(&source, &tip);
+        assert!(
+            matches!(result, Err(RestoreError::PageMap(PageMapError::ChainBroken(message))) if message.contains("test map unavailable from cloud"))
+        );
+    }
+
+    #[test]
+    fn page_map_refuses_bad_sequence_and_cycle_before_reading_rows() {
+        let mut source = MapSource::default();
+        let child = source.add(1, base_header());
+        let base = source.add(
+            2,
+            PageMapHeader {
+                chunks: vec![child],
+                ..base_header()
+            },
+        );
+        let patch = PageMapHeader {
+            kind: PageMapKind::Patch,
+            seq: 2,
+            prev: Some(base),
+            ..base_header()
+        };
+        let gap = source.add(3, patch.clone());
+        let result = fetch_page_map(&source, &gap);
+        assert!(
+            matches!(result, Err(RestoreError::PageMap(PageMapError::ChainBroken(message))) if message.contains("seq discontinuity"))
+        );
+
+        let cycle = source.add(
+            3,
+            PageMapHeader {
+                prev: Some(gap),
+                ..patch
+            },
+        );
+        let result = fetch_page_map(&source, &cycle);
+        assert!(
+            matches!(result, Err(RestoreError::PageMap(PageMapError::ChainBroken(message))) if message.contains("cycle detected"))
+        );
+        assert!(source.windows.borrow().is_empty());
+    }
 
     #[test]
     fn shared_page_slot_is_checked_once_per_digest() {
