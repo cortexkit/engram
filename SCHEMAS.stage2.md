@@ -4,7 +4,7 @@ All requests are `{ "method": string, "params": object }` on the module
 management route. Responses are `{ "result": object }`; a rejected request
 is a typed route error. Hex strings are lowercase and fixed-width.
 
-All management, `agent-sync`, and `session-door` replies are capped at
+All management and `session-door` replies are capped at
 **4,194,283 serialized JSON body bytes**, including `result` wrappers and JSON
 escaping, to fit a 4 MiB daemon frame with its 21-byte header. An oversized
 success or error is replaced with the typed error `response_too_large`, with
@@ -338,8 +338,9 @@ appears only where the OS has no provider, and then `value` is always
 `unknown`. An unknown network class is still treated as unmetered for
 uploading, so a missing answer never stops a scheduled upload on its own.
 
-## Agent-sync internal service
+## Agent identity and records
 
-The internal `agent-sync` service exposes `identity_log.append`, `identity_log.read`, `record.read`, `record.read_many` and `record.cas`. Entorhinal, the module that owns agent identities and moves, keeps checkout and move semantics in opaque `record.*` bodies; the service does not expose `claim.read`, `claim.move` or `claim.force`. A request using one of those retired method names is refused with `invalid_request` like any other unknown method.
-
-The Worker has no checkout-claim HTTP routes. Rows already stored in existing accounts remain so this release does not rewrite or delete customer data; no route reads or changes them, and account purge removes them with the other account rows. New accounts do not create the retired claim table.
+Entorhinal stores its identity log and records in the shared hub. Engram no
+longer exposes `agent-sync`, `identity_log.*`, `record.*` or checkout-claim
+methods, and the Worker does not route them. The [session-door and cut
+contracts](AGENT_SYNC.md#the-transport-engram-provides) still apply.

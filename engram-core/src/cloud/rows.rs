@@ -345,16 +345,7 @@ pub struct WrapperRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     AccountStateAttempt(u64),
-    InsertIdentityEntry(IdentityEntryRow),
-    SetIdentityHead(u64),
-    InsertIdentityReceipt(IdentityReceiptRow),
     InsertCutReceipt(CutReceiptRow),
-    UpsertAgentRecord(AgentRecordRow),
-    InsertAgentRecordReceipt(AgentRecordReceiptRow),
-    PruneAgentRecordReceipts {
-        row_key: [u8; 32],
-        through_version: u64,
-    },
     SetFloorRelease {
         dev: Pseudonym,
         entry: EntryPseudonym,
@@ -381,19 +372,6 @@ pub enum Effect {
     UpsertWrapper(WrapperRow),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IdentityEntryRow {
-    pub position: u64,
-    pub wire: Vec<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IdentityReceiptRow {
-    pub id: [u8; 16],
-    pub digest: [u8; 32],
-    pub position: u64,
-}
-
 /// One immutable first-write receipt and its signed envelope per cut id.
 /// Abort receipts retain their envelope but are not readable as manifests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,20 +380,6 @@ pub struct CutReceiptRow {
     pub kind: crate::agent_sync::CutKind,
     pub digest: [u8; 32],
     pub wire: Vec<u8>,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentRecordRow {
-    pub row_key: [u8; 32],
-    pub version: u64,
-    pub author: [u8; 16],
-    pub wire: Vec<u8>,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentRecordReceiptRow {
-    pub id: [u8; 16],
-    pub row_key: [u8; 32],
-    pub version: u64,
-    pub digest: [u8; 32],
 }
 
 /// Shared account storage; v3 backup decisions use `v3::store::Store`.
@@ -431,25 +395,10 @@ pub trait AccountRows {
     fn account_state_attempt_hour(&self) -> R<Option<u64>> {
         Err(RowsError::Unimplemented("account_state_attempt_hour"))
     }
-    fn identity_head(&self) -> R<u64> {
-        Err(RowsError::Unimplemented("identity_head"))
-    }
-    fn identity_entries(&self, _after: u64, _limit: usize) -> R<Vec<IdentityEntryRow>> {
-        Err(RowsError::Unimplemented("identity_entries"))
-    }
-    fn identity_receipt(&self, _id: &[u8; 16]) -> R<Option<IdentityReceiptRow>> {
-        Err(RowsError::Unimplemented("identity_receipt"))
-    }
     fn cut_receipt(&self, _cut_id: &[u8; 16]) -> R<Option<CutReceiptRow>> {
         Err(RowsError::Unimplemented("cut_receipt"))
     }
     fn set_request_time(&mut self, now: u64);
-    fn agent_record(&self, _key: &[u8; 32]) -> R<Option<AgentRecordRow>> {
-        Err(RowsError::Unimplemented("agent_record"))
-    }
-    fn agent_record_receipt(&self, _id: &[u8; 16]) -> R<Option<AgentRecordReceiptRow>> {
-        Err(RowsError::Unimplemented("agent_record_receipt"))
-    }
     fn request_time(&self) -> u64;
     fn chain_page(&self, _from: u64, _after: Option<Cursor>) -> R<Page<ChainRow>> {
         Err(RowsError::Unimplemented("chain_page"))
@@ -490,13 +439,7 @@ pub struct MemRows {
     pub account_state_attempt_hour: Option<u64>,
     /// Test/storage-adapter fault hook: reject the next batch before any effects.
     pub fail_next_batch: bool,
-    pub identity_head: u64,
-    pub identity_entries: BTreeMap<u64, IdentityEntryRow>,
-    pub identity_receipts: BTreeMap<[u8; 16], IdentityReceiptRow>,
     pub cut_receipts: BTreeMap<[u8; 16], CutReceiptRow>,
-    pub agent_records: BTreeMap<[u8; 32], AgentRecordRow>,
-    pub agent_record_receipts: BTreeMap<[u8; 16], AgentRecordReceiptRow>,
-    pub agent_record_receipt_versions: BTreeMap<([u8; 32], u64), [u8; 16]>,
     pub request_now: u64,
     pub control_chain: BTreeMap<u64, Vec<u8>>,
     pub floor_releases: BTreeMap<(Pseudonym, EntryPseudonym), FloorRelease>,
@@ -529,26 +472,6 @@ impl AccountRows for MemRows {
     }
     fn account_state_attempt_hour(&self) -> R<Option<u64>> {
         Ok(self.account_state_attempt_hour)
-    }
-    fn identity_head(&self) -> R<u64> {
-        Ok(self.identity_head)
-    }
-    fn identity_entries(&self, after: u64, limit: usize) -> R<Vec<IdentityEntryRow>> {
-        Ok(self
-            .identity_entries
-            .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
-            .take(limit.min(128))
-            .map(|(_, r)| r.clone())
-            .collect())
-    }
-    fn agent_record(&self, key: &[u8; 32]) -> R<Option<AgentRecordRow>> {
-        Ok(self.agent_records.get(key).cloned())
-    }
-    fn agent_record_receipt(&self, id: &[u8; 16]) -> R<Option<AgentRecordReceiptRow>> {
-        Ok(self.agent_record_receipts.get(id).cloned())
-    }
-    fn identity_receipt(&self, id: &[u8; 16]) -> R<Option<IdentityReceiptRow>> {
-        Ok(self.identity_receipts.get(id).cloned())
     }
     fn cut_receipt(&self, cut_id: &[u8; 16]) -> R<Option<CutReceiptRow>> {
         Ok(self.cut_receipts.get(cut_id).cloned())
@@ -661,43 +584,10 @@ impl MemRows {
                     self.account_state_attempt_hour =
                         Some(self.account_state_attempt_hour.unwrap_or(0).max(*hour));
                 }
-                Effect::InsertIdentityEntry(row) => {
-                    self.identity_entries.insert(row.position, row.clone());
-                }
-                Effect::SetIdentityHead(head) => {
-                    self.identity_head = *head;
-                }
-                Effect::InsertIdentityReceipt(row) => {
-                    self.identity_receipts
-                        .entry(row.id)
-                        .or_insert_with(|| row.clone());
-                }
                 Effect::InsertCutReceipt(row) => {
                     self.cut_receipts
                         .entry(row.cut_id)
                         .or_insert_with(|| row.clone());
-                }
-                Effect::UpsertAgentRecord(row) => {
-                    self.agent_records.insert(row.row_key, row.clone());
-                }
-                Effect::InsertAgentRecordReceipt(row) => {
-                    self.agent_record_receipt_versions
-                        .insert((row.row_key, row.version), row.id);
-                    self.agent_record_receipts.insert(row.id, row.clone());
-                }
-                Effect::PruneAgentRecordReceipts {
-                    row_key,
-                    through_version,
-                } => {
-                    let expired: Vec<_> = self
-                        .agent_record_receipt_versions
-                        .range((*row_key, 0)..=(*row_key, *through_version))
-                        .map(|(key, id)| (*key, *id))
-                        .collect();
-                    for (key, id) in expired {
-                        self.agent_record_receipt_versions.remove(&key);
-                        self.agent_record_receipts.remove(&id);
-                    }
                 }
                 Effect::SetFloorRelease {
                     dev,

@@ -1,4 +1,3 @@
-use super::agent_sync_routes::{authorized_signer, transaction_reply};
 use super::rows_sql::*;
 use super::{hex, EngramAccountDo};
 use crate::decode_hex as unhex;
@@ -11,6 +10,23 @@ fn response(status: u16, body: Value) -> Result<Response> {
 }
 fn error(status: u16, code: &str) -> Result<Response> {
     response(status, json!({"error":code}))
+}
+
+pub(super) fn transaction_reply(result: R<(u16, Value)>) -> (u16, Value) {
+    result.unwrap_or_else(|error| {
+        crate::do_rows::log_line(&format!("cut transaction unavailable: {error}"));
+        (503, json!({"error":"unavailable"}))
+    })
+}
+
+fn authorized_signer<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    key: &[u8; 32],
+    token_device: Option<[u8; 16]>,
+) -> R<Option<[u8; 16]>> {
+    Ok(rows
+        .resolve_bound_device(key)?
+        .filter(|d| Some(*d) == token_device))
 }
 fn receipt_value(kind: CutKind, digest: &[u8; 32]) -> Value {
     match kind {
@@ -34,10 +50,7 @@ pub(super) fn mutate(
         common,
         cut_id: header_id,
         kind,
-    } = &request.envelope.header
-    else {
-        return Ok((422, json!({"error":"verify_failed"})));
-    };
+    } = &request.envelope.header;
     if *header_id != cut_id {
         return Ok((422, json!({"error":"verify_failed"})));
     }

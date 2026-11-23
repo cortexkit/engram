@@ -16,7 +16,7 @@ use engram_store::{
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::agent_sync::invalid_field;
+use crate::cloud_cut::invalid_field;
 
 mod spool;
 

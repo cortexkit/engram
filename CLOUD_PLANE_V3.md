@@ -57,9 +57,8 @@ R2 stores ciphertext at `{account}/{object_id}`, generation mirrors under
 See [`objects.rs`](engram-worker/src/objects.rs), the mirror write in
 [`v3/publish.rs`](engram-worker/src/v3/publish.rs#L738-L806), the intent key in
 [`v3/sweep.rs`](engram-worker/src/v3/sweep.rs#L1007-L1013), and
-[`v3/wipe.rs`](engram-worker/src/v3/wipe.rs). Agent identity logs and records
-stay in account rows, outside the object sweep; the wipe's explicit keep
-inventory preserves them.
+[`v3/wipe.rs`](engram-worker/src/v3/wipe.rs). Entorhinal’s identity log and
+records live in the shared hub, not in this account or its wipe inventory.
 
 ## Sets and closures
 
@@ -536,22 +535,24 @@ return `backup_wipe_required` until completion. New-account genesis sets
 R2 positions and rearms its alarm before doing a page. Retries resume the work.
 Its inventories, not a `v2_*` prefix match, decide backup-only erasure:
 
-- Run the one-time retired-table cleanup before every other alarm task. Its
-  bounded pages commit deletion, quota refund and cursor together, and its
-  durable task checkpoint survives a Durable Object restart.
+- The retired device-stream cleanup commits each deletion page, quota refund
+  and cursor together. Independently, the retired agent-sync cleanup empties
+  and drops the former identity-log, record and claims tables without touching
+  quota or usage history; those rows were not charged. A failure on that page
+  is logged and retried without stopping the wipe or other alarm work.
 - Clear the named legacy backup/session table inventory and all current v3
   tables derived from production DDL. The paged helper empties existing tables;
   it does not migrate their rows into new structures. Separately empty the
   still-used `v2_journal`, `v2_pins` and `v2_cut_receipts`.
 - Delete obsolete and current backup/pin/session task kinds, retain usage
-  drain/seal tasks, and refuse unknown task kinds before committing the act or
-  deleting anything. The retired task namespace is 0–99 except usage 20/22 and
-  the completed cleanup checkpoint 99; only known live v3 kinds are accepted above it. Alarm scheduling ignores
-  tasks without a live executor, including retired tasks awaiting the wipe.
+  drain/seal tasks and the two cleanup tasks, and refuse unknown task kinds
+  before committing the act or deleting anything. Retired task-kind IDs are
+  0–99 except usage 20/22 and cleanup 98/99. Alarm scheduling ignores tasks
+  without a live executor, including malformed cleanup rows whose key is not
+  empty. Backup wipe erases those malformed rows, not the live checkpoints.
 - Preserve control chain, roster/keys, enrollment, incarnation/wrappers,
-  authentication metadata, reseed confirmation state, identity logs/records and
-  usage history. The `v2_` prefix on these shared tables is not a
-  retired cloud-plane implementation.
+  authentication metadata, reseed confirmation state and usage history. The
+  `v2_` prefix on these shared tables is not a retired cloud-plane implementation.
 - Delete every R2 key under `{account}/` except `wrapper/`, including data,
   generation mirrors and `retired/` intents.
 - Recompute `wrapper_bytes` from kept rows. Set `used_bytes` to that value,

@@ -6,7 +6,7 @@ A Cargo workspace of five crates. `ARCHITECTURE.md` explains how they connect.
 engram/
 ├── engram-core/              pure logic, no I/O (the Worker builds it without `client`)
 │   ├── src/                  envelope, control chain, catalogs, capture, manifest, restore,
-│   │                         session/cut/agent-sync wire formats
+│   │                         session and cut wire formats
 │   ├── src/cloud/            shared account rows (AccountRows, MemRows) and sync
 │   │   └── v3/              sets, receipts, pure admission/retention/sweep decisions (Store, Effect)
 │   ├── src/commit/           pieced manifest index (pieced.rs), session formats (session_v2.rs)
@@ -18,7 +18,7 @@ engram/
 │   ├── src/cloud.rs          cloud HTTP client and publish driver
 │   ├── src/session/          session writer, lease driver, renewal, read cache
 │   ├── src/session_door.rs   participant streams; cut_ops.rs moves
-│   ├── src/agent_sync.rs     identity log and records
+│   ├── src/cloud_cut.rs      encrypted cloud cut receipt reads and writes
 │   ├── tests/it/             daemon E2E (cloud_v2.rs hosts v3 scenarios), session_v3_f1.rs,
 │   │                         skeleton_e2e.rs, operator_confirm_e2e.rs, …
 │   └── examples/             fleet_op (operator client for a live daemon) and read-only probes
@@ -28,7 +28,7 @@ engram/
 │   ├── src/rows_sql.rs       shared account SQL rows and storage transaction boundary
 │   ├── src/v3/              routes.rs registry; store.rs + set_store.rs SQL/BLOB adapters;
 │   │                         publish.rs, settlement.rs, retention.rs, sweep.rs,
-│   │                         leases.rs, sessions.rs, wipe.rs (no separate session DO)
+│   │                         leases.rs, sessions.rs, wipe.rs, retired_agent_sync.rs
 │   ├── tests/it/             shared rows, SQLite adapter, usage metering and account state
 │   ├── tests/v3_*.rs         publish, quota, retention, sweep, leases, sessions, wipe and purge
 │   ├── tests/real_worker_e2e.rs  scenarios against the real local Worker runtime
@@ -65,9 +65,8 @@ checks a worker runs and which the head runs after merge.
   `engram-module/src/main.rs` and register it in `manifest()`. A destructive or
   secret-bearing op also gets an effect summary in `approval.rs` so it asks for
   operator confirmation.
-- **A method on an internal service**: add it to that service's `METHODS` and
-  its dispatch (`agent_sync.rs` or `session_door.rs`), and
-  keep its refusals in the service's published set.
+- **A method on the session door**: add it to `METHODS` and dispatch in
+  `session_door.rs`, and keep its refusals in the door’s published set.
 - **A cloud read**: shared account services use `AccountRows` in
   `engram-core/src/cloud/rows.rs`, implemented by `MemRows` and worker
   `SqlRows` (`engram-worker/src/rows_sql.rs`). V3 backup/session state uses

@@ -126,3 +126,20 @@ fn startup_removes_retired_claim_cache() {
     remove_retired_claim_cache(&root).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn startup_removes_retired_records_and_accepts_an_absent_directory() {
+    let (data_dir, state) = crate::test_support::ceremony_test_state();
+    let records = data_dir.join("records");
+    let sentinel = data_dir.join("keep");
+    std::fs::write(&sentinel, b"unrelated").unwrap();
+    boot_recovery(&state).unwrap();
+    std::fs::create_dir_all(records.join("account")).unwrap();
+    std::fs::write(records.join("account/confirmed"), b"private").unwrap();
+    boot_recovery(&state).unwrap();
+    assert!(!records.exists());
+    boot_recovery(&state).unwrap();
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"unrelated");
+    drop(state);
+    std::fs::remove_dir_all(data_dir).unwrap();
+}

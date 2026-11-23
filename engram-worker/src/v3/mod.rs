@@ -5,6 +5,7 @@ pub mod hooks;
 pub(crate) mod leases;
 pub(crate) mod publish;
 pub(crate) mod retention;
+pub(crate) mod retired_agent_sync;
 pub(crate) mod retired_streams;
 pub mod routes;
 pub(crate) mod sessions;

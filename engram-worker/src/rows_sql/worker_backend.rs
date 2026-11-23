@@ -8,7 +8,6 @@ use worker::{
 #[derive(Clone)]
 pub struct WorkerSqlBackend {
     pub(super) sql: SqlStorage,
-    pub(super) agent_schema_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     storage: worker::send::SendWrapper<JsValue>,
 }
 
@@ -20,7 +19,6 @@ impl WorkerSqlBackend {
         let backend = Self {
             sql: state.storage().sql(),
             storage: worker::send::SendWrapper::new(storage.into()),
-            agent_schema_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         (state, backend)
     }

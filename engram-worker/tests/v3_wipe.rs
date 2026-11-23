@@ -1465,3 +1465,34 @@ fn running_wipe_admits_mint_sync_chain_and_roster_only() {
     }
     a.finish();
 }
+
+#[test]
+fn retired_agent_rows_are_cleaned_by_the_alarm_without_blocking_backup_wipe() {
+    let mut h = harness();
+    let mut a = Account::new(&h);
+    a.sql("CREATE TABLE v2_identity_entries(position INTEGER PRIMARY KEY, wire BLOB NOT NULL)");
+    a.sql("WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<520) INSERT INTO v2_identity_entries SELECT i,zeroblob(1000) FROM seq");
+    a.sql("CREATE TRIGGER retired_delete_fault BEFORE DELETE ON v2_identity_entries BEGIN SELECT RAISE(ABORT,'injected cleanup failure'); END");
+    // Restart so the next account wake discovers the schema of an older account.
+    h.restart().unwrap();
+    a.fixture(json!({"action":"manual","on":true}));
+    a.start();
+    let checkpoint = a.reg()["backup_wipe_progress"].clone();
+    a.fixture(json!({"action":"alarm"}));
+    assert_ne!(a.reg()["backup_wipe_progress"], checkpoint);
+    assert_eq!(a.count("v2_identity_entries"), 520);
+
+    a.sql("DROP TRIGGER retired_delete_fault");
+    a.sql("UPDATE v2_tasks SET deadline=1 WHERE kind=98 AND task_key=''");
+    a.fixture(json!({"action":"alarm"}));
+    assert_eq!(a.count("v2_identity_entries"), 264);
+    a.fixture(json!({"action":"alarm"}));
+    assert_eq!(a.count("v2_identity_entries"), 8);
+    a.fixture(json!({"action":"alarm"}));
+    assert_eq!(
+        a.query("SELECT name FROM sqlite_master WHERE name='v2_identity_entries'"),
+        json!([])
+    );
+    a.finish();
+    assert_eq!(a.reg()["backup_wiping"], 0);
+}

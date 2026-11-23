@@ -18,12 +18,12 @@
 //! surface will expose; ops answer honestly from real state or return
 //! typed not-implemented errors — never fabricated results.
 
-mod agent_sync;
 mod approval;
 mod backup_wipe;
 mod capture_hold;
 mod capture_manifest;
 mod cloud;
+mod cloud_cut;
 mod config;
 mod cut_ops;
 mod export;
@@ -295,9 +295,8 @@ where
         session_handoff_fence: Default::default(),
         session_progress_health: Default::default(),
         hub_cuts: Default::default(),
-        agent_sync_chain: Default::default(),
-        agent_records: Default::default(),
-        agent_routes: Default::default(),
+        cut_chain: Default::default(),
+        session_routes: Default::default(),
         management_routes: Default::default(),
         offsets_watches: Default::default(),
         repo_listing_cache: Default::default(),
@@ -571,7 +570,7 @@ pub(crate) async fn handle_frame(
                 .retain(|&channel, binding| {
                     channel != frame.header.channel || binding.epoch != frame.header.epoch
                 });
-            if let Ok(mut routes) = state.agent_routes.lock() {
+            if let Ok(mut routes) = state.session_routes.lock() {
                 routes.remove(&frame.header.channel);
             }
             Ok(true)
@@ -601,7 +600,7 @@ pub(crate) async fn handle_frame(
         // the same refusal. So the module keeps running and records the
         // refusal, which health reports as degraded with the daemon's code and
         // message, because the daemon now refuses every route.open to engram
-        // (agent-sync, session-door and management alike) as warming.
+        // (session-door and management alike) as warming.
         FrameType::Error if frame.header.channel == 0 && frame.header.corr == READY_CORR => {
             let refusal = serde_json::from_slice::<ErrorBody>(&frame.body)
                 .map(|error| format!("{}: {}", error.code, error.message))
@@ -628,15 +627,14 @@ pub(crate) async fn handle_frame(
             // the runs themselves.
             let writer = writer.clone();
             let state = Arc::clone(state);
-            // A poisoned route table is treated as "not an agent route", so
-            // the request is answered by the management handler, which
-            // refuses agent methods; it is never dropped.
-            let agent_route = state
-                .agent_routes
+            // If the session route table is poisoned, management still answers
+            // the request rather than dropping it.
+            let session_route = state
+                .session_routes
                 .lock()
                 .map(|routes| routes.contains_key(&frame.header.channel))
                 .unwrap_or(false);
-            if agent_route {
+            if session_route {
                 if let Some((code, reason)) = state.recovery_request_refusal() {
                     send_route_error(
                         &writer,
@@ -651,14 +649,14 @@ pub(crate) async fn handle_frame(
                     return Ok(true);
                 }
             }
-            if !agent_route && session_offsets_watch::is_request(&frame) {
+            if !session_route && session_offsets_watch::is_request(&frame) {
                 handle_management_request(frame, &writer, &state).await?;
                 return Ok(true);
             }
             // Classify module callers before spawning: a following route close
             // removes the binding, but must not turn queued module work into
             // an unbound operator request in the management handler.
-            let module_management = !agent_route
+            let module_management = !session_route
                 && state
                     .management_routes
                     .lock()
@@ -686,25 +684,8 @@ pub(crate) async fn handle_frame(
                 return Ok(true);
             }
             tokio::spawn(async move {
-                let result = if agent_route {
-                    let kind = state
-                        .agent_routes
-                        .lock()
-                        .ok()
-                        .and_then(|routes| {
-                            routes
-                                .get(&frame.header.channel)
-                                .map(|binding| binding.kind)
-                        })
-                        .unwrap_or(agent_sync::BindingKind::AgentSync);
-                    match kind {
-                        agent_sync::BindingKind::SessionDoor => {
-                            session_door::serve(frame, &writer, &state).await
-                        }
-                        agent_sync::BindingKind::AgentSync => {
-                            agent_sync::serve(frame, &writer, &state).await
-                        }
-                    }
+                let result = if session_route {
+                    session_door::serve(frame, &writer, &state).await
                 } else {
                     handle_management_request(frame, &writer, &state).await
                 };
@@ -833,11 +814,6 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
     .display_name(Some("Backup".into()))
     .expect("the static display name is valid")
     .provides(vec![ProviderRole::InternalService {
-        service_id: agent_sync::SERVICE_ID.into(),
-        transport: subc_protocol::manifest::InternalTransport::Bulk,
-        agent_facing: false,
-        operations: agent_sync::METHODS.iter().map(|s| (*s).into()).collect(),
-    }, ProviderRole::InternalService {
         service_id: session_door::SERVICE_ID.into(),
         transport: subc_protocol::manifest::InternalTransport::Bulk,
         agent_facing: false,
@@ -865,7 +841,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: BACKUP_WIPE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Wipe backup and session data while preserving account and agent sync.".to_string()),
+                    description: Some("Wipe backup and session data while preserving account enrollment and control history.".to_string()),
                 },
                 ManagementOperation {
                     name: BACKUP_RUN_OP.to_string(),

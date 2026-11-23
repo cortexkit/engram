@@ -1405,7 +1405,7 @@ impl KeystoreFile {
     }
 
     /// Advance the persisted control root without a roster: the shape the
-    /// keystore and agent-sync tests use to stage a head. Production writes go
+    /// keystore tests use to stage a head. Production writes go
     /// through `advance_synced_root` or `advance_control_root_with_roster`.
     #[cfg(test)]
     pub fn advance_control_root(&self, head: [u8; 32], seq: u64) -> Result<(), KeystoreError> {

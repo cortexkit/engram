@@ -1629,128 +1629,33 @@ async fn health_probe_answers_while_a_wire_publish_is_in_flight() {
     engram_worker_harness::join_test_thread(mock).unwrap();
 }
 
-async fn agent_service_route(
-    daemon: &TestDaemon,
-    module_id: Option<&str>,
-) -> (tokio::net::TcpStream, (u16, u32)) {
-    let mut stream = connect_consumer(&daemon.connection_file_path).await;
-    let mut body = serde_json::json!({"op":"route.open","target":{"kind":"internal_service","module_id":"engram","service_id":"agent-sync"},
-        "identity":subc_protocol::BindIdentity::new("agent-sync-e2e","direct")});
-    if let Some(id) = module_id {
-        let nonce = std::fs::read_to_string(daemon.temp_dir.join(format!("{id}.nonce"))).unwrap();
-        body["consumer_identity"] =
-            serde_json::json!({"kind":"module","module_id":id,"launch_nonce":nonce});
-    }
-    let frame = control_rpc(&mut stream, 900, body).await;
-    assert_eq!(
-        frame.header.ty,
-        FrameType::Response,
-        "{}",
-        String::from_utf8_lossy(&frame.body)
-    );
-    let body: Value = serde_json::from_slice(&frame.body).unwrap();
-    (
-        stream,
-        (
-            body["route_channel"].as_u64().unwrap() as u16,
-            body["route_epoch"].as_u64().unwrap() as u32,
-        ),
-    )
-}
-async fn agent_rpc(
-    stream: &mut tokio::net::TcpStream,
-    route: (u16, u32),
-    method: &str,
-    params: Value,
-) -> Value {
-    let frame = route_request_with(
-        stream,
-        route,
-        901,
-        serde_json::json!({"method":method,"params":params}),
-        CLOUD_WORK_TIMEOUT,
-    )
-    .await;
-    assert_eq!(
-        frame.header.ty,
-        FrameType::Response,
-        "{method}: {}",
-        String::from_utf8_lossy(&frame.body)
-    );
-    serde_json::from_slice::<Value>(&frame.body).unwrap()["result"].clone()
-}
-async fn agent_refusal(
-    stream: &mut tokio::net::TcpStream,
-    route: (u16, u32),
-    method: &str,
-    params: Value,
-    code: &str,
-) -> subc_protocol::ErrorBody {
-    let frame = route_request_with(
-        stream,
-        route,
-        902,
-        serde_json::json!({"method":method,"params":params}),
-        CLOUD_WORK_TIMEOUT,
-    )
-    .await;
-    assert_eq!(
-        frame.header.ty,
-        FrameType::Error,
-        "{method}: {}",
-        String::from_utf8_lossy(&frame.body)
-    );
-    let body: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
-    assert_eq!(body.code, code, "{method}: {body:?}");
-    body
-}
 #[tokio::test]
-async fn agent_sync_direct_and_unbound_callers_get_expected_refusals() {
+async fn retired_agent_sync_methods_are_unknown_through_the_daemon() {
     if crate::support::run_as_ckdev_test() {
         return;
     }
-    let _kdf_slot = crate::support::kdf();
-    let (daemon, _module, mut management, route) = open_engram_route_with_storage().await;
-    let enrolled = agent_rpc(
-        &mut management,
-        route,
-        "engram.enroll",
-        serde_json::json!({"localOnly":true}),
-    )
-    .await;
-    agent_rpc(
-        &mut management,
-        route,
-        "engram.recovery_confirm",
-        serde_json::json!({"recoveryCode":enrolled["recoveryCode"]}),
-    )
-    .await;
-    let (mut direct, service) = agent_service_route(&daemon, None).await;
-    agent_refusal(
-        &mut direct,
-        service,
+    let (_daemon, _module, mut management, route) = open_engram_route_with_storage().await;
+    for (index, method) in [
         "identity_log.append",
-        serde_json::json!({"expected_head":0}),
-        "caller_forbidden",
-    )
-    .await;
-    for method in ["claim.read", "claim.move", "claim.force"] {
-        agent_refusal(
-            &mut direct,
-            service,
-            method,
-            serde_json::json!({"subject":"agent:wire"}),
-            "invalid_request",
+        "identity_log.read",
+        "record.read",
+        "record.read_many",
+        "record.cas",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let frame = route_request_with(
+            &mut management,
+            route,
+            900 + index as u64,
+            serde_json::json!({"method": method, "params": {}}),
+            CLOUD_WORK_TIMEOUT,
         )
         .await;
+        assert_eq!(frame.header.ty, FrameType::Error, "{method}");
+        let body: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body.code, "unknown_method", "{method}: {body:?}");
+        assert!(body.message.contains(method), "{body:?}");
     }
-    // A management binding is not an agent-sync service binding, even on the same daemon.
-    agent_refusal(
-        &mut management,
-        route,
-        "identity_log.append",
-        serde_json::json!({"expected_head":0}),
-        "caller_forbidden",
-    )
-    .await;
 }

@@ -3,7 +3,14 @@
 //! module ID names it (`reserved:<module_id>`), so a request cannot choose
 //! another module's stream.
 
-use crate::agent_sync::{invalid_field, unknown_method};
+use crate::cloud_cut::{invalid_field, unknown_method};
+
+#[derive(Clone)]
+pub(crate) struct Binding {
+    pub epoch: u32,
+    pub principal: Option<subc_protocol::Principal>,
+    pub scoped: bool,
+}
 use crate::{session, EngramState};
 use engram_store::{DoorAppend, LeaseState, SessionRecordAppend};
 use serde_json::{json, Value};
@@ -1584,7 +1591,7 @@ pub async fn serve(
     state: &std::sync::Arc<EngramState>,
 ) -> std::result::Result<(), crate::ModuleError> {
     let binding = state
-        .agent_routes
+        .session_routes
         .lock()
         .ok()
         .and_then(|routes| routes.get(&frame.header.channel).cloned());
@@ -1609,7 +1616,7 @@ pub async fn serve(
         Ok(value) => (subc_protocol::FrameType::Response, json!({"result":value})),
         Err(error) => (
             subc_protocol::FrameType::Error,
-            crate::agent_sync::error_body(error),
+            crate::cloud_cut::error_body(error),
         ),
     };
     let (ty, body) = crate::reply::body(ty, &body)?;
@@ -2060,7 +2067,7 @@ mod tests {
         let mismatch =
             execute(&state, "reserved:mc", "session.admit", &params(id, 0, b"x")).unwrap_err();
         let body: subc_protocol::ErrorBody =
-            serde_json::from_value(crate::agent_sync::error_body(mismatch)).unwrap();
+            serde_json::from_value(crate::cloud_cut::error_body(mismatch)).unwrap();
         assert_eq!(body.code, "offset_mismatch");
         assert_eq!(body.detail.unwrap()["expectedOffset"], 14);
         crate::confirm_session_coverage(state.store.as_ref().unwrap(), id, 2).unwrap();
@@ -2336,7 +2343,7 @@ mod tests {
         let wire_error = |error: Value| -> subc_protocol::ErrorBody {
             let code = documented_code(DIGEST, error.clone());
             let body = serde_json::from_value::<subc_protocol::ErrorBody>(
-                crate::agent_sync::error_body(error),
+                crate::cloud_cut::error_body(error),
             )
             .unwrap();
             assert_eq!(body.code, code);
@@ -2426,15 +2433,14 @@ mod tests {
     /// `reserved:entorhinal` and decode the refusal it returns.
     async fn entorhinal_refusal(method: &str, params: Value) -> subc_protocol::ErrorBody {
         let state = std::sync::Arc::new(EngramState::default());
-        state.agent_routes.lock().unwrap().insert(
+        state.session_routes.lock().unwrap().insert(
             1,
-            crate::agent_sync::Binding {
+            Binding {
                 epoch: 1,
                 principal: Some(Principal::Reserved {
                     module_id: "entorhinal".into(),
                 }),
                 scoped: false,
-                kind: crate::agent_sync::BindingKind::SessionDoor,
             },
         );
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -2489,13 +2495,12 @@ mod tests {
             params: Value,
         ) -> subc_protocol::ErrorBody {
             let state = std::sync::Arc::new(EngramState::default());
-            state.agent_routes.lock().unwrap().insert(
+            state.session_routes.lock().unwrap().insert(
                 1,
-                crate::agent_sync::Binding {
+                Binding {
                     epoch: 1,
                     principal: Some(principal),
                     scoped,
-                    kind: crate::agent_sync::BindingKind::SessionDoor,
                 },
             );
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -2537,13 +2542,12 @@ mod tests {
     #[tokio::test]
     async fn direct_route_is_refused_caller_forbidden() {
         let state = std::sync::Arc::new(EngramState::default());
-        state.agent_routes.lock().unwrap().insert(
+        state.session_routes.lock().unwrap().insert(
             1,
-            crate::agent_sync::Binding {
+            Binding {
                 epoch: 1,
                 principal: Some(Principal::Direct),
                 scoped: false,
-                kind: crate::agent_sync::BindingKind::SessionDoor,
             },
         );
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -3213,7 +3217,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(documented_code(DIGEST, error.clone()), "below_floor");
         let body: subc_protocol::ErrorBody =
-            serde_json::from_value(crate::agent_sync::error_body(error)).unwrap();
+            serde_json::from_value(crate::cloud_cut::error_body(error)).unwrap();
         assert_eq!(body.detail, Some(json!({"floor":137})));
         let at_floor = execute(
             &state,
@@ -3248,7 +3252,7 @@ mod tests {
                 "from {from}"
             );
         }
-        let body: subc_protocol::ErrorBody = serde_json::from_value(crate::agent_sync::error_body(
+        let body: subc_protocol::ErrorBody = serde_json::from_value(crate::cloud_cut::error_body(
             read_s(&state, id, 0, None).unwrap_err(),
         ))
         .unwrap();

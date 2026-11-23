@@ -1119,14 +1119,10 @@ async fn restore_recovery_pending_serves_health_and_status_but_no_work() {
             assert!(body["message"].as_str().unwrap().contains(&hex16(&id)));
         }
     }
-    for kind in [
-        agent_sync::BindingKind::AgentSync,
-        agent_sync::BindingKind::SessionDoor,
-    ] {
-        state.agent_routes.lock().unwrap().insert(
+    {
+        state.session_routes.lock().unwrap().insert(
             8,
-            agent_sync::Binding {
-                kind,
+            session_door::Binding {
                 epoch: 1,
                 principal: None,
                 scoped: false,

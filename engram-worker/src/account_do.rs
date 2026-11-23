@@ -163,6 +163,8 @@ pub struct EngramAccountDo {
     alarm_tasks_ready: Cell<bool>,
     retired_stream_cleanup_armed: Cell<bool>,
     retired_stream_cleanup_complete: Cell<bool>,
+    retired_agent_sync_cleanup_armed: Cell<bool>,
+    retired_agent_sync_cleanup_complete: Cell<bool>,
     purge_cache_epoch: Cell<u64>,
     purge_state_cache: RefCell<Option<(Option<purge_lifecycle::Followup>, bool)>>,
     pub(super) wrapper_writer: futures_util::lock::Mutex<()>,
@@ -322,12 +324,18 @@ impl EngramAccountDo {
             self.prepare_alarm_tasks(rows, Date::now().as_millis())
                 .map_err(|e| Error::RustError(e.to_string()))?;
         }
+        let now = Date::now().as_millis();
+        self.prepare_retired_agent_sync_cleanup(rows, now);
         // Effects arm new obligations; compatibility backfills run once per object instance.
         let deadline = rows
             .earliest_alarm_deadline()
             .map_err(|e| Error::RustError(e.to_string()))?
             .into_iter()
             .chain(followup_deadline)
+            .chain(
+                (!self.retired_agent_sync_cleanup_armed.get())
+                    .then(|| crate::v3::retired_agent_sync::retry_at(now)),
+            )
             .chain(self.account_state_enabled().then(|| {
                 let hour = crate::account_state::HOUR_MS;
                 (Date::now().as_millis() / hour + 1) * hour + rows_sql::usage_rows::DRAIN_SLACK_MS
@@ -348,6 +356,46 @@ impl EngramAccountDo {
             crate::do_rows::storage(&self.state).delete_alarm().await?;
         }
         Ok(())
+    }
+
+    fn prepare_retired_agent_sync_cleanup<B: rows_sql::SqlBackend>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        now: u64,
+    ) {
+        if self.retired_agent_sync_cleanup_armed.get() {
+            return;
+        }
+        match crate::v3::retired_agent_sync::arm(rows, now) {
+            Ok(pending) => {
+                self.retired_agent_sync_cleanup_armed.set(true);
+                self.retired_agent_sync_cleanup_complete.set(!pending);
+            }
+            Err(error) => console_error!("arm retired agent-sync cleanup: {error}"),
+        }
+    }
+
+    fn run_retired_agent_sync_cleanup<B: rows_sql::SqlBackend>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        now: u64,
+    ) {
+        use crate::v3::retired_agent_sync;
+        self.prepare_retired_agent_sync_cleanup(rows, now);
+        if !self.retired_agent_sync_cleanup_armed.get()
+            || self.retired_agent_sync_cleanup_complete.get()
+        {
+            return;
+        }
+        match retired_agent_sync::run_due(rows, now) {
+            Ok(complete) => self.retired_agent_sync_cleanup_complete.set(complete),
+            Err(error) => {
+                console_error!("retired agent-sync cleanup: {error}");
+                if let Err(error) = retired_agent_sync::defer(rows, now) {
+                    console_error!("reschedule retired agent-sync cleanup: {error}");
+                }
+            }
+        }
     }
 
     fn prepare_retired_stream_cleanup<B: rows_sql::SqlBackend>(
@@ -418,6 +466,8 @@ impl DurableObject for EngramAccountDo {
             alarm_tasks_ready: Cell::new(false),
             retired_stream_cleanup_armed: Cell::new(false),
             retired_stream_cleanup_complete: Cell::new(false),
+            retired_agent_sync_cleanup_armed: Cell::new(false),
+            retired_agent_sync_cleanup_complete: Cell::new(false),
             purge_cache_epoch: Cell::new(0),
             purge_state_cache: RefCell::new(None),
             wrapper_writer: futures_util::lock::Mutex::new(()),
@@ -451,9 +501,9 @@ impl DurableObject for EngramAccountDo {
         .await;
         match result {
             Ok(response) => Ok(response),
-            Err(error) if crate::is_agent_sync_path(&route) => {
-                console_error!("agent sync account request unavailable: {error}");
-                crate::agent_sync_unavailable()
+            Err(error) if crate::is_cut_path(&route) => {
+                console_error!("cut account request unavailable: {error}");
+                crate::cut_unavailable()
             }
             Err(error) => crate::internal_error(&format!("account {route}"), &error),
         }
@@ -663,8 +713,8 @@ impl EngramAccountDo {
         let test_usage =
             req.path().ends_with("/test-usage") && crate::test_hooks_enabled(&self.env);
         if frozen && !purge_request && !test_usage {
-            if crate::is_agent_sync_path(&req.path()) {
-                return crate::agent_sync_unavailable();
+            if crate::is_cut_path(&req.path()) {
+                return crate::cut_unavailable();
             }
             return if req.path().ends_with("/meter") {
                 Response::ok("purging")
@@ -1261,6 +1311,9 @@ impl EngramAccountDo {
             return Response::ok("account not found");
         }
         if account_state.is_some() {
+            // Retired agent data is independent of live account work. Even a
+            // failed page must leave this invocation free to run other tasks.
+            self.run_retired_agent_sync_cleanup(&rows, now);
             self.prepare_retired_stream_cleanup(&rows, now)
                 .map_err(|error| Error::RustError(error.to_string()))?;
             if !self.retired_stream_cleanup_complete.get() {

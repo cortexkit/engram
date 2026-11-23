@@ -2,7 +2,7 @@
 //!
 //! The op appends a signed `BackupWipe` act. The Worker then deletes every
 //! backup and session copy it holds for the account, in pages run by its
-//! alarm, while it keeps the account, roster and agent sync.
+//! alarm, while it keeps the account, roster and control history.
 //! When the Worker reports the wipe finished, this device clears its local
 //! backup state so its next generation starts at rank 1 with an empty journal.
 //! Locally held sessions stay here and the session writer backs them up again.

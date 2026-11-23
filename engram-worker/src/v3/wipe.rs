@@ -124,7 +124,7 @@ struct Progress {
 
 /// The checkpoint kept in `backup_wipe_progress` after the wipe pages finish
 /// while pre-wipe receipts can still land bytes. The wipe fence is lifted
-/// (`backup_wiping=0`), so account and record routes work, but
+/// (`backup_wiping=0`), so account routes work, but
 /// `v3_ready` stays 0 until `drain` has removed every late arrival.
 #[derive(Default, Serialize, Deserialize)]
 struct Drain {
@@ -228,7 +228,7 @@ pub(crate) fn lifecycle(
 // The pre-removal Worker at 305e5f61 defined 0–14 and 20–23; 15–19
 // and 24–99 were reserved and never written. The whole retired namespace
 // has no executor now, except usage drain/seal (20/22) and the one-time
-// retired-table cleanup (99), which we keep.
+// retired-table cleanups (98 and 99), which we keep.
 const LEGACY_TASK_KINDS: std::ops::RangeInclusive<i64> = 0..=99;
 
 fn delete_raw_task(kind: i64) -> R<bool> {
@@ -237,7 +237,9 @@ fn delete_raw_task(kind: i64) -> R<bool> {
         crate::rows_sql::usage_rows::USAGE_DRAIN_TASK
         | crate::rows_sql::usage_rows::HELD_SEAL_TASK
         // The cleanup must finish before this wipe can rebuild used_bytes.
-        | crate::rows_sql::task_kinds::RETIRED_STREAM_CLEANUP => Ok(false),
+        | crate::rows_sql::task_kinds::RETIRED_STREAM_CLEANUP
+        // This independent cleanup continues during and after the wipe.
+        | crate::rows_sql::task_kinds::RETIRED_AGENT_SYNC_CLEANUP => Ok(false),
         kind if LEGACY_TASK_KINDS.contains(&kind) => Ok(true),
         retention::TASK
         | retention::SWEEP_TASK
@@ -318,7 +320,13 @@ fn sql_page<B: SqlBackend>(
             &args,
         )?;
         for task in &tasks {
-            if delete_raw_task(task.kind)? {
+            let malformed_cleanup = matches!(
+                task.kind,
+                crate::rows_sql::task_kinds::RETIRED_STREAM_CLEANUP
+                    | crate::rows_sql::task_kinds::RETIRED_AGENT_SYNC_CLEANUP
+            ) && !task.task_key.is_empty();
+            // Only the empty-key cleanup rows are recovery checkpoints.
+            if delete_raw_task(task.kind)? || malformed_cleanup {
                 exec(
                     rows,
                     "DELETE FROM v2_tasks WHERE kind=? AND task_key=?",
@@ -803,6 +811,7 @@ mod tests {
             assert!(delete_raw_task(kind).unwrap());
         }
         assert!(!delete_raw_task(crate::rows_sql::task_kinds::RETIRED_STREAM_CLEANUP).unwrap());
+        assert!(!delete_raw_task(crate::rows_sql::task_kinds::RETIRED_AGENT_SYNC_CLEANUP).unwrap());
         assert!(delete_raw_task(999).is_err());
     }
 }

@@ -1,4 +1,3 @@
-mod agent_sync_vectors;
 mod cap_escalation;
 mod ckcred_contract;
 mod device_lifecycle_e2e;

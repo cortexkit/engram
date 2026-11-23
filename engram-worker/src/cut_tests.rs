@@ -1,4 +1,13 @@
-use super::agent_sync_tests::sql;
+fn sql() -> (
+    std::sync::Arc<crate::test_sqlite::Sqlite>,
+    SqlRows<crate::test_sqlite::Sqlite>,
+) {
+    let backend = std::sync::Arc::new(crate::test_sqlite::Sqlite::new());
+    let counters = RequestCounters::new(std::sync::Arc::new(InstanceGauge::new("cut".into())));
+    let rows = SqlRows::new(CountingSql::new(backend.clone(), counters));
+    rows.prepare_publish_schema().unwrap();
+    (backend, rows)
+}
 use super::cut_routes::{mutate, read};
 use super::rows_sql::*;
 use ed25519_dalek::{Signer, SigningKey};
@@ -106,9 +115,7 @@ fn manifest_first_write_and_matching_reseal_mem_sql() {
         );
         let stored = rows.cut_receipt(&[7; 16]).unwrap().unwrap();
         let mut reseal = a.clone();
-        let Header::Cut { common, .. } = &mut reseal.envelope.header else {
-            unreachable!()
-        };
+        let Header::Cut { common, .. } = &mut reseal.envelope.header;
         common.nonce = [42; 24];
         reseal.envelope.signature = key.sign(&reseal.envelope.signing_bytes()).to_bytes();
         assert_eq!(
@@ -287,9 +294,7 @@ fn cut_verification_precedes_receipt_replay_mem_sql() {
             "signature verification precedes replay"
         );
         let mut stale = a.clone();
-        let Header::Cut { common, .. } = &mut stale.envelope.header else {
-            unreachable!()
-        };
+        let Header::Cut { common, .. } = &mut stale.envelope.header;
         common.control_head = [0; 32];
         stale.envelope.signature = key.sign(&stale.envelope.signing_bytes()).to_bytes();
         assert_eq!(
@@ -304,9 +309,7 @@ fn cut_verification_precedes_receipt_replay_mem_sql() {
             "verify_failed",
             "abort digest must be zero"
         );
-        let Header::Cut { common, .. } = &mut bad_abort.envelope.header else {
-            unreachable!()
-        };
+        let Header::Cut { common, .. } = &mut bad_abort.envelope.header;
         common.control_seq = u64::MAX;
         assert_eq!(
             write(rows, 8, &bad_abort).1["error"],
@@ -375,7 +378,7 @@ fn cut_effect_failure_is_atomic_mem_sql() {
     let a = request(&key, head, 7, CutKind::Manifest);
     mem.fail_next_batch = true;
     assert_eq!(
-        super::agent_sync_routes::transaction_reply(mutate(
+        super::cut_routes::transaction_reply(mutate(
             &mut mem,
             [7; 16],
             &a,
@@ -392,7 +395,7 @@ fn cut_effect_failure_is_atomic_mem_sql() {
     rows.prepare_cut_schema().unwrap();
     rows.counting().exec_direct("CREATE TRIGGER fail_cut BEFORE INSERT ON v2_cut_receipts BEGIN SELECT RAISE(ABORT, 'cut fault'); END", &[]).unwrap();
     assert_eq!(
-        super::agent_sync_routes::transaction_reply(mutate(
+        super::cut_routes::transaction_reply(mutate(
             &mut rows,
             [7; 16],
             &a,

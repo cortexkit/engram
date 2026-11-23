@@ -256,9 +256,6 @@ Every `invalid_request` says why: a missing or malformed parameter names it as
 `index`, as in `{"field":"items.stream","index":0}`), and a method the door does
 not serve is named with the service as `{"method":"<name>","service":"session-door"}`,
 before any parameter is read. The error's `message` repeats the reason in prose.
-The `agent-sync` service names an unknown method the same way, with its own
-service id, so a call sent to the wrong service (such as `cut.seal` to
-`agent-sync`) says so.
 
 Door `session.admit {sessionRef, fromOffset, bytes}` appends one record of
 opaque hexadecimal `bytes` and returns `{durableOffset, cloudOffset}`. Each

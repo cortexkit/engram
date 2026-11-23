@@ -11,10 +11,9 @@ account, key epoch, object type, object id and encoding (`envelope.rs`
 verifies structure (signatures, control records, sizes, digests) and keeps the
 account's accounting as SQL rows.
 
-Engram also carries two things that are not backups, over the same keys and
-cloud account: session streams (modules' durable conversation logs, used for
-backup and for moving an agent between machines) and Entorhinal's identity log
-and records.
+Engram also carries session streams over the same keys and cloud account.
+Modules use these durable conversation logs for backup and to move an agent
+between machines. Entorhinal stores its identity log and records in the shared hub.
 
 ## Crates
 
@@ -22,7 +21,7 @@ and records.
 control chain and roster fold, signed requests, account ceremonies, the
 recovery wrapper and enrollment codec, catalogs, capture and staging, the
 manifest and its index pieces, the restore engine, the publish wire types, and
-the session, cut and agent-sync wire formats. Under `cloud/` it
+the session and cut wire formats. Under `cloud/` it
 holds the `AccountRows` row model with an in-memory `MemRows` for shared account
 services, and `cloud/v3/` contains set codecs, publish and session admissions,
 retention and sweep decisions over a `Store`/`Effect` interface. Core also owns
@@ -40,11 +39,9 @@ rejection latches, PageDb slab death times and the last publish failure. Lease
 and migration mechanics come from `cortexkit-store`. The staging journal is a
 file in each generation's staging directory, not a table.
 
-**engram-module**: the daemon. It speaks subc and serves three routes:
+**engram-module**: the daemon. It speaks subc and serves two routes:
 - a management surface (`backup.*`, `restore.*`, `engram.*`, and operator
   `session.*` ops), concurrency `ModuleManaged`;
-- internal service `agent-sync`: `identity_log.*` and `record.*`, admitted only
-  for the daemon-attested, unscoped `reserved:entorhinal`;
 - internal service `session-door`: participant session streams
   (`session.admit`, `read`, `cover`, `offsets`, `digest`, `checkpoint`,
   `trim`) for any daemon-attested unscoped module, and `cut.*`, admitted only
@@ -94,8 +91,8 @@ Worker.
   objects and index pieces are emitted at about 1.25 MiB of ciphertext. No PUT
   or signed-operation body may exceed `MAX_PUT_BYTES` (16 MiB + 64 bytes),
   which also caps `/publish`. `/sync` is capped at 64 KiB, `/auth` at 4 KiB,
-  and each agent-sync and cut route has its own cap
-  (`account_route_content_length_limit`). Declared lengths are checked before
+   and `/cut/:cutId` has its own cap (`account_route_content_length_limit`).
+   Declared lengths are checked before
   buffering, and an object PUT without `Content-Length` is refused with 411.
   The production edge drops request bodies of 6 MiB and more, so no object
   class may grow toward the 16 MiB read caps.
@@ -106,13 +103,12 @@ Worker.
   object requires the record's signer to be the token's own device;
   `genesis_create` and the unsigned `quota_set` stay account-JWT only, so an
   enrolled machine never needs a login for its own signed acts. Account JWTs
-  are refused on publish, roster,
-  restore, session, generations, purge, identity-log, record and cut, which need a
-  device worker
-  token. `/chain` admits both, because a machine recovering after losing every
-  device has only the account JWT. The edge forwards the device pseudonym
-  header only from a verified worker token, and the account object checks that
-  device's roster membership on every POST and DELETE outside agent sync.
+   are refused on publish, roster, restore, session, generations, purge,
+   session-index and cut, which need a device worker token. `/chain` admits
+   both, because a machine recovering after losing every device has only the
+   account JWT. The edge forwards the device pseudonym only from a verified
+   worker token. The account object checks that device’s roster membership on
+   POST and DELETE; cut routes do their own check.
   The daemon-managed cloud connection setting is `workerUrl`, not an account
   credential or token-file path. Session renewal and uploads mint short-lived
   worker tokens from the enrolled device key. Human-present enrollment, unsigned quota
@@ -127,8 +123,8 @@ Worker.
   still checks existing R2 bindings on PUT, and expired-claim resolution and
   sweep verification still use HEAD; commit and CAS admit by receipt.
 - **Nothing escapes as a bare 500.** The edge, the Durable Objects and each
-  route family wrap errors with the route name. Agent-sync and stream routes
-  answer a typed `unavailable` instead.
+   route family wrap errors with the route name. Cut routes answer a typed
+   `unavailable` instead.
 - **Rebuilt requests copy headers only by allowlist.** The edge rebuilds every
   forwarded request, so any authorization header the Durable Object re-checks
   must be listed in `FORWARDED_AUTHZ_HEADERS`.
@@ -436,14 +432,14 @@ released in the cloud. Unreleased cuts hold their history until `cut.release`.
 A client that cannot decode the retention format must refuse it, not downgrade
 it to format 2. Details: `SESSION_WRITER_CONTRACT.md`.
 
-## Agent sync
+## Agent moves after the hub transition
 
-`agent-sync` (`agent_sync.rs`, worker `agent_sync_routes.rs`) gives Entorhinal
-an encrypted, signed identity log (`identity_log.append`, `read`) and
-versioned opaque records (`record.read`, `read_many`, `cas`). Confirmed
-records are kept in private local files, so `record.read` answers offline with
-`stale: true`; a cloud version older than the confirmed floor refuses
-`verify_failed`.
+Entorhinal keeps its identity log, checkout claims and move records in the
+shared hub. Engram no longer offers the `agent-sync` service or the
+`/a/:id/identity-log` and `/a/:id/record` route families. It still serves
+`cut.*`, cut-bound `session.read` and the cloud cut routes for existing moves.
+Startup removes the retired `records/` cache. The account alarm drops the
+unused cloud tables in bounded pages without changing quota or usage history.
 
 ## Reclamation and retention
 
@@ -488,8 +484,8 @@ route and no implemented server reconstruction from R2 mirrors. See
 - **Backup wipe.** `engram.backup_wipe` runs the signed `BackupWipe` act and
   resumable server wipe, then migrates the daemon's backup/session state.
   Pre-v3 accounts refuse publish, claim and session operations with
-  `backup_wipe_required` until ready. The wipe preserves identity, roster,
-  wrappers, agent sync and usage; it is not full-account purge.
+   `backup_wipe_required` until ready. The wipe preserves account enrollment,
+   control history, roster, wrappers and usage; it is not full-account purge.
   While it runs, the account still serves token mint, sealed sync, `/chain`
   and `GET /roster`, so a wipe that outlives a token finishes on resume. While
   the daemon's wipe journal is unfinished, captures stage but nothing uploads.
@@ -498,7 +494,8 @@ route and no implemented server reconstruction from R2 mirrors. See
   slices. The persisted `purge_followup` checkpoint fences genesis and
   ownership creation from the row wipe through the final R2 sweep, and a paged
   wrapper-only pass removes unowned wrapper bytes before the checkpoint clears.
-  Purging also deletes Entorhinal's records and the roster.
+   Purge wipes all Engram account rows, including any retired agent-sync rows
+   still present. Hub data is outside the Engram account.
 - **Second device.** Enrollment is the three-blob REQUEST, CHALLENGE, APPROVE
   ceremony (`enrollment.rs`, SAS-confirmed). The approving device appends the
   roster record with `ControlHeadCas` on `/roster`; the new device completes
@@ -541,14 +538,15 @@ Paths are relative to each crate's `src/` (core, module, worker).
 | V3 decisions, store trait, sets, closures | core `cloud/v3/decide.rs`, `cloud/v3/store.rs`, `cloud/v3/idset.rs`, `cloud/v3/genset.rs`, `cloud/v3/closure.rs` |
 | Sync, device auth, worker tokens | core `cloud/sync.rs`, `cloud/gateway.rs`, `worker_token.rs`, `jwt.rs` |
 | Session wire, tokens, session formats | core `cloud/v3/session_wire.rs`, `cloud/token.rs`, `commit/session_v2.rs`, `session_index.rs` |
-| Agent-sync and cut wire | core `agent_sync.rs`, `cut.rs` |
+| Encrypted cut envelopes and canonical cut items | core `agent_sync.rs`, `cut.rs` |
 | Local store, migrations, session retention | `engram-store/src/lib.rs`, `retention.rs` |
 | Daemon, management ops, scheduler, health | module `main.rs`, `config.rs`, `signals.rs` |
 | Fleet discovery, repos, object-cap skips | module `fleet.rs`, `repos.rs`, `repo_budget.rs` |
 | Operator confirmation | module `operator_confirm.rs`, `approval.rs` |
 | Cloud client, publish driver | module `cloud.rs` |
 | Session writer, lease driver, door, cuts | module `session/`, `session_door.rs`, `cut_ops.rs` |
-| Agent sync | module `agent_sync.rs` |
+| Cloud cut receipts | module `cloud_cut.rs`, worker `cut_routes.rs` |
+| Retired agent-sync data removal | module `startup/mod.rs`, worker `v3/retired_agent_sync.rs` |
 | Unit restore, export, keystore | module `restore_unit.rs`, `export.rs`, `keystore.rs` |
 | Edge routing, credentials, size caps | worker `lib.rs`, `auth.rs` |
 | Object and wrapper PUT/GET | worker `objects.rs`, `wrapper_routes.rs`, `wrapper_row_routes.rs` |

@@ -36,6 +36,7 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
     // reconciled with the filesystem.
     if let Some(kf) = state.keystore.as_ref() {
         remove_retired_claim_cache(&kf.data_dir())?;
+        remove_retired_cache(&kf.data_dir(), "records")?;
     }
     for path in state.reclaim_preinstall_restore_work_dirs() {
         eprintln!(
@@ -130,18 +131,18 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
 }
 
 pub(crate) fn remove_retired_claim_cache(data_dir: &Path) -> Result<(), ModuleError> {
-    // Checkout state now lives in opaque versioned records cached under
-    // `records/`, so remove the old private `claims/` files to avoid stale state.
-    let path = data_dir.join("claims");
+    remove_retired_cache(data_dir, "claims")
+}
+
+// Agent identity and record data now live in the shared hub.
+fn remove_retired_cache(data_dir: &Path, name: &str) -> Result<(), ModuleError> {
+    let path = data_dir.join(name);
     match std::fs::remove_dir_all(&path) {
-        Ok(()) => eprintln!(
-            "engram: boot removed retired claim cache {}",
-            path.display()
-        ),
+        Ok(()) => eprintln!("engram: boot removed retired cache {}", path.display()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(ModuleError::Message(format!(
-                "remove retired claim cache {}: {error}",
+                "remove retired cache {}: {error}",
                 path.display()
             )))
         }
