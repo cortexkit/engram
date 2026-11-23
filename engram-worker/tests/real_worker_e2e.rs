@@ -4962,7 +4962,9 @@ fn retired_agent_sync_paths_are_not_served(
         .client
         .worker_token()
         .ok_or("missing device token")?;
-    let http = reqwest::blocking::Client::new();
+    let http = engram_worker_harness::local_http_client()
+        .build()
+        .map_err(|error| error.to_string())?;
     let key = "81".repeat(32);
     for (method, route) in [
         (reqwest::Method::GET, "identity-log?after=0&limit=128"),
