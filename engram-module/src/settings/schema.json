@@ -1,9 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Backup",
   "type": "object",
   "unevaluatedProperties": false,
   "properties": {
     "workerUrl": {
+      "title": "Cloud backup address",
       "type": "string",
       "description": "Backup worker URL. Empty disables cloud backup. HTTPS is required except for an exact HTTP loopback host.",
       "default": "",
@@ -11,6 +13,7 @@
       "x-ck-layers": ["user"]
     },
     "meteredUploadOptin": {
+      "title": "Upload on metered networks",
       "type": "boolean",
       "description": "Allow scheduled uploads on a metered network.",
       "default": false,
@@ -18,12 +21,14 @@
       "x-ck-layers": ["user"]
     },
     "restoreKinds": {
+      "title": "Restore steps",
       "type": "array",
       "description": "Restore kinds and the ordered modules that participate in each restore.",
       "default": [],
       "x-ck-apply": "live",
       "x-ck-layers": ["user"],
       "items": {
+        "title": "Restore kind",
         "type": "object",
         "description": "One named restore kind.",
         "default": {},
@@ -32,6 +37,7 @@
         "unevaluatedProperties": false,
         "properties": {
           "kind": {
+            "title": "Name",
             "type": "string",
             "description": "Unique, nonempty restore kind name.",
             "default": "",
@@ -39,12 +45,14 @@
             "x-ck-layers": ["user"]
           },
           "participants": {
+            "title": "Modules",
             "type": "array",
             "description": "Modules in restore order. At least one participant is required.",
             "default": [],
             "x-ck-apply": "live",
             "x-ck-layers": ["user"],
             "items": {
+              "title": "Module",
               "type": "object",
               "description": "One module and the artifact paths it owns.",
               "default": {},
@@ -53,6 +61,7 @@
               "unevaluatedProperties": false,
               "properties": {
                 "module": {
+                  "title": "Module",
                   "type": "string",
                   "description": "Nonempty module identifier.",
                   "default": "",
@@ -60,12 +69,14 @@
                   "x-ck-layers": ["user"]
                 },
                 "paths": {
+                  "title": "Paths",
                   "type": "array",
                   "description": "Optional nonempty list of relative artifact path templates. Omit to leave paths unspecified.",
                   "default": [],
                   "x-ck-apply": "live",
                   "x-ck-layers": ["user"],
                   "items": {
+                    "title": "Path",
                     "type": "string",
                     "description": "Relative artifact path template, optionally containing {id}.",
                     "default": "",
@@ -74,6 +85,7 @@
                   }
                 },
                 "source": {
+                  "title": "Source path",
                   "type": "string",
                   "description": "Optional relative source path template, optionally containing {id}. Omit to leave the source unspecified.",
                   "default": "",
