@@ -55,11 +55,19 @@ fn recover_previous_instance(lease_state: engram_store::LeaseState, sibling: boo
         assert!(progress.previous_lease_waits.contains(&id));
         assert!(!progress.renewal_errors.contains(&id));
         drop(progress);
+        use crate::state::SessionPhase;
+        let verifying = state.track_session_phase([0x42; 16], SessionPhase::Verifying);
+        let uploading =
+            [0x43, 0x44].map(|byte| state.track_session_phase([byte; 16], SessionPhase::Uploading));
         let (_, reason, _) = state.health_report();
-        assert!(
-            reason.contains("waiting for the previous lease to expire"),
-            "{reason}"
-        );
+        for phase in [
+            "1 session waiting for the previous lease to expire.",
+            "1 session verifying history.",
+            "2 sessions uploading.",
+        ] {
+            assert!(reason.contains(phase), "{reason}");
+        }
+        drop((verifying, uploading));
         assert!(!session::device_lease::admits(
             ks.account_id,
             ks.device_pseudonym,
@@ -139,6 +147,141 @@ fn restart_recovery_ignores_the_new_terms_live_device_lease_real_worker() {
 #[test]
 fn restart_recovery_waits_only_for_previous_instance_expiry_real_worker() {
     recover_previous_instance(engram_store::LeaseState::Active, false);
+}
+
+#[test]
+fn restart_recovery_twelve_sessions_with_history_real_worker() {
+    use engram_store::{LeasePubOk, LeaseState};
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+    use std::time::{Duration, Instant};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sessions = std::array::from_fn::<_, 12, _>(|index| [0x40 + index as u8; 16]);
+    let Some((worker, path, state, target, mut params)) = session_fix_worker(sessions[0]) else {
+        return;
+    };
+    let _clock = RecoveryClock;
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x12; 16]));
+    let ks = state.enrollment().unwrap();
+    let history = vec![b'x'; 64 * 1024];
+    for (index, id) in sessions.into_iter().enumerate() {
+        if index != 0 {
+            params["sessionRef"] = json!(hex16(&id));
+            state.session_register(&params).unwrap();
+        }
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, LeasePubOk::Ok);
+        door_admit(&state, id, 0, &history).unwrap();
+        state.drive_session_writer(&target, &ks, id, true).unwrap();
+        let head = target.session_status(ks.account_id, id).unwrap();
+        assert!(head["currentObjectId"].is_string(), "missing cloud history");
+        door_admit(&state, id, history.len() as u64, b"pending at restart").unwrap();
+    }
+    let old_term = state
+        .store
+        .as_ref()
+        .unwrap()
+        .get_lease_state(sessions[0])
+        .unwrap()
+        .unwrap()
+        .classification_term
+        .unwrap();
+    drop(state);
+    session::device_lease::TEST_INSTANCE_ID.set(None);
+    let (path, restarted) = ceremony_test_state_at(path);
+    let store = restarted.store.as_ref().unwrap();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    // Loopback otherwise makes serial cloud round trips almost free.
+    proxy.set_fault(Some(Box::new(|_| {
+        Some(ProxyFault::DelayResponse(Duration::from_millis(30)))
+    })));
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt, None);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let limit = Duration::from_secs(135);
+    let finished = std::thread::scope(|threads| {
+        let monitor = threads.spawn(|| {
+            let mut states = [(LeaseState::Active, Some(old_term)); 12];
+            let mut activated = [None; 12];
+            while started.elapsed() < limit && activated.iter().any(Option::is_none) {
+                for (index, id) in sessions.into_iter().enumerate() {
+                    let row = store.get_lease_state(id).unwrap().unwrap();
+                    let observed = (row.state, row.classification_term);
+                    if states[index] != observed {
+                        states[index] = observed;
+                        eprintln!(
+                            "restart +{:.3}s session {}: {observed:?}",
+                            started.elapsed().as_secs_f64(),
+                            index + 1
+                        );
+                    }
+                    if row.state == LeaseState::Active
+                        && row.classification_term.is_some_and(|term| term > old_term)
+                    {
+                        activated[index].get_or_insert_with(|| started.elapsed());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            activated
+        });
+        let mut scheduler = SessionWriterScheduler::default();
+        let mut ticker = runtime.block_on(async { tokio::time::interval(SESSION_WRITER_INTERVAL) });
+        while started.elapsed() < limit {
+            let due = runtime.block_on(async {
+                let retry = scheduler.next_retry_at();
+                tokio::select! {
+                    _ = ticker.tick() => true,
+                    _ = async {
+                        if let Some(deadline) = retry {
+                            tokio::time::sleep_until(deadline).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => true,
+                    _ = tokio::time::sleep_until((started + limit).into()) => false,
+                }
+            });
+            if !due {
+                break;
+            }
+            restarted.session_writer_scheduler_tick(&observed, &mut scheduler);
+            if store
+                .lease_states()
+                .unwrap()
+                .iter()
+                .filter(|row| {
+                    row.state == LeaseState::Active
+                        && row.classification_term.is_some_and(|term| term > old_term)
+                })
+                .count()
+                == sessions.len()
+            {
+                break;
+            }
+        }
+        monitor.join().unwrap()
+    });
+    let requests = proxy.take_requests();
+    assert!(!requests
+        .iter()
+        .any(|request| request.json_body.as_ref().is_some_and(|body| {
+            body["force"] == true || body["operation"] == "v3.container_take"
+        })));
+    drop(restarted);
+    std::fs::remove_dir_all(path).unwrap();
+    assert!(
+        finished
+            .iter()
+            .all(|time| time.is_some_and(|time| time <= Duration::from_secs(90))),
+        "each of the 12 sessions must be Active on a new term within 90s; observed: {finished:?}"
+    );
 }
 
 #[test]

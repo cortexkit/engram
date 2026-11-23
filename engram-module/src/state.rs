@@ -126,8 +126,72 @@ pub(crate) struct SessionProgressHealth {
     pub(crate) renewal_errors: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) upload_errors: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) previous_lease_waits: std::collections::BTreeSet<[u8; 16]>,
+    pub(crate) verifying: std::collections::BTreeMap<[u8; 16], usize>,
+    pub(crate) uploading: std::collections::BTreeMap<[u8; 16], usize>,
     pub(crate) skip_logged_at: std::collections::BTreeMap<[u8; 16], std::time::Instant>,
     pub(crate) recovery_logged_at: std::collections::BTreeMap<[u8; 16], std::time::Instant>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SessionPhase {
+    Verifying,
+    Uploading,
+}
+
+impl SessionPhase {
+    fn counts(
+        self,
+        progress: &mut SessionProgressHealth,
+    ) -> &mut std::collections::BTreeMap<[u8; 16], usize> {
+        match self {
+            Self::Verifying => &mut progress.verifying,
+            Self::Uploading => &mut progress.uploading,
+        }
+    }
+}
+
+pub(crate) struct SessionPhaseGuard<'a> {
+    progress: &'a std::sync::Mutex<SessionProgressHealth>,
+    session: [u8; 16],
+    phase: SessionPhase,
+}
+
+impl Drop for SessionPhaseGuard<'_> {
+    fn drop(&mut self) {
+        let mut progress = self
+            .progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let counts = self.phase.counts(&mut progress);
+        if let Some(count) = counts.get_mut(&self.session) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.session);
+            }
+        }
+    }
+}
+
+impl EngramState {
+    pub(crate) fn track_session_phase(
+        &self,
+        session: [u8; 16],
+        phase: SessionPhase,
+    ) -> SessionPhaseGuard<'_> {
+        let mut progress = self
+            .session_progress_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(phase, SessionPhase::Verifying) {
+            progress.previous_lease_waits.remove(&session);
+        }
+        *phase.counts(&mut progress).entry(session).or_default() += 1;
+        SessionPhaseGuard {
+            progress: &self.session_progress_health,
+            session,
+            phase,
+        }
+    }
 }
 
 pub(crate) struct EngramState {

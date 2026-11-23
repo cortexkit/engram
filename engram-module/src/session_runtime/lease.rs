@@ -620,6 +620,7 @@ impl EngramState {
                 ));
             }
         }
+        let _phase = self.track_session_phase(session_ref, crate::state::SessionPhase::Verifying);
         let cache = session_door::read_cache(self, ks, session_ref)?;
         let mut expected_head = None;
         let mut extension = None;

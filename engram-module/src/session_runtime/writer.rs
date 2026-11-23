@@ -178,6 +178,7 @@ impl EngramState {
         {
             return Err((code.into(), "container is not held here".into()));
         }
+        let _phase = self.track_session_phase(session_ref, crate::state::SessionPhase::Uploading);
         {
             let _guard = FOLD_RECOVERY_LANE
                 .lock()

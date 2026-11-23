@@ -59,7 +59,9 @@ pub(crate) struct HealthSnapshot {
     pub(crate) last_journal: Option<LastJournal>,
     pub(crate) session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
     pub(crate) session_backup_blocked: bool,
-    pub(crate) session_waiting_for_previous_lease: bool,
+    pub(crate) session_waiting_for_previous_lease: usize,
+    pub(crate) session_verifying_history: usize,
+    pub(crate) session_uploading: usize,
     pub(crate) local_sessions_only: bool,
     pub(crate) enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
@@ -492,14 +494,28 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
     if snapshot.catalog_write_failed {
         conditions.push("The backup catalog could not be written".into());
     }
+    let mut session_phases = Vec::new();
     if snap.local_sessions_only {
         conditions.push("Sessions are saved locally only".into());
-    } else if snap.session_waiting_for_previous_lease {
-        conditions.push("Session backup is waiting for the previous lease to expire".into());
-    } else if snap.session_backup_blocked {
-        conditions.push("Session backup is waiting for lease recovery or upload".into());
-    } else if !snap.session_history_errors.is_empty() {
-        conditions.push("Session backup is blocked".into());
+    } else {
+        for (count, detail) in [
+            (
+                snap.session_waiting_for_previous_lease,
+                "waiting for the previous lease to expire",
+            ),
+            (snap.session_verifying_history, "verifying history"),
+            (snap.session_uploading, "uploading"),
+        ] {
+            if count > 0 {
+                let noun = if count == 1 { "session" } else { "sessions" };
+                session_phases.push(format!("{count} {noun} {detail}."));
+            }
+        }
+        if snap.session_backup_blocked && session_phases.is_empty() {
+            conditions.push("Session backup is waiting for lease recovery or upload".into());
+        } else if !snap.session_history_errors.is_empty() {
+            conditions.push("Session backup is blocked".into());
+        }
     }
     if journal_size_warning(snap.last_journal.as_ref().and_then(|last| last.sizes)) {
         conditions.push("The backup journal is nearing its size limit".into());
@@ -511,6 +527,9 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
     // a higher-priority fault such as an unreadable keystore.
     if let Some(progress) = uploading {
         conditions.push(progress);
+    }
+    if conditions.is_empty() && !session_phases.is_empty() {
+        return session_phases.join(" ");
     }
     if conditions.is_empty()
         || (conditions.len() == 1 && snap.publish.in_flight && snap.last_publish_failure.is_none())
@@ -525,6 +544,15 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
         conditions.insert(0, baseline);
     }
 
+    // Preserve each session phase even when unrelated conditions make the
+    // overview shorten its list of faults.
+    let phases = session_phases.join(" ");
+    let prefix = if phases.is_empty() {
+        String::new()
+    } else {
+        format!("{phases} ")
+    };
+    let limit = 160usize.saturating_sub(prefix.chars().count());
     let mut shown = conditions.len().min(2);
     loop {
         let hidden = conditions.len() - shown;
@@ -534,15 +562,18 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
             ".".into()
         };
         let summary = conditions[..shown].join("; ");
-        if summary.chars().count() + suffix.len() <= 160 {
-            return summary + &suffix;
+        if summary.chars().count() + suffix.len() <= limit {
+            return prefix + &summary + &suffix;
         }
         if shown > 1 {
             shown -= 1;
         } else {
-            let shortened: String = summary.chars().take(160 - suffix.len()).collect();
+            if limit <= suffix.len() {
+                return phases;
+            }
+            let shortened: String = summary.chars().take(limit - suffix.len()).collect();
             let end = shortened.rfind(' ').unwrap_or(shortened.len());
-            return shortened[..end].to_string() + &suffix;
+            return prefix + &shortened[..end] + &suffix;
         }
     }
 }
@@ -705,14 +736,19 @@ impl EngramState {
             journal.error = Some(error.clone());
         }
         if let Ok(progress) = self.session_progress_health.lock() {
-            snap.session_waiting_for_previous_lease = !progress.previous_lease_waits.is_empty();
-            snap.session_backup_blocked |= snap.session_waiting_for_previous_lease
+            snap.session_waiting_for_previous_lease = progress.previous_lease_waits.len();
+            snap.session_verifying_history = progress.verifying.len();
+            snap.session_uploading = progress.uploading.len();
+            snap.session_backup_blocked |= snap.session_waiting_for_previous_lease > 0
+                || snap.session_verifying_history > 0
                 || !progress.renewal_errors.is_empty()
                 || !progress.upload_errors.is_empty();
         }
         if snap.local_sessions_only {
             snap.session_backup_blocked = false;
-            snap.session_waiting_for_previous_lease = false;
+            snap.session_waiting_for_previous_lease = 0;
+            snap.session_verifying_history = 0;
+            snap.session_uploading = 0;
             snap.session_history_errors.clear();
         }
         let capture_failure_gate = self.capture_failure_gate_evaluation();
@@ -1363,7 +1399,9 @@ impl EngramState {
             last_journal,
             session_history_errors: self.session_history_errors(),
             session_backup_blocked: self.session_backup_blocked(),
-            session_waiting_for_previous_lease: false,
+            session_waiting_for_previous_lease: 0,
+            session_verifying_history: 0,
+            session_uploading: 0,
             local_sessions_only,
             enrolled: enrollment.is_some(),
             keystore_error,

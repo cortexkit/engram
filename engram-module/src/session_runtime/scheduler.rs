@@ -1,5 +1,8 @@
 use crate::*;
 
+pub(crate) const SESSION_WRITER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+const RECOVERY_WIDTH: usize = 4;
+
 pub(crate) fn session_wall_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -18,10 +21,54 @@ fn session_recovery_now_ms() -> u64 {
 #[derive(Default)]
 pub(crate) struct SessionWriterScheduler {
     pub(crate) target: Option<cloud::CloudTarget>,
-    pub(crate) recovery_cursor: Option<[u8; 16]>,
     pub(crate) deferrals: std::collections::HashMap<[u8; 16], Option<session::WriterDeferral>>,
     pub(crate) retry_after: std::collections::HashMap<[u8; 16], u64>,
     hub_retry_delay_ms: std::collections::HashMap<[u8; 16], u64>,
+}
+
+enum RecoveryAttempt {
+    Ready,
+    Deferred(Option<u64>),
+}
+
+fn needs_lease_recovery(store: &engram_store::EngramStore, row: &engram_store::LeaseRow) -> bool {
+    use engram_store::{LeaseLossCause, LeaseState};
+    matches!(
+        row.state,
+        LeaseState::Active
+            | LeaseState::Uncertain
+            | LeaseState::TakeoverVerify
+            | LeaseState::AcquireAmbiguous
+    ) || (row.state == LeaseState::LocalOnly
+        && store.lease_loss_cause(row.session_ref).ok().flatten() == Some(LeaseLossCause::Expired)
+        && store.session_wal_watermark(row.session_ref).unwrap_or(0)
+            > store
+                .writer_uploaded_through(row.session_ref)
+                .ok()
+                .flatten()
+                .unwrap_or(0))
+}
+
+impl SessionWriterScheduler {
+    pub(crate) fn next_retry_at(&self) -> Option<tokio::time::Instant> {
+        let now = session_wall_now_ms();
+        self.hub_retry_delay_ms
+            .keys()
+            .filter_map(|session| self.retry_after.get(session))
+            .chain(
+                self.retry_after
+                    .values()
+                    .filter(|deadline| **deadline > now),
+            )
+            .min()
+            .map(|deadline| {
+                tokio::time::Instant::now()
+                    + std::time::Duration::from_millis(
+                        // A busy upload lane can postpone an already-due retry.
+                        deadline.saturating_sub(now).max(1_000),
+                    )
+            })
+    }
 }
 
 pub(crate) async fn session_scheduler_loop(state: Arc<EngramState>) {
@@ -35,7 +82,7 @@ pub(crate) async fn session_scheduler_loop(state: Arc<EngramState>) {
 }
 
 pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+    let mut ticker = tokio::time::interval(SESSION_WRITER_INTERVAL);
     let scheduler = Arc::new(std::sync::Mutex::new(SessionWriterScheduler::default()));
     let mut retry_at = None;
     loop {
@@ -72,25 +119,7 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
                     }
                 };
                 writer_state.session_writer_scheduler_tick(&target, &mut scheduler);
-                let now = session_wall_now_ms();
-                scheduler
-                    .hub_retry_delay_ms
-                    .keys()
-                    .filter_map(|session| scheduler.retry_after.get(session))
-                    .chain(
-                        scheduler
-                            .retry_after
-                            .values()
-                            .filter(|deadline| **deadline > now),
-                    )
-                    .min()
-                    .map(|deadline| {
-                        tokio::time::Instant::now()
-                            + std::time::Duration::from_millis(
-                                // A busy upload lane can postpone an already-due retry.
-                                deadline.saturating_sub(now).max(1_000),
-                            )
-                    })
+                scheduler.next_retry_at()
             })
             .await
             .ok()
@@ -688,6 +717,169 @@ impl EngramState {
         Ok(())
     }
 
+    fn recover_scheduled_session(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        store: &engram_store::EngramStore,
+        session: [u8; 16],
+        retry_after: Option<u64>,
+    ) -> RecoveryAttempt {
+        use engram_store::LeaseState;
+        use session::lease_driver::{
+            CloudLeaseTransport, DriverError, LeaseDriver, TransportError,
+        };
+        let lane = self.session_lane_for(session);
+        let _lane = match lane.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return RecoveryAttempt::Deferred(retry_after)
+            }
+            Err(std::sync::TryLockError::Poisoned(error)) => {
+                eprintln!("engram: recovering poisoned per-session upload lane");
+                lane.clear_poison();
+                error.into_inner()
+            }
+        };
+        if !matches!(store.backup_wipe_unfinished(), Ok(false))
+            || !matches!(store.session_hub_writer_refusal(session), Ok(None))
+        {
+            return RecoveryAttempt::Deferred(retry_after);
+        }
+        let row = match store.get_lease_state(session) {
+            Ok(Some(row)) => row,
+            Ok(None) => return RecoveryAttempt::Ready,
+            Err(error) => {
+                self.log_session_recovery_failure(session, &format!("lease state read: {error}"));
+                return RecoveryAttempt::Deferred(retry_after);
+            }
+        };
+        if !needs_lease_recovery(store, &row) {
+            return RecoveryAttempt::Ready;
+        }
+        let transport = CloudLeaseTransport {
+            target: target.clone(),
+            account_id: ks.account_id,
+            session_ref: session,
+            holder: ks.device_pseudonym,
+        };
+        let acquisition = (|| -> Result<Option<bool>, DriverError> {
+            let bound = transport
+                .has_live_binding(row.classification_term.unwrap_or(0))
+                .map_err(DriverError::Transport)?;
+            if bound && matches!(row.state, LeaseState::Active | LeaseState::Uncertain) {
+                return Ok(Some(false));
+            }
+            let _lease = session_door::VERIFY_LEASE_LANE
+                .lock()
+                .map_err(|error| engram_store::EngramStoreError::InvalidData(error.to_string()))?;
+            let mut driver = LeaseDriver::load(store, session, transport)?;
+            if row.state == LeaseState::TakeoverVerify
+                && row.acquire_id.is_none()
+                && bound
+                && driver.takeover_lease_is_live()?
+            {
+                return Ok(Some(true));
+            }
+            if retry_after.is_some_and(|deadline| session_recovery_now_ms() < deadline) {
+                return Ok(None);
+            }
+            driver.recover_binding()?;
+            Ok(Some(true))
+        })();
+        match acquisition {
+            Ok(Some(false)) => RecoveryAttempt::Ready,
+            Ok(Some(true)) => {
+                if let Err((code, detail)) = self.complete_takeover_verify(target, ks, session) {
+                    self.log_session_recovery_failure(
+                        session,
+                        &format!("verification: {code}: {detail}"),
+                    );
+                    return RecoveryAttempt::Deferred(Some(
+                        session_recovery_now_ms().saturating_add(30_000),
+                    ));
+                }
+                RecoveryAttempt::Ready
+            }
+            Ok(None) => RecoveryAttempt::Deferred(retry_after),
+            Err(DriverError::Transport(TransportError::PreviousInstance)) => {
+                self.log_previous_lease_wait(session);
+                RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(5_000)))
+            }
+            Err(error) => {
+                self.log_session_recovery_failure(
+                    session,
+                    &format!("lease_reacquire_failed: {error}"),
+                );
+                RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(30_000)))
+            }
+        }
+    }
+
+    fn recover_scheduled_sessions(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        store: &engram_store::EngramStore,
+        scheduler: &mut SessionWriterScheduler,
+        sessions: Vec<[u8; 16]>,
+    ) -> std::collections::HashSet<[u8; 16]> {
+        // Bound concurrent history walks, not the number of sessions allowed
+        // to recover per timer wake. Uploads must not sit between these walks.
+        let mut deferred = std::collections::HashSet::new();
+        #[cfg(test)]
+        let (clock, instance) = (
+            cloud::SESSION_TEST_NOW_MS.get(),
+            session::device_lease::TEST_INSTANCE_ID.get(),
+        );
+        for batch in sessions.chunks(RECOVERY_WIDTH) {
+            let run = |session| {
+                let retry_after = scheduler.retry_after.get(&session).copied();
+                (
+                    session,
+                    self.recover_scheduled_session(target, ks, store, session, retry_after),
+                )
+            };
+            let attempts = if let [session] = batch {
+                vec![run(*session)]
+            } else {
+                std::thread::scope(|scope| {
+                    let jobs: Vec<_> = batch
+                        .iter()
+                        .map(|&session| {
+                            let run = &run;
+                            scope.spawn(move || {
+                                #[cfg(test)]
+                                {
+                                    cloud::SESSION_TEST_NOW_MS.set(clock);
+                                    session::device_lease::TEST_INSTANCE_ID.set(instance);
+                                }
+                                run(session)
+                            })
+                        })
+                        .collect();
+                    jobs.into_iter()
+                        .map(|job| job.join().expect("session recovery thread"))
+                        .collect()
+                })
+            };
+            for (session, attempt) in attempts {
+                match attempt {
+                    RecoveryAttempt::Ready => {
+                        scheduler.retry_after.remove(&session);
+                    }
+                    RecoveryAttempt::Deferred(deadline) => {
+                        deferred.insert(session);
+                        if let Some(deadline) = deadline {
+                            scheduler.retry_after.insert(session, deadline);
+                        }
+                    }
+                }
+            }
+        }
+        deferred
+    }
+
     pub(crate) fn session_writer_scheduler_tick(
         &self,
         target: &cloud::CloudTarget,
@@ -717,25 +909,40 @@ impl EngramState {
         {
             eprintln!("engram: could not back up locally held sessions: [{code}] {reason}");
         }
-        let Ok(mut rows) = store.lease_states() else {
+        let Ok(rows) = store.lease_states() else {
             return;
         };
-        if let Some(cursor) = scheduler.recovery_cursor {
-            let start = rows
-                .iter()
-                .position(|row| row.session_ref > cursor)
-                .unwrap_or(0);
-            rows.rotate_left(start);
-        }
-        let mut recoveries = 0;
-        let now = session_recovery_now_ms();
         // Snapshot once: collecting errors scans every session's fold journal.
         // This is only a scheduling shortcut: drive_session_writer_in_store
         // rereads the session's stop marker before publication and returns on
         // new writer defects; idle release also checks the session's journal.
         let history_errors = self.session_history_errors();
+        let sessions =
+            rows.iter()
+                .filter(|row| {
+                    !history_errors.contains_key(&row.session_ref)
+                        && needs_lease_recovery(store, row)
+                        && (!matches!(
+                            row.state,
+                            engram_store::LeaseState::Active | engram_store::LeaseState::Uncertain
+                        ) || !target.session_runtime(ks.account_id).ok().is_some_and(
+                            |runtime| {
+                                runtime.lock().is_ok_and(|lease| {
+                                    lease.has_live_binding(
+                                        row.session_ref,
+                                        row.classification_term.unwrap_or(0),
+                                    )
+                                })
+                            },
+                        ))
+                })
+                .map(|row| row.session_ref)
+                .collect();
+        let deferred = self.recover_scheduled_sessions(target, &ks, store, scheduler, sessions);
+        let now = session_recovery_now_ms();
         for mut row in rows {
-            if history_errors.contains_key(&row.session_ref) {
+            if history_errors.contains_key(&row.session_ref) || deferred.contains(&row.session_ref)
+            {
                 continue;
             }
             let lane = self.session_lane_for(row.session_ref);
@@ -773,99 +980,6 @@ impl EngramState {
                     continue;
                 }
             };
-            use engram_store::{LeaseLossCause, LeaseState};
-            use session::lease_driver::{
-                CloudLeaseTransport, DriverError, LeaseDriver, TransportError,
-            };
-            let verify = row.state == LeaseState::TakeoverVerify && row.acquire_id.is_none();
-            let recover = matches!(
-                row.state,
-                LeaseState::Active
-                    | LeaseState::Uncertain
-                    | LeaseState::TakeoverVerify
-                    | LeaseState::AcquireAmbiguous
-            ) || (row.state == LeaseState::LocalOnly
-                && store.lease_loss_cause(row.session_ref).ok().flatten()
-                    == Some(LeaseLossCause::Expired)
-                && store.session_wal_watermark(row.session_ref).unwrap_or(0)
-                    > store
-                        .writer_uploaded_through(row.session_ref)
-                        .ok()
-                        .flatten()
-                        .unwrap_or(0));
-            if recover {
-                let transport = CloudLeaseTransport {
-                    target: target.clone(),
-                    account_id: ks.account_id,
-                    session_ref: row.session_ref,
-                    holder: ks.device_pseudonym,
-                };
-                let acquisition = (|| -> Result<Option<bool>, DriverError> {
-                    let bound = transport
-                        .has_live_binding(row.classification_term.unwrap_or(0))
-                        .map_err(DriverError::Transport)?;
-                    if bound && matches!(row.state, LeaseState::Active | LeaseState::Uncertain) {
-                        return Ok(Some(false));
-                    }
-                    let _lease = session_door::VERIFY_LEASE_LANE.lock().map_err(|error| {
-                        engram_store::EngramStoreError::InvalidData(error.to_string())
-                    })?;
-                    let mut driver = LeaseDriver::load(store, row.session_ref, transport)?;
-                    if verify && bound && driver.takeover_lease_is_live()? {
-                        return Ok(Some(true));
-                    }
-                    if recoveries >= 4
-                        || scheduler
-                            .retry_after
-                            .get(&row.session_ref)
-                            .is_some_and(|deadline| now < *deadline)
-                    {
-                        return Ok(None);
-                    }
-                    recoveries += 1;
-                    scheduler.recovery_cursor = Some(row.session_ref);
-                    scheduler
-                        .retry_after
-                        .insert(row.session_ref, now.saturating_add(30_000));
-                    driver.recover_binding()?;
-                    Ok(Some(true))
-                })();
-                match acquisition {
-                    Ok(Some(false)) => {}
-                    Ok(Some(true)) => {
-                        scheduler.retry_after.remove(&row.session_ref);
-                        if let Err((code, detail)) =
-                            self.complete_takeover_verify(target, &ks, row.session_ref)
-                        {
-                            self.log_session_recovery_failure(
-                                row.session_ref,
-                                &format!("verification: {code}: {detail}"),
-                            );
-                            continue;
-                        }
-                        let Ok(Some(verified)) = store.get_lease_state(row.session_ref) else {
-                            continue;
-                        };
-                        row = verified;
-                    }
-                    Ok(None) => continue,
-                    Err(DriverError::Transport(TransportError::PreviousInstance)) => {
-                        scheduler.retry_after.insert(
-                            row.session_ref,
-                            session_recovery_now_ms().saturating_add(5_000),
-                        );
-                        self.log_previous_lease_wait(row.session_ref);
-                        continue;
-                    }
-                    Err(error) => {
-                        self.log_session_recovery_failure(
-                            row.session_ref,
-                            &format!("lease_reacquire_failed: {error}"),
-                        );
-                        continue;
-                    }
-                }
-            }
             let reason = session::WriterDeferral::for_row(&row);
             if scheduler.deferrals.insert(row.session_ref, reason) != Some(reason) {
                 eprintln!(
