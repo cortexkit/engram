@@ -566,7 +566,8 @@ impl CloudTarget {
     /// One mint, keeping a transport loss distinguishable from a refusal so
     /// the caller decides whether to retry.
     fn mint_worker_token_once(&self, creds: &MintCreds) -> Result<String, AttemptError> {
-        // Concurrent reads on one target share the refresh, not one mint per lane.
+        // Reads running in parallel on one target share a single token
+        // refresh instead of each minting its own token.
         let _mint = self.mint_attempt.lock().expect("worker token mint mutex");
         if let Some(state) = self
             .token

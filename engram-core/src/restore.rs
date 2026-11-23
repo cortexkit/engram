@@ -527,8 +527,9 @@ fn slice_data_piece(
 }
 
 fn restore_bytes<T>(object: &ObjRef, result: Result<T, RestoreError>) -> Result<T, RestoreError> {
-    // Restore reports unreadable and mismatched objects as corrupt, but
-    // distinguishes a missing key for an older generation.
+    // Restore reports unreadable and mismatched objects as corrupt, but keeps
+    // a missing-key error as is, so the caller can tell "this machine lacks
+    // the key for that object's epoch" apart from damaged data.
     result.map_err(|error| match error {
         RestoreError::KeyUnavailable(_) => error,
         _ => RestoreError::ObjectCorrupt(object.object_id),
@@ -973,7 +974,8 @@ pub fn verify_object(source: &dyn ChunkSource, object: &VerifyObject) -> Result<
     verify_fetched_object(object, source.fetch(&reference, kind))
 }
 
-/// Check a bounded group of independent objects, returning results in plan order.
+/// Check a bounded group of independent objects, returning one result per
+/// object in the order the objects were given.
 pub fn verify_objects(
     source: &dyn ChunkSource,
     objects: &[&VerifyObject],
