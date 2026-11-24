@@ -53,10 +53,14 @@ impl CloudTarget {
             &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
             engram_core::control::LifecycleAct::ReleaseEntryFloors { floors },
         )?;
-        // Sign before rechecking the approved manifests. A wipe that lands
-        // after this check can reuse ranks, but moves the control chain past
-        // the record's parent. If posting retries on a stale control head,
-        // repeat this check without asking the operator again.
+        // Sign first, then recheck that each approved floor still names the
+        // same backup the operator saw. The signed act names the account's
+        // latest control record as its parent. A backup wipe after this check
+        // could reuse the same ranks for different backups, but the wipe also
+        // appends a control record, so the cloud refuses this act as stale
+        // instead of releasing the wrong copy. When the caller retries on a
+        // stale head it re-signs and repeats this check, without asking the
+        // operator again.
         for floor in approved {
             let current = self.entry_floor(&ks.account_id, &floor.device, &floor.entry)?;
             if &current != floor {
