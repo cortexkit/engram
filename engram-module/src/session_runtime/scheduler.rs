@@ -907,11 +907,13 @@ impl EngramState {
         use engram_store::LeaseState;
         use session::device_lease;
 
-        // Handoff latches stay until the session returns, so they accumulate.
-        // Bound cloud I/O per writer tick, resume in key order, wait before
-        // scanning again once caught up, and skip latches already settled by
-        // this process: only this computer could rebind them, and doing so
-        // lifts the latch first.
+        // A handoff latch (the session_handed_off row that refuses local
+        // writes to a session this computer gave away) stays until the
+        // session comes back, so latches accumulate. Bound cloud I/O per
+        // writer tick, resume in key order, wait before scanning again once
+        // caught up, and skip latches already settled by this process: only
+        // this computer could rebind them, and taking a session back lifts
+        // its latch first.
         const BATCH: u32 = 4;
         const RESCAN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
         let now = std::time::Instant::now();
@@ -953,8 +955,10 @@ impl EngramState {
             let Ok(row) = store.get_lease_state(id) else {
                 continue;
             };
-            // A writable row may still need its final fold, which the normal
-            // handoff job publishes before it releases the binding itself.
+            // A writable row may still owe the cloud its final fold (the
+            // last head update covering every byte written locally). The
+            // normal handoff job publishes that and then releases the binding
+            // itself, so leave writable rows to it.
             if row
                 .as_ref()
                 .is_some_and(|r| !matches!(r.state, LeaseState::LocalOnly | LeaseState::Inactive))

@@ -269,13 +269,15 @@ async fn handoff_retries_back_off_to_five_minutes_and_only_wake_the_requested_cu
 
     let mut fake = Fake::new();
     fake.fail_read = Some(SESSION);
+    fake.fail = Some(SECOND);
     let start = Instant::now();
     let tick = |seconds, expected: &[[u8; 16]], fake: &mut Fake| {
         let before = fake.reads.len();
         fake.drive_at(&state, store, start + Duration::from_secs(seconds));
         assert_eq!(&fake.reads[before..], expected, "reads at second {seconds}");
     };
-    // Both failed reads cap at one attempt every five minutes.
+    // A failed read and a failed release both cap at one attempt every five
+    // minutes rather than one every local scan.
     for second in 0..1200 {
         let expected: &[[u8; 16]] = match second {
             0 | 1 | 3 | 7 | 15 | 31 | 63 | 127 | 255 | 511 | 811 | 1111 => &[SESSION, SECOND],
@@ -283,14 +285,14 @@ async fn handoff_retries_back_off_to_five_minutes_and_only_wake_the_requested_cu
         };
         tick(second, expected, &mut fake);
     }
-    assert!(fake.releases.is_empty());
+    assert_eq!(fake.releases, [(SECOND, RECORDED); 12]);
     assert_eq!(
         source_status(store, ID).unwrap()["handoff"]["state"],
         "failed"
     );
     assert_eq!(
         source_status(store, OTHER_CUT).unwrap()["handoff"]["state"],
-        "released"
+        "failed"
     );
 
     assert_eq!(
@@ -314,7 +316,7 @@ async fn handoff_retries_back_off_to_five_minutes_and_only_wake_the_requested_cu
         .unwrap()
         .steps
         .contains_key(&(ID, SESSION)));
-    tick(1411, &[], &mut fake);
+    tick(1411, &[SECOND], &mut fake);
 }
 
 #[test]
