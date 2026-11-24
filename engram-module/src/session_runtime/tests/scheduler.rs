@@ -601,11 +601,23 @@ fn writer_history_survives_lost_cas_reply_at_restart_real_worker() {
 /// history receipt must spare the slab walk exactly as scheduler recovery does.
 #[test]
 fn writer_history_survives_restart_when_the_door_acquires_first_real_worker() {
+    door_resumes_restart(*b"door-restart!!!!", false);
+}
+
+/// The scheduler's restart recovery can find the previous instance's device
+/// lease still live and leave the session's acquisition ambiguous. When a
+/// participant's admit then resumes that acquisition through the door, it is
+/// still the same restart, so the receipt must spare the slab walk.
+#[test]
+fn writer_history_survives_restart_when_the_door_resumes_scheduler_recovery_real_worker() {
+    door_resumes_restart(*b"door-resumes!!!!", true);
+}
+
+fn door_resumes_restart(id: [u8; 16], scheduler_waits_first: bool) {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let id = *b"door-restart!!!!";
     let Some((worker, path, state, target, _)) = session_fix_worker_with_bindings(
         id,
         engram_worker_harness::HarnessBindings {
@@ -638,6 +650,27 @@ fn writer_history_survives_restart_when_the_door_acquires_first_real_worker() {
     );
     let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
     restarted.settings.test_worker_url(&proxy.url());
+    if scheduler_waits_first {
+        // The previous instance's device lease is still live a second before
+        // it expires, so the scheduler's recovery bind is refused.
+        cloud::SESSION_TEST_NOW_MS.set(Some(started + 59_000));
+        restarted.session_writer_scheduler_tick(
+            &restarted.cloud_target(&json!({})).unwrap(),
+            &mut SessionWriterScheduler::default(),
+        );
+        assert_eq!(
+            restarted
+                .store
+                .as_ref()
+                .unwrap()
+                .get_lease_state(id)
+                .unwrap()
+                .unwrap()
+                .state,
+            engram_store::LeaseState::AcquireAmbiguous
+        );
+        cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+    }
     let wake = door_admit(&restarted, id, offset, b"wake");
     assert_eq!(wake.unwrap_err()["error"], "lease_acquiring");
     assert!(
@@ -660,6 +693,7 @@ enum StalledWalkEvent {
     SlabReadHeld,
     SlabReadRetried,
     SiblingBound,
+    SiblingRequest,
     TickReturned,
 }
 
@@ -795,6 +829,213 @@ fn restart_drain_is_not_held_by_a_stalled_history_walk_real_worker() {
         "the waiting sibling was not bound while one slab read was stalled; health then read: {health}"
     );
     assert_eq!(sibling_row.state, engram_store::LeaseState::Active);
+}
+
+/// The writer loop must keep ticking while one session's history walk waits on
+/// the cloud. Here the walk's first slab read never answers; meanwhile a second
+/// session wakes through the door and asks the scheduler to verify it. The
+/// scheduler must reach that session before the client gives up on the stalled
+/// read, which it can only do if the walk no longer holds its tick.
+#[test]
+fn writer_loop_keeps_ticking_while_a_history_walk_is_stalled_real_worker() {
+    use engram_worker_harness::proxy::ProxyFault;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let walked = *b"loop-walked!!!!!";
+    let woken = *b"loop-woken!!!!!!";
+    let Some((worker, path, state, target, mut params)) = session_fix_worker_with_bindings(
+        walked,
+        engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let walked_offset = publish_and_prune_writer_history(&worker, &state, &target, walked);
+    let slabs = idle_wake_slab_paths(&target, &state.enrollment().unwrap(), walked);
+    params["sessionRef"] = json!(hex16(&woken));
+    state.session_register(&params).unwrap();
+    session_fix_acquire(&state, &target, woken);
+    session_fix_pub(&state, woken, engram_store::LeasePubOk::Ok);
+    door_admit(&state, woken, 0, WRITER_INITIAL_HISTORY).unwrap();
+    session_idle_settle(&state, &target, woken);
+    for id in [walked, woken] {
+        release_for_idle_wake(&state, &target, id);
+    }
+    // Without a history receipt the walked session's wake reads its slabs.
+    rusqlite::Connection::open(path.join("store.db"))
+        .unwrap()
+        .execute(
+            "DELETE FROM session_verified_heads WHERE session_ref=?1",
+            [walked],
+        )
+        .unwrap();
+    let proxy = observe_idle_wake(&worker, &state, &target);
+    let (events, observed_events) = std::sync::mpsc::channel();
+    let watch_woken = Arc::new(AtomicBool::new(false));
+    let watching = Arc::clone(&watch_woken);
+    let woken_hex = hex16(&woken);
+    let mut held: Option<String> = None;
+    let mut retried = false;
+    proxy.set_fault(Some(Box::new(move |request| {
+        if request.method == "GET" && slabs.contains(&request.path) {
+            if held.is_none() {
+                held = Some(request.path.clone());
+                let _ = events.send(StalledWalkEvent::SlabReadHeld);
+                // Longer than the client's request timeout: no reply arrives
+                // for this attempt.
+                return Some(ProxyFault::DelayResponse(std::time::Duration::from_secs(
+                    600,
+                )));
+            }
+            if !retried && held.as_deref() == Some(request.path.as_str()) {
+                retried = true;
+                let _ = events.send(StalledWalkEvent::SlabReadRetried);
+            }
+        }
+        if watching.load(Ordering::Acquire)
+            && (request.path.contains(&woken_hex)
+                || request
+                    .json_body
+                    .as_ref()
+                    .is_some_and(|body| body["session_ref"] == woken_hex))
+        {
+            let _ = events.send(StalledWalkEvent::SiblingRequest);
+        }
+        None
+    })));
+
+    let wake = door_admit(&state, walked, walked_offset, b"wake");
+    assert_eq!(wake.unwrap_err()["error"], "lease_acquiring");
+    let state = Arc::new(state);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.spawn(session_writer_scheduler_loop(Arc::clone(&state)));
+    let first = observed_events.recv().unwrap();
+    let after_hold = (first == StalledWalkEvent::SlabReadHeld).then(|| {
+        let wake = door_admit(&state, woken, WRITER_INITIAL_HISTORY.len() as u64, b"wake");
+        assert_eq!(wake.unwrap_err()["error"], "lease_acquiring");
+        // Only the scheduler's own work for the woken session counts: the
+        // door made its acquisition requests before returning.
+        watch_woken.store(true, Ordering::Release);
+        observed_events.recv().unwrap()
+    });
+    // Forward everything from here on, then wait until the walk lets go of
+    // its session before stopping the loop.
+    proxy.set_fault(None);
+    drop(state.session_lane_for(walked).lock().unwrap());
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+    assert_eq!(first, StalledWalkEvent::SlabReadHeld);
+    assert_eq!(
+        after_hold,
+        Some(StalledWalkEvent::SiblingRequest),
+        "the scheduler did not reach the woken session while another session's slab read was stalled"
+    );
+}
+
+/// "Waiting for the previous lease to expire" must describe a real wait. Once
+/// this process holds the device lease, no session waits for the previous
+/// instance any more, even one the tick could not retry yet because its lane
+/// was busy.
+#[test]
+fn restart_health_drops_previous_lease_waits_once_this_process_holds_the_lease_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let first = [0x74; 16];
+    let second = [0x75; 16];
+    let Some((_worker, path, state, target, mut params)) = session_fix_worker(first) else {
+        return;
+    };
+    let _clock = RecoveryClock;
+    let start = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(start));
+    params["sessionRef"] = json!(hex16(&second));
+    state.session_register(&params).unwrap();
+    for id in [first, second] {
+        session_fix_acquire(&state, &target, id);
+        door_admit(&state, id, 0, b"not yet uploaded").unwrap();
+    }
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x76; 16]));
+    cloud::SESSION_TEST_NOW_MS.set(Some(start + 58_000));
+    let mut scheduler = SessionWriterScheduler::default();
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    let waiting = state.health_report().1;
+    assert!(
+        waiting.contains("2 sessions waiting for the previous lease to expire"),
+        "{waiting}"
+    );
+    // Something else holds the second session's lane (an upload, say), so this
+    // tick cannot retry it.
+    let lane = state.session_lane_for(second);
+    let busy = lane.lock().unwrap();
+    scheduler.retry_after.insert(first, start + 60_001);
+    cloud::SESSION_TEST_NOW_MS.set(Some(start + 60_001));
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    drop(busy);
+    let first_state = state
+        .store
+        .as_ref()
+        .unwrap()
+        .get_lease_state(first)
+        .unwrap()
+        .unwrap()
+        .state;
+    let reason = state.health_report().1;
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+    assert_eq!(
+        first_state,
+        engram_store::LeaseState::Active,
+        "this process should hold the device lease"
+    );
+    assert!(
+        !reason.contains("waiting for the previous lease"),
+        "health still reports a previous-lease wait: {reason}"
+    );
+}
+
+/// Every renewal tick builds its cloud target afresh. Its worker token must
+/// still carry over between ticks until it nears expiry: each mint costs the
+/// cloud reads, and on a slow cloud each one is another chance to time out.
+#[test]
+fn renewal_reuses_its_worker_token_across_ticks_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"renewal-token!!!";
+    let Some((worker, path, state, target, _)) = session_fix_worker(id) else {
+        return;
+    };
+    session_fix_acquire(&state, &target, id);
+    door_admit(&state, id, 0, b"busy").unwrap();
+    let proxy = observe_idle_wake(&worker, &state, &target);
+    proxy.take_requests();
+    for _ in 0..3 {
+        assert!(matches!(
+            state.session_scheduler_tick(&mut None),
+            session::renewal::Outcome::Scheduled { .. }
+        ));
+    }
+    let mints = proxy
+        .take_requests()
+        .iter()
+        .filter(|request| request.method == "POST" && request.path.ends_with("/auth"))
+        .count();
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+    assert_eq!(mints, 1, "each renewal tick minted its own worker token");
 }
 
 #[test]
