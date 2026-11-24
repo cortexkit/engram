@@ -657,7 +657,7 @@ fn commit_records_true_floor_rank_dispositions_and_exact_mirror_key() {
             (hex(&[0x92; 16]), 2)
         ]
     );
-    let release = |rank| {
+    let release = |a: &Account, rank| {
         let record = control::sign_record(
             a.head,
             1,
@@ -679,10 +679,25 @@ fn commit_records_true_floor_rank_dispositions_and_exact_mirror_key() {
             )
             .unwrap()
     };
-    let stale = release(2);
+    let stale = release(&a, 2);
     assert_eq!(stale.status, 409, "{}", stale.text());
     assert_eq!(stale.json().unwrap()["code"], "floor_rank_stale");
-    let accepted = release(1);
+    let live = release(&a, 1);
+    assert_eq!(live.status, 409, "{}", live.text());
+    assert_eq!(live.json().unwrap()["code"], "floor_entry_live");
+    let third = object(&a, 0x62, ObjectType::Manifest);
+    a.reserve(22, 10_000, a.at + 60_000);
+    let uploads = a.upload(22, std::slice::from_ref(&third));
+    let (b, _) = a.stage(
+        22,
+        3,
+        third.0.object_id,
+        Some(second.0.object_id),
+        vec![entry(0x91, 0, vec![])],
+        uploads,
+    );
+    success(a.commit(&b));
+    let accepted = release(&a, 1);
     assert_eq!(accepted.status, 200, "{}", accepted.text());
 }
 

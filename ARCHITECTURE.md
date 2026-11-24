@@ -133,8 +133,9 @@ Worker.
   feature, which only the harness builds, and the `TEST_ROW_COUNTERS` binding
   (`test_hooks_enabled`). The deploy build compiles them out.
 - **Destructive management ops need the person.** Purge, unenroll, retention
-  and quota changes, revoke, recovery and its confirmation, enrollment
-  approval and completion, export, restore (`restore.run`, `restore.unit`),
+   and quota changes, release of retired entry floors, revoke, recovery and its
+   confirmation, enrollment approval and completion, export, restore
+   (`restore.run`, `restore.unit`),
   retirement backfill and session force-take or park repair first ask the
   daemon for operator confirmation (`operator_confirm.rs`; the summaries are
   in `approval.rs`). On macOS that is Touch ID; daemons on other systems have

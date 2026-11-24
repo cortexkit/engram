@@ -36,6 +36,7 @@ advertise `operator.confirm` refuses with `operator_confirm_failed` and
 the operation is entered.
 
 Gated methods: `engram.purge`, `engram.backup_wipe`, `engram.unenroll`, `engram.retention_set`,
+`engram.release_entry_floors`,
 `engram.quota_set`, `engram.enroll`, `engram.recover`,
 `engram.recovery_confirm`, `engram.revoke`, `engram.enroll_approve`,
 `engram.enroll_complete` when installing `approveBlob`,
@@ -65,9 +66,10 @@ recorded wipe is incomplete, captures still stage, but publication and session
 uploads wait (`publish_backup_wipe_pending`, not a capture failure).
 
 An enrolled device needs no account JWT for `engram.backup_wipe`,
-`engram.purge`, `engram.retention_set` or `engram.quota_set` (raising or
-lowering): each sends a record signed by this device, under this device's
-own worker token, and reads `/chain` with that token. Account credentials are
+`engram.purge`, `engram.retention_set`, `engram.release_entry_floors` or
+`engram.quota_set` (raising or lowering): each sends a record signed by this
+device, under this device's own worker token, and reads `/chain` with that
+token. Account credentials are
 never read from disk: settings supply `workerUrl` alone, including for session
 renewal and uploads. Enrollment (`engram.enroll`), unsigned quota changes and
 total-loss recovery (`engram.recover`) take a fresh `accountJwt` in the call.
@@ -91,6 +93,40 @@ because the person already approved that exact recorded act and the resume
 sends no new one. A fresh operation asks again. Long or unsafe summaries
 are refused with `invalid_request`, never truncated. Caller-provided values
 are quoted and control, invisible and non-ASCII characters are escaped.
+
+## Retired entry floors
+
+`engram.retained_entries {}` lists active cloud floors for entries that no
+longer appear in **their capturing device's** newest published generation.
+It includes other devices on the account; every floor of a removed device is
+retired. No operator confirmation or account JWT is needed. Optional
+`workerUrl` overrides the configured Worker for this call.
+
+The response is `{entries, sizeNote}`. Each entry has `entryId`, `device`
+(capturing device pseudonym), `deviceStatus` (`thisDevice`, `enrolledDevice`,
+or `removedDevice`), `rank`, `capturedAtMs` (Unix milliseconds), `objectCount`,
+and `logicalBytes`. The daemon authenticates the generation's encrypted
+manifest and reads the selected entry: `objectCount` counts distinct objects
+directly referenced by its items (not indirect support), and `logicalBytes`
+is the sum of item lengths before compression. Neither measures stored bytes;
+shared objects may make the space actually freed smaller.
+
+`engram.release_entry_floors {entries:[{device, entryId, rank}]}` releases
+exactly the listed floors. Use the device, entry ID and rank from the list.
+The selectors must be nonempty and unique by device and entry ID; one act
+allows at most 1,024 selectors and the approval summary must fit without
+truncation. Optional `workerUrl` works as above. A live entry refuses with
+`floor_entry_live`; a missing, already released or changed floor refuses with
+`floor_rank_stale`. A refusal does not release any floors. The daemon asks
+once for operator confirmation naming the entries by device and their total
+logical size, then submits a single device-signed `ReleaseEntryFloors` act
+under its own worker token. The Worker checks that each entry is still retired
+in the same transaction that applies the act.
+
+The response is `{released, logicalBytes, sizeNote, deletionNote}`. `released`
+contains the approved entry rows. Release removes only the floor. Unreferenced
+objects are deleted only after the normal retention and deletion grace; other
+references can continue to keep an object.
 
 ## Engram settings
 

@@ -815,6 +815,7 @@ fn expects_operator_prompt(body: &Value) -> bool {
         | "engram.purge"
         | "engram.unenroll"
         | "engram.retention_set"
+        | "engram.release_entry_floors"
         | "engram.quota_set"
         | "engram.export_generation"
         | "engram.generation_retirement_backfill"

@@ -186,6 +186,16 @@ impl Account {
         claims.sort_by_key(|c| c.object_id);
         self.reserve_sources(pub_id, expires_at, claims, vec![])
     }
+    pub(super) fn publish_then_drop_entries(
+        &mut self,
+        marker: u8,
+        entries: &[RosterEntry<'_>],
+    ) -> Result<(), String> {
+        let first = self.publish_roster_generation(1, None, marker, entries)?;
+        self.publish_roster_generation(2, Some(first.id), marker.wrapping_add(1), &[])?;
+        Ok(())
+    }
+
     pub(super) fn publish_roster_generation(
         &mut self,
         rank: u64,

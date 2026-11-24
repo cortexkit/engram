@@ -1720,9 +1720,7 @@ fn destructive_lifecycle_acts_need_a_device_signature(
     let harness = harness.lock()?;
     let mut account = Account::create(&harness, 0xE1, 1_000_000)?;
     let chunk = gen_object(account.id, 0xe9, 1);
-    account.publish_roster_generation(
-        1,
-        None,
+    account.publish_then_drop_entries(
         0xe9,
         &[([7; 16], PublicationDisposition::Captured, vec![&chunk])],
     )?;

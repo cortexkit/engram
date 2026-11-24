@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "cloud_restore/entry_floors.rs"]
+mod entry_floors;
 #[path = "cloud_restore/map_chain.rs"]
 mod map_chain;
 

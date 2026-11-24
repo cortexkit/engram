@@ -187,6 +187,16 @@ returns `floor_rank_stale`, so an old confirmation cannot release a newer
 capture. See `record_commit_floors` and `release_floor` in
 [`v3/retention.rs`](engram-worker/src/v3/retention.rs#L285-L339).
 
+`GET /a/:id/generations?floors=1` serves active retired floors under an enrolled
+device's worker token. Each page reads one device's keyed floor row, returns at
+most 32 retired entries with their generation's manifest reference, and uses an
+opaque `after` cursor to resume within or after that device. An empty page can
+still have a `next` cursor. `device` and `entry` (hex pseudonyms) select one
+floor instead. Neither view exposes any manifest plaintext. A roster device's
+entry is live if it appears in that device's newest generation; a removed
+device has no live entries. The signed release transaction uses the same rule
+and refuses a live entry with `floor_entry_live`.
+
 New restore pins have these scopes, materialized as exact object ids:
 
 | Generation at admission | Pin scope |

@@ -8,11 +8,11 @@ appends in one transaction and refuses the old JSON operations with
 `lifecycle_record_required`; per-device reseed confirmation
 (`v2_reseed_pending`); the roster CAS refusing lifecycle records; the publish
 head re-check inside its commit transaction; and the module's
-`engram.retention_set`, `engram.purge`, `engram.backup_wipe` and
+`engram.retention_set`, `engram.release_entry_floors`, `engram.purge`, `engram.backup_wipe` and
 `engram.quota_set` (lowering with `QuotaLower`, raising with `QuotaRaise`)
 signing their records. Signed acts no longer need the account JWT: see
 "No login for signed acts" below. No module operation sends `Reseed`, `ReseedConfirm`,
-`ReseedOverride`, `ReleaseEntryFloors` or `ReclaimUnknown`; those are left to
+`ReseedOverride` or `ReclaimUnknown`; those are left to
 tooling. Rollout condition 2 below is not enforced by code. Decision owner:
 Ufuk. His ruling on 2026-09-23: destroying cloud backups must require a
 signature from an enrolled device, not a GitHub login alone.
@@ -218,7 +218,7 @@ after its own `PurgeRequest` moves the head.
 ## Client side
 
 The module already holds the device key, so the management operations that
-send these acts (`engram.retention_set`, `engram.purge`, `engram.quota_set`,
+send these acts (`engram.retention_set`, `engram.release_entry_floors`, `engram.purge`, `engram.quota_set`,
 `engram.backup_wipe`, and the cutover tooling for reseed) build and sign the
 record and send it under the device's own worker token, reading `/chain` with
 that token too. A configured account JWT is used only when no worker token can

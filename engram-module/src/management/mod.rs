@@ -19,6 +19,8 @@ pub(crate) const RESTORE_RUN_OP: &str = "restore.run";
 pub(crate) const RESTORE_UNIT_OP: &str = "restore.unit";
 
 pub(crate) const RETENTION_SET_OP: &str = "engram.retention_set";
+pub(crate) const RETAINED_ENTRIES_OP: &str = "engram.retained_entries";
+pub(crate) const RELEASE_ENTRY_FLOORS_OP: &str = "engram.release_entry_floors";
 
 pub(crate) const ENROLL_OP: &str = "engram.enroll";
 
@@ -327,8 +329,8 @@ pub(crate) async fn handle_management_request(
         // prevent the module connection from answering health probes.
         let validation_state = Arc::clone(state);
         let prepared = tokio::task::spawn_blocking(move || {
-            approval::prepare(&validation_state, &request.method, &request.params)
-                .map(|summary| (request, summary))
+            approval::prepare_call(&validation_state, &request.method, &request.params)
+                .map(|approval| (request, approval))
         })
         .await
         .unwrap_or_else(|error| {
@@ -339,15 +341,21 @@ pub(crate) async fn handle_management_request(
         });
         match prepared {
             Err(refusal) => Err(refusal),
-            Ok((request, summary)) => {
-                let permission = match summary {
+            Ok((request, approval)) => {
+                let permission = match approval.summary {
                     Some(summary) => state.operator.confirm(writer, &frame, summary).await,
                     None => Ok(()),
                 };
                 match permission {
                     Err(refusal) => Err(refusal),
                     Ok(()) => {
-                        run_management_op(Arc::clone(state), request.method, request.params).await
+                        run_management_op(
+                            Arc::clone(state),
+                            request.method,
+                            request.params,
+                            approval.release,
+                        )
+                        .await
                     }
                 }
             }
@@ -382,6 +390,8 @@ pub(crate) const MANAGEMENT_OPS: &[&str] = &[
     RESTORE_RUN_OP,
     RESTORE_UNIT_OP,
     RETENTION_SET_OP,
+    RETAINED_ENTRIES_OP,
+    RELEASE_ENTRY_FLOORS_OP,
     ENROLL_OP,
     RECOVER_OP,
     ENROLL_REQUEST_OP,
@@ -421,9 +431,15 @@ pub(crate) async fn run_management_op(
     state: Arc<EngramState>,
     method: String,
     params: serde_json::Value,
+    release: Option<entry_floors::ReleasePlan>,
 ) -> Result<serde_json::Value, (String, String)> {
     let op = method.clone();
-    match tokio::task::spawn_blocking(move || dispatch_management_op(&state, &op, &params)).await {
+    match tokio::task::spawn_blocking(move || match release {
+        Some(plan) => plan.apply(&state),
+        None => dispatch_management_op(&state, &op, &params),
+    })
+    .await
+    {
         Ok(result) => result,
         Err(join) => {
             let reason = if join.is_panic() {
@@ -464,6 +480,7 @@ pub(crate) fn dispatch_management_op(
         RESTORE_RUN_OP => state.restore_run(params),
         RESTORE_UNIT_OP => state.restore_unit(params),
         RETENTION_SET_OP => state.retention_set(params),
+        RETAINED_ENTRIES_OP => entry_floors::list(state, params),
         ENROLL_OP => state.enroll(params),
         RECOVER_OP => state.recover(params),
         ENROLL_REQUEST_OP => state.enroll_request(params),

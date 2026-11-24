@@ -26,6 +26,7 @@ mod cloud;
 mod cloud_cut;
 mod config;
 mod cut_ops;
+mod entry_floors;
 mod export;
 mod fleet;
 mod hub_cut_jobs;
@@ -878,6 +879,16 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     name: RETENTION_SET_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some("Set account retention: required keepGenerations (integer >= 1) and optional keepDays (integer 1..=4294967295). A generation is kept while it is among the newest generations or younger than the age window. Requires an account JWT and this device's signature.".to_string()),
+                },
+                ManagementOperation {
+                    name: RETAINED_ENTRIES_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("List retired entries still held by a cloud floor, by capturing device and rank, with uncompressed logical sizes.".to_string()),
+                },
+                ManagementOperation {
+                    name: RELEASE_ENTRY_FLOORS_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Release selected retired entry floors by device, entryId and rank. Requires operator confirmation; deletion follows normal retention grace.".to_string()),
                 },
                 ManagementOperation {
                     name: ENROLL_OP.to_string(),

@@ -14,6 +14,8 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use worker::{Request, Response, Result};
 
+mod entry_floors;
+
 const HOUR: u64 = 60 * 60 * 1000;
 const DAY: u64 = 24 * HOUR;
 pub(crate) const TASK: i64 = crate::rows_sql::task_kinds::RETENTION;
@@ -333,6 +335,9 @@ fn release_floor<B: SqlBackend>(rows: &SqlRows<B>, device: Id, entry: Id, rank: 
         .get_mut(&entry)
         .filter(|f| f.captured == rank)
         .ok_or_else(|| RowsError::Conflict("floor_rank_stale".into()))?;
+    if entry_floors::live_entries(rows, device, &rows.roster()?)?.contains_key(&entry) {
+        return Err(RowsError::Conflict("floor_entry_live".into()));
+    }
     floor.released = rank;
     write_floors(rows, device, &current)?;
     arm(rows, rows.request_time())
@@ -931,7 +936,10 @@ fn generation_response<B: SqlBackend>(req: &Request, rows: &SqlRows<B>) -> Resul
     };
     let mut params = BTreeMap::new();
     for (key, value) in req.url()?.query_pairs() {
-        if !matches!(key.as_ref(), "device" | "rank" | "after") {
+        if !matches!(
+            key.as_ref(),
+            "device" | "rank" | "after" | "floors" | "entry"
+        ) {
             return Response::error("invalid_generations_query", 400);
         }
         if params
@@ -940,6 +948,14 @@ fn generation_response<B: SqlBackend>(req: &Request, rows: &SqlRows<B>) -> Resul
         {
             return Response::error("duplicate_query_parameter", 400);
         }
+    }
+    match params.remove("floors").as_deref() {
+        Some("1") => return entry_floors::response(req, rows, &params),
+        Some(_) => return Response::error("invalid_generations_query", 400),
+        None => {}
+    }
+    if params.contains_key("entry") {
+        return Response::error("invalid_generations_query", 400);
     }
     let result = (|| -> R<serde_json::Value> {
         let store = super::store::SqlStore::new(rows).map_err(core_error)?;

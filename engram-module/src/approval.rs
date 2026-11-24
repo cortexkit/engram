@@ -9,6 +9,45 @@ use crate::{
 
 type Refusal = (String, String);
 
+pub(crate) struct PreparedApproval {
+    pub(crate) summary: Option<String>,
+    pub(crate) release: Option<entry_floors::ReleasePlan>,
+}
+
+pub(crate) fn prepare_call(
+    state: &EngramState,
+    method: &str,
+    params: &Value,
+) -> Result<PreparedApproval, Refusal> {
+    if method == RELEASE_ENTRY_FLOORS_OP {
+        let plan = entry_floors::prepare_release(state, params)?;
+        let mut devices = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for entry in &plan.entries {
+            devices
+                .entry((entry.device_status.label(), &entry.device))
+                .or_default()
+                .push(quoted(&entry.entry_id));
+        }
+        let targets = devices
+            .into_iter()
+            .map(|((label, device), entries)| format!("{label} {device}: {}", entries.join(", ")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let summary = summary(format!(
+            "release retired entry floors totaling {} logical bytes ({targets}); copies can expire after retention grace",
+            plan.logical_bytes,
+        ))?;
+        return Ok(PreparedApproval {
+            summary: Some(summary),
+            release: Some(plan),
+        });
+    }
+    Ok(PreparedApproval {
+        summary: prepare(state, method, params)?,
+        release: None,
+    })
+}
+
 fn invalid(message: impl Into<String>) -> Refusal {
     ("invalid_request".into(), message.into())
 }

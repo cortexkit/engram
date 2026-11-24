@@ -1,6 +1,71 @@
 use super::*;
+use crate::entry_floors::{FloorPage, FloorView};
 
 impl CloudTarget {
+    pub(crate) fn entry_floor_page(
+        &self,
+        account: &[u8; 16],
+        query: &[(&str, &str)],
+    ) -> Result<FloorPage, CloudError> {
+        let url = format!("{}/a/{}/generations", self.base_url, hex(account));
+        let reply = retrying("entry floors read", || {
+            let reply = exchange(
+                self.client()
+                    .get(&url)
+                    .query(&[("floors", "1")])
+                    .query(query)
+                    .bearer_auth(self.bearer()?),
+            )?;
+            if reply.status != 200 {
+                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+            }
+            Ok(reply)
+        })?;
+        serde_json::from_slice(&reply.body)
+            .map_err(|error| CloudError::Http(format!("bad entry floors reply: {error}")))
+    }
+
+    pub(crate) fn entry_floor(
+        &self,
+        account: &[u8; 16],
+        device: &str,
+        entry: &str,
+    ) -> Result<FloorView, CloudError> {
+        let page = self.entry_floor_page(account, &[("device", device), ("entry", entry)])?;
+        if page.next.is_some()
+            || page.rows.len() != 1
+            || page.rows[0].device != device
+            || page.rows[0].entry != entry
+        {
+            return Err(CloudError::Http("invalid keyed entry floor reply".into()));
+        }
+        Ok(page.rows.into_iter().next().unwrap())
+    }
+
+    pub(crate) fn release_entry_floors(
+        &self,
+        ks: &crate::keystore::Keystore,
+        floors: Vec<engram_core::control::EntryFloor>,
+        approved: &[FloorView],
+    ) -> Result<serde_json::Value, CloudError> {
+        let wire = self.prepare_lifecycle_act(
+            &ks.account_id,
+            &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+            engram_core::control::LifecycleAct::ReleaseEntryFloors { floors },
+        )?;
+        // Sign before rechecking the approved manifests. A wipe that lands
+        // after this check can reuse ranks, but moves the control chain past
+        // the record's parent. If posting retries on a stale control head,
+        // repeat this check without asking the operator again.
+        for floor in approved {
+            let current = self.entry_floor(&ks.account_id, &floor.device, &floor.entry)?;
+            if &current != floor {
+                return Err(CloudError::Rejected(409, "floor_rank_stale".into()));
+            }
+        }
+        self.post_signed_lifecycle_act(&ks.account_id, &wire)
+    }
+
     /// GET one object's wire bytes (restore path). 404 → None so the
     /// caller distinguishes absent from transport failure.
     pub fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudError> {
