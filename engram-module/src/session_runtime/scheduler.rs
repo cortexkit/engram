@@ -52,6 +52,27 @@ fn needs_lease_recovery(store: &engram_store::EngramStore, row: &engram_store::L
                 .unwrap_or(0))
 }
 
+pub(super) fn refresh_renewal_deadlines<'a>(
+    store: &engram_store::EngramStore,
+    rows: impl IntoIterator<Item = &'a engram_store::LeaseRow>,
+    deadline: u64,
+) -> Result<(), engram_store::EngramStoreError> {
+    use engram_store::LeaseState;
+    for row in rows {
+        if !matches!(
+            row.state,
+            LeaseState::Active | LeaseState::Uncertain | LeaseState::TakeoverVerify
+        ) || row.renewal_deadline_unix_ms == Some(deadline)
+        {
+            continue;
+        }
+        let mut renewed = row.clone();
+        renewed.renewal_deadline_unix_ms = Some(deadline);
+        store.compare_lease_state(row, &renewed)?;
+    }
+    Ok(())
+}
+
 impl SessionWriterScheduler {
     pub(crate) fn next_retry_at(&self) -> Option<tokio::time::Instant> {
         let now = session_wall_now_ms();
@@ -260,12 +281,25 @@ impl EngramState {
                 Ok(runtime) => runtime,
                 Err(_) => return Outcome::RetrySetup,
             };
-            let renewal = runtime
-                .lock()
-                .expect("device lease")
-                .renew(target, ks.account_id);
-            let remaining = match renewal {
-                Ok(remaining) => remaining,
+            let renewal = {
+                let mut lease = runtime.lock().expect("device lease");
+                lease.renew(target, ks.account_id).map(|remaining| {
+                    let deadline =
+                        session_wall_now_ms().saturating_add(remaining.as_millis() as u64);
+                    // The device lease is shared, but only current-term bindings
+                    // are covered. A persisted row can outlive its local binding.
+                    let covered = rows
+                        .iter()
+                        .filter(|row| {
+                            row.classification_term
+                                .is_some_and(|term| lease.has_live_binding(row.session_ref, term))
+                        })
+                        .collect::<Vec<_>>();
+                    (remaining, deadline, covered)
+                })
+            };
+            let (remaining, deadline, covered) = match renewal {
+                Ok(renewal) => renewal,
                 Err(_) => {
                     // A failed renewal alone does not prove expiry or takeover.
                     // Read the native container authority before changing the
@@ -299,13 +333,8 @@ impl EngramState {
                     return Outcome::RetrySetup;
                 }
             };
-            let deadline = session_wall_now_ms().saturating_add(remaining.as_millis() as u64);
-            for row in rows {
-                let mut renewed = row.clone();
-                renewed.renewal_deadline_unix_ms = Some(deadline);
-                if store.compare_lease_state(&row, &renewed).is_err() {
-                    return Outcome::RetrySetup;
-                }
+            if refresh_renewal_deadlines(store, covered, deadline).is_err() {
+                return Outcome::RetrySetup;
             }
             let after = runtime.lock().expect("device lease").next_renewal();
             Outcome::Scheduled { remaining, after }
