@@ -1,6 +1,13 @@
 use crate::*;
 
-pub(crate) const ENGRAM_CATALOG_JSON: &[u8] = br#"{"schema_version":1,"module_id":"engram","entries":[{"entry_id":"engram/store","class":"rebuild","mechanism":"whole-db","writer_interaction":"backup-api-live","path":"store.db"}]}"#;
+pub(crate) const ENGRAM_CATALOG_JSON: &[u8] = br#"{
+  "schema_version": 1,
+  "module_id": "engram",
+  "entries": [
+    {"entry_id":"engram/store","class":"rebuild","mechanism":"whole-db","writer_interaction":"backup-api-live","path":"store.db"},
+    {"entry_id":"engram/settings","class":"portable","mechanism":"filetree","root":"config-home","path":"cortexkit","reason":"Backs up your CortexKit settings so you can recover them if this computer is lost or replaced."}
+  ]
+}"#;
 
 pub(crate) fn write_catalog(data_dir: &Path) -> std::io::Result<()> {
     use std::io::Write as _;

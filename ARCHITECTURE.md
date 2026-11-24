@@ -152,6 +152,14 @@ previous generation's copies forward, health degrades with a
 portable source that has never been captured and is still absent shows only in
 metrics (`absentPortableSources[].everCaptured: false`).
 
+**CortexKit settings.** Nightly backups include the CortexKit settings folder
+(`~/.config/cortexkit` by default) as `engram/settings` for every user. If the
+folder is absent or its config home cannot be resolved, engram reports
+`settings_source_absent` and backs up the rest without degrading health. A
+symlink in the folder is skipped and reported; engram refuses a symlink in the
+capture root.
+Engram's own `store.db` is rebuildable and is not backed up.
+
 **Classes and mechanisms** (`catalog.rs`). Only `portable` entries are
 captured; `device-local`, `rebuild` and `excluded` entries are not, and
 `excluded` needs a written reason. Captured mechanisms are `filetree`,

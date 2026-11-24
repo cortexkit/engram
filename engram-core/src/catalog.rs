@@ -130,8 +130,8 @@ pub enum EntryRoot {
     /// The module's daemon-resolved data dir (default).
     #[default]
     Data,
-    /// The fleet config home (the engram-owned cortexkit/config-home
-    /// entry only — modules are config consumers, not owners).
+    /// The user's configuration directory. The `engram/settings` entry
+    /// backs up its CortexKit folder on behalf of all modules.
     ConfigHome,
     /// An engram-discovered workspace root. The index is capture-local; stable
     /// root names live in entry IDs, never absolute paths in manifests.

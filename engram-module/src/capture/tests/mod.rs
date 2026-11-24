@@ -1,3 +1,4 @@
+mod config_home;
 mod dedup;
 mod limits;
 mod manifest;

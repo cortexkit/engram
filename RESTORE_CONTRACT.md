@@ -198,6 +198,14 @@ whole-db drill of any of these would SUCCEED, place valid rows, and quietly
 re-arm expired authority or license past mutations under a stale incarnation —
 the flattering-direction pass, on the surface that only runs during an incident.
 
+**CortexKit settings.** Nightly backups include `engram/settings` from the
+CortexKit settings folder (`~/.config/cortexkit` by default) when it is present.
+If the folder is absent or engram cannot locate the config home, the rest of
+the backup still runs. Like other module entries, settings require an explicit
+`targetRoot` and restore to their own directory under it (`engram_settings/`),
+not to the live settings folder. Review the recovered files before moving any
+of them into use.
+
 **SQLite companions at placement.** Engram restores a `whole-db` or `page-db`
 entry into that entry's own directory (`<targetRoot>/<entry key>/`), never over
 a module's live path. Install swaps the whole entry directory, so any `-wal`,

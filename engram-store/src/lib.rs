@@ -37,6 +37,8 @@ use std::collections::BTreeMap;
 mod retention;
 pub use retention::*;
 mod enrollment;
+mod generation_skip;
+pub use generation_skip::{GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip};
 pub mod hub_cuts;
 use hub_cuts::cut_fence;
 pub use hub_cuts::{
@@ -1949,102 +1951,6 @@ impl GenerationReservation {
     pub const fn parent_commit_hash(&self) -> Option<[u8; 32]> {
         self.parent_commit_hash
     }
-}
-
-/// The capture code path that emitted a skip persisted with the generation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GenerationCaptureSkipCause {
-    EntorhinalUnavailable,
-    EntorhinalRefused,
-    EntorhinalMalformed,
-    RepoRootMissing,
-    RepoPathMissing,
-    RepoInvalidInclude,
-    RepoUntrackedInclude,
-    ManifestUploadLimit,
-    RepoOverBackupLimit,
-    ExcludedRootSymlink,
-    ExcludedPathAbsent,
-    NonRegularFilesystemEntry,
-    UnrepresentableItemPath,
-    UnimplementedMechanism,
-    WorkspaceLinkedWorktree,
-    WorkspaceNotGitCheckout,
-    WorkspaceSymlink,
-    WorkspaceUnavailable,
-    WorkspaceUnreadable,
-    WorkspaceInvalidName,
-    /// The entry's module descriptor was rejected, so the module was not
-    /// captured; the skip row names the module and the entries carried forward
-    /// unchanged from an earlier generation in its place.
-    DescriptorRejected,
-    /// A portable entry's declared source did not exist at capture time. The
-    /// entry was not captured; the row says whether its last good copy from
-    /// an earlier generation was carried forward in its place.
-    PortableSourceAbsent,
-    /// A PageDb entry's `exclude_tables` could not be emptied in the captured
-    /// snapshot (for example, a kept table has a foreign key into an excluded
-    /// one). The entry was not captured; the row names the refusal and says
-    /// whether its last good copy was carried forward in its place.
-    PageDbExclusionRefused,
-    /// A cause written by a newer build. Skips are stored inside each
-    /// generation row, so without this an older build (after a rollback)
-    /// would fail to read the whole generation over one unknown word.
-    #[serde(other)]
-    Unrecognized,
-}
-
-impl GenerationCaptureSkipCause {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::EntorhinalUnavailable => "entorhinal_unavailable",
-            Self::EntorhinalRefused => "entorhinal_refused",
-            Self::EntorhinalMalformed => "entorhinal_malformed",
-            Self::RepoRootMissing => "repo_root_missing",
-            Self::RepoPathMissing => "repo_path_missing",
-            Self::RepoInvalidInclude => "repo_invalid_include",
-            Self::RepoUntrackedInclude => "repo_untracked_include",
-            Self::ManifestUploadLimit => "manifest_upload_limit",
-            Self::RepoOverBackupLimit => "repo_over_backup_limit",
-            Self::ExcludedRootSymlink => "excluded_root_symlink",
-            Self::ExcludedPathAbsent => "excluded_path_absent",
-            Self::NonRegularFilesystemEntry => "non_regular_filesystem_entry",
-            Self::UnrepresentableItemPath => "unrepresentable_item_path",
-            Self::UnimplementedMechanism => "unimplemented_mechanism",
-            Self::WorkspaceLinkedWorktree => "workspace_linked_worktree",
-            Self::WorkspaceNotGitCheckout => "workspace_not_git_checkout",
-            Self::WorkspaceSymlink => "workspace_symlink",
-            Self::WorkspaceUnavailable => "workspace_unavailable",
-            Self::WorkspaceUnreadable => "workspace_unreadable",
-            Self::WorkspaceInvalidName => "workspace_invalid_name",
-            Self::DescriptorRejected => "descriptor_rejected",
-            Self::PortableSourceAbsent => "portable_source_absent",
-            Self::PageDbExclusionRefused => "page_db_exclusion_refused",
-            Self::Unrecognized => "unrecognized",
-        }
-    }
-}
-
-/// One omission attributed to a declared entry while capturing a generation.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct GenerationCaptureSkip {
-    pub entry_id: String,
-    pub cause: GenerationCaptureSkipCause,
-    pub reason: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo_limit: Option<RepoBackupLimitSkip>,
-}
-
-/// Object-cap measurements for a repo path omitted from a capture.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RepoBackupLimitSkip {
-    pub checkout_path: String,
-    pub included_path: String,
-    pub projected_objects: u64,
-    pub limit: u64,
-    pub carried: bool,
 }
 
 /// Fresh capture accounting for an entry.

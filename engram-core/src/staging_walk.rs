@@ -1,0 +1,90 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Default)]
+pub(super) struct WalkedFiles {
+    pub(super) regular: Vec<PathBuf>,
+    pub(super) non_regular: Vec<PathBuf>,
+    pub(super) unrepresentable: Vec<PathBuf>,
+}
+
+/// Depth-first file walk, symlinks NOT followed (§8.1/F21 rule).
+///
+/// The type check happens before the later open, so it narrows rather than closes
+/// the replacement race. Closing it requires opening safely and checking the
+/// descriptor with `fstat` before reading it.
+pub(super) fn walk_files(root: &Path) -> std::io::Result<WalkedFiles> {
+    walk_files_with_handoff(root, false, |_| {})
+}
+
+/// Report skipped links together with other nodes a filetree cannot restore.
+pub(super) fn walk_files_reporting_links(root: &Path) -> std::io::Result<WalkedFiles> {
+    walk_files_with_handoff(root, true, |_| {})
+}
+
+pub(super) fn walk_files_with_handoff(
+    root: &Path,
+    report_links: bool,
+    mut before_read_dir: impl FnMut(&Path),
+) -> std::io::Result<WalkedFiles> {
+    let mut walked = WalkedFiles::default();
+    let root_type = match fs::symlink_metadata(root) {
+        Ok(metadata) if crate::native_paths::is_link(&metadata) => return Ok(walked),
+        Ok(metadata) => metadata.file_type(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(walked),
+        Err(error) => return Err(error),
+    };
+    if root_type.is_file() {
+        walked.regular.push(root.to_path_buf());
+        return Ok(walked);
+    }
+    if !root_type.is_dir() {
+        walked.non_regular.push(root.to_path_buf());
+        return Ok(walked);
+    }
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        before_read_dir(&dir);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            // Inspect the enumerated spelling before any metadata lookup: Win32
+            // may resolve a trailing-dot name to a different, normalized file.
+            if cfg!(windows)
+                && crate::native_paths::protocol_path(Path::new(&entry.file_name())).is_none()
+            {
+                walked.unrepresentable.push(entry.path());
+                continue;
+            }
+            let metadata = match fs::symlink_metadata(entry.path()) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let file_type = metadata.file_type();
+            if crate::native_paths::is_link(&metadata) {
+                if report_links {
+                    walked.non_regular.push(entry.path());
+                }
+            } else if file_type.is_dir() {
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                walked.regular.push(entry.path());
+            } else {
+                walked.non_regular.push(entry.path());
+            }
+        }
+    }
+    walked.regular.sort();
+    walked.non_regular.sort();
+    Ok(walked)
+}

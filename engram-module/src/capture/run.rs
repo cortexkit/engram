@@ -1120,6 +1120,9 @@ impl EngramState {
                     engram_core::staging::CaptureSkipCause::WorkspaceInvalidName => {
                         engram_store::GenerationCaptureSkipCause::WorkspaceInvalidName
                     }
+                    engram_core::staging::CaptureSkipCause::SettingsSourceAbsent => {
+                        engram_store::GenerationCaptureSkipCause::SettingsSourceAbsent
+                    }
                     engram_core::staging::CaptureSkipCause::PageDbExclusionRefused => {
                         // The ledger row also says what stands in for the
                         // entry, decided after capture above.

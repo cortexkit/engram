@@ -16,11 +16,19 @@ use crate::dedup::DedupMap;
 use crate::envelope::{open, seal, Encoding, EnvelopeError, ObjectContext, ObjectType};
 use crate::private_fs::hex;
 
+#[cfg(test)]
+#[path = "staging_config_home_tests.rs"]
+mod config_home_tests;
+#[path = "staging_walk.rs"]
+mod filetree_walk;
 #[path = "staging_journal.rs"]
 mod journal_codec;
 #[cfg(test)]
 #[path = "staging_journal_tests.rs"]
 mod journal_format_tests;
+#[cfg(test)]
+use filetree_walk::walk_files_with_handoff;
+use filetree_walk::{walk_files, walk_files_reporting_links};
 
 /// A filetree member's range inside a pack, or a legacy database slab range.
 /// Current PageDb rows live in page maps and do not use this direct slice.
@@ -725,6 +733,8 @@ pub enum CaptureSkipCause {
     WorkspaceUnreadable,
     WorkspaceSymlink,
     WorkspaceInvalidName,
+    /// This computer has no CortexKit settings folder to back up.
+    SettingsSourceAbsent,
     /// A PageDb entry's `exclude_tables` could not be masked in the captured
     /// snapshot (a kept table's foreign key into an excluded one, a virtual,
     /// internal or unknown table, auto_vacuum, reserved page bytes in use, or
@@ -905,7 +915,7 @@ impl<'a> CaptureRoots<'a> {
     }
 
     /// Build a resolver for plans that use only the default data root.
-    /// A config-home entry still fails loudly instead of falling back to data.
+    /// A config-home entry never falls back to data.
     pub fn data(data: &'a Path) -> Self {
         Self::new(data, None)
     }
@@ -922,7 +932,7 @@ impl<'a> CaptureRoots<'a> {
         }
     }
 
-    /// Every portable entry whose source is absent, by entry id and path.
+    /// Every required portable entry whose source is absent, by entry id and path.
     /// A stat per entry, no walk: this is the cheap preflight that lets a
     /// caller set an absent entry aside (fleet capture) or refuse the run
     /// (an explicit single-descriptor capture) before creating a staging
@@ -933,10 +943,9 @@ impl<'a> CaptureRoots<'a> {
     ) -> Result<Vec<(String, PathBuf)>, StageError> {
         let mut absent = Vec::new();
         for entry in &plan.include {
-            // Checkout-local documents are additive, not module completeness
-            // promises. Filetree capture reports unavailable workspace sources
-            // separately for each entry instead of refusing the fleet here.
-            if matches!(entry.root, EntryRoot::Workspace(_)) {
+            // The settings folder and checkout-local documents are additive.
+            // Filetree capture reports their absence without refusing the fleet.
+            if matches!(entry.root, EntryRoot::Workspace(_)) || is_engram_settings(plan, entry) {
                 continue;
             }
             let path = self.resolve(entry.root)?.join(&entry.rel_path);
@@ -1046,16 +1055,18 @@ impl<'a> CaptureRoots<'a> {
             .iter()
             .filter(|entry| entry.mechanism == CaptureMechanism::Filetree)
         {
-            let need = self.filetree_pack_reserve(entry, now);
+            let is_settings = is_engram_settings(plan, entry);
+            let need = self.filetree_pack_reserve(entry, now, is_settings);
             let need = match need {
                 Ok(need) => need,
-                Err(StageError::Io(_) | StageError::SymlinkRoot(_))
-                    if matches!(entry.root, EntryRoot::Workspace(_)) =>
+                Err(error)
+                    if (is_settings && error.settings_absence().is_some())
+                        || (matches!(entry.root, EntryRoot::Workspace(_))
+                            && matches!(error, StageError::Io(_) | StageError::SymlinkRoot(_))) =>
                 {
                     // This pass only reads sources, so no staging-output error
-                    // can be hidden here. Unreadable workspaces reserve no object
-                    // capacity ahead of module data; filetree capture retries the
-                    // source and either budgets its bytes or reports an entry skip.
+                    // can be hidden here. Capture checks these sources again in
+                    // case they appear or become readable after sizing.
                     PageDbClosureNeed {
                         floor: 0,
                         estimate: 0,
@@ -1073,9 +1084,17 @@ impl<'a> CaptureRoots<'a> {
         self,
         entry: &crate::catalog::PlannedEntry,
         now: std::time::SystemTime,
+        is_settings: bool,
     ) -> Result<PageDbClosureNeed, StageError> {
         use crate::filetree_pack::{pack_bound, Temperature, PACK_MEMBER_MAX};
-        let root = refuse_symlink_root(self.resolve(entry.root)?, &entry.rel_path)?;
+        let base = self.resolve(entry.root)?;
+        let root = refuse_symlink_root(base, &entry.rel_path).map_err(|error| {
+            if is_settings {
+                error.at_source(&base.join(&entry.rel_path))
+            } else {
+                error
+            }
+        })?;
         let mut bytes = [0u64; 2];
         let basename = declared_filetree_basename(&entry.rel_path)?;
         for file in walk_files(&root)?.regular {
@@ -1135,6 +1154,14 @@ impl<'a> CaptureRoots<'a> {
     }
 }
 
+fn is_engram_settings(plan: &CapturePlan, entry: &crate::catalog::PlannedEntry) -> bool {
+    plan.module_id == "engram"
+        && entry.entry_id == "engram/settings"
+        && entry.root == EntryRoot::ConfigHome
+        && entry.mechanism == CaptureMechanism::Filetree
+        && entry.rel_path == Path::new("cortexkit")
+}
+
 #[derive(Debug)]
 pub enum StageError {
     #[cfg(feature = "capture-db")]
@@ -1178,6 +1205,23 @@ pub enum StageError {
 }
 
 impl StageError {
+    fn settings_absence(&self) -> Option<String> {
+        match self {
+            Self::RootUnavailable(EntryRoot::ConfigHome) => {
+                Some("the CortexKit config home could not be resolved".into())
+            }
+            Self::FiletreeSourceIo { path, error }
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Some(format!(
+                    "CortexKit settings folder '{}' is absent",
+                    path.display()
+                ))
+            }
+            _ => None,
+        }
+    }
+
     fn at_source(self, path: &Path) -> Self {
         match self {
             Self::Io(error) => Self::FiletreeSourceIo {
@@ -1393,6 +1437,7 @@ impl Staging<'_> {
         // Filtering preserves catalog declaration order. Keep each source walk
         // synchronous so it finishes before the next entry in this pass starts.
         for entry in plan.include.iter().filter(|entry| pass.walks(entry)) {
+            let is_settings = is_engram_settings(plan, entry);
             // A quiesce-required entry is read only inside an owner-granted
             // hold: taken here, immediately before the walk, and released after
             // it on every exit. Every entry in `include` is portable (device-
@@ -1427,9 +1472,24 @@ impl Staging<'_> {
                 &gear,
                 &mut journal,
                 head_maps,
+                is_settings,
             );
             if let Some(hold_id) = held {
                 hold.release(&plan.module_id, &hold_id);
+            }
+            if let Some(reason) = walked
+                .as_ref()
+                .err()
+                .filter(|_| is_settings)
+                .and_then(StageError::settings_absence)
+            {
+                journal.record_skip(
+                    entry.entry_id.clone(),
+                    CaptureSkipCause::SettingsSourceAbsent,
+                    reason,
+                );
+                head_maps.record_closure(&entry.entry_id, 0);
+                continue;
             }
             match walked {
                 Err(error) if matches!(entry.root, EntryRoot::Workspace(_)) => {
@@ -1440,8 +1500,7 @@ impl Staging<'_> {
                         return Err(error);
                     }
                 }
-                // Module sources still fail the generation with the existing
-                // I/O error variant; only workspace sources become entry skips.
+                // Other module source failures retain the existing I/O error variant.
                 Err(StageError::FiletreeSourceIo { error, .. }) => {
                     return Err(StageError::Io(error))
                 }
@@ -1509,6 +1568,7 @@ impl Staging<'_> {
         gear: &Gear,
         journal: &mut Journal,
         head_maps: &mut dyn PageDbHeadMaps,
+        is_settings: bool,
     ) -> Result<(), StageError> {
         {
             match entry.mechanism {
@@ -1517,11 +1577,15 @@ impl Staging<'_> {
                     let base = roots.resolve(entry.root)?;
                     let root = refuse_symlink_root(base, &entry.rel_path)
                         .map_err(|error| error.at_source(&base.join(&entry.rel_path)))?;
-                    let walked =
-                        walk_files(&root).map_err(|error| StageError::FiletreeSourceIo {
-                            path: root.clone(),
-                            error,
-                        })?;
+                    let walked = (if is_settings {
+                        walk_files_reporting_links(&root)
+                    } else {
+                        walk_files(&root)
+                    })
+                    .map_err(|error| StageError::FiletreeSourceIo {
+                        path: root.clone(),
+                        error,
+                    })?;
                     if !walked.non_regular.is_empty() {
                         let paths = walked
                             .non_regular
@@ -1532,10 +1596,8 @@ impl Staging<'_> {
                             })
                             .collect::<Vec<_>>()
                             .join("', '");
-                        // A FIFO, socket, or device has no persistent byte stream this
-                        // file-only manifest could restore. Keep the regular files, but
-                        // use the existing visible-skip report so the local generation is
-                        // honest about the filesystem entries it did not represent.
+                        // A file-only manifest cannot restore these nodes. For
+                        // settings this list also includes links that were not followed.
                         journal.record_skip(
                             entry.entry_id.clone(),
                             CaptureSkipCause::NonRegularFilesystemEntry,
@@ -1581,7 +1643,7 @@ impl Staging<'_> {
                         dedup,
                         cap,
                     )?;
-                    if matches!(entry.root, EntryRoot::Workspace(_)) {
+                    if is_settings || matches!(entry.root, EntryRoot::Workspace(_)) {
                         // A vanished root must not become an empty restorable
                         // entry, even when the walker tolerates disappearing files.
                         refuse_symlink_root(base, &entry.rel_path)
@@ -2778,86 +2840,6 @@ fn filetree_item_path(root: &Path, file: &Path, declared_basename: &str) -> Opti
     } else {
         crate::native_paths::protocol_path(file.strip_prefix(root).ok()?)
     }
-}
-
-#[derive(Debug, Default)]
-struct WalkedFiles {
-    regular: Vec<PathBuf>,
-    non_regular: Vec<PathBuf>,
-    unrepresentable: Vec<PathBuf>,
-}
-
-/// Depth-first file walk, symlinks NOT followed (§8.1/F21 rule).
-///
-/// The type check happens before the later open, so it narrows rather than closes
-/// the replacement race. Closing it requires opening safely and checking the
-/// descriptor with `fstat` before reading it.
-fn walk_files(root: &Path) -> std::io::Result<WalkedFiles> {
-    walk_files_with_handoff(root, |_| {})
-}
-
-fn walk_files_with_handoff(
-    root: &Path,
-    mut before_read_dir: impl FnMut(&Path),
-) -> std::io::Result<WalkedFiles> {
-    let mut walked = WalkedFiles::default();
-    let root_type = match fs::symlink_metadata(root) {
-        Ok(metadata) if crate::native_paths::is_link(&metadata) => return Ok(walked),
-        Ok(metadata) => metadata.file_type(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(walked),
-        Err(error) => return Err(error),
-    };
-    if root_type.is_file() {
-        walked.regular.push(root.to_path_buf());
-        return Ok(walked);
-    }
-    if !root_type.is_dir() {
-        walked.non_regular.push(root.to_path_buf());
-        return Ok(walked);
-    }
-
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        before_read_dir(&dir);
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            // Inspect the enumerated spelling before any metadata lookup: Win32
-            // may resolve a trailing-dot name to a different, normalized file.
-            if cfg!(windows)
-                && crate::native_paths::protocol_path(Path::new(&entry.file_name())).is_none()
-            {
-                walked.unrepresentable.push(entry.path());
-                continue;
-            }
-            let metadata = match fs::symlink_metadata(entry.path()) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            let file_type = metadata.file_type();
-            if crate::native_paths::is_link(&metadata) {
-                continue; // Links and Windows reparse points are never followed.
-            } else if file_type.is_dir() {
-                stack.push(entry.path());
-            } else if file_type.is_file() {
-                walked.regular.push(entry.path());
-            } else {
-                walked.non_regular.push(entry.path());
-            }
-        }
-    }
-    walked.regular.sort();
-    walked.non_regular.sort();
-    Ok(walked)
 }
 
 /// Lets a test change the tree between the hash pass and the sealing pass,
@@ -6003,7 +5985,7 @@ mod regression_walk {
         let root = tempdir("deleted-mid-walk");
         fs::create_dir(root.join("sub")).unwrap();
         fs::write(root.join("keep"), b"data").unwrap();
-        let walked = walk_files_with_handoff(&root, |dir| {
+        let walked = walk_files_with_handoff(&root, false, |dir| {
             if dir.ends_with("sub") {
                 fs::remove_dir(dir).unwrap();
             }
