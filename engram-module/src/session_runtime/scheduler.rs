@@ -1060,9 +1060,10 @@ impl EngramState {
         // never holds the rest of the tick.
         let mut deferred = std::collections::HashSet::new();
         #[cfg(test)]
-        let (clock, instance) = (
+        let (clock, instance, history_log) = (
             cloud::SESSION_TEST_NOW_MS.get(),
             session::device_lease::TEST_INSTANCE_ID.get(),
+            super::lease::HISTORY_VERIFICATION_LOG.with(|log| log.borrow().clone()),
         );
         for batch in sessions.chunks(RECOVERY_WIDTH) {
             let run = |session| {
@@ -1080,11 +1081,15 @@ impl EngramState {
                         .iter()
                         .map(|&session| {
                             let run = &run;
+                            #[cfg(test)]
+                            let history_log = history_log.clone();
                             scope.spawn(move || {
                                 #[cfg(test)]
                                 {
                                     cloud::SESSION_TEST_NOW_MS.set(clock);
                                     session::device_lease::TEST_INSTANCE_ID.set(instance);
+                                    super::lease::HISTORY_VERIFICATION_LOG
+                                        .with(|log| log.replace(history_log));
                                 }
                                 run(session)
                             })
@@ -1120,6 +1125,8 @@ impl EngramState {
                         };
                         let target = target.clone();
                         let account = ks.account_id;
+                        #[cfg(test)]
+                        let history_log = history_log.clone();
                         spawner.spawn(
                             reservation,
                             Box::new(move |state: &EngramState| {
@@ -1127,6 +1134,8 @@ impl EngramState {
                                 {
                                     cloud::SESSION_TEST_NOW_MS.set(clock);
                                     session::device_lease::TEST_INSTANCE_ID.set(instance);
+                                    super::lease::HISTORY_VERIFICATION_LOG
+                                        .with(|log| log.replace(history_log));
                                 }
                                 state.run_verification_job(&target, account, session)
                             }),

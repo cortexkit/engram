@@ -2,7 +2,11 @@ use crate::*;
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static HISTORY_VERIFICATION_LOG: std::cell::RefCell<Option<Vec<String>>> =
+    /// Where tests collect history verification lines. Shared, so the
+    /// verification jobs a tick starts write to the capture of the thread
+    /// that started them.
+    pub(crate) static HISTORY_VERIFICATION_LOG:
+        std::cell::RefCell<Option<Arc<std::sync::Mutex<Vec<String>>>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -12,8 +16,11 @@ fn log_history_verification(session_ref: [u8; 16], kind: &str, reason: &str) {
     eprintln!("{line}");
     #[cfg(test)]
     HISTORY_VERIFICATION_LOG.with(|log| {
-        if let Some(lines) = log.borrow_mut().as_mut() {
-            lines.push(line.to_string());
+        if let Some(lines) = log.borrow().as_ref() {
+            lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(line.to_string());
         }
     });
 }

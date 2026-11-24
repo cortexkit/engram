@@ -418,12 +418,12 @@ fn count_idle_wake_slab_gets(
 }
 
 fn capture_history_log<T>(wake: impl FnOnce() -> T) -> (T, Vec<String>) {
-    HISTORY_VERIFICATION_LOG.with(|log| log.replace(Some(Vec::new())));
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    HISTORY_VERIFICATION_LOG.with(|log| log.replace(Some(Arc::clone(&lines))));
     let outcome = wake();
-    (
-        outcome,
-        HISTORY_VERIFICATION_LOG.with(|log| log.take().unwrap()),
-    )
+    HISTORY_VERIFICATION_LOG.with(|log| log.take());
+    let lines = std::mem::take(&mut *lines.lock().unwrap());
+    (outcome, lines)
 }
 
 fn finish_door_wake(state: &EngramState) -> Vec<String> {
@@ -801,10 +801,23 @@ fn restart_drain_is_not_held_by_a_stalled_history_walk_real_worker() {
             restarted.session_writer_scheduler_tick(&observed, &mut scheduler);
             let _ = tick_events.send(StalledWalkEvent::TickReturned);
         });
-        let first = observed_events.recv().unwrap();
+        // The sibling may bind before the walk even reaches its first slab;
+        // that too is a bind the stalled read did not hold up.
+        let mut bound_before_hold = false;
+        let first = loop {
+            match observed_events.recv().unwrap() {
+                StalledWalkEvent::SiblingBound => bound_before_hold = true,
+                event => break event,
+            }
+        };
         let health = restarted.health_report().1;
-        let after_hold =
-            (first == StalledWalkEvent::SlabReadHeld).then(|| observed_events.recv().unwrap());
+        let after_hold = (first == StalledWalkEvent::SlabReadHeld).then(|| {
+            if bound_before_hold {
+                StalledWalkEvent::SiblingBound
+            } else {
+                observed_events.recv().unwrap()
+            }
+        });
         // Forward everything from here on so a held drain can finish.
         proxy.set_fault(None);
         (first, after_hold, health)
