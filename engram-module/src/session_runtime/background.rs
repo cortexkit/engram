@@ -266,3 +266,58 @@ impl JobSpawner for InlineSpawner<'_> {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_refuses_new_jobs_and_waits_for_running_ones() {
+        let jobs = Arc::new(VerificationJobs::default());
+        let running = jobs.reserve([1; 16], 4).unwrap();
+        assert!(
+            jobs.reserve([1; 16], 4).is_none(),
+            "one job per session at a time"
+        );
+        let stopper = {
+            let jobs = Arc::clone(&jobs);
+            std::thread::spawn(move || jobs.stop(std::time::Duration::from_secs(60)))
+        };
+        while !jobs.stopping() {
+            std::thread::yield_now();
+        }
+        assert!(
+            jobs.reserve([2; 16], 4).is_none(),
+            "no new job once stopping"
+        );
+        {
+            let _job = RunningJobScope::enter(&jobs);
+            assert!(verification_stopping(), "a running job sees the stop");
+        }
+        assert!(!verification_stopping(), "only inside a job");
+        running.complete(RecoveryAttempt::Ready);
+        assert_eq!(stopper.join().unwrap(), 0, "stop returns once jobs end");
+        let finished = jobs.take_finished();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].0, [1; 16]);
+        assert!(matches!(finished[0].1, RecoveryAttempt::Ready));
+    }
+
+    #[test]
+    fn a_job_that_panics_frees_its_slot_and_retries_later() {
+        let jobs = Arc::new(VerificationJobs::default());
+        let reservation = jobs.reserve([1; 16], 1).unwrap();
+        assert!(jobs.reserve([2; 16], 1).is_none(), "the only slot is taken");
+        let job = std::thread::spawn(move || {
+            let _reservation = reservation;
+            panic!("verification job failed");
+        });
+        assert!(job.join().is_err());
+        let second = jobs.reserve([2; 16], 1);
+        assert!(second.is_some(), "the slot was freed");
+        let finished = jobs.take_finished();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].0, [1; 16]);
+        assert!(matches!(finished[0].1, RecoveryAttempt::Deferred(Some(_))));
+    }
+}
