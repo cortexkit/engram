@@ -1,5 +1,10 @@
 use super::*;
 
+pub(crate) const IDLE_RELEASE_MIGRATION: Migration = Migration {
+    version: 64,
+    statements: include_str!("session_verified_head_idle_release.sql"),
+};
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionHistoryStream {
     pub label: String,

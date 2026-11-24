@@ -861,7 +861,23 @@ pub(crate) fn require_writable_lease(
     session_ref: [u8; 16],
     supplied: Option<crate::cloud::CloudTarget>,
 ) -> Result<()> {
-    match writable_using(state, session_ref, LeaseAccess::Acquire(supplied))? {
+    require_writable_using(state, session_ref, LeaseAccess::Acquire(supplied))
+}
+
+pub(crate) fn require_admit_lease(
+    state: &EngramState,
+    session_ref: [u8; 16],
+    supplied: Option<crate::cloud::CloudTarget>,
+) -> Result<()> {
+    require_writable_using(state, session_ref, LeaseAccess::Admit(supplied))
+}
+
+fn require_writable_using(
+    state: &EngramState,
+    session_ref: [u8; 16],
+    access: LeaseAccess,
+) -> Result<()> {
+    match writable_using(state, session_ref, access)? {
         Some(WriteAuthority::Lease { .. }) => Ok(()),
         _ => Err(refusal("lease_unavailable")),
     }
@@ -870,6 +886,7 @@ pub(crate) fn require_writable_lease(
 enum LeaseAccess {
     CheckOnly,
     Acquire(Option<crate::cloud::CloudTarget>),
+    Admit(Option<crate::cloud::CloudTarget>),
 }
 
 enum WriteAuthority {
@@ -906,8 +923,10 @@ fn writable_using(
             holder: ks.device_pseudonym,
         }));
     }
-    let LeaseAccess::Acquire(supplied) = access else {
-        return Ok(None);
+    let (supplied, from_admit) = match access {
+        LeaseAccess::CheckOnly => return Ok(None),
+        LeaseAccess::Acquire(supplied) => (supplied, false),
+        LeaseAccess::Admit(supplied) => (supplied, true),
     };
     if store.backup_wipe_unfinished().map_err(storage)? {
         return Err(refusal("lease_acquiring"));
@@ -945,11 +964,16 @@ fn writable_using(
     };
     let mut driver =
         session::lease_driver::LeaseDriver::load(store, session_ref, transport).map_err(storage)?;
+    // Acquisition clears the fold journal's idle release term. Check it
+    // against the same lease snapshot the non-forced acquire will update.
+    let idle_wake =
+        from_admit && lease == LeaseState::Inactive && driver.idle_released().map_err(storage)?;
     let mut acquired = if lease == LeaseState::AcquireAmbiguous {
         driver.resume_acquire()
     } else {
         driver.acquire(false)
     };
+    let verify_idle_wake = idle_wake && acquired.is_ok();
     // A higher term in a signed cloud read supersedes our locally recorded
     // lease term, but a released or expired lease still leaves the container
     // free. The driver records foreign_holder only for another device's
@@ -990,9 +1014,12 @@ fn writable_using(
         }
         return Err(refusal("lease_acquiring"));
     }
-    state
-        .complete_takeover_verify(&target, &ks, session_ref)
-        .map_err(route_error)?;
+    if verify_idle_wake {
+        state.complete_idle_wake_verify(&target, &ks, session_ref, store)
+    } else {
+        state.complete_takeover_verify(&target, &ks, session_ref)
+    }
+    .map_err(route_error)?;
     Err(refusal("lease_acquiring"))
 }
 
@@ -1182,7 +1209,7 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
             // wait for a writer pass. Only this path can.
             let lane = state.session_lane_for(session_ref);
             let _lane = lane.lock().map_err(storage)?;
-            writable_using(state, session_ref, LeaseAccess::Acquire(None))?;
+            writable_using(state, session_ref, LeaseAccess::Admit(None))?;
             admit_locally(state, session_ref, stream, from, &bytes)?
                 .ok_or_else(|| refusal("lease_unavailable"))
         }

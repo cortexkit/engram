@@ -1,5 +1,23 @@
 use crate::*;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HISTORY_VERIFICATION_LOG: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn log_history_verification(session_ref: [u8; 16], kind: &str, reason: &str) {
+    let session = hex16(&session_ref);
+    let line = format_args!("engram: session {session} history verification {kind}: {reason}");
+    eprintln!("{line}");
+    #[cfg(test)]
+    HISTORY_VERIFICATION_LOG.with(|log| {
+        if let Some(lines) = log.borrow_mut().as_mut() {
+            lines.push(line.to_string());
+        }
+    });
+}
+
 pub(crate) fn now_micros() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -602,9 +620,30 @@ impl EngramState {
         store: &engram_store::EngramStore,
     ) -> Result<(), (String, String)> {
         let store = store.enrollment_scope().map_err(store_error)?;
-        match self.verify_takeover(target, ks, session_ref, &store, true) {
+        self.verify_takeover_with_receipt(target, ks, session_ref, &store)
+    }
+
+    pub(crate) fn complete_idle_wake_verify(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        store: &engram_store::EngramStore,
+    ) -> Result<(), (String, String)> {
+        let store = store.enrollment_scope().map_err(store_error)?;
+        self.verify_takeover_with_receipt(target, ks, session_ref, &store)
+    }
+
+    fn verify_takeover_with_receipt(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        store: &engram_store::EngramStore,
+    ) -> Result<(), (String, String)> {
+        match self.verify_takeover(target, ks, session_ref, store, true) {
             Err((code, _)) if code == "takeover_history_receipt_changed" => {
-                self.verify_takeover(target, ks, session_ref, &store, false)
+                self.verify_takeover(target, ks, session_ref, store, false)
             }
             result => result,
         }
@@ -647,7 +686,7 @@ impl EngramState {
                 ));
             }
         }
-        let _phase = self.track_session_phase(session_ref, crate::state::SessionPhase::Verifying);
+        let _walk_phase;
         let cache = session_door::read_cache(self, ks, session_ref)?;
         let mut expected_head = None;
         let mut extension = None;
@@ -716,7 +755,7 @@ impl EngramState {
                                 exact_history_extension(store, target, ks, &token, &cache, head)
                             })
                         } else {
-                            Err("not scheduler recovery")
+                            Err("full verification required for this acquisition")
                         };
                         extension = match exact {
                             Ok(extension) => {
@@ -727,10 +766,11 @@ impl EngramState {
                                 Some(extension)
                             }
                             Err(reason) => {
-                                eprintln!(
-                                    "engram: session {} history verification full walk: {reason}",
-                                    hex16(&session_ref)
+                                _walk_phase = self.track_session_phase(
+                                    session_ref,
+                                    crate::state::SessionPhase::Verifying,
                                 );
+                                log_history_verification(session_ref, "full walk", reason);
                                 let verified = verify_local_session_extension(
                                     store,
                                     target,
@@ -900,11 +940,16 @@ impl EngramState {
             ));
         }
         if exact_receipt.is_some() {
-            eprintln!("engram: session {} history verification exact-head: confirmed own head and local stream digests match", hex16(&session_ref));
+            log_history_verification(
+                session_ref,
+                "exact-head",
+                "confirmed own head and local stream digests match",
+            );
         }
         if let Ok(mut progress) = self.session_progress_health.lock() {
             progress.previous_lease_waits.remove(&session_ref);
             progress.renewal_errors.remove(&session_ref);
+            progress.held_elsewhere.remove(&session_ref);
         }
         Ok(())
     }

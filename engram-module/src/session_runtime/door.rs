@@ -28,7 +28,7 @@ impl EngramState {
         match (self.enrollment_checked()?, self.cloud_target(params)) {
             (Some(ks), Some(target)) => {
                 target.ensure_worker_token(&ks).map_err(cloud_route_error)?;
-                session_door::require_writable_lease(self, session_ref, Some(target)).map_err(
+                session_door::require_admit_lease(self, session_ref, Some(target)).map_err(
                     |error| {
                         (
                             error["error"].as_str().unwrap_or("unavailable").into(),

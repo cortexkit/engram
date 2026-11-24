@@ -1422,6 +1422,7 @@ const MIGRATIONS: &[Migration] = &[
         version: 63,
         statements: include_str!("session_verified_head.sql"),
     },
+    session_verified_head::IDLE_RELEASE_MIGRATION,
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.
@@ -6865,10 +6866,6 @@ impl EngramStore {
             })
             .map(|v| v.map(|n| n as u64))
             .map_err(Into::into)
-    }
-
-    pub fn clear_session_authority_v3(&self, session: [u8; 16]) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| clear_session_authority_v3_rows(conn, Some(session)))
     }
 
     /// Run the daemon half of the backup wipe after the cloud wipe completes

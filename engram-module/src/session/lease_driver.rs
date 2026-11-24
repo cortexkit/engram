@@ -174,16 +174,44 @@ impl<T: LeaseTransport> LeaseDriver<T> {
     pub fn state(&self) -> ClientState {
         self.state
     }
+
+    pub(crate) fn idle_released(&self) -> Result<bool, String> {
+        crate::idle_released(&self.store, &self.persisted)
+    }
+
     #[cfg(test)]
     pub fn renewal_deadline_unix_ms(&self) -> Option<u64> {
         self.renewal_deadline_unix_ms
     }
 
     fn persist(&mut self) -> Result<(), DriverError> {
-        self.persist_acquisition(false)
+        self.persist_using(EngramStore::compare_lease_state)
     }
 
     fn persist_acquisition(&mut self, force: bool) -> Result<(), DriverError> {
+        if force {
+            self.persist_using(EngramStore::compare_forced_lease_acquisition)
+        } else {
+            self.persist()
+        }
+    }
+
+    fn persist_release(&mut self, idle: bool) -> Result<(), DriverError> {
+        if idle {
+            self.persist_using(EngramStore::compare_idle_lease_release)
+        } else {
+            self.persist()
+        }
+    }
+
+    fn persist_using(
+        &mut self,
+        compare: impl FnOnce(
+            &EngramStore,
+            &LeaseRow,
+            &LeaseRow,
+        ) -> Result<bool, engram_store::EngramStoreError>,
+    ) -> Result<(), DriverError> {
         let row = to_row(
             self.session_ref,
             self.state,
@@ -191,12 +219,7 @@ impl<T: LeaseTransport> LeaseDriver<T> {
             self.persisted.ack_through_seq,
             self.renewal_deadline_unix_ms,
         );
-        let changed = if force {
-            self.store
-                .compare_forced_lease_acquisition(&self.persisted, &row)?
-        } else {
-            self.store.compare_lease_state(&self.persisted, &row)?
-        };
+        let changed = compare(&self.store, &self.persisted, &row)?;
         if !changed {
             return Err(DriverError::AdmissionRefused(
                 "lease row changed before persist",
@@ -636,29 +659,41 @@ impl<T: LeaseTransport> LeaseDriver<T> {
     }
 
     pub fn release(&mut self) -> Result<(), DriverError> {
+        self.release_using(false)
+    }
+
+    pub(crate) fn release_idle(&mut self) -> Result<(), DriverError> {
+        self.release_using(true)
+    }
+
+    fn release_using(&mut self, idle: bool) -> Result<(), DriverError> {
         match self.state.lease {
-            LeaseState::Active => self.apply(LeaseEvent::ReleaseRequested)?,
-            LeaseState::Handoff | LeaseState::Ambiguous => return self.resume_release(),
+            LeaseState::Active => {
+                self.state =
+                    session_lease::transition(self.state, LeaseEvent::ReleaseRequested).state;
+                self.persist_release(idle)?;
+            }
+            LeaseState::Handoff | LeaseState::Ambiguous => return self.resume_release(idle),
             _ => {
                 return Err(DriverError::AdmissionRefused(
                     "state does not allow release",
                 ))
             }
         }
-        self.send_release()
+        self.send_release(idle)
     }
 
-    fn resume_release(&mut self) -> Result<(), DriverError> {
+    fn resume_release(&mut self, idle: bool) -> Result<(), DriverError> {
         let holder = self.transport.holder();
         let term = self.state.term;
         match self.transport.signed_read(self.session_ref) {
-            Ok(read) if release_landed(read, holder, term) => self.complete_release(),
-            Ok(read) if release_still_held(read, holder, term) => self.send_release(),
+            Ok(read) if release_landed(read, holder, term) => self.complete_release(idle),
+            Ok(read) if release_still_held(read, holder, term) => self.send_release(idle),
             Ok(_) | Err(_) => self.release_readback_unknown(),
         }
     }
 
-    fn send_release(&mut self) -> Result<(), DriverError> {
+    fn send_release(&mut self, idle: bool) -> Result<(), DriverError> {
         let holder = self.transport.holder();
         let term = self.state.term;
         // A RELEASE ERROR IS NOT PROOF THAT THE RELEASE FAILED. The account
@@ -671,14 +706,14 @@ impl<T: LeaseTransport> LeaseDriver<T> {
             self.transport
                 .release_bound(self.session_ref, term, self.release_generation);
         match send_outcome {
-            Ok(()) => self.complete_release(),
+            Ok(()) => self.complete_release(idle),
             Err(send_error) => match self.transport.signed_read(self.session_ref) {
                 Ok(read) if release_landed(read, holder, term) => {
                     eprintln!(
                         "engram: session lease release reported {send_error:?}, but readback \
                          proves it landed; reconciling"
                     );
-                    self.complete_release()
+                    self.complete_release(idle)
                 }
                 Ok(read) if release_still_held(read, holder, term) => {
                     self.release_not_landed(read)?;
@@ -724,7 +759,7 @@ impl<T: LeaseTransport> LeaseDriver<T> {
         self.persist()
     }
 
-    fn complete_release(&mut self) -> Result<(), DriverError> {
+    fn complete_release(&mut self, idle: bool) -> Result<(), DriverError> {
         self.state = match self.state.lease {
             LeaseState::Handoff => {
                 session_lease::transition(self.state, LeaseEvent::FinalCasSucceeded).state
@@ -750,7 +785,7 @@ impl<T: LeaseTransport> LeaseDriver<T> {
                 ))
             }
         };
-        self.persist()?;
+        self.persist_release(idle)?;
         self.store.clear_session_authority_v3(self.session_ref)?;
         Ok(())
     }

@@ -607,7 +607,7 @@ impl EngramState {
                 session::lease_driver::LeaseDriver::load(store, session_ref, transport)
                     .map_err(|e| format!("idle release driver: {e:?}"))?;
             driver
-                .release()
+                .release_idle()
                 .map_err(|e| format!("idle release: {e:?}"))?;
         }
         if let Ok(mut progress) = self.session_progress_health.lock() {

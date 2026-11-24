@@ -549,7 +549,18 @@ thread_local! { static COMPACTION_PLAN_INTERLEAVE: std::cell::RefCell<Option<Box
 #[cfg(test)]
 thread_local! { static COMPACTION_CHECKED_INTERLEAVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None); }
 
+#[derive(PartialEq, Eq)]
+enum LeaseWrite {
+    Ordinary,
+    ForcedAcquisition,
+    IdleRelease,
+}
+
 impl EngramStore {
+    pub fn clear_session_authority_v3(&self, session: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| clear_session_authority_v3_rows(conn, Some(session)))
+    }
+
     /// Replace only the lease snapshot the driver loaded. Renewal does not hold
     /// the upload lane, so a concurrent release or publication must win over a
     /// stale network reply. The acknowledgement cursor is owned separately.
@@ -558,7 +569,7 @@ impl EngramStore {
         expected: &LeaseRow,
         row: &LeaseRow,
     ) -> Result<bool, EngramStoreError> {
-        self.compare_lease_state_inner(expected, row, false)
+        self.compare_lease_state_inner(expected, row, LeaseWrite::Ordinary)
     }
 
     /// The lease driver uses this for an operator's forced take or retry of
@@ -568,18 +579,51 @@ impl EngramStore {
         expected: &LeaseRow,
         row: &LeaseRow,
     ) -> Result<bool, EngramStoreError> {
-        self.compare_lease_state_inner(expected, row, true)
+        self.compare_lease_state_inner(expected, row, LeaseWrite::ForcedAcquisition)
+    }
+
+    /// Preserve the verified-head receipt when the idle release driver starts
+    /// or completes a release at the same term. No other lease write can use
+    /// the exception after this transaction ends.
+    pub fn compare_idle_lease_release(
+        &self,
+        expected: &LeaseRow,
+        row: &LeaseRow,
+    ) -> Result<bool, EngramStoreError> {
+        if expected.session_ref != row.session_ref
+            || expected.classification_term.is_none()
+            || expected.classification_term != row.classification_term
+            || !matches!(
+                (expected.state, row.state),
+                (LeaseState::Active, LeaseState::Handoff)
+                    | (
+                        LeaseState::Handoff | LeaseState::Ambiguous,
+                        LeaseState::Inactive
+                    )
+            )
+        {
+            return Err(EngramStoreError::InvalidData(
+                "invalid idle lease release transition".into(),
+            ));
+        }
+        self.compare_lease_state_inner(expected, row, LeaseWrite::IdleRelease)
     }
 
     fn compare_lease_state_inner(
         &self,
         expected: &LeaseRow,
         row: &LeaseRow,
-        force: bool,
+        write: LeaseWrite,
     ) -> Result<bool, EngramStoreError> {
         // A lost reply can move a forced take between the two acquisition
         // states. Neither reconciliation nor renewal starts a new takeover.
         self.with_session_change(Some(row.session_ref), |conn| {
+            if write == LeaseWrite::IdleRelease {
+                conn.execute(
+                    "INSERT INTO session_idle_release_guard(session_ref) VALUES(?1)",
+                    params![row.session_ref],
+                )?;
+            }
             let changed = conn.execute(
                 "UPDATE lease_state SET state=?2, classification_term=?3,
                  classification_token_hash=?4, classification_cloud_durable=?5,
@@ -610,9 +654,15 @@ impl EngramStore {
                     expected.acquire_id,
                     expected.renewal_deadline_unix_ms.map(sql_u64).transpose()?,
                     expected.last_token_hash,
-                    force,
+                    write == LeaseWrite::ForcedAcquisition,
                 ],
             )?;
+            if write == LeaseWrite::IdleRelease {
+                conn.execute(
+                    "DELETE FROM session_idle_release_guard WHERE session_ref=?1",
+                    params![row.session_ref],
+                )?;
+            }
             Ok(changed == 1)
         })
     }

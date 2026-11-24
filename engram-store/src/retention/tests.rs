@@ -419,6 +419,7 @@ fn history_receipt_survives_own_restart_but_is_rechecked_atomically_at_activatio
 fn history_receipt_is_deleted_after_ownership_or_history_changes() {
     for action in [
         "handoff",
+        "inactive",
         "forced",
         "foreign",
         "import",
@@ -434,6 +435,7 @@ fn history_receipt_is_deleted_after_ownership_or_history_changes() {
         install_history_receipt(s);
         match action {
             "handoff" => lease(s, LeaseState::Handoff),
+            "inactive" => lease(s, LeaseState::Inactive),
             "forced" => s.with_conn_fenced(|conn| {
                 conn.execute("UPDATE lease_state SET forced=1 WHERE session_ref=?1", params![SESSION])?;
                 Ok(())
@@ -462,6 +464,71 @@ fn history_receipt_is_deleted_after_ownership_or_history_changes() {
             "{action} retained the receipt"
         );
     }
+}
+
+#[test]
+fn history_receipt_idle_release_guard_is_transaction_local() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let receipt = install_history_receipt(s);
+    let active = s.get_lease_state(SESSION).unwrap().unwrap();
+    let mut handoff = active.clone();
+    handoff.state = LeaseState::Handoff;
+    let guard_is_empty = || {
+        s.inner
+            .with_conn(|conn| {
+                conn.query_row("SELECT count(*) FROM session_idle_release_guard", [], |r| {
+                    r.get::<_, u32>(0)
+                })
+            })
+            .unwrap()
+            == 0
+    };
+    let raw_receipt = || {
+        s.inner
+            .with_conn(|conn| session_verified_head::read(conn, SESSION))
+            .unwrap()
+    };
+
+    let mut stale = active.clone();
+    stale.classification_token_hash = Some([0xee; 32]);
+    assert!(!s.compare_idle_lease_release(&stale, &handoff).unwrap());
+    assert!(guard_is_empty(), "a no-op CAS left its guard behind");
+
+    for action in ["ABORT", "ROLLBACK"] {
+        s.inner.with_conn(|conn| {
+            conn.execute_batch(&format!("CREATE TRIGGER refuse_idle_transition BEFORE UPDATE ON lease_state
+                WHEN EXISTS (SELECT 1 FROM session_idle_release_guard WHERE session_ref=NEW.session_ref)
+                BEGIN SELECT RAISE({action}, 'idle transition rejected'); END;"))
+        }).unwrap();
+        let err = s.compare_idle_lease_release(&active, &handoff).unwrap_err();
+        assert!(
+            err.to_string().contains("idle transition rejected"),
+            "{err}"
+        );
+        assert!(guard_is_empty(), "{action} left the guard behind");
+        assert_eq!(s.get_lease_state(SESSION).unwrap(), Some(active.clone()));
+        assert_eq!(raw_receipt().as_ref(), Some(&receipt));
+        s.inner
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_idle_transition"))
+            .unwrap();
+    }
+
+    assert!(s.compare_idle_lease_release(&active, &handoff).unwrap());
+    assert!(guard_is_empty());
+    assert_eq!(raw_receipt().as_ref(), Some(&receipt));
+    let mut inactive = handoff.clone();
+    inactive.state = LeaseState::Inactive;
+    assert!(s.compare_idle_lease_release(&handoff, &inactive).unwrap());
+    assert!(guard_is_empty());
+    assert_eq!(raw_receipt().as_ref(), Some(&receipt));
+
+    lease(s, LeaseState::Active);
+    lease(s, LeaseState::Handoff);
+    assert!(
+        raw_receipt().is_none(),
+        "a later handoff retained the receipt"
+    );
 }
 
 #[test]

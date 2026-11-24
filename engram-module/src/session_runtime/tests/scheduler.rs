@@ -216,6 +216,262 @@ fn restart_read_inventory(
     }
 }
 
+fn release_for_idle_wake(state: &EngramState, target: &cloud::CloudTarget, id: [u8; 16]) {
+    let store = state.store.as_ref().unwrap();
+    session_idle_age(state, id);
+    let lane = state.session_lane_for(id);
+    let _lane = lane.lock().unwrap();
+    assert_eq!(
+        state
+            .release_idle_session(target, &state.enrollment().unwrap(), id)
+            .unwrap(),
+        IdleSessionRelease::Released
+    );
+    assert_eq!(
+        store.get_lease_state(id).unwrap().unwrap().state,
+        engram_store::LeaseState::Inactive
+    );
+}
+
+fn idle_wake_slab_paths(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    id: [u8; 16],
+) -> Vec<String> {
+    let mut slabs = Vec::new();
+    restart_read_inventory(target, ks, id, |object, kind| {
+        if kind == 2 {
+            slabs.push(format!("/o/{}", hex16(&object)));
+        }
+    });
+    assert!(!slabs.is_empty());
+    slabs
+}
+
+fn observe_idle_wake(
+    worker: &engram_worker_harness::WorkerHarness,
+    state: &EngramState,
+    target: &cloud::CloudTarget,
+) -> engram_worker_harness::proxy::RecordingProxy {
+    use engram_worker_harness::proxy::RecordingProxy;
+    let ks = state.enrollment().unwrap();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    observed.ensure_worker_token(&ks).unwrap();
+    session::device_lease::alias_fixture(&observed, ks.account_id, ks.device_pseudonym);
+    state.settings.test_worker_url(&proxy.url());
+    proxy
+}
+
+fn count_idle_wake_slab_gets(
+    proxy: &engram_worker_harness::proxy::RecordingProxy,
+    slabs: &[String],
+) -> usize {
+    proxy
+        .take_requests()
+        .iter()
+        .filter(|r| r.method == "GET" && slabs.contains(&r.path))
+        .count()
+}
+
+fn capture_history_log<T>(wake: impl FnOnce() -> T) -> (T, Vec<String>) {
+    HISTORY_VERIFICATION_LOG.with(|log| log.replace(Some(Vec::new())));
+    let outcome = wake();
+    (
+        outcome,
+        HISTORY_VERIFICATION_LOG.with(|log| log.take().unwrap()),
+    )
+}
+
+#[test]
+fn idle_wake_reuses_exact_head_without_slab_gets_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"idle-exact-head!";
+    let Some((worker, path, state, target, _)) = session_fix_worker(id) else {
+        return;
+    };
+    let ks = state.enrollment().unwrap();
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+
+    // Model a multi-fold transcript with large tool outputs, some of which
+    // compress poorly. Use the production slab size rather than small limits.
+    const RECORD_BYTES: usize = 512 * 1024;
+    let mut offset = 0;
+    let mut random = 1u64;
+    for _ in 0..4 {
+        for _ in 0..6 {
+            let mut payload = vec![b'x'; RECORD_BYTES];
+            for chunk in payload[..RECORD_BYTES / 4].as_chunks_mut::<8>().0 {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                *chunk = random.to_le_bytes();
+            }
+            door_admit(&state, id, offset, &payload).unwrap();
+            offset += RECORD_BYTES as u64;
+        }
+        session_idle_settle(&state, &target, id);
+    }
+    let slabs = idle_wake_slab_paths(&target, &ks, id);
+    assert!(slabs.len() > 1, "expected multiple folded slabs: {slabs:?}");
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .session_history_receipt(id)
+        .unwrap()
+        .is_some());
+    release_for_idle_wake(&state, &target, id);
+    let proxy = observe_idle_wake(&worker, &state, &target);
+
+    let (wake, lines) = capture_history_log(|| door_admit(&state, id, offset, b"wake"));
+    assert_eq!(wake.unwrap_err()["error"], "lease_acquiring");
+    assert_eq!(
+        door_admit(&state, id, offset, b"wake").unwrap()["durableOffset"],
+        offset + 4
+    );
+    let slab_gets = count_idle_wake_slab_gets(&proxy, &slabs);
+    eprintln!(
+        "idle wake of {offset} bytes ({} slabs): {slab_gets} slab GETs; {lines:?}",
+        slabs.len()
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+    assert_eq!(slab_gets, 0, "idle wake replayed folded history: {lines:?}");
+    assert_eq!(
+        lines,
+        [format!(
+            "engram: session {} history verification exact-head: confirmed own head and local stream digests match",
+            hex16(&id)
+        )]
+    );
+}
+
+#[test]
+fn idle_wake_walks_slabs_after_foreign_write_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"idle-peer-write!";
+    let Some((worker, path, state, target, params)) = session_fix_worker(id) else {
+        return;
+    };
+    let foreign_ks = super::fold::fold_scale_worker::second_device(&worker, &state);
+    let ks = state.enrollment().unwrap();
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    door_admit(&state, id, 0, b"aa").unwrap();
+    session_idle_settle(&state, &target, id);
+    let receipt = state
+        .store
+        .as_ref()
+        .unwrap()
+        .session_history_receipt(id)
+        .unwrap()
+        .unwrap();
+    release_for_idle_wake(&state, &target, id);
+
+    let (foreign_path, foreign) = ceremony_test_state();
+    foreign
+        .keystore
+        .as_ref()
+        .unwrap()
+        .store_recovered(&foreign_ks)
+        .unwrap();
+    let foreign_target = cloud::CloudTarget::new(target.base_url.clone(), target.jwt.clone(), None);
+    foreign.session_register(&params).unwrap();
+    session_fix_acquire(&foreign, &foreign_target, id);
+    session_fix_pub(&foreign, id, engram_store::LeasePubOk::Ok);
+    door_admit(&foreign, id, 2, b"bb").unwrap();
+    session_idle_settle(&foreign, &foreign_target, id);
+    release_for_idle_wake(&foreign, &foreign_target, id);
+    let (_, cloud_head) = read_current_session_token(&target, &ks, id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cloud_head.body.holder, foreign_ks.device_pseudonym);
+    assert!(cloud_head.body.token_seq > receipt.token_seq);
+
+    let slabs = idle_wake_slab_paths(&target, &ks, id);
+    let proxy = observe_idle_wake(&worker, &state, &target);
+    let (wake, lines) = capture_history_log(|| door_admit(&state, id, 2, b"cc"));
+    assert_eq!(wake.unwrap_err()["error"], "lease_acquiring");
+    assert!(count_idle_wake_slab_gets(&proxy, &slabs) > 0);
+    assert_eq!(
+        lines,
+        [format!(
+            "engram: session {} history verification full walk: head signed by another device",
+            hex16(&id)
+        )]
+    );
+    assert_eq!(
+        door_admit(&state, id, 4, b"cc").unwrap()["durableOffset"],
+        6
+    );
+    drop(foreign);
+    drop(state);
+    std::fs::remove_dir_all(foreign_path).unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn idle_wake_for_trim_walks_slabs_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"idle-trim-wake!!";
+    let Some((worker, path, state, target, _)) = session_fix_worker_with_bindings(
+        id,
+        engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let ks = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    door_admit(&state, id, 0, b"aa").unwrap();
+    door_admit(&state, id, 2, b"bb").unwrap();
+    session_idle_settle(&state, &target, id);
+    store
+        .declare_session_checkpoint(id, "reserved:mc", 2, 4, 3)
+        .unwrap();
+    assert!(store.session_history_receipt(id).unwrap().is_some());
+    release_for_idle_wake(&state, &target, id);
+
+    let slabs = idle_wake_slab_paths(&target, &ks, id);
+    let proxy = observe_idle_wake(&worker, &state, &target);
+    let trim = || {
+        session_door::execute(
+            &state,
+            "reserved:mc",
+            "session.trim",
+            &json!({"sessionRef": hex16(&id), "floor": 2}),
+        )
+    };
+    let (wake, lines) = capture_history_log(trim);
+    assert_eq!(wake.unwrap_err()["error"], "lease_not_active");
+    assert!(count_idle_wake_slab_gets(&proxy, &slabs) > 0);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("history verification full walk:")),
+        "{lines:?}"
+    );
+    assert_eq!(trim().unwrap()["requestedFloor"], 2);
+    assert!(store.session_history_receipt(id).unwrap().is_none());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn restart_recovery_walks_slabs_when_any_exact_head_condition_fails_real_worker() {
     use engram_store::{LeasePubOk, LeaseState};
