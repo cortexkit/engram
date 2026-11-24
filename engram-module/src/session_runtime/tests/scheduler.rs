@@ -102,6 +102,35 @@ fn renewal_tick_writes_only_covered_lease_rows_real_worker() {
 }
 
 #[test]
+fn successful_renewal_clears_an_earlier_renewal_failure_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"renewal-clears!!";
+    let Some((_worker, path, state, target, _)) = session_fix_worker(id) else {
+        return;
+    };
+    session_fix_acquire(&state, &target, id);
+    door_admit(&state, id, 0, b"busy").unwrap();
+    // A dropped connection to the cloud records a renewal failure for every
+    // live session, which marks session backup blocked in health.
+    state.log_session_renewal_skip(id, "renewal target unavailable: timed out");
+    assert_eq!(state.health_report().2["sessionBackupBlocked"], true);
+    let outcome = state.session_renewal_tick_with_target(&mut None, || Some(target.clone()));
+    assert!(matches!(
+        outcome,
+        session::renewal::Outcome::Scheduled { .. }
+    ));
+    assert_eq!(
+        state.health_report().2["sessionBackupBlocked"],
+        false,
+        "a successful renewal must end the earlier failure"
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+#[test]
 fn renewal_deadline_refresh_skips_equal_values() {
     use crate::session_runtime::scheduler::refresh_renewal_deadlines;
     let (path, state) = ceremony_test_state();
