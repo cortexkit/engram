@@ -63,9 +63,9 @@ impl RetrySchedule {
     }
 }
 
-/// The handoff can only read and release. It never acquires or rebinds a lease
-/// to make release possible, even when the recorded lease belongs to an older
-/// process instance.
+/// The handoff can refresh this device's lease to get a current writer, but it
+/// never acquires or rebinds a container. Older bindings are left for scheduler
+/// repair.
 trait Binding {
     fn device(&self) -> [u8; 16];
     fn read(&mut self, session: [u8; 16]) -> Result<Option<Container>, ()>;

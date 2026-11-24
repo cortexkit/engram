@@ -322,6 +322,7 @@ async fn handoff_retries_back_off_to_five_minutes_and_only_wake_the_requested_cu
 #[test]
 fn handoff_releases_with_the_current_writer_and_rereads_after_a_fence_refusal() {
     use crate::test_support::{mock_read_request, mock_respond};
+    use engram_core::cloud::v3::lease_wire::DeviceLeaseReply;
     use std::{io::Write, net::TcpListener};
 
     let _kdf_slot = crate::test_support::kdf();
@@ -349,6 +350,23 @@ fn handoff_releases_with_the_current_writer_and_rereads_after_a_fence_refusal() 
             &mut socket,
             "application/json",
             &serde_json::to_vec(&token).unwrap(),
+        );
+        let (mut socket, _, body) = accept();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            json!({"operation":"v3.device_lease","instance_id":Hex(instance)})
+        );
+        let grant = DeviceLeaseReply {
+            term: 1,
+            instance_id: Hex(instance),
+            previous_instance_id: None,
+            expires_at: 60_000,
+            renewed_at: 0,
+        };
+        mock_respond(
+            &mut socket,
+            "application/json",
+            &serde_json::to_vec(&grant).unwrap(),
         );
         for head in [32, 33] {
             observed.head.seq = head;
@@ -390,7 +408,11 @@ fn handoff_releases_with_the_current_writer_and_rereads_after_a_fence_refusal() 
     });
     let target = CloudTarget::new(url, String::new(), None);
     target.ensure_worker_token(&ks).unwrap();
-    device_lease::bind_fixture(&target, ks.account_id, ks.device_pseudonym, SESSION);
+    device_lease::runtime(&target, ks.account_id, ks.device_pseudonym)
+        .lock()
+        .unwrap()
+        .acquire(&target, ks.account_id)
+        .unwrap();
     let mut binding = CloudBinding {
         target,
         account: ks.account_id,
@@ -404,6 +426,71 @@ fn handoff_releases_with_the_current_writer_and_rereads_after_a_fence_refusal() 
     assert_eq!(release(&step, &mut binding).0, Outcome::Unavailable);
     assert_eq!(release(&step, &mut binding), (Outcome::Released, None));
     server.join().unwrap();
+}
+
+#[test]
+fn hub_handoff_acquires_device_writer_before_releasing_real_worker() {
+    use crate::test_support::*;
+    use engram_worker_harness::proxy::RecordingProxy;
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((worker, path, source, target, _)) = session_fix_worker(SESSION) else {
+        return;
+    };
+    session_fix_acquire(&source, &target, SESSION);
+    let ks = source.enrollment().unwrap();
+    let read = || {
+        device_lease::read(&target, ks.account_id, SESSION)
+            .unwrap()
+            .1
+            .unwrap()
+    };
+    let before = read();
+    assert!(!before.released && before.holder_lease_unexpired);
+
+    let store = source.store.as_ref().unwrap();
+    seal(&source, ID, &[append(store, A, b"prefix")]).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(Driver::default().tick(store, &FixtureHub::default()))
+        .unwrap();
+    store.start_hub_source_handoff(ID, true).unwrap();
+
+    // Lose the local grant while the Worker still recognizes this instance.
+    device_lease::forget_account(ks.account_id, ks.device_pseudonym);
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    source.settings.test_worker_url(&proxy.url());
+    let observed = CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    let runtime = device_lease::runtime(&observed, ks.account_id, ks.device_pseudonym);
+    assert!(runtime.lock().unwrap().writer().is_err());
+
+    pass(&source, store).unwrap();
+    let requests = proxy.take_requests();
+    let operations: Vec<_> = requests
+        .iter()
+        .filter_map(|r| r.json_body.as_ref()?.get("operation")?.as_str())
+        .collect();
+    assert_eq!(
+        operations,
+        [
+            "v3.container_read",
+            "v3.device_lease",
+            "v3.container_release"
+        ]
+    );
+    assert_eq!(
+        source_status(store, ID).unwrap()["handoff"]["state"],
+        "released"
+    );
+    let after = read();
+    assert!(after.released);
+    assert_eq!(after.holder_term, before.holder_term);
+    assert_eq!(after.bind_gen, before.bind_gen + 1);
+    drop(source);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]
@@ -481,7 +568,7 @@ fn hub_handoff_leaves_older_term_for_scheduler_repair_real_worker() {
     assert_eq!(
         operations,
         ["v3.container_read"],
-        "Hub must not acquire, rebind or release at an older term"
+        "Hub must not rebind or release a container at an older term"
     );
     assert_eq!(
         source_status(store, ID).unwrap()["handoff"]["state"],
