@@ -283,6 +283,17 @@ fn capture_history_log<T>(wake: impl FnOnce() -> T) -> (T, Vec<String>) {
     )
 }
 
+fn finish_door_wake(state: &EngramState) -> Vec<String> {
+    let scheduled_target = state.cloud_target(&json!({})).unwrap();
+    capture_history_log(|| {
+        state.session_writer_scheduler_tick(
+            &scheduled_target,
+            &mut SessionWriterScheduler::default(),
+        );
+    })
+    .1
+}
+
 const WRITER_INITIAL_HISTORY: &[u8] = b"initial history";
 const WRITER_RECORD_BYTES: usize = 512 * 1024;
 
@@ -371,8 +382,9 @@ fn writer_history_survives_lost_cas_reply_at_idle_wake_real_worker() {
     let slabs = idle_wake_slab_paths(&target, &state.enrollment().unwrap(), id);
     release_for_idle_wake(&state, &target, id);
     let proxy = observe_idle_wake(&worker, &state, &target);
-    let (wake, lines) = capture_history_log(|| door_admit(&state, id, offset, b"wake"));
+    let wake = door_admit(&state, id, offset, b"wake");
     assert_eq!(wake.unwrap_err()["error"], "lease_acquiring");
+    let lines = finish_door_wake(&state);
     assert_eq!(
         door_admit(&state, id, offset, b"wake").unwrap()["durableOffset"],
         offset + 4
@@ -480,6 +492,106 @@ fn writer_history_full_walks_on_forced_take_after_lost_cas_reply_real_worker() {
 }
 
 #[test]
+fn door_idle_wake_answers_while_verification_is_blocked_real_worker() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"idle-door-lane!!";
+    let Some((_worker, path, state, target, _)) = session_fix_worker(id) else {
+        return;
+    };
+    state.settings.test_worker_url(&target.base_url);
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    door_admit(&state, id, 0, b"abc").unwrap();
+    session_idle_settle(&state, &target, id);
+    release_for_idle_wake(&state, &target, id);
+
+    const DOOR_DEADLINE: Duration = Duration::from_millis(750);
+    let state = &state;
+    std::thread::scope(|scope| {
+        let (first_reply, first) = mpsc::channel();
+        let (release_inline, inline_wait) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            // Any verification that runs inline blocks the admit. Dropping
+            // the sender on unwind makes even that failure safe to join.
+            TAKEOVER_VERIFY_BEFORE_IMPORT.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    let _ = inline_wait.recv();
+                })));
+            });
+            let _ = first_reply.send(door_admit(state, id, 3, b"d"));
+        });
+        assert_eq!(
+            first
+                .recv_timeout(DOOR_DEADLINE)
+                .expect("first door admit waited for the history verifier")
+                .unwrap_err()["error"],
+            "lease_acquiring"
+        );
+        drop(release_inline);
+
+        let (entered, blocked) = mpsc::channel();
+        let (release_background, background_wait) = mpsc::channel::<()>();
+        let verify = scope.spawn(move || {
+            TAKEOVER_VERIFY_BEFORE_IMPORT.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    let _ = background_wait.recv();
+                })));
+            });
+            state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+        });
+        blocked
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scheduler never entered verification");
+
+        let (replied, replies) = mpsc::channel();
+        scope.spawn(move || {
+            let request = json!({"sessionRef": hex16(&id)});
+            replied
+                .send((
+                    door_admit(state, id, 3, b"d"),
+                    session_door::execute(state, "reserved:mc", "session.cover", &request),
+                    session_door::execute(
+                        state,
+                        "reserved:mc",
+                        "session.checkpoint",
+                        &json!({"sessionRef": hex16(&id), "start": 0, "end": 3}),
+                    ),
+                    session_door::execute(
+                        state,
+                        "reserved:mc",
+                        "session.trim",
+                        &json!({"sessionRef": hex16(&id), "floor": 0}),
+                    ),
+                    session_door::execute(state, "reserved:mc", "session.offsets", &request),
+                ))
+                .unwrap();
+        });
+        let (admit, cover, checkpoint, trim, offsets) = replies
+            .recv_timeout(DOOR_DEADLINE)
+            .expect("a door call waited for the blocked background verifier");
+        for result in [admit, cover, checkpoint, trim] {
+            assert_eq!(result.unwrap_err()["error"], "lease_acquiring");
+        }
+        assert_eq!(offsets.unwrap()["durableOffset"], 3);
+        drop(release_background);
+        verify.join().unwrap();
+        assert!(
+            blocked.try_recv().is_err(),
+            "the wake verified history twice"
+        );
+        assert_eq!(door_admit(state, id, 3, b"d").unwrap()["durableOffset"], 4);
+    });
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn idle_wake_reuses_exact_head_without_slab_gets_real_worker() {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS
@@ -524,8 +636,9 @@ fn idle_wake_reuses_exact_head_without_slab_gets_real_worker() {
     release_for_idle_wake(&state, &target, id);
     let proxy = observe_idle_wake(&worker, &state, &target);
 
-    let (wake, lines) = capture_history_log(|| door_admit(&state, id, offset, b"wake"));
+    let wake = door_admit(&state, id, offset, b"wake");
     assert_eq!(wake.unwrap_err()["error"], "lease_acquiring");
+    let lines = finish_door_wake(&state);
     assert_eq!(
         door_admit(&state, id, offset, b"wake").unwrap()["durableOffset"],
         offset + 4
@@ -597,8 +710,9 @@ fn idle_wake_walks_slabs_after_foreign_write_real_worker() {
 
     let slabs = idle_wake_slab_paths(&target, &ks, id);
     let proxy = observe_idle_wake(&worker, &state, &target);
-    let (wake, lines) = capture_history_log(|| door_admit(&state, id, offset, b"cc"));
+    let wake = door_admit(&state, id, offset, b"cc");
     assert_eq!(wake.unwrap_err()["error"], "lease_acquiring");
+    let lines = finish_door_wake(&state);
     assert!(count_idle_wake_slab_gets(&proxy, &slabs) > 0);
     assert_eq!(
         lines,
@@ -659,8 +773,9 @@ fn idle_wake_for_trim_walks_slabs_real_worker() {
             &json!({"sessionRef": hex16(&id), "floor": floor}),
         )
     };
-    let (wake, lines) = capture_history_log(trim);
+    let wake = trim();
     assert_eq!(wake.unwrap_err()["error"], "lease_not_active");
+    let lines = finish_door_wake(&state);
     assert!(count_idle_wake_slab_gets(&proxy, &slabs) > 0);
     assert!(
         lines

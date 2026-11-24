@@ -1,3 +1,4 @@
+use super::lane::{DoorVerification, SessionLane};
 use crate::*;
 
 pub(crate) const SESSION_WRITER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -50,6 +51,20 @@ fn needs_lease_recovery(store: &engram_store::EngramStore, row: &engram_store::L
                 .ok()
                 .flatten()
                 .unwrap_or(0))
+}
+
+fn door_verification_applies(
+    job: DoorVerification,
+    store: &engram_store::EngramStore,
+    row: &engram_store::LeaseRow,
+) -> bool {
+    match job {
+        DoorVerification::IdleWake | DoorVerification::Takeover => needs_lease_recovery(store, row),
+        DoorVerification::ForeignHolder => {
+            store.lease_loss_cause(row.session_ref).ok().flatten()
+                == Some(engram_store::LeaseLossCause::ForeignHolder)
+        }
+    }
 }
 
 impl SessionWriterScheduler {
@@ -312,13 +327,23 @@ impl EngramState {
         }
     }
 
-    pub(crate) fn session_lane_for(&self, session_ref: [u8; 16]) -> Arc<std::sync::Mutex<()>> {
+    pub(crate) fn session_lane_for(&self, session_ref: [u8; 16]) -> Arc<SessionLane> {
         let mut lanes = self.session_lane.lock().unwrap_or_else(|error| {
             eprintln!("engram: recovering poisoned session lane registry");
             self.session_lane.clear_poison();
             error.into_inner()
         });
         Arc::clone(lanes.entry(session_ref).or_default())
+    }
+
+    pub(crate) fn session_verification_pending(&self, session_ref: [u8; 16]) -> bool {
+        let lane = self
+            .session_lane
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&session_ref)
+            .cloned();
+        lane.is_some_and(|lane| lane.verification_pending())
     }
 
     /// Serialize the local lifecycle transaction with cloud work on sessions.
@@ -345,7 +370,7 @@ impl EngramState {
                 .map(|(session, lane)| (*session, Arc::clone(lane)))
                 .collect();
             lanes.sort_unstable_by_key(|(session, _)| *session);
-            let _guards: Vec<_> = lanes
+            let guards: Vec<_> = lanes
                 .iter()
                 .map(|(_, lane)| {
                     lane.lock().unwrap_or_else(|error| {
@@ -358,7 +383,11 @@ impl EngramState {
             // lanes and exclude registration until the transaction commits.
             let registered = registry();
             if registered.len() == lanes.len() {
-                return clear().map_err(store_error);
+                let result = clear().map_err(store_error)?;
+                for guard in &guards {
+                    guard.clear_queued_verification();
+                }
+                return Ok(result);
             }
         }
         Err((
@@ -634,9 +663,12 @@ impl EngramState {
             .retain(|session, _| held.binary_search(session).is_ok());
         for session in held {
             let lane = self.session_lane_for(session);
-            let Ok(_lane) = lane.try_lock() else {
+            let Ok(lane) = lane.try_lock() else {
                 continue;
             };
+            if lane.queued_verification().is_some() {
+                continue;
+            }
             // A clear may have run since the tick took its enrollment and
             // local-authority snapshots. Recheck before making a cloud call.
             let Some(current) = self.enrollment_checked()?.filter(|ks| !ks.cloud_purged) else {
@@ -672,8 +704,10 @@ impl EngramState {
                 }
                 // The door asks the participant to retry even when its slow
                 // path successfully acquired and verified the lease.
-                let result =
-                    session_door::require_writable_lease(self, session, Some(target.clone()));
+                let result = {
+                    let _verification = lane.begin_verification();
+                    session_door::require_writable_lease(self, session, Some(target.clone()))
+                };
                 if !active().map_err(store_error)? {
                     let waiting_for_source = result
                         .as_ref()
@@ -733,7 +767,7 @@ impl EngramState {
             CloudLeaseTransport, DriverError, LeaseDriver, TransportError,
         };
         let lane = self.session_lane_for(session);
-        let _lane = match lane.try_lock() {
+        let lane = match lane.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::WouldBlock) => {
                 return RecoveryAttempt::Deferred(retry_after)
@@ -744,19 +778,59 @@ impl EngramState {
                 error.into_inner()
             }
         };
-        if !matches!(store.backup_wipe_unfinished(), Ok(false))
-            || !matches!(store.session_hub_writer_refusal(session), Ok(None))
-        {
+        if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
             return RecoveryAttempt::Deferred(retry_after);
+        }
+        match store.session_hub_writer_refusal(session) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                lane.clear_queued_verification();
+                return RecoveryAttempt::Deferred(retry_after);
+            }
+            Err(_) => return RecoveryAttempt::Deferred(retry_after),
         }
         let row = match store.get_lease_state(session) {
             Ok(Some(row)) => row,
-            Ok(None) => return RecoveryAttempt::Ready,
+            Ok(None) => {
+                lane.clear_queued_verification();
+                return RecoveryAttempt::Ready;
+            }
             Err(error) => {
                 self.log_session_recovery_failure(session, &format!("lease state read: {error}"));
                 return RecoveryAttempt::Deferred(retry_after);
             }
         };
+        let queued = lane
+            .queued_verification()
+            .filter(|&job| door_verification_applies(job, store, &row));
+        if queued.is_none() {
+            lane.clear_queued_verification();
+        } else if retry_after.is_some_and(|deadline| session_recovery_now_ms() < deadline) {
+            return RecoveryAttempt::Deferred(retry_after);
+        }
+        let finish_verification = |result: Result<(), (String, String)>| {
+            if let Err((code, detail)) = result {
+                self.log_session_recovery_failure(
+                    session,
+                    &format!("verification: {code}: {detail}"),
+                );
+                if queued.is_some_and(|job| {
+                    store.get_lease_state(session).is_ok_and(|row| {
+                        !row.is_some_and(|row| door_verification_applies(job, store, &row))
+                    })
+                }) {
+                    lane.clear_queued_verification();
+                }
+                RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(30_000)))
+            } else {
+                lane.clear_queued_verification();
+                RecoveryAttempt::Ready
+            }
+        };
+        if matches!(queued, Some(DoorVerification::ForeignHolder)) {
+            let _verification = lane.begin_verification();
+            return finish_verification(self.verify_foreign_session(target, ks, session));
+        }
         if !needs_lease_recovery(store, &row) {
             return RecoveryAttempt::Ready;
         }
@@ -791,20 +865,18 @@ impl EngramState {
             Ok(Some(true))
         })();
         match acquisition {
-            Ok(Some(false)) => RecoveryAttempt::Ready,
-            Ok(Some(true)) => {
-                if let Err((code, detail)) =
-                    self.complete_recovery_verify(target, ks, session, store)
-                {
-                    self.log_session_recovery_failure(
-                        session,
-                        &format!("verification: {code}: {detail}"),
-                    );
-                    return RecoveryAttempt::Deferred(Some(
-                        session_recovery_now_ms().saturating_add(30_000),
-                    ));
-                }
+            Ok(Some(false)) => {
+                lane.clear_queued_verification();
                 RecoveryAttempt::Ready
+            }
+            Ok(Some(true)) => {
+                let _verification = lane.begin_verification();
+                finish_verification(match queued {
+                    Some(DoorVerification::Takeover) => {
+                        self.complete_takeover_verify(target, ks, session)
+                    }
+                    _ => self.complete_recovery_verify(target, ks, session, store),
+                })
             }
             Ok(None) => RecoveryAttempt::Deferred(retry_after),
             Err(DriverError::Transport(TransportError::PreviousInstance)) => {
@@ -820,6 +892,7 @@ impl EngramState {
                     error,
                     DriverError::ForeignHolder | DriverError::Transport(TransportError::HandedOff)
                 ) {
+                    lane.clear_queued_verification();
                     self.note_session_held_elsewhere(session);
                 }
                 RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(30_000)))
@@ -1041,10 +1114,12 @@ impl EngramState {
         // rereads the session's stop marker before publication and returns on
         // new writer defects; idle release also checks the session's journal.
         let history_errors = self.session_history_errors();
-        let sessions =
-            rows.iter()
-                .filter(|row| {
-                    !history_errors.contains_key(&row.session_ref)
+        let sessions = rows
+            .iter()
+            .filter(|row| {
+                self.session_lane_for(row.session_ref)
+                    .has_queued_verification()
+                    || (!history_errors.contains_key(&row.session_ref)
                         && needs_lease_recovery(store, row)
                         && (!matches!(
                             row.state,
@@ -1058,10 +1133,10 @@ impl EngramState {
                                     )
                                 })
                             },
-                        ))
-                })
-                .map(|row| row.session_ref)
-                .collect();
+                        )))
+            })
+            .map(|row| row.session_ref)
+            .collect();
         let mut deferred = self.recover_scheduled_sessions(target, &ks, store, scheduler, sessions);
         if !deferred.is_empty()
             && target
