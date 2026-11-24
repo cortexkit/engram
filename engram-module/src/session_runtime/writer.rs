@@ -414,6 +414,16 @@ impl EngramState {
         }
     }
 
+    pub(crate) fn clear_session_renewal_errors(&self, sessions: &[[u8; 16]]) {
+        let mut progress = self
+            .session_progress_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for session in sessions {
+            progress.renewal_errors.remove(session);
+        }
+    }
+
     pub(crate) fn log_session_recovery_failure(&self, session_ref: [u8; 16], reason: &str) {
         let mut progress = self
             .session_progress_health

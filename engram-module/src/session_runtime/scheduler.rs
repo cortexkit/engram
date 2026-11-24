@@ -378,9 +378,14 @@ impl EngramState {
                     return Outcome::RetrySetup;
                 }
             };
+            let renewed: Vec<[u8; 16]> = covered.iter().map(|row| row.session_ref).collect();
             if refresh_renewal_deadlines(store, covered, deadline).is_err() {
                 return Outcome::RetrySetup;
             }
+            // A renewal that reaches the cloud ends any earlier renewal failure
+            // for the sessions it covers. Without this, one dropped connection
+            // kept health degraded until each session went idle.
+            self.clear_session_renewal_errors(&renewed);
             let after = runtime.lock().expect("device lease").next_renewal();
             Outcome::Scheduled { remaining, after }
         }
