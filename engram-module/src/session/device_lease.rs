@@ -242,8 +242,10 @@ impl DeviceLease {
 
     /// Whether this process can release `session` as bound at `term`: either
     /// it still has the local binding, or the device lease is live at that
-    /// same term, so `release` can fence the request with the generation it
-    /// reads from the cloud.
+    /// same term. In the second case `release` first reads the container's
+    /// current binding generation from the cloud and sends it with the
+    /// request, so the cloud refuses the release if anyone has rebound the
+    /// container since.
     pub(crate) fn can_release(&self, session: [u8; 16], term: u64) -> bool {
         self.bindings.get(&session).is_some_and(|b| b.term == term)
             || (self.live() && self.term == term)

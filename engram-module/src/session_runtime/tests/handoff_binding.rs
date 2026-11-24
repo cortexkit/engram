@@ -154,7 +154,8 @@ fn cloud_cut(mode: Mode) {
         }
     } else {
         if mode == Mode::Repair {
-            // Terminal progress leaves no handoff job to retry on the old daemon.
+            // Mark the handoff finished without a release, as builds before
+            // this fix left it, so only the background repair can act.
             for id in [first, second] {
                 a_store
                     .advance_cut_move(cut_id, false, id, "in_progress", "released")

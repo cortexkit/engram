@@ -1047,7 +1047,9 @@ fn move_containers<T: session::lease_driver::LeaseTransport>(
             return Ok(());
         }
         // Accept and local lifecycle changes take this same session lane.
-        // Do not let a delayed handoff act after the session has returned.
+        // Do not let a delayed handoff act once the session is no longer
+        // fenced by this cut, for example after an aborted move gave it back
+        // to this computer.
         if !takeover
             && store.session_cut_fence(session).map_err(storage)? != Some((current.cut_id, true))
         {
