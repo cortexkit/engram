@@ -953,9 +953,11 @@ fn writable_using(
     let target = supplied
         .or_else(|| {
             if let Some(guard) = door_lane {
-                // A stale enrollment head can require replaying signed
-                // changes to the account and its device roster. The scheduler
-                // can do that; the door may only mint a token.
+                // If this computer's saved copy of the account's signed
+                // control history is behind the cloud, minting a token first
+                // means replaying those changes (devices added or removed).
+                // That is unbounded cloud work: leave it to the scheduler and
+                // let the door only mint a token from what is already known.
                 let target = state.cloud_target_for_publish(&Value::Null).ok()??;
                 if target.ensure_worker_token(&ks).is_err() {
                     guard.wake_scheduler_on_release();
