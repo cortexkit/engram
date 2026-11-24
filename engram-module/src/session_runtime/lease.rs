@@ -910,6 +910,14 @@ impl EngramState {
             ));
         }
         let term = fence.checked.expect("authority checked above").0;
+        // A verification job that outlived the module's shutdown must not
+        // open admission for a process that is going away.
+        if crate::session_runtime::background::verification_stopping() {
+            return Err((
+                "lease_acquiring".into(),
+                "verification stopped: the module is shutting down".into(),
+            ));
+        }
         let publication = if used < quota {
             engram_store::LeasePubOk::Ok
         } else {

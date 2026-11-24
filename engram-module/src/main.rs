@@ -295,6 +295,7 @@ where
         session_lane: Default::default(),
         session_handoff_fence: Default::default(),
         session_progress_health: Default::default(),
+        session_background: Default::default(),
         session_door_stale_head: Default::default(),
         hub_cuts: Default::default(),
         cut_chain: Default::default(),
@@ -411,6 +412,21 @@ where
     }
     for task in background_tasks {
         let _ = task.await;
+    }
+    // Session verification jobs the writer scheduler started run on threads
+    // of their own, each holding `state` and with it the store lease. Ask them
+    // to stop at their next record and wait for them, within the exit budget.
+    // A job blocked in one cloud request outlives the budget only until that
+    // request ends, and no longer opens its session's admission.
+    let jobs = Arc::clone(&state.session_background.verification);
+    let budget = shutdown_budget_remaining();
+    let still_running = tokio::task::spawn_blocking(move || jobs.stop(budget))
+        .await
+        .unwrap_or(0);
+    if still_running > 0 {
+        eprintln!(
+            "engram: shutdown stopped waiting after {budget:?} for {still_running} session verification job(s)"
+        );
     }
     state.operator.close();
     result

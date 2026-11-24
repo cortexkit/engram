@@ -368,6 +368,11 @@ pub(crate) fn verify_local_session_extension(
     }
     let heads =
         session::state::visit_records(target, ks, &token.body, Some(cache), |seq, record| {
+            // A walk can run for many minutes; stop at the next record once
+            // the module is shutting down rather than keep the store open.
+            if crate::session_runtime::background::verification_stopping() {
+                return Err("verification stopped: the module is shutting down".into());
+            }
             let sha = running.entry(record.stream.clone()).or_default();
             sha.update(&record.bytes);
             let end = sha.len();

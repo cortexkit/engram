@@ -987,13 +987,23 @@ fn writable_using(
                 })
             })?,
     };
+    let lane = state.session_lane_for(session_ref);
     if lease == LeaseState::TakeoverVerify {
-        state
-            .complete_takeover_verify(&target, &ks, session_ref)
-            .map_err(route_error)?;
+        if lane.restart_resume() {
+            state.complete_recovery_verify(&target, &ks, session_ref, store)
+        } else {
+            state.complete_takeover_verify(&target, &ks, session_ref)
+        }
+        .map_err(route_error)?;
+        lane.set_restart_resume(false);
         return Err(refusal("lease_acquiring"));
     }
     if matches!(lease, LeaseState::Active | LeaseState::Uncertain) {
+        // The row says this computer holds the lease, but this process holds
+        // no binding for it: the process restarted. Resuming it keeps the
+        // history receipt, even if the previous instance's device lease makes
+        // this acquisition ambiguous and a later admit resumes it.
+        lane.set_restart_resume(true);
         let mut row = store
             .get_lease_state(session_ref)
             .map_err(storage)?
@@ -1018,6 +1028,10 @@ fn writable_using(
     // wake may reuse the receipt of the history this computer last verified.
     let idle_wake =
         from_admit && lease == LeaseState::Inactive && driver.idle_released().map_err(storage)?;
+    // Only a restart of this process resumes with the receipt; any other
+    // ambiguous acquisition (a lost bind reply, say) still replays history.
+    let restart_resume = matches!(lease, LeaseState::LocalOnly | LeaseState::AcquireAmbiguous)
+        && lane.restart_resume();
     let mut acquired = if lease == LeaseState::AcquireAmbiguous {
         driver.resume_acquire()
     } else {
@@ -1072,6 +1086,8 @@ fn writable_using(
     if let Some(guard) = door_lane {
         guard.queue_verification(if verify_idle_wake {
             DoorVerification::IdleWake
+        } else if restart_resume {
+            DoorVerification::Restart
         } else {
             DoorVerification::Takeover
         });
@@ -1079,10 +1095,13 @@ fn writable_using(
     }
     if verify_idle_wake {
         state.complete_idle_wake_verify(&target, &ks, session_ref, store)
+    } else if restart_resume {
+        state.complete_recovery_verify(&target, &ks, session_ref, store)
     } else {
         state.complete_takeover_verify(&target, &ks, session_ref)
     }
     .map_err(route_error)?;
+    lane.set_restart_resume(false);
     Err(refusal("lease_acquiring"))
 }
 

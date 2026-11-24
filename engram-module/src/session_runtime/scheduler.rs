@@ -1,3 +1,4 @@
+use super::background::{self, RecoveryAttempt};
 use super::lane::{DoorVerification, SessionLane};
 use crate::*;
 
@@ -28,11 +29,6 @@ pub(crate) struct SessionWriterScheduler {
     binding_repair_after: Option<[u8; 16]>,
     binding_repair_rescan_at: Option<std::time::Instant>,
     binding_repair_settled: std::collections::HashSet<([u8; 16], [u8; 16])>,
-}
-
-enum RecoveryAttempt {
-    Ready,
-    Deferred(Option<u64>),
 }
 
 fn needs_lease_recovery(store: &engram_store::EngramStore, row: &engram_store::LeaseRow) -> bool {
@@ -80,7 +76,9 @@ fn door_verification_applies(
     row: &engram_store::LeaseRow,
 ) -> bool {
     match job {
-        DoorVerification::IdleWake | DoorVerification::Takeover => needs_lease_recovery(store, row),
+        DoorVerification::IdleWake | DoorVerification::Restart | DoorVerification::Takeover => {
+            needs_lease_recovery(store, row)
+        }
         DoorVerification::ForeignHolder => {
             store.lease_loss_cause(row.session_ref).ok().flatten()
                 == Some(engram_store::LeaseLossCause::ForeignHolder)
@@ -157,7 +155,9 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
                         target
                     }
                 };
-                writer_state.session_writer_scheduler_tick(&target, &mut scheduler);
+                // Verification jobs outlive this tick, so the next one is not
+                // held by a long history walk.
+                writer_state.session_writer_scheduler_tick_detached(&target, &mut scheduler);
                 scheduler.next_retry_at()
             })
             .await
@@ -292,8 +292,29 @@ impl EngramState {
         // Mint a device token using this machine's enrolled signing key, then
         // extend only its existing leases. Replaying all control records and
         // checking every protected object could exceed the lease's lifetime.
-        let renewal_target = match target.session_renewal_target(&ks) {
-            Ok(target) => target,
+        // The caller builds its target afresh on every tick. Start from the
+        // previous tick's renewal target instead, so its worker token carries
+        // over until it nears expiry rather than costing a mint every tick.
+        let previous = self
+            .session_background
+            .renewal_target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .filter(|previous| previous.base_url == target.base_url && previous.jwt == target.jwt);
+        let renewal_target = match previous
+            .as_ref()
+            .unwrap_or(target)
+            .session_renewal_target(&ks)
+        {
+            Ok(renewal) => {
+                *self
+                    .session_background
+                    .renewal_target
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(renewal.clone());
+                renewal
+            }
             Err(error) => {
                 eprintln!(
                     "session lease renewal target unavailable at {}: {error:?}",
@@ -872,28 +893,8 @@ impl EngramState {
         } else if retry_after.is_some_and(|deadline| session_recovery_now_ms() < deadline) {
             return RecoveryAttempt::Deferred(retry_after);
         }
-        let finish_verification = |result: Result<(), (String, String)>| {
-            if let Err((code, detail)) = result {
-                self.log_session_recovery_failure(
-                    session,
-                    &format!("verification: {code}: {detail}"),
-                );
-                if queued.is_some_and(|job| {
-                    store.get_lease_state(session).is_ok_and(|row| {
-                        !row.is_some_and(|row| door_verification_applies(job, store, &row))
-                    })
-                }) {
-                    lane.clear_queued_verification();
-                }
-                RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(30_000)))
-            } else {
-                lane.clear_queued_verification();
-                RecoveryAttempt::Ready
-            }
-        };
         if matches!(queued, Some(DoorVerification::ForeignHolder)) {
-            let _verification = lane.begin_verification();
-            return finish_verification(self.verify_foreign_session(target, ks, session));
+            return RecoveryAttempt::Verify;
         }
         if !needs_lease_recovery(store, &row) {
             return RecoveryAttempt::Ready;
@@ -933,17 +934,14 @@ impl EngramState {
                 lane.clear_queued_verification();
                 RecoveryAttempt::Ready
             }
-            Ok(Some(true)) => {
-                let _verification = lane.begin_verification();
-                finish_verification(match queued {
-                    Some(DoorVerification::Takeover) => {
-                        self.complete_takeover_verify(target, ks, session)
-                    }
-                    _ => self.complete_recovery_verify(target, ks, session, store),
-                })
-            }
+            Ok(Some(true)) => RecoveryAttempt::Verify,
             Ok(None) => RecoveryAttempt::Deferred(retry_after),
             Err(DriverError::Transport(TransportError::PreviousInstance)) => {
+                // The acquisition is left ambiguous until the previous
+                // instance's device lease lapses. A participant's admit may
+                // resume it through the door before this scheduler does; the
+                // mark tells the door it is resuming this restart.
+                lane.mark_restart_resume();
                 self.log_previous_lease_wait(session);
                 RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(5_000)))
             }
@@ -964,6 +962,90 @@ impl EngramState {
         }
     }
 
+    /// Verify a session whose lease this process holds (or, for a foreign
+    /// holder, whose cloud history it must check), on a verification job's
+    /// thread. The job takes the session's upload lane itself and rechecks the
+    /// session under it: the tick released the lane before the job started.
+    fn run_verification_job(
+        &self,
+        target: &cloud::CloudTarget,
+        account: [u8; 16],
+        session: [u8; 16],
+    ) -> RecoveryAttempt {
+        let Some(ks) = self
+            .enrollment()
+            .filter(|ks| !ks.cloud_purged && ks.account_id == account)
+        else {
+            return RecoveryAttempt::Deferred(None);
+        };
+        let Some(store) = self.store.as_ref() else {
+            return RecoveryAttempt::Deferred(None);
+        };
+        let lane = self.session_lane_for(session);
+        let lane = match lane.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return RecoveryAttempt::Deferred(None),
+            Err(std::sync::TryLockError::Poisoned(error)) => {
+                eprintln!("engram: recovering poisoned per-session upload lane");
+                lane.clear_poison();
+                error.into_inner()
+            }
+        };
+        if !matches!(store.backup_wipe_unfinished(), Ok(false))
+            || !matches!(store.session_hub_writer_refusal(session), Ok(None))
+        {
+            return RecoveryAttempt::Deferred(None);
+        }
+        let row = match store.get_lease_state(session) {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                lane.clear_queued_verification();
+                return RecoveryAttempt::Ready;
+            }
+            Err(error) => {
+                self.log_session_recovery_failure(session, &format!("lease state read: {error}"));
+                return RecoveryAttempt::Deferred(None);
+            }
+        };
+        let queued = lane
+            .queued_verification()
+            .filter(|&job| door_verification_applies(job, store, &row));
+        if queued.is_none() {
+            lane.clear_queued_verification();
+        }
+        if !matches!(queued, Some(DoorVerification::ForeignHolder))
+            && !needs_lease_recovery(store, &row)
+        {
+            return RecoveryAttempt::Ready;
+        }
+        let _verification = lane.begin_verification();
+        let result = match queued {
+            Some(DoorVerification::ForeignHolder) => {
+                self.verify_foreign_session(target, &ks, session)
+            }
+            // Only a door acquisition that is not this computer resuming its
+            // own lease after a restart or an idle release replays history.
+            Some(DoorVerification::Takeover) => self.complete_takeover_verify(target, &ks, session),
+            _ => self.complete_recovery_verify(target, &ks, session, store),
+        };
+        if let Err((code, detail)) = result {
+            self.log_session_recovery_failure(session, &format!("verification: {code}: {detail}"));
+            if queued.is_some_and(|job| {
+                store.get_lease_state(session).is_ok_and(|row| {
+                    !row.is_some_and(|row| door_verification_applies(job, store, &row))
+                })
+            }) {
+                lane.clear_queued_verification();
+            }
+            RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(30_000)))
+        } else {
+            lane.clear_queued_verification();
+            lane.clear_restart_resume();
+            RecoveryAttempt::Ready
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn recover_scheduled_sessions(
         &self,
         target: &cloud::CloudTarget,
@@ -971,9 +1053,11 @@ impl EngramState {
         store: &engram_store::EngramStore,
         scheduler: &mut SessionWriterScheduler,
         sessions: Vec<[u8; 16]>,
+        spawner: &dyn background::JobSpawner,
     ) -> std::collections::HashSet<[u8; 16]> {
-        // Bound concurrent history walks, not the number of sessions allowed
-        // to recover per timer wake. Uploads must not sit between these walks.
+        // Lease binds run here in batches; history verification runs as
+        // separate jobs, at most RECOVERY_WIDTH at a time, so a long walk
+        // never holds the rest of the tick.
         let mut deferred = std::collections::HashSet::new();
         #[cfg(test)]
         let (clock, instance) = (
@@ -1022,10 +1106,63 @@ impl EngramState {
                             scheduler.retry_after.insert(session, deadline);
                         }
                     }
+                    RecoveryAttempt::Verify => {
+                        // Until its job reports, the session is not ready to
+                        // upload. Without a free slot it waits for a later
+                        // tick; a finishing job wakes the scheduler.
+                        deferred.insert(session);
+                        let Some(reservation) = self.session_background.verification.reserve(
+                            session,
+                            RECOVERY_WIDTH,
+                            spawner.waits_for_slot(),
+                        ) else {
+                            continue;
+                        };
+                        let target = target.clone();
+                        let account = ks.account_id;
+                        spawner.spawn(
+                            reservation,
+                            Box::new(move |state: &EngramState| {
+                                #[cfg(test)]
+                                {
+                                    cloud::SESSION_TEST_NOW_MS.set(clock);
+                                    session::device_lease::TEST_INSTANCE_ID.set(instance);
+                                }
+                                state.run_verification_job(&target, account, session)
+                            }),
+                        );
+                    }
                 }
             }
         }
         deferred
+    }
+
+    /// Record the results of verification jobs that have finished. A session
+    /// whose job succeeded may upload in this tick; one whose job failed keeps
+    /// its retry deadline.
+    fn apply_finished_verifications(
+        &self,
+        scheduler: &mut SessionWriterScheduler,
+        deferred: &mut std::collections::HashSet<[u8; 16]>,
+    ) {
+        for (session, attempt) in self.session_background.verification.take_finished() {
+            match attempt {
+                RecoveryAttempt::Ready => {
+                    scheduler.retry_after.remove(&session);
+                    deferred.remove(&session);
+                }
+                RecoveryAttempt::Deferred(deadline) => {
+                    deferred.insert(session);
+                    if let Some(deadline) = deadline {
+                        scheduler.retry_after.insert(session, deadline);
+                    }
+                }
+                RecoveryAttempt::Verify => {
+                    deferred.insert(session);
+                }
+            }
+        }
     }
 
     /// Release cloud bindings this computer still holds for sessions it handed
@@ -1145,11 +1282,50 @@ impl EngramState {
         }
     }
 
+    /// One writer tick that waits, before its uploads, for the verification
+    /// jobs it starts, so a test sees the tick's whole effect when it returns.
+    /// A walk still runs beside the tick's binds, its drain of previous-lease
+    /// waits and its handed-off releases. The daemon uses
+    /// `session_writer_scheduler_tick_detached`.
+    #[cfg(test)]
     pub(crate) fn session_writer_scheduler_tick(
         &self,
         target: &cloud::CloudTarget,
         scheduler: &mut SessionWriterScheduler,
     ) {
+        use background::JobSpawner;
+        std::thread::scope(|scope| {
+            let spawner = background::ScopedSpawner {
+                scope,
+                state: self,
+                handles: Default::default(),
+            };
+            self.writer_tick_with(target, scheduler, &spawner);
+            spawner.settle();
+        });
+    }
+
+    /// The daemon's writer tick: verification jobs it starts run on after it
+    /// returns, and report back by waking the scheduler.
+    pub(crate) fn session_writer_scheduler_tick_detached(
+        self: &Arc<Self>,
+        target: &cloud::CloudTarget,
+        scheduler: &mut SessionWriterScheduler,
+    ) {
+        let spawner = background::DetachedSpawner {
+            state: Arc::clone(self),
+        };
+        self.writer_tick_with(target, scheduler, &spawner);
+    }
+
+    fn writer_tick_with(
+        &self,
+        target: &cloud::CloudTarget,
+        scheduler: &mut SessionWriterScheduler,
+        spawner: &dyn background::JobSpawner,
+    ) {
+        let mut finished = std::collections::HashSet::new();
+        self.apply_finished_verifications(scheduler, &mut finished);
         let Some(mut ks) = self.enrollment().filter(|ks| !ks.cloud_purged) else {
             scheduler.hub_retry_delay_ms.clear();
             return;
@@ -1215,32 +1391,41 @@ impl EngramState {
             })
             .map(|row| row.session_ref)
             .collect();
-        let mut deferred = self.recover_scheduled_sessions(target, &ks, store, scheduler, sessions);
-        if !deferred.is_empty()
-            && target
-                .session_runtime(ks.account_id)
-                .is_ok_and(|runtime| runtime.lock().is_ok_and(|lease| lease.writer().is_ok()))
+        let mut deferred =
+            self.recover_scheduled_sessions(target, &ks, store, scheduler, sessions, spawner);
+        if target
+            .session_runtime(ks.account_id)
+            .is_ok_and(|runtime| runtime.lock().is_ok_and(|lease| lease.writer().is_ok()))
         {
-            // A successful bind proves the previous instance no longer owns
-            // this device lease. Give its other waiting sessions a turn
-            // before uploads can delay their now-unnecessary wait timer.
-            let waiting: Vec<_> = self
-                .session_progress_health
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .previous_lease_waits
-                .iter()
-                .copied()
-                .filter(|session| deferred.contains(session))
-                .collect();
+            // Holding the device lease proves the previous instance no longer
+            // owns it, so no session waits for it any more: health must stop
+            // saying so even for a session this tick cannot retry yet. Give
+            // those sessions a turn before uploads can delay their
+            // now-unnecessary wait timer.
+            let waiting: Vec<_> = std::mem::take(
+                &mut self
+                    .session_progress_health
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .previous_lease_waits,
+            )
+            .into_iter()
+            .filter(|session| deferred.contains(session))
+            .collect();
             for session in &waiting {
                 scheduler.retry_after.remove(session);
                 deferred.remove(session);
             }
-            deferred
-                .extend(self.recover_scheduled_sessions(target, &ks, store, scheduler, waiting));
+            deferred.extend(
+                self.recover_scheduled_sessions(target, &ks, store, scheduler, waiting, spawner),
+            );
         }
         self.release_handed_off_bindings(target, &ks, store, scheduler);
+        // Uploads come last. The daemon's jobs are still running here and
+        // their sessions stay deferred; a tick that waits for its jobs lets
+        // the sessions they verified upload now.
+        spawner.settle();
+        self.apply_finished_verifications(scheduler, &mut deferred);
         let now = session_recovery_now_ms();
         for mut row in rows {
             if history_errors.contains_key(&row.session_ref) || deferred.contains(&row.session_ref)

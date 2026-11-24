@@ -4,6 +4,11 @@ use std::sync::{Condvar, LockResult, Mutex, MutexGuard, PoisonError, TryLockErro
 #[derive(Clone, Copy)]
 pub(crate) enum DoorVerification {
     IdleWake,
+    /// This process resuming its own lease after a restart: the door either
+    /// demoted an Active or Uncertain row this process held no binding for,
+    /// or resumed an acquisition this process's restart recovery left
+    /// ambiguous. Verified with the history receipt, like scheduler recovery.
+    Restart,
     Takeover,
     ForeignHolder,
 }
@@ -12,6 +17,13 @@ pub(crate) enum DoorVerification {
 struct Verification {
     queued: Option<DoorVerification>,
     running: bool,
+    /// Set when this process starts resuming its own lease after a restart
+    /// and cleared when verification succeeds. It never outlives the process:
+    /// it only lets the door choose the receipt-verified job. The receipt
+    /// itself decides whether history can be reused, and every event that
+    /// invalidates it (handoff, forced or foreign loss, import, trim, prune,
+    /// clear, wipe) deletes it, so a stale mark falls back to a full walk.
+    restart_resume: bool,
 }
 
 #[derive(Default)]
@@ -96,6 +108,14 @@ impl SessionLane {
         self.verification().queued.is_some()
     }
 
+    pub(crate) fn restart_resume(&self) -> bool {
+        self.verification().restart_resume
+    }
+
+    pub(crate) fn set_restart_resume(&self, resuming: bool) {
+        self.verification().restart_resume = resuming;
+    }
+
     /// Wait for ordinary lane holders, but not for a verification queued by
     /// the holder or started by the scheduler while the door is waiting.
     pub(crate) fn lock_for_door(&self) -> LockResult<Option<UploadGuard<'_>>> {
@@ -137,6 +157,14 @@ impl UploadGuard<'_> {
 
     pub(crate) fn clear_queued_verification(&self) {
         self.lane.verification().queued = None;
+    }
+
+    pub(crate) fn mark_restart_resume(&self) {
+        self.lane.set_restart_resume(true);
+    }
+
+    pub(crate) fn clear_restart_resume(&self) {
+        self.lane.set_restart_resume(false);
     }
 
     pub(crate) fn begin_verification(&self) -> VerificationGuard<'_> {

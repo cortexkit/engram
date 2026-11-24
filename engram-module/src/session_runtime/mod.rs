@@ -1,3 +1,4 @@
+pub(crate) mod background;
 pub(crate) mod door;
 pub(crate) mod fold;
 pub(crate) mod lane;

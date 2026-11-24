@@ -1148,6 +1148,7 @@ mod transport_tests {
             session_lane: Default::default(),
             session_handoff_fence: Default::default(),
             session_progress_health: Default::default(),
+            session_background: Default::default(),
             session_door_stale_head: Default::default(),
             hub_cuts: Default::default(),
             cut_chain: Default::default(),
