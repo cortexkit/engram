@@ -47,6 +47,9 @@ impl Account {
         Self::with_old_plan(h, false)
     }
     fn with_old_plan(h: &WorkerHarness, old_plan: bool) -> Self {
+        Self::with_alarm_control(h, old_plan, false)
+    }
+    fn with_alarm_control(h: &WorkerHarness, old_plan: bool, pause_alarms: bool) -> Self {
         static NEXT: AtomicU8 = AtomicU8::new(140);
         let id = [NEXT.fetch_add(1, Ordering::Relaxed); 16];
         let key = SigningKey::from_bytes(&[42; 32]);
@@ -68,11 +71,8 @@ impl Account {
             },
         );
         let head = control::record_hash(&genesis);
-        let mut client = h.client_for_account(id).unwrap();
-        expect(&client.post_v2(id,"lifecycle",&json!({"operation":"genesis_create","account_generation":1,"quota_bytes":1000000,"control_head":head,"control_record":control::record_to_bytes(&genesis),"device":device}),V2Credential::AccountJwt).unwrap(),200);
-        client.mint_worker_token(id, &key, head, 1).unwrap();
-        let a = Self {
-            client,
+        let mut a = Self {
+            client: h.client_for_account(id).unwrap(),
             id,
             device,
             key,
@@ -80,6 +80,16 @@ impl Account {
             seq: 1,
             base: h.base_url(),
         };
+        if pause_alarms {
+            // Genesis can wake the account alarm, which can arm a sweep before
+            // the fixture chooses whether it needs a sweep task.
+            expect(
+                &a.hook(json!({"operation":"manual_alarms","paused":true})),
+                200,
+            );
+        }
+        expect(&a.client.post_v2(id,"lifecycle",&json!({"operation":"genesis_create","account_generation":1,"quota_bytes":1000000,"control_head":head,"control_record":control::record_to_bytes(&genesis),"device":device}),V2Credential::AccountJwt).unwrap(),200);
+        a.client.mint_worker_token(id, &a.key, head, 1).unwrap();
         a.fixture(json!({"action":"manual","on":true}));
         if old_plan {
             // An account not yet ready for v3 can only be set up here, by
@@ -234,7 +244,7 @@ fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
     for (old_plan, sweep_armed, expected) in
         [(true, false, 20), (false, false, 20), (false, true, 21)]
     {
-        let a = Account::with_old_plan(&h, old_plan);
+        let a = Account::with_alarm_control(&h, old_plan, true);
         assert_eq!(
             a.reg()["v3_ready"],
             u64::from(!old_plan),
@@ -245,12 +255,12 @@ fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
                 &a.hook(json!({"operation":"sweep_fixture","data":{"action":"init"}})),
                 200,
             );
-            assert_eq!(
-                a.query("SELECT COUNT(*) AS n FROM v2_tasks WHERE kind=110 AND task_key=''")[0]
-                    ["n"],
-                1
-            );
         }
+        assert_eq!(
+            a.query("SELECT COUNT(*) AS n FROM v2_tasks WHERE kind=110 AND task_key=''")[0]["n"],
+            u64::from(sweep_armed),
+            "the budget fixture must exercise the requested sweep task state"
+        );
         // Warm the ordinary state route before comparing identical requests.
         expect(&a.client.state(a.id).unwrap(), 200);
         let before = a.client.state(a.id).unwrap();
