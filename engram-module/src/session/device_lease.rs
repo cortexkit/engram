@@ -631,10 +631,8 @@ pub(crate) fn release_observed(
     let mut lease = runtime
         .lock()
         .map_err(|_| invalid("device lease state unavailable"))?;
-    if matches!(mode, ObservedRelease::RebindOlderTerm) {
-        lease.acquire(target, account)?;
-        lease.renew(target, account)?;
-    }
+    lease.acquire(target, account)?;
+    lease.renew(target, account)?;
     let (term, instance) = lease.writer()?;
     let bind_gen = if binding.holder_term == term {
         binding.bind_gen
