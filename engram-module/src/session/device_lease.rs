@@ -240,6 +240,15 @@ impl DeviceLease {
             && container.handoff_to.is_none()
     }
 
+    /// Whether this process can release `session` as bound at `term`: either
+    /// it still has the local binding, or the device lease is live at that
+    /// same term, so `release` can fence the request with the generation it
+    /// reads from the cloud.
+    pub(crate) fn can_release(&self, session: [u8; 16], term: u64) -> bool {
+        self.bindings.get(&session).is_some_and(|b| b.term == term)
+            || (self.live() && self.term == term)
+    }
+
     fn publish(&self) {
         if let Some(key) = &self.key {
             ADMISSION
@@ -608,7 +617,9 @@ pub(crate) fn release_observed(
         return Err(invalid("release requires a live own container binding"));
     }
     let runtime = runtime(target, account, device);
-    let mut lease = runtime.lock().map_err(|_| invalid("device lease state unavailable"))?;
+    let mut lease = runtime
+        .lock()
+        .map_err(|_| invalid("device lease state unavailable"))?;
     if binding.holder_instance_id.0 == instance_id()
         && lease.bind_generation(session) == Some(binding.bind_gen)
     {

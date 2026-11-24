@@ -1261,6 +1261,29 @@ impl EngramStore {
         }).map_err(Into::into)
     }
 
+    /// Sessions this computer handed off and has not taken back, in key order
+    /// after `after`. Callers recheck the latch under the session lane.
+    pub fn handed_off_binding_candidates(
+        &self,
+        after: Option<[u8; 16]>,
+        limit: u32,
+    ) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT session_ref FROM session_handed_off WHERE session_ref > COALESCE(?1, X'')
+                     ORDER BY session_ref LIMIT ?2",
+                )?;
+                let sessions = query
+                    .query_map(params![after, limit], |row| {
+                        fixed_bytes(row.get(0)?, "bad handed-off session ref")
+                    })?
+                    .collect();
+                sessions
+            })
+            .map_err(Into::into)
+    }
+
     pub fn hub_handoff_pending(&self, step: &HubHandoffStep) -> Result<bool, EngramStoreError> {
         self.inner
             .with_conn(|conn| {

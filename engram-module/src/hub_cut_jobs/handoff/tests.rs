@@ -1,10 +1,10 @@
 use super::*;
-use engram_core::cloud::v3::session::{Hex, SessionReply};
 use crate::hub_cut_jobs::{
     source_status,
     tests::{append, append_to, lifecycle::call, seal, setup, FixtureHub, A, ID, SESSION},
     Driver,
 };
+use engram_core::cloud::v3::session::{Hex, SessionReply};
 use engram_store::{LeasePubOk, LeaseRow, LeaseState};
 use serde_json::json;
 
@@ -76,13 +76,7 @@ impl Fake {
     }
 
     fn drive_at(&mut self, state: &EngramState, store: &EngramStore, now: Instant) {
-        pass_with(
-            state,
-            store,
-            || now,
-            |step| Ok(release(step, self)),
-        )
-        .unwrap();
+        pass_with(state, store, || now, |step| Ok(release(step, self))).unwrap();
     }
 }
 
@@ -208,7 +202,9 @@ async fn current_source_latch_releases_newer_own_term_and_reports_unconfirmed_re
     let metrics = state.health_report().2;
     let detail = metrics["hubCutHandoffErrors"][0].as_str().unwrap();
     assert!(
-        detail.contains(&crate::hex16(&SESSION)) && detail.contains("term 18") && detail.contains("bind_gen 16")
+        detail.contains(&crate::hex16(&SESSION))
+            && detail.contains("term 18")
+            && detail.contains("bind_gen 16")
     );
     assert_eq!(store.session_cut_fence(SESSION).unwrap(), Some((ID, true)));
     assert_eq!(call(&state, "cut.handoff", ID).unwrap()["state"], "failed");
@@ -221,11 +217,7 @@ async fn current_source_latch_releases_newer_own_term_and_reports_unconfirmed_re
         json!({"state":"released"})
     );
     assert_eq!(
-        store
-            .get_lease_state(SESSION)
-            .unwrap()
-            .unwrap()
-            .state,
+        store.get_lease_state(SESSION).unwrap().unwrap().state,
         LeaseState::LocalOnly
     );
     assert!(state.health_report().2.get("hubCutHandoffErrors").is_none());
@@ -237,16 +229,26 @@ async fn delayed_handoff_does_not_read_or_release_after_source_latch_is_lifted()
     let store = state.store.as_ref().unwrap();
     lease(store, SESSION, RECORDED);
     seal(&state, ID, &[append(store, A, b"a")]).unwrap();
-    Driver::default().tick(store, &FixtureHub::default()).await.unwrap();
+    Driver::default()
+        .tick(store, &FixtureHub::default())
+        .await
+        .unwrap();
     store.start_hub_source_handoff(ID, true).unwrap();
     // Leave the old progress row behind, as when accepting a returned cut.
-    rusqlite::Connection::open(dir.0.join("store.db")).unwrap().execute(
-        "DELETE FROM session_handed_off WHERE session_ref=?1", [SESSION],
-    ).unwrap();
+    rusqlite::Connection::open(dir.0.join("store.db"))
+        .unwrap()
+        .execute(
+            "DELETE FROM session_handed_off WHERE session_ref=?1",
+            [SESSION],
+        )
+        .unwrap();
     let mut fake = Fake::new();
     fake.drive(&state, store);
     assert!(fake.reads.is_empty() && fake.releases.is_empty());
-    assert_eq!(store.get_lease_state(SESSION).unwrap().unwrap().state, LeaseState::Active);
+    assert_eq!(
+        store.get_lease_state(SESSION).unwrap().unwrap().state,
+        LeaseState::Active
+    );
 }
 
 #[tokio::test]
@@ -397,13 +399,7 @@ fn restarted_handoff_releases_the_old_instance_and_rereads_after_a_fence_refusal
         session_ref: SESSION,
         lease_term: Some(RECORDED),
     };
-    assert_eq!(
-        release(&step, &mut binding).0,
-        Outcome::Unavailable
-    );
-    assert_eq!(
-        release(&step, &mut binding),
-        (Outcome::Released, None)
-    );
+    assert_eq!(release(&step, &mut binding).0, Outcome::Unavailable);
+    assert_eq!(release(&step, &mut binding), (Outcome::Released, None));
     server.join().unwrap();
 }

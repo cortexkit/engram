@@ -26,6 +26,7 @@ pub(crate) struct SessionWriterScheduler {
     hub_retry_delay_ms: std::collections::HashMap<[u8; 16], u64>,
     binding_repair_after: Option<[u8; 16]>,
     binding_repair_rescan_at: Option<std::time::Instant>,
+    binding_repair_settled: std::collections::HashSet<([u8; 16], [u8; 16])>,
 }
 
 enum RecoveryAttempt {
@@ -890,7 +891,13 @@ impl EngramState {
         deferred
     }
 
-    fn repair_abandoned_session_bindings(
+    /// Release cloud bindings this computer still holds for sessions it handed
+    /// off. A handoff that finished its local bookkeeping without releasing
+    /// (the per-session lease had already lapsed locally, or an older daemon
+    /// marked the step terminal) leaves the container bound to this device's
+    /// shared lease, which sibling sessions keep renewing, so the receiver
+    /// would otherwise wait for a lapse that never comes.
+    fn release_handed_off_bindings(
         &self,
         target: &cloud::CloudTarget,
         ks: &keystore::Keystore,
@@ -900,15 +907,23 @@ impl EngramState {
         use engram_store::LeaseState;
         use session::device_lease;
 
-        // Old handoff latches can accumulate. Bound cloud I/O per writer tick
-        // and resume in key order; when caught up, wait before scanning again.
+        // Handoff latches stay until the session returns, so they accumulate.
+        // Bound cloud I/O per writer tick, resume in key order, wait before
+        // scanning again once caught up, and skip latches already settled by
+        // this process: only this computer could rebind them, and doing so
+        // lifts the latch first.
         const BATCH: u32 = 4;
         const RESCAN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
         let now = std::time::Instant::now();
-        if scheduler.binding_repair_rescan_at.is_some_and(|due| now < due) {
+        if scheduler
+            .binding_repair_rescan_at
+            .is_some_and(|due| now < due)
+        {
             return;
         }
-        let Ok(candidates) = store.abandoned_session_binding_candidates(scheduler.binding_repair_after, BATCH) else {
+        let Ok(candidates) =
+            store.handed_off_binding_candidates(scheduler.binding_repair_after, BATCH)
+        else {
             return;
         };
         if candidates.len() < BATCH as usize {
@@ -926,31 +941,61 @@ impl EngramState {
             if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
                 return;
             }
+            // Accepting a returned or aborted move lifts the latch under this
+            // same lane, so a latch read here still fences local writes for
+            // as long as the release below runs.
+            let Ok(Some((cut_id, true))) = store.session_cut_fence(id) else {
+                continue;
+            };
+            if scheduler.binding_repair_settled.contains(&(id, cut_id)) {
+                continue;
+            }
             let Ok(row) = store.get_lease_state(id) else {
                 continue;
             };
-            // Recovery and cut acceptance share this lane. A writable row may
-            // need a final fold, so only the normal handoff job may release it.
-            if row.as_ref().is_some_and(|r| !matches!(r.state, LeaseState::LocalOnly | LeaseState::Inactive)) {
+            // A writable row may still need its final fold, which the normal
+            // handoff job publishes before it releases the binding itself.
+            if row
+                .as_ref()
+                .is_some_and(|r| !matches!(r.state, LeaseState::LocalOnly | LeaseState::Inactive))
+            {
                 continue;
             }
-            let reason = match store.session_cut_fence(id) {
-                Ok(Some((_, true))) => "handed off",
-                Ok(None) if row.is_some_and(|r| r.state == LeaseState::LocalOnly) => {
-                    match store.lease_loss_cause(id) {
-                        Ok(Some(cause)) => cause.as_str(),
-                        _ => continue,
-                    }
+            let binding = match device_lease::read(target, ks.account_id, id) {
+                Ok((_, binding)) => binding,
+                Err(error) => {
+                    self.log_session_recovery_failure(
+                        id,
+                        &format!("handed-off binding check: {error:?}"),
+                    );
+                    continue;
                 }
-                _ => continue,
             };
-            let Ok((_, Some(binding))) = device_lease::read(target, ks.account_id, id) else {
+            let own = binding.as_ref().is_some_and(|b| {
+                b.holder_device.0 == ks.device_pseudonym && !b.released && b.holder_lease_unexpired
+            });
+            if !own {
+                // Released, absent, lapsed, or bound to another computer:
+                // nothing of this computer's is left to give away.
+                scheduler.binding_repair_settled.insert((id, cut_id));
                 continue;
-            };
-            if binding.holder_device.0 == ks.device_pseudonym && !binding.released && binding.holder_lease_unexpired {
-                if let Err(error) = device_lease::release_observed(target, ks.account_id, ks.device_pseudonym, id, &binding, reason) {
-                    self.log_session_recovery_failure(id, &format!("binding repair ({reason}): {error:?}"));
+            }
+            let reason = format!("handed off in cut {}", crate::hex16(&cut_id));
+            match device_lease::release_observed(
+                target,
+                ks.account_id,
+                ks.device_pseudonym,
+                id,
+                binding.as_ref().unwrap(),
+                &reason,
+            ) {
+                Ok(()) => {
+                    scheduler.binding_repair_settled.insert((id, cut_id));
                 }
+                Err(error) => self.log_session_recovery_failure(
+                    id,
+                    &format!("handed-off binding release ({reason}): {error:?}"),
+                ),
             }
         }
     }
@@ -1038,7 +1083,7 @@ impl EngramState {
             deferred
                 .extend(self.recover_scheduled_sessions(target, &ks, store, scheduler, waiting));
         }
-        self.repair_abandoned_session_bindings(target, &ks, store, scheduler);
+        self.release_handed_off_bindings(target, &ks, store, scheduler);
         let now = session_recovery_now_ms();
         for mut row in rows {
             if history_errors.contains_key(&row.session_ref) || deferred.contains(&row.session_ref)

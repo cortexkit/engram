@@ -97,14 +97,12 @@ impl Binding for CloudBinding {
             session,
             binding,
             "hub cut handoff",
-        ).map_err(|_| ())
+        )
+        .map_err(|_| ())
     }
 }
 
-fn release(
-    step: &HubHandoffStep,
-    binding: &mut impl Binding,
-) -> (Outcome, Option<String>) {
+fn release(step: &HubHandoffStep, binding: &mut impl Binding) -> (Outcome, Option<String>) {
     let found = match binding.read(step.session_ref) {
         Ok(Some(found)) if !found.released && found.holder_lease_unexpired => found,
         Ok(_) => return (Outcome::Released, None),
@@ -117,10 +115,13 @@ fn release(
         Ok(()) => (Outcome::Released, None),
         // Includes a moved head or changed binding. The next pass starts with
         // a fresh signed read, so a lost success reply is safe too.
-        Err(()) => (Outcome::Unavailable, Some(format!(
+        Err(()) => (
+            Outcome::Unavailable,
+            Some(format!(
             "Hub handoff could not confirm release for session {} at lease term {}, bind_gen {}",
             crate::hex16(&step.session_ref), found.holder_term, found.bind_gen,
-        ))),
+        )),
+        ),
     }
 }
 
