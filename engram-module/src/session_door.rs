@@ -964,8 +964,11 @@ fn writable_using(
     };
     let mut driver =
         session::lease_driver::LeaseDriver::load(store, session_ref, transport).map_err(storage)?;
-    // Acquisition clears the fold journal's idle release term. Check it
-    // against the same lease snapshot the non-forced acquire will update.
+    // When this computer released the lease because the session sat idle, it
+    // recorded that release, with the lease term, in the session's fold
+    // journal. A successful acquire clears that record, so read it now, from
+    // the same lease snapshot the non-forced acquire will update. Only such a
+    // wake may reuse the receipt of the history this computer last verified.
     let idle_wake =
         from_admit && lease == LeaseState::Inactive && driver.idle_released().map_err(storage)?;
     let mut acquired = if lease == LeaseState::AcquireAmbiguous {

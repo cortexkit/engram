@@ -582,9 +582,13 @@ impl EngramStore {
         self.compare_lease_state_inner(expected, row, LeaseWrite::ForcedAcquisition)
     }
 
-    /// Preserve the verified-head receipt when the idle release driver starts
-    /// or completes a release at the same term. No other lease write can use
-    /// the exception after this transaction ends.
+    /// Write an idle release (Active to Handoff, then to Inactive at the same
+    /// term) without deleting the session's verified-head receipt: the stored
+    /// record of the exact cloud head this computer last verified or wrote.
+    /// That receipt lets the next acquire skip downloading the whole history
+    /// when the cloud head is unchanged. Other handoff and inactive writes
+    /// still delete it. The guard row that marks this write exists only
+    /// inside this transaction.
     pub fn compare_idle_lease_release(
         &self,
         expected: &LeaseRow,
