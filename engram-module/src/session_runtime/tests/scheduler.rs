@@ -594,6 +594,209 @@ fn writer_history_survives_lost_cas_reply_at_restart_real_worker() {
     assert_exact_writer_history(id, slab_gets, &lines);
 }
 
+/// A participant that writes right after a restart can reach the door before
+/// the scheduler recovers its session. The door then re-acquires the lease
+/// itself and queues takeover verification. That is still this computer
+/// resuming its own unchanged history after an ordinary restart, so the
+/// history receipt must spare the slab walk exactly as scheduler recovery does.
+#[test]
+fn writer_history_survives_restart_when_the_door_acquires_first_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"door-restart!!!!";
+    let Some((worker, path, state, target, _)) = session_fix_worker_with_bindings(
+        id,
+        engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let _clock = RecoveryClock;
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x12; 16]));
+    let offset = publish_and_prune_writer_history(&worker, &state, &target, id);
+    let slabs = idle_wake_slab_paths(&target, &state.enrollment().unwrap(), id);
+
+    drop(state);
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+    let (path, restarted) = ceremony_test_state_at(path);
+    assert!(
+        restarted
+            .store
+            .as_ref()
+            .unwrap()
+            .session_history_receipt(id)
+            .unwrap()
+            .is_some(),
+        "the restart must keep the history receipt"
+    );
+    let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
+    restarted.settings.test_worker_url(&proxy.url());
+    let wake = door_admit(&restarted, id, offset, b"wake");
+    assert_eq!(wake.unwrap_err()["error"], "lease_acquiring");
+    assert!(
+        restarted.session_lane_for(id).has_queued_verification(),
+        "the door should have acquired the lease and queued its verification"
+    );
+    let lines = finish_door_wake(&restarted);
+    assert_eq!(
+        door_admit(&restarted, id, offset, b"wake").unwrap()["durableOffset"],
+        offset + 4
+    );
+    let slab_gets = count_idle_wake_slab_gets(&proxy, &slabs);
+    drop(restarted);
+    std::fs::remove_dir_all(path).unwrap();
+    assert_exact_writer_history(id, slab_gets, &lines);
+}
+
+#[derive(Debug, PartialEq)]
+enum StalledWalkEvent {
+    SlabReadHeld,
+    SlabReadRetried,
+    SiblingBound,
+    TickReturned,
+}
+
+/// After a restart, sessions that found the previous instance's device lease
+/// still live wait for a retry deadline. Once this process holds the device
+/// lease, the scheduler drains those waits at once. A session whose history
+/// needs a full walk must not hold that drain behind its cloud reads: here one
+/// slab read never answers, and the waiting sibling must still bind before the
+/// client gives up on that read. The order of requests at the proxy decides
+/// the outcome, so the test needs no timer of its own; when the drain is held,
+/// the stalled read's own request timeout ends it.
+#[test]
+fn restart_drain_is_not_held_by_a_stalled_history_walk_real_worker() {
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let walked = *b"stalled-walk!!!!";
+    let waiting = *b"drained-sibling!";
+    let Some((worker, path, state, target, mut params)) = session_fix_worker_with_bindings(
+        walked,
+        engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let _clock = RecoveryClock;
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x12; 16]));
+    publish_and_prune_writer_history(&worker, &state, &target, walked);
+    let slabs = idle_wake_slab_paths(&target, &state.enrollment().unwrap(), walked);
+    params["sessionRef"] = json!(hex16(&waiting));
+    state.session_register(&params).unwrap();
+    session_fix_acquire(&state, &target, waiting);
+    door_admit(&state, waiting, 0, b"pending at restart").unwrap();
+    drop(state);
+    // Without a history receipt (for example, a session last verified by a
+    // build that predates receipts) recovery has to read the session's
+    // history slabs from the cloud.
+    rusqlite::Connection::open(path.join("store.db"))
+        .unwrap()
+        .execute(
+            "DELETE FROM session_verified_heads WHERE session_ref=?1",
+            [walked],
+        )
+        .unwrap();
+
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + 59_000));
+    let (path, restarted) = ceremony_test_state_at(path);
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    let mut scheduler = SessionWriterScheduler::default();
+    restarted.session_writer_scheduler_tick(&observed, &mut scheduler);
+    {
+        let progress = restarted.session_progress_health.lock().unwrap();
+        assert!(
+            progress.previous_lease_waits.contains(&walked)
+                && progress.previous_lease_waits.contains(&waiting),
+            "both sessions should first wait for the previous instance's device lease"
+        );
+    }
+    // The walked session's retry comes due first; the sibling's is still
+    // ahead, so only the drain after a successful bind can serve it early.
+    scheduler.retry_after.insert(walked, started + 61_000);
+    assert!(scheduler.retry_after[&waiting] > started + 61_000);
+
+    let (events, observed_events) = std::sync::mpsc::channel();
+    let tick_events = events.clone();
+    let sibling = hex16(&waiting);
+    let mut held: Option<String> = None;
+    let mut retried = false;
+    proxy.set_fault(Some(Box::new(move |request| {
+        if request.method == "GET" && slabs.contains(&request.path) {
+            if held.is_none() {
+                held = Some(request.path.clone());
+                let _ = events.send(StalledWalkEvent::SlabReadHeld);
+                // Longer than the client's request timeout: no reply arrives
+                // for this attempt.
+                return Some(ProxyFault::DelayResponse(std::time::Duration::from_secs(
+                    600,
+                )));
+            }
+            if !retried && held.as_deref() == Some(request.path.as_str()) {
+                retried = true;
+                let _ = events.send(StalledWalkEvent::SlabReadRetried);
+            }
+        }
+        if request.json_body.as_ref().is_some_and(|body| {
+            body["operation"] == "v3.container_bind" && body["session_ref"] == sibling
+        }) {
+            let _ = events.send(StalledWalkEvent::SiblingBound);
+        }
+        None
+    })));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+    let (first, after_hold, health) = std::thread::scope(|threads| {
+        threads.spawn(|| {
+            cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+            session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
+            restarted.session_writer_scheduler_tick(&observed, &mut scheduler);
+            let _ = tick_events.send(StalledWalkEvent::TickReturned);
+        });
+        let first = observed_events.recv().unwrap();
+        let health = restarted.health_report().1;
+        let after_hold =
+            (first == StalledWalkEvent::SlabReadHeld).then(|| observed_events.recv().unwrap());
+        // Forward everything from here on so a held drain can finish.
+        proxy.set_fault(None);
+        (first, after_hold, health)
+    });
+    let sibling_row = restarted
+        .store
+        .as_ref()
+        .unwrap()
+        .get_lease_state(waiting)
+        .unwrap()
+        .unwrap();
+    drop(restarted);
+    std::fs::remove_dir_all(path).unwrap();
+    assert_eq!(
+        first,
+        StalledWalkEvent::SlabReadHeld,
+        "recovery never walked the receipt-less session's slabs"
+    );
+    assert_eq!(
+        after_hold,
+        Some(StalledWalkEvent::SiblingBound),
+        "the waiting sibling was not bound while one slab read was stalled; health then read: {health}"
+    );
+    assert_eq!(sibling_row.state, engram_store::LeaseState::Active);
+}
+
 #[test]
 fn writer_history_full_walks_on_forced_take_after_lost_cas_reply_real_worker() {
     let _kdf = kdf();
