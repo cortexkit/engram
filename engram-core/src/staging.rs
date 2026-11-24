@@ -28,7 +28,9 @@ mod journal_codec;
 mod journal_format_tests;
 #[cfg(test)]
 use filetree_walk::walk_files_with_handoff;
-use filetree_walk::{walk_files, walk_files_reporting_links};
+use filetree_walk::{
+    filetree_source_root, is_engram_settings, walk_files, walk_files_reporting_links,
+};
 
 /// A filetree member's range inside a pack, or a legacy database slab range.
 /// Current PageDb rows live in page maps and do not use this direct slice.
@@ -1088,13 +1090,11 @@ impl<'a> CaptureRoots<'a> {
     ) -> Result<PageDbClosureNeed, StageError> {
         use crate::filetree_pack::{pack_bound, Temperature, PACK_MEMBER_MAX};
         let base = self.resolve(entry.root)?;
-        let root = refuse_symlink_root(base, &entry.rel_path).map_err(|error| {
-            if is_settings {
-                error.at_source(&base.join(&entry.rel_path))
-            } else {
-                error
-            }
-        })?;
+        let root = if is_settings {
+            filetree_source_root(base, &entry.rel_path)?
+        } else {
+            refuse_symlink_root(base, &entry.rel_path)?
+        };
         let mut bytes = [0u64; 2];
         let basename = declared_filetree_basename(&entry.rel_path)?;
         for file in walk_files(&root)?.regular {
@@ -1152,14 +1152,6 @@ impl<'a> CaptureRoots<'a> {
         }
         Ok(absent)
     }
-}
-
-fn is_engram_settings(plan: &CapturePlan, entry: &crate::catalog::PlannedEntry) -> bool {
-    plan.module_id == "engram"
-        && entry.entry_id == "engram/settings"
-        && entry.root == EntryRoot::ConfigHome
-        && entry.mechanism == CaptureMechanism::Filetree
-        && entry.rel_path == Path::new("cortexkit")
 }
 
 #[derive(Debug)]
@@ -1575,8 +1567,7 @@ impl Staging<'_> {
                 CaptureMechanism::Filetree => {
                     let declared_basename = declared_filetree_basename(&entry.rel_path)?;
                     let base = roots.resolve(entry.root)?;
-                    let root = refuse_symlink_root(base, &entry.rel_path)
-                        .map_err(|error| error.at_source(&base.join(&entry.rel_path)))?;
+                    let root = filetree_source_root(base, &entry.rel_path)?;
                     let walked = (if is_settings {
                         walk_files_reporting_links(&root)
                     } else {

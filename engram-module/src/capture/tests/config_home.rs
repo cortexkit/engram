@@ -83,6 +83,32 @@ fn absent_settings_leave_capture_and_health_healthy() {
     fs::remove_dir_all(data_home).unwrap();
 }
 
+#[test]
+fn absent_settings_fit_the_exact_written_closure_budget() {
+    let _kdf_slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    startup::catalog::write_catalog(&data_home.join("engram")).unwrap();
+    write_fleet_module(&data_home, "notes", "notes/tree", 0x12);
+    assert!(!config::config_home().unwrap().join("cortexkit").exists());
+
+    // The notes file takes one pack and its index takes one piece.
+    let limit = 2;
+    let capture = state
+        .backup_run_management(&json!({"captureOnly": true, "testGenerationClosureLimit": limit}))
+        .unwrap();
+    assert_eq!(capture["skipped"][0]["entry"], "engram/settings");
+    assert_eq!(capture["skipped"][0]["cause"], "settings_source_absent");
+    let journal = run_journal(&state, &capture);
+    assert_eq!(journal.entries.keys().collect::<Vec<_>>(), ["notes/tree"]);
+    assert_eq!(
+        journal.publication.unwrap().declaration.closure.len(),
+        limit
+    );
+
+    drop(state);
+    fs::remove_dir_all(data_home).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn settings_links_are_reported_but_never_captured() {

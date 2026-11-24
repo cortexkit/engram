@@ -653,19 +653,21 @@ impl EngramState {
             }
         }
         let mut pieced_groups = std::collections::BTreeSet::new();
-        for (module_id, plan, _) in &capture_set {
+        let mut absent_settings = Vec::new();
+        for (_, plan, source_root) in &mut capture_set {
+            let roots =
+                engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
+            absent_settings.extend(roots.take_absent_settings(plan));
             for entry in &plan.include {
                 pieced_groups.insert(pieced_group_key(&entry.entry_id));
             }
-            let _ = module_id;
         }
         for entry_id in carried.entries.keys() {
             pieced_groups.insert(pieced_group_key(entry_id));
         }
         // Carried entries join the journal before capture, so their groups
-        // are already counted when they come from a rejected module; the
-        // empty-capture guard above guarantees at least one group overall.
-        let piece_reserve: u64 = pieced_groups.len().max(1) as u64;
+        // are already counted when they come from a rejected module.
+        let piece_reserve = pieced_groups.len() as u64;
         let payload_closure_limit = closure_limit.saturating_sub(piece_reserve);
         // The generation this capture builds on: its PageDb statuses feed the
         // estimates, and its repo entries are the copies a repo omitted for
@@ -819,6 +821,12 @@ impl EngramState {
             module_id: "fleet".to_string(),
             ..Default::default()
         };
+        for (entry_id, reason) in absent_settings {
+            journal.skip_reports.entry(entry_id).or_default().push((
+                engram_core::staging::CaptureSkipCause::SettingsSourceAbsent,
+                reason,
+            ));
+        }
         // A rejected module's last good entries join the journal before any
         // capture pass, so the closure budget and the closure gate below count
         // their objects exactly as publication will declare them.
@@ -1169,7 +1177,7 @@ impl EngramState {
                 .keys()
                 .map(|entry_id| pieced_group_key(entry_id))
                 .collect::<std::collections::BTreeSet<_>>();
-            projection.insert("(index pieces)".into(), groups.len().max(1) as u64);
+            projection.insert("(index pieces)".into(), groups.len() as u64);
             projection
         };
         let projection = final_projection(&journal);

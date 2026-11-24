@@ -1,6 +1,41 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::{
+    refuse_symlink_root, CaptureMechanism, CapturePlan, CaptureRoots, EntryRoot, StageError,
+};
+
+impl CaptureRoots<'_> {
+    /// Remove the optional settings entry if its source is absent. The caller
+    /// records the returned skip and reserves space only for the remaining
+    /// entries, so settings created after this check wait for the next capture.
+    pub fn take_absent_settings(self, plan: &mut CapturePlan) -> Option<(String, String)> {
+        let index = plan
+            .include
+            .iter()
+            .position(|entry| is_engram_settings(plan, entry))?;
+        let entry = &plan.include[index];
+        let reason = self
+            .resolve(entry.root)
+            .and_then(|base| filetree_source_root(base, &entry.rel_path))
+            .err()?
+            .settings_absence()?;
+        Some((plan.include.remove(index).entry_id, reason))
+    }
+}
+
+pub(super) fn is_engram_settings(plan: &CapturePlan, entry: &crate::catalog::PlannedEntry) -> bool {
+    plan.module_id == "engram"
+        && entry.entry_id == "engram/settings"
+        && entry.root == EntryRoot::ConfigHome
+        && entry.mechanism == CaptureMechanism::Filetree
+        && entry.rel_path == Path::new("cortexkit")
+}
+
+pub(super) fn filetree_source_root(base: &Path, rel_path: &Path) -> Result<PathBuf, StageError> {
+    refuse_symlink_root(base, rel_path).map_err(|error| error.at_source(&base.join(rel_path)))
+}
+
 #[derive(Debug, Default)]
 pub(super) struct WalkedFiles {
     pub(super) regular: Vec<PathBuf>,
