@@ -950,31 +950,43 @@ fn writable_using(
         guard.wake_scheduler_on_release();
         return Err(refusal("lease_acquiring"));
     }
-    let target = supplied
-        .or_else(|| {
-            if let Some(guard) = door_lane {
-                // If this computer's saved copy of the account's signed
-                // control history is behind the cloud, minting a token first
-                // means replaying those changes (devices added or removed).
-                // That is unbounded cloud work: leave it to the scheduler and
-                // let the door only mint a token from what is already known.
-                let target = state.cloud_target_for_publish(&Value::Null).ok()??;
-                if target.ensure_worker_token(&ks).is_err() {
-                    guard.wake_scheduler_on_release();
-                    return None;
-                }
-                Some(target)
-            } else {
-                state.cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+    let target = match (supplied, door_lane) {
+        (Some(target), _) => target,
+        (None, Some(guard)) => {
+            let target = state
+                .cloud_target_for_publish(&Value::Null)
+                .ok()
+                .flatten()
+                .ok_or_else(|| refusal("lease_unavailable"))?;
+            if *state.lock_session_door_stale_head() == Some(ks.control_head) {
+                return Err(refusal("lease_acquiring"));
             }
-        })
-        .ok_or_else(|| {
-            refusal(if lease == LeaseState::TakeoverVerify {
-                "lease_acquiring"
-            } else {
-                "lease_unavailable"
-            })
-        })?;
+            if let Err(error) = target.ensure_worker_token(&ks) {
+                if error.is_stale_head_mint_refusal() {
+                    // All sessions use the same signed account history. The
+                    // scheduler must replay it before admits can mint a token.
+                    let mut pending = state.lock_session_door_stale_head();
+                    if *pending != Some(ks.control_head) {
+                        *pending = Some(ks.control_head);
+                        guard.wake_scheduler_on_release();
+                    }
+                    return Err(refusal("lease_acquiring"));
+                }
+                guard.wake_scheduler_on_release();
+                return Err(refusal("lease_unavailable"));
+            }
+            target
+        }
+        (None, None) => state
+            .cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+            .ok_or_else(|| {
+                refusal(if lease == LeaseState::TakeoverVerify {
+                    "lease_acquiring"
+                } else {
+                    "lease_unavailable"
+                })
+            })?,
+    };
     if lease == LeaseState::TakeoverVerify {
         state
             .complete_takeover_verify(&target, &ks, session_ref)

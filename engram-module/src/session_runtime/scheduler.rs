@@ -168,6 +168,36 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
 }
 
 impl EngramState {
+    pub(crate) fn lock_session_door_stale_head(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<[u8; 32]>> {
+        self.session_door_stale_head
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn resync_session_door_control_head(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+    ) -> Option<Result<[u8; 32], (String, String)>> {
+        let head = (*self.lock_session_door_stale_head())?;
+        // The scheduler can still have a cached token for the old head even
+        // after the door's fresh mint was refused. Bypass that cache and sync
+        // now. Keep the request visible while syncing so other doors retry
+        // without minting again. An enrollment change may make it obsolete.
+        let result = self
+            .keystore
+            .as_ref()
+            .filter(|_| ks.control_head == head)
+            .map(|kf| sync_chain_settling(target, ks, kf));
+        let mut pending = self.lock_session_door_stale_head();
+        if *pending == Some(head) {
+            *pending = None;
+        }
+        result
+    }
+
     pub(crate) fn session_has_nonzero_floor(
         store: &engram_store::EngramStore,
         session: [u8; 16],
@@ -1034,10 +1064,13 @@ impl EngramState {
             scheduler.binding_repair_after = None;
             scheduler.binding_repair_rescan_at = Some(now + RESCAN);
         } else {
-            scheduler.binding_repair_after = candidates.last().copied();
+            scheduler.binding_repair_after =
+                candidates.last().map(|candidate| candidate.session_ref);
             scheduler.binding_repair_rescan_at = None;
         }
-        for id in candidates {
+        for candidate in candidates {
+            let id = candidate.session_ref;
+            let cut_id = candidate.cut_id;
             let lane = self.session_lane_for(id);
             let Ok(_lane) = lane.try_lock() else {
                 continue;
@@ -1045,12 +1078,12 @@ impl EngramState {
             if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
                 return;
             }
-            // Accepting a returned or aborted move lifts the latch under this
-            // same lane, so a latch read here still fences local writes for
-            // as long as the release below runs.
-            let Ok(Some((cut_id, true))) = store.session_cut_fence(id) else {
+            // The same source latch must still fence local writes. A return
+            // can lift it, and a later receiver abort can set a different one.
+            if !matches!(store.session_cut_fence(id), Ok(Some((current, true))) if current == cut_id)
+            {
                 continue;
-            };
+            }
             if scheduler.binding_repair_settled.contains(&(id, cut_id)) {
                 continue;
             }
@@ -1111,10 +1144,20 @@ impl EngramState {
         target: &cloud::CloudTarget,
         scheduler: &mut SessionWriterScheduler,
     ) {
-        let Some(ks) = self.enrollment().filter(|ks| !ks.cloud_purged) else {
+        let Some(mut ks) = self.enrollment().filter(|ks| !ks.cloud_purged) else {
             scheduler.hub_retry_delay_ms.clear();
             return;
         };
+        if let Some(result) = self.resync_session_door_control_head(target, &ks) {
+            if let Err((code, detail)) = result {
+                eprintln!("engram: session door control sync: [{code}] {detail}");
+                return;
+            }
+            let Some(current) = self.enrollment().filter(|ks| !ks.cloud_purged) else {
+                return;
+            };
+            ks = current;
+        }
         if ensure_worker_token_resyncing(target, &ks, self.keystore.as_ref()).is_err() {
             return;
         }

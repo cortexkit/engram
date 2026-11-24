@@ -606,6 +606,111 @@ fn writer_history_full_walks_on_forced_take_after_lost_cas_reply_real_worker() {
 }
 
 #[test]
+fn door_retries_stale_control_head_until_scheduler_syncs_real_worker() {
+    use engram_core::control::{record_hash, record_to_bytes, sign_record, RecordBody};
+    use engram_worker_harness::V2Credential;
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = [0xc8; 16];
+    let sibling = [0xc9; 16];
+    let Some((worker, path, state, _, _)) = session_fix_worker(id) else {
+        return;
+    };
+    let ks = state.enrollment().unwrap();
+    let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
+    state.settings.test_worker_url(&proxy.url());
+    let target = state.cloud_target(&json!({})).unwrap();
+    target.ensure_worker_token(&ks).unwrap();
+
+    // Change cloud authority while this daemon and its scheduler still have
+    // the preceding head. A cached scheduler bearer must not postpone sync.
+    let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+    let peer_key = ed25519_dalek::SigningKey::from_bytes(&[0xb7; 32])
+        .verifying_key()
+        .to_bytes();
+    let peer = engram_core::cloud::sync::device_pseudonym(&peer_key);
+    let record = sign_record(
+        ks.control_head,
+        ks.control_seq + 1,
+        &signer,
+        RecordBody::RosterAdd {
+            new_pubkey: peer_key,
+            device_pseudonym: peer,
+            ts: session_wall_now_ms(),
+        },
+    );
+    let head = record_hash(&record);
+    let mut client = worker.client_for_account(ks.account_id).unwrap();
+    client
+        .mint_worker_token(
+            ks.account_id,
+            &signer,
+            ks.control_head,
+            ks.account_generation,
+        )
+        .unwrap();
+    let reply = client
+        .post_v2(
+            ks.account_id,
+            "roster",
+            &json!({"operation": "control_head_cas", "expected_head": ks.control_head,
+                "new_head": head, "seq": ks.control_seq + 1, "record": record_to_bytes(&record),
+                "devices": [ks.device_pseudonym, peer]}),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.text());
+
+    proxy.take_requests();
+    for session in [id, sibling, id] {
+        assert_eq!(
+            door_admit(&state, session, 0, b"abc").unwrap_err()["error"],
+            "lease_acquiring"
+        );
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .session_wal_watermark(session)
+                .unwrap(),
+            0
+        );
+    }
+    assert_eq!(state.enrollment().unwrap().control_head, ks.control_head);
+    let door_requests = proxy.take_requests();
+    assert_eq!(door_requests.len(), 1, "only the first door should mint");
+    assert!(door_requests[0].path.ends_with("/auth"));
+
+    let mut scheduler = SessionWriterScheduler::default();
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    assert_eq!(state.enrollment().unwrap().control_head, head);
+    assert_eq!(
+        proxy
+            .take_requests()
+            .iter()
+            .filter(|r| r.path.ends_with("/sync"))
+            .count(),
+        1,
+        "both sessions must share one scheduler sync"
+    );
+    assert_eq!(
+        door_admit(&state, id, 0, b"abc").unwrap_err()["error"],
+        "lease_acquiring"
+    );
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    assert_eq!(
+        door_admit(&state, id, 0, b"abc").unwrap()["durableOffset"],
+        3
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn door_idle_wake_answers_while_verification_is_blocked_real_worker() {
     use std::sync::mpsc;
     use std::time::Duration;

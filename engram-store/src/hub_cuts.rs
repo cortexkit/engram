@@ -562,6 +562,11 @@ pub struct HubHandoffStep {
     pub lease_term: Option<u64>,
 }
 
+pub struct HandedOffBindingCandidate {
+    pub session_ref: [u8; 16],
+    pub cut_id: [u8; 16],
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HubHandoffResult {
     Released,
@@ -1261,22 +1266,28 @@ impl EngramStore {
         }).map_err(Into::into)
     }
 
-    /// Sessions this computer handed off and has not taken back, in key order
-    /// after `after`. Callers recheck the latch under the session lane.
+    /// Source-side handoff latches in session key order after `after`.
+    /// An aborted receiver import also latches writes, but gives away no
+    /// authority. Callers recheck the selected cut under the session lane.
     pub fn handed_off_binding_candidates(
         &self,
         after: Option<[u8; 16]>,
         limit: u32,
-    ) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+    ) -> Result<Vec<HandedOffBindingCandidate>, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
                 let mut query = conn.prepare(
-                    "SELECT session_ref FROM session_handed_off WHERE session_ref > COALESCE(?1, X'')
-                     ORDER BY session_ref LIMIT ?2",
+                    "SELECT l.session_ref,l.cut_id FROM session_handed_off l
+                     WHERE l.session_ref > COALESCE(?1, X'')
+                     AND NOT EXISTS (SELECT 1 FROM session_hub_takeover_jobs j WHERE j.cut_id=l.cut_id)
+                     ORDER BY l.session_ref LIMIT ?2",
                 )?;
                 let sessions = query
                     .query_map(params![after, limit], |row| {
-                        fixed_bytes(row.get(0)?, "bad handed-off session ref")
+                        Ok(HandedOffBindingCandidate {
+                            session_ref: fixed_bytes(row.get(0)?, "bad handed-off session ref")?,
+                            cut_id: fixed_bytes(row.get(1)?, "bad handoff cut id")?,
+                        })
                     })?
                     .collect();
                 sessions

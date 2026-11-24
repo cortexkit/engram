@@ -294,6 +294,7 @@ where
         session_lane: Default::default(),
         session_handoff_fence: Default::default(),
         session_progress_health: Default::default(),
+        session_door_stale_head: Default::default(),
         hub_cuts: Default::default(),
         cut_chain: Default::default(),
         session_routes: Default::default(),
