@@ -1127,6 +1127,7 @@ impl EngramState {
                 id,
                 binding.as_ref().unwrap(),
                 &reason,
+                device_lease::ObservedRelease::RebindOlderTerm,
             ) {
                 Ok(()) => {
                     scheduler.binding_repair_settled.insert((id, cut_id));

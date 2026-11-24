@@ -97,6 +97,7 @@ impl Binding for CloudBinding {
             session,
             binding,
             "hub cut handoff",
+            device_lease::ObservedRelease::CurrentTermOnly,
         )
         .map_err(|_| ())
     }

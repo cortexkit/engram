@@ -604,9 +604,14 @@ pub(crate) fn read(
     }
 }
 
+pub(crate) enum ObservedRelease {
+    CurrentTermOnly,
+    RebindOlderTerm,
+}
+
 /// Release an observed own binding after the caller has fenced local writes.
-/// The Worker still compares the authenticated device, lease term and instance,
-/// head sequence, and binding generation; a changed binding cannot be released.
+/// A repair may rebind at the current term, but must use the observed head and
+/// generation and must not grant local write admission to the handed-off session.
 pub(crate) fn release_observed(
     target: &CloudTarget,
     account: [u8; 16],
@@ -614,17 +619,49 @@ pub(crate) fn release_observed(
     session: [u8; 16],
     binding: &Container,
     reason: &str,
+    mode: ObservedRelease,
 ) -> Result<(), CloudError> {
     if binding.holder_device.0 != device || binding.released || !binding.holder_lease_unexpired {
         return Err(invalid("release requires a live own container binding"));
+    }
+    if binding.handoff_to.is_some() {
+        return Err(invalid("container already has a cloud handoff recipient"));
     }
     let runtime = runtime(target, account, device);
     let mut lease = runtime
         .lock()
         .map_err(|_| invalid("device lease state unavailable"))?;
-    if binding.holder_instance_id.0 == instance_id()
-        && lease.bind_generation(session) == Some(binding.bind_gen)
-    {
+    if matches!(mode, ObservedRelease::RebindOlderTerm) {
+        lease.acquire(target, account)?;
+        lease.renew(target, account)?;
+    }
+    let (term, instance) = lease.writer()?;
+    let bind_gen = if binding.holder_term == term {
+        binding.bind_gen
+    } else if binding.holder_term < term && matches!(mode, ObservedRelease::RebindOlderTerm) {
+        // The transport retries a lost reply with the same term, instance,
+        // expected head and generation. Do not refresh those values mid-attempt
+        // or fall back to ContainerTake, which can transfer another device's bind.
+        match send(
+            target,
+            account,
+            SessionRequest::ContainerBind {
+                session_ref: Hex(session),
+                term,
+                instance_id: Hex(instance),
+                expected_head: binding.head.clone(),
+                expected_bind_gen: binding.bind_gen,
+            },
+        )? {
+            SessionReply::ContainerBound { bind_gen, .. } => bind_gen,
+            _ => return Err(invalid("unexpected rebind reply")),
+        }
+    } else {
+        return Err(invalid(
+            "release requires a binding at the current device term",
+        ));
+    };
+    if lease.bind_generation(session) == Some(bind_gen) {
         // A lost success reply must not leave a cached admission grant open.
         lease.invalidate(session);
         lease.receipts.clear_session(session);
@@ -636,16 +673,16 @@ pub(crate) fn release_observed(
         account,
         SessionRequest::ContainerRelease {
             session_ref: Hex(session),
-            term: binding.holder_term,
-            instance_id: binding.holder_instance_id,
+            term,
+            instance_id: Hex(instance),
             expected_seq: binding.head.seq,
-            expected_bind_gen: binding.bind_gen,
+            expected_bind_gen: bind_gen,
         },
     )? {
         SessionReply::ContainerReleased { bind_gen, .. } => {
             eprintln!(
-                "engram: session {} released own cloud binding: {reason} (term {}, bind_gen {bind_gen})",
-                crate::hex16(&session), binding.holder_term,
+                "engram: session {} released own cloud binding: {reason} (term {term}, bind_gen {bind_gen})",
+                crate::hex16(&session),
             );
             Ok(())
         }

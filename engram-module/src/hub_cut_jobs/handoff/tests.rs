@@ -320,7 +320,7 @@ async fn handoff_retries_back_off_to_five_minutes_and_only_wake_the_requested_cu
 }
 
 #[test]
-fn restarted_handoff_releases_the_old_instance_and_rereads_after_a_fence_refusal() {
+fn handoff_releases_with_the_current_writer_and_rereads_after_a_fence_refusal() {
     use crate::test_support::{mock_read_request, mock_respond};
     use std::{io::Write, net::TcpListener};
 
@@ -330,10 +330,9 @@ fn restarted_handoff_releases_the_old_instance_and_rereads_after_a_fence_refusal
     let ks = enrolled.enrollment_checked().unwrap().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let old_instance = [5; 16];
-    assert_ne!(old_instance, device_lease::instance_id());
-    let mut old = container(ks.device_pseudonym, RECORDED);
-    assert_eq!(old.holder_instance_id.0, old_instance);
+    let instance = device_lease::instance_id();
+    let mut observed = container(ks.device_pseudonym, 1);
+    observed.holder_instance_id = Hex(instance);
     let server = std::thread::spawn(move || {
         let accept = || {
             let mut socket = listener.accept().unwrap().0;
@@ -352,14 +351,14 @@ fn restarted_handoff_releases_the_old_instance_and_rereads_after_a_fence_refusal
             &serde_json::to_vec(&token).unwrap(),
         );
         for head in [32, 33] {
-            old.head.seq = head;
+            observed.head.seq = head;
             let (mut socket, _, body) = accept();
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["operation"], "v3.container_read");
             assert_eq!(body["session_ref"], crate::hex16(&SESSION));
             let response = SessionReply::ContainerRead {
                 now_do_ms: 100,
-                container: Some(old.clone()),
+                container: Some(observed.clone()),
             };
             mock_respond(
                 &mut socket,
@@ -371,14 +370,14 @@ fn restarted_handoff_releases_the_old_instance_and_rereads_after_a_fence_refusal
             assert_eq!(
                 body,
                 json!({"operation":"v3.container_release","session_ref":crate::hex16(&SESSION),
-                "term":RECORDED,"instance_id":crate::hex16(&old_instance),"expected_seq":head,"expected_bind_gen":16})
+                "term":1,"instance_id":crate::hex16(&instance),"expected_seq":head,"expected_bind_gen":16})
             );
             if head == 32 {
                 let body = r#"{"error":"head_conflict"}"#;
                 write!(socket, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             } else {
                 let reply = SessionReply::ContainerReleased {
-                    head: old.head.clone(),
+                    head: observed.head.clone(),
                     bind_gen: 17,
                 };
                 mock_respond(
@@ -391,6 +390,7 @@ fn restarted_handoff_releases_the_old_instance_and_rereads_after_a_fence_refusal
     });
     let target = CloudTarget::new(url, String::new(), None);
     target.ensure_worker_token(&ks).unwrap();
+    device_lease::bind_fixture(&target, ks.account_id, ks.device_pseudonym, SESSION);
     let mut binding = CloudBinding {
         target,
         account: ks.account_id,
@@ -404,4 +404,100 @@ fn restarted_handoff_releases_the_old_instance_and_rereads_after_a_fence_refusal
     assert_eq!(release(&step, &mut binding).0, Outcome::Unavailable);
     assert_eq!(release(&step, &mut binding), (Outcome::Released, None));
     server.join().unwrap();
+}
+
+#[test]
+fn hub_handoff_leaves_older_term_for_scheduler_repair_real_worker() {
+    use crate::{cloud, session_wall_now_ms, test_support::*, SessionWriterScheduler};
+    use engram_store::LeaseLossCause;
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((worker, path, source, target, _)) = session_fix_worker(SESSION) else {
+        return;
+    };
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    session_fix_acquire(&source, &target, SESSION);
+    let ks = source.enrollment().unwrap();
+    let read = || {
+        device_lease::read(&target, ks.account_id, SESSION)
+            .unwrap()
+            .1
+            .unwrap()
+    };
+    let before = read();
+    let store = source.store.as_ref().unwrap();
+    seal(&source, ID, &[append(store, A, b"prefix")]).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(Driver::default().tick(store, &FixtureHub::default()))
+        .unwrap();
+    let local = store.get_lease_state(SESSION).unwrap().unwrap();
+    assert!(store
+        .record_cut_lease_loss(&local, before.holder_term, [0; 32], false)
+        .unwrap());
+    store.start_hub_source_handoff(ID, true).unwrap();
+    drop(source);
+
+    let mut instance = device_lease::instance_id();
+    instance[0] ^= 1;
+    device_lease::TEST_INSTANCE_ID.set(Some(instance));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+    let (path, source) = ceremony_test_state_at(path);
+    let store = source.store.as_ref().unwrap();
+    assert_eq!(store.session_cut_fence(SESSION).unwrap(), Some((ID, true)));
+    assert_eq!(
+        store.lease_loss_cause(SESSION).unwrap(),
+        Some(LeaseLossCause::Expired)
+    );
+    let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
+    source.settings.test_worker_url(&proxy.url());
+    let observed = CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    observed.ensure_worker_token(&ks).unwrap();
+    let runtime = device_lease::runtime(&observed, ks.account_id, ks.device_pseudonym);
+    let mut lease = runtime.lock().unwrap();
+    lease.acquire(&observed, ks.account_id).unwrap();
+    let (term, _) = lease.writer().unwrap();
+    drop(lease);
+    assert_eq!(term, before.holder_term + 1);
+    let stale = read();
+    assert_eq!(stale.holder_term, before.holder_term);
+    assert!(!stale.released && stale.holder_lease_unexpired);
+
+    proxy.take_requests();
+    pass(&source, store).unwrap();
+    let operations: Vec<_> = proxy
+        .take_requests()
+        .into_iter()
+        .filter_map(|r| {
+            let body = r.json_body?;
+            let op = body["operation"].as_str()?;
+            op.starts_with("v3.").then(|| op.to_owned())
+        })
+        .collect();
+    assert_eq!(
+        operations,
+        ["v3.container_read"],
+        "Hub must not acquire, rebind or release at an older term"
+    );
+    assert_eq!(
+        source_status(store, ID).unwrap()["handoff"]["state"],
+        "failed"
+    );
+    let after_hub = read();
+    assert_eq!(after_hub.bind_gen, before.bind_gen);
+    assert!(!after_hub.released);
+
+    source.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
+    let after_repair = read();
+    assert_eq!(after_repair.holder_term, term);
+    assert_eq!(after_repair.bind_gen, before.bind_gen + 2);
+    assert!(after_repair.released);
+    drop(source);
+    std::fs::remove_dir_all(path).unwrap();
+    device_lease::TEST_INSTANCE_ID.set(None);
+    cloud::SESSION_TEST_NOW_MS.set(None);
 }

@@ -1098,8 +1098,15 @@ fn move_containers<T: session::lease_driver::LeaseTransport>(
                             session,
                             &binding,
                             "cloud cut handoff",
+                            session::device_lease::ObservedRelease::RebindOlderTerm,
                         )
-                        .map_err(|error| storage(format!("{error:?}")))?;
+                        .map_err(|error| {
+                            state.log_session_recovery_failure(
+                                session,
+                                &format!("cloud cut handoff binding release: {error:?}"),
+                            );
+                            storage(format!("{error:?}"))
+                        })?;
                     }
                 }
                 return Ok("released");

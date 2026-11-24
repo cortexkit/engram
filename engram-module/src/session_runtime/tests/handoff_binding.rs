@@ -1,4 +1,4 @@
-use super::fold::fold_scale_worker::second_device;
+use super::{fold::fold_scale_worker::second_device, scheduler::RecoveryClock};
 use crate::session::device_lease;
 use crate::test_support::*;
 use crate::*;
@@ -19,17 +19,22 @@ enum Mode {
 
 #[test]
 fn cloud_cut_handoff_releases_own_binding_after_local_loss_real_worker() {
-    cloud_cut(Mode::Handoff);
+    cloud_cut(Mode::Handoff, true);
 }
 
 #[test]
 fn cloud_cut_repair_recovers_both_production_rows_real_worker() {
-    cloud_cut(Mode::Repair);
+    cloud_cut(Mode::Repair, false);
+}
+
+#[test]
+fn cloud_cut_repair_rebinds_and_releases_after_restart_real_worker() {
+    cloud_cut(Mode::Repair, true);
 }
 
 #[test]
 fn cloud_cut_lifted_latch_and_active_sibling_keep_their_bindings_real_worker() {
-    cloud_cut(Mode::LiftedLatch);
+    cloud_cut(Mode::LiftedLatch, true);
 }
 
 fn cut(state: &EngramState, method: &str, params: &serde_json::Value) -> serde_json::Value {
@@ -62,7 +67,7 @@ fn forced(path: &std::path::Path, id: [u8; 16]) -> bool {
         .unwrap()
 }
 
-fn cloud_cut(mode: Mode) {
+fn cloud_cut(mode: Mode, restart: bool) {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let first = [0xc1; 16];
@@ -78,7 +83,7 @@ fn cloud_cut(mode: Mode) {
         ..Default::default()
     };
     source.settings = settings::Current::for_test(config.clone());
-    receiver.settings = settings::Current::for_test(config);
+    receiver.settings = settings::Current::for_test(config.clone());
     let b = second_device(&worker, &source);
     receiver
         .keystore
@@ -89,8 +94,11 @@ fn cloud_cut(mode: Mode) {
     let a = source.enrollment().unwrap();
     let b_target = cloud::CloudTarget::new(target.base_url.clone(), target.jwt.clone(), None);
     b_target.ensure_worker_token(&b).unwrap();
+    let _clock = RecoveryClock;
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
     let a_store = source.store.as_ref().unwrap();
-    for id in [first, second, sibling] {
+    for id in [first, second] {
         session_fix_acquire(&source, &target, id);
         session_fix_pub(&source, id, engram_store::LeasePubOk::Ok);
         door_admit(&source, id, 0, b"prefix").unwrap();
@@ -115,11 +123,9 @@ fn cloud_cut(mode: Mode) {
         }
     }
     assert_eq!(cut(&source, "cut.status", &lookup)["state"], "published");
-    let sibling_before = container(&target, a.account_id, sibling);
     let before = [first, second].map(|id| {
         let cloud = container(&target, a.account_id, id);
         assert_eq!(cloud.holder_device.0, a.device_pseudonym);
-        assert_eq!(cloud.holder_term, sibling_before.holder_term);
         assert!(!cloud.released && cloud.holder_lease_unexpired);
         let local = a_store.get_lease_state(id).unwrap().unwrap();
         assert!(a_store
@@ -134,6 +140,36 @@ fn cloud_cut(mode: Mode) {
         );
         cloud
     });
+    if restart {
+        drop(source);
+        let old_instance = device_lease::instance_id();
+        let mut new_instance = old_instance;
+        new_instance[0] ^= 1;
+        device_lease::TEST_INSTANCE_ID.set(Some(new_instance));
+        cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+        (_, source) = ceremony_test_state_at(source_path.clone());
+        source.settings = settings::Current::for_test(config);
+    }
+    // The active sibling keeps the device lease live without rebinding either
+    // session in the cut. A receiver must still see the older bindings as live.
+    session_fix_acquire(&source, &target, sibling);
+    door_admit(&source, sibling, 0, b"prefix").unwrap();
+    let sibling_before = container(&target, a.account_id, sibling);
+    for (id, old) in [first, second].into_iter().zip(&before) {
+        let row = container(&target, a.account_id, id);
+        assert_eq!(row.holder_term, old.holder_term);
+        assert_eq!(row.bind_gen, old.bind_gen);
+        assert!(!row.released && row.holder_lease_unexpired);
+        assert_eq!(
+            sibling_before.holder_term,
+            old.holder_term + u64::from(restart)
+        );
+        assert_eq!(
+            sibling_before.holder_instance_id != old.holder_instance_id,
+            restart
+        );
+    }
+    let a_store = source.store.as_ref().unwrap();
     assert_eq!(cut(&source, "cut.handoff", &lookup)["state"], "in_progress");
     if mode == Mode::LiftedLatch {
         // Accepting a returned move deletes the latch; neither the pending
@@ -147,6 +183,8 @@ fn cloud_cut(mode: Mode) {
         for (id, old) in [first, second].into_iter().zip(before) {
             let row = container(&target, a.account_id, id);
             assert_eq!(row.holder_device, old.holder_device);
+            assert_eq!(row.holder_term, old.holder_term);
+            assert_eq!(row.bind_gen, old.bind_gen);
             assert!(
                 !row.released,
                 "released a binding after the latch was lifted"
@@ -171,6 +209,7 @@ fn cloud_cut(mode: Mode) {
             (&a, &b),
             cut_id,
             mode,
+            sibling_before.holder_term,
             before,
         );
     }
@@ -194,6 +233,7 @@ fn receive(
     (a, b): (&keystore::Keystore, &keystore::Keystore),
     cut_id: [u8; 16],
     mode: Mode,
+    term: u64,
     before: [Container; 2],
 ) {
     let first = [0xc1; 16];
@@ -263,13 +303,16 @@ fn receive(
             "sender left an own binding behind"
         );
         assert_eq!(row.holder_device, old.holder_device);
-        assert_eq!(row.holder_term, old.holder_term);
-        assert_eq!(row.bind_gen, old.bind_gen + 1);
+        assert_eq!(row.holder_term, term);
+        let released_gen = old.bind_gen + 1 + u64::from(old.holder_term != term);
+        assert_eq!(row.bind_gen, released_gen);
+        assert_eq!(row.head, old.head);
         assert!(row.released);
         acquire(id).unwrap();
         let taken = container(b_target, b.account_id, id);
         assert_eq!(taken.holder_device.0, b.device_pseudonym);
-        assert_eq!(taken.bind_gen, old.bind_gen + 2);
+        assert_eq!(taken.bind_gen, released_gen + 1);
+        assert!(!forced(receiver_path, id));
         assert!(!taken.released);
         assert_eq!(
             b_store.session_stream_offsets(id).unwrap()["reserved:mc"],
