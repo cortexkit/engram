@@ -229,6 +229,17 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
     })
 }
 
+fn with_cut_lanes<T>(
+    state: &EngramState,
+    items: &[engram_core::cut::CutItem],
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let sessions: std::collections::BTreeSet<_> = items.iter().map(|item| item.session_ref).collect();
+    let lanes: Vec<_> = sessions.into_iter().map(|id| state.session_lane_for(id)).collect();
+    let _guards = lanes.iter().map(|lane| lane.lock().map_err(storage)).collect::<Result<Vec<_>>>()?;
+    action()
+}
+
 pub(crate) fn execute_with_identity(
     state: &EngramState,
     stream: &str,
@@ -259,7 +270,7 @@ pub(crate) fn execute_with_identity(
         if let Some(job) = store.hub_takeover(id).map_err(storage)? {
             return match method {
                 "cut.abort" => takeover::abort(state, store, id),
-                "cut.accept" => takeover::accept(store, id),
+                "cut.accept" => with_cut_lanes(state, &job.items, || takeover::accept(store, id)),
                 "cut.release" => takeover::release(state, store, id),
                 "cut.read" => takeover::manifest(job).map(|body| view(&body)),
                 "cut.status" => Ok(takeover::status(&job)),
@@ -269,8 +280,16 @@ pub(crate) fn execute_with_identity(
         }
         return match method {
             "cut.abort" => hub_cut_jobs::abort_source(state, store, id),
-            "cut.handoff" => hub_cut_jobs::handoff_source(state, store, id),
-            "cut.release" => hub_cut_jobs::release_source(state, store, id),
+            "cut.handoff" | "cut.release" => {
+                let current = store.session_cut(id).map_err(storage)?.ok_or_else(|| refusal("not_found"))?;
+                with_cut_lanes(state, &items(&current)?, || {
+                    if method == "cut.handoff" {
+                        hub_cut_jobs::handoff_source(state, store, id)
+                    } else {
+                        hub_cut_jobs::release_source(state, store, id)
+                    }
+                })
+            }
             "cut.read" => {
                 let source = hub_cut_jobs::sealed_source(store, id)?;
                 Ok(view(&CutBody {
@@ -381,7 +400,10 @@ pub(crate) fn execute_with_identity(
             Ok(json!({"handoff":"aborted","state":current.state}))
         }
         "cut.handoff" => {
-            Ok(status(&row(store.start_cut_handoff(id).map_err(storage)?)?)["handoff"].clone())
+            let current = store.session_cut(id).map_err(storage)?.ok_or_else(|| refusal("not_found"))?;
+            with_cut_lanes(state, &items(&current)?, || {
+                Ok(status(&row(store.start_cut_handoff(id).map_err(storage)?)?)["handoff"].clone())
+            })
         }
         "cut.takeover" => {
             let body = incoming(state, id)?;
@@ -395,8 +417,10 @@ pub(crate) fn execute_with_identity(
         }
         "cut.accept" => {
             let body = incoming(state, id)?;
-            let lifted = store.accept_cut_containers(&body.items).map_err(storage)?;
-            Ok(json!({"lifted":lifted.iter().map(crate::hex16).collect::<Vec<_>>()}))
+            with_cut_lanes(state, &body.items, || {
+                let lifted = store.accept_cut_containers(&body.items).map_err(storage)?;
+                Ok(json!({"lifted":lifted.iter().map(crate::hex16).collect::<Vec<_>>()}))
+            })
         }
         _ => Err(unknown_method(crate::session_door::SERVICE_ID, method)),
     }
@@ -1009,6 +1033,11 @@ fn move_containers<T: session::lease_driver::LeaseTransport>(
         {
             return Ok(());
         }
+        // Accept and local lifecycle changes take this same session lane.
+        // Do not let a delayed handoff act after the session has returned.
+        if !takeover && store.session_cut_fence(session).map_err(storage)? != Some((current.cut_id, true)) {
+            continue;
+        }
         let result = (|| -> Result<&str> {
             let mut transport = transport(target, ks, session);
             let signed = transport
@@ -1022,7 +1051,21 @@ fn move_containers<T: session::lease_driver::LeaseTransport>(
                 if !signed.unexpired {
                     return Ok("released");
                 }
-                state.session_handoff_in_store(&json!({"sessionRef":crate::hex16(&session),"workerUrl":target.base_url,"accountJwt":target.jwt}),store).map_err(route)?;
+                if store.get_lease_state(session).map_err(storage)?.is_some_and(|row| {
+                    matches!(row.state, LeaseState::Active | LeaseState::Uncertain | LeaseState::Handoff | LeaseState::Ambiguous)
+                }) {
+                    state.session_handoff_in_store(&json!({"sessionRef":crate::hex16(&session),"workerUrl":target.base_url,"accountJwt":target.jwt}),store).map_err(route)?;
+                } else {
+                    let (_, binding) = session::device_lease::read(target, ks.account_id, session)
+                        .map_err(|error| storage(format!("{error:?}")))?;
+                    if let Some(binding) = binding.filter(|b| !b.released && b.holder_lease_unexpired) {
+                        if binding.holder_device.0 != ks.device_pseudonym {
+                            return Ok("taken_over");
+                        }
+                        session::device_lease::release_observed(target, ks.account_id, ks.device_pseudonym, session, &binding, "cloud cut handoff")
+                            .map_err(|error| storage(format!("{error:?}")))?;
+                    }
+                }
                 return Ok("released");
             }
             let lease = store.get_lease_state(session).map_err(storage)?;

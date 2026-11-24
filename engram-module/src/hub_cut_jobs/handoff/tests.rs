@@ -1,4 +1,5 @@
 use super::*;
+use engram_core::cloud::v3::session::{Hex, SessionReply};
 use crate::hub_cut_jobs::{
     source_status,
     tests::{append, append_to, lifecycle::call, seal, setup, FixtureHub, A, ID, SESSION},
@@ -79,7 +80,7 @@ impl Fake {
             state,
             store,
             || now,
-            |step| Ok(release(step, step.lease_term.unwrap(), self)),
+            |step| Ok(release(step, self)),
         )
         .unwrap();
     }
@@ -97,8 +98,8 @@ impl Binding for Fake {
             Ok(Some(self.container.clone()))
         }
     }
-    fn release(&mut self, session: [u8; 16], term: u64, _: &Container) -> Result<(), ()> {
-        self.releases.push((session, term));
+    fn release(&mut self, session: [u8; 16], binding: &Container) -> Result<(), ()> {
+        self.releases.push((session, binding.holder_term));
         if self.fail == Some(session) {
             Err(())
         } else {
@@ -183,7 +184,7 @@ async fn failed_second_release_retries_only_that_container_after_restart_or_expi
 }
 
 #[tokio::test]
-async fn newer_local_term_is_never_released_and_reports_health_until_foreign_takeover() {
+async fn current_source_latch_releases_newer_own_term_and_reports_unconfirmed_release() {
     let (_dir, _, state) = setup();
     let store = state.store.as_ref().unwrap();
     lease(store, SESSION, RECORDED);
@@ -201,35 +202,51 @@ async fn newer_local_term_is_never_released_and_reports_health_until_foreign_tak
     let mut fake = Fake::new();
     fake.container.holder_term = RECORDED + 1;
     fake.container.holder_instance_id = Hex(device_lease::instance_id());
+    fake.fail = Some(SESSION);
     fake.drive(&state, store);
-    assert!(fake.releases.is_empty());
-    assert_eq!(
-        call(&state, "cut.handoff", ID).unwrap(),
-        json!({"state":"in_progress"})
-    );
+    assert_eq!(fake.releases, [(SESSION, RECORDED + 1)]);
     let metrics = state.health_report().2;
     let detail = metrics["hubCutHandoffErrors"][0].as_str().unwrap();
     assert!(
-        detail.contains(&crate::hex16(&SESSION)) && detail.contains("17") && detail.contains("18")
+        detail.contains(&crate::hex16(&SESSION)) && detail.contains("term 18") && detail.contains("bind_gen 16")
     );
     assert_eq!(store.session_cut_fence(SESSION).unwrap(), Some((ID, true)));
-    fake.container.holder_device = Hex([20; 16]);
+    assert_eq!(call(&state, "cut.handoff", ID).unwrap()["state"], "failed");
+    fake.fail = None;
     fake.drive(&state, store);
     assert_eq!(fake.reads, [SESSION, SESSION]);
-    assert!(fake.releases.is_empty());
+    assert_eq!(fake.releases, [(SESSION, RECORDED + 1); 2]);
     assert_eq!(
         call(&state, "cut.handoff", ID).unwrap(),
-        json!({"state":"taken_over"})
+        json!({"state":"released"})
     );
     assert_eq!(
         store
             .get_lease_state(SESSION)
             .unwrap()
             .unwrap()
-            .classification_term,
-        Some(RECORDED + 1)
+            .state,
+        LeaseState::LocalOnly
     );
     assert!(state.health_report().2.get("hubCutHandoffErrors").is_none());
+}
+
+#[tokio::test]
+async fn delayed_handoff_does_not_read_or_release_after_source_latch_is_lifted() {
+    let (dir, _, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    lease(store, SESSION, RECORDED);
+    seal(&state, ID, &[append(store, A, b"a")]).unwrap();
+    Driver::default().tick(store, &FixtureHub::default()).await.unwrap();
+    store.start_hub_source_handoff(ID, true).unwrap();
+    // Leave the old progress row behind, as when accepting a returned cut.
+    rusqlite::Connection::open(dir.0.join("store.db")).unwrap().execute(
+        "DELETE FROM session_handed_off WHERE session_ref=?1", [SESSION],
+    ).unwrap();
+    let mut fake = Fake::new();
+    fake.drive(&state, store);
+    assert!(fake.reads.is_empty() && fake.releases.is_empty());
+    assert_eq!(store.get_lease_state(SESSION).unwrap().unwrap().state, LeaseState::Active);
 }
 
 #[tokio::test]
@@ -249,16 +266,14 @@ async fn handoff_retries_back_off_to_five_minutes_and_only_wake_the_requested_cu
     store.start_hub_source_handoff(OTHER_CUT, true).unwrap();
 
     let mut fake = Fake::new();
-    fake.container.holder_term = RECORDED + 1;
-    fake.fail_read = Some(SECOND);
+    fake.fail_read = Some(SESSION);
     let start = Instant::now();
     let tick = |seconds, expected: &[[u8; 16]], fake: &mut Fake| {
         let before = fake.reads.len();
         fake.drive_at(&state, store, start + Duration::from_secs(seconds));
         assert_eq!(&fake.reads[before..], expected, "reads at second {seconds}");
     };
-    // The first cut is Pending (newer term); the second is Unavailable.
-    // Both cap at one read every five minutes rather than every local scan.
+    // Both failed reads cap at one attempt every five minutes.
     for second in 0..1200 {
         let expected: &[[u8; 16]] = match second {
             0 | 1 | 3 | 7 | 15 | 31 | 63 | 127 | 255 | 511 | 811 | 1111 => &[SESSION, SECOND],
@@ -269,20 +284,21 @@ async fn handoff_retries_back_off_to_five_minutes_and_only_wake_the_requested_cu
     assert!(fake.releases.is_empty());
     assert_eq!(
         source_status(store, ID).unwrap()["handoff"]["state"],
-        "in_progress"
+        "failed"
     );
     assert_eq!(
         source_status(store, OTHER_CUT).unwrap()["handoff"]["state"],
-        "failed"
+        "released"
     );
 
     assert_eq!(
         call(&state, "cut.handoff", ID).unwrap(),
-        json!({"state":"in_progress"})
+        json!({"state":"failed","sessionRef":crate::hex16(&SESSION),"code":"unavailable"})
     );
     tick(1199, &[SESSION], &mut fake);
     tick(1200, &[SESSION], &mut fake);
     tick(1201, &[], &mut fake);
+    fake.fail_read = None;
     fake.container.holder_device = Hex([20; 16]);
     tick(1202, &[SESSION], &mut fake);
     assert_eq!(
@@ -296,7 +312,7 @@ async fn handoff_retries_back_off_to_five_minutes_and_only_wake_the_requested_cu
         .unwrap()
         .steps
         .contains_key(&(ID, SESSION)));
-    tick(1411, &[SECOND], &mut fake);
+    tick(1411, &[], &mut fake);
 }
 
 #[test]
@@ -382,11 +398,11 @@ fn restarted_handoff_releases_the_old_instance_and_rereads_after_a_fence_refusal
         lease_term: Some(RECORDED),
     };
     assert_eq!(
-        release(&step, RECORDED, &mut binding),
-        (Outcome::Unavailable, None)
+        release(&step, &mut binding).0,
+        Outcome::Unavailable
     );
     assert_eq!(
-        release(&step, RECORDED, &mut binding),
+        release(&step, &mut binding),
         (Outcome::Released, None)
     );
     server.join().unwrap();

@@ -24,6 +24,8 @@ pub(crate) struct SessionWriterScheduler {
     pub(crate) deferrals: std::collections::HashMap<[u8; 16], Option<session::WriterDeferral>>,
     pub(crate) retry_after: std::collections::HashMap<[u8; 16], u64>,
     hub_retry_delay_ms: std::collections::HashMap<[u8; 16], u64>,
+    binding_repair_after: Option<[u8; 16]>,
+    binding_repair_rescan_at: Option<std::time::Instant>,
 }
 
 enum RecoveryAttempt {
@@ -888,6 +890,71 @@ impl EngramState {
         deferred
     }
 
+    fn repair_abandoned_session_bindings(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        store: &engram_store::EngramStore,
+        scheduler: &mut SessionWriterScheduler,
+    ) {
+        use engram_store::LeaseState;
+        use session::device_lease;
+
+        // Old handoff latches can accumulate. Bound cloud I/O per writer tick
+        // and resume in key order; when caught up, wait before scanning again.
+        const BATCH: u32 = 4;
+        const RESCAN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+        let now = std::time::Instant::now();
+        if scheduler.binding_repair_rescan_at.is_some_and(|due| now < due) {
+            return;
+        }
+        let Ok(candidates) = store.abandoned_session_binding_candidates(scheduler.binding_repair_after, BATCH) else {
+            return;
+        };
+        if candidates.len() < BATCH as usize {
+            scheduler.binding_repair_after = None;
+            scheduler.binding_repair_rescan_at = Some(now + RESCAN);
+        } else {
+            scheduler.binding_repair_after = candidates.last().copied();
+            scheduler.binding_repair_rescan_at = None;
+        }
+        for id in candidates {
+            let lane = self.session_lane_for(id);
+            let Ok(_lane) = lane.try_lock() else {
+                continue;
+            };
+            if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
+                return;
+            }
+            let Ok(row) = store.get_lease_state(id) else {
+                continue;
+            };
+            // Recovery and cut acceptance share this lane. A writable row may
+            // need a final fold, so only the normal handoff job may release it.
+            if row.as_ref().is_some_and(|r| !matches!(r.state, LeaseState::LocalOnly | LeaseState::Inactive)) {
+                continue;
+            }
+            let reason = match store.session_cut_fence(id) {
+                Ok(Some((_, true))) => "handed off",
+                Ok(None) if row.is_some_and(|r| r.state == LeaseState::LocalOnly) => {
+                    match store.lease_loss_cause(id) {
+                        Ok(Some(cause)) => cause.as_str(),
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            let Ok((_, Some(binding))) = device_lease::read(target, ks.account_id, id) else {
+                continue;
+            };
+            if binding.holder_device.0 == ks.device_pseudonym && !binding.released && binding.holder_lease_unexpired {
+                if let Err(error) = device_lease::release_observed(target, ks.account_id, ks.device_pseudonym, id, &binding, reason) {
+                    self.log_session_recovery_failure(id, &format!("binding repair ({reason}): {error:?}"));
+                }
+            }
+        }
+    }
+
     pub(crate) fn session_writer_scheduler_tick(
         &self,
         target: &cloud::CloudTarget,
@@ -971,6 +1038,7 @@ impl EngramState {
             deferred
                 .extend(self.recover_scheduled_sessions(target, &ks, store, scheduler, waiting));
         }
+        self.repair_abandoned_session_bindings(target, &ks, store, scheduler);
         let now = session_recovery_now_ms();
         for mut row in rows {
             if history_errors.contains_key(&row.session_ref) || deferred.contains(&row.session_ref)

@@ -240,15 +240,6 @@ impl DeviceLease {
             && container.handoff_to.is_none()
     }
 
-    /// Whether this process can release `session` as bound at `term`: either
-    /// it still has the local binding, or the device lease is live at that
-    /// same term, so `release` can fence the request with the generation it
-    /// reads from the cloud.
-    pub(crate) fn can_release(&self, session: [u8; 16], term: u64) -> bool {
-        self.bindings.get(&session).is_some_and(|b| b.term == term)
-            || (self.live() && self.term == term)
-    }
-
     fn publish(&self) {
         if let Some(key) = &self.key {
             ADMISSION
@@ -599,6 +590,53 @@ pub(crate) fn read(
             container,
         } => Ok((now_do_ms, container)),
         _ => Err(invalid("unexpected container read reply")),
+    }
+}
+
+/// Release an observed own binding after the caller has fenced local writes.
+/// The Worker still compares the authenticated device, lease term and instance,
+/// head sequence, and binding generation; a changed binding cannot be released.
+pub(crate) fn release_observed(
+    target: &CloudTarget,
+    account: [u8; 16],
+    device: [u8; 16],
+    session: [u8; 16],
+    binding: &Container,
+    reason: &str,
+) -> Result<(), CloudError> {
+    if binding.holder_device.0 != device || binding.released || !binding.holder_lease_unexpired {
+        return Err(invalid("release requires a live own container binding"));
+    }
+    let runtime = runtime(target, account, device);
+    let mut lease = runtime.lock().map_err(|_| invalid("device lease state unavailable"))?;
+    if binding.holder_instance_id.0 == instance_id()
+        && lease.bind_generation(session) == Some(binding.bind_gen)
+    {
+        // A lost success reply must not leave a cached admission grant open.
+        lease.invalidate(session);
+        lease.receipts.clear_session(session);
+        lease.clear_upload_metadata(session);
+    }
+    drop(lease);
+    match send(
+        target,
+        account,
+        SessionRequest::ContainerRelease {
+            session_ref: Hex(session),
+            term: binding.holder_term,
+            instance_id: binding.holder_instance_id,
+            expected_seq: binding.head.seq,
+            expected_bind_gen: binding.bind_gen,
+        },
+    )? {
+        SessionReply::ContainerReleased { bind_gen, .. } => {
+            eprintln!(
+                "engram: session {} released own cloud binding: {reason} (term {}, bind_gen {bind_gen})",
+                crate::hex16(&session), binding.holder_term,
+            );
+            Ok(())
+        }
+        _ => Err(invalid("unexpected container release reply")),
     }
 }
 

@@ -557,6 +557,26 @@ enum LeaseWrite {
 }
 
 impl EngramStore {
+    pub fn abandoned_session_binding_candidates(
+        &self,
+        after: Option<[u8; 16]>,
+        limit: u32,
+    ) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let mut query = conn.prepare(
+                "SELECT session_ref FROM session_handed_off WHERE session_ref > COALESCE(?1, X'')
+                 UNION
+                 SELECT session_ref FROM lease_state WHERE session_ref > COALESCE(?1, X'')
+                   AND state='local_only' AND loss_cause IS NOT NULL
+                 ORDER BY session_ref LIMIT ?2",
+            )?;
+            let sessions = query.query_map(params![after, limit], |row| {
+                fixed_bytes(row.get(0)?, "bad abandoned binding session ref")
+            })?.collect();
+            sessions
+        }).map_err(Into::into)
+    }
+
     pub fn clear_session_authority_v3(&self, session: [u8; 16]) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| clear_session_authority_v3_rows(conn, Some(session)))
     }
