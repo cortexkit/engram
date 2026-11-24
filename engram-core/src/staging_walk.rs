@@ -8,7 +8,8 @@ pub(super) struct WalkedFiles {
     pub(super) unrepresentable: Vec<PathBuf>,
 }
 
-/// Depth-first file walk, symlinks NOT followed (§8.1/F21 rule).
+/// Depth-first file walk. Symlinks are never followed, so a backup can't reach
+/// outside the tree it was asked to capture.
 ///
 /// The type check happens before the later open, so it narrows rather than closes
 /// the replacement race. Closing it requires opening safely and checking the
