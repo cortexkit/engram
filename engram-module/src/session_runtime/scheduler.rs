@@ -1116,11 +1116,15 @@ impl EngramState {
                         // upload. Without a free slot it waits for a later
                         // tick; a finishing job wakes the scheduler.
                         deferred.insert(session);
-                        let Some(reservation) = self.session_background.verification.reserve(
-                            session,
-                            RECOVERY_WIDTH,
-                            spawner.waits_for_slot(),
-                        ) else {
+                        let jobs = &self.session_background.verification;
+                        let Some(reservation) =
+                            jobs.reserve(session, RECOVERY_WIDTH).or_else(|| {
+                                spawner
+                                    .make_room()
+                                    .then(|| jobs.reserve(session, RECOVERY_WIDTH))
+                                    .flatten()
+                            })
+                        else {
                             continue;
                         };
                         let target = target.clone();
@@ -1291,27 +1295,22 @@ impl EngramState {
         }
     }
 
-    /// One writer tick that waits, before its uploads, for the verification
-    /// jobs it starts, so a test sees the tick's whole effect when it returns.
-    /// A walk still runs beside the tick's binds, its drain of previous-lease
-    /// waits and its handed-off releases. The daemon uses
-    /// `session_writer_scheduler_tick_detached`.
+    /// One writer tick that runs the verification jobs it starts on its own
+    /// thread before its uploads, so a test sees the tick's whole effect when
+    /// it returns. The jobs still run after the tick's binds, its drain of
+    /// previous-lease waits and its handed-off releases, as they do beside
+    /// them in the daemon, which uses `session_writer_scheduler_tick_detached`.
     #[cfg(test)]
     pub(crate) fn session_writer_scheduler_tick(
         &self,
         target: &cloud::CloudTarget,
         scheduler: &mut SessionWriterScheduler,
     ) {
-        use background::JobSpawner;
-        std::thread::scope(|scope| {
-            let spawner = background::ScopedSpawner {
-                scope,
-                state: self,
-                handles: Default::default(),
-            };
-            self.writer_tick_with(target, scheduler, &spawner);
-            spawner.settle();
-        });
+        let spawner = background::InlineSpawner {
+            state: self,
+            pending: Default::default(),
+        };
+        self.writer_tick_with(target, scheduler, &spawner);
     }
 
     /// The daemon's writer tick: verification jobs it starts run on after it

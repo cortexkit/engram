@@ -57,36 +57,23 @@ impl VerificationJobs {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Reserve one of `width` job slots for `session`. When every slot is
-    /// taken, either wait for one (`wait`) or give up. Never reserves a second
+    /// Reserve one of `width` job slots for `session`. Never reserves a second
     /// job for a session that already has one, or any job once stopping.
     pub(crate) fn reserve(
         self: &Arc<Self>,
         session: [u8; 16],
         width: usize,
-        wait: bool,
     ) -> Option<Reservation> {
         let mut state = self.state();
-        loop {
-            if state.stopping || state.running.contains(&session) {
-                return None;
-            }
-            if state.running.len() < width {
-                state.running.insert(session);
-                return Some(Reservation {
-                    jobs: Arc::clone(self),
-                    session,
-                    attempt: None,
-                });
-            }
-            if !wait {
-                return None;
-            }
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+        if state.stopping || state.running.contains(&session) || state.running.len() >= width {
+            return None;
         }
+        state.running.insert(session);
+        Some(Reservation {
+            jobs: Arc::clone(self),
+            session,
+            attempt: None,
+        })
     }
 
     fn finish(&self, session: [u8; 16], attempt: RecoveryAttempt) {
@@ -185,8 +172,9 @@ pub(crate) type VerificationJob = Box<dyn FnOnce(&EngramState) -> RecoveryAttemp
 
 /// Where the writer tick starts verification jobs.
 pub(crate) trait JobSpawner {
-    /// Whether to wait for a free job slot rather than defer the session.
-    fn waits_for_slot(&self) -> bool;
+    /// Free a job slot by finishing jobs this spawner holds back, if it can.
+    /// The daemon's spawner cannot: a session waits for a later tick instead.
+    fn make_room(&self) -> bool;
     fn spawn(&self, reservation: Reservation, job: VerificationJob);
     /// Wait for the jobs this spawner started. The daemon's spawner does not
     /// wait: its jobs outlive the tick.
@@ -209,7 +197,7 @@ pub(crate) struct DetachedSpawner {
 }
 
 impl JobSpawner for DetachedSpawner {
-    fn waits_for_slot(&self) -> bool {
+    fn make_room(&self) -> bool {
         false
     }
 
@@ -234,43 +222,47 @@ impl JobSpawner for DetachedSpawner {
     fn settle(&self) {}
 }
 
-/// Runs jobs on threads scoped to one tick and joins them before the tick's
-/// uploads. The tick still reaches its drain and handed-off releases while a
-/// walk runs, but returns only after every job it started. Tests drive ticks
-/// this way; the daemon uses `DetachedSpawner`.
+/// Holds jobs back until the tick settles them, after its binds, its drain of
+/// previous-lease waits and its handed-off releases and before its uploads,
+/// then runs them side by side and waits, so a test sees the tick's whole
+/// effect when it returns. The tick's own thread runs the first job, so the
+/// thread-local test hooks reach a lone verification. Tests drive ticks this
+/// way; the daemon uses `DetachedSpawner`.
 #[cfg(test)]
-pub(crate) struct ScopedSpawner<'scope, 'env> {
-    pub(crate) scope: &'scope std::thread::Scope<'scope, 'env>,
-    pub(crate) state: &'env EngramState,
-    pub(crate) handles: Mutex<Vec<std::thread::ScopedJoinHandle<'scope, ()>>>,
+pub(crate) struct InlineSpawner<'a> {
+    pub(crate) state: &'a EngramState,
+    pub(crate) pending: Mutex<Vec<(Reservation, VerificationJob)>>,
 }
 
 #[cfg(test)]
-impl JobSpawner for ScopedSpawner<'_, '_> {
-    fn waits_for_slot(&self) -> bool {
+impl JobSpawner for InlineSpawner<'_> {
+    fn make_room(&self) -> bool {
+        self.settle();
         true
     }
 
     fn spawn(&self, reservation: Reservation, job: VerificationJob) {
-        let state = self.state;
-        let jobs = Arc::clone(&state.session_background.verification);
-        let handle = self.scope.spawn(move || {
-            let attempt = run_job(state, &jobs, job);
-            reservation.complete(attempt);
-        });
-        self.handles
+        self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(handle);
+            .push((reservation, job));
     }
 
     fn settle(&self) {
-        let handles =
-            std::mem::take(&mut *self.handles.lock().unwrap_or_else(PoisonError::into_inner));
-        for handle in handles {
-            if let Err(panic) = handle.join() {
-                std::panic::resume_unwind(panic);
+        let state = self.state;
+        let jobs = Arc::clone(&state.session_background.verification);
+        let mut pending =
+            std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner))
+                .into_iter();
+        let Some((first, first_job)) = pending.next() else {
+            return;
+        };
+        std::thread::scope(|scope| {
+            for (reservation, job) in pending {
+                let jobs = &jobs;
+                scope.spawn(move || reservation.complete(run_job(state, jobs, job)));
             }
-        }
+            first.complete(run_job(state, &jobs, first_job));
+        });
     }
 }
