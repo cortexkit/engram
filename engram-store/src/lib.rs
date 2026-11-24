@@ -17,8 +17,7 @@
 //!   (PREPARED → INSTALLED → VALIDATED_OFFLINE → SEEDED → COMMITTED |
 //!   ROLLED_BACK).
 //! - `lease_state` — the §16.2 durable lease-state row per session
-//!   (state, classification, last token hash, in-flight acquire_id —
-//!   persisted BEFORE the corresponding network call, gate-4 S3).
+//!   (state, classification, token hash and acquire ID, persisted before network calls).
 //! - `rotation_wal` — a non-secret derivation seed plus the public signed
 //!   KEY_ROTATE intent; BMKs and recovery codes are never stored here.
 //! - `generation_seq_watermark` — the durable high-water mark reserved before
@@ -1425,6 +1424,7 @@ const MIGRATIONS: &[Migration] = &[
         statements: include_str!("session_verified_head.sql"),
     },
     session_verified_head::IDLE_RELEASE_MIGRATION,
+    session_verified_head::LEASE_TRANSITION_MIGRATION,
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.

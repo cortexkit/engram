@@ -10,6 +10,120 @@ impl Drop for RecoveryClock {
     }
 }
 
+fn observe_lease_updates(path: &std::path::Path) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE observed_lease_updates(session_ref BLOB NOT NULL);
+         CREATE TRIGGER observe_lease_updates AFTER UPDATE ON lease_state
+         BEGIN INSERT INTO observed_lease_updates VALUES(NEW.session_ref); END;",
+    )
+    .unwrap();
+    db
+}
+
+fn observed_lease_updates(db: &rusqlite::Connection) -> Vec<[u8; 16]> {
+    db.prepare("SELECT session_ref FROM observed_lease_updates ORDER BY session_ref")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn renewal_tick_writes_only_covered_lease_rows_real_worker() {
+    use engram_store::LeaseState;
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"renewal-writes!!";
+    let Some((_worker, path, state, target, _)) = session_fix_worker(id) else {
+        return;
+    };
+    let store = state.store.as_ref().unwrap();
+    let mut active = (1..=15).map(|i| [i; 16]).collect::<Vec<_>>();
+    active.push(id);
+    for session in &active {
+        session_fix_acquire(&state, &target, *session);
+    }
+    door_admit(&state, id, 0, b"busy").unwrap();
+    for session in &active {
+        let mut row = store.get_lease_state(*session).unwrap().unwrap();
+        assert_eq!(row.state, LeaseState::Active);
+        row.renewal_deadline_unix_ms = None;
+        store.put_lease_state(&row).unwrap();
+    }
+
+    let mut unbound = store.get_lease_state(id).unwrap().unwrap();
+    unbound.session_ref = [0x81; 16];
+    store.put_lease_state(&unbound).unwrap();
+    let local = [0x82; 16];
+    session_fix_acquire(&state, &target, local);
+    let mut local_row = store.get_lease_state(local).unwrap().unwrap();
+    local_row.state = LeaseState::LocalOnly;
+    local_row.renewal_deadline_unix_ms = None;
+    store.put_lease_state(&local_row).unwrap();
+
+    let mut db = observe_lease_updates(&path);
+    let tx = db.transaction().unwrap();
+    for n in 1..=550_u16 {
+        let mut session = [0x83; 16];
+        session[..2].copy_from_slice(&n.to_le_bytes());
+        tx.execute(
+            "INSERT INTO lease_state(session_ref,state,updated_at) VALUES(?1,'inactive',0)",
+            [session],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let row_count = store.lease_states().unwrap().len();
+    assert_eq!(row_count, 568);
+    let outcome = state.session_renewal_tick_with_target(&mut None, || Some(target.clone()));
+    assert!(matches!(
+        outcome,
+        session::renewal::Outcome::Scheduled { .. }
+    ));
+
+    let written = observed_lease_updates(&db);
+    println!(
+        "renewal tick: {} lease_state UPDATEs for {row_count} rows",
+        written.len()
+    );
+    assert_eq!(written.len(), active.len());
+    assert_eq!(written, active);
+    for session in active {
+        let row = store.get_lease_state(session).unwrap().unwrap();
+        assert!(row.renewal_deadline_unix_ms.is_some());
+    }
+    drop(db);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn renewal_deadline_refresh_skips_equal_values() {
+    use crate::session_runtime::scheduler::refresh_renewal_deadlines;
+    let (path, state) = ceremony_test_state();
+    let store = state.store.as_ref().unwrap();
+    let db = observe_lease_updates(&path);
+    let session = [0x91; 16];
+    db.execute(
+        "INSERT INTO lease_state(session_ref,state,updated_at,renewal_deadline_unix_ms)
+         VALUES(?1,'active',0,123)",
+        [session],
+    )
+    .unwrap();
+    let row = store.get_lease_state(session).unwrap().unwrap();
+    refresh_renewal_deadlines(store, [&row], 123).unwrap();
+    assert!(observed_lease_updates(&db).is_empty());
+    refresh_renewal_deadlines(store, [&row], 124).unwrap();
+    assert_eq!(observed_lease_updates(&db), [session]);
+    drop(db);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 fn recover_previous_instance(lease_state: engram_store::LeaseState, sibling: bool) {
     use engram_store::LeaseState;
     let _kdf = kdf();

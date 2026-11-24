@@ -586,8 +586,8 @@ impl EngramStore {
     /// term) without deleting the session's verified-head receipt: the stored
     /// record of the exact cloud head this computer last verified or wrote.
     /// That receipt lets the next acquire skip downloading the whole history
-    /// when the cloud head is unchanged. Other handoff and inactive writes
-    /// still delete it. The guard row that marks this write exists only
+    /// when the cloud head is unchanged. Other transitions into Handoff or
+    /// Inactive still delete it. The guard row that marks this write exists only
     /// inside this transaction.
     pub fn compare_idle_lease_release(
         &self,

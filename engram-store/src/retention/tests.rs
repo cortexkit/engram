@@ -532,6 +532,41 @@ fn history_receipt_idle_release_guard_is_transaction_local() {
 }
 
 #[test]
+fn history_receipt_survives_renewal_deadline_write_after_idle_release() {
+    for state in [LeaseState::Inactive, LeaseState::Handoff] {
+        let f = Fixture::new();
+        let s = &f.store;
+        let receipt = install_history_receipt(s);
+        let active = s.get_lease_state(SESSION).unwrap().unwrap();
+        let mut handoff = active.clone();
+        handoff.state = LeaseState::Handoff;
+        assert!(s.compare_idle_lease_release(&active, &handoff).unwrap());
+        let mut released = handoff.clone();
+        if state == LeaseState::Inactive {
+            released.state = state;
+            assert!(s.compare_idle_lease_release(&handoff, &released).unwrap());
+        }
+        let raw_receipt = || {
+            s.inner
+                .with_conn(|conn| session_verified_head::read(conn, SESSION))
+                .unwrap()
+        };
+        assert_eq!(raw_receipt().as_ref(), Some(&receipt));
+
+        // A deadline update must be harmless even if a caller attempts it
+        // after the lease has entered handoff or inactive.
+        let mut renewed = released.clone();
+        renewed.renewal_deadline_unix_ms = Some(123);
+        assert!(s.compare_lease_state(&released, &renewed).unwrap());
+        assert_eq!(s.get_lease_state(SESSION).unwrap().as_ref(), Some(&renewed));
+        assert!(
+            raw_receipt().as_ref() == Some(&receipt),
+            "renewal deadline write lost the receipt for {state:?}"
+        );
+    }
+}
+
+#[test]
 fn local_authority_append_is_atomic_and_fenced_without_a_lease() {
     let f = Fixture::new();
     let s = &f.store;
