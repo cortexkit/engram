@@ -283,6 +283,202 @@ fn capture_history_log<T>(wake: impl FnOnce() -> T) -> (T, Vec<String>) {
     )
 }
 
+const WRITER_INITIAL_HISTORY: &[u8] = b"initial history";
+const WRITER_RECORD_BYTES: usize = 512 * 1024;
+
+fn publish_and_prune_writer_history(
+    worker: &engram_worker_harness::WorkerHarness,
+    state: &EngramState,
+    target: &cloud::CloudTarget,
+    id: [u8; 16],
+) -> u64 {
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+
+    let ks = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    session_fix_acquire(state, target, id);
+    session_fix_pub(state, id, engram_store::LeasePubOk::Ok);
+    door_admit(state, id, 0, WRITER_INITIAL_HISTORY).unwrap();
+    session_idle_settle(state, target, id);
+    assert!(store.session_history_receipt(id).unwrap().is_some());
+
+    // Hit the ordinary writer's production slab limit before settling its
+    // remaining tail, so there is an uploaded WAL prefix to reclaim.
+    let mut offset = WRITER_INITIAL_HISTORY.len() as u64;
+    for _ in 0..12 {
+        door_admit(state, id, offset, &vec![b'x'; WRITER_RECORD_BYTES]).unwrap();
+        offset += WRITER_RECORD_BYTES as u64;
+    }
+    state.drive_session_writer(target, &ks, id, false).unwrap();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    observed.ensure_worker_token(&ks).unwrap();
+    session::device_lease::alias_fixture(&observed, ks.account_id, ks.device_pseudonym);
+    let mut lost_cas = false;
+    proxy.set_fault(Some(Box::new(move |r| {
+        if !lost_cas
+            && r.json_body
+                .as_ref()
+                .is_some_and(|body| body["operation"] == "v3.session_cas")
+        {
+            lost_cas = true;
+            return Some(ProxyFault::DropResponse);
+        }
+        None
+    })));
+    session_idle_settle(state, &observed, id);
+    assert!(proxy.take_requests().iter().any(|r| r
+        .json_body
+        .as_ref()
+        .is_some_and(|body| body["operation"] == "v3.session_cas")));
+    let (first, _) = store.session_wal_held_range(id).unwrap().unwrap();
+    assert!(first > 1, "ordinary folds did not prune the uploaded WAL");
+    assert_eq!(store.writer_uploaded_through(id).unwrap(), Some(13));
+    offset
+}
+
+fn assert_exact_writer_history(id: [u8; 16], slab_gets: usize, lines: &[String]) {
+    assert_eq!(
+        slab_gets, 0,
+        "verification replayed folded history: {lines:?}"
+    );
+    assert_eq!(
+        lines,
+        [format!(
+            "engram: session {} history verification exact-head: confirmed own head and local stream digests match",
+            hex16(&id)
+        )]
+    );
+}
+
+#[test]
+fn writer_history_survives_lost_cas_reply_at_idle_wake_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"writer-idle-wake";
+    let Some((worker, path, state, target, _)) = session_fix_worker_with_bindings(
+        id,
+        engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let offset = publish_and_prune_writer_history(&worker, &state, &target, id);
+    let slabs = idle_wake_slab_paths(&target, &state.enrollment().unwrap(), id);
+    release_for_idle_wake(&state, &target, id);
+    let proxy = observe_idle_wake(&worker, &state, &target);
+    let (wake, lines) = capture_history_log(|| door_admit(&state, id, offset, b"wake"));
+    assert_eq!(wake.unwrap_err()["error"], "lease_acquiring");
+    assert_eq!(
+        door_admit(&state, id, offset, b"wake").unwrap()["durableOffset"],
+        offset + 4
+    );
+    let slab_gets = count_idle_wake_slab_gets(&proxy, &slabs);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+    assert_exact_writer_history(id, slab_gets, &lines);
+}
+
+#[test]
+fn writer_history_survives_lost_cas_reply_at_restart_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"writer-restart!!";
+    let Some((worker, path, state, target, _)) = session_fix_worker_with_bindings(
+        id,
+        engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let _clock = RecoveryClock;
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x12; 16]));
+    publish_and_prune_writer_history(&worker, &state, &target, id);
+    let ks = state.enrollment().unwrap();
+    let slabs = idle_wake_slab_paths(&target, &ks, id);
+    let old_term = state
+        .store
+        .as_ref()
+        .unwrap()
+        .get_lease_state(id)
+        .unwrap()
+        .unwrap()
+        .classification_term;
+
+    drop(state);
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+    let (path, restarted) = ceremony_test_state_at(path);
+    let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt, None);
+    let ((), lines) = capture_history_log(|| {
+        restarted.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
+    });
+    let row = restarted
+        .store
+        .as_ref()
+        .unwrap()
+        .get_lease_state(id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, engram_store::LeaseState::Active);
+    assert!(row.classification_term > old_term);
+    let slab_gets = count_idle_wake_slab_gets(&proxy, &slabs);
+    drop(restarted);
+    std::fs::remove_dir_all(path).unwrap();
+    assert_exact_writer_history(id, slab_gets, &lines);
+}
+
+#[test]
+fn writer_history_full_walks_on_forced_take_after_lost_cas_reply_real_worker() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"writer-forced!!!";
+    let Some((worker, path, state, target, mut params)) = session_fix_worker_with_bindings(
+        id,
+        engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    publish_and_prune_writer_history(&worker, &state, &target, id);
+    let slabs = idle_wake_slab_paths(&target, &state.enrollment().unwrap(), id);
+    let proxy = observe_idle_wake(&worker, &state, &target);
+    params["workerUrl"] = json!(proxy.url());
+    params["confirm"] = json!(true);
+
+    let (taken, lines) = capture_history_log(|| state.session_force_take(&params));
+    assert_eq!(taken.unwrap()["leaseState"], "active");
+    let slab_gets = count_idle_wake_slab_gets(&proxy, &slabs);
+    assert!(
+        slab_gets > 0,
+        "forced take reused folded history: {lines:?}"
+    );
+    assert_eq!(
+        lines,
+        [format!(
+            "engram: session {} history verification full walk: full verification required for this acquisition",
+            hex16(&id)
+        )]
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn idle_wake_reuses_exact_head_without_slab_gets_real_worker() {
     let _kdf = kdf();
@@ -358,15 +554,18 @@ fn idle_wake_walks_slabs_after_foreign_write_real_worker() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let id = *b"idle-peer-write!";
-    let Some((worker, path, state, target, params)) = session_fix_worker(id) else {
+    let Some((worker, path, state, target, params)) = session_fix_worker_with_bindings(
+        id,
+        engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        },
+    ) else {
         return;
     };
     let foreign_ks = super::fold::fold_scale_worker::second_device(&worker, &state);
     let ks = state.enrollment().unwrap();
-    session_fix_acquire(&state, &target, id);
-    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
-    door_admit(&state, id, 0, b"aa").unwrap();
-    session_idle_settle(&state, &target, id);
+    let offset = publish_and_prune_writer_history(&worker, &state, &target, id);
     let receipt = state
         .store
         .as_ref()
@@ -387,7 +586,7 @@ fn idle_wake_walks_slabs_after_foreign_write_real_worker() {
     foreign.session_register(&params).unwrap();
     session_fix_acquire(&foreign, &foreign_target, id);
     session_fix_pub(&foreign, id, engram_store::LeasePubOk::Ok);
-    door_admit(&foreign, id, 2, b"bb").unwrap();
+    door_admit(&foreign, id, offset, b"bb").unwrap();
     session_idle_settle(&foreign, &foreign_target, id);
     release_for_idle_wake(&foreign, &foreign_target, id);
     let (_, cloud_head) = read_current_session_token(&target, &ks, id)
@@ -398,7 +597,7 @@ fn idle_wake_walks_slabs_after_foreign_write_real_worker() {
 
     let slabs = idle_wake_slab_paths(&target, &ks, id);
     let proxy = observe_idle_wake(&worker, &state, &target);
-    let (wake, lines) = capture_history_log(|| door_admit(&state, id, 2, b"cc"));
+    let (wake, lines) = capture_history_log(|| door_admit(&state, id, offset, b"cc"));
     assert_eq!(wake.unwrap_err()["error"], "lease_acquiring");
     assert!(count_idle_wake_slab_gets(&proxy, &slabs) > 0);
     assert_eq!(
@@ -409,8 +608,8 @@ fn idle_wake_walks_slabs_after_foreign_write_real_worker() {
         )]
     );
     assert_eq!(
-        door_admit(&state, id, 4, b"cc").unwrap()["durableOffset"],
-        6
+        door_admit(&state, id, offset + 2, b"cc").unwrap()["durableOffset"],
+        offset + 4
     );
     drop(foreign);
     drop(state);
@@ -436,13 +635,16 @@ fn idle_wake_for_trim_walks_slabs_real_worker() {
     };
     let ks = state.enrollment().unwrap();
     let store = state.store.as_ref().unwrap();
-    session_fix_acquire(&state, &target, id);
-    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
-    door_admit(&state, id, 0, b"aa").unwrap();
-    door_admit(&state, id, 2, b"bb").unwrap();
-    session_idle_settle(&state, &target, id);
+    publish_and_prune_writer_history(&worker, &state, &target, id);
+    let floor = WRITER_INITIAL_HISTORY.len() as u64;
     store
-        .declare_session_checkpoint(id, "reserved:mc", 2, 4, 3)
+        .declare_session_checkpoint(
+            id,
+            "reserved:mc",
+            floor,
+            floor + WRITER_RECORD_BYTES as u64,
+            3,
+        )
         .unwrap();
     assert!(store.session_history_receipt(id).unwrap().is_some());
     release_for_idle_wake(&state, &target, id);
@@ -454,7 +656,7 @@ fn idle_wake_for_trim_walks_slabs_real_worker() {
             &state,
             "reserved:mc",
             "session.trim",
-            &json!({"sessionRef": hex16(&id), "floor": 2}),
+            &json!({"sessionRef": hex16(&id), "floor": floor}),
         )
     };
     let (wake, lines) = capture_history_log(trim);
@@ -466,7 +668,7 @@ fn idle_wake_for_trim_walks_slabs_real_worker() {
             .any(|line| line.contains("history verification full walk:")),
         "{lines:?}"
     );
-    assert_eq!(trim().unwrap()["requestedFloor"], 2);
+    assert_eq!(trim().unwrap()["requestedFloor"], floor);
     assert!(store.session_history_receipt(id).unwrap().is_none());
     drop(state);
     std::fs::remove_dir_all(path).unwrap();

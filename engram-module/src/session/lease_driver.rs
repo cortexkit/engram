@@ -1349,10 +1349,10 @@ impl CloudTokenCasPublisher<'_> {
             .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;
         // Exact readback handles a reply lost after CAS committed, without
         // attempting another claim for an object already named by the head.
-        let (_, current) =
+        let (_, previous) =
             super::device_lease::read(&self.target, self.account_id, self.session_ref)
                 .map_err(upload_cloud_error)?;
-        if current.as_ref().is_some_and(|c| {
+        if previous.as_ref().is_some_and(|c| {
             c.head.seq == seq
                 && c.head.token_object_id == Some(Hex(object))
                 && c.head.token_digest == Some(Hex(digest))
@@ -1489,20 +1489,45 @@ impl CloudTokenCasPublisher<'_> {
                     .expect("device lease")
                     .traffic(started);
                 let history =
-                    self.writer_history_receipt(&request, current.as_ref(), hash, closure_digest);
+                    self.writer_history_receipt(&request, previous.as_ref(), hash, closure_digest);
                 self.record_v3_cas(&request, history.as_ref())
             }
             Err(error) => {
                 let (_, current) =
                     super::device_lease::read(&self.target, self.account_id, self.session_ref)
                         .map_err(upload_cloud_error)?;
-                if current.is_some_and(|c| {
+                if let Some(confirmed) = current.filter(|c| {
                     c.head.seq == seq
                         && c.head.token_object_id == Some(Hex(object))
                         && c.head.token_digest == Some(Hex(digest))
                         && c.head.header_hash == Some(Hex(hash))
                 }) {
-                    self.record_v3_cas(&request, None)
+                    // The exact head and closure prove this send committed.
+                    // Reuse its predecessor proof only if the container has
+                    // not changed hands since we sent the CAS.
+                    let history = if confirmed.closure_digest == Hex(closure_digest)
+                        && confirmed.holder_device == Hex(self.keystore.device_pseudonym)
+                        && confirmed.holder_term == term
+                        && confirmed.holder_instance_id == Hex(instance)
+                        && !confirmed.released
+                        && confirmed.handoff_to.is_none()
+                        && confirmed.cut_id.is_none()
+                        && !confirmed.parked
+                        && !confirmed.forked
+                        && previous
+                            .as_ref()
+                            .is_some_and(|c| c.bind_gen == confirmed.bind_gen)
+                    {
+                        self.writer_history_receipt(
+                            &request,
+                            previous.as_ref(),
+                            hash,
+                            closure_digest,
+                        )
+                    } else {
+                        None
+                    };
+                    self.record_v3_cas(&request, history.as_ref())
                 } else {
                     let error = upload_cloud_error(error);
                     if error == UploadError::ClaimExpired {
@@ -1571,9 +1596,9 @@ impl CloudTokenCasPublisher<'_> {
         if header.body.holder != device || !header.verify(&key) {
             return None;
         }
-        // A successful compare-and-swap proves the Worker checked our upload receipts
-        // for every added object. A previous head is reusable only if its
-        // own receipt still proves the unchanged prefix in our local index.
+        // A committed compare-and-swap proves the cloud checked upload receipts
+        // for every added object. A previous head is reusable only if its own
+        // receipt still proves the unchanged prefix in our local index.
         let from = if header.body.token_seq == 1 && previous.is_none_or(|c| c.head.seq == 0) {
             0
         } else {
