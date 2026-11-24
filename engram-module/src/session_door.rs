@@ -135,7 +135,7 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
     },
     RetentionRefusal {
         code: "lease_acquiring",
-        methods: &[ADMIT],
+        methods: &[ADMIT, COVER],
         meaning: "Lease acquisition is ambiguous or takeover verification is pending; clears after acquisition and import finish.",
         next: RefusalNext::Retry,
     },
@@ -331,6 +331,12 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
         methods: &[TRIM],
         meaning: "This device handed the container to another device; trim on the new holder.",
         next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "lease_acquiring",
+        methods: &[CHECKPOINT, TRIM],
+        meaning: "History verification is pending; retry after the scheduler finishes.",
+        next: RefusalNext::Retry,
     },
     RetentionRefusal {
         code: "lease_not_active",
@@ -831,8 +837,12 @@ fn trim(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     if let Some(row) = store.get_lease_state(session_ref).map_err(storage)? {
         if crate::idle_released(store, &row).map_err(storage)? {
             let lane = state.session_lane_for(session_ref);
-            let _lane = lane.lock().map_err(storage)?;
-            writable(state, session_ref).map_err(|_| refusal("lease_not_active"))?;
+            let guard = lane
+                .lock_for_door()
+                .map_err(storage)?
+                .ok_or_else(|| refusal("lease_acquiring"))?;
+            require_writable_using(state, session_ref, LeaseAccess::Acquire(None), Some(&guard))
+                .map_err(|_| refusal("lease_not_active"))?;
         }
     }
     // Serialize a new trim request with idle release's final local checks.
@@ -861,7 +871,7 @@ pub(crate) fn require_writable_lease(
     session_ref: [u8; 16],
     supplied: Option<crate::cloud::CloudTarget>,
 ) -> Result<()> {
-    require_writable_using(state, session_ref, LeaseAccess::Acquire(supplied))
+    require_writable_using(state, session_ref, LeaseAccess::Acquire(supplied), None)
 }
 
 pub(crate) fn require_admit_lease(
@@ -869,15 +879,16 @@ pub(crate) fn require_admit_lease(
     session_ref: [u8; 16],
     supplied: Option<crate::cloud::CloudTarget>,
 ) -> Result<()> {
-    require_writable_using(state, session_ref, LeaseAccess::Admit(supplied))
+    require_writable_using(state, session_ref, LeaseAccess::Admit(supplied), None)
 }
 
 fn require_writable_using(
     state: &EngramState,
     session_ref: [u8; 16],
     access: LeaseAccess,
+    door_lane: Option<&crate::session_runtime::lane::UploadGuard<'_>>,
 ) -> Result<()> {
-    match writable_using(state, session_ref, access)? {
+    match writable_using(state, session_ref, access, door_lane)? {
         Some(WriteAuthority::Lease { .. }) => Ok(()),
         _ => Err(refusal("lease_unavailable")),
     }
@@ -900,7 +911,9 @@ fn writable_using(
     state: &EngramState,
     session_ref: [u8; 16],
     access: LeaseAccess,
+    door_lane: Option<&crate::session_runtime::lane::UploadGuard<'_>>,
 ) -> Result<Option<WriteAuthority>> {
+    use crate::session_runtime::lane::DoorVerification;
     let Some(ks) = checked_enrollment(state)? else {
         return Ok(Some(WriteAuthority::Local));
     };
@@ -931,8 +944,28 @@ fn writable_using(
     if store.backup_wipe_unfinished().map_err(storage)? {
         return Err(refusal("lease_acquiring"));
     }
+    if let Some(guard) = door_lane.filter(|_| lease == LeaseState::TakeoverVerify) {
+        // The scheduler discovers persisted verification work on restart,
+        // including sessions that still need this process to bind the lease.
+        guard.wake_scheduler_on_release();
+        return Err(refusal("lease_acquiring"));
+    }
     let target = supplied
-        .or_else(|| state.cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref()))
+        .or_else(|| {
+            if let Some(guard) = door_lane {
+                // A stale enrollment head can require replaying signed
+                // changes to the account and its device roster. The scheduler
+                // can do that; the door may only mint a token.
+                let target = state.cloud_target_for_publish(&Value::Null).ok()??;
+                if target.ensure_worker_token(&ks).is_err() {
+                    guard.wake_scheduler_on_release();
+                    return None;
+                }
+                Some(target)
+            } else {
+                state.cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+            }
+        })
         .ok_or_else(|| {
             refusal(if lease == LeaseState::TakeoverVerify {
                 "lease_acquiring"
@@ -981,7 +1014,8 @@ fn writable_using(
     // lease term, but a released or expired lease still leaves the container
     // free. The driver records foreign_holder only for another device's
     // unexpired lease, so retry once when no such loss was recorded.
-    if acquired.is_err()
+    if door_lane.is_none()
+        && acquired.is_err()
         && driver.state().lease == engram_core::cloud::session_lease::LeaseState::LocalOnly
         && store
             .lease_loss_cause(session_ref)
@@ -1010,11 +1044,23 @@ fn writable_using(
             {
                 return Err(refusal("lease_acquiring"));
             }
-            state
-                .verify_foreign_session(&target, &ks, session_ref)
-                .map_err(route_error)?;
+            if let Some(guard) = door_lane {
+                guard.queue_verification(DoorVerification::ForeignHolder);
+            } else {
+                state
+                    .verify_foreign_session(&target, &ks, session_ref)
+                    .map_err(route_error)?;
+            }
             return Err(refusal("lease_held_elsewhere"));
         }
+        return Err(refusal("lease_acquiring"));
+    }
+    if let Some(guard) = door_lane {
+        guard.queue_verification(if verify_idle_wake {
+            DoorVerification::IdleWake
+        } else {
+            DoorVerification::Takeover
+        });
         return Err(refusal("lease_acquiring"));
     }
     if verify_idle_wake {
@@ -1088,7 +1134,7 @@ fn admit_locally(
         .keystore
         .as_ref()
         .map(crate::keystore::KeystoreFile::subscribe_enrollment_changes);
-    let Some(authority) = writable_using(state, session_ref, LeaseAccess::CheckOnly)? else {
+    let Some(authority) = writable_using(state, session_ref, LeaseAccess::CheckOnly, None)? else {
         return Ok(None);
     };
     let enrollment_fence = state
@@ -1191,6 +1237,11 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
         return crate::cut_ops::execute(state, stream, method, params);
     }
     let session_ref = EngramState::session_ref(params).map_err(|_| invalid_field("sessionRef"))?;
+    if matches!(method, ADMIT | COVER | CHECKPOINT | TRIM)
+        && state.session_verification_pending(session_ref)
+    {
+        return Err(refusal("lease_acquiring"));
+    }
     match method {
         "session.admit" => {
             let from = number(params, "fromOffset")?;
@@ -1211,8 +1262,11 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
             // it takes the upload lane like every other lease driver and may
             // wait for a writer pass. Only this path can.
             let lane = state.session_lane_for(session_ref);
-            let _lane = lane.lock().map_err(storage)?;
-            writable_using(state, session_ref, LeaseAccess::Admit(None))?;
+            let guard = lane
+                .lock_for_door()
+                .map_err(storage)?
+                .ok_or_else(|| refusal("lease_acquiring"))?;
+            writable_using(state, session_ref, LeaseAccess::Admit(None), Some(&guard))?;
             admit_locally(state, session_ref, stream, from, &bytes)?
                 .ok_or_else(|| refusal("lease_unavailable"))
         }
@@ -1227,7 +1281,10 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
                 return offset_reply(state, session_ref, stream, false);
             }
             let lane = state.session_lane_for(session_ref);
-            let _lane = lane.lock().map_err(storage)?;
+            let _lane = lane
+                .lock_for_door()
+                .map_err(storage)?
+                .ok_or_else(|| refusal("lease_acquiring"))?;
             let Some(ks) = checked_enrollment(state)? else {
                 return offset_reply(state, session_ref, stream, false);
             };

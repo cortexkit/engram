@@ -1,5 +1,6 @@
 pub(crate) mod door;
 pub(crate) mod fold;
+pub(crate) mod lane;
 pub(crate) mod lease;
 pub(crate) mod scheduler;
 pub(crate) mod takeover;

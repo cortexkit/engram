@@ -267,8 +267,9 @@ pub(crate) struct EngramState {
     /// sequence numbers and go in the next pass.
     /// Entries are never removed. A lifecycle clear uses the registry to
     /// also fence first acquisitions that don't have a lease row yet.
-    pub(crate) session_lane:
-        std::sync::Mutex<std::collections::HashMap<[u8; 16], Arc<std::sync::Mutex<()>>>>,
+    pub(crate) session_lane: std::sync::Mutex<
+        std::collections::HashMap<[u8; 16], Arc<crate::session_runtime::lane::SessionLane>>,
+    >,
     /// Per-session handoff fence (`session_handoff_fence_for`). It keeps door
     /// admits and new trim requests out of a lease release's final window: from
     /// the handoff's last read of the local WAL end, which it compares with
