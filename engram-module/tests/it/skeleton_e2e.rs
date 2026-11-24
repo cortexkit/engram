@@ -1153,26 +1153,20 @@ async fn fleet_discovery_backup() {
             "entryId": "alphamod/scratch", "class": "Excluded", "reason": "temporary diagnostics",
             "pathPresent": false
         })));
-    assert_eq!(
-        status["result"]["lastGeneration"]["skippedEntries"], 2,
-        "{status}"
-    );
-    assert_eq!(
-        status["result"]["lastGeneration"]["skips"][0]["entryId"],
-        "alphamod/scratch"
-    );
-    assert_eq!(
-        status["result"]["lastGeneration"]["skips"][0]["cause"],
-        "excluded_path_absent"
-    );
-    assert_eq!(
-        status["result"]["lastGeneration"]["skips"][1]["entryId"],
-        "repo"
-    );
-    assert_eq!(
-        status["result"]["lastGeneration"]["skips"][1]["cause"],
-        "entorhinal_unavailable"
-    );
+    let last_generation = &status["result"]["lastGeneration"];
+    assert_eq!(last_generation["skippedEntries"], 3, "{status}");
+    let skips = last_generation["skips"].as_array().unwrap();
+    for (entry_id, cause) in [
+        ("alphamod/scratch", "excluded_path_absent"),
+        ("engram/settings", "settings_source_absent"),
+        ("repo", "entorhinal_unavailable"),
+    ] {
+        let skip = skips
+            .iter()
+            .find(|skip| skip["entryId"] == entry_id)
+            .unwrap_or_else(|| panic!("missing skip for {entry_id}: {status}"));
+        assert_eq!(skip["cause"], cause, "{entry_id}: {status}");
+    }
 
     // Restore alpha's entry into a fresh root.
     let restore_root = daemon.temp_dir.join("fleet-restored");
