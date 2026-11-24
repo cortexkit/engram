@@ -1261,12 +1261,36 @@ impl EngramStore {
         }).map_err(Into::into)
     }
 
+    /// Sessions this computer handed off and has not taken back, in key order
+    /// after `after`. Callers recheck the latch under the session lane.
+    pub fn handed_off_binding_candidates(
+        &self,
+        after: Option<[u8; 16]>,
+        limit: u32,
+    ) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT session_ref FROM session_handed_off WHERE session_ref > COALESCE(?1, X'')
+                     ORDER BY session_ref LIMIT ?2",
+                )?;
+                let sessions = query
+                    .query_map(params![after, limit], |row| {
+                        fixed_bytes(row.get(0)?, "bad handed-off session ref")
+                    })?
+                    .collect();
+                sessions
+            })
+            .map_err(Into::into)
+    }
+
     pub fn hub_handoff_pending(&self, step: &HubHandoffStep) -> Result<bool, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
                 conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_hub_handoff_progress
-             WHERE cut_id=?1 AND session_ref=?2 AND state IN ('in_progress','failed'))",
+                    "SELECT EXISTS(SELECT 1 FROM session_hub_handoff_progress AS h
+             JOIN session_handed_off AS l ON l.session_ref=h.session_ref AND l.cut_id=h.cut_id
+             WHERE h.cut_id=?1 AND h.session_ref=?2 AND h.state IN ('in_progress','failed'))",
                     params![step.cut_id, step.session_ref],
                     |r| r.get(0),
                 )
@@ -1286,11 +1310,12 @@ impl EngramStore {
                 params![step.cut_id, step.session_ref, result.state(), (result == HubHandoffResult::Unavailable).then_some("unavailable")],
             )?;
             if updated != 0 && matches!(result, HubHandoffResult::Released | HubHandoffResult::TakenOver) {
-                // Close the local authority only for the term this job recorded.
+                // The current source latch, not the term at seal time, fences
+                // local writes. A delayed job must not close a returned session.
                 let closed = conn.execute(
                     "UPDATE lease_state SET state='local_only',acquire_id=NULL,renewal_deadline_unix_ms=NULL,loss_cause=?3,forced=0
-                     WHERE session_ref=?1 AND classification_term=?2",
-                    params![step.session_ref, step.lease_term, if result == HubHandoffResult::TakenOver { "foreign_holder" } else { "expired" }],
+                     WHERE session_ref=?1 AND EXISTS (SELECT 1 FROM session_handed_off WHERE session_ref=?1 AND cut_id=?2)",
+                    params![step.session_ref, step.cut_id, if result == HubHandoffResult::TakenOver { "foreign_holder" } else { "expired" }],
                 )?;
                 if closed != 0 {
                     clear_session_authority_v3_rows(conn, Some(step.session_ref))?;

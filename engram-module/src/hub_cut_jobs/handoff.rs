@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use engram_core::cloud::v3::session::{Container, Hex, SessionReply, SessionRequest};
+use engram_core::cloud::v3::session::Container;
 use engram_store::{
     hub_cuts::{HubHandoffResult as Outcome, HubHandoffStep},
     EngramStore,
@@ -45,7 +45,7 @@ impl RetrySchedule {
     }
 
     fn record(&mut self, key: StepKey, outcome: Outcome, now: Instant) {
-        if matches!(outcome, Outcome::Pending | Outcome::Unavailable) {
+        if outcome == Outcome::Unavailable {
             let delay = self
                 .steps
                 .get(&key)
@@ -69,7 +69,7 @@ impl RetrySchedule {
 trait Binding {
     fn device(&self) -> [u8; 16];
     fn read(&mut self, session: [u8; 16]) -> Result<Option<Container>, ()>;
-    fn release(&mut self, session: [u8; 16], term: u64, binding: &Container) -> Result<(), ()>;
+    fn release(&mut self, session: [u8; 16], binding: &Container) -> Result<(), ()>;
 }
 
 struct CloudBinding {
@@ -89,47 +89,20 @@ impl Binding for CloudBinding {
             .map_err(|_| ())
     }
 
-    fn release(&mut self, session: [u8; 16], term: u64, binding: &Container) -> Result<(), ()> {
-        if binding.holder_instance_id.0 == device_lease::instance_id() {
-            let runtime = device_lease::runtime(&self.target, self.account, self.device);
-            let mut lease = runtime.lock().map_err(|_| ())?;
-            if lease.can_release(session, term) {
-                return lease
-                    .release(
-                        &self.target,
-                        self.account,
-                        session,
-                        term,
-                        Some(binding.bind_gen),
-                    )
-                    .map_err(|_| ());
-            }
-        }
-        // Device terms identify an instance for the authenticated holder. The
-        // instance from the matching-term read lets a restart finish the old
-        // release. Head and bind generation still fence a concurrent change.
-        match device_lease::send(
+    fn release(&mut self, session: [u8; 16], binding: &Container) -> Result<(), ()> {
+        device_lease::release_observed(
             &self.target,
             self.account,
-            SessionRequest::ContainerRelease {
-                session_ref: Hex(session),
-                term,
-                instance_id: binding.holder_instance_id,
-                expected_seq: binding.head.seq,
-                expected_bind_gen: binding.bind_gen,
-            },
-        ) {
-            Ok(SessionReply::ContainerReleased { .. }) => Ok(()),
-            _ => Err(()),
-        }
+            self.device,
+            session,
+            binding,
+            "hub cut handoff",
+        )
+        .map_err(|_| ())
     }
 }
 
-fn release(
-    step: &HubHandoffStep,
-    term: u64,
-    binding: &mut impl Binding,
-) -> (Outcome, Option<String>) {
+fn release(step: &HubHandoffStep, binding: &mut impl Binding) -> (Outcome, Option<String>) {
     let found = match binding.read(step.session_ref) {
         Ok(Some(found)) if !found.released && found.holder_lease_unexpired => found,
         Ok(_) => return (Outcome::Released, None),
@@ -138,21 +111,18 @@ fn release(
     if found.holder_device.0 != binding.device() {
         return (Outcome::TakenOver, None);
     }
-    if found.holder_term != term {
-        let detail = format!(
-            "Hub handoff for session {} recorded lease term {term}, but this device holds term {}",
-            crate::hex16(&step.session_ref),
-            found.holder_term,
-        );
-        return (Outcome::Pending, Some(detail));
-    }
-    let outcome = match binding.release(step.session_ref, term, &found) {
-        Ok(()) => Outcome::Released,
+    match binding.release(step.session_ref, &found) {
+        Ok(()) => (Outcome::Released, None),
         // Includes a moved head or changed binding. The next pass starts with
         // a fresh signed read, so a lost success reply is safe too.
-        Err(()) => Outcome::Unavailable,
-    };
-    (outcome, None)
+        Err(()) => (
+            Outcome::Unavailable,
+            Some(format!(
+            "Hub handoff could not confirm release for session {} at lease term {}, bind_gen {}",
+            crate::hex16(&step.session_ref), found.holder_term, found.bind_gen,
+        )),
+        ),
+    }
 }
 
 pub(crate) fn pass(
@@ -204,7 +174,8 @@ fn pass_with(
         let Ok(_lane) = lane.try_lock() else {
             continue;
         };
-        // A lifecycle clear may have marked this step expiring since the scan.
+        // Acceptance and lifecycle clears take this lane before changing the
+        // source latch. Never release for a move that no longer fences writes.
         if !store.hub_handoff_pending(&step)? {
             continue;
         }
@@ -236,14 +207,11 @@ fn attempt(
     store: &EngramStore,
     step: &HubHandoffStep,
 ) -> Result<(Outcome, Option<String>), engram_store::EngramStoreError> {
-    let Some(term) = step.lease_term else {
-        return Ok((Outcome::Released, None));
-    };
-    if store.get_lease_state(step.session_ref)?.is_none() {
-        return Ok((Outcome::Expiring, None));
-    }
     let enrollment = match state.enrollment_checked() {
         Ok(Some(enrollment)) => enrollment,
+        Ok(None) if store.get_lease_state(step.session_ref)?.is_none() => {
+            return Ok((Outcome::Expiring, None));
+        }
         _ => return Ok((Outcome::Unavailable, None)),
     };
     let Some(target) = state.cloud_worker_target(
@@ -255,7 +223,6 @@ fn attempt(
     };
     Ok(release(
         step,
-        term,
         &mut CloudBinding {
             target,
             account: enrollment.account_id,
