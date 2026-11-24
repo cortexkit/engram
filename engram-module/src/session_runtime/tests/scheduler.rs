@@ -302,8 +302,8 @@ fn publish_and_prune_writer_history(
     session_idle_settle(state, target, id);
     assert!(store.session_history_receipt(id).unwrap().is_some());
 
-    // Hit the ordinary writer's production slab limit before settling its
-    // remaining tail, so there is an uploaded WAL prefix to reclaim.
+    // Fill one production-size upload piece before settling the remaining
+    // tail, so the local write-ahead log has an uploaded prefix to prune.
     let mut offset = WRITER_INITIAL_HISTORY.len() as u64;
     for _ in 0..12 {
         door_admit(state, id, offset, &vec![b'x'; WRITER_RECORD_BYTES]).unwrap();

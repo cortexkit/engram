@@ -1502,7 +1502,7 @@ impl CloudTokenCasPublisher<'_> {
                         && c.head.token_digest == Some(Hex(digest))
                         && c.head.header_hash == Some(Hex(hash))
                 }) {
-                    // The exact head and closure prove this send committed.
+                    // The exact head and matching closure digest prove this send committed.
                     // Reuse its predecessor proof only if the container has
                     // not changed hands since we sent the CAS.
                     let history = if confirmed.closure_digest == Hex(closure_digest)
