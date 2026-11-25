@@ -1514,7 +1514,7 @@ impl CloudTokenCasPublisher<'_> {
                 let (_, current) =
                     super::device_lease::read(&self.target, self.account_id, self.session_ref)
                         .map_err(|read_error| match error {
-                            UploadError::InvalidInput | UploadError::StaleControlHead => {
+                            UploadError::InvalidInput(_) | UploadError::StaleControlHead => {
                                 error.clone()
                             }
                             _ => upload_cloud_error(read_error),

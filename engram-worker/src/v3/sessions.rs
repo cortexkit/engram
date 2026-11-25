@@ -290,22 +290,20 @@ fn cas<B: SqlBackend>(
             .is_some_and(|k| header.0.verify(&k))
     });
     let body = &header.0.body;
-    if !key
-        || body.session_ref != session_ref.0
-        || body.holder != writer.device
-        || body.term != writer.term
-        || body.token_seq != seq
-        || body.account_id != receipts.account
-    {
-        return Err(Refusal::InvalidInput);
-    }
+    let authentic = key
+        && body.session_ref == session_ref.0
+        && body.holder == writer.device
+        && body.term == writer.term
+        && body.token_seq == seq
+        && body.account_id == receipts.account;
     // A control append fences even an authentic, otherwise unchanged CAS.
-    // Reject it before reading proof batches or expanding either closure.
-    if rows.control_head().map_err(storage_error)? != body.control_head {
+    // Answer that before reading claim-batch proofs or expanding the new set
+    // and object closure, which cost rows in proportion to the receipts.
+    // Only an authenticated header learns the head is stale; every other
+    // refusal keeps its order below, so for example an expired claim still
+    // answers claim_expired.
+    if authentic && rows.control_head().map_err(storage_error)? != body.control_head {
         return Err(Refusal::StaleControlHead);
-    }
-    if body.account_generation != generation {
-        return Err(Refusal::InvalidInput);
     }
     let set = match set {
         SetUpdate::Full(ids) => ids.into_iter().map(|id| id.0).collect(),
@@ -351,7 +349,10 @@ fn cas<B: SqlBackend>(
         receipts,
         now,
     )?;
-    if body.predecessor_header_hash != old.head.header_hash.map_or([0; 32], |h| h.0) {
+    if !authentic
+        || body.account_generation != generation
+        || body.predecessor_header_hash != old.head.header_hash.map_or([0; 32], |h| h.0)
+    {
         return Err(Refusal::InvalidInput);
     }
     let token_proof = proof(store, session_ref.0, &token)?;

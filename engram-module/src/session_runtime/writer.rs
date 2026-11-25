@@ -24,7 +24,7 @@ pub(crate) fn session_upload_error(
             STALE_CONTROL_HEAD.into(),
             "signed session CAS used a stale control head".into(),
         ),
-        session::writer::UploadError::InvalidInput => {
+        session::writer::UploadError::InvalidInput(_) => {
             ("unavailable".into(), "writer_defect: invalid_input".into())
         }
         defect if defect.writer_defect() => {
