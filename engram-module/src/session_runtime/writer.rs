@@ -258,9 +258,11 @@ impl EngramState {
             };
             if let Err((code, _)) = &mut result {
                 if code == STALE_CONTROL_HEAD {
-                    // A second append raced recovery. Leave its marker for
-                    // the next pass, rather than syncing in a loop or exposing
-                    // the wire refusal at the participant door.
+                    // Another control record was appended while recovery ran.
+                    // Leave its marker for the next writer pass instead of
+                    // syncing in a loop. Modules calling the session door get
+                    // the retryable `unavailable`, never this cloud-internal
+                    // code, which isn't in their published refusal set.
                     *code = "unavailable".into();
                 }
             }
