@@ -21,22 +21,12 @@ pub(crate) fn prepare_call(
 ) -> Result<PreparedApproval, Refusal> {
     if method == RELEASE_ENTRY_FLOORS_OP {
         let plan = entry_floors::prepare_release(state, params)?;
-        let mut devices = std::collections::BTreeMap::<_, Vec<_>>::new();
-        for entry in &plan.entries {
-            devices
-                .entry((entry.device_status.label(), &entry.device))
-                .or_default()
-                .push(quoted(&entry.entry_id));
-        }
-        let targets = devices
-            .into_iter()
-            .map(|((label, device), entries)| format!("{label} {device}: {}", entries.join(", ")))
-            .collect::<Vec<_>>()
-            .join("; ");
-        let summary = summary(format!(
-            "release retired entry floors totaling {} logical bytes ({targets}); copies can expire after retention grace",
+        let summary = release_summary(
+            plan.entries
+                .iter()
+                .map(|entry| (entry.device_status, entry.entry_id.as_str())),
             plan.logical_bytes,
-        ))?;
+        )?;
         return Ok(PreparedApproval {
             summary: Some(summary),
             release: Some(plan),
@@ -50,6 +40,61 @@ pub(crate) fn prepare_call(
 
 fn invalid(message: impl Into<String>) -> Refusal {
     ("invalid_request".into(), message.into())
+}
+
+/// The confirmation prompt for a floor release. The prompt holds at most 200
+/// characters, so it can't list every entry: the operator chose the entries
+/// from `engram.retained_entries`. It names how many entries each kind of
+/// device loses and which modules they belong to, and drops the module names,
+/// then the per-device counts, when the full text would not fit.
+fn release_summary<'a>(
+    entries: impl IntoIterator<Item = (entry_floors::DeviceStatus, &'a str)>,
+    logical_bytes: u64,
+) -> Result<String, Refusal> {
+    let mut devices =
+        std::collections::BTreeMap::<_, (usize, std::collections::BTreeSet<&str>)>::new();
+    let mut count = 0;
+    for (status, entry_id) in entries {
+        count += 1;
+        let group = devices.entry((status as u8, status.label())).or_default();
+        group.0 += 1;
+        group
+            .1
+            .insert(entry_id.split('/').next().unwrap_or(entry_id));
+    }
+    let size = human_bytes(logical_bytes);
+    let detailed = devices
+        .iter()
+        .map(|((_, label), (n, modules))| {
+            let modules = modules.iter().copied().collect::<Vec<_>>().join(", ");
+            format!("{label} {n} ({modules})")
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let brief = devices
+        .iter()
+        .map(|((_, label), (n, _))| format!("{label} {n}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    for groups in [detailed, brief] {
+        let text = format!(
+            "release {count} retired backup entries, {size} uncompressed: {groups}; deleted after grace period"
+        );
+        if text.len() <= 200 {
+            return summary(text);
+        }
+    }
+    summary(format!(
+        "release {count} retired backup entries, {size} uncompressed; deleted after grace period"
+    ))
+}
+
+fn human_bytes(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1_000_000_000 => format!("{:.1} GB", b as f64 / 1e9),
+        b if b >= 1_000_000 => format!("{:.1} MB", b as f64 / 1e6),
+        b => format!("{b} bytes"),
+    }
 }
 
 fn text<'a>(params: &'a Value, field: &str) -> Result<&'a str, Refusal> {
@@ -522,6 +567,55 @@ fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Re
 mod tests {
     use super::*;
 
+    #[test]
+    fn release_summary_fits_the_prompt_for_many_entries() {
+        use entry_floors::DeviceStatus::{Enrolled, This};
+        // Twelve entries from three modules on two devices: listing each by
+        // name would exceed the prompt's 200 characters.
+        let entries = [
+            (This, "broca/durable-archive"),
+            (This, "broca/durable-media"),
+            (This, "broca/durable-wals"),
+            (This, "prefrontal-core/archive"),
+            (This, "prefrontal-core/artifact-cas"),
+            (This, "prefrontal-core/attachments"),
+            (This, "prefrontal-core/sidekick-answers"),
+            (This, "prefrontal-core/store"),
+            (This, "thalamus-pi/removals"),
+            (This, "thalamus-pi/store"),
+            (This, "thalamus/store"),
+            (Enrolled, "prefrontal-core/store"),
+        ];
+        let text = release_summary(entries, 20_970_000_000).unwrap();
+        assert_eq!(
+            text,
+            "release 12 retired backup entries, 21.0 GB uncompressed: this computer 11 \
+             (broca, prefrontal-core, thalamus, thalamus-pi); another enrolled device 1 \
+             (prefrontal-core); deleted after grace period"
+        );
+        let many = (0..64).map(|n| {
+            (
+                This,
+                if n % 2 == 0 {
+                    "a-very-long-module-name/x"
+                } else {
+                    "another-long-module-name/y"
+                },
+            )
+        });
+        let many = many.chain((0..64).map(|n| {
+            (
+                Enrolled,
+                ["third-long-module-name/z", "fourth-long-module-name/w"][n % 2],
+            )
+        }));
+        let text = release_summary(many, 1).unwrap();
+        assert_eq!(
+            text,
+            "release 128 retired backup entries, 1 bytes uncompressed: this computer 64; \
+             another enrolled device 64; deleted after grace period"
+        );
+    }
     fn valid_requests() -> Vec<(&'static str, Value)> {
         let code = engram_core::wrapper::generate_code(&[7; 16]);
         vec![
