@@ -90,6 +90,95 @@ mod session_v3_writer_recovery {
     }
 
     #[test]
+    fn stale_control_head_replans_fold_real_worker() {
+        let _serial = serial();
+        let _reset = Reset;
+        let id = *b"stale-fold-head!";
+        let Some((worker, proxy, path, state, target, _)) = proxied(id, retention_plane()) else {
+            return;
+        };
+        let _dir = session::TestDirectory(path);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        append(store, id, 0);
+        proxy.take_requests();
+        let lifecycle = cloud::CloudTarget::new(worker.base_url(), target.jwt.clone(), None);
+        lifecycle.ensure_worker_token(&ks).unwrap();
+        let (account, seed) = (ks.account_id, ks.device_seed);
+        session::lease_driver::TOKEN_CAS_TEST_HOOK.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                lifecycle.retention_set(account, seed, 7, None).unwrap();
+            })));
+        });
+
+        let result = state.drive_session_writer(&target, &ks, id, true);
+        let requests = sent_cas(&proxy);
+        assert!(result.is_ok(), "writer did not recover the fenced CAS: {:?}", result.err());
+        assert_eq!(requests.len(), 2, "one refused candidate and one fresh CAS");
+        assert_ne!(requests[0]["header"], requests[1]["header"]);
+        assert_ne!(requests[0]["token"]["object_id"], requests[1]["token"]["object_id"]);
+        let synced = state.enrollment().unwrap();
+        assert_ne!(synced.control_head, ks.control_head);
+        assert_eq!(token_seq(&target, &synced, id), 1);
+        assert_eq!(store.writer_uploaded_through(id).unwrap(), Some(1));
+        assert!(store.pending_writer_fold_plan(id).unwrap().is_none());
+        assert!(store.session_cas_intent_v3(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn session_invalid_input_stops_writer_real_worker() {
+        use engram_core::cloud::{session_gateway::TokenCasRequest, token::AncestryHeader};
+        use engram_worker_harness::proxy::ProxyFault;
+
+        let _serial = serial();
+        let id = *b"invalid-cas-stop";
+        let Some((_worker, proxy, path, state, target, _)) = proxied(id, retention_plane()) else {
+            return;
+        };
+        let _dir = session::TestDirectory(path);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        append(store, id, 0);
+        session_idle_settle(&state, &target, id);
+        store.put_writer_schedule(id, 0, 250).unwrap();
+        append(store, id, 1);
+        proxy.set_fault(Some(Box::new(|r| {
+            r.json_body.as_ref().is_some_and(|b| b["operation"] == "v3.session_cas")
+                .then_some(ProxyFault::DropRequest)
+        })));
+        assert!(state.drive_session_writer(&target, &ks, id, false).is_err());
+        proxy.set_fault(None);
+        sent_cas(&proxy);
+        let original = store.session_cas_intent_v3(id).unwrap().unwrap();
+        let mut pending = TokenCasRequest::decode(&original).unwrap();
+        let mut wrong = pending.ancestry_header.body.clone();
+        wrong.predecessor_header_hash = [0x55; 32];
+        pending.ancestry_header = AncestryHeader::sign(
+            wrong,
+            pending.ancestry_header.token_blob_b3,
+            pending.fold_marker.as_ref(),
+            &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+        ).unwrap();
+        let encoded = pending.encode().unwrap();
+        // Replace the saved intent with a genuinely signed request that the
+        // account refuses as invalid_input: its predecessor names no header.
+        store.clear_session_cas_intent_v3(id, &original).unwrap();
+        store.put_session_cas_intent_v3(id, &encoded).unwrap();
+
+        let expected = ("unavailable".into(), "writer_defect: invalid_input".into());
+        assert_eq!(state.drive_session_writer(&target, &ks, id, false).err(), Some(expected.clone()));
+        assert_eq!(sent_cas(&proxy).len(), 1);
+        assert_eq!(state.drive_session_writer(&target, &ks, id, false).err(), Some(expected));
+        state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+        assert!(sent_cas(&proxy).is_empty(), "stopped writer resent the refused CAS");
+        assert_eq!(state.session_history_errors()[&id], "writer_defect: invalid_input");
+        assert_eq!(read_fold_journal(store, id).unwrap().history_unrepairable.as_deref(), Some("writer_defect: invalid_input"));
+        assert_eq!(store.session_cas_intent_v3(id).unwrap(), Some(encoded));
+        assert_eq!(store.session_wal_watermark(id).unwrap(), 2);
+        assert_eq!(store.writer_uploaded_through(id).unwrap(), Some(1));
+    }
+
+    #[test]
     fn direct_folds_drain_large_backlog_on_successive_writer_passes_real_worker() {
         let _serial = serial();
         let id = [0x79; 16];

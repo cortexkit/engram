@@ -1432,6 +1432,11 @@ impl CloudTokenCasPublisher<'_> {
         token_cas_test_hook();
         let runtime = runtime.lock().expect("device lease");
         let (term, instance) = runtime.writer().map_err(upload_cloud_error)?;
+        if term != request.ancestry_header.body.term {
+            // Renewal or a restart can replace the sending lease. Never wrap a
+            // token signed by the previous term in the current writer fence.
+            return Err(UploadError::DeviceLeaseNotActive);
+        }
         let mut set = request.protected_union.clone();
         set.retain(|id| *id != object);
         set.sort_unstable();
@@ -1493,9 +1498,27 @@ impl CloudTokenCasPublisher<'_> {
                 self.record_v3_cas(&request, history.as_ref())
             }
             Err(error) => {
+                let error = upload_cloud_error(error);
+                if error == UploadError::StaleControlHead {
+                    // A failed readback or chain sync must not cause another
+                    // send of a header the account has already fenced.
+                    let _lane = crate::FOLD_RECOVERY_LANE
+                        .lock()
+                        .map_err(|e| UploadError::Rejected(e.to_string()))?;
+                    let mut journal = crate::read_fold_journal(self.store, self.session_ref)
+                        .map_err(UploadError::Rejected)?;
+                    journal.stale_cas_header = Some(hash);
+                    crate::write_fold_journal(self.store, self.session_ref, &journal)
+                        .map_err(UploadError::Rejected)?;
+                }
                 let (_, current) =
                     super::device_lease::read(&self.target, self.account_id, self.session_ref)
-                        .map_err(upload_cloud_error)?;
+                        .map_err(|read_error| match error {
+                            UploadError::InvalidInput | UploadError::StaleControlHead => {
+                                error.clone()
+                            }
+                            _ => upload_cloud_error(read_error),
+                        })?;
                 if let Some(confirmed) = current.filter(|c| {
                     c.head.seq == seq
                         && c.head.token_object_id == Some(Hex(object))
@@ -1529,7 +1552,6 @@ impl CloudTokenCasPublisher<'_> {
                     };
                     self.record_v3_cas(&request, history.as_ref())
                 } else {
-                    let error = upload_cloud_error(error);
                     if error == UploadError::ClaimExpired {
                         self.record_v3_refusal(
                             &request,
@@ -1552,7 +1574,7 @@ impl CloudTokenCasPublisher<'_> {
         }
     }
 
-    fn record_v3_refusal(
+    pub(crate) fn record_v3_refusal(
         &self,
         request: &engram_core::cloud::session_gateway::TokenCasRequest,
         encoded: &[u8],
@@ -1636,7 +1658,7 @@ impl CloudTokenCasPublisher<'_> {
         })
     }
 
-    fn record_v3_cas(
+    pub(crate) fn record_v3_cas(
         &self,
         request: &engram_core::cloud::session_gateway::TokenCasRequest,
         history: Option<&engram_store::SessionHistoryReceipt>,
@@ -1646,6 +1668,9 @@ impl CloudTokenCasPublisher<'_> {
             .map_err(|e| UploadError::Rejected(e.to_string()))?;
         let mut journal = crate::read_fold_journal(self.store, self.session_ref)
             .map_err(UploadError::Rejected)?;
+        if journal.stale_cas_header == request.ancestry_header.hash().ok() {
+            journal.stale_cas_header = None;
+        }
         journal.confirmed_last_seq = journal
             .confirmed_last_seq
             .max(request.ancestry_header.body.last_seq);

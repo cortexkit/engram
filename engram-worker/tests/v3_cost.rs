@@ -1130,11 +1130,14 @@ fn v3_cost_background_cells() {
     assert_eq!(a.rows_read, b.rows_read);
 }
 
-fn session_cycle(acct: &Acct, live: u32) -> Cell {
+const CANDIDATE_INSTANCE: [u8; 16] = [0x44; 16];
+const CANDIDATE_SESSION: [u8; 16] = [0x33; 16];
+
+fn session_candidate(acct: &Acct, live: u32) -> (Vec<Cell>, Value) {
     acct.fixture(json!({"action":"init"}));
     acct.fixture(json!({"action":"seed_retained","device":hex_of(&acct.device),"rank":1,"start":1_000_000,"count":live}));
-    let instance = [0x44; 16];
-    let session = [0x33; 16];
+    let instance = CANDIDATE_INSTANCE;
+    let session = CANDIDATE_SESSION;
     for body in [
         json!({"operation":"v3.device_lease","instance_id":hex_of(&instance)}),
         json!({"operation":"v3.container_bind","session_ref":hex_of(&session),"term":1,"instance_id":hex_of(&instance),"expected_bind_gen":0,
@@ -1251,6 +1254,12 @@ fn session_cycle(acct: &Acct, live: u32) -> Cell {
     let mut request = serde_json::to_value(request).unwrap();
     request.as_object_mut().unwrap().remove("op");
     request["operation"] = "v3.session_cas".into();
+    (cells, request)
+}
+
+fn session_cycle(acct: &Acct, live: u32) -> Cell {
+    let (mut cells, request) = session_candidate(acct, live);
+    let (instance, session) = (CANDIDATE_INSTANCE, CANDIDATE_SESSION);
     cells.push(measure(acct, &format!("session CAS/{live}"), || {
         acct.post_json("session", &request)
     }));
@@ -1270,6 +1279,57 @@ fn session_cycle(acct: &Acct, live: u32) -> Cell {
     );
     assert_eq!(released.status(), 200, "{}", released.text().unwrap());
     cycle
+}
+
+#[test]
+fn v3_cost_stale_session_cas_does_not_read_proof_batches() {
+    let h = WorkerHarness::start(
+        runtime_or_skip().expect("session costs require workerd"),
+        &[],
+    )
+    .unwrap();
+    let acct = open(&h, [0x54; 16], [0x64; 32]);
+    let (_, mut candidate) = session_candidate(&acct, 8_000);
+    let record = control::sign_record(
+        acct.head,
+        1,
+        &acct.key,
+        RecordBody::Lifecycle(control::LifecycleAct::RetentionPolicySet {
+            keep_generations: 7,
+            keep_days: None,
+        }),
+    );
+    let append = acct.post_json(
+        "lifecycle",
+        &json!({"operation":"signed_act", "record":control::record_to_bytes(&record)}),
+    );
+    assert_eq!(append.status(), 200, "{}", append.text().unwrap());
+
+    let receipt = candidate["receipts"][0].clone();
+    let refuse = |candidate: &Value| {
+        let reply = acct.post_json("session", candidate);
+        let rows = header_u64(&reply, "x-engram-rows-read").expect("DO row counters");
+        let writes = header_u64(&reply, "x-engram-rows-written").expect("DO row counters");
+        let status = reply.status();
+        let text = reply.text().unwrap();
+        assert_eq!(status, 409, "{text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"code":"stale_control_head"})
+        );
+        assert_eq!(writes, 0, "a refused CAS must not write rows");
+        rows
+    };
+    let small = refuse(&candidate);
+    // Before the head check, each receipt made proof() read the owner's
+    // batch rows again. A large receipt list must not change refusal cost.
+    candidate["receipts"] = json!(vec![receipt; 512]);
+    let large = refuse(&candidate);
+    say(format!(
+        "stale session CAS rows read: small={small} large={large}"
+    ));
+    assert_eq!(small, large);
+    assert!(large <= 32, "stale session CAS read {large} rows");
 }
 
 fn idle_day(acct: &Acct) -> Cell {

@@ -594,6 +594,109 @@ fn writer_history_survives_lost_cas_reply_at_restart_real_worker() {
     assert_exact_writer_history(id, slab_gets, &lines);
 }
 
+#[test]
+fn stale_control_head_after_exact_head_restart_real_worker() {
+    use engram_core::cloud::session_gateway::TokenCasRequest;
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *b"restart-cas-head";
+    let Some((worker, path, state, target, _)) = session_fix_worker(id) else {
+        return;
+    };
+    let _clock = RecoveryClock;
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x12; 16]));
+    let ks = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    door_admit(&state, id, 0, b"before").unwrap();
+    session_idle_settle(&state, &target, id);
+    assert!(store.session_history_receipt(id).unwrap().is_some());
+    let slabs = idle_wake_slab_paths(&target, &ks, id);
+    let old_seq = store.session_root(id).unwrap().unwrap().token_seq;
+
+    let lost = observe_idle_wake(&worker, &state, &target);
+    lost.set_fault(Some(Box::new(|r| {
+        r.json_body
+            .as_ref()
+            .is_some_and(|b| b["operation"] == "v3.session_cas")
+            .then_some(ProxyFault::DropRequest)
+    })));
+    let unreliable = cloud::CloudTarget::new(lost.url(), target.jwt.clone(), None);
+    unreliable.ensure_worker_token(&ks).unwrap();
+    session::device_lease::alias_fixture(&unreliable, ks.account_id, ks.device_pseudonym);
+    store.put_writer_schedule(id, 0, 250).unwrap();
+    door_admit(&state, id, 6, b"after").unwrap();
+    assert!(state
+        .drive_session_writer(&unreliable, &ks, id, false)
+        .is_err());
+    let saved =
+        TokenCasRequest::decode(&store.session_cas_intent_v3(id).unwrap().unwrap()).unwrap();
+    assert_eq!(saved.ancestry_header.body.token_seq, old_seq + 1);
+    assert_eq!(
+        target.session_status(ks.account_id, id).unwrap()["tokenSeq"],
+        old_seq
+    );
+
+    drop(state);
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + 61_000));
+    let (path, restarted) = ceremony_test_state_at(path);
+    let _dir = session::TestDirectory(path);
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    let lifecycle = cloud::CloudTarget::new(worker.base_url(), target.jwt, None);
+    lifecycle.ensure_worker_token(&ks).unwrap();
+    let (account, seed) = (ks.account_id, ks.device_seed);
+    // A control append between the lost reply and the restart, then another
+    // while recovery runs: the saved CAS predates both, and recovery must sync
+    // past every record rather than only the first.
+    lifecycle.retention_set(account, seed, 6, None).unwrap();
+    session::lease_driver::TOKEN_CAS_TEST_HOOK.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            lifecycle.retention_set(account, seed, 7, None).unwrap();
+        })));
+    });
+    let ((), lines) = capture_history_log(|| {
+        restarted.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
+    });
+    let requests = proxy.take_requests();
+    let cas = requests
+        .iter()
+        .filter_map(|r| r.json_body.as_ref())
+        .filter(|b| b["operation"] == "v3.session_cas")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        cas.len(),
+        2,
+        "one new-term refusal, one new-term success: {cas:?}"
+    );
+    let store = restarted.store.as_ref().unwrap();
+    let row = store.get_lease_state(id).unwrap().unwrap();
+    assert!(row.classification_term > Some(saved.expected_term));
+    for body in cas {
+        assert_eq!(body["term"].as_u64(), row.classification_term);
+        assert_ne!(body["token"]["object_id"], hex16(&saved.new_blob.object_id));
+    }
+    assert_eq!(
+        store.session_root(id).unwrap().unwrap().token_seq,
+        old_seq + 1
+    );
+    assert!(store.session_cas_intent_v3(id).unwrap().is_none());
+    assert!(restarted.session_history_errors().is_empty());
+    let slab_gets = requests
+        .iter()
+        .filter(|r| r.method == "GET" && slabs.contains(&r.path))
+        .count();
+    assert_exact_writer_history(id, slab_gets, &lines);
+}
+
 /// A participant that writes right after a restart can reach the door before
 /// the scheduler recovers its session. The door then re-acquires the lease
 /// itself and queues takeover verification. That is still this computer

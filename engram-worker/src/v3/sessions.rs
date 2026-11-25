@@ -270,6 +270,43 @@ fn cas<B: SqlBackend>(
         }
         result => result?,
     };
+    #[derive(Deserialize)]
+    struct Key {
+        #[serde(with = "serde_bytes")]
+        pubkey: Vec<u8>,
+    }
+    let key = query::<_, Key>(
+        rows,
+        "SELECT pubkey FROM v2_roster_keys WHERE device=?",
+        &[blob(writer.device)],
+    )?
+    .into_iter()
+    .any(|k| {
+        k.pubkey
+            .as_slice()
+            .try_into()
+            .ok()
+            .and_then(|b| ed25519_dalek::VerifyingKey::from_bytes(b).ok())
+            .is_some_and(|k| header.0.verify(&k))
+    });
+    let body = &header.0.body;
+    if !key
+        || body.session_ref != session_ref.0
+        || body.holder != writer.device
+        || body.term != writer.term
+        || body.token_seq != seq
+        || body.account_id != receipts.account
+    {
+        return Err(Refusal::InvalidInput);
+    }
+    // A control append fences even an authentic, otherwise unchanged CAS.
+    // Reject it before reading proof batches or expanding either closure.
+    if rows.control_head().map_err(storage_error)? != body.control_head {
+        return Err(Refusal::StaleControlHead);
+    }
+    if body.account_generation != generation {
+        return Err(Refusal::InvalidInput);
+    }
     let set = match set {
         SetUpdate::Full(ids) => ids.into_iter().map(|id| id.0).collect(),
         SetUpdate::Delta { added, removed } => {
@@ -314,38 +351,7 @@ fn cas<B: SqlBackend>(
         receipts,
         now,
     )?;
-    #[derive(Deserialize)]
-    struct Key {
-        #[serde(with = "serde_bytes")]
-        pubkey: Vec<u8>,
-    }
-    let key = query::<_, Key>(
-        rows,
-        "SELECT pubkey FROM v2_roster_keys WHERE device=?",
-        &[blob(writer.device)],
-    )?
-    .into_iter()
-    .any(|k| {
-        k.pubkey
-            .as_slice()
-            .try_into()
-            .ok()
-            .and_then(|b| ed25519_dalek::VerifyingKey::from_bytes(b).ok())
-            .is_some_and(|k| header.0.verify(&k))
-    });
-    if !key {
-        return Err(Refusal::InvalidInput);
-    }
-    let body = &header.0.body;
-    if body.session_ref != session_ref.0
-        || body.holder != writer.device
-        || body.term != writer.term
-        || body.token_seq != seq
-        || body.account_id != receipts.account
-        || body.account_generation != generation
-        || rows.control_head().map_err(storage_error)? != body.control_head
-        || body.predecessor_header_hash != old.head.header_hash.map_or([0; 32], |h| h.0)
-    {
+    if body.predecessor_header_hash != old.head.header_hash.map_or([0; 32], |h| h.0) {
         return Err(Refusal::InvalidInput);
     }
     let token_proof = proof(store, session_ref.0, &token)?;

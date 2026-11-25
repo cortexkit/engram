@@ -152,6 +152,8 @@ pub enum UploadError {
     ClosureDigestMismatch,
     AdditionWithoutClaim,
     ClaimBatchConflict,
+    StaleControlHead,
+    InvalidInput,
     CloudPlaneVersionMismatch,
     StorageCeiling,
     /// The account refuses session writes until a backup wipe finishes
@@ -187,6 +189,8 @@ impl UploadError {
             (409, Some("closure_digest_mismatch")) => Self::ClosureDigestMismatch,
             (409, Some("addition_without_claim")) => Self::AdditionWithoutClaim,
             (409, Some("claim_batch_conflict")) => Self::ClaimBatchConflict,
+            (409, Some("stale_control_head")) => Self::StaleControlHead,
+            (400, Some("invalid_input")) => Self::InvalidInput,
             (426, Some("cloud_plane_version_mismatch")) => Self::CloudPlaneVersionMismatch,
             // The account's storage safety ceiling refused the claim; nothing
             // was admitted, so the pending claim stays for a later retry. Both
@@ -213,6 +217,7 @@ impl UploadError {
                 | Self::ClosureDigestMismatch
                 | Self::AdditionWithoutClaim
                 | Self::ClaimBatchConflict
+                | Self::InvalidInput
         )
     }
 }

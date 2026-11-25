@@ -6589,10 +6589,10 @@ impl EngramStore {
         Ok(())
     }
 
-    /// Retire an expired, uncommitted v3 fold and record its delayed replan
-    /// atomically. The caller has read the cloud head and proved non-commitment.
+    /// Retire a fenced, uncommitted v3 fold and record its replan atomically.
+    /// The caller has checked the cloud head for evidence of commitment.
     /// Retained WAL and fallback input outlive the discarded object bindings.
-    pub fn replan_expired_session_fold_v3(
+    pub fn replan_uncommitted_session_fold_v3(
         &self,
         session: [u8; 16],
         expected: &WriterFoldPlan,
@@ -6602,7 +6602,7 @@ impl EngramStore {
         self.with_session_change(Some(session), |conn| {
             let pending: Vec<u8> = conn.query_row("SELECT pending_fold FROM writer_fold_state WHERE session_ref=?1", params![session], |r| r.get(0))?;
             let StoredWriterFold::Plan(plan) = serde_json::from_slice(&pending).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(e)))?;
-            if plan != *expected { return Err(store_conflict("expired fold changed during replan")); }
+            if plan != *expected { return Err(store_conflict("uncommitted fold changed during replan")); }
             for object in &plan.objects {
                 conn.execute("DELETE FROM session_upload_receipts_v3 WHERE session_ref=?1 AND object_id=?2", params![session, object.object_id])?;
             }
@@ -7499,7 +7499,7 @@ mod tests {
         let plan = sample_fold_plan();
         s.put_writer_fold_plan(folded, &plan, &[]).unwrap();
         expect_offsets_wake(&s, folded, "expired fold replan", || {
-            s.replan_expired_session_fold_v3(folded, &plan, b"{}", 300_000)
+            s.replan_uncommitted_session_fold_v3(folded, &plan, b"{}", 300_000)
                 .unwrap()
         });
         s.put_writer_fold_plan(folded, &plan, &[]).unwrap();
@@ -12439,7 +12439,7 @@ mod tests {
         s.put_session_upload_receipt_v3(session, &proof).unwrap();
         s.inner.with_conn(|c| c.execute_batch("CREATE TRIGGER fail_replan BEFORE INSERT ON session_writer_schedule BEGIN SELECT RAISE(ABORT,'rollback'); END;")).unwrap();
         assert!(s
-            .replan_expired_session_fold_v3(session, &plan, b"replan", 300_000)
+            .replan_uncommitted_session_fold_v3(session, &plan, b"replan", 300_000)
             .is_err());
         assert_eq!(
             s.pending_writer_fold_plan(session).unwrap(),
@@ -12450,7 +12450,7 @@ mod tests {
         s.inner
             .with_conn(|c| c.execute_batch("DROP TRIGGER fail_replan"))
             .unwrap();
-        s.replan_expired_session_fold_v3(session, &plan, b"replan", 300_000)
+        s.replan_uncommitted_session_fold_v3(session, &plan, b"replan", 300_000)
             .unwrap();
         assert!(s.pending_writer_fold_plan(session).unwrap().is_none());
         assert!(s.session_cas_intent_v3(session).unwrap().is_none());

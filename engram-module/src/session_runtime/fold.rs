@@ -45,6 +45,8 @@ pub(crate) struct FoldRecoveryJournal {
     pub(crate) publications: Vec<FoldPublication>,
     pub(crate) expiries: Vec<([u8; 16], u64)>,
     pub(crate) history_unrepairable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stale_cas_header: Option<[u8; 32]>,
     #[serde(default)]
     pub(crate) confirmed_last_seq: u64,
     #[serde(default)]
@@ -655,6 +657,26 @@ pub(crate) fn recover_expired_fold_v3(
     }
     // Claim expiry fences even a delayed CAS. A matching head must finish
     // locally instead; an absent head permits fresh identities from retained WAL.
+    replan_uncommitted_fold_v3(
+        store,
+        target,
+        ks,
+        session,
+        plan,
+        session_wall_now_ms().saturating_add(5 * 60 * 1000),
+    )?;
+    Ok(true)
+}
+
+fn replan_uncommitted_fold_v3(
+    store: &engram_store::EngramStore,
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session: [u8; 16],
+    plan: &engram_store::WriterFoldPlan,
+    retry_at: u64,
+) -> Result<(), (String, String)> {
+    let failed = |e| ("writer_fold_failed".into(), e);
     let _guard = FOLD_RECOVERY_LANE
         .lock()
         .map_err(|e| failed(e.to_string()))?;
@@ -668,14 +690,12 @@ pub(crate) fn recover_expired_fold_v3(
     journal.flush_requested = true;
     journal.flush_backlog = false;
     journal.replan_pending = true;
+    if journal.stale_cas_header == Some(plan.token_header_hash) {
+        journal.stale_cas_header = None;
+    }
     let encoded = serde_json::to_vec(&journal).map_err(|e| failed(e.to_string()))?;
     store
-        .replan_expired_session_fold_v3(
-            session,
-            plan,
-            &encoded,
-            session_wall_now_ms().saturating_add(5 * 60 * 1000),
-        )
+        .replan_uncommitted_session_fold_v3(session, plan, &encoded, retry_at)
         .map_err(store_error)?;
     let runtime = target
         .session_runtime(ks.account_id)
@@ -685,7 +705,7 @@ pub(crate) fn recover_expired_fold_v3(
         runtime.receipts.remove(&object.object_id);
         runtime.upload_metadata.remove(&object.object_id);
     }
-    Ok(true)
+    Ok(())
 }
 
 pub(crate) fn retire_unsent_fold_for_fresh_ids(
@@ -747,7 +767,7 @@ pub(crate) fn retire_unsent_fold_for_fresh_ids(
     journal.flush_backlog = false;
     journal.replan_pending = true;
     store
-        .replan_expired_session_fold_v3(
+        .replan_uncommitted_session_fold_v3(
             session,
             plan,
             &serde_json::to_vec(&journal).map_err(|e| failed(e.to_string()))?,
@@ -1342,6 +1362,16 @@ pub(crate) fn reconcile_pending_fold(
     ks: &keystore::Keystore,
     session_ref: [u8; 16],
 ) -> Result<(), String> {
+    reconcile_pending_fold_with_fence(store, target, ks, session_ref, None)
+}
+
+pub(crate) fn reconcile_pending_fold_with_fence(
+    store: &engram_store::EngramStore,
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+    fenced_header: Option<[u8; 32]>,
+) -> Result<(), String> {
     let Some(pending) = store
         .pending_writer_fold_plan(session_ref)
         .map_err(|error| format!("pending fold read failed: {error:?}"))?
@@ -1366,6 +1396,12 @@ pub(crate) fn reconcile_pending_fold(
                 == planned.body.folded_commit.as_ref().map(|c| c.commit_hash)
     });
     if !found {
+        if fenced_header == Some(pending.token_header_hash) {
+            // The verified control append rules out a delayed CAS, and the
+            // signed session ancestry rules out an earlier successful send.
+            return replan_uncommitted_fold_v3(store, target, ks, session_ref, &pending, 0)
+                .map_err(|(_, message)| message);
+        }
         let held = status["term"].as_u64() == Some(pending.lease_term)
             && status["holder"].as_str().and_then(hex_to_16) == Some(ks.device_pseudonym)
             && status["expiryDoMs"]
@@ -1404,7 +1440,7 @@ pub(crate) fn reconcile_pending_fold(
     // Signed ancestry proves this CAS committed its closure atomically. Save
     // the exact local confirmation before clearing the frozen plan, so a crash
     // can retry completion without attestation or an outbox round trip.
-    {
+    let encoded_request = {
         let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
         let journal = read_fold_journal(store, session_ref)?;
         let publication = journal
@@ -1455,10 +1491,14 @@ pub(crate) fn reconcile_pending_fold(
                 })
                 .map_err(|e| e.to_string())?;
         }
-    }
+        request.encode().map_err(|e| format!("saved CAS: {e:?}"))?
+    };
     confirm_session_coverage(store, session_ref, planned.body.last_seq)?;
     store
         .complete_writer_fold_plan(session_ref, pending.token_header_hash)
+        .map_err(|e| e.to_string())?;
+    store
+        .clear_session_cas_intent_v3(session_ref, &encoded_request)
         .map_err(|e| e.to_string())?;
     // The native CAS already settled its uploads. Keep the store's floor,
     // retention-suffix and unreleased-cut fences when reclaiming local bytes.
@@ -1479,6 +1519,9 @@ pub(crate) fn reconcile_pending_fold(
             .publications
             .retain(|p| p.plan.token_seq > pending.token_seq);
         journal.replan_pending = false;
+        if journal.stale_cas_header == Some(pending.token_header_hash) {
+            journal.stale_cas_header = None;
+        }
         journal.expiries.clear();
         write_fold_journal(store, session_ref, &journal)?;
     }

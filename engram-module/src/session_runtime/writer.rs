@@ -1,5 +1,7 @@
 use crate::*;
 
+const STALE_CONTROL_HEAD: &str = "stale_control_head";
+
 pub(crate) fn session_upload_error(
     error: session::writer::UploadError,
     fallback: &str,
@@ -18,6 +20,13 @@ pub(crate) fn session_upload_error(
             "container_handed_off".into(),
             "container was handed off".into(),
         ),
+        session::writer::UploadError::StaleControlHead => (
+            STALE_CONTROL_HEAD.into(),
+            "signed session CAS used a stale control head".into(),
+        ),
+        session::writer::UploadError::InvalidInput => {
+            ("unavailable".into(), "writer_defect: invalid_input".into())
+        }
         defect if defect.writer_defect() => {
             eprintln!("engram: session writer defect: {defect:?}");
             ("unavailable".into(), format!("writer_defect: {defect:?}"))
@@ -192,14 +201,17 @@ impl EngramState {
         }
         let attempt =
             || self.drive_session_writer_once_in_store(target, ks, session_ref, force_fold, store);
-        if let Some(message) = read_fold_journal(store, session_ref)
-            .map_err(|error| ("writer_fold_failed".into(), error))?
-            .history_unrepairable
-        {
+        let journal = read_fold_journal(store, session_ref)
+            .map_err(|error| ("writer_fold_failed".into(), error))?;
+        if let Some(message) = journal.history_unrepairable {
             return Err((session_writer_stop_code(&message).into(), message));
         }
         let recover = attempt;
-        let mut result = recover();
+        let mut result = if journal.stale_cas_header.is_some() {
+            Err((STALE_CONTROL_HEAD.into(), String::new()))
+        } else {
+            recover()
+        };
         let fresh_plan = match result.as_ref().err().map(|(code, _)| code.as_str()) {
             Some("object_replan_fold") => Some(true),
             Some("object_replan_compaction") => Some(false),
@@ -227,6 +239,30 @@ impl EngramState {
                         .min(30_001),
                 ));
                 result = recover();
+            }
+        }
+        if result
+            .as_ref()
+            .is_err_and(|(code, _)| code == STALE_CONTROL_HEAD)
+        {
+            result = match self.recover_stale_control_cas(store, target, ks, session_ref) {
+                Ok(Some(synced)) => self.drive_session_writer_once_in_store(
+                    target,
+                    &synced,
+                    session_ref,
+                    force_fold,
+                    store,
+                ),
+                Ok(None) => Ok(session::WriterOutcome::Uploaded(0)),
+                Err(error) => Err(error),
+            };
+            if let Err((code, _)) = &mut result {
+                if code == STALE_CONTROL_HEAD {
+                    // A second append raced recovery. Leave its marker for
+                    // the next pass, rather than syncing in a loop or exposing
+                    // the wire refusal at the participant door.
+                    *code = "unavailable".into();
+                }
             }
         }
         if let Err((code, reason)) = &result {
@@ -280,6 +316,144 @@ impl EngramState {
                 .map_err(store_error)?;
         }
         result
+    }
+
+    fn recover_stale_control_cas(
+        &self,
+        store: &engram_store::EngramStore,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+    ) -> Result<Option<keystore::Keystore>, (String, String)> {
+        let failed = |message| ("unavailable".into(), message);
+        let journal = read_fold_journal(store, session_ref).map_err(failed)?;
+        let encoded = store
+            .session_cas_intent_v3(session_ref)
+            .map_err(store_error)?;
+        let Some(encoded) = encoded else {
+            // A crash may follow intent retirement but precede marker cleanup.
+            let _lane = FOLD_RECOVERY_LANE
+                .lock()
+                .map_err(|e| failed(e.to_string()))?;
+            let mut journal = read_fold_journal(store, session_ref).map_err(failed)?;
+            journal.stale_cas_header = None;
+            write_fold_journal(store, session_ref, &journal).map_err(failed)?;
+            return Ok(None);
+        };
+        let pending = engram_core::cloud::session_gateway::TokenCasRequest::decode(&encoded)
+            .map_err(|e| failed(format!("invalid CAS intent: {e:?}")))?;
+        let header = &pending.ancestry_header;
+        let hash = header
+            .hash()
+            .map_err(|e| failed(format!("invalid CAS header: {e:?}")))?;
+        if journal.stale_cas_header != Some(hash) {
+            return Err(failed(
+                "stale control refusal does not name the saved CAS".into(),
+            ));
+        }
+        let (_, current) = session::device_lease::read(target, ks.account_id, session_ref)
+            .map_err(cloud_route_error)?;
+        let publisher = session::lease_driver::CloudTokenCasPublisher {
+            keystore: ks,
+            token_claim_seq: 0,
+            store,
+            target: target.clone(),
+            account_id: ks.account_id,
+            session_ref,
+            account_generation: ks.account_generation,
+        };
+        let fold = store
+            .pending_writer_fold_plan(session_ref)
+            .map_err(store_error)?;
+        if current.is_some_and(|c| {
+            c.head.seq == header.body.token_seq
+                && c.head.token_object_id.map(|id| id.0) == Some(pending.new_blob.object_id)
+                && c.head.token_digest.map(|d| d.0) == Some(pending.new_blob.object_b3())
+                && c.head.header_hash.map(|h| h.0) == Some(hash)
+        }) {
+            publisher
+                .record_v3_cas(&pending, None)
+                .map_err(|e| session_upload_error(e, "unavailable"))?;
+            reconcile_pending_fold(store, target, ks, session_ref).map_err(failed)?;
+            return Ok(None);
+        }
+
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or_else(|| failed("no keystore for control sync".into()))?;
+        let latest = self
+            .enrollment()
+            .ok_or_else(|| failed("enrollment missing before control sync".into()))?;
+        if latest.account_id != ks.account_id || latest.device_pseudonym != ks.device_pseudonym {
+            return Err(failed("enrollment changed before control sync".into()));
+        }
+        let control_head = sync_chain_settling(target, &latest, kf)?;
+        let synced = self
+            .enrollment()
+            .filter(|current| {
+                current.control_head == control_head
+                    && current.account_id == ks.account_id
+                    && current.device_pseudonym == ks.device_pseudonym
+            })
+            .ok_or_else(|| failed("enrollment changed during control sync".into()))?;
+        if control_head == header.body.control_head {
+            return Err(failed(
+                "verified control head did not advance past the refused CAS".into(),
+            ));
+        }
+
+        // Read history after sync so it can verify headers signed by a device
+        // added since this writer last read the roster. A newer session head
+        // must be verified before preparing another publication.
+        let status = target
+            .session_status(ks.account_id, session_ref)
+            .map_err(cloud_route_error)?;
+        let seq = status["tokenSeq"]
+            .as_u64()
+            .ok_or_else(|| failed("missing session token sequence".into()))?;
+        let advanced = seq >= header.body.token_seq;
+        if fold
+            .as_ref()
+            .is_some_and(|plan| plan.token_header_hash == hash)
+        {
+            reconcile_pending_fold_with_fence(store, target, &synced, session_ref, Some(hash))
+                .map_err(failed)?;
+        } else {
+            let landed = advanced
+                && verified_session_headers(target, &synced, session_ref, &status, Some(hash))
+                    .map_err(failed)?
+                    .iter()
+                    .any(|h| h.hash().ok() == Some(hash));
+            if landed {
+                confirm_session_coverage(store, session_ref, header.body.last_seq)
+                    .map_err(failed)?;
+                store
+                    .clear_session_cas_intent_v3(session_ref, &encoded)
+                    .map_err(store_error)?;
+            } else {
+                publisher
+                    .record_v3_refusal(
+                        &pending,
+                        &encoded,
+                        engram_store::SessionCasRetryV3::FreshToken,
+                    )
+                    .map_err(|e| session_upload_error(e, "unavailable"))?;
+            }
+            let _lane = FOLD_RECOVERY_LANE
+                .lock()
+                .map_err(|e| failed(e.to_string()))?;
+            let mut journal = read_fold_journal(store, session_ref).map_err(failed)?;
+            journal.stale_cas_header = None;
+            write_fold_journal(store, session_ref, &journal).map_err(failed)?;
+        }
+        if advanced {
+            return Err((
+                "lease_acquiring".into(),
+                "a newer token head requires verification".into(),
+            ));
+        }
+        Ok(Some(synced))
     }
 
     pub(crate) fn persist_session_writer_stop(
