@@ -153,7 +153,10 @@ pub enum UploadError {
     AdditionWithoutClaim,
     ClaimBatchConflict,
     StaleControlHead,
-    InvalidInput,
+    /// The account refused the request as malformed (`invalid_input`). It
+    /// carries the reply body so logs and callers still see the account's
+    /// `invalid_input` error code.
+    InvalidInput(String),
     CloudPlaneVersionMismatch,
     StorageCeiling,
     /// The account refuses session writes until a backup wipe finishes
@@ -190,7 +193,7 @@ impl UploadError {
             (409, Some("addition_without_claim")) => Self::AdditionWithoutClaim,
             (409, Some("claim_batch_conflict")) => Self::ClaimBatchConflict,
             (409, Some("stale_control_head")) => Self::StaleControlHead,
-            (400, Some("invalid_input")) => Self::InvalidInput,
+            (400, Some("invalid_input")) => Self::InvalidInput(body.to_owned()),
             (426, Some("cloud_plane_version_mismatch")) => Self::CloudPlaneVersionMismatch,
             // The account's storage safety ceiling refused the claim; nothing
             // was admitted, so the pending claim stays for a later retry. Both
@@ -217,7 +220,7 @@ impl UploadError {
                 | Self::ClosureDigestMismatch
                 | Self::AdditionWithoutClaim
                 | Self::ClaimBatchConflict
-                | Self::InvalidInput
+                | Self::InvalidInput(_)
         )
     }
 }
