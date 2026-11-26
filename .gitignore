@@ -11,6 +11,7 @@
 !/.cortexkit/skills/
 !/.cortexkit/rules/
 !/.cortexkit/WORKER.md
+!/.cortexkit/*.jsonc
 .DS_Store
 staging/
 

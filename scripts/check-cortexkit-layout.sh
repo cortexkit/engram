@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
 # Nothing under .cortexkit/ may be tracked except the allowed folders and files.
 #
-# The fleet layout keeps internal material (design notes, investigations, tool state)
-# under .cortexkit/, ignored by git, and tracks only release-notes/, skills/, rules/ and
-# WORKER.md there. With the .gitignore block in place, the only way to track anything
-# else is to force-add an ignored path, so the check is that `git ls-files -ci` lists no
-# tracked file that the ignore rules would exclude.
+# The shared CortexKit repository layout keeps internal material (design notes, investigations, tool state)
+# under .cortexkit/, ignored by git. Git tracks only release-notes/, skills/, rules/,
+# WORKER.md and top-level project settings files (.cortexkit/<module>.jsonc, which the
+# daemon reads as a project's settings).
 #
-# That check passes vacuously if the ignore block is missing, because then nothing is
-# ignored. So it first confirms the block works: an internal path must be ignored and
-# an allowed one must not be. If either control fails, the checker reports itself
+# The check lists every tracked path under .cortexkit/ and refuses any outside that
+# list. Listing only tracked files that are also ignored (`git ls-files -ci`) is not
+# enough: a stray `!` rule in .gitignore can un-ignore a private file, which that
+# listing would then miss. A failing `git ls-files` also fails the check, so an empty
+# listing can't pass by accident.
+#
+# The ignore controls below still run: they show that the .gitignore block keeps
+# internal paths out of `git add` in the first place. If either fails, or git itself
+# fails, the checker can't tell what is tracked: it prints a message starting with
 # BLIND and exits 2 rather than passing.
 #
-# Exit 0 clean, 1 a disallowed file is tracked, 2 the ignore rules don't work.
+# Exit 0 clean, 1 a disallowed file is tracked, 2 the ignore rules or git don't work.
 
 set -u
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
@@ -26,10 +31,25 @@ if git check-ignore -q --no-index .cortexkit/release-notes/control.md; then
   exit 2
 fi
 
-tracked="$(git ls-files -ci --exclude-standard -- .cortexkit)"
-if [ -n "$tracked" ]; then
+if ! tracked="$(git ls-files -z -- .cortexkit | tr '\0' '\n')"; then
+  echo "BLIND: git ls-files failed, so tracked paths under .cortexkit/ are unknown" >&2
+  exit 2
+fi
+
+disallowed=()
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+  case "$path" in
+    .cortexkit/release-notes/* | .cortexkit/skills/* | .cortexkit/rules/* | .cortexkit/WORKER.md) ;;
+    .cortexkit/*/*) disallowed+=("$path") ;;
+    .cortexkit/*.jsonc) ;;
+    *) disallowed+=("$path") ;;
+  esac
+done <<<"$tracked"
+
+if [ "${#disallowed[@]}" -gt 0 ]; then
   echo "tracked files under .cortexkit/ that the layout keeps out of git:" >&2
-  printf '  %s\n' $tracked >&2
+  printf '  %s\n' "${disallowed[@]}" >&2
   echo "move them to .cortexkit/internal-docs/ (or remove them) and 'git rm --cached' them" >&2
   exit 1
 fi
