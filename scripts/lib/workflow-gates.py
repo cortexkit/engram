@@ -35,7 +35,7 @@ Usage:
 
 from __future__ import annotations
 
-import fnmatch
+import re
 import sys
 from typing import Any
 
@@ -270,11 +270,53 @@ def branch_patterns_include(ref: str, patterns: list[str]) -> bool:
     included = False
     for pattern in patterns:
         if pattern.startswith("!"):
-            if fnmatch.fnmatchcase(ref, pattern[1:]):
+            if _github_pattern_matches(ref, pattern[1:]):
                 included = False
-        elif fnmatch.fnmatchcase(ref, pattern):
+        elif _github_pattern_matches(ref, pattern):
             included = True
     return included
+
+
+def _github_pattern_matches(ref: str, pattern: str) -> bool:
+    """Match a branch filter using GitHub's slash-aware glob operators."""
+    parts = ["^"]
+    i = 0
+    while i < len(pattern):
+        char = pattern[i]
+        if char == "*":
+            if i + 1 < len(pattern) and pattern[i + 1] == "*":
+                parts.append(".*")
+                i += 2
+            else:
+                parts.append("[^/]*")
+                i += 1
+        elif char == "?":
+            parts.append("[^/]")
+            i += 1
+        elif char == "[":
+            end = pattern.find("]", i + 1)
+            if end == -1:
+                parts.append(r"\[")
+                i += 1
+                continue
+            body = pattern[i + 1 : end]
+            negated = body.startswith("!")
+            if negated:
+                body = body[1:]
+            if not body:
+                parts.append(r"\[")
+                i += 1
+                continue
+            # Preserve ranges while quoting regex metacharacters that have no
+            # glob meaning. A slash is never part of a GitHub path component.
+            body = body.replace("\\", r"\\").replace("^", r"\^").replace("]", r"\]")
+            parts.append("(?=[^/])[" + ("^" if negated else "") + body + "]")
+            i = end + 1
+        else:
+            parts.append(re.escape(char))
+            i += 1
+    parts.append("$")
+    return re.fullmatch("".join(parts), ref) is not None
 
 
 def step_label(step: Any) -> str:
@@ -286,6 +328,32 @@ def step_label(step: Any) -> str:
             label = value.strip().splitlines()[0]
             return label if len(label) <= 48 else label[:45] + "..."
     return ""
+
+
+def is_cache_save(step: dict[str, Any]) -> bool:
+    """A cache write is not a check, so a main-only condition on it is policy.
+
+    Only the default branch writes CI caches (branches still restore them), so
+    trains, pull requests and the merge queue cannot push the default branch's
+    entries out of the repository's cache quota. Such a step guards nothing a
+    train needs to prove, which is what the ref rule below exists to catch.
+    """
+    uses = step.get("uses")
+    return isinstance(uses, str) and uses.strip().startswith("actions/cache/save@")
+
+
+def is_cache_prune(job_id: str, job: dict[str, Any]) -> bool:
+    """The cache-retention job is maintenance, not a train check."""
+    steps = job.get("steps")
+    return (
+        job_id == "rust-cache-prune"
+        and job.get("if") == "${{ !cancelled() && github.ref == 'refs/heads/main' }}"
+        and isinstance(steps, list)
+        and len(steps) == 2
+        and all(isinstance(step, dict) for step in steps)
+        and steps[0].get("uses") == "actions/checkout@v5"
+        and steps[1].get("run") == "python3 scripts/prune-rust-cache.py"
+    )
 
 
 def classify(condition: str) -> str | None:
@@ -325,10 +393,14 @@ def scan(path: str) -> tuple[list[str], list[str], str]:
         for job_id, job in jobs.items():
             if not isinstance(job, dict):
                 continue
-            entries = [("", job.get("if"))]
+            entries = [] if is_cache_prune(job_id, job) else [("", job.get("if"))]
             steps = job.get("steps")
             if isinstance(steps, list):
-                entries += [(step_label(s), s.get("if")) for s in steps if isinstance(s, dict)]
+                entries += [
+                    (step_label(s), s.get("if"))
+                    for s in steps
+                    if isinstance(s, dict) and not is_cache_save(s)
+                ]
             for label, condition in entries:
                 if not isinstance(condition, str) or not condition.strip():
                     continue
