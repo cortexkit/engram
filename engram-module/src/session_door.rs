@@ -16,6 +16,8 @@ use engram_store::{DoorAppend, LeaseState, SessionRecordAppend};
 use serde_json::{json, Value};
 use subc_protocol::Principal;
 
+pub(crate) mod metrics;
+
 pub const SERVICE_ID: &str = "session-door";
 // Hex doubles opaque bytes in JSON. Leave room for fields and routing metadata
 // within the daemon's 4 MiB frame in either direction, for every stream label.
@@ -1705,20 +1707,49 @@ fn read_range(
     Ok(reply)
 }
 
+fn bound_stream(state: &EngramState, frame: &subc_protocol::Frame) -> Result<String> {
+    let binding = state
+        .session_routes
+        .lock()
+        .ok()
+        .and_then(|routes| routes.get(&frame.header.channel).cloned())
+        .filter(|binding| binding.epoch == frame.header.epoch)
+        .ok_or_else(|| refusal("caller_forbidden"))?;
+    stream(binding.principal.as_ref(), binding.scoped)
+}
+
+pub(crate) fn record_recovery_refusal(
+    state: &EngramState,
+    frame: &subc_protocol::Frame,
+    code: &str,
+) {
+    if let Ok(request) = serde_json::from_slice::<crate::ManagementRequest>(&frame.body) {
+        if let Some(method) = metrics::Method::parse(&request.method) {
+            let label = bound_stream(state, frame).ok();
+            let call = state.session_door_metrics.begin(method, label.as_deref());
+            state.session_door_metrics.refused(call, code);
+        }
+    }
+}
+
 pub async fn serve(
     frame: subc_protocol::Frame,
     writer: &tokio::sync::mpsc::Sender<subc_protocol::Frame>,
     state: &std::sync::Arc<EngramState>,
 ) -> std::result::Result<(), crate::ModuleError> {
-    let binding = state
-        .session_routes
-        .lock()
-        .ok()
-        .and_then(|routes| routes.get(&frame.header.channel).cloned());
     let request = serde_json::from_slice::<crate::ManagementRequest>(&frame.body).ok();
-    let result = match (binding, request) {
-        (Some(binding), Some(request)) if binding.epoch == frame.header.epoch => {
-            match stream(binding.principal.as_ref(), binding.scoped) {
+    let mut call = None;
+    let result = match request {
+        Some(request) => {
+            let label = bound_stream(state, &frame);
+            if let Some(method) = metrics::Method::parse(&request.method) {
+                call = Some(
+                    state
+                        .session_door_metrics
+                        .begin(method, label.as_deref().ok()),
+                );
+            }
+            match label {
                 Ok(label) => {
                     let state = std::sync::Arc::clone(state);
                     tokio::task::spawn_blocking(move || {
@@ -1730,7 +1761,7 @@ pub async fn serve(
                 Err(error) => Err(error),
             }
         }
-        _ => Err(refusal("caller_forbidden")),
+        None => Err(refusal("caller_forbidden")),
     };
     let (ty, body) = match result {
         Ok(value) => (subc_protocol::FrameType::Response, json!({"result":value})),
@@ -1739,7 +1770,16 @@ pub async fn serve(
             crate::cloud_cut::error_body(error),
         ),
     };
-    let (ty, body) = crate::reply::body(ty, &body)?;
+    let crate::reply::EncodedReply {
+        ty,
+        bytes,
+        size_refusal,
+    } = crate::reply::body_with_refusal(ty, &body)?;
+    if let Some(call) = call {
+        if let Some(code) = size_refusal.or_else(|| body["code"].as_str()) {
+            state.session_door_metrics.refused(call, code);
+        }
+    }
     let reply = subc_protocol::Frame::build_with_version(
         frame.header.ver,
         ty,
@@ -1747,7 +1787,7 @@ pub async fn serve(
         frame.header.channel,
         frame.header.epoch,
         frame.header.corr,
-        body,
+        bytes,
     )
     .map_err(|e| crate::ModuleError::Message(e.to_string()))?;
     crate::send(writer, reply).await
@@ -2605,6 +2645,76 @@ mod tests {
         )
         .await;
         assert_eq!(error.detail, Some(json!({"field":"fromOffset"})));
+    }
+
+    #[tokio::test]
+    async fn session_door_counters_track_wire_calls_and_their_refusal_codes() {
+        use std::sync::Arc;
+        use subc_protocol::{ErrorBody, Frame, FrameType};
+
+        let (_dir, state) = local_fixture();
+        let state = Arc::new(state);
+        let label = "reserved:thalamus-harness";
+        state.session_routes.lock().unwrap().insert(
+            1,
+            Binding {
+                epoch: 2,
+                principal: Some(Principal::Reserved {
+                    module_id: "thalamus-harness".into(),
+                }),
+                scoped: false,
+            },
+        );
+        let id = [42; 16];
+        let lane = state.session_lane_for(id);
+        let guard = lane.lock().unwrap();
+        let _verifying = guard.begin_verification();
+        let session = json!({"sessionRef":crate::hex16(&id),"stream":"reserved:spoofed"});
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        for (corr, (method, params, refusal)) in [
+            (OFFSETS, session.clone(), None),
+            (OFFSETS, json!({}), Some("invalid_request")),
+            (ADMIT, session.clone(), Some("lease_acquiring")),
+            (COVER, session, Some("lease_acquiring")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let frame = Frame::build(
+                FrameType::Request,
+                crate::control_flags(),
+                1,
+                2,
+                corr as u64 + 1,
+                serde_json::to_vec(&json!({"method":method,"params":params})).unwrap(),
+            )
+            .unwrap();
+            crate::handle_frame(frame, &tx, &state).await.unwrap();
+            let reply = rx.recv().await.unwrap();
+            if let Some(code) = refusal {
+                assert_eq!(reply.header.ty, FrameType::Error);
+                assert_eq!(
+                    serde_json::from_slice::<ErrorBody>(&reply.body)
+                        .unwrap()
+                        .code,
+                    code
+                );
+            } else {
+                assert_eq!(reply.header.ty, FrameType::Response);
+            }
+        }
+        let calls = state.session_door_metrics.snapshot();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[label][OFFSETS]["total"],
+            json!({"count": 2, "refusals": {"invalid_request": 1}})
+        );
+        for method in [ADMIT, COVER] {
+            assert_eq!(
+                calls[label][method]["total"],
+                json!({"count": 1, "refusals": {"lease_acquiring": 1}})
+            );
+        }
     }
 
     #[tokio::test]

@@ -8,9 +8,28 @@ use subc_protocol::{ErrorBody, Frame, FrameType};
 
 // The daemon's 4 MiB frame includes its 21-byte header.
 pub(crate) const MAX_BODY_BYTES: usize = 4_194_304 - 21;
+const RESPONSE_TOO_LARGE: &str = "response_too_large";
 
 pub(crate) fn body(ty: FrameType, value: &Value) -> Result<(FrameType, Vec<u8>), ModuleError> {
-    bound_body(ty, serde_json::to_vec(value).map_err(ModuleError::Json)?)
+    body_with_refusal(ty, value).map(|encoded| (encoded.ty, encoded.bytes))
+}
+
+pub(crate) struct EncodedReply {
+    pub ty: FrameType,
+    pub bytes: Vec<u8>,
+    /// The code substituted when the original reply exceeded the frame budget.
+    pub size_refusal: Option<&'static str>,
+}
+
+pub(crate) fn body_with_refusal(ty: FrameType, value: &Value) -> Result<EncodedReply, ModuleError> {
+    let bytes = serde_json::to_vec(value).map_err(ModuleError::Json)?;
+    let size_refusal = (bytes.len() > MAX_BODY_BYTES).then_some(RESPONSE_TOO_LARGE);
+    let (ty, bytes) = bound_body(ty, bytes)?;
+    Ok(EncodedReply {
+        ty,
+        bytes,
+        size_refusal,
+    })
 }
 
 fn bound_body(ty: FrameType, body: Vec<u8>) -> Result<(FrameType, Vec<u8>), ModuleError> {
@@ -21,7 +40,7 @@ fn bound_body(ty: FrameType, body: Vec<u8>) -> Result<(FrameType, Vec<u8>), Modu
         return Err(ModuleError::Message("outbound_frame_too_large".into()));
     }
     let error = ErrorBody {
-        code: "response_too_large".into(),
+        code: RESPONSE_TOO_LARGE.into(),
         message: "reply exceeds the daemon frame budget; the operation may already have completed; narrow the query before retrying".into(),
         detail: Some(json!({"cap":MAX_BODY_BYTES,"serializedBytes":body.len()})),
     };

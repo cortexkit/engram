@@ -127,6 +127,8 @@ async fn offsets_watch_handoff_ends_with_the_documented_stop_code() {
     admit(&state, id, "reserved:mc", 0, b"abc");
     let (_tx, mut rx) = open(&state, id).await;
     assert_eq!(pair(&mut rx).await, json!({"durableOffset":3,"cloudOffset":0,"cloudBackup":true}));
+    assert_eq!(state.offsets_watches.open_by_caller(), [("reserved:mc".into(), 1)].into());
+    assert_eq!(state.health_report().2["sessionDoor"]["openOffsetsWatches"], json!({"reserved:mc": 1}));
     let store = state.store.as_ref().unwrap();
     store.seal_session_cut([9;16], &[engram_core::cut::CutItem {
         session_ref:id, stream:"reserved:mc".into(), end_offset:3, digest:sha256(b"abc"),
@@ -137,6 +139,9 @@ async fn offsets_watch_handoff_ends_with_the_documented_stop_code() {
     assert_eq!(frame.header.ty, FrameType::Error);
     let error: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(error.code, "container_handed_off");
+    assert!(state.offsets_watches.open_by_caller().is_empty());
+    assert_eq!(state.session_door_metrics.snapshot()["reserved:mc"][OFFSETS_WATCH]["total"],
+        json!({"count": 1, "refusals": {"container_handed_off": 1}}));
     assert_eq!(STREAM_REFUSALS.iter().find(|row| row.code == error.code
         && row.methods.contains(&OFFSETS_WATCH)).unwrap().next, RefusalNext::Stop);
 }
@@ -355,9 +360,11 @@ async fn offsets_watch_immediate_cancel_and_route_close_do_not_leak() {
         let (_dir, state) = fixture();
         let state = Arc::new(state);
         let (tx, mut rx) = open(&state, [86;16]).await;
+        assert_eq!(state.offsets_watches.open_by_caller(), [("reserved:mc".into(), 1)].into());
         let ty = if goodbye { FrameType::Goodbye } else { FrameType::Cancel };
         let frame = Frame::build(ty, crate::control_flags(), 10, 2, 99, vec![]).unwrap();
         crate::handle_frame(frame, &tx, &state).await.unwrap();
+        assert!(state.offsets_watches.open_by_caller().is_empty());
         assert_eq!(next(&mut rx).await.header.ty, FrameType::StreamEnd);
     }
 }

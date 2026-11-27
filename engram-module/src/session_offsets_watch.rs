@@ -2,7 +2,7 @@
 
 use crate::{session_door, EngramState, ManagementRequest, ModuleError};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use subc_protocol::{Frame, FrameType, Principal};
 use tokio::sync::{mpsc, watch};
@@ -17,15 +17,30 @@ pub(crate) struct Binding {
 
 type Key = (u16, u32, u64);
 
+struct Watch {
+    token: Arc<CancellationToken>,
+    stream: Arc<str>,
+}
+
 #[derive(Default)]
-pub(crate) struct Watches(Mutex<HashMap<Key, Arc<CancellationToken>>>);
+pub(crate) struct Watches(Mutex<HashMap<Key, Watch>>);
 
 impl Watches {
+    fn register(&self, key: Key, token: Arc<CancellationToken>, stream: Arc<str>) -> bool {
+        let mut watches = self.0.lock().unwrap();
+        if let std::collections::hash_map::Entry::Vacant(entry) = watches.entry(key) {
+            entry.insert(Watch { token, stream });
+            true
+        } else {
+            false
+        }
+    }
+
     fn finish(&self, key: Key, token: &Arc<CancellationToken>) {
         let mut watches = self.0.lock().unwrap();
         if watches
             .get(&key)
-            .is_some_and(|current| Arc::ptr_eq(current, token))
+            .is_some_and(|watch| Arc::ptr_eq(&watch.token, token))
         {
             watches.remove(&key);
         }
@@ -33,20 +48,40 @@ impl Watches {
 
     pub fn cancel(&self, frame: &Frame) {
         let key = (frame.header.channel, frame.header.epoch, frame.header.corr);
-        if let Some(token) = self.0.lock().unwrap().get(&key) {
-            token.cancel();
+        if let Some(watch) = self.0.lock().unwrap().get(&key) {
+            watch.token.cancel();
         }
     }
 
     pub fn close_route(&self, channel: u16, epoch: Option<u32>) {
-        self.0.lock().unwrap().retain(|&(ch, ep, _), token| {
+        self.0.lock().unwrap().retain(|&(ch, ep, _), watch| {
             if ch == channel && epoch.is_none_or(|epoch| ep == epoch) {
-                token.cancel();
+                watch.token.cancel();
                 false
             } else {
                 true
             }
         });
+    }
+
+    pub(crate) fn open_by_caller(&self) -> BTreeMap<String, usize> {
+        let labels: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .values()
+            // Cancellation ends delivery, but the task may still be unwinding.
+            .filter(|watch| !watch.token.is_cancelled())
+            .map(|watch| Arc::clone(&watch.stream))
+            .collect();
+        let mut counts = BTreeMap::new();
+        for label in labels {
+            *counts.entry(label).or_default() += 1;
+        }
+        counts
+            .into_iter()
+            .map(|(label, count)| (label.to_string(), count))
+            .collect()
     }
 }
 
@@ -96,6 +131,34 @@ async fn emit(
     value: Value,
 ) -> Result<(), ModuleError> {
     let (ty, body) = crate::reply::body(ty, &value)?;
+    send_body(writer, request, ty, body).await
+}
+
+async fn refuse(
+    state: &EngramState,
+    call: session_door::metrics::Call,
+    writer: &mpsc::Sender<Frame>,
+    request: &Frame,
+    error: Value,
+) -> Result<(), ModuleError> {
+    let value = crate::cloud_cut::error_body(error);
+    let crate::reply::EncodedReply {
+        ty,
+        bytes,
+        size_refusal,
+    } = crate::reply::body_with_refusal(FrameType::Error, &value)?;
+    if let Some(code) = size_refusal.or_else(|| value["code"].as_str()) {
+        state.session_door_metrics.refused(call, code);
+    }
+    send_body(writer, request, ty, bytes).await
+}
+
+async fn send_body(
+    writer: &mpsc::Sender<Frame>,
+    request: &Frame,
+    ty: FrameType,
+    body: Vec<u8>,
+) -> Result<(), ModuleError> {
     let frame = Frame::build_with_version(
         request.header.ver,
         ty,
@@ -117,52 +180,57 @@ pub(crate) async fn start(
     state: &Arc<EngramState>,
     params: Value,
 ) -> Result<(), ModuleError> {
-    let admitted = (|| {
-        let binding = state
-            .management_routes
-            .lock()
-            .unwrap()
-            .get(&frame.header.channel)
-            .cloned()
-            .filter(|binding| binding.epoch == frame.header.epoch)
-            .ok_or_else(|| json!({"error":"caller_forbidden"}))?;
-        let stream = session_door::stream(binding.principal.as_ref(), binding.scoped)?;
+    let stream = state
+        .management_routes
+        .lock()
+        .unwrap()
+        .get(&frame.header.channel)
+        .cloned()
+        .filter(|binding| binding.epoch == frame.header.epoch)
+        .ok_or_else(|| json!({"error":"caller_forbidden"}))
+        .and_then(|binding| session_door::stream(binding.principal.as_ref(), binding.scoped));
+    let call = state
+        .session_door_metrics
+        .begin_watch(stream.as_deref().ok());
+    // Like the other door methods, the watch cannot open during restore recovery.
+    if let Some((code, reason)) = state.recovery_request_refusal() {
+        state.session_door_metrics.refused(call, &code);
+        return crate::send_route_error(
+            writer,
+            frame.header.ver,
+            frame.header.channel,
+            frame.header.epoch,
+            frame.header.corr,
+            &code,
+            &reason,
+        )
+        .await;
+    }
+    let admitted = stream.and_then(|stream| {
         if !frame.header.flags.is_subscription() {
             return Err(crate::cloud_cut::invalid_field("subscription"));
         }
         let session = EngramState::session_ref(&params)
             .map_err(|_| crate::cloud_cut::invalid_field("sessionRef"))?;
         Ok((session, stream))
-    })();
+    });
     let (session, stream) = match admitted {
         Ok(value) => value,
-        Err(error) => {
-            return emit(
-                writer,
-                &frame,
-                FrameType::Error,
-                crate::cloud_cut::error_body(error),
-            )
-            .await
-        }
+        Err(error) => return refuse(state, call, writer, &frame, error).await,
     };
     let key = (frame.header.channel, frame.header.epoch, frame.header.corr);
     let token = Arc::new(CancellationToken::new());
-    let duplicate = {
-        let mut watches = state.offsets_watches.0.lock().unwrap();
-        if let std::collections::hash_map::Entry::Vacant(entry) = watches.entry(key) {
-            entry.insert(token.clone());
-            false
-        } else {
-            true
-        }
-    };
-    if duplicate {
-        return emit(
+    let stream: Arc<str> = stream.into();
+    if !state
+        .offsets_watches
+        .register(key, Arc::clone(&token), Arc::clone(&stream))
+    {
+        return refuse(
+            state,
+            call,
             writer,
             &frame,
-            FrameType::Error,
-            crate::cloud_cut::error_body(crate::cloud_cut::invalid_field("corr")),
+            crate::cloud_cut::invalid_field("corr"),
         )
         .await;
     }
@@ -170,6 +238,15 @@ pub(crate) async fn start(
     let writer = writer.clone();
     tokio::spawn(async move {
         let result = run(&frame, &writer, &state, session, stream, &token).await;
+        // Stop counting the watch as soon as delivery ends, but keep the
+        // correlation reserved until the terminal frame has been queued.
+        token.cancel();
+        let result = match result {
+            Ok(End::Cancelled) => emit(&writer, &frame, FrameType::StreamEnd, json!({})).await,
+            Ok(End::Refused(error)) => refuse(&state, call, &writer, &frame, error).await,
+            Ok(End::Closed) => Ok(()),
+            Err(error) => Err(error),
+        };
         state.offsets_watches.finish(key, &token);
         if let Err(error) = result {
             eprintln!("engram: offsets watch delivery failed: {error}");
@@ -178,22 +255,22 @@ pub(crate) async fn start(
     Ok(())
 }
 
+enum End {
+    Cancelled,
+    Refused(Value),
+    Closed,
+}
+
 async fn run(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
     state: &Arc<EngramState>,
     session: [u8; 16],
-    stream: String,
+    stream: Arc<str>,
     cancel: &CancellationToken,
-) -> Result<(), ModuleError> {
+) -> Result<End, ModuleError> {
     let Some(store) = state.store.as_ref() else {
-        return emit(
-            writer,
-            frame,
-            FrameType::Error,
-            crate::cloud_cut::error_body(json!({"error":"unavailable"})),
-        )
-        .await;
+        return Ok(End::Refused(json!({"error":"unavailable"})));
     };
     let (signal, mut changes) = watch::channel(());
     let _subscription = store.subscribe_session_changes(
@@ -215,24 +292,16 @@ async fn run(
             enrollment.borrow_and_update();
         }
         let state = Arc::clone(state);
-        let stream = stream.clone();
+        let stream = Arc::clone(&stream);
         let current = tokio::task::spawn_blocking(move || snapshot(&state, session, &stream))
             .await
             .map_err(|error| ModuleError::Message(error.to_string()))?;
         match current {
-            Err(error) => {
-                return emit(
-                    writer,
-                    frame,
-                    FrameType::Error,
-                    crate::cloud_cut::error_body(error),
-                )
-                .await
-            }
+            Err(error) => return Ok(End::Refused(error)),
             Ok(notice) if previous.as_ref() != Some(&notice) => {
                 tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return emit(writer, frame, FrameType::StreamEnd, json!({})).await,
+                    _ = cancel.cancelled() => return Ok(End::Cancelled),
                     result = emit(writer, frame, FrameType::StreamData, notice.clone()) => result?,
                 }
                 previous = Some(notice);
@@ -241,9 +310,9 @@ async fn run(
         }
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return emit(writer, frame, FrameType::StreamEnd, json!({})).await,
-            _ = writer.closed() => return Ok(()),
-            changed = changes.changed() => if changed.is_err() { return Ok(()); },
+            _ = cancel.cancelled() => return Ok(End::Cancelled),
+            _ = writer.closed() => return Ok(End::Closed),
+            changed = changes.changed() => if changed.is_err() { return Ok(End::Closed); },
             () = async {
                 if let Some(enrollment) = &mut enrollment_changes {
                     let _ = enrollment.changed().await;
@@ -264,11 +333,11 @@ mod tests {
         let watches = Watches::default();
         let key = (1, 2, 3);
         let previous = Arc::new(CancellationToken::new());
-        watches.0.lock().unwrap().insert(key, Arc::clone(&previous));
+        assert!(watches.register(key, Arc::clone(&previous), "reserved:old".into()));
         watches.close_route(1, Some(2));
         assert!(previous.is_cancelled());
         let current = Arc::new(CancellationToken::new());
-        watches.0.lock().unwrap().insert(key, Arc::clone(&current));
+        assert!(watches.register(key, Arc::clone(&current), "reserved:new".into()));
         watches.finish(key, &previous);
         assert!(watches.0.lock().unwrap().contains_key(&key));
         watches.finish(key, &current);

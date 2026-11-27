@@ -295,6 +295,7 @@ pub(crate) struct EngramState {
     pub(crate) management_routes:
         std::sync::Mutex<std::collections::HashMap<u16, session_offsets_watch::Binding>>,
     pub(crate) offsets_watches: session_offsets_watch::Watches,
+    pub(crate) session_door_metrics: session_door::metrics::Metrics,
     /// The last computed readable repo listing, keyed by newest generation
     /// identity. Status reuses the cached rows while the generation is
     /// unchanged instead of reopening the manifest root and index pieces on
@@ -349,6 +350,7 @@ impl Default for EngramState {
             session_routes: Default::default(),
             management_routes: Default::default(),
             offsets_watches: Default::default(),
+            session_door_metrics: Default::default(),
             repo_listing_cache: Default::default(),
             repo_piece_decode_count: std::sync::atomic::AtomicUsize::new(0),
             readiness_refusal: Default::default(),

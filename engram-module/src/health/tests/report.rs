@@ -18,6 +18,12 @@ async fn health_check_returns_store_backed_state() {
     .unwrap();
 
     let state = Arc::new(EngramState::default());
+    let watch = state
+        .session_door_metrics
+        .begin_watch(Some("reserved:thalamus-harness"));
+    state
+        .session_door_metrics
+        .refused(watch, "caller_forbidden");
     state.active_run.store(
         RunKind::Backup.metric_code(),
         std::sync::atomic::Ordering::Release,
@@ -41,6 +47,16 @@ async fn health_check_returns_store_backed_state() {
     assert_eq!(metrics["captureFailureGateState"], json!("not_evaluated"));
     assert_eq!(metrics["capturesRunning"], json!(1));
     assert_eq!(metrics["stagedUnpublished"], json!(0));
+    assert_eq!(
+        metrics["sessionDoor"],
+        json!({
+            "openOffsetsWatches": {},
+            "calls": {"reserved:thalamus-harness": {"session.offsets_watch": {
+                "last10Minutes": {"count": 1, "refusals": {"caller_forbidden": 1}},
+                "total": {"count": 1, "refusals": {"caller_forbidden": 1}},
+            }}},
+        })
+    );
     // The counters are a snapshot, so the probe reports how old they
     // are: a reader seeing a large age knows to ask backup.status
     // rather than reading the frozen numbers as current.

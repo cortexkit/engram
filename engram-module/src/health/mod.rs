@@ -712,7 +712,7 @@ impl EngramState {
         }
     }
 
-    /// Health answers from the cached snapshot and atomics only: no store,
+    /// Health answers from the cached snapshot and in-memory state only: no store,
     /// keystore, or config I/O. Degraded service is reported without asking
     /// the supervisor to restart a responsive module or interrupt an upload.
     pub(crate) fn health_report(&self) -> (HealthStatus, String, serde_json::Value) {
@@ -932,6 +932,10 @@ impl EngramState {
                 snap.last_verify.as_ref(),
                 snap.last_verify_run.as_ref(),
             ),
+        });
+        metrics["sessionDoor"] = json!({
+            "openOffsetsWatches": self.offsets_watches.open_by_caller(),
+            "calls": self.session_door_metrics.snapshot(),
         });
         if let Some((method, age_ms)) = oldest_op {
             metrics["oldestOpMethod"] = json!(method);

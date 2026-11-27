@@ -302,6 +302,7 @@ where
         session_routes: Default::default(),
         management_routes: Default::default(),
         offsets_watches: Default::default(),
+        session_door_metrics: Default::default(),
         repo_listing_cache: Default::default(),
         #[cfg(test)]
         repo_piece_decode_count: Default::default(),
@@ -654,6 +655,7 @@ pub(crate) async fn handle_frame(
                 .unwrap_or(false);
             if session_route {
                 if let Some((code, reason)) = state.recovery_request_refusal() {
+                    session_door::record_recovery_refusal(&state, &frame, &code);
                     send_route_error(
                         &writer,
                         frame.header.ver,

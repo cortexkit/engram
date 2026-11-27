@@ -2266,6 +2266,7 @@ pub(crate) fn ceremony_test_state_at(
             session_routes: Default::default(),
             management_routes: Default::default(),
             offsets_watches: Default::default(),
+            session_door_metrics: Default::default(),
             repo_listing_cache: Default::default(),
             repo_piece_decode_count: Default::default(),
             consecutive_stale_dedup_self_heals: Default::default(),
