@@ -79,7 +79,7 @@ impl NatsHubObjects {
     }
 
     #[cfg(test)]
-    pub(super) fn fail_next_delete_after_tombstone(&self) {
+    pub(crate) fn fail_next_delete_after_tombstone(&self) {
         self.fail_after_tombstone.store(true, Ordering::Relaxed);
     }
 

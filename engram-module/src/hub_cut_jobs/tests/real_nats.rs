@@ -341,6 +341,98 @@ async fn losing_the_leaf_after_the_first_chunk_fails_the_cut_and_reclaims_the_to
 }
 
 #[tokio::test]
+async fn retried_hub_delete_succeeds_on_a_new_empty_hub() {
+    // A hub move points engram at a fresh, empty OBJ_cuts built by the same
+    // fixture, so the engram publish/subscribe allows and denies match hub A.
+    // A delete the old hub never confirmed must still clear on the new hub
+    // without touching neighbouring objects.
+    let (federation_a, client_a, stream_a) = ready().await;
+    let access_a = NatsAccess(NatsHubObjects::direct(client_a));
+    let (_dir, _, source) = setup();
+    let store = source.store.as_ref().unwrap();
+    assert_eq!(seal(&source, ID, &[]).unwrap()["state"], "pending");
+    Driver::default().tick(store, &access_a).await.unwrap();
+    assert_eq!(source_status(store, ID).unwrap()["state"], "sealed");
+    assert_eq!(
+        command(
+            &source,
+            AUTHOR,
+            "cut.abort",
+            &json!({"cutId": crate::hex16(&ID)})
+        )["outcome"],
+        "aborted"
+    );
+    let deletes = store.hub_outstanding_deletes().unwrap();
+    assert_eq!(deletes.len(), 1);
+    let name = deletes[0].name.clone();
+    let token = deletes[0].chunk_token.clone();
+    // Start the production delete on hub A and stop before confirmation.
+    // The tombstone lands, but the retry journal keeps the entry.
+    access_a.0.fail_next_delete_after_tombstone();
+    assert!(delete_objects(store, &access_a).await.is_err());
+    assert_eq!(store.hub_outstanding_deletes().unwrap().len(), 1);
+    let stock_a = federation_a.admin.get_object_store("cuts").await.unwrap();
+    assert!(stock_a.info(&name).await.unwrap().deleted);
+    assert_eq!(
+        stream_a
+            .direct_get_last_for_subject(format!("$O.cuts.C.{token}"))
+            .await
+            .unwrap_err()
+            .kind(),
+        DirectGetErrorKind::NotFound,
+    );
+
+    // Fresh hub B: the same fixture rebuilds the engram allows and denies on
+    // an empty stream. A canary object proves the retry leaves neighbours alone.
+    let (federation_b, client_b, mut stream_b) = ready().await;
+    let access_b = NatsAccess(NatsHubObjects::direct(client_b));
+    let stock_b = federation_b.admin.get_object_store("cuts").await.unwrap();
+    let live_name = "e0131122223333444455556666777700/0";
+    let live_bytes = vec![42; 64];
+    let live = stock_b
+        .put(live_name, &mut live_bytes.as_slice())
+        .await
+        .unwrap();
+    let before_bytes = stream_b.info().await.unwrap().state.bytes;
+    // The normal retry path, not a direct HubObjects delete call.
+    delete_objects(store, &access_b).await.unwrap();
+    assert!(store.hub_outstanding_deletes().unwrap().is_empty());
+    assert_eq!(store.hub_outstanding_delete_count().unwrap(), 0);
+    source.refresh_hub_cut_delete_count();
+    assert!(source
+        .health_report()
+        .2
+        .get("hubCutDeletesOutstanding")
+        .is_none());
+    // The missing object counts as confirmed, and only its own subjects
+    // could have been addressed. The stream byte count and the canary prove
+    // nothing else was written or reclaimed.
+    assert_eq!(
+        stock_b.get(&name).await.unwrap_err().kind(),
+        GetErrorKind::NotFound
+    );
+    assert_eq!(
+        stream_b
+            .direct_get_last_for_subject(format!("$O.cuts.C.{token}"))
+            .await
+            .unwrap_err()
+            .kind(),
+        DirectGetErrorKind::NotFound,
+    );
+    assert_eq!(stream_b.info().await.unwrap().state.bytes, before_bytes);
+    let mut actual = Vec::new();
+    stock_b
+        .get(live_name)
+        .await
+        .unwrap()
+        .read_to_end(&mut actual)
+        .await
+        .unwrap();
+    assert_eq!(actual, live_bytes);
+    assert_eq!(stock_b.info(live_name).await.unwrap().nuid, live.nuid);
+}
+
+#[tokio::test]
 async fn engram_hub_grant_denies_unrelated_object_publish_and_cuts_stream_delete() {
     let (federation, _, _) = ready().await;
     let (client, mut events) = federation.engram().await;
