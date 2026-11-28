@@ -275,6 +275,9 @@ impl EngramState {
                 code.as_str(),
                 "lease_acquiring" | "lease_held_elsewhere" | "container_handed_off"
             ) {
+                self.session_background
+                    .verification
+                    .cancel_waiting(session_ref);
                 target
                     .session_runtime(ks.account_id)
                     .map_err(cloud_route_error)?
@@ -563,6 +566,7 @@ impl EngramState {
     }
 
     pub(crate) fn note_session_held_elsewhere(&self, session: [u8; 16]) {
+        self.session_background.verification.cancel_waiting(session);
         let mut progress = self
             .session_progress_health
             .lock()

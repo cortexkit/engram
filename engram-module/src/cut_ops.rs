@@ -292,12 +292,20 @@ pub(crate) fn execute_with_identity(
                     .session_cut(id)
                     .map_err(storage)?
                     .ok_or_else(|| refusal("not_found"))?;
-                with_cut_lanes(state, &items(&current)?, || {
-                    if method == "cut.handoff" {
+                let items = items(&current)?;
+                with_cut_lanes(state, &items, || {
+                    let reply = if method == "cut.handoff" {
                         hub_cut_jobs::handoff_source(state, store, id)
                     } else {
                         hub_cut_jobs::release_source(state, store, id)
+                    }?;
+                    for item in &items {
+                        state
+                            .session_background
+                            .verification
+                            .cancel_waiting(item.session_ref);
                     }
+                    Ok(reply)
                 })
             }
             "cut.read" => {
@@ -414,8 +422,16 @@ pub(crate) fn execute_with_identity(
                 .session_cut(id)
                 .map_err(storage)?
                 .ok_or_else(|| refusal("not_found"))?;
-            with_cut_lanes(state, &items(&current)?, || {
-                Ok(status(&row(store.start_cut_handoff(id).map_err(storage)?)?)["handoff"].clone())
+            let items = items(&current)?;
+            with_cut_lanes(state, &items, || {
+                let started = row(store.start_cut_handoff(id).map_err(storage)?)?;
+                for item in &items {
+                    state
+                        .session_background
+                        .verification
+                        .cancel_waiting(item.session_ref);
+                }
+                Ok(status(&started)["handoff"].clone())
             })
         }
         "cut.takeover" => {
@@ -848,7 +864,7 @@ fn cover<T: session::lease_driver::LeaseTransport>(
                     Ok(read) => read,
                     Err(_) => return Ok(()),
                 };
-                observe_lease(store, session, signed, ks.device_pseudonym)?;
+                observe_lease(state, store, session, signed, ks.device_pseudonym)?;
                 if signed.unexpired && signed.holder != ks.device_pseudonym {
                     return fail(store, current, session, "lease_held_elsewhere");
                 }
@@ -981,24 +997,29 @@ fn lease_transport(
     }
 }
 fn observe_lease(
+    state: &EngramState,
     store: &EngramStore,
     session: [u8; 16],
     read: session::lease_driver::LeaseRead,
     holder: [u8; 16],
 ) -> Result<()> {
     if let Some(previous) = store.get_lease_state(session).map_err(storage)? {
-        if !read.unexpired
+        if (!read.unexpired
             || read.holder != holder
-            || previous.classification_term != Some(read.term)
-        {
-            store
+            || previous.classification_term != Some(read.term))
+            && store
                 .record_cut_lease_loss(
                     &previous,
                     read.term,
                     read.token_hash,
                     read.unexpired && read.holder != holder,
                 )
-                .map_err(storage)?;
+                .map_err(storage)?
+        {
+            state
+                .session_background
+                .verification
+                .cancel_waiting(session);
         }
     }
     Ok(())
@@ -1061,7 +1082,7 @@ fn move_containers<T: session::lease_driver::LeaseTransport>(
                 .signed_read(session)
                 .map_err(|e| storage(format!("{e:?}")))?;
             if !takeover {
-                observe_lease(store, session, signed, ks.device_pseudonym)?;
+                observe_lease(state, store, session, signed, ks.device_pseudonym)?;
                 if signed.unexpired && signed.holder != ks.device_pseudonym {
                     return Ok("taken_over");
                 }
@@ -1131,7 +1152,7 @@ fn move_containers<T: session::lease_driver::LeaseTransport>(
                     .as_ref()
                     .is_some_and(|r| r.state == LeaseState::Active))
             {
-                observe_lease(store, session, signed, ks.device_pseudonym)?;
+                observe_lease(state, store, session, signed, ks.device_pseudonym)?;
                 let mut driver =
                     session::lease_driver::LeaseDriver::load(store, session, transport)
                         .map_err(storage)?;

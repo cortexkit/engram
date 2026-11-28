@@ -1,9 +1,8 @@
-use super::background::{self, RecoveryAttempt};
+use super::background::{self, RecoveryAttempt, RECOVERY_WIDTH};
 use super::lane::{DoorVerification, SessionLane};
 use crate::*;
 
 pub(crate) const SESSION_WRITER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
-const RECOVERY_WIDTH: usize = 4;
 
 pub(crate) fn session_wall_now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -29,6 +28,10 @@ pub(crate) struct SessionWriterScheduler {
     binding_repair_after: Option<[u8; 16]>,
     binding_repair_rescan_at: Option<std::time::Instant>,
     binding_repair_settled: std::collections::HashSet<([u8; 16], [u8; 16])>,
+    #[cfg(test)]
+    pub(crate) before_verification: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) before_uploads: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn needs_lease_recovery(store: &engram_store::EngramStore, row: &engram_store::LeaseRow) -> bool {
@@ -83,6 +86,38 @@ fn door_verification_applies(
             store.lease_loss_cause(row.session_ref).ok().flatten()
                 == Some(engram_store::LeaseLossCause::ForeignHolder)
         }
+    }
+}
+
+/// The local authority an attempt was scheduled for. The verifier reads cloud
+/// authority and history afresh; a changed local binding goes back to recovery.
+#[derive(PartialEq, Eq)]
+pub(crate) struct VerificationPlan {
+    state: engram_store::LeaseState,
+    term: Option<u64>,
+    acquire_id: Option<[u8; 16]>,
+    cut_fence: Option<([u8; 16], bool)>,
+    door_job: Option<DoorVerification>,
+}
+
+impl VerificationPlan {
+    fn read(
+        store: &engram_store::EngramStore,
+        row: &engram_store::LeaseRow,
+        door_job: Option<DoorVerification>,
+    ) -> Option<Self> {
+        if door_job != Some(DoorVerification::ForeignHolder)
+            && (row.state != engram_store::LeaseState::TakeoverVerify || row.acquire_id.is_some())
+        {
+            return None;
+        }
+        Some(Self {
+            state: row.state,
+            term: row.classification_term,
+            acquire_id: row.acquire_id,
+            cut_fence: store.session_cut_fence(row.session_ref).ok()?,
+            door_job,
+        })
     }
 }
 
@@ -386,13 +421,20 @@ impl EngramState {
                             holder: ks.device_pseudonym,
                         };
                         if let Ok(read) = transport.signed_read(row.session_ref) {
-                            if !read.unexpired || read.holder != ks.device_pseudonym {
-                                let _ = store.record_cut_lease_loss(
-                                    row,
-                                    read.term,
-                                    read.token_hash,
-                                    read.unexpired && read.holder != ks.device_pseudonym,
-                                );
+                            if (!read.unexpired || read.holder != ks.device_pseudonym)
+                                && matches!(
+                                    store.record_cut_lease_loss(
+                                        row,
+                                        read.term,
+                                        read.token_hash,
+                                        read.unexpired && read.holder != ks.device_pseudonym,
+                                    ),
+                                    Ok(true)
+                                )
+                            {
+                                self.session_background
+                                    .verification
+                                    .cancel_waiting(row.session_ref);
                             }
                         }
                     }
@@ -469,6 +511,7 @@ impl EngramState {
             let registered = registry();
             if registered.len() == lanes.len() {
                 let result = clear().map_err(store_error)?;
+                self.session_background.verification.clear_waiting();
                 for guard in &guards {
                     guard.clear_queued_verification();
                 }
@@ -726,6 +769,9 @@ impl EngramState {
             driver
                 .release_idle()
                 .map_err(|e| format!("idle release: {e:?}"))?;
+            self.session_background
+                .verification
+                .cancel_waiting(session_ref);
         }
         if let Ok(mut progress) = self.session_progress_health.lock() {
             progress.renewal_errors.remove(&session_ref);
@@ -851,6 +897,9 @@ impl EngramState {
         use session::lease_driver::{
             CloudLeaseTransport, DriverError, LeaseDriver, TransportError,
         };
+        if self.session_background.verification.is_scheduled(session) {
+            return RecoveryAttempt::Deferred(retry_after);
+        }
         let lane = self.session_lane_for(session);
         let lane = match lane.try_lock() {
             Ok(guard) => guard,
@@ -894,7 +943,10 @@ impl EngramState {
             return RecoveryAttempt::Deferred(retry_after);
         }
         if matches!(queued, Some(DoorVerification::ForeignHolder)) {
-            return RecoveryAttempt::Verify;
+            return VerificationPlan::read(store, &row, queued).map_or(
+                RecoveryAttempt::Deferred(retry_after),
+                RecoveryAttempt::Verify,
+            );
         }
         if !needs_lease_recovery(store, &row) {
             return RecoveryAttempt::Ready;
@@ -934,7 +986,15 @@ impl EngramState {
                 lane.clear_queued_verification();
                 RecoveryAttempt::Ready
             }
-            Ok(Some(true)) => RecoveryAttempt::Verify,
+            Ok(Some(true)) => store
+                .get_lease_state(session)
+                .ok()
+                .flatten()
+                .and_then(|row| VerificationPlan::read(store, &row, queued))
+                .map_or(
+                    RecoveryAttempt::Deferred(retry_after),
+                    RecoveryAttempt::Verify,
+                ),
             Ok(None) => RecoveryAttempt::Deferred(retry_after),
             Err(DriverError::Transport(TransportError::PreviousInstance)) => {
                 // The acquisition is left ambiguous until the previous
@@ -969,13 +1029,13 @@ impl EngramState {
     fn run_verification_job(
         &self,
         target: &cloud::CloudTarget,
-        account: [u8; 16],
+        identity: ([u8; 16], [u8; 16], [u8; 32]),
         session: [u8; 16],
+        plan: VerificationPlan,
     ) -> RecoveryAttempt {
-        let Some(ks) = self
-            .enrollment()
-            .filter(|ks| !ks.cloud_purged && ks.account_id == account)
-        else {
+        let Some(ks) = self.enrollment().filter(|ks| {
+            !ks.cloud_purged && (ks.account_id, ks.device_pseudonym, ks.control_head) == identity
+        }) else {
             return RecoveryAttempt::Deferred(None);
         };
         let Some(store) = self.store.as_ref() else {
@@ -1010,13 +1070,11 @@ impl EngramState {
         let queued = lane
             .queued_verification()
             .filter(|&job| door_verification_applies(job, store, &row));
+        if VerificationPlan::read(store, &row, queued).as_ref() != Some(&plan) {
+            return RecoveryAttempt::Deferred(None);
+        }
         if queued.is_none() {
             lane.clear_queued_verification();
-        }
-        if !matches!(queued, Some(DoorVerification::ForeignHolder))
-            && !needs_lease_recovery(store, &row)
-        {
-            return RecoveryAttempt::Ready;
         }
         let _verification = lane.begin_verification();
         let result = match queued {
@@ -1111,28 +1169,19 @@ impl EngramState {
                             scheduler.retry_after.insert(session, deadline);
                         }
                     }
-                    RecoveryAttempt::Verify => {
-                        // Until its job reports, the session is not ready to
-                        // upload. Without a free slot it waits for a later
-                        // tick; a finishing job wakes the scheduler.
+                    RecoveryAttempt::Verify(plan) => {
+                        // The session cannot upload until its verifier reports.
+                        // Job completion dispatches queued work independently
+                        // of this tick's remaining binds and uploads.
                         deferred.insert(session);
-                        let jobs = &self.session_background.verification;
-                        let Some(reservation) =
-                            jobs.reserve(session, RECOVERY_WIDTH).or_else(|| {
-                                spawner
-                                    .make_room()
-                                    .then(|| jobs.reserve(session, RECOVERY_WIDTH))
-                                    .flatten()
-                            })
-                        else {
-                            continue;
-                        };
                         let target = target.clone();
-                        let account = ks.account_id;
+                        let identity = (ks.account_id, ks.device_pseudonym, ks.control_head);
                         #[cfg(test)]
                         let history_log = history_log.clone();
-                        spawner.spawn(
-                            reservation,
+                        #[cfg(test)]
+                        let before_verification = scheduler.before_verification.clone();
+                        spawner.schedule(
+                            session,
                             Box::new(move |state: &EngramState| {
                                 #[cfg(test)]
                                 {
@@ -1140,8 +1189,11 @@ impl EngramState {
                                     session::device_lease::TEST_INSTANCE_ID.set(instance);
                                     super::lease::HISTORY_VERIFICATION_LOG
                                         .with(|log| log.replace(history_log));
+                                    if let Some(before_verification) = before_verification {
+                                        before_verification();
+                                    }
                                 }
-                                state.run_verification_job(&target, account, session)
+                                state.run_verification_job(&target, identity, session, plan)
                             }),
                         );
                     }
@@ -1171,7 +1223,7 @@ impl EngramState {
                         scheduler.retry_after.insert(session, deadline);
                     }
                 }
-                RecoveryAttempt::Verify => {
+                RecoveryAttempt::Verify(_) => {
                     deferred.insert(session);
                 }
             }
@@ -1429,6 +1481,10 @@ impl EngramState {
             );
         }
         self.release_handed_off_bindings(target, &ks, store, scheduler);
+        #[cfg(test)]
+        if let Some(before_uploads) = scheduler.before_uploads.take() {
+            before_uploads();
+        }
         // Uploads come last. The daemon's jobs are still running here and
         // their sessions stay deferred; a tick that waits for its jobs lets
         // the sessions they verified upload now.

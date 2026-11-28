@@ -277,6 +277,9 @@ impl EngramState {
         };
         let mut driver = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
             .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+        self.session_background
+            .verification
+            .cancel_waiting(session_ref);
         driver
             .release()
             .map_err(|error| ("handoff_failed".into(), format!("{error:?}")))?;

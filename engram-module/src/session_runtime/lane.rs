@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::sync::{Condvar, LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLockResult};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DoorVerification {
     IdleWake,
     /// This process resuming its own lease after a restart: the door either

@@ -293,6 +293,136 @@ fn restart_recovery_waits_only_for_previous_instance_expiry_real_worker() {
 }
 
 #[test]
+fn restart_exact_head_jobs_refill_before_next_writer_pass_real_worker() {
+    restart_exact_head_queue(false);
+}
+
+#[test]
+fn restart_exact_head_queue_does_not_verify_a_changed_term_real_worker() {
+    restart_exact_head_queue(true);
+}
+
+fn restart_exact_head_queue(change_queued_term: bool) {
+    use engram_store::{LeasePubOk, LeaseState};
+    use std::sync::{mpsc, Mutex};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sessions = std::array::from_fn::<_, 12, _>(|index| [0x60 + index as u8; 16]);
+    // lease_states lists sessions in key order, so the last one cannot have
+    // reserved one of the four initial slots.
+    let changed = sessions[sessions.len() - 1];
+    let Some((_worker, path, state, target, mut params)) = session_fix_worker(sessions[0]) else {
+        return;
+    };
+    let _path = session::TestDirectory(path.clone());
+    let _clock = RecoveryClock;
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0xd1; 16]));
+    let ks = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    let mut old_terms = Vec::new();
+    for (index, id) in sessions.into_iter().enumerate() {
+        if index != 0 {
+            params["sessionRef"] = json!(hex16(&id));
+            state.session_register(&params).unwrap();
+        }
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, LeasePubOk::Ok);
+        door_admit(&state, id, 0, b"confirmed history").unwrap();
+        state.drive_session_writer(&target, &ks, id, true).unwrap();
+        assert!(store.session_history_receipt(id).unwrap().is_some());
+        let row = store.get_lease_state(id).unwrap().unwrap();
+        assert_eq!(row.state, LeaseState::Active);
+        old_terms.push(row.classification_term.unwrap());
+    }
+    drop(state);
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0xd2; 16]));
+    let (_, restarted) = ceremony_test_state_at(path);
+    let restarted = Arc::new(restarted);
+    let recovered = move |state: &EngramState| {
+        let store = state.store.as_ref().unwrap();
+        sessions
+            .into_iter()
+            .zip(&old_terms)
+            .filter(|(id, term)| {
+                let row = store.get_lease_state(*id).unwrap().unwrap();
+                row.state == LeaseState::Active && row.classification_term.unwrap() > **term
+            })
+            .count()
+    };
+    let recovered = Arc::new(recovered);
+    let mut scheduler = SessionWriterScheduler::default();
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    scheduler.before_verification = Some(Arc::new(move || {
+        let _ = gate.lock().unwrap().recv();
+    }));
+    let (report, first_pass) = mpsc::channel();
+    scheduler.before_uploads = Some(Box::new({
+        let restarted = Arc::clone(&restarted);
+        let recovered = Arc::clone(&recovered);
+        move || {
+            // All binds have been offered to the scheduler, but no verifier
+            // has finished. Let the jobs drain while the writer tick is still
+            // on the stack and the injected clock is frozen.
+            let jobs = &restarted.session_background.verification;
+            assert_eq!(jobs.running_count(), 4);
+            if change_queued_term {
+                let store = restarted.store.as_ref().unwrap();
+                let mut row = store.get_lease_state(changed).unwrap().unwrap();
+                assert_eq!(row.state, LeaseState::TakeoverVerify);
+                row.classification_term = row.classification_term.map(|term| term + 1);
+                store.put_lease_state(&row).unwrap();
+            }
+            drop(release);
+            jobs.wait_until_idle();
+            report.send(recovered(&restarted)).unwrap();
+        }
+    }));
+    let expired = started + 60_001;
+    cloud::SESSION_TEST_NOW_MS.set(Some(expired));
+    let (first, lines) = capture_history_log(|| {
+        restarted.session_writer_scheduler_tick_detached(&target, &mut scheduler);
+        first_pass.try_recv().unwrap()
+    });
+    let expected = sessions.len() - usize::from(change_queued_term);
+    let mut activation_by_pass = vec![first];
+    if first < expected && !change_queued_term {
+        cloud::SESSION_TEST_NOW_MS.set(Some(expired + SESSION_WRITER_INTERVAL.as_millis() as u64));
+        restarted.session_writer_scheduler_tick_detached(&target, &mut scheduler);
+        restarted.session_background.verification.wait_until_idle();
+        activation_by_pass.push(recovered(&restarted));
+    }
+    assert_eq!(
+        activation_by_pass,
+        [expected],
+        "eligible exact-head sessions should recover during the first pass; cumulative activations by pass"
+    );
+    assert_eq!(lines.len(), expected, "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.contains("verification exact-head:")),
+        "{lines:?}"
+    );
+    if change_queued_term {
+        assert!(!lines.iter().any(|line| line.contains(&hex16(&changed))));
+        // Verification on the stale plan would read the cloud, find that the
+        // process binding no longer matches the row, and log a failure.
+        assert!(!restarted
+            .session_progress_health
+            .lock()
+            .unwrap()
+            .renewal_errors
+            .contains(&changed));
+    }
+}
+
+#[test]
 fn restart_recovery_twelve_sessions_with_history_real_worker() {
     restart_recovery_with_history(1, 64 * 1024, std::time::Duration::from_secs(135));
 }
