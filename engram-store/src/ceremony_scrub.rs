@@ -1,4 +1,10 @@
 use super::{Migration, SqliteStore, StoreError};
+use rusqlite::{ErrorCode, OptionalExtension};
+
+#[cfg(test)]
+thread_local! {
+    static VACUUM_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub(super) const MIGRATION: Migration = Migration {
     version: 66,
@@ -10,8 +16,11 @@ pub(super) const MIGRATION: Migration = Migration {
         ALTER TABLE pending_enrollment DROP COLUMN device_seed;
         ALTER TABLE enrollment_challenges DROP COLUMN responder_ephemeral_secret;
         ALTER TABLE enrollment_intents DROP COLUMN responder_ephemeral_secret;
-        CREATE TABLE ceremony_scrub_pending (id INTEGER PRIMARY KEY CHECK(id = 1)) STRICT;
-        INSERT INTO ceremony_scrub_pending VALUES(1);
+        CREATE TABLE ceremony_scrub_pending (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            vacuumed INTEGER NOT NULL CHECK(vacuumed IN (0,1))
+        ) STRICT;
+        INSERT INTO ceremony_scrub_pending VALUES(1,0);
     "#,
 };
 
@@ -23,36 +32,61 @@ pub(super) fn finish(store: &SqliteStore) -> Result<(), StoreError> {
             [],
             |row| row.get::<_, bool>(0),
         )?;
-        if !has_marker || !conn.query_row("SELECT EXISTS(SELECT 1 FROM ceremony_scrub_pending)", [], |row| row.get::<_, bool>(0))? {
+        if !has_marker {
             return Ok(());
         }
+        let Some(vacuumed) = conn.query_row(
+            "SELECT vacuumed FROM ceremony_scrub_pending WHERE id=1",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).optional()? else {
+            return Ok(());
+        };
 
-        // The migration cannot VACUUM inside its transaction. Rebuild out of
-        // transaction and discard old WAL frames before marking the scrub done.
-        conn.pragma_update(None, "secure_delete", "ON")?;
         let bytes = || conn.path().and_then(|path| std::fs::metadata(path).ok()).map(|meta| meta.len());
-        let before = bytes();
-        let started = std::time::Instant::now();
-        conn.execute_batch("VACUUM")?;
-        let elapsed = started.elapsed();
-        let (busy, frames, checkpointed): (i64, i64, i64) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-        eprintln!("engram store: ceremony scrub VACUUM took {} ms; database bytes {:?} -> {:?}", elapsed.as_millis(), before, bytes());
-        if busy != 0 || frames > 0 || checkpointed > 0 {
-            return Err(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                Some("ceremony scrub could not truncate the write-ahead log; retry opening the store".into()),
-            ));
+        let vacuum = if vacuumed {
+            None
+        } else {
+            // VACUUM cannot run inside the migration transaction. Record it
+            // separately so a reader pinning the WAL cannot force a rebuild
+            // every time the store opens.
+            conn.pragma_update(None, "secure_delete", "ON")?;
+            let before = bytes();
+            let started = std::time::Instant::now();
+            conn.execute_batch("VACUUM")?;
+            #[cfg(test)]
+            VACUUM_RUNS.with(|runs| runs.set(runs.get() + 1));
+            let elapsed = started.elapsed();
+            conn.execute("UPDATE ceremony_scrub_pending SET vacuumed=1 WHERE id=1", [])?;
+            conn.pragma_update(None, "secure_delete", "FAST")?;
+            Some((elapsed, before))
+        };
+
+        let checkpoint = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+        });
+        if let Some((elapsed, before)) = vacuum {
+            eprintln!("engram store: ceremony scrub VACUUM took {} ms; database bytes {:?} -> {:?}", elapsed.as_millis(), before, bytes());
+        }
+        let truncated = match checkpoint {
+            Ok((busy, frames, checkpointed)) => busy == 0 && frames <= 0 && checkpointed <= 0,
+            Err(error) if matches!(error.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)) => false,
+            Err(error) => return Err(error),
+        };
+        if !truncated {
+            eprintln!("engram store: ceremony scrub WAL checkpoint deferred; will retry on the next open");
+            return Ok(());
         }
         // The marker's deletion can create a new frame, but it contains only
         // the already scrubbed marker page, never an old ceremony page.
         conn.execute("DELETE FROM ceremony_scrub_pending WHERE id=1", [])?;
-        conn.pragma_update(None, "secure_delete", "FAST")?;
         Ok(())
     })
 }
 
 #[cfg(test)]
 mod scrub_regression {
+    use super::VACUUM_RUNS;
     use crate::{params, EngramStore, StorageDescriptor, MIGRATIONS};
 
     #[test]
@@ -121,6 +155,7 @@ mod scrub_regression {
                 .all(|secret| files.iter().any(|name| contains(name, secret))),
             "control: pre-upgrade files must contain every canary"
         );
+        let initial_vacuums = VACUUM_RUNS.with(std::cell::Cell::get);
         if block_checkpoint {
             // A reader established before migration keeps its old WAL view.
             // The upgrade and VACUUM can commit, but TRUNCATE cannot finish.
@@ -132,25 +167,39 @@ mod scrub_regression {
                     .unwrap(),
                 1
             );
-            let error = EngramStore::open(&descriptor)
-                .err()
-                .expect("open must refuse a busy TRUNCATE checkpoint");
+            let opened = EngramStore::open(&descriptor)
+                .expect("a WAL reader must not stop the store from opening");
+            opened
+                .inner
+                .with_conn(|conn| {
+                    assert!(conn.query_row(
+                        "SELECT vacuumed FROM ceremony_scrub_pending WHERE id=1",
+                        [],
+                        |r| r.get::<_, bool>(0)
+                    )?);
+                    assert_eq!(
+                        conn.query_row("PRAGMA secure_delete", [], |r| r.get::<_, i64>(0))?,
+                        2
+                    );
+                    Ok(())
+                })
+                .unwrap();
             assert!(
-                error
-                    .to_string()
-                    .contains("ceremony scrub could not truncate"),
-                "{error}"
+                canaries
+                    .iter()
+                    .any(|secret| contains("store.db-wal", secret)),
+                "control: the reader must hold a WAL with legacy bytes"
             );
+            assert_eq!(VACUUM_RUNS.with(std::cell::Cell::get), initial_vacuums + 1);
+            drop(opened);
             legacy.execute_batch("ROLLBACK").unwrap();
-            assert_eq!(
-                legacy
-                    .query_row("SELECT id FROM ceremony_scrub_pending", [], |r| r
-                        .get::<_, i64>(0))
-                    .unwrap(),
-                1
-            );
         }
         let upgraded = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(
+            VACUUM_RUNS.with(std::cell::Cell::get),
+            initial_vacuums + 1,
+            "checkpoint retry must not repeat VACUUM"
+        );
         for file in files {
             assert!(
                 canaries.iter().all(|secret| !contains(file, secret)),
