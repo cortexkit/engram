@@ -34,7 +34,9 @@ use rusqlite::{params, types::Type, OptionalExtension};
 use std::collections::BTreeMap;
 
 mod retention;
+mod revoke_journal;
 pub use retention::*;
+pub use revoke_journal::RevokeJournal;
 mod sql_integer;
 use sql_integer::{get_optional_unsigned, get_unsigned, sql_u64};
 mod ceremony_scrub;
@@ -200,7 +202,7 @@ const UNENROLL_FLOORED_TABLE: &str = "generation_seq_watermark";
 /// sync has no tables in this store. The generation
 /// allocator row is kept but reset; see `wipe_backup_plane_rows`. The
 /// pending-wipe marker is removed by the transaction that performs the wipe.
-const BACKUP_WIPE_KEPT_TABLES: [&str; 17] = [
+const BACKUP_WIPE_KEPT_TABLES: [&str; 18] = [
     "backup_plane_wipe_pending",
     "backup_wipe_journal",
     "capture_attempt_latch",
@@ -215,6 +217,7 @@ const BACKUP_WIPE_KEPT_TABLES: [&str; 17] = [
     "restore_journal",
     "restore_run_details",
     "restore_unit_runs",
+    "revoke_journal",
     "rotation_wal",
     "scheduled_verify_runs",
     "session_hub_outstanding_deletes",
@@ -1422,6 +1425,7 @@ const MIGRATIONS: &[Migration] = &[
     session_verified_head::IDLE_RELEASE_MIGRATION,
     session_verified_head::LEASE_TRANSITION_MIGRATION,
     ceremony_scrub::MIGRATION,
+    revoke_journal::MIGRATION,
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.
@@ -7180,20 +7184,6 @@ impl EngramStore {
         Ok(())
     }
 
-    pub fn clear_rotation_wal(&self, derivation_seed: [u8; 32]) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            let changed = conn.execute(
-                "DELETE FROM rotation_wal WHERE id=1 AND derivation_seed=?1",
-                params![derivation_seed],
-            )?;
-            if changed != 1 {
-                return Err(store_conflict("rotation WAL seed changed or is absent"));
-            }
-            Ok(())
-        })?;
-        Ok(())
-    }
-
     pub fn put_pending_recovery_confirm(
         &self,
         row: &PendingRecoveryConfirm,
@@ -10103,7 +10093,7 @@ mod tests {
     /// enrollment and key-rotation intents, the restore journal, verify state
     /// and account markers are kept. Local session and hub tables are named by
     /// `KEPT_LOCAL_SESSION_TABLES`; other state is emptied.
-    const KEPT_BY_BACKUP_WIPE: [&str; 13] = [
+    const KEPT_BY_BACKUP_WIPE: [&str; 14] = [
         "capture_attempt_latch",
         "cloud_state",
         "enrollment_challenges",
@@ -10115,6 +10105,7 @@ mod tests {
         "restore_journal",
         "restore_run_details",
         "restore_unit_runs",
+        "revoke_journal",
         "rotation_wal",
         "scheduled_verify_runs",
     ];

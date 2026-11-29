@@ -7,6 +7,7 @@ mod genesis;
 mod keys_out_of_date;
 mod lifecycle;
 mod promotion;
+mod revoke_journal;
 mod rotation;
 mod test_cloud;
 mod wrapper_signed;

@@ -1,0 +1,236 @@
+use crate::{
+    fixed_bytes, store_conflict, EngramStore, EngramStoreError, Migration, RotationWalRow,
+};
+use rusqlite::{params, OptionalExtension};
+
+pub(crate) const MIGRATION: Migration = Migration {
+    version: 67,
+    statements: r#"
+    CREATE TABLE revoke_journal (
+        id BLOB PRIMARY KEY CHECK(length(id) = 32),
+        account_id BLOB NOT NULL CHECK(length(account_id) = 16),
+        target BLOB NOT NULL CHECK(length(target) = 16),
+        attempts BLOB NOT NULL CHECK(length(attempts) > 0),
+        derivation_seed BLOB CHECK(derivation_seed IS NULL OR length(derivation_seed) = 32),
+        decline_rotation INTEGER NOT NULL CHECK(decline_rotation IN (0,1)),
+        capacity_blocked INTEGER NOT NULL DEFAULT 0 CHECK(capacity_blocked IN (0,1)),
+        completed_decline BLOB CHECK(completed_decline IS NULL OR (decline_rotation = 1 AND length(completed_decline) = 32)),
+        CHECK(decline_rotation = (derivation_seed IS NULL))
+    ) STRICT;
+    CREATE UNIQUE INDEX one_pending_revoke ON revoke_journal((1)) WHERE completed_decline IS NULL;
+    "#,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RevokeJournal {
+    /// Digest of the first signed revoke, unchanged when its parent moves.
+    pub id: [u8; 32],
+    pub account_id: [u8; 16],
+    pub target: [u8; 16],
+    pub attempts: Vec<Vec<u8>>,
+    /// As in `rotation_wal.derivation_seed`, this is a non-secret input, not
+    /// the key to the pseudorandom function. Deriving the backup master key,
+    /// recovery signing seed and code requires the device signing seed held
+    /// in the vault; the data in this row alone cannot reproduce them.
+    pub derivation_seed: Option<[u8; 32]>,
+    pub decline_rotation: bool,
+    pub capacity_blocked: bool,
+}
+
+// Length-prefix each signed record so replacing the head can append a witness
+// without decoding or reserializing the previously signed bytes.
+fn encode_attempt(wire: &[u8]) -> Result<Vec<u8>, EngramStoreError> {
+    let length = u32::try_from(wire.len())
+        .ok()
+        .filter(|length| *length != 0)
+        .ok_or_else(|| EngramStoreError::InvalidData("invalid revoke witness length".into()))?;
+    let mut framed = length.to_le_bytes().to_vec();
+    framed.extend_from_slice(wire);
+    Ok(framed)
+}
+
+fn decode_attempts(mut bytes: &[u8]) -> Result<Vec<Vec<u8>>, EngramStoreError> {
+    let invalid = || EngramStoreError::InvalidData("malformed revoke journal attempts".into());
+    let mut attempts = Vec::new();
+    while !bytes.is_empty() {
+        let (length, rest) = bytes.split_first_chunk::<4>().ok_or_else(invalid)?;
+        let length = u32::from_le_bytes(*length) as usize;
+        if length == 0 || length > rest.len() {
+            return Err(invalid());
+        }
+        let (wire, rest) = rest.split_at(length);
+        attempts.push(wire.to_vec());
+        bytes = rest;
+    }
+    if attempts.is_empty() {
+        return Err(invalid());
+    }
+    Ok(attempts)
+}
+
+impl EngramStore {
+    pub fn revoke_journal(&self) -> Result<Option<RevokeJournal>, EngramStoreError> {
+        let raw = self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id,account_id,target,attempts,derivation_seed,decline_rotation,capacity_blocked
+                 FROM revoke_journal WHERE completed_decline IS NULL",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, Vec<u8>>(3)?, row.get::<_, Option<Vec<u8>>>(4)?, row.get(5)?, row.get(6)?)),
+            ).optional()
+        })?;
+        raw.map(
+            |(id, account, target, attempts, seed, decline_rotation, capacity_blocked)| {
+                Ok(RevokeJournal {
+                    id: fixed_bytes(id, "revoke journal id")?,
+                    account_id: fixed_bytes(account, "revoke account")?,
+                    target: fixed_bytes(target, "revoke target")?,
+                    attempts: decode_attempts(&attempts)?,
+                    derivation_seed: seed
+                        .map(|seed| fixed_bytes(seed, "revoke derivation seed"))
+                        .transpose()?,
+                    decline_rotation,
+                    capacity_blocked,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    pub fn put_revoke_journal(&self, row: &RevokeJournal) -> Result<(), EngramStoreError> {
+        let attempts = row
+            .attempts
+            .iter()
+            .map(|wire| encode_attempt(wire))
+            .collect::<Result<Vec<_>, _>>()?
+            .concat();
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO revoke_journal(id,account_id,target,attempts,derivation_seed,decline_rotation)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![row.id, row.account_id, row.target, attempts, row.derivation_seed, row.decline_rotation],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn append_revoke_attempt(&self, id: [u8; 32], wire: &[u8]) -> Result<(), EngramStoreError> {
+        let framed = encode_attempt(wire)?;
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "UPDATE revoke_journal SET attempts=CAST(attempts || ?2 AS BLOB)
+                 WHERE id=?1 AND completed_decline IS NULL",
+                params![id, framed],
+            )?;
+            if changed != 1 {
+                return Err(store_conflict("revoke journal changed or is absent"));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn block_revoke_at_capacity(&self, id: [u8; 32]) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute("UPDATE revoke_journal SET capacity_blocked=1 WHERE id=?1 AND completed_decline IS NULL", [id])?;
+            Ok(())
+        })
+    }
+
+    pub fn complete_declined_revoke(
+        &self,
+        id: [u8; 32],
+        committed_digest: [u8; 32],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "UPDATE revoke_journal SET completed_decline=?2
+                 WHERE id=?1 AND completed_decline IS NULL AND decline_rotation=1",
+                params![id, committed_digest],
+            )?;
+            if changed != 1 {
+                return Err(store_conflict(
+                    "declined revoke journal changed or is absent",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn declined_revokes(
+        &self,
+        account_id: [u8; 16],
+    ) -> Result<Vec<[u8; 32]>, EngramStoreError> {
+        let raw = self.inner.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT completed_decline FROM revoke_journal WHERE account_id=?1 AND completed_decline IS NOT NULL",
+            )?;
+            let rows = statement.query_map([account_id], |row| row.get::<_, Vec<u8>>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()
+        })?;
+        Ok(raw
+            .into_iter()
+            .map(|digest| fixed_bytes(digest, "declined revoke digest"))
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn abandon_revoke(&self, id: [u8; 32]) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM revoke_journal WHERE id=?1 AND completed_decline IS NULL",
+                [id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn rebase_revoke_rotation(
+        &self,
+        previous: &RotationWalRow,
+        record: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "UPDATE rotation_wal SET control_record=?1,updated_at=unixepoch()
+                 WHERE id=1 AND state='PREPARED' AND derivation_seed=?2 AND control_record=?3",
+                params![record, previous.derivation_seed, previous.control_record],
+            )?;
+            if changed != 1 {
+                return Err(store_conflict("prepared rotation WAL changed or is absent"));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn finish_revoke_rotation(
+        &self,
+        id: [u8; 32],
+        derivation_seed: [u8; 32],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let rotation = conn.execute(
+                "DELETE FROM rotation_wal WHERE id=1 AND derivation_seed=?1 AND state='APPLIED'",
+                [derivation_seed],
+            )?;
+            let revoke = conn.execute(
+                "DELETE FROM revoke_journal WHERE id=?1 AND derivation_seed=?2 AND completed_decline IS NULL",
+                params![id, derivation_seed],
+            )?;
+            if rotation != 1 || revoke != 1 {
+                return Err(store_conflict("applied revoke rotation journals changed or are absent"));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn clear_rotation_wal(&self, derivation_seed: [u8; 32]) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "DELETE FROM rotation_wal WHERE id=1 AND derivation_seed=?1",
+                params![derivation_seed],
+            )?;
+            if changed != 1 {
+                return Err(store_conflict("rotation WAL seed changed or is absent"));
+            }
+            Ok(())
+        })
+    }
+}

@@ -6,11 +6,18 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
+type ObserveControlSend = Box<dyn FnMut(&[u8]) + Send>;
+
 pub(super) struct CloudState {
     pub chain: Vec<control::ControlRecord>,
     pub sent: Vec<Vec<u8>>,
     pub refuse_append: bool,
+    pub refuse_rotation: bool,
     pub unreadable: bool,
+    pub before_append: Option<control::ControlRecord>,
+    pub drop_append_and_readback: bool,
+    pub enforce_capacity: bool,
+    pub observe_send: Option<ObserveControlSend>,
     pub sync_fault: Option<SyncFault>,
     pub requests: Vec<(String, String)>,
 }
@@ -40,7 +47,12 @@ impl TestCloud {
             chain,
             sent: Vec::new(),
             refuse_append: false,
+            refuse_rotation: false,
             unreadable: false,
+            before_append: None,
+            drop_append_and_readback: false,
+            enforce_capacity: false,
+            observe_send: None,
             sync_fault: None,
             requests: Vec::new(),
         }));
@@ -161,7 +173,11 @@ fn serve(
             .unwrap())
         }
         ("POST", "auth") => {
-            let claims = b64url_encode(json!({"exp": now / 1_000 + 900}).to_string().as_bytes());
+            let claims = b64url_encode(
+                json!({"exp": now / 1_000 + 900, "sub": crate::hex16(&roster.account_id)})
+                    .to_string()
+                    .as_bytes(),
+            );
             json!({"token": format!("test.{claims}.test")})
         }
         ("GET", "roster") => json!({
@@ -195,8 +211,27 @@ fn serve(
         ("POST", "roster") => {
             let body: Value = serde_json::from_slice(&body).unwrap();
             let wire: Vec<u8> = serde_json::from_value(body["record"].clone()).unwrap();
+            if let Some(observe) = &mut state.observe_send {
+                observe(&wire);
+            }
             state.sent.push(wire.clone());
-            if state.refuse_append {
+            let record = control::record_from_bytes(&wire).unwrap();
+            if let Some(other) = state.before_append.take() {
+                state.chain.push(other);
+            }
+            if record.seq != state.chain.len() as u64 {
+                return reject(stream, 409, "control_head_mismatch");
+            }
+            if state.enforce_capacity
+                && state.chain.len() >= 4_088
+                && !matches!(record.body, control::RecordBody::KeyRotate { .. })
+            {
+                return reject(stream, 409, "control_chain_full");
+            }
+            if state.refuse_append
+                || (state.refuse_rotation
+                    && matches!(record.body, control::RecordBody::KeyRotate { .. }))
+            {
                 stream
                     .write_all(
                         b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -204,8 +239,13 @@ fn serve(
                     .unwrap();
                 return;
             }
-            state.chain.push(control::record_from_bytes(&wire).unwrap());
+            state.chain.push(record);
             control::verify_chain(&state.chain).unwrap();
+            if state.drop_append_and_readback {
+                state.drop_append_and_readback = false;
+                state.unreadable = true;
+                return;
+            }
             json!({})
         }
         _ => panic!("unexpected cloud request {method} {path}"),

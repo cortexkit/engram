@@ -62,7 +62,18 @@ pub(crate) fn admit_control_record(
         })
 }
 
+pub(crate) fn is_control_chain_full(error: &cloud::CloudError) -> bool {
+    matches!(error, cloud::CloudError::Rejected(409, body)
+        if cloud::typed_refusal_code(body).as_deref() == Some("control_chain_full"))
+}
+
 pub(crate) fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
+    if is_control_chain_full(&error) {
+        return (
+            "control_chain_full".into(),
+            "the control chain has no ordinary append slots left".into(),
+        );
+    }
     if error.is_purge_followup_pending() {
         return (
             "purge_followup_pending".into(),

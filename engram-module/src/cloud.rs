@@ -2715,7 +2715,7 @@ fn classify_send_error(error: reqwest::Error) -> AttemptError {
 }
 
 /// The `code` of a typed Worker refusal (`{"code": ...}`), if the body is one.
-fn typed_refusal_code(body: &str) -> Option<String> {
+pub(crate) fn typed_refusal_code(body: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()?
         .get("code")?

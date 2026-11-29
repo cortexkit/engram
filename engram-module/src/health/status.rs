@@ -1166,6 +1166,25 @@ impl EngramState {
         // A chain that cannot be read or verified is itself a lifecycle
         // blocker of unknown kind: an empty list would claim no revocation
         // is awaiting rotation, which nothing here has checked.
+        let mut lifecycle_blockers = Vec::new();
+        let locally_journaled = store.zip(plain.as_ref()).map(|(store, ks)| {
+            let mut digests = status_read(&mut read_errors, "declined revokes", store.declined_revokes(ks.account_id)).unwrap_or_default();
+            if let Some(journal) = status_read(&mut read_errors, "revoke journal", store.revoke_journal()).flatten().filter(|row| row.account_id == ks.account_id) {
+                digests.extend(journal.attempts.iter().map(|wire| *blake3::hash(wire).as_bytes()));
+                if journal.capacity_blocked || !journal.decline_rotation {
+                    let (code, message) = if journal.capacity_blocked {
+                        ("control_chain_full", "Revocation could not finish because the control chain has no ordinary append slots left.")
+                    } else {
+                        ("revoke_pending", "Retry the unfinished device revocation to finish rotating the backup keys.")
+                    };
+                    lifecycle_blockers.push(json!({
+                        "name": "revoke_pending", "severity": "loud", "code": code,
+                        "message": message, "devicePseudonym": hex16(&journal.target),
+                    }));
+                }
+            }
+            digests
+        }).unwrap_or_default();
         let degraded_rotation = enrollment
             .as_ref()
             .zip(worker_target.as_ref())
@@ -1179,7 +1198,7 @@ impl EngramState {
                         })
                     });
                 match chain {
-                    Ok(chain) => degraded_rotation_blocker(&chain),
+                    Ok(chain) => degraded_rotation_blocker(&chain, &locally_journaled),
                     Err(error) => Some(json!({
                         "name": "lifecycle_state_unknown",
                         "severity": "loud",
@@ -1189,6 +1208,7 @@ impl EngramState {
                     })),
                 }
             });
+        lifecycle_blockers.extend(degraded_rotation);
         // Set when a cloud read was attempted and failed, so the blocker
         // fields below read as unknown (null) rather than as an empty list.
         let cloud_state_error: Option<String> =
@@ -1369,10 +1389,10 @@ impl EngramState {
             "storeReady": self.store.is_some(),
             "schemaHead": schema_head,
             "binarySchemaHead": engram_store::EngramStore::binary_schema_head(),
-            "lifecycleBlockers": if key_error.is_some() && cloud_state_error.is_some() {
+            "lifecycleBlockers": if lifecycle_blockers.is_empty() && key_error.is_some() && cloud_state_error.is_some() {
                 serde_json::Value::Null
             } else {
-                json!(degraded_rotation.into_iter().collect::<Vec<_>>())
+                json!(lifecycle_blockers)
             },
             "stage": {
                 "backup": if cloud_purged {

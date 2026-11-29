@@ -225,26 +225,22 @@ pub(crate) fn rotation_material_from_wal(
 
 pub(crate) fn degraded_rotation_blocker(
     chain: &[engram_core::control::ControlRecord],
+    locally_journaled: &[[u8; 32]],
 ) -> Option<serde_json::Value> {
-    let mut latest_revoke = None;
-    for record in chain {
-        if let engram_core::control::RecordBody::RosterRevoke { .. } = record.body {
-            latest_revoke = Some(record.seq);
-        }
-    }
-    let revoke_seq = latest_revoke?;
-    let rotated = chain.iter().any(|record| {
-        record.seq > revoke_seq
-            && matches!(
-                record.body,
-                engram_core::control::RecordBody::KeyRotate { .. }
-            )
-    });
-    (!rotated).then(|| json!({
+    use engram_core::control::{record_to_bytes, RecordBody};
+    let revoke = chain
+        .iter()
+        .rev()
+        .take_while(|record| !matches!(record.body, RecordBody::KeyRotate { .. }))
+        .find(|record| {
+            matches!(record.body, RecordBody::RosterRevoke { .. })
+                && !locally_journaled.contains(blake3::hash(&record_to_bytes(record)).as_bytes())
+        })?;
+    Some(json!({
         "name": "revocation_rotation_required",
         "severity": "loud",
         "message": "revoked device may retain pre-rotation keys; rotate to restore full protection",
-        "revokeSeq": revoke_seq,
+        "revokeSeq": revoke.seq,
     }))
 }
 
@@ -253,14 +249,17 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        use super::revoke::{
+            prepare_revoke, read_revoke_chain, reconcile_revoke_error, resume_revoke,
+        };
+
         if params["confirm"].as_bool() != Some(true) {
             return Err((
                 "confirmation_required".into(),
                 "confirm:true is required".into(),
             ));
         }
-        // Revocation rotates the account keyset; a capture or publish running
-        // beside it would keep sealing and uploading under the retiring epoch.
+        // Capture and publish must not keep using an epoch while a revoke retires it.
         let _guard = RunGuard::acquire(self, RunKind::Lifecycle)?;
         let store = self
             .store
@@ -273,10 +272,24 @@ impl EngramState {
         let ks = self
             .enrollment_checked()?
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        if let Some(journal) = store.revoke_journal().map_err(store_error)? {
+            let target = self.cloud_target(params).ok_or((
+                "cloud_required".into(),
+                "resuming revocation requires the cloud control plane".into(),
+            ))?;
+            // A bearer-less sync can mint at the latest head even when our
+            // own committed rotation's BMK is not installed yet. Only exact
+            // reconciliation of the journal can authorize that key write.
+            sync_chain_settling(&target, &ks, kf).map_err(reconcile_revoke_error)?;
+            let ks = self.enrollment_checked()?.ok_or((
+                "not_enrolled".into(),
+                "the keystore disappeared during revoke sync".into(),
+            ))?;
+            let verified = read_revoke_chain(&target, &ks).map_err(reconcile_revoke_error)?;
+            return resume_revoke(&ks, kf, store, &target, journal, verified);
+        }
         if let Some(wal) = store.rotation_wal().map_err(store_error)? {
-            // The normal sync cannot apply a rotation whose BMK is still in
-            // the WAL. Mint at the journaled parent or the resulting head so
-            // resume_rotation can check which record actually landed.
+            // Legacy rotations started before the revoke journal was written.
             let target = self
                 .cloud_worker_target(params, &ks, None)
                 .or_else(|| self.cloud_target(params))
@@ -286,8 +299,7 @@ impl EngramState {
                 ))?;
             if target.ensure_worker_token(&ks).is_err() {
                 if let Some(record) = engram_core::control::record_from_bytes(&wal.control_record) {
-                    let landed = engram_core::control::record_hash(&record);
-                    for head in [record.parent, landed] {
+                    for head in [record.parent, engram_core::control::record_hash(&record)] {
                         match target.mint_with_synced_head(&ks, head, ks.account_generation) {
                             Ok(_) => break,
                             Err(error) => eprintln!("engram revoke: worker token mint at a journaled rotation head failed: {error:?}"),
@@ -295,7 +307,7 @@ impl EngramState {
                     }
                 }
             }
-            return self.resume_rotation(&ks, kf, store, &target, wal, None);
+            return Self::resume_rotation(&ks, kf, store, &target, wal, None, None);
         }
         ks.require_current_bmks()?;
         if let Some(pending) = store.pending_recovery_confirm().map_err(store_error)? {
@@ -328,164 +340,39 @@ impl EngramState {
             "revocation requires the cloud control plane".into(),
         ))?;
         let ks = sync_cloud(self, &target, kf)?;
-        ks.require_current_bmks()?;
-        let mut chain = decode_verified_chain(
-            &target
-                .get_chain(&ks.account_id, 0)
-                .map_err(cloud_route_error)?,
-        )?;
-        let mut roster = engram_core::control::verify_chain(&chain)
-            .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
-        require_verified_roster_bmks(&ks, kf, &roster)?;
-        let revoked_pubkey = roster
-            .devices
-            .iter()
-            .find(|(_, value)| **value == pseudonym)
-            .map(|(key, _)| *key)
-            .ok_or((
-                "device_not_found".into(),
-                "device pseudonym is not in the current roster".into(),
-            ))?;
-        let current_pubkey = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
-            .verifying_key()
-            .to_bytes();
-        if revoked_pubkey == current_pubkey {
-            return Err((
-                "invalid_request".into(),
-                "a remaining device cannot revoke itself".into(),
-            ));
-        }
-        let mut prior_revoke = chain.iter().find_map(|record| match record.body {
-            engram_core::control::RecordBody::RosterRevoke {
-                revoked_pubkey: key,
-                ..
-            } if key == revoked_pubkey => Some(record.seq),
-            _ => None,
-        });
-        if prior_revoke.is_none() {
-            let reason_class = params["reasonClass"]
-                .as_u64()
-                .unwrap_or(1)
-                .min(u8::MAX as u64) as u8;
-            let revoke = engram_core::control::sign_record(
-                roster.head,
-                roster.head_seq + 1,
-                &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
-                engram_core::control::RecordBody::RosterRevoke {
-                    revoked_pubkey,
-                    reason_class,
-                    ts: now_micros(),
-                },
-            );
-            let revoke_wire = engram_core::control::record_to_bytes(&revoke);
-            // Read back after every send outcome. Rotation is permitted only by
-            // the verified chain, never by an HTTP success or failure alone.
-            let append_error = target
-                .control_append(
-                    ks.account_id,
-                    &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
-                    revoke.parent,
-                    revoke_wire.clone(),
-                )
-                .err()
-                .map(|error| format!("{error:?}"));
-            let reconciliation = target
-                .get_chain(&ks.account_id, 0)
-                .map_err(cloud_route_error)
-                .and_then(|wires| {
-                    let chain = decode_verified_chain(&wires)?;
-                    let roster = engram_core::control::verify_chain(&chain)
-                        .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
-                    Ok((chain, roster))
-                });
-            let (fresh_chain, fresh_roster) = reconciliation.map_err(|error| {
-                (
-                    "revoke_reconcile_failed".into(),
-                    match append_error.as_deref() {
-                        Some(append) => format!(
-                            "ROSTER_REVOKE send was uncertain ({append}) and chain readback failed: {}: {}",
-                            error.0, error.1
-                        ),
-                        None => format!(
-                            "ROSTER_REVOKE send succeeded but chain readback failed: {}: {}",
-                            error.0, error.1
-                        ),
-                    },
-                )
-            })?;
-            chain = fresh_chain;
-            roster = fresh_roster;
-            require_verified_roster_bmks(&ks, kf, &roster)?;
-            let landed = chain
-                .iter()
-                .any(|record| engram_core::control::record_to_bytes(record) == revoke_wire);
-            if !landed {
-                if roster.head_seq > ks.control_seq {
-                    persist_verified_roster(kf, &roster)?;
-                }
-                return Err((
-                    "revoke_not_committed".into(),
-                    append_error.map_or_else(
-                        || {
-                            "the server acknowledged ROSTER_REVOKE but verified chain readback did not contain it"
-                                .into()
-                        },
-                        |append| {
-                            format!(
-                                "ROSTER_REVOKE send failed ({append}) and verified chain readback confirms it did not land"
-                            )
-                        },
-                    ),
-                ));
-            }
-            prior_revoke = Some(revoke.seq);
-        }
-
-        let rotation_after = prior_revoke.is_some_and(|seq| {
-            chain.iter().any(|record| {
-                record.seq > seq
-                    && matches!(
-                        record.body,
-                        engram_core::control::RecordBody::KeyRotate { .. }
-                    )
-            })
-        });
-        if params["declineRotation"].as_bool() == Some(true) || rotation_after {
-            persist_verified_roster(kf, &roster)?;
-            if params["declineRotation"].as_bool() == Some(true) {
-                return Ok(json!({
-                    "revoked": true,
-                    "rotationDeclined": true,
-                    "complete": true,
-                    "degraded": "revoked device may retain pre-rotation keys; rotate to restore full protection",
-                    "controlSeq": roster.head_seq,
-                }));
-            }
-            return Ok(
-                json!({ "revoked": true, "rotation": "already_complete", "complete": true }),
-            );
-        }
-
-        self.rotate_after_revoke(&ks, kf, store, &target, &chain, &roster)
+        let verified = read_revoke_chain(&target, &ks)?;
+        require_verified_roster_bmks(&ks, kf, &verified.1)?;
+        let journal = prepare_revoke(params, &ks, store, &verified.0, &verified.1, pseudonym)?;
+        resume_revoke(&ks, kf, store, &target, journal, verified)
     }
 
-    pub(crate) fn rotate_after_revoke(
-        &self,
+    pub(super) fn rotate_after_revoke(
         ks: &keystore::Keystore,
         kf: &keystore::KeystoreFile,
         store: &engram_store::EngramStore,
         target: &cloud::CloudTarget,
         chain: &[engram_core::control::ControlRecord],
         roster: &engram_core::control::RosterState,
+        journal: &engram_store::RevokeJournal,
     ) -> Result<serde_json::Value, (String, String)> {
+        let derivation_seed = journal.derivation_seed.ok_or((
+            "revoke_journal_invalid".into(),
+            "the revoke did not record a rotation derivation input".into(),
+        ))?;
+        if let Some(wal) = store.rotation_wal().map_err(store_error)? {
+            if wal.derivation_seed != derivation_seed {
+                return Err((
+                    "rotation_wal_invalid".into(),
+                    "the rotation belongs to another revoke".into(),
+                ));
+            }
+            return Self::resume_rotation(ks, kf, store, target, wal, None, Some(journal.id));
+        }
         require_verified_roster_bmks(ks, kf, roster)?;
         let new_epoch = roster
             .key_epoch
             .checked_add(1)
             .ok_or(("rotation_failed".into(), "key epoch is exhausted".into()))?;
-        let mut derivation_seed = [0u8; 32];
-        getrandom::getrandom(&mut derivation_seed)
-            .map_err(|error| ("entropy_failed".into(), error.to_string()))?;
         let derived = derive_rotation_payload(ks, chain, &derivation_seed, new_epoch)?;
         let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
         let rotate = engram_core::control::sign_record(
@@ -517,12 +404,10 @@ impl EngramState {
             control_record: engram_core::control::record_to_bytes(&rotate),
             state: engram_store::RotationWalState::Prepared,
         };
-        // The current keystore is a 0600 plaintext custodian, not encryption
-        // under a separate device key, so putting a BMK or recovery code in
-        // SQLite would create another plaintext secret copy. The WAL stores
-        // only a random, non-secret PRF input; reproducing the rotation also
-        // requires the device signing seed already held by the keystore.
-        store.put_rotation_wal(&wal).map_err(store_error)?;
+        {
+            let _ceremony = ceremony_lock();
+            store.put_rotation_wal(&wal).map_err(store_error)?;
+        }
         // The material was just derived from this WAL's seed; handing it on
         // spares the resume a second Argon2id wrapper seal. A resume from a
         // stored WAL (after a crash) re-derives it instead.
@@ -534,30 +419,20 @@ impl EngramState {
             control_record: wal.control_record.clone(),
         };
         drop(derived);
-        self.resume_rotation(ks, kf, store, target, wal, Some(prepared))
+        Self::resume_rotation(ks, kf, store, target, wal, Some(prepared), Some(journal.id))
     }
 
-    pub(crate) fn resume_rotation(
-        &self,
+    fn resume_rotation(
         ks: &keystore::Keystore,
         kf: &keystore::KeystoreFile,
         store: &engram_store::EngramStore,
         target: &cloud::CloudTarget,
         mut wal: engram_store::RotationWalRow,
         prepared: Option<RotationMaterial>,
+        revoke_id: Option<[u8; 32]>,
     ) -> Result<serde_json::Value, (String, String)> {
-        let mut chain = decode_verified_chain(
-            &target
-                .get_chain(&ks.account_id, 0)
-                .map_err(cloud_route_error)?,
-        )?;
-        let mut roster = engram_core::control::verify_chain(&chain)
-            .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
-        let hashes: Vec<_> = chain
-            .iter()
-            .map(engram_core::control::record_hash)
-            .collect();
-        check_persisted_root(&hashes, ks.control_seq, ks.control_head)?;
+        use engram_core::control::{record_from_bytes, record_to_bytes, sign_record};
+        let (mut chain, mut roster) = super::revoke::read_revoke_chain(target, ks)?;
         let mut landed = chain
             .iter()
             .any(|record| engram_core::control::record_to_bytes(record) == wal.control_record);
@@ -570,42 +445,60 @@ impl EngramState {
         } else {
             require_verified_roster_bmks(ks, kf, &roster)?;
         }
-        let material = match prepared {
+        let mut material = match prepared {
             Some(material) => material,
             None => rotation_material_from_wal(ks, &chain, &wal)?,
         };
-        let stored = engram_core::control::record_from_bytes(&material.control_record).ok_or((
+        let mut stored = record_from_bytes(&material.control_record).ok_or((
             "rotation_wal_invalid".into(),
             "stored KEY_ROTATE record is undecodable".into(),
         ))?;
         if !landed && wal.state == engram_store::RotationWalState::Prepared {
+            let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
             if roster.head != stored.parent || roster.head_seq + 1 != stored.seq {
-                persist_verified_roster(kf, &roster)?;
+                if revoke_id.is_none() {
+                    persist_verified_roster(kf, &roster)?;
+                    store
+                        .clear_rotation_wal(wal.derivation_seed)
+                        .map_err(store_error)?;
+                    return Err((
+                        "rotation_conflict".into(),
+                        "the prepared KEY_ROTATE no longer names the cloud head; no rotation landed".into(),
+                    ));
+                }
+                if roster.key_epoch.checked_add(1) != Some(wal.new_epoch) {
+                    return Err((
+                        "rotation_conflict".into(),
+                        "the prepared KEY_ROTATE no longer names the next key epoch".into(),
+                    ));
+                }
+                // Only the control position changed: the same wrapper and
+                // BMK still belong to the same next key epoch.
+                stored = sign_record(roster.head, roster.head_seq + 1, &signer, stored.body);
+                let wire = record_to_bytes(&stored);
+                let _ceremony = ceremony_lock();
                 store
-                    .clear_rotation_wal(wal.derivation_seed)
+                    .rebase_revoke_rotation(&wal, &wire)
                     .map_err(store_error)?;
-                return Err((
-                    "rotation_conflict".into(),
-                    "the prepared KEY_ROTATE no longer names the cloud head; no rotation landed"
-                        .into(),
-                ));
+                wal.control_record = wire.clone();
+                material.control_record = wire;
             }
-            // A WAL written before admission existed may hold a record that
-            // admission now refuses. Retrying it would refuse forever, so the
-            // WAL is cleared and the refusal named; the next revoke prepares a
-            // fresh rotation.
+            // A legacy WAL can predate key admission and hold a record that
+            // will never pass it. Only that WAL can be cleared on refusal:
+            // a journaled revoke still needs a durable outcome.
             if let Err(refusal) = admit_control_record(
                 &chain,
                 &stored,
                 "rotation_key_refused",
                 "the prepared KEY_ROTATE recovery authority",
             ) {
-                store
-                    .clear_rotation_wal(wal.derivation_seed)
-                    .map_err(store_error)?;
+                if revoke_id.is_none() {
+                    store
+                        .clear_rotation_wal(wal.derivation_seed)
+                        .map_err(store_error)?;
+                }
                 return Err(refusal);
             }
-            let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
             target
                 .put_rotation_wrapper(
                     &ks.account_id,
@@ -622,25 +515,17 @@ impl EngramState {
                     stored.parent,
                     material.control_record.clone(),
                 )
-                .err()
-                .map(|error| format!("{error:?}"));
+                .err();
 
-            let readback = target.get_chain(&ks.account_id, 0).map_err(|error| {
+            (chain, roster) = super::revoke::read_revoke_chain(target, ks).map_err(|(code, detail)| {
+                if code == "chain_rollback_detected" || (revoke_id.is_none() && code == "chain_invalid") {
+                    return (code, detail);
+                }
                 (
                     "rotation_reconcile_failed".into(),
-                    match append_error.as_deref() {
-                        Some(append) => format!(
-                            "KEY_ROTATE send was uncertain ({append}) and chain readback failed: {error:?}"
-                        ),
-                        None => format!(
-                            "KEY_ROTATE send succeeded but chain readback failed: {error:?}"
-                        ),
-                    },
+                    format!("KEY_ROTATE chain readback failed after send ({append_error:?}): {code}: {detail}"),
                 )
             })?;
-            chain = decode_verified_chain(&readback)?;
-            roster = engram_core::control::verify_chain(&chain)
-                .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
             landed = chain.iter().any(|record| {
                 engram_core::control::record_to_bytes(record) == material.control_record
             });
@@ -649,11 +534,12 @@ impl EngramState {
             }
             if !landed {
                 persist_verified_roster(kf, &roster)?;
+                if append_error.as_ref().is_some_and(is_control_chain_full) {
+                    return Err(cloud_route_error(append_error.unwrap()));
+                }
                 return Err((
                     "rotation_not_committed".into(),
-                    append_error.unwrap_or_else(|| {
-                        "the server acknowledged KEY_ROTATE but readback did not contain it".into()
-                    }),
+                    format!("verified chain readback did not contain the sent KEY_ROTATE: {append_error:?}"),
                 ));
             }
         }
@@ -706,9 +592,16 @@ impl EngramState {
                 .advance_rotation_wal(wal.derivation_seed, engram_store::RotationWalState::Applied)
                 .map_err(store_error)?;
         }
-        store
-            .clear_rotation_wal(wal.derivation_seed)
-            .map_err(store_error)?;
+        if let Some(id) = revoke_id {
+            let _ceremony = ceremony_lock();
+            store
+                .finish_revoke_rotation(id, wal.derivation_seed)
+                .map_err(store_error)?;
+        } else {
+            store
+                .clear_rotation_wal(wal.derivation_seed)
+                .map_err(store_error)?;
+        }
 
         Ok(json!({
             "revoked": true,

@@ -323,7 +323,7 @@ fn export_reaches_a_generation_signed_by_a_since_revoked_device() {
 }
 
 #[test]
-fn declined_rotation_status_uses_persistent_exact_blocker_and_clears_after_rotate() {
+fn unjournaled_revoke_reports_degraded_protection_until_rotation() {
     let _kdf_slot = crate::test_support::kdf();
     let device = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
     let genesis = engram_core::control::sign_record(
@@ -350,7 +350,7 @@ fn declined_rotation_status_uses_persistent_exact_blocker_and_clears_after_rotat
             ts: 2,
         },
     );
-    let blocker = degraded_rotation_blocker(&[genesis.clone(), revoke.clone()]).unwrap();
+    let blocker = degraded_rotation_blocker(&[genesis.clone(), revoke.clone()], &[]).unwrap();
     assert_eq!(
         blocker["message"],
         json!("revoked device may retain pre-rotation keys; rotate to restore full protection")
@@ -368,5 +368,5 @@ fn declined_rotation_status_uses_persistent_exact_blocker_and_clears_after_rotat
             ts: 3,
         },
     );
-    assert!(degraded_rotation_blocker(&[genesis, revoke, rotate]).is_none());
+    assert!(degraded_rotation_blocker(&[genesis, revoke, rotate], &[]).is_none());
 }

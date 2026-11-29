@@ -8,6 +8,7 @@ pub(crate) use chain::*;
 pub(crate) use cloud_target::*;
 pub(crate) use lifecycle::*;
 pub(crate) use rotation::*;
+mod revoke;
 
 use crate::keystore::ceremony::{lock as ceremony_lock, RequesterSecrets};
 use crate::keystore::ceremony_failure;
