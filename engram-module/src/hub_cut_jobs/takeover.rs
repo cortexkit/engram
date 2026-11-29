@@ -20,10 +20,17 @@ use crate::cloud_cut::invalid_field;
 
 mod spool;
 
+struct PreparedManifest {
+    key: zeroize::Zeroizing<[u8; 32]>,
+    manifest: Arc<Manifest>,
+    token: ChunkToken,
+}
+
 #[derive(Default)]
 pub(super) struct ActiveImport {
     running: Mutex<Option<([u8; 16], CancellationToken)>>,
     done: Condvar,
+    deferred_manifests: Mutex<BTreeMap<[u8; 16], PreparedManifest>>,
 }
 
 impl ActiveImport {
@@ -52,6 +59,18 @@ impl ActiveImport {
                     crate::hex16(&id)
                 );
             }
+        }
+        self.deferred_manifests.lock().unwrap().remove(&id);
+    }
+
+    fn take_manifest(&self, id: [u8; 16]) -> Option<PreparedManifest> {
+        self.deferred_manifests.lock().unwrap().remove(&id)
+    }
+
+    fn defer_manifest(&self, id: [u8; 16], cancel: &CancellationToken, prepared: PreparedManifest) {
+        let mut deferred = self.deferred_manifests.lock().unwrap();
+        if !cancel.is_cancelled() {
+            deferred.insert(id, prepared);
         }
     }
 }
@@ -119,7 +138,12 @@ pub(crate) fn start(
             }
             error => door_store(error),
         })?;
-    if phase(&job) == "in_progress" {
+    if job.phase == HubTakeoverPhase::Importing
+        && job
+            .failure
+            .as_ref()
+            .is_none_or(HubTakeoverFailure::retryable)
+    {
         state.hub_cuts.takeover_wake.notify_one();
     }
     let phase = phase(&job);
@@ -498,38 +522,77 @@ async fn takeover(
     disk: &Disk<'_, impl Fn(&Path) -> std::io::Result<u64>>,
 ) -> Result<()> {
     live(store, job.id)?;
-    let identity = CutIdentity {
-        cut_id: job.id,
-        author_box: job.request.author,
-        receiver_box: job.receiver,
-    };
-    let sealed = SealedKey::from_hex(&crate::hex_bytes(&job.request.sealed_key))
-        .ok_or_else(|| Stop::code("verify_failed"))?;
     let cancel = disk.cancel;
-    let key = cancellable(cancel, access.open_key(&sealed, &identity)).await??;
-    let hub = retry_hub(store, job.id, cancel, || async {
-        Ok(cancellable(cancel, access.objects()).await??)
-    })
-    .await?;
-    let (manifest, token) = retry_hub(store, job.id, cancel, || {
-        receive_manifest(
-            store,
-            hub,
-            &identity,
-            &key,
-            &job.request.manifest_sha256,
-            cancel,
-        )
-    })
-    .await?;
-    let manifest = Arc::new(manifest);
-    verify_manifest(state, store, job.id, Arc::clone(&manifest), token).await?;
+    let connect = || async { Ok(cancellable(cancel, access.objects()).await??) };
+    let active = &state.hub_cuts.importing;
+    let mut hub = None;
+    let prepared = match active.take_manifest(job.id) {
+        Some(prepared) => prepared,
+        None => {
+            let identity = CutIdentity {
+                cut_id: job.id,
+                author_box: job.request.author,
+                receiver_box: job.receiver,
+            };
+            let sealed = SealedKey::from_hex(&crate::hex_bytes(&job.request.sealed_key))
+                .ok_or_else(|| Stop::code("verify_failed"))?;
+            let key = cancellable(cancel, access.open_key(&sealed, &identity)).await??;
+            let objects = retry_hub(store, job.id, cancel, connect).await?;
+            hub = Some(objects);
+            let (manifest, token) = retry_hub(store, job.id, cancel, || {
+                receive_manifest(
+                    store,
+                    objects,
+                    &identity,
+                    &key,
+                    &job.request.manifest_sha256,
+                    cancel,
+                )
+            })
+            .await?;
+            PreparedManifest {
+                key,
+                manifest: Arc::new(manifest),
+                token,
+            }
+        }
+    };
+    let result = verify_manifest(
+        state,
+        store,
+        job.id,
+        Arc::clone(&prepared.manifest),
+        prepared.token.clone(),
+    )
+    .await;
+    if matches!(result, Err(Stop::Deferred)) {
+        active.defer_manifest(job.id, cancel, prepared);
+        return result;
+    }
+    result?;
+    let PreparedManifest { manifest, key, .. } = prepared;
     for index in 0..manifest.items.len() {
         if job.imported.get(index) == Some(&true) {
             continue;
         }
+        let objects = match hub {
+            Some(objects) => objects,
+            None => {
+                let objects = retry_hub(store, job.id, cancel, connect).await?;
+                hub = Some(objects);
+                objects
+            }
+        };
         retry_hub(store, job.id, cancel, || {
-            import_stream(store, hub, job, Arc::clone(&manifest), index, &key, disk)
+            import_stream(
+                store,
+                objects,
+                job,
+                Arc::clone(&manifest),
+                index,
+                &key,
+                disk,
+            )
         })
         .await
         .map_err(|stop| stop.at(index))?;

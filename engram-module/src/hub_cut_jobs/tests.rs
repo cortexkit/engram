@@ -12,6 +12,51 @@ pub(super) const SESSION: [u8; 16] = [3; 16];
 pub(super) const ID: [u8; 16] = [4; 16];
 pub(super) const A: &str = "reserved:a";
 
+#[tokio::test(start_paused = true)]
+async fn s14_delete_pass_backoff_doubles_caps_and_resets() {
+    let wake = Arc::new(Notify::new());
+    let (tx, mut passes) = tokio::sync::mpsc::unbounded_channel();
+    let driver = tokio::spawn({
+        let wake = Arc::clone(&wake);
+        async move {
+            let mut pass = 0;
+            run_delete_passes(&wake, || {
+                tx.send(tokio::time::Instant::now()).unwrap();
+                pass += 1;
+                std::future::ready(if pass == 12 {
+                    Ok(())
+                } else {
+                    Err(UploadStop::Failed("hub_unavailable"))
+                })
+            })
+            .await;
+        }
+    });
+    let mut last = passes.recv().await.unwrap();
+    for seconds in [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300] {
+        if seconds == 300 {
+            // A newly queued delete cannot bypass an existing failure's delay.
+            wake.notify_one();
+        }
+        let next = passes.recv().await.unwrap();
+        assert_eq!(next - last, Duration::from_secs(seconds));
+        last = next;
+    }
+    wake.notify_one();
+    assert_eq!(
+        passes.recv().await.unwrap(),
+        last,
+        "success allows an immediate wake"
+    );
+    assert_eq!(
+        passes.recv().await.unwrap() - last,
+        Duration::from_secs(1),
+        "success resets backoff"
+    );
+    driver.abort();
+    assert!(driver.await.unwrap_err().is_cancelled());
+}
+
 #[derive(Default)]
 pub(super) struct FixtureHub {
     objects: MemoryHubObjects,

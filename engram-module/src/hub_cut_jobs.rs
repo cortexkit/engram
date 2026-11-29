@@ -626,20 +626,39 @@ async fn run_uploads(state: &EngramState, store: &EngramStore) {
 }
 
 async fn run_deletes(state: &EngramState, store: &EngramStore) {
-    loop {
+    run_delete_passes(&state.hub_cuts.delete_wake, || async {
         state.refresh_hub_cut_delete_count();
         let access = LiveHub {
             state,
             consumer: OnceCell::new(),
             objects: OnceCell::new(),
         };
-        if let Err(error) = delete_objects(store, &access).await {
-            eprintln!("hub cut deletes deferred: {error:?}");
-        }
+        let result = delete_objects(store, &access).await;
         state.refresh_hub_cut_delete_count();
+        result
+    })
+    .await;
+}
+
+async fn run_delete_passes<F: std::future::Future<Output = Result<(), UploadStop>>>(
+    wake: &Notify,
+    mut pass: impl FnMut() -> F,
+) {
+    const INITIAL: Duration = Duration::from_secs(1);
+    const MAX: Duration = Duration::from_secs(5 * 60);
+    let mut backoff = INITIAL;
+    loop {
+        if let Err(error) = pass().await {
+            eprintln!("hub cut deletes deferred: {error:?}");
+            // New work stays queued; it must not bypass a failed pass's backoff.
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX);
+            continue;
+        }
+        backoff = INITIAL;
         tokio::select! {
-            () = state.hub_cuts.delete_wake.notified() => {},
-            () = tokio::time::sleep(Duration::from_secs(1)) => {},
+            () = wake.notified() => {},
+            () = tokio::time::sleep(INITIAL) => {},
         }
     }
 }

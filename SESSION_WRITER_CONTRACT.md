@@ -542,7 +542,7 @@ carried in the protocol error's `detail` object.
 | `offset_out_of_range` | `session.read` | The read starts past the stream or cut end; resend at or below `detail.streamEnd`. | Stop |
 | `below_floor` | `session.read` | The read starts below the committed trim floor; stop a cut-bound import because the requested bytes are no longer available through the door. For an unbound read, restart at `detail.floor` using its authenticated midstate. | Stop |
 | `cut_not_published` | `session.read` | The local cut is not readable, or no local row or published cloud manifest can serve this ID. Unlike `cut.read`, `session.read` does not return `not_found` for a missing cut. | Stop |
-| `cut_import_pending` | `session.read` | The receiver has not imported this stream yet; retry after takeover progresses. | Retry |
+| `cut_import_pending` | `session.read` | The receiver has not imported this stream yet, including after a retryable failure such as `receiver_disk_full`. | Retry |
 | `cut_takeover_closed` | `session.read` | The receiver's takeover failed permanently before importing this stream; do not retry this cut. | Stop |
 | `cut_range_not_local` | `session.read` | This computer no longer holds the hub cut's full stream range; stop reading it here and use the receiving computer once it has imported the cut. | Stop |
 | `verify_failed` | `session.read` | The cut manifest fails authentication, historical roster or cutId binding checks; do not import it. | Stop |
@@ -695,7 +695,7 @@ for good only on `not_found`, not on `cut_not_published` or an outage.
 | `key_unavailable` | `cut.takeover`, `cut.accept`, `cut.read` | A legacy cloud manifest read requires local enrollment keys; an unreadable keystore is `unavailable` instead. | Stop |
 | `hub_cut_step_unavailable` | `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release` | The call tried to use a legacy path on a hub row or used a receiver step on a source row. Use the hub request and call the correct computer. | Stop |
 | `cut_handoff_started` | `cut.handoff`, `cut.abort` | A handoff or takeover has already started, so the source cannot abandon it; a legacy handoff can also find an abort already requested. | Stop |
-| `cut_takeover_incomplete` | `cut.accept`, `cut.release` | The receiver has not reached the phase this call requires; wait for `taken` before accepting and accept before releasing. | Retry |
+| `cut_takeover_incomplete` | `cut.accept`, `cut.release` | The receiver has not reached the phase this call requires, including after `receiver_disk_full`. Wait for `taken` before accepting, and accept before releasing. | Retry |
 | `cut_takeover_closed` | `cut.abort`, `cut.accept`, `cut.release` | The receiver phase cannot satisfy this call: accept is closed after abort or a terminal failure, release is closed after a terminal failure, and abort is closed after accept or release. | Stop |
 | `plane_version_unsupported` | `cut.release` | The legacy cloud route requires data-format capability 3 for retention; the operator has not switched it on. | NoOp |
 | `lease_not_active` | `cut.release` | A confirmed commit lists the legacy cut, but this device has no active lease for such a container, local cut record or recorded release outcome; retry on an eligible holder. | Retry |
@@ -722,12 +722,21 @@ can include its original code as `detail.vaultCode`.
 | Source upload | `unavailable` | Retry | The local upload journal, framing or key lookup failed. | Call `cut.abort`, then seal with a new cut ID. |
 | Source handoff | `unavailable` | Retry | The job could not read enrollment, reach the cloud, or confirm lease release. | No action required; the job retries. Resend `cut.handoff` to retry at once. |
 | Receiver takeover | `hub_unavailable` | Retry | The hub is still unavailable after the receiver's own transport retries. | Repeat the identical `cut.takeover` request. |
+| Receiver takeover | `receiver_disk_full` | Retry | The receiver has insufficient disk space. The receiver remains blocked from admitting writes to the containers in the cut, and the job reports the failure until the stream can be imported. | Free space on the receiver and repeat the identical `cut.takeover` request. |
 | Receiver takeover | `hub_not_granted` | Stop | The bus denies engram a hub credential. | Call `cut.abort` on both computers. |
 | Receiver takeover | `receiver_key_unavailable` | Stop | The receiver does not have the bus sealing key in its vault. | Call `cut.abort` on both computers. |
 | Receiver takeover | `unavailable` | Retry | A dependency such as the vault or Callosum could not service the request. | Repeat the identical `cut.takeover` request. |
 | Receiver takeover | `cut_object_missing` | Stop | The manifest or an object it names is absent, including after hub expiry. | Call `cut.abort` on both computers. |
 | Receiver takeover | `verify_failed` | Stop | Key open, decryption, hash, length, object metadata or manifest validation failed. | Call `cut.abort` on both computers. |
 | Receiver takeover | `cut_import_conflict` | Stop | The cut conflicts with receiver data or a container fenced by another takeover. | Call `cut.abort` on both computers. |
+
+When the receiver's history for a stream ends at or before the manifest floor,
+the import drops that stream's obsolete local records and installs the source
+floor. Reads before the installed floor answer `below_floor`. If local history
+continues past the manifest floor, the import verifies the overlapping history
+and its boundary checkpoint (SHA-256 chaining value and tail). The checkpoint
+is at the manifest floor or the receiver's floor, whichever is higher. A
+missing or mismatching checkpoint in the overlap is `cut_import_conflict`.
 
 ### Per-record index
 

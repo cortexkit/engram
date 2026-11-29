@@ -87,6 +87,67 @@ fn admit(state: &EngramState, stream: &str, from: usize, bytes: &[u8]) {
 }
 
 #[tokio::test]
+async fn s14_return_move_installs_a_floor_beyond_the_receivers_old_end() {
+    let (a_dir, a_descriptor, a) = setup();
+    let (b_dir, b_descriptor, b) = setup();
+    let a_store = a.store.as_ref().unwrap();
+    let b_store = b.store.as_ref().unwrap();
+    let hub = MoveHub::default();
+    admit(&a, A, 0, b"one");
+    admit(&a, B, 0, b"side");
+    seal_two_streams(&a, ID, (AUTHOR, RECEIVER), b"one", b"side");
+    Driver::default().tick(a_store, &hub).await.unwrap();
+    let outbound = offer(&a, ID, AUTHOR);
+    as_box(&b, RECEIVER, "cut.takeover", &outbound);
+    drive(&b, &hub, &b_dir.0).await;
+    as_box(&b, RECEIVER, "cut.accept", &outbound);
+    as_box(&a, AUTHOR, "cut.handoff", &outbound);
+    as_box(&a, AUTHOR, "cut.release", &outbound);
+    as_box(&b, RECEIVER, "cut.release", &outbound);
+
+    admit(&b, A, 3, b"more");
+    admit(&b, A, 7, b"tail");
+    // Model the store state after a settled trim on B, without a cloud worker.
+    let sql = db(&b_descriptor);
+    sql.execute(
+        "INSERT INTO session_stream_floors SELECT session_ref,stream,end_offset,sha_chaining,sha_tail
+         FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset=7",
+        rusqlite::params![SESSION, A],
+    ).unwrap();
+    sql.execute(
+        "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq IN
+         (SELECT seq FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset<=7)",
+        rusqlite::params![SESSION, A],
+    ).unwrap();
+    sql.execute(
+        "DELETE FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset<=7",
+        rusqlite::params![SESSION, A],
+    )
+    .unwrap();
+
+    let id = [0x58; 16];
+    seal_two_streams(&b, id, (RECEIVER, AUTHOR), b"onemoretail", b"side");
+    Driver::default().tick(b_store, &hub).await.unwrap();
+    let inbound = offer(&b, id, RECEIVER);
+    as_box(&a, AUTHOR, "cut.takeover", &inbound);
+    drive(&a, &hub, &a_dir.0).await;
+    assert_eq!(cut_status(&a, &inbound)["takeover"]["state"], "taken");
+    assert_eq!(
+        read_session(&a, id, A, 0).unwrap_err()["error"],
+        "below_floor"
+    );
+    let read = read_session(&a, id, A, 7).unwrap();
+    assert_eq!(read["floor"], 7);
+    assert_eq!(read["bytes"], crate::hex_bytes(b"tail"));
+    assert_eq!(
+        read_session(&a, id, B, 0).unwrap()["bytes"],
+        crate::hex_bytes(b"side")
+    );
+    assert_eq!(count(&db(&a_descriptor), "session_record_index"), 2);
+    assert_eq!(a_store.session_wal_page(SESSION, 1, 10).unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn accepting_the_return_cut_settles_the_superseded_source_handoff() {
     let (a_dir, descriptor, a) = setup();
     let (b_dir, _, b) = setup();

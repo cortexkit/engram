@@ -129,6 +129,7 @@ async fn drive(state: &EngramState, hub: &impl TakeoverAccess, root: &Path) {
 }
 
 mod continuation;
+mod retry;
 
 #[tokio::test]
 async fn hub_seal_refuses_a_container_while_the_receiver_import_is_in_progress() {
@@ -772,7 +773,12 @@ async fn move_back_conflicting_history_never_changes_wal_index_floor_end_or_prog
                 db.execute("DELETE FROM session_wal_records WHERE seq=3", [])
                     .unwrap();
             }
-            "other_range" => append_at(store, A, 3, 0, b"abc"),
+            "other_range" => {
+                append_at(store, A, 3, 0, b"abc");
+                // With history beyond the floor, seq 3 cannot be reassigned
+                // from the retained local checkpoint to the incoming suffix.
+                append_at(store, A, 5, 3, b"def");
+            }
             "other_stream" => {
                 append_at(store, B, 3, 0, b"side");
                 items.push(item(1, B, b"", &[(2, b"side")], 12));
