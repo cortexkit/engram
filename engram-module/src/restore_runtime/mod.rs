@@ -295,7 +295,10 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Restore)?;
-        restore_target_root(params)?;
+        self.check_global_restore_recovery()?;
+        if let Some(target_root) = restore_target_root(params)? {
+            self.check_restore_recovery_paths([Path::new(target_root)])?;
+        }
         let cfg = self
             .settings
             .get()
@@ -338,6 +341,7 @@ impl EngramState {
                 staging_root: &staging_root,
                 store,
                 connection_file_path: &self.connection_file_path,
+                recovery: self,
             },
         )
         .map(|mut result| {
@@ -368,6 +372,7 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Restore)?;
+        self.check_global_restore_recovery()?;
         let target_root = restore_target_root(params)?;
         let Some(ks) = self.enrollment_checked()? else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
@@ -757,6 +762,7 @@ impl EngramState {
                 },
             );
         }
+        self.check_restore_recovery_paths(targets.values())?;
         // SAFETY GUARDS (all default-on):
         // - dryRun: prepare + per-file plan, ZERO writes to any target.
         // - overwrite: false → any Replace or Delete in the plan refuses

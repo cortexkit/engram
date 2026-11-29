@@ -1,5 +1,6 @@
 use crate::*;
 
+#[derive(Clone)]
 pub(crate) struct RestoreRecoveryAmbiguity {
     restore_id: String,
     entry_id: String,
@@ -18,6 +19,57 @@ impl RestoreRecoveryAmbiguity {
             self.undo.display(),
             self.temp.display(),
         )
+    }
+
+    fn refusal(&self) -> (String, String) {
+        (
+            "restore_recovery_pending".into(),
+            json!({
+                "message": self.sentence(),
+                "entryId": self.entry_id,
+                "live": self.live.display().to_string(),
+                "undo": self.undo.display().to_string(),
+                "tempRoot": self.temp.display().to_string(),
+            })
+            .to_string(),
+        )
+    }
+}
+
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    let contains = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+    let has_parent_component = |path: &Path| {
+        path.components()
+            .any(|component| component == std::path::Component::ParentDir)
+    };
+    (contains(left, right) && !has_parent_component(left) && !has_parent_component(right))
+        || canonical_with_missing_tail(left)
+            .zip(canonical_with_missing_tail(right))
+            .is_some_and(|(left, right)| contains(&left, &right))
+}
+
+/// A new target need not exist yet, but its parents can alias an existing live
+/// path through a symlink. Compare the resolved prefix plus the uncreated tail.
+fn canonical_with_missing_tail(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let absolute = std::path::absolute(path).ok()?;
+    let mut prefix = absolute.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(mut resolved) = prefix.canonicalize() {
+            for component in tail.into_iter().rev() {
+                match component {
+                    Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    _ => resolved.push(component.as_os_str()),
+                }
+            }
+            return Some(resolved);
+        }
+        tail.push(prefix.components().next_back()?);
+        prefix = prefix.parent()?;
     }
 }
 
@@ -110,6 +162,66 @@ impl EngramState {
         removed
     }
 
+    /// Reclaim plaintext handoffs after boot recovery has finished reconciling
+    /// entries. A retryable unit row or a journal that still needs its trees
+    /// is not proof that the handoff directory can be discarded.
+    pub(crate) fn reclaim_finished_restore_unit_staging(&self) -> Vec<PathBuf> {
+        let (Some(store), Some(kf)) = (self.store.as_ref(), self.keystore.as_ref()) else {
+            return Vec::new();
+        };
+        if self.restore_recovery_refusal().is_some() {
+            return Vec::new();
+        }
+        let data_dir = kf.data_dir();
+        let staging = data_dir.join("staging/restore-unit");
+        if !std::fs::symlink_metadata(&staging).is_ok_and(|metadata| metadata.file_type().is_dir())
+        {
+            return Vec::new();
+        }
+        let Ok(entries) = std::fs::read_dir(staging) else {
+            return Vec::new();
+        };
+        let mut removed = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(restore_id) = name.to_str().and_then(hex_to_16) else {
+                continue;
+            };
+            if name != std::ffi::OsStr::new(&hex16(&restore_id)) {
+                continue;
+            }
+            if !store
+                .restore_unit_run(restore_id)
+                .is_ok_and(|row| row.is_none_or(|row| row.state == "completed"))
+            {
+                continue;
+            }
+            let Ok(rows) = RestoreRunRows::load(store, restore_id) else {
+                continue;
+            };
+            let legacy = data_dir.join("restore").join(hex16(&restore_id));
+            if !rows.iter().all(|row| match row.state.as_str() {
+                "prepared" | "rolled_back" => true,
+                "committed" => rows
+                    .work_dir(row, &legacy)
+                    .is_ok_and(|work| matches!(restore_retirement_has_work(&work), Ok(false))),
+                _ => false,
+            }) {
+                continue;
+            }
+            let path = entry.path();
+            if self.check_restore_recovery_staging(&path).is_ok()
+                && std::fs::remove_dir_all(&path).is_ok()
+            {
+                removed.push(path);
+            }
+        }
+        removed
+    }
+
     pub(crate) fn restore_recovery_failures_json(&self) -> serde_json::Value {
         let failures = self
             .restore_recovery_failures
@@ -129,6 +241,71 @@ impl EngramState {
             .map(RestoreRecoveryAmbiguity::sentence)
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    pub(crate) fn check_global_restore_recovery(&self) -> Result<(), (String, String)> {
+        self.restore_recovery_refusal().map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn check_restore_recovery_paths(
+        &self,
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> Result<(), (String, String)> {
+        let pending = self
+            .restore_recovery_ambiguities
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if !pending.is_empty() {
+            for path in paths {
+                if let Some(entry) = pending
+                    .iter()
+                    .find(|entry| paths_overlap(path.as_ref(), &entry.live))
+                {
+                    return Err(entry.refusal());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_restore_recovery_entries<'a>(
+        &self,
+        entry_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), (String, String)> {
+        let pending = self
+            .restore_recovery_ambiguities
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !pending.is_empty() {
+            for entry_id in entry_ids {
+                if let Some(entry) = pending.iter().find(|entry| entry.entry_id == entry_id) {
+                    return Err(entry.refusal());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_restore_recovery_staging(
+        &self,
+        staging: &Path,
+    ) -> Result<(), (String, String)> {
+        let pending = self
+            .restore_recovery_ambiguities
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        // Staging removal must also protect parked originals and temp trees,
+        // including if the journal that owns them uses a different run ID.
+        pending
+            .iter()
+            .find(|entry| {
+                [&entry.live, &entry.undo, &entry.temp]
+                    .iter()
+                    .any(|path| paths_overlap(staging, path))
+            })
+            .map_or(Ok(()), |entry| Err(entry.refusal()))
     }
 
     pub(crate) fn restore_recovery_refusal(&self) -> Option<(String, String)> {
@@ -318,6 +495,9 @@ impl EngramState {
                         hex16(&restore_id)
                     ))
                 })?;
+                // A successful recovery visits every active entry: each one
+                // either reaches RolledBack or remains in this outcome list.
+                // Committed entries retire undo separately and never enter it.
                 for entry_id in &outcome.ambiguous_entries {
                     let scratch = run.scratch_dirs.get(entry_id).unwrap_or(&run.work_dir);
                     let key = engram_core::restore::restore_entry_key(entry_id)
@@ -331,17 +511,6 @@ impl EngramState {
                     };
                     eprintln!("engram: {}", ambiguity.sentence());
                     ambiguities.push(ambiguity);
-                }
-                if !outcome.ambiguous_entries.is_empty() {
-                    // The boot work gate must keep writers away from unresolved live trees.
-                    unrecovered += 1;
-                    if failures.len() < 16 {
-                        failures.push((
-                            hex16(&restore_id),
-                            "ambiguous_rollback: see the ambiguous restore entries in health"
-                                .into(),
-                        ));
-                    }
                 }
                 Ok(Some(RecoveredRestoreRun {
                     restore_id,

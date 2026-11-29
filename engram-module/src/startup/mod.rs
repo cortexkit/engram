@@ -72,6 +72,12 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
     if let Some((_, reason)) = state.restore_recovery_refusal() {
         return Err(ModuleError::Message(reason));
     }
+    for path in state.reclaim_finished_restore_unit_staging() {
+        eprintln!(
+            "engram: boot reclaim removed finished unit restore staging {}",
+            path.display()
+        );
+    }
     for path in state.reclaim_prepared_restore_entry_temp_dirs() {
         eprintln!(
             "engram: boot reclaim removed prepared restore entry temp {}",

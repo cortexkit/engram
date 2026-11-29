@@ -177,6 +177,7 @@ impl EngramState {
         manifest_upload_limit: u64,
         repo_budget: &mut repo_budget::RepoBudget,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.check_global_restore_recovery()?;
         if self.enrollment_checked()?.is_none() {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         }
@@ -361,6 +362,12 @@ impl EngramState {
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
                     .with_workspaces(&repo_discovery.roots);
+            self.check_restore_recovery_paths(plan.include.iter().filter_map(|entry| {
+                roots
+                    .resolve(entry.root)
+                    .ok()
+                    .map(|base| base.join(&entry.rel_path))
+            }))?;
             let absent = roots.absent_portable_sources(plan).map_err(|error| {
                 (
                     "capture_failed".to_string(),

@@ -922,7 +922,7 @@ impl<'a> CaptureRoots<'a> {
         Self::new(data, None)
     }
 
-    fn resolve(self, root: EntryRoot) -> Result<&'a Path, StageError> {
+    pub fn resolve(self, root: EntryRoot) -> Result<&'a Path, StageError> {
         match root {
             EntryRoot::Data => Ok(self.data),
             EntryRoot::ConfigHome => self.config_home.ok_or(StageError::RootUnavailable(root)),
@@ -2399,9 +2399,9 @@ impl Staging<'_> {
         Ok(item)
     }
 
-    /// Boot-time hygiene sweep (§7 plaintext rules; owner-export
-    /// contract obligation 2): remove every PLAINTEXT leftover under a
-    /// staging root — `snapshot/` subdirs (a crash between WholeDb
+    /// Boot-time capture hygiene (§7): leave `restore-unit` to restore-journal
+    /// recovery, which knows whether its handoff trees are still needed. For
+    /// capture directories, remove `snapshot/` subdirs (a crash between WholeDb
     /// snapshot and delete-after-seal strands one) and any staging dir
     /// whose journal is absent/incomplete (CAPTURING crashed: the §7
     /// crash table says discard, and the discard must happen even if
@@ -2421,10 +2421,10 @@ impl Staging<'_> {
         };
         for dir in entries
             .flatten()
+            .filter(|e| e.file_name() != "restore-unit")
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
             .map(|e| e.path())
         {
-            // Stranded plaintext snapshot subdir: always removable.
             let snap = dir.join("snapshot");
             if snap.exists() && fs::remove_dir_all(&snap).is_ok() {
                 removed.push(snap);

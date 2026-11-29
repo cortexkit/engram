@@ -803,6 +803,17 @@ pub(crate) async fn send_route_error(
             error["detail"] = json!({ "path": refusal["path"].clone() });
         }
     }
+    if code == "restore_recovery_pending" {
+        if let Ok(refusal) = serde_json::from_str::<serde_json::Value>(message) {
+            error["message"] = refusal["message"].clone();
+            error["detail"] = json!({
+                "entryId": refusal["entryId"],
+                "live": refusal["live"],
+                "undo": refusal["undo"],
+                "tempRoot": refusal["tempRoot"],
+            });
+        }
+    }
     let (ty, body) = reply::body(FrameType::Error, &error)?;
     let frame = Frame::build_with_version(
         ver,

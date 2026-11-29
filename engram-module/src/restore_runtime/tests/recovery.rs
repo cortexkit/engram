@@ -666,7 +666,22 @@ fn assert_changed_live_is_preserved(temp_present: bool) {
     );
     assert_eq!(latest_restore_state(&conn), "installed");
 
+    let store = state.store.as_ref().unwrap();
+    let restore_id = store.restore_recovery_candidates().unwrap()[0];
+    let staging = seed_restore_unit_staging(&path, store, restore_id, None);
     drop(conn);
+    drop(state);
+
+    let (_, state) = ceremony_test_state_at(path.clone());
+    boot_recovery(&state).unwrap();
+    assert_single_file(&live_entry, "data.bin", b"new owner data");
+    assert_single_file(&scratch.join("undo/configs_tree"), "data.bin", original);
+    if temp_present {
+        assert_single_file(&tmp, "kept", b"unexpected temp data");
+    } else {
+        assert!(!tmp.exists());
+    }
+    assert_single_file(&staging, "plaintext", b"participant data");
     drop(state);
     let _ = std::fs::remove_dir_all(path);
 }
@@ -1250,7 +1265,8 @@ fn ambiguous_restore_health_names_paths_and_manual_repair_allows_startup() {
     ] {
         assert!(detail.contains(name), "health should name {name}: {detail}");
     }
-    assert!(!boot_recovery_allows_work(&state, Ok(())).unwrap());
+    assert_eq!(state.status(&json!({}))["unrecoveredRestoreRuns"], 0);
+    assert!(boot_recovery_allows_work(&state, Ok(())).unwrap());
     drop(state);
 
     std::fs::rename(&live, path.join("saved-live")).unwrap();
@@ -1267,6 +1283,349 @@ fn ambiguous_restore_health_names_paths_and_manual_repair_allows_startup() {
         std::fs::read(live.join("data.bin")).unwrap(),
         b"pre-restore data"
     );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+fn seed_restore_unit_staging(
+    home: &Path,
+    store: &engram_store::EngramStore,
+    run_id: [u8; 16],
+    state: Option<&str>,
+) -> PathBuf {
+    if let Some(state) = state {
+        store
+            .create_restore_unit_run(&engram_store::RestoreUnitRow {
+                run_id,
+                kind: "session".into(),
+                unit_id: "s-1".into(),
+                generation: 1,
+                command_id: run_id,
+                participant_plan_digest: None,
+                state: state.into(),
+                owner_outcomes_json: br#"[{"module":"configs","status":"refused"}]"#.to_vec(),
+                created_at: unix_now_secs(),
+            })
+            .unwrap();
+    }
+    let staging = home.join("staging/restore-unit").join(hex16(&run_id));
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("plaintext"), b"participant data").unwrap();
+    staging
+}
+
+fn seed_unresolved_live(
+    state: &EngramState,
+    run_id: [u8; 16],
+    entry_id: &str,
+    live: &Path,
+    phase: &str,
+) {
+    seed_shared_startup_restore(
+        state.store.as_ref().unwrap(),
+        run_id,
+        entry_id,
+        RestoreJournalDetail {
+            paths: None,
+            target_root: PathBuf::new(),
+            keep_backup: true,
+            consented_plan: Vec::new(),
+            scratch_dirs: Default::default(),
+            targets: [(entry_id.into(), live.to_path_buf())].into(),
+            preparations: Default::default(),
+        },
+        phase,
+    );
+}
+
+fn assert_scoped_recovery_refusal(
+    error: (String, String),
+    path: &Path,
+    run_id: [u8; 16],
+    entry_id: &str,
+    live: &Path,
+) {
+    assert_eq!(error.0, "restore_recovery_pending", "{}", error.1);
+    let detail = serde_json::from_str::<serde_json::Value>(&error.1).unwrap();
+    assert_scoped_recovery_detail(&detail, path, run_id, entry_id, live);
+}
+
+fn assert_scoped_recovery_detail(
+    detail: &serde_json::Value,
+    path: &Path,
+    run_id: [u8; 16],
+    entry_id: &str,
+    live: &Path,
+) {
+    let work = path.join("restore").join(hex16(&run_id));
+    let key = engram_core::restore::restore_entry_key(entry_id).unwrap();
+    assert_eq!(detail["entryId"], entry_id);
+    assert_eq!(detail["live"], json!(live));
+    assert_eq!(detail["undo"], json!(work.join("undo").join(&key)));
+    assert_eq!(detail["tempRoot"], json!(work.join("tmp").join(key)));
+}
+
+#[tokio::test]
+async fn restore_run_refuses_overlapping_install_targets_including_selection_all() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target, _) = restore_safety_fixture(false);
+    let state = Arc::new(state);
+    let live = target.join("configs_tree/configs_tree");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("data.bin"), b"unresolved newer data").unwrap();
+    let id = [0x54; 16];
+    for (root, phase) in [
+        (target.as_path(), "installing"),
+        (live.parent().unwrap(), "installed"),
+        (live.as_path(), "validated_offline"),
+    ] {
+        seed_unresolved_live(&state, id, "configs/tree", &live, phase);
+        state.recover_pending_restore_runs().unwrap();
+        let mut params = json!({"generation": generation, "targetRoot": root, "dryRun": true});
+        if phase != "installing" {
+            params["paths"] = json!(["configs/tree"]);
+        }
+        let (tx, mut rx) = mpsc::channel(EGRESS_BUFFER);
+        let request = Frame::build(
+            FrameType::Request,
+            control_flags(),
+            7,
+            1,
+            51,
+            serde_json::to_vec(&json!({"method":RESTORE_RUN_OP,"params":params})).unwrap(),
+        )
+        .unwrap();
+        handle_management_request(request, &tx, &state)
+            .await
+            .unwrap();
+        let reply = rx.recv().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply.header.ty, FrameType::Error, "{body}");
+        assert_eq!(body["code"], "restore_recovery_pending", "{body}");
+        assert_scoped_recovery_detail(&body["detail"], &path, id, "configs/tree", &live);
+    }
+    assert!(state.restore_run(&json!({
+        "generation": generation, "targetRoot": target.join("configs_tree-other"), "dryRun": true,
+    })).is_ok(), "a disjoint restore stays available");
+    assert_single_file(&live, "data.bin", b"unresolved newer data");
+    std::fs::write(live.join("data.bin"), b"pre-restore data").unwrap();
+    state.recover_pending_restore_runs().unwrap();
+    assert!(
+        state
+            .restore_run(&json!({
+                "generation": generation, "targetRoot": live.parent().unwrap(), "dryRun": true,
+            }))
+            .is_ok(),
+        "boot re-evaluates the repaired entry and lifts the path refusal"
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn capture_refuses_an_unresolved_source_but_keeps_other_captures_available() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, source, descriptor) = backup_test_fixture();
+    let live = source.join("tree/data.bin");
+    let id = [0x55; 16];
+    seed_unresolved_live(&state, id, "configs/tree", &live, "installed");
+    state.recover_pending_restore_runs().unwrap();
+
+    let capture = |root: &Path| {
+        state.backup_run_management(&json!({
+            "descriptorPath": descriptor, "sourceRoot": root, "captureOnly": true,
+        }))
+    };
+    assert_scoped_recovery_refusal(
+        capture(&source).unwrap_err(),
+        &path,
+        id,
+        "configs/tree",
+        &live,
+    );
+    let sibling = path.join("safe-source");
+    std::fs::create_dir_all(sibling.join("tree")).unwrap();
+    std::fs::write(sibling.join("tree/data.bin"), b"unrelated").unwrap();
+    capture(&sibling).unwrap();
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn global_recovery_refusal_wins_over_a_named_unresolved_path() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target, live) = restore_safety_fixture(false);
+    let ambiguous = [0x56; 16];
+    let runtime = [0x57; 16];
+    let errored = [0x58; 16];
+    seed_unresolved_live(
+        &state,
+        ambiguous,
+        "configs/tree",
+        &live,
+        "validated_offline",
+    );
+    state.recover_pending_restore_runs().unwrap();
+
+    let restore = || {
+        state.restore_run(&json!({
+            "generation": generation, "targetRoot": target, "dryRun": true,
+        }))
+    };
+    assert_scoped_recovery_refusal(
+        restore().unwrap_err(),
+        &path,
+        ambiguous,
+        "configs/tree",
+        &live,
+    );
+
+    state.mark_restore_run_unrecovered(hex16(&runtime), "failed rollback after the swap");
+    let error = restore().unwrap_err();
+    assert_eq!(error, state.restore_recovery_refusal().unwrap());
+    assert!(error.1.contains(&hex16(&runtime)));
+
+    state
+        .store
+        .as_ref()
+        .unwrap()
+        .put_restore_state(&engram_store::RestoreRow {
+            restore_id: errored,
+            entry_id: "other/tree".into(),
+            state: "installed".into(),
+            detail_blob: Some(b"invalid".to_vec()),
+        })
+        .unwrap();
+    assert!(state.recover_pending_restore_runs().is_err());
+    let error = restore().unwrap_err();
+    assert_eq!(error, state.restore_recovery_refusal().unwrap());
+    assert!(error.1.contains(&hex16(&errored)));
+    assert!(!error.1.contains(&hex16(&ambiguous)));
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+fn configure_recovery_test_unit(state: &mut EngramState) {
+    state.settings = settings::Current::for_test(config::EngramConfig {
+        restore_kinds: config::RestoreKinds(vec![(
+            "fixture".into(),
+            vec![config::RestoreParticipant {
+                module: "configs".into(),
+                paths: None,
+                source: Some("deliberately-absent".into()),
+            }],
+        )]),
+        ..Default::default()
+    });
+}
+
+#[test]
+fn restore_unit_refuses_an_overlapping_target_root() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, mut state, generation, target, live) = restore_safety_fixture(false);
+    configure_recovery_test_unit(&mut state);
+    let id = [0x59; 16];
+    seed_unresolved_live(&state, id, "other/tree", &live, "installed");
+    state.recover_pending_restore_runs().unwrap();
+
+    let error = state
+        .restore_unit(&json!({
+            "generation": generation, "kind": "fixture", "id": "test", "targetRoot": target,
+        }))
+        .unwrap_err();
+    assert_scoped_recovery_refusal(error, &path, id, "other/tree", &live);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn unit_owner_start_refuses_to_hand_off_an_unresolved_entry() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, mut state, generation, _, live) = restore_safety_fixture(false);
+    configure_recovery_test_unit(&mut state);
+    let id = [0x5a; 16];
+    seed_unresolved_live(&state, id, "configs/tree", &live, "installed");
+    state.recover_pending_restore_runs().unwrap();
+
+    let error = state
+        .restore_unit(&json!({
+            "generation": generation, "kind": "fixture", "id": "test",
+        }))
+        .unwrap_err();
+    assert_scoped_recovery_refusal(error, &path, id, "configs/tree", &live);
+    assert!(!path.join("staging/restore-unit").exists());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn unit_owner_start_refuses_to_replace_an_unresolved_handoff_path() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, mut state, generation, _, _) = restore_safety_fixture(false);
+    configure_recovery_test_unit(&mut state);
+    let id = [0x5b; 16];
+    let requested_id = [0x5c; 16];
+    let live = path
+        .join("staging/restore-unit")
+        .join(hex16(&requested_id))
+        .join("participant-0");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("data.bin"), b"unresolved owner data").unwrap();
+    seed_unresolved_live(&state, id, "other/tree", &live, "installed");
+    state.recover_pending_restore_runs().unwrap();
+
+    let error = state.restore_unit(&json!({
+        "generation": generation, "kind": "fixture", "id": "test", "runId": hex16(&requested_id),
+    })).unwrap_err();
+    assert_scoped_recovery_refusal(error, &path, id, "other/tree", &live);
+    assert_single_file(&live, "data.bin", b"unresolved owner data");
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .restore_unit_run(requested_id)
+        .unwrap()
+        .is_none());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn boot_sweeps_only_resolved_nonpending_restore_unit_staging() {
+    let _kdf_slot = crate::test_support::kdf();
+    let ambiguous = [0x50; 16];
+    let resolved = [0x51; 16];
+    let (path, descriptor, live) = startup_restore_fixture(ambiguous, "installed", true, true);
+    upgrade_startup_fixture_to_shared(&descriptor, ambiguous);
+    std::fs::write(live.join("data.bin"), b"owner wrote here").unwrap();
+    let store = engram_store::EngramStore::open(&descriptor).unwrap();
+    for (entry_id, state) in [("configs/tree", "prepared"), ("other/tree", "rolled_back")] {
+        store
+            .put_restore_state(&engram_store::RestoreRow {
+                restore_id: resolved,
+                entry_id: entry_id.into(),
+                state: state.into(),
+                detail_blob: None,
+            })
+            .unwrap();
+    }
+    let kept = seed_restore_unit_staging(&path, &store, ambiguous, Some("completed"));
+    let swept = seed_restore_unit_staging(&path, &store, resolved, Some("completed"));
+    let pending = seed_restore_unit_staging(&path, &store, [0x52; 16], Some("invoking"));
+    let orphan = seed_restore_unit_staging(&path, &store, [0x53; 16], None);
+    drop(store);
+
+    let state = startup_restore_state(&path, &descriptor);
+    let boot = boot_recovery(&state);
+    assert!(
+        !swept.exists(),
+        "the failed, resolved run's staging must be removed"
+    );
+    assert!(!orphan.exists(), "unindexed unit staging must be removed");
+    boot.unwrap();
+    assert_single_file(&kept, "plaintext", b"participant data");
+    assert_single_file(&pending, "plaintext", b"participant data");
+    assert_single_file(&live, "data.bin", b"owner wrote here");
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -1322,7 +1681,7 @@ async fn restore_recovery_pending_serves_health_and_status_but_no_work() {
     );
     assert!(
         !boot_recovery_allows_work(&state, Ok(())).unwrap(),
-        "ambiguous outcomes must also block schedulers"
+        "the recorded recovery error must still block schedulers"
     );
     let (tx, mut rx) = mpsc::channel(EGRESS_BUFFER);
     let health = Frame::build(

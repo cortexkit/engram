@@ -10,7 +10,7 @@ use std::{
     fs,
     future::Future,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use engram_core::{
@@ -573,6 +573,13 @@ pub struct RestoreUnitContext<'a> {
     pub staging_root: &'a Path,
     pub store: &'a EngramStore,
     pub connection_file_path: &'a Path,
+    pub recovery: &'a crate::EngramState,
+}
+
+struct HandoffContext<'a> {
+    staging_root: &'a Path,
+    store: &'a EngramStore,
+    recovery: Option<&'a crate::EngramState>,
 }
 
 /// Execute a unit restore after the caller has verified and opened the
@@ -590,14 +597,17 @@ pub fn execute(
         connection_file_path: context.connection_file_path.to_path_buf(),
         deadline: OWNER_IMPORT_DEADLINE,
     };
-    execute_with_caller(
+    execute_with_recovery(
         params,
         config,
         entries,
         source,
-        context.staging_root,
-        context.store,
         &mut caller,
+        HandoffContext {
+            staging_root: context.staging_root,
+            store: context.store,
+            recovery: Some(context.recovery),
+        },
     )
     .map(|mut result| {
         result["origin"] = context.origin;
@@ -606,6 +616,7 @@ pub fn execute(
     })
 }
 
+#[cfg(test)]
 fn execute_with_caller(
     params: &Value,
     config: &EngramConfig,
@@ -615,6 +626,33 @@ fn execute_with_caller(
     store: &EngramStore,
     caller: &mut dyn OwnerCaller,
 ) -> Result<Value, (String, String)> {
+    execute_with_recovery(
+        params,
+        config,
+        entries,
+        source,
+        caller,
+        HandoffContext {
+            staging_root,
+            store,
+            recovery: None,
+        },
+    )
+}
+
+fn execute_with_recovery(
+    params: &Value,
+    config: &EngramConfig,
+    entries: &[Entry],
+    source: &dyn ChunkSource,
+    caller: &mut dyn OwnerCaller,
+    handoff: HandoffContext<'_>,
+) -> Result<Value, (String, String)> {
+    let HandoffContext {
+        staging_root,
+        store,
+        recovery,
+    } = handoff;
     let kind = params
         .get("kind")
         .and_then(Value::as_str)
@@ -668,6 +706,7 @@ fn execute_with_caller(
     let existing = store
         .restore_unit_run(run_id)
         .map_err(|error| ("store_failed".into(), error.to_string()))?;
+    let new_run = existing.is_none();
     let (command_id, prior_outcomes, prior_state) = match existing {
         Some(row) => {
             if row.kind != kind
@@ -687,23 +726,6 @@ fn execute_with_caller(
         None => {
             let mut command_id = [0u8; 16];
             getrandom::getrandom(&mut command_id).expect("OS CSPRNG");
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_secs() as i64)
-                .unwrap_or(0);
-            store
-                .create_restore_unit_run(&RestoreUnitRow {
-                    run_id,
-                    kind: kind.into(),
-                    unit_id: id.into(),
-                    generation,
-                    command_id,
-                    participant_plan_digest: Some(plan_digest),
-                    state: "persisted".into(),
-                    owner_outcomes_json: b"[]".to_vec(),
-                    created_at: now,
-                })
-                .map_err(|error| ("store_failed".into(), error.to_string()))?;
             (command_id, Vec::new(), "persisted".into())
         }
     };
@@ -721,6 +743,35 @@ fn execute_with_caller(
     let temp_root = staging_root
         .join("restore-unit")
         .join(crate::hex_bytes(&run_id));
+    if let Some(state) = recovery {
+        // The owner decides its own install location. Only the entry IDs and
+        // the plaintext handoff path are visible here.
+        state.check_restore_recovery_entries(
+            resolved_plan
+                .iter()
+                .zip(&owned_entries)
+                .filter(|(participant, _)| {
+                    !prior_owner_is_terminal(&prior_outcomes, &participant.module)
+                })
+                .flat_map(|(_, entries)| entries.iter().map(|entry| entry.entry_id.as_str())),
+        )?;
+        state.check_restore_recovery_staging(&temp_root)?;
+    }
+    if new_run {
+        store
+            .create_restore_unit_run(&RestoreUnitRow {
+                run_id,
+                kind: kind.into(),
+                unit_id: id.into(),
+                generation,
+                command_id,
+                participant_plan_digest: Some(plan_digest),
+                state: "persisted".into(),
+                owner_outcomes_json: b"[]".to_vec(),
+                created_at: crate::unix_now_secs(),
+            })
+            .map_err(|error| ("store_failed".into(), error.to_string()))?;
+    }
     if temp_root.exists() {
         fs::remove_dir_all(&temp_root).map_err(|error| {
             // An owner may still hold files of an earlier attempt's handoff
@@ -1164,8 +1215,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "engram-restore-unit-e2e-{}-{}-{}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)

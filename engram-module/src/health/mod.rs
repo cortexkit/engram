@@ -816,7 +816,9 @@ impl EngramState {
         let (cloud_configured, config_error) = self.settings.health_state();
         let sweep_halted = cloud::sweep_halted(snap.account_id);
         let recovery_pending = self.restore_recovery_refusal();
+        let ambiguities = self.restore_recovery_ambiguity_detail();
         let status = if recovery_pending.is_none()
+            && ambiguities.is_empty()
             && sweep_halted.is_none()
             && !snap.capture_halted
             && capture_failure_halted == Some(false)
@@ -861,7 +863,6 @@ impl EngramState {
         if let Some((_, reason)) = recovery_pending {
             detail = format!("{reason}. {detail}");
         }
-        let ambiguities = self.restore_recovery_ambiguity_detail();
         if !ambiguities.is_empty() {
             detail = format!("{ambiguities} {detail}");
         }
