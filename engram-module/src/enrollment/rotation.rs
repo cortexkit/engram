@@ -87,6 +87,12 @@ pub(crate) fn derive_rotation_payload(
     derivation_seed: &[u8; 32],
     new_epoch: u32,
 ) -> Result<DerivedRotationPayload, (String, String)> {
+    if let Some(previous_epoch) = new_epoch.checked_sub(1) {
+        // The payload below keeps every earlier epoch and adds the derived
+        // key for new_epoch. Refuse before sealing (and therefore uploading)
+        // if that recipe would leave any committed epoch out of the wrapper.
+        ks.require_bmks_through(previous_epoch)?;
+    }
     let genesis_hash = chain
         .first()
         .map(engram_core::control::record_hash)
@@ -297,6 +303,7 @@ impl EngramState {
             }
             return self.resume_rotation(&ks, kf, store, &target, wal, None);
         }
+        ks.require_current_bmks()?;
         if let Some(pending) = store.pending_recovery_confirm().map_err(store_error)? {
             if has_recovery_witness(&pending)
                 || !ks.genesis_recovery_confirmed
@@ -327,6 +334,7 @@ impl EngramState {
             "revocation requires the cloud control plane".into(),
         ))?;
         let ks = sync_cloud(self, &target, kf)?;
+        ks.require_current_bmks()?;
         let mut chain = decode_verified_chain(
             &target
                 .get_chain(&ks.account_id, 0)
@@ -334,6 +342,7 @@ impl EngramState {
         )?;
         let mut roster = engram_core::control::verify_chain(&chain)
             .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+        require_verified_roster_bmks(&ks, kf, &roster)?;
         let revoked_pubkey = roster
             .devices
             .iter()
@@ -412,6 +421,7 @@ impl EngramState {
             })?;
             chain = fresh_chain;
             roster = fresh_roster;
+            require_verified_roster_bmks(&ks, kf, &roster)?;
             let landed = chain
                 .iter()
                 .any(|record| engram_core::control::record_to_bytes(record) == revoke_wire);
@@ -474,6 +484,7 @@ impl EngramState {
         chain: &[engram_core::control::ControlRecord],
         roster: &engram_core::control::RosterState,
     ) -> Result<serde_json::Value, (String, String)> {
+        require_verified_roster_bmks(ks, kf, roster)?;
         let new_epoch = roster
             .key_epoch
             .checked_add(1)
@@ -548,6 +559,23 @@ impl EngramState {
         )?;
         let mut roster = engram_core::control::verify_chain(&chain)
             .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
+        let hashes: Vec<_> = chain
+            .iter()
+            .map(engram_core::control::record_hash)
+            .collect();
+        check_persisted_root(&hashes, ks.control_seq, ks.control_head)?;
+        let mut landed = chain
+            .iter()
+            .any(|record| engram_core::control::record_to_bytes(record) == wal.control_record);
+        // Only the exact journaled record proves that this device can derive
+        // the missing current key. Any earlier gap still refuses the resume.
+        if landed && roster.key_epoch == wal.new_epoch {
+            if let Some(previous_epoch) = wal.new_epoch.checked_sub(1) {
+                ks.require_bmks_through(previous_epoch)?;
+            }
+        } else {
+            require_verified_roster_bmks(ks, kf, &roster)?;
+        }
         let material = match prepared {
             Some(material) => material,
             None => rotation_material_from_wal(ks, &chain, &wal)?,
@@ -556,10 +584,6 @@ impl EngramState {
             "rotation_wal_invalid".into(),
             "stored KEY_ROTATE record is undecodable".into(),
         ))?;
-        let mut landed = chain
-            .iter()
-            .any(|record| engram_core::control::record_to_bytes(record) == material.control_record);
-
         if !landed && wal.state == engram_store::RotationWalState::Prepared {
             if roster.head != stored.parent || roster.head_seq + 1 != stored.seq {
                 persist_verified_roster(kf, &roster)?;
@@ -620,6 +644,9 @@ impl EngramState {
             landed = chain.iter().any(|record| {
                 engram_core::control::record_to_bytes(record) == material.control_record
             });
+            if !landed || roster.key_epoch != wal.new_epoch {
+                require_verified_roster_bmks(ks, kf, &roster)?;
+            }
             if !landed {
                 persist_verified_roster(kf, &roster)?;
                 return Err((

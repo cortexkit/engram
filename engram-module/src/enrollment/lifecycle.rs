@@ -642,7 +642,13 @@ impl EngramState {
             pending_reset.as_ref().map(|(record, _)| record),
             now_micros(),
         )
-        .map_err(|error| ("recovery_rejected".into(), format!("{error:?}")))?;
+        .map_err(|error| match error {
+            engram_core::account::RecoverError::RecoveryWrapperIncomplete => (
+                "recovery_wrapper_incomplete".into(),
+                "the recovery wrapper does not contain all committed backup key epochs".into(),
+            ),
+            other => ("recovery_rejected".into(), format!("{other:?}")),
+        })?;
         let reset_wire = engram_core::control::record_to_bytes(&recovered.reset_record);
         // A reset that no longer extends the served head is not this check's
         // to judge: the append below is refused and reconciled as a conflict.
@@ -747,6 +753,7 @@ impl EngramState {
             wrapper_locator: recovered.roster_after.wrapper_locator,
             control_head: recovered.roster_after.head,
             control_seq: recovered.roster_after.head_seq,
+            verified_key_epoch: Some(recovered.roster_after.key_epoch),
             genesis_wire: Vec::new(),
             wrapper_wire,
             roster_devices: recovered

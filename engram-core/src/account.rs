@@ -236,6 +236,13 @@ pub fn verify_transferred_bmks(
     Ok(())
 }
 
+/// Each verified key rotation advances the epoch by one, so a current keyset
+/// must cover the whole range, without counting duplicate epochs as coverage.
+pub fn bmks_cover_epochs(bmks: &[(u32, [u8; 32])], current_epoch: u32) -> bool {
+    let epochs: std::collections::BTreeSet<_> = bmks.iter().map(|(epoch, _)| *epoch).collect();
+    epochs.range(..=current_epoch).count() as u64 == u64::from(current_epoch) + 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,6 +402,8 @@ pub enum RecoverError {
     WrapperChainMismatch,
     /// A transferred BMK fails its chain commitment (§11 gate).
     BmkMismatch,
+    /// The current recovery wrapper omits one or more committed BMK epochs.
+    RecoveryWrapperIncomplete,
     /// The recovery key derived from the wrapper does not match the
     /// chain's current recovery authority (rotated-out code).
     StaleRecoveryCode,
@@ -520,6 +529,9 @@ pub fn recover_account(
     let recovery_key = SigningKey::from_bytes(&parsed.recovery_seed);
     if recovery_key.verifying_key().to_bytes() != roster.recovery_authority {
         return Err(RecoverError::StaleRecoveryCode);
+    }
+    if !bmks_cover_epochs(&parsed.bmks, roster.key_epoch) {
+        return Err(RecoverError::RecoveryWrapperIncomplete);
     }
 
     if let Some(pending) = pending_reset {
@@ -660,6 +672,42 @@ mod recover_tests {
         // The OLD device is still a member (total loss ≠ revocation).
         let old_pk = out.device_key.verifying_key().to_bytes();
         assert!(rec.roster_after.devices.contains_key(&old_pk));
+    }
+
+    #[test]
+    fn total_loss_refuses_a_wrapper_missing_a_committed_epoch() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
+        let (out, account_id, mut chain) = fixture();
+        let roster = crate::control::verify_chain(&chain).unwrap();
+        chain.push(crate::control::sign_record(
+            roster.head,
+            1,
+            &out.device_key,
+            crate::control::RecordBody::KeyRotate {
+                new_key_epoch: 1,
+                new_wrapper_locator: [7; 32],
+                new_wrapper_ct_hash: [8; 32],
+                new_recovery_authority_pubkey: roster.recovery_authority,
+                bmk_commitment: [9; 32],
+                ts: 2,
+            },
+        ));
+        let result = recover_account(
+            &chain,
+            &out.wrapper_wire,
+            &out.recovery_code,
+            account_id,
+            None,
+            3,
+        );
+        assert!(
+            result.is_err(),
+            "the epoch-zero wrapper does not hold the committed epoch one"
+        );
+        assert_eq!(
+            format!("{:?}", result.err().unwrap()),
+            "RecoveryWrapperIncomplete"
+        );
     }
 
     #[test]

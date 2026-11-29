@@ -49,6 +49,7 @@ impl Recovery {
             bmks: recovered.bmks.clone(),
             control_head: roster.head,
             control_seq: roster.head_seq,
+            verified_key_epoch: Some(roster.key_epoch),
             wrapper_locator: original.wrapper_locator,
             wrapper_wire: original.wrapper_wire.clone(),
             genesis_wire: Vec::new(),

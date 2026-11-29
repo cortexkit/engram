@@ -69,6 +69,7 @@ pub(crate) struct HealthSnapshot {
     /// refresh. `enrolled` is then false only because no enrollment could be
     /// loaded, and health reports an unreadable keystore rather than no setup.
     pub(crate) keystore_error: Option<String>,
+    pub(crate) keys_out_of_date: bool,
     pub(crate) staged: u64,
     pub(crate) staged_unpublished: u64,
     pub(crate) last_published: Option<u64>,
@@ -831,6 +832,7 @@ impl EngramState {
             })
             && !verify_degraded
             && !keystore_unreadable
+            && !snap.keys_out_of_date
             && key_failure.is_none()
             && !journal_large
             && snap.session_history_errors.is_empty()
@@ -854,6 +856,9 @@ impl EngramState {
             catalog_write_failed: self.catalog_write_error.is_some(),
             capture_failure_halted,
         });
+        if snap.keys_out_of_date {
+            detail = format!("{} {detail}", keystore::KEYS_OUT_OF_DATE_MESSAGE);
+        }
         if let Some(failure) = &key_failure {
             detail = format!("{} {detail}", failure.sentence());
         }
@@ -1426,6 +1431,10 @@ impl EngramState {
             local_sessions_only,
             enrolled: enrollment.is_some(),
             keystore_error,
+            keys_out_of_date: enrollment
+                .as_ref()
+                .and_then(|enrollment| enrollment.keys.as_ref())
+                .is_some_and(|ks| ks.require_current_bmks().is_err()),
             staged: stats.staged,
             staged_unpublished: stats.staged_unpublished,
             last_published: stats.last_published,

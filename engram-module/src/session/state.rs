@@ -993,6 +993,7 @@ pub(crate) mod tests {
             wrapper_locator: [0; 32],
             control_head: [0; 32],
             control_seq: 0,
+            verified_key_epoch: None,
             account_generation: 1,
             cloud_quota_bytes: None,
             cloud_account: false,

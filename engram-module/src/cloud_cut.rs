@@ -506,6 +506,7 @@ mod tests {
                 wrapper_locator: [6; 32],
                 control_head: record_hash(&genesis),
                 control_seq: 0,
+                verified_key_epoch: None,
                 account_generation: 0,
                 cloud_quota_bytes: None,
                 cloud_account: false,

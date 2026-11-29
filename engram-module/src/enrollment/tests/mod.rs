@@ -4,6 +4,7 @@ mod cloud_target;
 mod confirmation;
 mod custody;
 mod genesis;
+mod keys_out_of_date;
 mod lifecycle;
 mod promotion;
 mod rotation;

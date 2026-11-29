@@ -11,6 +11,17 @@ pub(super) struct CloudState {
     pub sent: Vec<Vec<u8>>,
     pub refuse_append: bool,
     pub unreadable: bool,
+    pub sync_fault: Option<SyncFault>,
+    pub requests: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SyncFault {
+    NotEnrolled,
+    Auth,
+    Transport,
+    Malformed,
+    RouteMissing,
 }
 
 pub(super) struct TestCloud {
@@ -30,6 +41,8 @@ impl TestCloud {
             sent: Vec::new(),
             refuse_append: false,
             unreadable: false,
+            sync_fault: None,
+            requests: Vec::new(),
         }));
         let worker = state.clone();
         let (stop, stopping) = std::sync::mpsc::channel();
@@ -76,10 +89,50 @@ fn serve(
     sync_key: &[u8; 32],
 ) {
     let (method, path, body) = mock_read_request(stream);
+    state.requests.push((method.clone(), path.clone()));
+    let family = path.rsplit('/').next().unwrap();
+    if family == "sync-challenge" {
+        if state.chain.is_empty() {
+            stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nConnection: close\r\n\r\naccount not found").unwrap();
+            return;
+        }
+        match state.sync_fault {
+            Some(SyncFault::Transport) => return,
+            Some(SyncFault::Auth) => return reject(stream, 401, "unauthorized"),
+            Some(SyncFault::NotEnrolled) => return reject(stream, 403, "device_not_enrolled"),
+            Some(SyncFault::RouteMissing) => {
+                stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found").unwrap();
+                return;
+            }
+            Some(SyncFault::Malformed) => {
+                mock_respond(stream, "application/json", b"{");
+                return;
+            }
+            None => {}
+        }
+    }
+    if method == "PUT" && path.starts_with("/wrapper/") {
+        mock_respond(stream, "application/json", br#"{"status":"created"}"#);
+        return;
+    }
+    if method == "POST" && family == "lifecycle" {
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["operation"], "genesis_create");
+        if !state.chain.is_empty() {
+            return reject(stream, 409, "genesis_exists");
+        }
+        let wire: Vec<u8> = serde_json::from_value(body["control_record"].clone()).unwrap();
+        state.chain.push(control::record_from_bytes(&wire).unwrap());
+        mock_respond(stream, "application/json", b"{}");
+        return;
+    }
     let now = crate::now_micros() / 1_000;
+    if family == "health" {
+        mock_respond(stream, "application/json", br#"{"version":2}"#);
+        return;
+    }
     let roster = control::verify_chain(&state.chain).unwrap();
-    let response = match (method.as_str(), path.rsplit('/').next().unwrap()) {
-        ("GET", "health") => json!({"version": 2}),
+    let response = match (method.as_str(), family) {
         ("GET", "sync-challenge") => json!(sync::issue_challenge(
             sync_key,
             roster.account_id,
@@ -111,6 +164,19 @@ fn serve(
             let claims = b64url_encode(json!({"exp": now / 1_000 + 900}).to_string().as_bytes());
             json!({"token": format!("test.{claims}.test")})
         }
+        ("GET", "roster") => json!({
+            "head": crate::hex32(&roster.head),
+            "generation": 0,
+            "devices": roster.devices.values().map(crate::hex16).collect::<Vec<_>>(),
+        }),
+        ("GET", "state") => json!({
+            "calling_device_head": null,
+            "used_bytes": 0,
+            "quota_bytes": 10_000_000,
+        }),
+        // Record publication attempts but stop before the upload protocol:
+        // the fixture tests admission, not a successful v3 commit.
+        ("POST", "publish") => return reject(stream, 400, "not_served_by_fixture"),
         ("GET", path) if path.starts_with("chain?from=") => {
             let mut bytes = Vec::new();
             if state.unreadable {
@@ -145,4 +211,14 @@ fn serve(
         _ => panic!("unexpected cloud request {method} {path}"),
     };
     mock_respond(stream, "application/json", response.to_string().as_bytes());
+}
+
+fn reject(stream: &mut TcpStream, status: u16, code: &str) {
+    let body = json!({"code":code}).to_string();
+    write!(
+        stream,
+        "HTTP/1.1 {status} Refused\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
 }

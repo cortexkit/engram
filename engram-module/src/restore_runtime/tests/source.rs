@@ -31,6 +31,7 @@ fn staging_source_refuses_an_object_epoch_missing_from_the_keyring() {
         wrapper_locator: [5; 32],
         control_head: [6; 32],
         control_seq: 1,
+        verified_key_epoch: None,
         genesis_wire: Vec::new(),
         wrapper_wire: Vec::new(),
         roster_devices: Vec::new(),

@@ -5,6 +5,25 @@ pub(crate) use recovery::*;
 
 use crate::*;
 
+fn can_publish_local_genesis(ks: &keystore::Keystore) -> bool {
+    use engram_core::control::{record_from_bytes, record_hash, RecordBody};
+
+    if ks.cloud_account || ks.control_seq != 0 || ks.account_generation != 0 {
+        return false;
+    }
+    let Some(genesis) = record_from_bytes(&ks.genesis_wire) else {
+        return false;
+    };
+    genesis.seq == 0
+        && record_hash(&genesis) == ks.control_head
+        && genesis.signer_pubkey
+            == ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
+                .verifying_key()
+                .to_bytes()
+        && matches!(genesis.body, RecordBody::Genesis { account_id, keyset_id, .. }
+            if account_id == ks.account_id && keyset_id == ks.keyset_id)
+}
+
 /// Removes an owned scratch directory on scope exit until its caller reaches
 /// the durable handoff where later recovery must preserve it. Process
 /// termination bypasses `Drop`, so each use that can contain plaintext also
@@ -369,10 +388,13 @@ impl EngramState {
         let mut ks = self
             .enrollment_checked()?
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
-        let bmk = ks.bmk_for_epoch(generation.key_epoch).ok_or((
-            "keystore_corrupt".into(),
-            format!("generation {} BMK is unavailable", generation.device_seq),
-        ))?;
+        let Some(bmk) = ks.bmk_for_epoch(generation.key_epoch) else {
+            ks.require_current_bmks()?;
+            return Err((
+                "keystore_corrupt".into(),
+                format!("generation {} BMK is unavailable", generation.device_seq),
+            ));
+        };
         let staging_dir = kf
             .data_dir()
             .join("staging")
@@ -496,14 +518,26 @@ impl EngramState {
             return Err(("stale_publication_base".into(), "staged publication was based on an older head; recapture from the newest published generation".into()));
         }
         ensure_cloud_plane_version(&target)?;
-        // `/sync` proves the current control head with the enrolled device key
-        // and no bearer. A brand-new account has no server roster yet, so only
-        // that bootstrap case uses the account JWT to land wrapper + genesis.
-        let first_sync = sync_chain(&target, &ks, kf);
-        if let Err(sync_error) = first_sync {
-            if ks.genesis_wire.is_empty() {
-                return Err(sync_error);
+        if let Err(failure) = sync_chain_settling_with_cause(&target, &ks, kf) {
+            // The account object answers "account not found" before routing
+            // sync when its registers are absent (account_do.rs:635-641).
+            // This also happens after purge, so require local evidence that
+            // this is our own as-yet unpublished genesis, not an old enrollment.
+            if failure.reason.0 != "cloud_sync_failed"
+                || !failure
+                    .cloud
+                    .as_deref()
+                    .is_some_and(cloud::CloudError::is_sync_account_missing)
+                || newest.is_some()
+                || !can_publish_local_genesis(&ks)
+            {
+                return Err(failure.reason);
             }
+            ks.require_current_bmks()?;
+            let quota_bytes = ks.cloud_quota_bytes.ok_or((
+                "quota_bytes_required".into(),
+                "cloud genesis requires the quotaBytes recorded at enrollment".into(),
+            ))?;
             if !ks.wrapper_wire.is_empty() {
                 target
                     .put_wrapper(&ks.wrapper_locator, &ks.wrapper_wire)
@@ -519,10 +553,6 @@ impl EngramState {
                         (code.into(), format!("{error:?}"))
                     })?;
             }
-            let quota_bytes = ks.cloud_quota_bytes.ok_or((
-                "quota_bytes_required".into(),
-                "cloud genesis requires the quotaBytes recorded at enrollment".into(),
-            ))?;
             cloud::publish_genesis_blocking(
                 &target,
                 ks.account_id,
@@ -537,12 +567,24 @@ impl EngramState {
                     ("cloud_genesis_failed".into(), format!("{error:?}"))
                 }
             })?;
+            kf.mark_cloud_account(ks.account_id)
+                .map_err(crate::keystore::ceremony_failure)?;
             sync_chain(&target, &ks, kf)?;
         }
         ks = self.enrollment_checked()?.ok_or((
             "keystore_corrupt".into(),
             "keystore vanished during v3 cloud sync".into(),
         ))?;
+        ks.require_current_bmks()?;
+        if ks
+            .verified_key_epoch
+            .is_some_and(|epoch| generation.key_epoch < epoch)
+        {
+            return Err((
+                "keys_out_of_date".into(),
+                "this generation was sealed under a retired backup key; capture it again".into(),
+            ));
+        }
 
         if newest.is_some()
             || store

@@ -712,6 +712,7 @@ impl EngramState {
                         .into(),
                 ));
             }
+            require_verified_roster_bmks(&ks, kf, &roster)?;
             let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
             let pseudonym = fresh_pseudonym(&roster.devices);
             let add = engram_core::control::sign_record(
@@ -789,6 +790,22 @@ impl EngramState {
         let committed = chain
             .iter()
             .any(|record| engram_core::control::record_to_bytes(record) == intent.record_wire);
+        let intended_new_key = match &intended.body {
+            engram_core::control::RecordBody::RosterAdd { new_pubkey, .. } => *new_pubkey,
+            _ => {
+                return Err((
+                    "intent_invalid".into(),
+                    "enrollment intent is not a ROSTER_ADD".into(),
+                ))
+            }
+        };
+        if committed && roster.devices.get(&intended_new_key) != Some(&intent.new_pseudonym) {
+            return Err((
+                "enrollment_conflict".into(),
+                "the committed ROSTER_ADD has unexpected roster data".into(),
+            ));
+        }
+        require_verified_roster_bmks(&ks, kf, &roster)?;
         if !committed {
             if roster.head != intent.expected_head || roster.head_seq != intent.expected_seq {
                 return Err((
@@ -829,21 +846,13 @@ impl EngramState {
         }
         let fresh_roster = engram_core::control::verify_chain(&fresh_chain)
             .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
-        let intended_new_key = match intended.body {
-            engram_core::control::RecordBody::RosterAdd { new_pubkey, .. } => new_pubkey,
-            _ => {
-                return Err((
-                    "intent_invalid".into(),
-                    "enrollment intent is not a ROSTER_ADD".into(),
-                ))
-            }
-        };
         if fresh_roster.devices.get(&intended_new_key) != Some(&intent.new_pseudonym) {
             return Err((
                 "enrollment_conflict".into(),
                 "the committed ROSTER_ADD has unexpected roster data".into(),
             ));
         }
+        require_verified_roster_bmks(&ks, kf, &fresh_roster)?;
         persist_verified_roster(kf, &fresh_roster)?;
         let data_root = local_root_set(store)?
             .canonical_bytes()
@@ -1078,6 +1087,7 @@ impl EngramState {
             wrapper_locator: transferred_roster.wrapper_locator,
             control_head: transferred_roster.head,
             control_seq: transferred_roster.head_seq,
+            verified_key_epoch: Some(transferred_roster.key_epoch),
             genesis_wire,
             wrapper_wire: Vec::new(),
             roster_devices: Vec::new(),
@@ -1161,6 +1171,7 @@ impl EngramState {
         ks.wrapper_locator = cloud_roster.wrapper_locator;
         ks.control_head = cloud_roster.head;
         ks.control_seq = cloud_roster.head_seq;
+        ks.verified_key_epoch = Some(cloud_roster.key_epoch);
         ks.roster_devices = cloud_roster
             .devices
             .iter()

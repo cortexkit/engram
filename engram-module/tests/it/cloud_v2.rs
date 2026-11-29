@@ -5000,6 +5000,15 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
         assert_eq!(purged["result"]["job"]["cleanupUntilMs"], deadline, "{purged}");
         assert_eq!(purged["result"]["cloudCleanup"], cleanup_message, "{purged}");
 
+        // The sync challenge uses the same missing-account answer after purge
+        // as it does for an account that never landed its genesis.
+        let missing = tokio::task::block_in_place(|| {
+            client.get_v2_with_header(account_id, "sync-challenge", V2Credential::None,
+                "x-engram-device-key", &hex(&device_pubkey)).unwrap()
+        });
+        assert_eq!(missing.status, 404, "{}", missing.text());
+        assert_eq!(missing.text(), "account not found");
+
         let genesis = engram_core::control::sign_record(
             [0; 32],
             0,

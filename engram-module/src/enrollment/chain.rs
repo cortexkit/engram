@@ -93,16 +93,22 @@ pub(crate) fn persist_verified_roster(
     kf: &keystore::KeystoreFile,
     roster: &engram_core::control::RosterState,
 ) -> Result<(), (String, String)> {
-    kf.advance_control_root_with_roster(
-        roster.head,
-        roster.head_seq,
-        roster
-            .devices
-            .iter()
-            .map(|(pubkey, pseudonym)| (*pubkey, *pseudonym))
-            .collect(),
-    )
-    .map_err(crate::keystore::ceremony_failure)
+    kf.advance_verified_roster(roster, None)
+        .map_err(crate::keystore::ceremony_failure)
+}
+
+pub(crate) fn require_verified_roster_bmks(
+    ks: &keystore::Keystore,
+    kf: &keystore::KeystoreFile,
+    roster: &engram_core::control::RosterState,
+) -> Result<(), (String, String)> {
+    if let Err(refusal) = ks.require_bmks_through(roster.key_epoch) {
+        // A later offline capture must see the epoch that made this operation
+        // refuse, even when the operation itself did not change the roster.
+        persist_verified_roster(kf, roster)?;
+        return Err(refusal);
+    }
+    ks.require_current_bmks()
 }
 
 /// Fill `bytes` from the OS CSPRNG, or refuse with `entropy_failed`. An op
@@ -291,20 +297,15 @@ pub(crate) fn sync_chain_settling_with_cause(
         .map(engram_core::control::record_hash)
         .collect();
     check_persisted_root(&hashes, ks.control_seq, ks.control_head)?;
-    if roster.head_seq > ks.control_seq || synced_generation != ks.account_generation {
-        // One write for head, sequence, generation and roster, so no failure
-        // can leave them describing different chain positions.
-        kf.advance_synced_root(
-            roster.head,
-            roster.head_seq,
-            synced_generation,
-            roster
-                .devices
-                .iter()
-                .map(|(key, pseudonym)| (*key, *pseudonym))
-                .collect(),
-        )
-        .map_err(crate::keystore::ceremony_failure)?;
+    if roster.head_seq > ks.control_seq
+        || synced_generation != ks.account_generation
+        || ks.verified_key_epoch != Some(roster.key_epoch)
+        || !ks.cloud_account
+    {
+        // Record a verified cloud enrollment even when the cloud head is
+        // still the locally created genesis and the roster has not changed.
+        kf.advance_verified_roster(&roster, Some(synced_generation))
+            .map_err(crate::keystore::ceremony_failure)?;
     }
     Ok(roster.head)
 }

@@ -41,6 +41,8 @@ pub(crate) struct PersistedState {
     pub(crate) wrapper_locator: [u8; 32],
     pub(crate) control_head: [u8; 32],
     pub(crate) control_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verified_key_epoch: Option<u32>,
     #[serde(default)]
     pub(crate) account_generation: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]

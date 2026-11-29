@@ -2234,6 +2234,10 @@ impl CloudError {
             if typed_refusal_code(body).as_deref() == Some("device_not_enrolled"))
     }
 
+    pub fn is_sync_account_missing(&self) -> bool {
+        matches!(self, Self::Rejected(404, body) if body == "account not found")
+    }
+
     /// A completed account wipe still fences re-enrollment while the alarm
     /// removes uploads admitted by receipts issued before the purge.
     pub fn is_purge_followup_pending(&self) -> bool {
@@ -4056,12 +4060,9 @@ impl CloudTarget {
             "device": device,
         }))
         .map_err(|error| CloudError::Http(error.to_string()))?;
-        // Fenced: a second genesis is refused as `genesis_exists`
-        // (lifecycle_routes.rs:lifecycle_effects). After a lost reply the
-        // sealed sync read decides: the genesis head means it landed, and
-        // `device_not_enrolled` proves it did not, because genesis binds this
-        // device's key and /sync refuses only an unbound key that way
-        // (sync_routes.rs:sync).
+        // After a lost reply, sync proves landing at this genesis head or
+        // non-landing when the account's registers are absent. A membership
+        // refusal from an existing account proves neither.
         let mutation = fenced_write(
             "genesis",
             || {
@@ -4077,11 +4078,7 @@ impl CloudTarget {
                 Ok(_) => Err(CloudError::Http(
                     "sealed sync reports a control head other than this genesis".into(),
                 )),
-                Err(CloudError::Rejected(403, body))
-                    if typed_refusal_code(&body).as_deref() == Some("device_not_enrolled") =>
-                {
-                    Ok(Landing::NotLanded)
-                }
+                Err(error) if error.is_sync_account_missing() => Ok(Landing::NotLanded),
                 Err(error) => Err(error),
             },
         );
@@ -5894,6 +5891,7 @@ mod tests {
             wrapper_locator: [8; 32],
             control_head,
             control_seq: 1,
+            verified_key_epoch: None,
             account_generation: 4,
             cloud_quota_bytes: None,
             cloud_account: false,

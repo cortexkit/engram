@@ -99,6 +99,8 @@ pub struct Keystore {
     /// Last-seen control-chain head + seq (the §2 persisted root).
     pub control_head: [u8; 32],
     pub control_seq: u64,
+    /// Key epoch at the verified control root, independent of the keys held.
+    pub verified_key_epoch: Option<u32>,
     /// Last-known account generation (bumped by DO_RESEED). Signed ops
     /// carry it and the executor fence demands equality, so the mint
     /// path must use the live value: a hardcoded 0 would fail-closed
@@ -112,7 +114,8 @@ pub struct Keystore {
     /// local-only enrollment by this field instead. It is set when such a
     /// device joins, and on any device the first time the cloud mints it a
     /// worker token, which the cloud does only for a device on an account it
-    /// holds. Read it through [`Keystore::is_cloud_enrollment`].
+    /// holds. Verified sync and successful genesis publication also set it.
+    /// Read it through [`Keystore::is_cloud_enrollment`] for reuse planning.
     pub cloud_account: bool,
     /// The GENESIS record's wire bytes — kept until the cloud half
     /// publishes it (engram.cloud-init), then retained as provenance.
@@ -196,6 +199,23 @@ impl Drop for Keystore {
 }
 
 impl Keystore {
+    pub(crate) fn require_current_bmks(&self) -> Result<(), (String, String)> {
+        // Older state files did not record the verified epoch. Until the next
+        // sync, the newest held key is the best local evidence of rotation.
+        let epoch = self
+            .verified_key_epoch
+            .unwrap_or_else(|| self.bmks.iter().map(|(epoch, _)| *epoch).max().unwrap_or(0));
+        self.require_bmks_through(epoch)
+    }
+
+    pub(crate) fn require_bmks_through(&self, epoch: u32) -> Result<(), (String, String)> {
+        if engram_core::account::bmks_cover_epochs(&self.bmks, epoch) {
+            Ok(())
+        } else {
+            Err(("keys_out_of_date".into(), KEYS_OUT_OF_DATE_MESSAGE.into()))
+        }
+    }
+
     /// Whether this enrollment backs up to a cloud account, as opposed to a
     /// local-only enrollment. Reuse planning depends on it: a cloud device may
     /// reuse only objects the cloud already holds for it, while a local-only
@@ -237,6 +257,7 @@ impl Keystore {
             wrapper_locator: state.wrapper_locator,
             control_head: state.control_head,
             control_seq: state.control_seq,
+            verified_key_epoch: state.verified_key_epoch,
             account_generation: state.account_generation,
             cloud_quota_bytes: state.cloud_quota_bytes,
             cloud_account: state.cloud_account,
@@ -259,6 +280,7 @@ impl Keystore {
             wrapper_locator: self.wrapper_locator,
             control_head: self.control_head,
             control_seq: self.control_seq,
+            verified_key_epoch: self.verified_key_epoch,
             account_generation: self.account_generation,
             cloud_quota_bytes: self.cloud_quota_bytes,
             cloud_account: self.cloud_account,
@@ -306,6 +328,9 @@ impl Keystore {
         Self::from_parts(state, &keys.expect("the file holds keys"))
     }
 }
+
+pub(crate) const KEYS_OUT_OF_DATE_MESSAGE: &str =
+    "This computer's backup keys are out of date; enroll it again.";
 
 #[derive(Debug)]
 pub enum KeystoreError {
@@ -732,6 +757,7 @@ impl KeystoreFile {
             wrapper_locator: out.wrapper_locator,
             control_head,
             control_seq: 0,
+            verified_key_epoch: Some(0),
             genesis_wire: crate::keystore_genesis_wire(out),
             wrapper_wire: out.wrapper_wire.clone(),
             roster_devices: vec![(out.device_key.verifying_key().to_bytes(), device_pseudonym)],
@@ -1258,6 +1284,7 @@ impl KeystoreFile {
             state.wrapper_wire = wrapper_wire;
             state.control_head = control_head;
             state.control_seq = control_seq;
+            state.verified_key_epoch = Some(epoch);
             state.roster_devices = roster_devices;
             Ok((true, keys_changed))
         })
@@ -1405,9 +1432,7 @@ impl KeystoreFile {
         })
     }
 
-    /// Advance the persisted control root without a roster: the shape the
-    /// keystore tests use to stage a head. Production writes go
-    /// through `advance_synced_root` or `advance_control_root_with_roster`.
+    /// Advance the persisted control root without a roster in tests.
     #[cfg(test)]
     pub fn advance_control_root(&self, head: [u8; 32], seq: u64) -> Result<(), KeystoreError> {
         self.advance_control_root_with_roster(head, seq, Vec::new())
@@ -1424,6 +1449,31 @@ impl KeystoreFile {
     /// pair, so a new head saved next to an old generation is refused by the
     /// Worker. A sequence number lower than the persisted one is rollback
     /// evidence and is refused, as in `advance_control_root_with_roster`.
+    pub(crate) fn advance_verified_roster(
+        &self,
+        roster: &engram_core::control::RosterState,
+        generation: Option<u32>,
+    ) -> Result<(), KeystoreError> {
+        self.update_state(|state| {
+            if state.account_id != roster.account_id || state.keyset_id != roster.keyset_id {
+                return Err(KeystoreError::Conflict(
+                    "the roster belongs to another enrollment",
+                ));
+            }
+            check_control_advance(state, roster.head, roster.head_seq)?;
+            state.control_head = roster.head;
+            state.control_seq = roster.head_seq;
+            state.verified_key_epoch = Some(roster.key_epoch);
+            state.cloud_account = true;
+            if let Some(generation) = generation {
+                state.account_generation = generation;
+            }
+            state.roster_devices = roster.devices.iter().map(|(key, id)| (*key, *id)).collect();
+            Ok(true)
+        })
+    }
+
+    #[cfg(test)]
     pub fn advance_synced_root(
         &self,
         head: [u8; 32],
@@ -1453,6 +1503,7 @@ impl KeystoreFile {
         })
     }
 
+    #[cfg(test)]
     pub fn advance_control_root_with_roster(
         &self,
         head: [u8; 32],

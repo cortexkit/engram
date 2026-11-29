@@ -191,11 +191,13 @@ impl EngramState {
             "keystore_failed".into(),
             "keystore disappeared during backup preflight".into(),
         ))?;
+        ks.require_current_bmks()?;
         self.reconcile_capture_head(params, store, kf, &ks)?;
         let ks = self.enrollment_checked()?.ok_or((
             "keystore_failed".into(),
             "keystore disappeared during head reconciliation".into(),
         ))?;
+        ks.require_current_bmks()?;
         // All reuse providers and the immutable CAS base share this selection.
         let published_head = store.newest_published_generation().map_err(store_error)?;
         // Capture set: explicit {descriptorPath, sourceRoot} params
