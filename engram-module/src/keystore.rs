@@ -25,6 +25,7 @@
 //!
 //! Serialization is serde_json (local config posture, never wire).
 
+pub(crate) mod ceremony;
 mod keys_item;
 #[cfg(test)]
 pub(crate) mod memory_vault;

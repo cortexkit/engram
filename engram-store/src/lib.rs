@@ -37,7 +37,9 @@ mod retention;
 pub use retention::*;
 mod sql_integer;
 use sql_integer::{get_optional_unsigned, get_unsigned, sql_u64};
+mod ceremony_scrub;
 mod enrollment;
+pub use enrollment::{EnrollmentChallengeRow, EnrollmentIntentRow, PendingEnrollmentRow};
 mod generation_skip;
 pub use generation_skip::{GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip};
 pub mod hub_cuts;
@@ -198,10 +200,11 @@ const UNENROLL_FLOORED_TABLE: &str = "generation_seq_watermark";
 /// sync has no tables in this store. The generation
 /// allocator row is kept but reset; see `wipe_backup_plane_rows`. The
 /// pending-wipe marker is removed by the transaction that performs the wipe.
-const BACKUP_WIPE_KEPT_TABLES: [&str; 16] = [
+const BACKUP_WIPE_KEPT_TABLES: [&str; 17] = [
     "backup_plane_wipe_pending",
     "backup_wipe_journal",
     "capture_attempt_latch",
+    "ceremony_scrub_pending",
     "cloud_state",
     "enrollment_challenges",
     "enrollment_intents",
@@ -1418,6 +1421,7 @@ const MIGRATIONS: &[Migration] = &[
     },
     session_verified_head::IDLE_RELEASE_MIGRATION,
     session_verified_head::LEASE_TRANSITION_MIGRATION,
+    ceremony_scrub::MIGRATION,
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.
@@ -2139,77 +2143,6 @@ pub struct RestoreUnitRow {
     pub created_at: i64,
 }
 
-/// The one active request retained by an unenrolled device.  The secret
-/// arrays are needed after restart to finish the user-mediated exchange.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingEnrollmentRow {
-    pub account_id: [u8; 16],
-    pub request_digest: [u8; 32],
-    pub request_blob: Vec<u8>,
-    pub ephemeral_secret: [u8; 32],
-    pub device_seed: [u8; 32],
-}
-
-/// Durable approver-side challenge state.  The responder secret remains in
-/// the store until a confirmed intent takes ownership of it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EnrollmentChallengeRow {
-    pub challenge_id: [u8; 32],
-    pub account_id: [u8; 16],
-    pub request_digest: [u8; 32],
-    pub request_blob: Vec<u8>,
-    pub challenge_blob: Vec<u8>,
-    pub responder_ephemeral_secret: [u8; 32],
-    pub transcript_hash: [u8; 32],
-    pub responder_signing_public: [u8; 32],
-    pub created_at: i64,
-    pub expires_at: i64,
-}
-
-/// Confirmed enrollment intent.  This is the only state from which approval
-/// retry is allowed; roster membership alone is never a resume signal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EnrollmentIntentRow {
-    pub challenge_id: [u8; 32],
-    pub account_id: [u8; 16],
-    pub request_digest: [u8; 32],
-    pub request_blob: Vec<u8>,
-    pub challenge_blob: Vec<u8>,
-    pub responder_ephemeral_secret: [u8; 32],
-    pub transcript_hash: [u8; 32],
-    pub responder_signing_public: [u8; 32],
-    pub initiator_signing_public: [u8; 32],
-    pub initiator_ephemeral_public: [u8; 32],
-    pub expected_head: [u8; 32],
-    pub expected_seq: u64,
-    pub new_pseudonym: [u8; 16],
-    pub record_wire: Vec<u8>,
-    pub created_at: i64,
-    pub expires_at: i64,
-}
-
-impl Drop for PendingEnrollmentRow {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.ephemeral_secret.zeroize();
-        self.device_seed.zeroize();
-    }
-}
-
-impl Drop for EnrollmentChallengeRow {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.responder_ephemeral_secret.zeroize();
-    }
-}
-
-impl Drop for EnrollmentIntentRow {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.responder_ephemeral_secret.zeroize();
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingRecoveryConfirm {
     pub account_id: [u8; 16],
@@ -2906,6 +2839,7 @@ impl EngramStore {
             return Err(EngramStoreError::PendingLegacyControlAppends);
         }
         let outcome = inner.migrate(NS, chain)?;
+        ceremony_scrub::finish(&inner)?;
         // Migration 58 schedules the one-time wipe of the old backup plane;
         // it runs here, in one transaction with the removal of its marker.
         inner.with_conn_fenced(|conn| {
@@ -10225,7 +10159,9 @@ mod tests {
             assert!(seeded.iter().any(|seeded| seeded == table), "{table}");
         }
 
-        let s = EngramStore::open(&descriptor).unwrap();
+        // Isolate the backup wipe from the later retirement of legacy ceremonies.
+        let chain = migrations_before(ceremony_scrub::MIGRATION.version);
+        let s = EngramStore::open_with_chain(&descriptor, chain).unwrap();
         s.inner
             .with_conn(|conn| {
                 for table in module_tables(conn)? {
@@ -10256,7 +10192,7 @@ mod tests {
         drop(s);
 
         // The wipe ran once: the rank reserved after it survives the next open.
-        let reopened = EngramStore::open(&descriptor).unwrap();
+        let reopened = EngramStore::open_with_chain(&descriptor, chain).unwrap();
         reopened
             .inner
             .with_conn(|conn| {
@@ -12639,7 +12575,6 @@ mod tests {
             request_digest: [3; 32],
             request_blob: vec![4],
             challenge_blob: vec![5],
-            responder_ephemeral_secret: [6; 32],
             transcript_hash: [7; 32],
             responder_signing_public: [8; 32],
             created_at: unix_now(),
@@ -12651,7 +12586,6 @@ mod tests {
             request_digest: challenge.request_digest,
             request_blob: challenge.request_blob.clone(),
             challenge_blob: challenge.challenge_blob.clone(),
-            responder_ephemeral_secret: challenge.responder_ephemeral_secret,
             transcript_hash: challenge.transcript_hash,
             responder_signing_public: challenge.responder_signing_public,
             initiator_signing_public: [9; 32],
@@ -12694,23 +12628,22 @@ mod tests {
         let (challenge, intent) = enrollment_ceremony();
         s.put_enrollment_challenge(&challenge).unwrap();
         s.put_enrollment_intent(&intent).unwrap();
-        for field in 0..15 {
+        for field in 0..14 {
             let mut other = intent.clone();
             match field {
                 0 => other.account_id[0] ^= 1,
                 1 => other.request_digest[0] ^= 1,
                 2 => other.request_blob.push(1),
                 3 => other.challenge_blob.push(1),
-                4 => other.responder_ephemeral_secret[0] ^= 1,
-                5 => other.transcript_hash[0] ^= 1,
-                6 => other.responder_signing_public[0] ^= 1,
-                7 => other.initiator_signing_public[0] ^= 1,
-                8 => other.initiator_ephemeral_public[0] ^= 1,
-                9 => other.expected_head[0] ^= 1,
-                10 => other.expected_seq += 1,
-                11 => other.new_pseudonym[0] ^= 1,
-                12 => other.record_wire.push(1),
-                13 => other.created_at += 1,
+                4 => other.transcript_hash[0] ^= 1,
+                5 => other.responder_signing_public[0] ^= 1,
+                6 => other.initiator_signing_public[0] ^= 1,
+                7 => other.initiator_ephemeral_public[0] ^= 1,
+                8 => other.expected_head[0] ^= 1,
+                9 => other.expected_seq += 1,
+                10 => other.new_pseudonym[0] ^= 1,
+                11 => other.record_wire.push(1),
+                12 => other.created_at += 1,
                 _ => other.expires_at += 1,
             }
             assert!(

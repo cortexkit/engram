@@ -1,3 +1,4 @@
+use crate::keystore::{ceremony::lock as ceremony_lock, ceremony_failure};
 use crate::*;
 
 /// `backup.status.roster`: how many devices are enrolled on the account, read
@@ -459,9 +460,7 @@ impl EngramState {
         }
 
         let _run_guard = RunGuard::acquire(self, RunKind::Backup)?;
-        let _ceremony_guard = GENESIS_CEREMONY_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ceremony_guard = ceremony_lock();
         let store = self
             .store
             .as_ref()
@@ -482,7 +481,9 @@ impl EngramState {
         }
 
         let account_id = ks.account_id;
+        let mut ceremonies = ceremony_guard.open(kf).map_err(ceremony_failure)?;
         self.with_session_clear(store, || store.clear_for_unenroll())?;
+        ceremonies.clear().map_err(ceremony_failure)?;
         let staging_root = kf.data_dir().join("staging");
         if staging_root.exists() {
             std::fs::remove_dir_all(&staging_root).map_err(|error| {
@@ -569,9 +570,7 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        let _ceremony_guard = GENESIS_CEREMONY_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ceremony_guard = ceremony_lock();
         let store = self
             .store
             .as_ref()

@@ -336,6 +336,7 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
                 return Ok(None);
             }
             let approve = decode_blob(params, "approveBlob")?;
+            let guard = crate::keystore::ceremony::lock();
             let pending = state
                 .store
                 .as_ref()
@@ -348,9 +349,17 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
                         "no pending enrollment request".into(),
                     )
                 })?;
+            let kf = state
+                .keystore
+                .as_ref()
+                .ok_or(("no_storage".into(), "no keystore home".into()))?;
+            let ceremonies = guard.open(kf).map_err(crate::keystore::ceremony_failure)?;
+            let secrets = ceremonies
+                .requester(pending.request_digest)
+                .map_err(crate::keystore::ceremony_failure)?;
             engram_core::enrollment::open_approve_blob(
                 &pending.request_blob,
-                pending.ephemeral_secret,
+                *secrets.ephemeral_secret,
                 &challenge,
                 &approve,
             )
@@ -860,17 +869,28 @@ mod transfer_tests {
         let public =
             x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret)).to_bytes();
         let request = EnrollmentRequest::new([1; 16], [2; 32], public).encode();
+        let kf = crate::keystore::KeystoreFile::new(dir.path());
+        crate::keystore::ceremony::lock()
+            .open(&kf)
+            .unwrap()
+            .insert_requester(
+                EnrollmentRequest::digest(&request),
+                crate::keystore::ceremony::RequesterSecrets {
+                    device_seed: zeroize::Zeroizing::new([3; 32]),
+                    ephemeral_secret: zeroize::Zeroizing::new(secret),
+                },
+            )
+            .unwrap();
         store
             .put_pending_enrollment(&engram_store::PendingEnrollmentRow {
                 account_id: [1; 16],
                 request_digest: EnrollmentRequest::digest(&request),
                 request_blob: request.clone(),
-                ephemeral_secret: secret,
-                device_seed: [3; 32],
             })
             .unwrap();
         let state = EngramState {
             store: Some(store),
+            keystore: Some(kf),
             ..EngramState::default()
         };
         let challenge = build_challenge(&request, [4; 32], [5; 32])

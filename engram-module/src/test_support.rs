@@ -3722,7 +3722,6 @@ pub(crate) fn enrollment_intent_fixture(
         request_digest: [0x32; 32],
         request_blob: vec![1],
         challenge_blob: vec![2],
-        responder_ephemeral_secret: [0x33; 32],
         transcript_hash: [0x34; 32],
         responder_signing_public: [0x35; 32],
         initiator_signing_public: [0x36; 32],

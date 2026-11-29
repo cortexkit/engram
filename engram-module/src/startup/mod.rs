@@ -116,6 +116,11 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
     // claim, and the frame loop that reads the claim's reply starts beside
     // this recovery. A sweep that cannot get keys is skipped and logged.
     crate::outgoing::wait_until_serving(std::time::Duration::from_secs(10));
+    if let Err((code, detail)) = state.reconcile_ceremony_vault() {
+        // An unavailable vault must not prevent local startup. The next
+        // ceremony will reconcile before consuming or adding any secrets.
+        eprintln!("engram: boot ceremony cleanup deferred ({code}): {detail}");
+    }
     if let (Some(kf), Some(ks)) = (state.keystore.as_ref(), state.enrollment()) {
         if let Some((key_epoch, bmk0)) = ks.write_key() {
             let removed = engram_core::staging::Staging::sweep_staging_root(

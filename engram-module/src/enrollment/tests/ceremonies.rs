@@ -1,6 +1,51 @@
 use crate::test_support::*;
 use crate::*;
 
+pub(super) fn assert_no_ceremony_bytes(path: &std::path::Path, stage: &str, secrets: &[&[u8]]) {
+    for name in ["store.db", "store.db-wal", "store.db-shm"] {
+        match std::fs::read(path.join(name)) {
+            Ok(bytes) => assert!(
+                secrets
+                    .iter()
+                    .all(|secret| !bytes.windows(secret.len()).any(|window| &window == secret)),
+                "ceremony bytes reached {name} at {stage}"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => panic!("read {name}: {error}"),
+        }
+    }
+}
+
+#[test]
+fn second_device_request_does_not_put_secrets_in_sqlite() {
+    let (path, state) = ceremony_test_state();
+    state
+        .enroll_request(&json!({ "accountId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }))
+        .unwrap();
+    let row = state
+        .store
+        .as_ref()
+        .unwrap()
+        .pending_enrollment()
+        .unwrap()
+        .unwrap();
+    {
+        let guard = crate::keystore::ceremony::lock();
+        let ceremonies = guard.open(state.keystore.as_ref().unwrap()).unwrap();
+        let secrets = ceremonies.requester(row.request_digest).unwrap();
+        assert_no_ceremony_bytes(
+            &path,
+            "pending request",
+            &[
+                secrets.device_seed.as_slice(),
+                secrets.ephemeral_secret.as_slice(),
+            ],
+        );
+    }
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 /// The unblock. A directory copy of an enrolled module's data dir used to
 /// fail fleet capture for EVERY module on the box, because a rejected
 /// descriptor then refused the whole run. The module the copy names is captured
@@ -384,7 +429,6 @@ fn enrollment_challenge_expiry_and_concurrent_cap_are_enforced() {
         request_digest: [92; 32],
         request_blob: vec![1],
         challenge_blob: vec![2],
-        responder_ephemeral_secret: [93; 32],
         transcript_hash: [94; 32],
         responder_signing_public: [95; 32],
         created_at: now - 901,
@@ -403,7 +447,6 @@ fn enrollment_challenge_expiry_and_concurrent_cap_are_enforced() {
                 request_digest: [2; 32],
                 request_blob: vec![3],
                 challenge_blob: vec![4],
-                responder_ephemeral_secret: [5; 32],
                 transcript_hash: [6; 32],
                 responder_signing_public: [7; 32],
                 created_at: now,
@@ -417,7 +460,6 @@ fn enrollment_challenge_expiry_and_concurrent_cap_are_enforced() {
         request_digest: [2; 32],
         request_blob: vec![3],
         challenge_blob: vec![4],
-        responder_ephemeral_secret: [5; 32],
         transcript_hash: [6; 32],
         responder_signing_public: [7; 32],
         created_at: now,
@@ -499,7 +541,6 @@ fn enroll_approve_resumes_after_append_without_double_roster_add() {
             request_digest: intent.request_digest,
             request_blob: intent.request_blob.clone(),
             challenge_blob: intent.challenge_blob.clone(),
-            responder_ephemeral_secret: intent.responder_ephemeral_secret,
             transcript_hash: intent.transcript_hash,
             responder_signing_public: intent.responder_signing_public,
             created_at: intent.created_at,
@@ -572,6 +613,14 @@ fn a_weak_enrolling_key_is_refused_before_anything_is_persisted_or_sent() {
     let material =
         engram_core::enrollment::build_challenge(&request_wire, responder_public, responder_secret)
             .unwrap();
+    crate::keystore::ceremony::lock()
+        .open(state.keystore.as_ref().unwrap())
+        .unwrap()
+        .insert_responder(
+            material.challenge_digest,
+            zeroize::Zeroizing::new(responder_secret),
+        )
+        .unwrap();
     let now = (now_micros() / 1_000_000) as i64;
     store
         .put_enrollment_challenge(&engram_store::EnrollmentChallengeRow {
@@ -580,7 +629,6 @@ fn a_weak_enrolling_key_is_refused_before_anything_is_persisted_or_sent() {
             request_digest: engram_core::enrollment::EnrollmentRequest::digest(&request_wire),
             request_blob: request_wire.clone(),
             challenge_blob: material.challenge_wire.clone(),
-            responder_ephemeral_secret: responder_secret,
             transcript_hash: material.transcript_hash,
             responder_signing_public: responder_public,
             created_at: now,

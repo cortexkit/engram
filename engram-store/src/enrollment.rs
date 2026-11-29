@@ -1,5 +1,47 @@
 use super::*;
 
+/// Public transcript of the current request. Its secrets live in the vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingEnrollmentRow {
+    pub account_id: [u8; 16],
+    pub request_digest: [u8; 32],
+    pub request_blob: Vec<u8>,
+}
+
+/// Durable public challenge data before the approver confirms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollmentChallengeRow {
+    pub challenge_id: [u8; 32],
+    pub account_id: [u8; 16],
+    pub request_digest: [u8; 32],
+    pub request_blob: Vec<u8>,
+    pub challenge_blob: Vec<u8>,
+    pub transcript_hash: [u8; 32],
+    pub responder_signing_public: [u8; 32],
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// Confirmed enrollment intent. Roster membership alone is not a resume signal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollmentIntentRow {
+    pub challenge_id: [u8; 32],
+    pub account_id: [u8; 16],
+    pub request_digest: [u8; 32],
+    pub request_blob: Vec<u8>,
+    pub challenge_blob: Vec<u8>,
+    pub transcript_hash: [u8; 32],
+    pub responder_signing_public: [u8; 32],
+    pub initiator_signing_public: [u8; 32],
+    pub initiator_ephemeral_public: [u8; 32],
+    pub expected_head: [u8; 32],
+    pub expected_seq: u64,
+    pub new_pseudonym: [u8; 16],
+    pub record_wire: Vec<u8>,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
 impl EngramStore {
     // ---- lifecycle ceremony state ---------------------------------------
 
@@ -17,9 +59,9 @@ impl EngramStore {
                 )));
             }
             conn.execute(
-                "INSERT INTO pending_enrollment(id,account_id,request_digest,request_blob,ephemeral_secret,device_seed,created_at)
-                 VALUES(1,?1,?2,?3,?4,?5,unixepoch())",
-                params![row.account_id, row.request_digest, row.request_blob, row.ephemeral_secret, row.device_seed],
+                "INSERT INTO pending_enrollment(id,account_id,request_digest,request_blob,created_at)
+                 VALUES(1,?1,?2,?3,unixepoch())",
+                params![row.account_id, row.request_digest, row.request_blob],
             )?;
             Ok(())
         })?;
@@ -29,23 +71,17 @@ impl EngramStore {
     pub fn pending_enrollment(&self) -> Result<Option<PendingEnrollmentRow>, EngramStoreError> {
         self.inner.with_conn(|conn| {
             let row = conn.query_row(
-                "SELECT account_id,request_digest,request_blob,ephemeral_secret,device_seed FROM pending_enrollment WHERE id = 1",
+                "SELECT account_id,request_digest,request_blob FROM pending_enrollment WHERE id = 1",
                 [],
                 |r| Ok((
                     r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?,
-                    r.get::<_, Vec<u8>>(3)?, r.get::<_, Vec<u8>>(4)?,
                 )),
             ).optional()?;
-            row.map(|(account, digest, blob, ephemeral, device)| {
-                fn fixed<const N: usize>(value: Vec<u8>, label: &str) -> Result<[u8; N], rusqlite::Error> {
-                    value.try_into().map_err(|_| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(label))))
-                }
+            row.map(|(account, digest, blob)| {
                 Ok(PendingEnrollmentRow {
-                    account_id: fixed(account, "invalid pending account")?,
-                    request_digest: fixed(digest, "invalid pending digest")?,
+                    account_id: fixed_bytes(account, "invalid pending account")?,
+                    request_digest: fixed_bytes(digest, "invalid pending digest")?,
                     request_blob: blob,
-                    ephemeral_secret: fixed(ephemeral, "invalid pending ephemeral secret")?,
-                    device_seed: fixed(device, "invalid pending device seed")?,
                 })
             }).transpose()
         }).map_err(Into::into)
@@ -65,24 +101,42 @@ impl EngramStore {
         Ok(())
     }
 
+    /// Retire expired witnesses before their vault entries are reclaimed.
+    pub fn clear_expired_enrollment_ceremonies(&self, now: i64) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM enrollment_challenges WHERE expires_at <= ?1",
+                [now],
+            )?;
+            conn.execute(
+                "DELETE FROM enrollment_intents WHERE expires_at <= ?1",
+                [now],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn has_approval_ceremony(&self, id: [u8; 32]) -> Result<bool, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM enrollment_challenges WHERE challenge_id=?1)
+                     OR EXISTS(SELECT 1 FROM enrollment_intents WHERE challenge_id=?1)",
+                params![id],
+                |row| row.get(0),
+            )
+        })?)
+    }
+
     pub fn put_enrollment_challenge(
         &self,
         row: &EnrollmentChallengeRow,
     ) -> Result<(), EngramStoreError> {
-        let now = unix_now();
         self.with_conn_fenced(|conn| {
-            conn.execute(
-                "DELETE FROM enrollment_challenges WHERE expires_at <= ?1",
-                params![now],
+            let active: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM enrollment_challenges WHERE expires_at > unixepoch()",
+                [],
+                |r| r.get(0),
             )?;
-            conn.execute(
-                "DELETE FROM enrollment_intents WHERE expires_at <= ?1",
-                params![now],
-            )?;
-            let active: i64 =
-                conn.query_row("SELECT COUNT(*) FROM enrollment_challenges", [], |r| {
-                    r.get(0)
-                })?;
             if active >= MAX_ACTIVE_ENROLLMENT_CHALLENGES {
                 return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
                     std::io::Error::other("too many enrollment ceremonies are active"),
@@ -91,16 +145,15 @@ impl EngramStore {
             conn.execute(
                 "INSERT INTO enrollment_challenges(
                     challenge_id,account_id,request_digest,request_blob,challenge_blob,
-                    responder_ephemeral_secret,transcript_hash,responder_signing_public,
+                    transcript_hash,responder_signing_public,
                     created_at,expires_at
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
                     row.challenge_id,
                     row.account_id,
                     row.request_digest,
                     row.request_blob,
                     row.challenge_blob,
-                    row.responder_ephemeral_secret,
                     row.transcript_hash,
                     row.responder_signing_public,
                     row.created_at,
@@ -147,7 +200,7 @@ impl EngramStore {
                 let row = conn
                     .query_row(
                         "SELECT challenge_id,account_id,request_digest,request_blob,challenge_blob,
-                                responder_ephemeral_secret,transcript_hash,responder_signing_public,
+                                transcript_hash,responder_signing_public,
                                 created_at,expires_at
                          FROM enrollment_challenges
                          WHERE challenge_id=?1 AND expires_at > ?2",
@@ -161,9 +214,8 @@ impl EngramStore {
                                 r.get::<_, Vec<u8>>(4)?,
                                 r.get::<_, Vec<u8>>(5)?,
                                 r.get::<_, Vec<u8>>(6)?,
-                                r.get::<_, Vec<u8>>(7)?,
+                                r.get::<_, i64>(7)?,
                                 r.get::<_, i64>(8)?,
-                                r.get::<_, i64>(9)?,
                             ))
                         },
                     )
@@ -175,7 +227,6 @@ impl EngramStore {
                         request_digest,
                         request_blob,
                         challenge_blob,
-                        responder_ephemeral_secret,
                         transcript_hash,
                         responder_signing_public,
                         created_at,
@@ -190,10 +241,6 @@ impl EngramStore {
                             )?,
                             request_blob,
                             challenge_blob,
-                            responder_ephemeral_secret: fixed_bytes(
-                                responder_ephemeral_secret,
-                                "challenge ephemeral secret",
-                            )?,
                             transcript_hash: fixed_bytes(transcript_hash, "challenge transcript")?,
                             responder_signing_public: fixed_bytes(
                                 responder_signing_public,
@@ -214,7 +261,7 @@ impl EngramStore {
     pub fn put_enrollment_intent(&self, row: &EnrollmentIntentRow) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             let values = params![row.challenge_id, row.account_id, row.request_digest, row.request_blob,
-                row.challenge_blob, row.responder_ephemeral_secret, row.transcript_hash,
+                row.challenge_blob, row.transcript_hash,
                 row.responder_signing_public, row.initiator_signing_public, row.initiator_ephemeral_public,
                 row.expected_head, sql_u64(row.expected_seq)?, row.new_pseudonym, row.record_wire,
                 row.created_at, row.expires_at];
@@ -222,22 +269,22 @@ impl EngramStore {
             if exists {
                 let identical = conn.query_row("SELECT EXISTS(SELECT 1 FROM enrollment_intents WHERE
                     challenge_id=?1 AND account_id=?2 AND request_digest=?3 AND request_blob=?4
-                    AND challenge_blob=?5 AND responder_ephemeral_secret=?6 AND transcript_hash=?7
-                    AND responder_signing_public=?8 AND initiator_signing_public=?9 AND initiator_ephemeral_public=?10
-                    AND expected_head=?11 AND expected_seq=?12 AND new_pseudonym=?13 AND record_wire=?14
-                    AND created_at=?15 AND expires_at=?16)", values, |r| r.get::<_, bool>(0))?;
+                    AND challenge_blob=?5 AND transcript_hash=?6
+                    AND responder_signing_public=?7 AND initiator_signing_public=?8 AND initiator_ephemeral_public=?9
+                    AND expected_head=?10 AND expected_seq=?11 AND new_pseudonym=?12 AND record_wire=?13
+                    AND created_at=?14 AND expires_at=?15)", values, |r| r.get::<_, bool>(0))?;
                 return if identical { Ok(()) } else { Err(store_conflict("enrollment intent ceremony changed")) };
             }
             let consumed = conn.execute("DELETE FROM enrollment_challenges WHERE challenge_id=?1
                 AND account_id=?2 AND request_digest=?3 AND request_blob=?4 AND challenge_blob=?5
-                AND responder_ephemeral_secret=?6 AND transcript_hash=?7 AND responder_signing_public=?8",
+                AND transcript_hash=?6 AND responder_signing_public=?7",
                 params![row.challenge_id, row.account_id, row.request_digest, row.request_blob, row.challenge_blob,
-                    row.responder_ephemeral_secret, row.transcript_hash, row.responder_signing_public])?;
+                    row.transcript_hash, row.responder_signing_public])?;
             if consumed != 1 { return Err(store_conflict("enrollment challenge absent or ceremony changed")); }
             conn.execute("INSERT INTO enrollment_intents(challenge_id,account_id,request_digest,request_blob,
-                challenge_blob,responder_ephemeral_secret,transcript_hash,responder_signing_public,
+                challenge_blob,transcript_hash,responder_signing_public,
                 initiator_signing_public,initiator_ephemeral_public,expected_head,expected_seq,new_pseudonym,
-                record_wire,created_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)", values)?;
+                record_wire,created_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)", values)?;
             Ok(())
         })?;
         Ok(())
@@ -253,7 +300,7 @@ impl EngramStore {
                 let row = conn
                     .query_row(
                         "SELECT challenge_id,account_id,request_digest,request_blob,challenge_blob,
-                                responder_ephemeral_secret,transcript_hash,responder_signing_public,
+                                transcript_hash,responder_signing_public,
                                 initiator_signing_public,initiator_ephemeral_public,expected_head,
                                 expected_seq,new_pseudonym,record_wire,created_at,expires_at
                          FROM enrollment_intents
@@ -271,12 +318,11 @@ impl EngramStore {
                                 r.get::<_, Vec<u8>>(7)?,
                                 r.get::<_, Vec<u8>>(8)?,
                                 r.get::<_, Vec<u8>>(9)?,
-                                r.get::<_, Vec<u8>>(10)?,
-                                r.get::<_, i64>(11)?,
+                                r.get::<_, i64>(10)?,
+                                r.get::<_, Vec<u8>>(11)?,
                                 r.get::<_, Vec<u8>>(12)?,
-                                r.get::<_, Vec<u8>>(13)?,
+                                r.get::<_, i64>(13)?,
                                 r.get::<_, i64>(14)?,
-                                r.get::<_, i64>(15)?,
                             ))
                         },
                     )
@@ -288,7 +334,6 @@ impl EngramStore {
                         request_digest,
                         request_blob,
                         challenge_blob,
-                        responder_ephemeral_secret,
                         transcript_hash,
                         responder_signing_public,
                         initiator_signing_public,
@@ -306,10 +351,6 @@ impl EngramStore {
                             request_digest: fixed_bytes(request_digest, "intent request digest")?,
                             request_blob,
                             challenge_blob,
-                            responder_ephemeral_secret: fixed_bytes(
-                                responder_ephemeral_secret,
-                                "intent ephemeral secret",
-                            )?,
                             transcript_hash: fixed_bytes(transcript_hash, "intent transcript")?,
                             responder_signing_public: fixed_bytes(
                                 responder_signing_public,

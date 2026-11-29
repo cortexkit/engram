@@ -1,0 +1,63 @@
+use crate::keystore::ceremony::{self, Ceremonies, CeremonyGuard, CeremonyKey};
+use crate::keystore::{ceremony_failure, KeystoreFile};
+use crate::{now_micros, store_error, EngramState};
+use engram_store::EngramStore;
+
+type Refusal = (String, String);
+
+pub(super) fn promote_request(
+    kf: &KeystoreFile,
+    store: &EngramStore,
+    ceremonies: &mut Ceremonies<'_>,
+    ks: &crate::keystore::Keystore,
+    roots: &[u8],
+    digest: [u8; 32],
+) -> Result<(), Refusal> {
+    // Keep the requester secret until its operational keys and roots are
+    // durable and its SQLite witness has been removed.
+    kf.store_recovered(ks).map_err(ceremony_failure)?;
+    store.put_root_set(roots).map_err(store_error)?;
+    store
+        .clear_pending_enrollment(digest)
+        .map_err(store_error)?;
+    ceremonies
+        .remove([CeremonyKey::Requester(digest)])
+        .map_err(ceremony_failure)
+}
+
+pub(super) fn open<'a>(
+    guard: &'a CeremonyGuard,
+    store: &EngramStore,
+    kf: &KeystoreFile,
+) -> Result<Ceremonies<'a>, Refusal> {
+    let mut ceremonies = guard.open(kf).map_err(ceremony_failure)?;
+    // Expiry is an abandonment: drop the referring rows before erasing the
+    // corresponding secrets. A crash between the two is safe to sweep again.
+    store
+        .clear_expired_enrollment_ceremonies((now_micros() / 1_000_000) as i64)
+        .map_err(store_error)?;
+    let pending = store.pending_enrollment().map_err(store_error)?;
+    let mut orphaned = Vec::new();
+    for key in ceremonies.keys() {
+        let referred = match key {
+            CeremonyKey::Requester(id) => {
+                pending.as_ref().is_some_and(|row| row.request_digest == id)
+            }
+            CeremonyKey::Responder(id) => store.has_approval_ceremony(id).map_err(store_error)?,
+        };
+        if !referred {
+            orphaned.push(key);
+        }
+    }
+    ceremonies.remove(orphaned).map_err(ceremony_failure)?;
+    Ok(ceremonies)
+}
+
+impl EngramState {
+    pub(crate) fn reconcile_ceremony_vault(&self) -> Result<(), Refusal> {
+        if let (Some(store), Some(kf)) = (&self.store, &self.keystore) {
+            open(&ceremony::lock(), store, kf)?;
+        }
+        Ok(())
+    }
+}

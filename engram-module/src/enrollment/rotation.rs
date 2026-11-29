@@ -1,3 +1,4 @@
+use crate::keystore::ceremony::lock as ceremony_lock;
 use crate::*;
 
 pub(crate) fn derive_rotation_bytes<const N: usize>(
@@ -693,9 +694,7 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        let _ceremony_guard = GENESIS_CEREMONY_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ceremony_guard = ceremony_lock();
         let store = self
             .store
             .as_ref()

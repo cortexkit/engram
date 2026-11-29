@@ -1,3 +1,4 @@
+mod ceremony;
 pub(crate) mod chain;
 pub(crate) mod cloud_target;
 pub(crate) mod lifecycle;
@@ -8,15 +9,9 @@ pub(crate) use cloud_target::*;
 pub(crate) use lifecycle::*;
 pub(crate) use rotation::*;
 
+use crate::keystore::ceremony::{lock as ceremony_lock, RequesterSecrets};
+use crate::keystore::ceremony_failure;
 use crate::*;
-
-/// Serializes the pending-row and keystore commits so concurrent enrollment
-/// requests cannot bind one ceremony's derivation seed to another's keystore.
-/// It is held across the ceremony's cloud calls on purpose: the pending row is
-/// written before the network step and the keystore after it, and releasing
-/// the lock between them would let a second ceremony interleave there. Only
-/// these rare interactive ceremonies wait on it, on blocking-pool threads.
-pub(crate) static GENESIS_CEREMONY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) const GENESIS_DERIVATION_CONTEXT: &str = "engram/v1/device-keyed-genesis-resume";
 
@@ -189,9 +184,7 @@ impl EngramState {
             .store
             .as_ref()
             .ok_or(("no_storage".into(), "no managed storage".into()))?;
-        let _ceremony_guard = GENESIS_CEREMONY_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ceremony_guard = ceremony_lock();
         let pending = store.pending_recovery_confirm().map_err(store_error)?;
         if let Some(ks) = kf.load().map_err(crate::keystore::ceremony_failure)? {
             if ks.genesis_recovery_confirmed {
@@ -365,6 +358,7 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        let guard = ceremony_lock();
         if self.enrollment_checked()?.is_some() {
             return Err((
                 "already_enrolled".into(),
@@ -379,8 +373,16 @@ impl EngramState {
             "invalid_request".into(),
             "accountId must be 32 hex chars".into(),
         ))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let mut ceremonies = ceremony::open(&guard, store, kf)?;
         if let Some(pending) = store.pending_enrollment().map_err(store_error)? {
             if pending.account_id == account_id {
+                ceremonies
+                    .requester(pending.request_digest)
+                    .map_err(ceremony_failure)?;
                 return Ok(json!({
                     "account": hex16(&account_id),
                     "requestBlob": engram_core::jwt::b64url_encode(&pending.request_blob),
@@ -393,14 +395,14 @@ impl EngramState {
                 "an enrollment request is already active for another account".into(),
             ));
         }
-        let mut device_seed = [0u8; 32];
-        let mut ephemeral_secret = [0u8; 32];
-        getrandom::getrandom(&mut device_seed)
+        let mut device_seed = zeroize::Zeroizing::new([0u8; 32]);
+        let mut ephemeral_secret = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(&mut *device_seed)
             .map_err(|e| ("entropy_failed".into(), e.to_string()))?;
-        getrandom::getrandom(&mut ephemeral_secret)
+        getrandom::getrandom(&mut *ephemeral_secret)
             .map_err(|e| ("entropy_failed".into(), e.to_string()))?;
         let device_key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        let ephemeral = x25519_dalek::StaticSecret::from(ephemeral_secret);
+        let ephemeral = x25519_dalek::StaticSecret::from(*ephemeral_secret);
         let request = engram_core::enrollment::EnrollmentRequest::new(
             account_id,
             device_key.verifying_key().to_bytes(),
@@ -408,13 +410,20 @@ impl EngramState {
         );
         let request_blob = request.encode();
         let digest = engram_core::enrollment::EnrollmentRequest::digest(&request_blob);
+        ceremonies
+            .insert_requester(
+                digest,
+                RequesterSecrets {
+                    device_seed,
+                    ephemeral_secret,
+                },
+            )
+            .map_err(ceremony_failure)?;
         store
             .put_pending_enrollment(&engram_store::PendingEnrollmentRow {
                 account_id,
                 request_digest: digest,
                 request_blob: request_blob.clone(),
-                ephemeral_secret,
-                device_seed,
             })
             .map_err(store_error)?;
         Ok(json!({
@@ -429,6 +438,7 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        let guard = ceremony_lock();
         let store = self
             .store
             .as_ref()
@@ -446,6 +456,11 @@ impl EngramState {
                 "request belongs to another account".into(),
             ));
         }
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let mut ceremonies = ceremony::open(&guard, store, kf)?;
         let request_digest = engram_core::enrollment::EnrollmentRequest::digest(&request_blob);
         if let Some(existing) = store
             .enrollment_challenge_for_request(request_digest)
@@ -455,7 +470,9 @@ impl EngramState {
             let material = engram_core::enrollment::build_challenge(
                 &existing.request_blob,
                 device_key.verifying_key().to_bytes(),
-                existing.responder_ephemeral_secret,
+                *ceremonies
+                    .responder(existing.challenge_id)
+                    .map_err(ceremony_failure)?,
             )
             .map_err(|e| {
                 (
@@ -490,6 +507,9 @@ impl EngramState {
             *responder_ephemeral_secret,
         )
         .map_err(|e| ("challenge_rejected".into(), format!("{e}")))?;
+        ceremonies
+            .insert_responder(material.challenge_digest, responder_ephemeral_secret)
+            .map_err(ceremony_failure)?;
         let now = (now_micros() / 1_000_000) as i64;
         store
             .put_enrollment_challenge(&engram_store::EnrollmentChallengeRow {
@@ -498,7 +518,6 @@ impl EngramState {
                 request_digest: engram_core::enrollment::EnrollmentRequest::digest(&request_blob),
                 request_blob: request_blob.clone(),
                 challenge_blob: material.challenge_wire.clone(),
-                responder_ephemeral_secret: *responder_ephemeral_secret,
                 transcript_hash: material.transcript_hash,
                 responder_signing_public: device_key.verifying_key().to_bytes(),
                 created_at: now,
@@ -525,6 +544,7 @@ impl EngramState {
                 "confirm:true is required only after both devices display the same SAS".into(),
             ));
         }
+        let guard = ceremony_lock();
         let store = self
             .store
             .as_ref()
@@ -538,6 +558,7 @@ impl EngramState {
             "an enrolled device must approve this enrollment".into(),
         ))?;
         let challenge_id = decode_fixed_blob(params, "challengeId")?;
+        let ceremonies = ceremony::open(&guard, store, kf)?;
 
         // A confirmed intent is the only resumability proof.  Do not infer
         // intent from roster membership: a crash can leave a roster record
@@ -551,6 +572,9 @@ impl EngramState {
             engram_core::control::RosterState,
         )> = None;
         let intent = if let Some(intent) = existing_intent {
+            ceremonies
+                .responder(challenge_id)
+                .map_err(ceremony_failure)?;
             if intent.account_id != ks.account_id {
                 return Err((
                     "account_mismatch".into(),
@@ -589,6 +613,9 @@ impl EngramState {
                     "enrollment_expired".into(),
                     "the enrollment challenge is missing or expired".into(),
                 ))?;
+            ceremonies
+                .responder(challenge_id)
+                .map_err(ceremony_failure)?;
             let request =
                 engram_core::enrollment::EnrollmentRequest::decode(&challenge.request_blob)
                     .map_err(|e| ("invalid_request".into(), format!("persisted request: {e}")))?;
@@ -697,7 +724,6 @@ impl EngramState {
                 ),
                 request_blob: challenge.request_blob.clone(),
                 challenge_blob: challenge.challenge_blob.clone(),
-                responder_ephemeral_secret: challenge.responder_ephemeral_secret,
                 transcript_hash: challenge.transcript_hash,
                 responder_signing_public: parsed_challenge.responder_signing_public,
                 initiator_signing_public: request.initiator_signing_public,
@@ -828,7 +854,9 @@ impl EngramState {
         let approve_blob = engram_core::enrollment::seal_approve_blob(
             &intent.request_blob,
             &intent.challenge_blob,
-            intent.responder_ephemeral_secret,
+            *ceremonies
+                .responder(challenge_id)
+                .map_err(ceremony_failure)?,
             &transfer,
         )
         .map_err(|e| ("transfer_failed".into(), format!("{e}")))?;
@@ -845,6 +873,7 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        let guard = ceremony_lock();
         if self.enrollment_checked()?.is_some() {
             return Err((
                 "already_enrolled".into(),
@@ -859,10 +888,14 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let mut ceremonies = ceremony::open(&guard, store, kf)?;
         let pending = store.pending_enrollment().map_err(store_error)?.ok_or((
             "enrollment_missing".into(),
             "no pending enrollment request".into(),
         ))?;
+        let secrets = ceremonies
+            .requester(pending.request_digest)
+            .map_err(ceremony_failure)?;
         let request = engram_core::enrollment::EnrollmentRequest::decode(&pending.request_blob)
             .map_err(|e| ("enrollment_invalid".into(), format!("pending request: {e}")))?;
         if engram_core::enrollment::EnrollmentRequest::digest(&pending.request_blob)
@@ -876,7 +909,7 @@ impl EngramState {
         let challenge_blob = decode_blob(params, "challengeBlob")?;
         let challenge = engram_core::enrollment::open_challenge(
             &pending.request_blob,
-            pending.ephemeral_secret,
+            *secrets.ephemeral_secret,
             &challenge_blob,
         )
         .map_err(|e| ("challenge_rejected".into(), format!("challenge: {e}")))?;
@@ -894,7 +927,7 @@ impl EngramState {
         ))?;
         let transfer = engram_core::enrollment::open_approve_blob(
             &pending.request_blob,
-            pending.ephemeral_secret,
+            *secrets.ephemeral_secret,
             &challenge_blob,
             &approve_blob,
         )
@@ -919,7 +952,7 @@ impl EngramState {
                 "approval account or keyset binding failed".into(),
             ));
         }
-        let device_key = ed25519_dalek::SigningKey::from_bytes(&pending.device_seed);
+        let device_key = ed25519_dalek::SigningKey::from_bytes(&secrets.device_seed);
         if request.initiator_signing_public != device_key.verifying_key().to_bytes() {
             return Err((
                 "enrollment_invalid".into(),
@@ -966,7 +999,7 @@ impl EngramState {
                     "enrollment_rejected".into(),
                     "the transferred control chain does not contain this device".into(),
                 ))?,
-            device_seed: pending.device_seed,
+            device_seed: *secrets.device_seed,
             pending_device_seed: None,
             bmks: transfer.bmks.clone(),
             wrapper_locator: transferred_roster.wrapper_locator,
@@ -1067,14 +1100,14 @@ impl EngramState {
             .map(|(pk, ps)| (*pk, *ps))
             .collect();
         ks.account_generation = synced_generation;
-        kf.store_recovered(&ks)
-            .map_err(crate::keystore::ceremony_failure)?;
-        store
-            .put_root_set(&transfer.last_data_root)
-            .map_err(store_error)?;
-        store
-            .clear_pending_enrollment(pending.request_digest)
-            .map_err(store_error)?;
+        ceremony::promote_request(
+            kf,
+            store,
+            &mut ceremonies,
+            &ks,
+            &transfer.last_data_root,
+            pending.request_digest,
+        )?;
         Ok(json!({
             "account": hex16(&transfer.account_id),
             "devicePseudonym": hex16(&device_pseudonym),
