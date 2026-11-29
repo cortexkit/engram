@@ -2581,6 +2581,7 @@ pub struct EngramStore {
 }
 
 mod session_changes;
+mod session_lease_check;
 mod session_local_state;
 mod session_verified_head;
 pub use session_changes::SessionChangeSubscription;
@@ -4928,18 +4929,7 @@ impl EngramStore {
             if let Some((cut_id, handed_off)) = cut_fence(conn, session_ref)? {
                 return Ok(DoorAppend::Fenced { cut_id, handed_off });
             }
-            let lease = conn
-                .query_row(
-                    "SELECT state FROM lease_state WHERE session_ref=?1",
-                    params![session_ref],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-                .map(|state| {
-                    LeaseState::parse(&state)
-                        .ok_or_else(|| index_error(&format!("unknown lease state {state}")))
-                })
-                .transpose()?;
+            let lease = session_lease_check::read(conn, session_ref)?;
             if !matches!(lease, Some(LeaseState::Active | LeaseState::Uncertain)) {
                 return Ok(DoorAppend::LeaseNotWritable(lease));
             }
