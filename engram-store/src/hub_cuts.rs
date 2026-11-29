@@ -817,8 +817,19 @@ impl EngramStore {
             let sessions: std::collections::BTreeSet<_> = items.iter().map(|item| item.session_ref).collect();
             let mut hub_seq_heads = BTreeMap::new();
             let mut hub_floors = BTreeMap::new();
-            if receiver.is_some() && !whole_containers(conn, items, &sessions)? {
-                return refused(CutOutcome::refused("cut_container_incomplete"));
+            if receiver.is_some() {
+                for &session in &sessions {
+                    if let Some(code) = hub_writer_refusal(conn, session)? {
+                        return refused(CutOutcome::refused(code));
+                    }
+                    // A cloud-route handoff can leave a latch without a hub latch.
+                    if handed_off_cut(conn, session)?.is_some() {
+                        return refused(CutOutcome::refused("container_handed_off"));
+                    }
+                }
+                if !whole_containers(conn, items, &sessions)? {
+                    return refused(CutOutcome::refused("cut_container_incomplete"));
+                }
             }
             for &session in &sessions {
                 if retention::has_compaction_plan(conn, session)? {
@@ -1227,7 +1238,6 @@ impl EngramStore {
     pub fn release_hub_source(
         &self,
         id: [u8; 16],
-        check_lease: bool,
         upload_live: bool,
     ) -> Result<CutOutcome, EngramStoreError> {
         self.with_session_change(None, |conn| {
@@ -1237,18 +1247,16 @@ impl EngramStore {
             if !is_hub_cut(conn, id)? {
                 return Ok(CutOutcome::refused("not_found"));
             }
-            if row.state != CutState::Published {
+            // Only cut.handoff can commit the transfer of write authority.
+            if row.state != CutState::Published || !row.handoff_started {
                 let held = upload_live && row.state == CutState::Pending;
                 abort_source(conn, &mut row, held)?;
-            } else {
-                latch_source(conn, &mut row, check_lease)?;
-                if conn.execute(
-                    "UPDATE session_hub_upload_jobs SET release_outcome='published' WHERE cut_id=?1 AND release_outcome IS NULL",
-                    params![id],
-                )? == 1 {
-                    drop_source_reservation(conn, id)?;
-                    queue_source_deletes(conn, id, false)?;
-                }
+            } else if conn.execute(
+                "UPDATE session_hub_upload_jobs SET release_outcome='published' WHERE cut_id=?1 AND release_outcome IS NULL",
+                params![id],
+            )? == 1 {
+                drop_source_reservation(conn, id)?;
+                queue_source_deletes(conn, id, false)?;
             }
             Ok(CutOutcome::Row(row))
         })
@@ -1578,15 +1586,8 @@ pub(crate) fn cut_fence(
     if let Some(id) = receiver_fence(conn, session)? {
         return Ok(Some((id, false)));
     }
-    let latch: Option<Vec<u8>> = conn
-        .query_row(
-            "SELECT cut_id FROM session_handed_off WHERE session_ref=?1",
-            params![session],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(id) = latch {
-        return Ok(Some((fixed_bytes(id, "bad cut latch")?, true)));
+    if let Some(id) = handed_off_cut(conn, session)? {
+        return Ok(Some((id, true)));
     }
     let mut q = conn.prepare("SELECT c.data FROM session_cuts c JOIN session_cut_containers i ON i.cut_id=c.cut_id WHERE i.session_ref=?1 ORDER BY c.cut_id")?;
     for data in q.query_map(params![session], |r| r.get::<_, Vec<u8>>(0))? {
@@ -1597,6 +1598,18 @@ pub(crate) fn cut_fence(
         }
     }
     Ok(None)
+}
+
+fn handed_off_cut(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<Option<[u8; 16]>> {
+    conn.query_row(
+        "SELECT cut_id FROM session_handed_off WHERE session_ref=?1",
+        params![session],
+        |r| fixed_bytes(r.get(0)?, "bad cut latch"),
+    )
+    .optional()
 }
 
 fn receiver_fence(
@@ -1912,6 +1925,13 @@ impl EngramStore {
             let sessions = job.items.iter().map(|item| item.session_ref).collect::<BTreeSet<_>>();
             let mut lifted = Vec::new();
             for session in sessions {
+                // The returned container no longer needs the old source job
+                // to confirm release of its lease.
+                conn.execute(
+                    "UPDATE session_hub_handoff_progress SET state='released',failure_code=NULL
+                     WHERE session_ref=?1 AND cut_id=(SELECT cut_id FROM session_hub_latches WHERE session_ref=?1)",
+                    params![session],
+                )?;
                 if conn.execute("DELETE FROM session_handed_off WHERE session_ref=?1", params![session])? != 0 {
                     lifted.push(session);
                 }

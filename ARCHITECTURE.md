@@ -450,6 +450,15 @@ shared hub. Engram no longer offers the `agent-sync` service or the
 Startup removes the retired `records/` cache. The account alarm drops the
 unused cloud tables in bounded pages without changing quota or usage history.
 
+For hub moves, Engram relies on Entorhinal calling `cut.accept` successfully
+on the receiver before calling `cut.handoff` on the source. The two computers
+do not coordinate that ordering themselves. If accepting a later cut removes
+an old hub latch, that container's old source handoff is settled as `released`.
+
+A successful hub `cut.abort` replies `{outcome, reservationDropped: true}`.
+The outcome is `aborted` except when cleaning up a failed source upload, which
+keeps `failed`. The legacy cloud abort reply has a different shape.
+
 ## Reclamation and retention
 
 Retention policy in core `cloud/v3/decide.rs` and worker `v3/retention.rs`

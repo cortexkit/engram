@@ -115,6 +115,7 @@ fn hub_cut_job_outcomes_match_their_table_and_caller_actions() {
     }
     for code in [
         "cut_range_not_local",
+        "hub_message_too_large",
         "hub_not_granted",
         "receiver_key_unavailable",
     ] {

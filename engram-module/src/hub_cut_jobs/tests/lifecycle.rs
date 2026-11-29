@@ -102,13 +102,102 @@ async fn sealed_abort_and_failed_abort_return_the_persisted_outcomes() {
 }
 
 #[tokio::test]
-async fn late_release_latches_even_while_the_hub_is_down_and_replays_after_restart() {
+async fn abandoned_sealed_release_aborts_and_leaves_the_source_writable() {
+    let (_dir, _, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    let access = FixtureHub::default();
+    seal(&state, ID, &[append(store, A, b"abc")]).unwrap();
+    Driver::default().tick(store, &access).await.unwrap();
+    let status = call(&state, "cut.status", ID).unwrap();
+    assert_eq!(status["state"], "sealed");
+    assert_eq!(status["handoff"]["state"], "not_started");
+    assert_eq!(store.session_cut_fence(SESSION).unwrap(), Some((ID, false)));
+    assert!(store.session_reserving_cuts(SESSION).unwrap().contains(&ID));
+
+    let reply = json!({"outcome":"aborted","reservationDropped":true});
+    assert_eq!(call(&state, "cut.release", ID).unwrap(), reply);
+    assert_eq!(call(&state, "cut.release", ID).unwrap(), reply);
+    assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
+    assert!(store.session_cut_fence(SESSION).unwrap().is_none());
+    let deletes = store.hub_outstanding_deletes().unwrap();
+    assert_eq!(deletes.len(), 2);
+    assert!(deletes
+        .iter()
+        .all(|delete| delete.cut_id == ID && delete.complete));
+    let admit = session_door::execute(
+        &state,
+        A,
+        "session.admit",
+        &json!({"sessionRef":crate::hex16(&SESSION),"fromOffset":3,"bytes":"ab"}),
+    )
+    .unwrap();
+    assert_eq!(admit["durableOffset"], 4);
+}
+
+#[tokio::test]
+async fn handed_off_container_cannot_be_sealed_under_a_new_cut_id() {
+    let (_dir, _, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    let access = FixtureHub::default();
+    let items = [append(store, A, b"abc")];
+    seal(&state, ID, &items).unwrap();
+    Driver::default().tick(store, &access).await.unwrap();
+    assert_eq!(
+        call(&state, "cut.handoff", ID).unwrap(),
+        json!({"state":"released"})
+    );
+    let replay = seal(&state, ID, &items).unwrap();
+    assert_eq!(replay["state"], "sealed");
+    assert_eq!(replay["handoff"], json!({"state":"released"}));
+    assert_eq!(seal(&state, ID, &[]).unwrap_err()["error"], "id_reused");
+
+    let another = [0x55; 16];
+    assert_eq!(
+        seal(&state, another, &items).unwrap_err()["error"],
+        "container_handed_off"
+    );
+    assert!(store.session_cut(another).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn own_sealed_cut_cannot_be_taken_over_before_bus_identity_lookup() {
+    let (_dir, _, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    let access = FixtureHub::default();
+    seal(&state, ID, &[]).unwrap();
+    Driver::default().tick(store, &access).await.unwrap();
+    let status = call(&state, "cut.status", ID).unwrap();
+    assert_eq!(status["state"], "sealed");
+    let params = json!({"cutId":crate::hex16(&ID), "author":crate::hex16(&AUTHOR),
+        "manifestSha256":status["manifestSha256"], "sealedKey":status["sealedKey"]});
+    let mut looked_up_identity = false;
+    let error = cut_ops::execute_with_identity(
+        &state,
+        "reserved:entorhinal",
+        "cut.takeover",
+        &params,
+        || {
+            looked_up_identity = true;
+            Err(json!({"error":"unavailable"}))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error["error"], "hub_cut_step_unavailable");
+    assert!(!looked_up_identity);
+}
+
+#[tokio::test]
+async fn release_after_handoff_preserves_latch_when_hub_is_down_and_replays_after_restart() {
     let (_dir, descriptor, state) = setup();
     let store = state.store.as_ref().unwrap();
     let access = FixtureHub::default();
     seal(&state, ID, &[append(store, A, b"abc")]).unwrap();
     Driver::default().tick(store, &access).await.unwrap();
     assert_eq!(store.session_cut_fence(SESSION).unwrap(), Some((ID, false)));
+    assert_eq!(
+        call(&state, "cut.handoff", ID).unwrap(),
+        json!({"state":"released"})
+    );
     let healthy = state.health_report().0;
     let reply = json!({"outcome":"published","reservationDropped":true});
     assert_eq!(call(&state, "cut.release", ID).unwrap(), reply);

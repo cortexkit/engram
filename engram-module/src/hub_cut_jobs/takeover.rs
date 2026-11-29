@@ -101,6 +101,9 @@ pub(crate) fn start(
         manifest_sha256: field(params, "manifestSha256")?,
         sealed_key: field(params, "sealedKey")?,
     };
+    if store.hub_source_cut(id).map_err(door_store)?.is_some() {
+        return Err(super::step_unavailable());
+    }
     let receiver = match store.hub_takeover(id).map_err(door_store)? {
         Some(job) => job.receiver,
         None => own_box_id()?,
@@ -303,6 +306,7 @@ impl From<HubError> for Stop {
             HubError::NotFound => "cut_object_missing",
             HubError::NotGranted => "hub_not_granted",
             HubError::VerifyFailed => "verify_failed",
+            HubError::MessageTooLarge => "hub_message_too_large",
             HubError::StorageRefused | HubError::Unavailable => return Self::HubUnavailable,
         })
     }

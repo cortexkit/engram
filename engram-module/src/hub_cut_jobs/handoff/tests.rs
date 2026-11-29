@@ -121,8 +121,8 @@ async fn failed_second_release_retries_only_that_container_after_restart_or_expi
         )
         .unwrap();
         Driver::default().tick(store, &hub).await.unwrap();
-        // Even when release arrives first, both containers become handed off.
-        store.release_hub_source(ID, true, false).unwrap();
+        store.start_hub_source_handoff(ID, true).unwrap();
+        store.release_hub_source(ID, false).unwrap();
         assert_eq!(
             source_status(store, ID).unwrap(),
             json!({"state":"released","handoff":{"state":"in_progress"}})

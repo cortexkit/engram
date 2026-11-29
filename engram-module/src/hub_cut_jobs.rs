@@ -174,11 +174,10 @@ pub(crate) fn release_source(
     store: &EngramStore,
     id: [u8; 16],
 ) -> DoorResult<Value> {
-    let check_lease = !matches!(state.enrollment_checked(), Ok(None));
     let uploading = state.hub_cuts.uploading.lock().unwrap();
     let row = source_row(
         store
-            .release_hub_source(id, check_lease, *uploading == Some(id))
+            .release_hub_source(id, *uploading == Some(id))
             .map_err(door_store)?,
     )?;
     state.hub_cuts.delete_wake.notify_one();
@@ -350,6 +349,7 @@ impl From<HubError> for UploadStop {
     fn from(error: HubError) -> Self {
         Self::Failed(match error {
             HubError::StorageRefused => "cut_store_full",
+            HubError::MessageTooLarge => "hub_message_too_large",
             HubError::NotGranted => "hub_not_granted",
             _ => "hub_unavailable",
         })

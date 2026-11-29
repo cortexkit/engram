@@ -21,6 +21,8 @@ pub(crate) enum HubError {
     NotGranted,
     #[error("cut_store_full")]
     StorageRefused,
+    #[error("hub_message_too_large")]
+    MessageTooLarge,
     #[error("not_found")]
     NotFound,
     #[error("verify_failed")]

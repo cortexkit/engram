@@ -108,6 +108,7 @@ fn map_publish(error: PublishError) -> HubError {
         .and_then(|source| source.downcast_ref::<jetstream::Error>())
         .map(jetstream::Error::error_code);
     match code {
+        Some(ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM) => HubError::MessageTooLarge,
         Some(
             ErrorCode::STREAM_STORE_FAILED
             | ErrorCode::STORAGE_RESOURCES_EXCEEDED
@@ -115,10 +116,9 @@ fn map_publish(error: PublishError) -> HubError {
             | ErrorCode::ACCOUNT_RESOURCES_EXCEEDED
             | ErrorCode::INSUFFICIENT_RESOURCES
             | ErrorCode::STREAM_SEALED
-            | ErrorCode::STREAM_MAX_STREAM_BYTES_EXCEEDED
-            | ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM,
+            | ErrorCode::STREAM_MAX_STREAM_BYTES_EXCEEDED,
         ) => HubError::StorageRefused,
-        _ if error.kind() == PublishErrorKind::MaxPayloadExceeded => HubError::StorageRefused,
+        _ if error.kind() == PublishErrorKind::MaxPayloadExceeded => HubError::MessageTooLarge,
         _ => HubError::Unavailable,
     }
 }

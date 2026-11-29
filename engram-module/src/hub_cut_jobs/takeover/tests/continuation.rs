@@ -86,6 +86,60 @@ fn admit(state: &EngramState, stream: &str, from: usize, bytes: &[u8]) {
     })).unwrap()["durableOffset"], from + bytes.len());
 }
 
+#[tokio::test]
+async fn accepting_the_return_cut_settles_the_superseded_source_handoff() {
+    let (a_dir, descriptor, a) = setup();
+    let (b_dir, _, b) = setup();
+    let a_store = a.store.as_ref().unwrap();
+    let b_store = b.store.as_ref().unwrap();
+    let hub = MoveHub::default();
+    admit(&a, A, 0, b"one");
+    admit(&a, B, 0, b"two");
+    seal_two_streams(&a, ID, (AUTHOR, RECEIVER), b"one", b"two");
+    Driver::default().tick(a_store, &hub).await.unwrap();
+    let outbound = offer(&a, ID, AUTHOR);
+    as_box(&b, RECEIVER, "cut.takeover", &outbound);
+    drive(&b, &hub, &b_dir.0).await;
+    assert_eq!(
+        as_box(&b, RECEIVER, "cut.accept", &outbound),
+        json!({"lifted":[]})
+    );
+
+    // Keep the first handoff pending, as it would be while the source
+    // cannot confirm release of its old cloud lease.
+    a_store.start_hub_source_handoff(ID, true).unwrap();
+    assert_eq!(
+        as_box(&a, AUTHOR, "cut.handoff", &outbound),
+        json!({"state":"in_progress"})
+    );
+    let mut pending = a_store.pending_hub_handoffs().unwrap();
+    assert_eq!(pending.len(), 1);
+    let pending = pending.pop().unwrap();
+
+    let id = [0x57; 16];
+    seal_two_streams(&b, id, (RECEIVER, AUTHOR), b"one", b"two");
+    Driver::default().tick(b_store, &hub).await.unwrap();
+    let inbound = offer(&b, id, RECEIVER);
+    as_box(&a, AUTHOR, "cut.takeover", &inbound);
+    drive(&a, &hub, &a_dir.0).await;
+    assert_eq!(
+        as_box(&a, AUTHOR, "cut.accept", &inbound),
+        json!({"lifted":[crate::hex16(&SESSION)]})
+    );
+
+    let handoff = json!({"state":"released"});
+    assert_eq!(as_box(&a, AUTHOR, "cut.handoff", &outbound), handoff);
+    assert_eq!(cut_status(&a, &outbound)["handoff"], handoff);
+    drop(a);
+    let reopened = EngramStore::open(&descriptor).unwrap();
+    assert!(reopened.pending_hub_handoffs().unwrap().is_empty());
+    assert!(!reopened.hub_handoff_pending(&pending).unwrap());
+    assert_eq!(
+        reopened.hub_source_cut(ID).unwrap().unwrap().handoff[&crate::hex16(&SESSION)],
+        "released"
+    );
+}
+
 #[test]
 fn unenrolled_hub_round_trip_keeps_two_streams_bytes_digests_floor_and_sequence_head() {
     let proxy =

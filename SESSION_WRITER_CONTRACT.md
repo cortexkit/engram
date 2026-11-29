@@ -649,10 +649,12 @@ receiver does not bypass a live lease and `session.admit` can refuse
 
 After activation Entorhinal calls `cut.release {cutId}` on both computers.
 For a hub cut it returns `{outcome, reservationDropped: true}` and records
-the result; there is no cloud receipt or reservation-dropping fold. A sealed
-source that reconnects late latches its containers before release, and the
-handoff job can continue after release. The source can clean up an unsealed
-cut as `aborted`; the receiver must accept before releasing a successful cut.
+the result; there is no cloud receipt or reservation-dropping fold. Releasing
+a sealed source whose handoff never started aborts the cut and clears its
+write fence instead of latching its containers. If handoff has already
+started, the handoff job can continue after release. The source can clean up
+an unsealed cut as `aborted`; the receiver must accept before releasing a
+successful cut.
 Release durably queues hub object deletes. Unenroll, purge and backup wipe
 leave hub cuts, their latches, transfer jobs and outstanding deletes intact.
 
@@ -681,6 +683,8 @@ for good only on `not_found`, not on `cut_not_published` or an outage.
 | `cut_end_mismatch` | `cut.seal` | The requested end differs from the local durable end; refresh the item. | Stop |
 | `cut_digest_mismatch` | `cut.seal` | The digest disagrees with the indexed stream digest at the requested end; do not seal these items. | Stop |
 | `cut_container_incomplete` | `cut.seal` | A container has a stream not listed in the hub cut's `items`; include every stream. | Stop |
+| `container_handed_off` | `cut.seal` | A container named in a hub seal is latched or handed off on this device; do not seal it here. | Stop |
+| `cut_pending_handoff` | `cut.seal` | A container named in a hub seal is fenced by an incoming hub cut; do not seal it before accepting the incoming cut. | Stop |
 | `cut_range_not_local` | `cut.seal` | The local WAL cannot supply a hub cut's frozen range. | Stop |
 | `cut_trim_in_flight` | `cut.seal` | A persisted compaction plan has frozen a new floor for a named container; retry after the plan clears. | Retry |
 | `cut_reservations_full` | `cut.seal` | A named container has reached its cut reservation limit; retry after a reservation is dropped. | Retry |
@@ -710,6 +714,7 @@ can include its original code as `detail.vaultCode`.
 | --- | --- | --- | --- | --- |
 | Source upload | `cut_range_not_local` | Stop | The WAL no longer holds a frozen range. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_store_full` | Retry | The hub store cannot hold the cut now. | Call `cut.abort`, then wait before sealing with a new cut ID. |
+| Source upload | `hub_message_too_large` | Stop | A hub or stream message-size limit rejected the upload. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_upload_interrupted` | Retry | A restart interrupted the upload. | Call `cut.abort`, then seal with a new cut ID. |
 | Source upload | `hub_unavailable` | Retry | The hub link is unavailable or a hub object exchange failed. | Call `cut.abort`, then wait before sealing with a new cut ID. |
 | Source upload | `hub_not_granted` | Stop | The bus denies engram a hub credential. | Call `cut.abort`; do not reseal. |

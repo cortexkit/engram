@@ -466,6 +466,18 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
+        code: "container_handed_off",
+        methods: &[CUT_SEAL],
+        meaning: "A container named in a hub seal is latched or handed off on this device; do not seal it here.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "cut_pending_handoff",
+        methods: &[CUT_SEAL],
+        meaning: "A container named in a hub seal is fenced by an incoming hub cut; do not seal it before accepting the incoming cut.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
         code: "cut_range_not_local",
         methods: &[CUT_SEAL],
         meaning: "The local WAL cannot supply a hub cut's frozen range.",

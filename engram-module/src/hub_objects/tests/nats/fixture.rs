@@ -29,6 +29,10 @@ pub(crate) struct Federation {
 
 impl Federation {
     pub(crate) async fn launch() -> Self {
+        Self::launch_with_leaf_max_payload(1024 * 1024).await
+    }
+
+    pub(crate) async fn launch_with_leaf_max_payload(max_payload: usize) -> Self {
         let executable =
             std::env::var_os("ENGRAM_NATS_SERVER").unwrap_or_else(|| "nats-server".into());
         let version = Command::new(&executable)
@@ -93,6 +97,7 @@ impl Federation {
             r#"
             {}
             listen: "127.0.0.1:-1"
+            max_payload: {max_payload}
             leafnodes {{ remotes: [ {{ url: "nats-leaf://{leaf_authority}", account: "{}", credentials: {} }} ] }}
             "#,
             operator.config,

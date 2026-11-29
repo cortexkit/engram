@@ -335,6 +335,40 @@ async fn discard_new_after_the_first_chunk_fails_the_cut_and_reclaims_the_token(
     interrupted_upload(Interrupt::DiscardNew, "cut_store_full").await;
 }
 
+async fn assert_message_size_failure(
+    federation: &Federation,
+    config: async_nats::jetstream::stream::Config,
+) {
+    let (client, _) = federation.engram().await;
+    create_ready_stream(&federation.admin, &client, config).await;
+    let access = NatsAccess(NatsHubObjects::direct(client));
+    let (_dir, _, source) = setup();
+    let store = source.store.as_ref().unwrap();
+    let item = admit_stream(&source, A, &vec![0x41; FRAME_PLAIN_LEN]);
+    seal(&source, ID, &[item]).unwrap();
+    Driver::default().tick(store, &access).await.unwrap();
+    let status = source_status(store, ID).unwrap();
+    assert_eq!(status["state"], "failed", "{status}");
+    assert_eq!(
+        status["failure"]["code"], "hub_message_too_large",
+        "{status}"
+    );
+}
+
+#[tokio::test]
+async fn hub_upload_reports_stream_message_size_limit_distinctly_from_store_full() {
+    let federation = Federation::launch().await;
+    let mut config = cuts_config();
+    config.max_message_size = 32 * 1024;
+    assert_message_size_failure(&federation, config).await;
+}
+
+#[tokio::test]
+async fn hub_upload_reports_client_payload_limit_distinctly_from_store_full() {
+    let federation = Federation::launch_with_leaf_max_payload(32 * 1024).await;
+    assert_message_size_failure(&federation, cuts_config()).await;
+}
+
 #[tokio::test]
 async fn losing_the_leaf_after_the_first_chunk_fails_the_cut_and_reclaims_the_token() {
     interrupted_upload(Interrupt::LostConnection, "hub_unavailable").await;

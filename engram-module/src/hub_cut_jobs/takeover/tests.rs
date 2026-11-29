@@ -130,6 +130,48 @@ async fn drive(state: &EngramState, hub: &impl TakeoverAccess, root: &Path) {
 
 mod continuation;
 
+#[tokio::test]
+async fn hub_seal_refuses_a_container_while_the_receiver_import_is_in_progress() {
+    let (dir, _, state) = setup();
+    let hub = Hub::default();
+    let items = vec![
+        item(0, A, b"", &[(1, b"one")], 2),
+        item(1, B, b"", &[(2, b"two")], 2),
+    ];
+    let first = CutItem {
+        session_ref: SESSION,
+        stream: A.into(),
+        end_offset: 3,
+        digest: Sha256::digest(b"one").into(),
+    };
+    let offer = publish_manifest(&hub, ID, items).await;
+    publish(&hub, ID, ObjectIndex::Stream(0), b"one").await;
+    publish(&hub, ID, ObjectIndex::Stream(1), b"two").await;
+    command(&state, "cut.takeover", &offer).unwrap();
+    // Let the first stream install, then pause the second download with the
+    // container fenced and only the first stream present in the local WAL.
+    let gate = Arc::new(Gate::default());
+    hub.objects
+        .pause_read(format!("{}/1", crate::hex16(&ID)), 0, Arc::clone(&gate));
+    let id = [0x56; 16];
+    let (_, reply) = tokio::join!(drive(&state, &hub, &dir.0), async {
+        tokio::time::timeout(Duration::from_secs(5), gate.entered())
+            .await
+            .unwrap();
+        let reply = crate::hub_cut_jobs::tests::seal(&state, id, &[first]);
+        gate.release();
+        reply
+    });
+    assert_eq!(reply.unwrap_err()["error"], "cut_pending_handoff");
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .session_cut(id)
+        .unwrap()
+        .is_none());
+}
+
 fn item(
     index: usize,
     label: &str,
