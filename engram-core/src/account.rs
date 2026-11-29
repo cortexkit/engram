@@ -131,8 +131,8 @@ pub fn parse_wrapper_payload(payload: &[u8]) -> Option<WrapperPayload> {
     };
     for _ in 0..count {
         let epoch = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?);
-        let bmk: [u8; 32] = take(&mut at, 32)?.try_into().ok()?;
-        parsed.bmks.push((epoch, bmk));
+        let bmk: &[u8; 32] = take(&mut at, 32)?.try_into().ok()?;
+        parsed.bmks.push((epoch, *bmk));
     }
     parsed.recovery_seed = take(&mut at, 32)?.try_into().ok()?;
     parsed.genesis_hash = take(&mut at, 32)?.try_into().ok()?;
@@ -181,9 +181,8 @@ pub fn create_account(
     );
     let genesis_hash = crate::control::record_hash(&genesis);
 
-    let mut bmks = [(0, e.bmk)];
-    let payload = build_wrapper_payload(&e.keyset_id, &bmks, &recovery_key, &genesis_hash);
-    bmks[0].1.zeroize();
+    let bmks = Zeroizing::new([(0, e.bmk)]);
+    let payload = build_wrapper_payload(&e.keyset_id, &bmks[..], &recovery_key, &genesis_hash);
     let wrapper_wire = seal_wrapper(
         &recovery_code,
         &account_id,
@@ -376,7 +375,7 @@ mod tests {
 /// Everything total-loss recovery reconstructs from {account login +
 /// recovery code} on a machine that holds NOTHING else (§2.6 / S0.3).
 pub struct RecoveredAccount {
-    pub bmks: Vec<(u32, [u8; 32])>,
+    pub bmks: Zeroizing<Vec<(u32, [u8; 32])>>,
     pub device_key: SigningKey,
     pub device_pseudonym: [u8; 16],
     /// The exact RECOVERY_RESET record to reconcile. When `reset_already_landed`
@@ -548,7 +547,7 @@ pub fn recover_account(
                 return Err(RecoverError::ResetConflict);
             }
             return Ok(RecoveredAccount {
-                bmks: std::mem::take(&mut parsed.bmks),
+                bmks: Zeroizing::new(std::mem::take(&mut parsed.bmks)),
                 device_key,
                 device_pseudonym,
                 reset_record: pending.clone(),
@@ -568,7 +567,7 @@ pub fn recover_account(
         let roster_after = crate::control::verify_append(chain, pending)
             .map_err(|_| RecoverError::ResetConflict)?;
         return Ok(RecoveredAccount {
-            bmks: std::mem::take(&mut parsed.bmks),
+            bmks: Zeroizing::new(std::mem::take(&mut parsed.bmks)),
             device_key,
             device_pseudonym,
             reset_record: pending.clone(),
@@ -585,7 +584,7 @@ pub fn recover_account(
         };
         if roster.devices.get(&device_key.verifying_key().to_bytes()) == Some(&device_pseudonym) {
             return Ok(RecoveredAccount {
-                bmks: std::mem::take(&mut parsed.bmks),
+                bmks: Zeroizing::new(std::mem::take(&mut parsed.bmks)),
                 device_key,
                 device_pseudonym,
                 reset_record: record.clone(),
@@ -618,7 +617,7 @@ pub fn recover_account(
         .map_err(|_| RecoverError::ChainInvalid)?;
 
     Ok(RecoveredAccount {
-        bmks: std::mem::take(&mut parsed.bmks),
+        bmks: Zeroizing::new(std::mem::take(&mut parsed.bmks)),
         device_key,
         device_pseudonym,
         reset_record,
@@ -662,7 +661,9 @@ mod recover_tests {
             2,
         )
         .unwrap();
-        assert_eq!(rec.bmks, vec![(0, [0x42; 32])]);
+        fn assert_zeroizes_on_drop<T: ZeroizeOnDrop>(_: &T) {}
+        assert_zeroizes_on_drop(&rec.bmks);
+        assert_eq!(&rec.bmks[..], &[(0, [0x42; 32])]);
         // The new device is a roster member after the reset.
         let new_pk = rec.device_key.verifying_key().to_bytes();
         assert_eq!(

@@ -75,12 +75,17 @@ impl CloudTarget {
         .map(|_| ())
     }
 
-    /// In the total-loss path the account JWT is the only available credential;
-    /// the daemon opens the encrypted wrapper locally with the recovery code.
+    /// Total-loss recovery needs the account JWT. An enrolled device can
+    /// instead fetch a wrapper for export using its worker token.
     pub fn get_wrapper(&self, locator: &[u8; 32]) -> Result<Option<Vec<u8>>, CloudError> {
         let url = format!("{}/wrapper/{}", self.base_url, hex(locator));
         retrying("wrapper read", || {
-            let reply = exchange(self.client().get(&url).bearer_auth(&self.jwt))?;
+            let bearer = if self.jwt.is_empty() {
+                self.bearer()?
+            } else {
+                self.jwt.clone()
+            };
+            let reply = exchange(self.client().get(&url).bearer_auth(bearer))?;
             match reply.status {
                 200 => Ok(Some(reply.body)),
                 404 => Ok(None),

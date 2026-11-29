@@ -126,11 +126,6 @@ impl Ceremonies<'_> {
         Ok(())
     }
 
-    pub(crate) fn clear(&mut self) -> Result<(), KeystoreError> {
-        self.entries.clear();
-        self.persist()
-    }
-
     fn persist(&mut self) -> Result<(), KeystoreError> {
         if self.entries.is_empty() {
             if let Some(version) = self.version {

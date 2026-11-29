@@ -27,6 +27,8 @@ pub(crate) struct RotationMaterial {
     pub(crate) control_record: Vec<u8>,
 }
 
+impl zeroize::ZeroizeOnDrop for RotationMaterial {}
+
 impl Drop for RotationMaterial {
     fn drop(&mut self) {
         use zeroize::Zeroize;

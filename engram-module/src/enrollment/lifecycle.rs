@@ -1,3 +1,4 @@
+use crate::keystore::erasure::{erasure_failure, ErasureMarker};
 use crate::keystore::{ceremony::lock as ceremony_lock, ceremony_failure};
 use crate::*;
 
@@ -208,6 +209,33 @@ pub(crate) fn retention_policy_params(
         ),
     };
     Ok((keep_generations, keep_days))
+}
+
+fn unenrolled_reply(account_id: &[u8; 16]) -> serde_json::Value {
+    json!({
+        "unenrolled": true,
+        "account": hex16(account_id),
+        "stagedDataRemoved": true,
+        "detail": "deleted the purged account's local enrollment, staged backup data, session read cache, and account-bound Engram state",
+    })
+}
+
+fn purged_enrollment(file: &keystore::KeystoreFile) -> Result<ErasureMarker, (String, String)> {
+    let enrollment = file
+        .reporting_enrollment(false)
+        .map_err(ceremony_failure)?
+        .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?
+        .state;
+    if !enrollment.cloud_purged {
+        return Err((
+            "account_still_live".into(),
+            "local enrollment can only be deleted after a completed cloud purge".into(),
+        ));
+    }
+    Ok(ErasureMarker {
+        account_id: enrollment.account_id,
+        keyset_id: enrollment.keyset_id,
+    })
 }
 
 impl EngramState {
@@ -445,6 +473,21 @@ impl EngramState {
         }
     }
 
+    pub(crate) fn unenroll_preflight(&self) -> Result<(), (String, String)> {
+        let _lifecycle = ceremony_lock();
+        let file = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        if !file.erasure_pending().map_err(erasure_failure)? {
+            self.store
+                .as_ref()
+                .ok_or(("no_storage".into(), "no managed storage".into()))?;
+            purged_enrollment(file)?;
+        }
+        Ok(())
+    }
+
     /// `engram.unenroll` removes only this device's local enrollment after a
     /// completed cloud purge has made every account-bound artifact unusable.
     pub(crate) fn unenroll(
@@ -459,31 +502,23 @@ impl EngramState {
             ));
         }
 
-        let _run_guard = RunGuard::acquire(self, RunKind::Backup)?;
         let ceremony_guard = ceremony_lock();
-        let store = self
-            .store
-            .as_ref()
-            .ok_or(("no_storage".into(), "no managed storage".into()))?;
         let kf = self
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let ks = kf
-            .load()
-            .map_err(crate::keystore::ceremony_failure)?
-            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
-        if !ks.cloud_purged {
-            return Err((
-                "account_still_live".into(),
-                "local enrollment can only be deleted after a completed cloud purge".into(),
-            ));
+        if let Some(marker) = ceremony_guard.erasure_marker(kf).map_err(erasure_failure)? {
+            ceremony_guard.finish_erasure(kf).map_err(erasure_failure)?;
+            return Ok(unenrolled_reply(&marker.account_id));
         }
 
-        let account_id = ks.account_id;
-        let mut ceremonies = ceremony_guard.open(kf).map_err(ceremony_failure)?;
+        let _run_guard = RunGuard::acquire(self, RunKind::Backup)?;
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let marker = purged_enrollment(kf)?;
         self.with_session_clear(store, || store.clear_for_unenroll())?;
-        ceremonies.clear().map_err(ceremony_failure)?;
         let staging_root = kf.data_dir().join("staging");
         if staging_root.exists() {
             std::fs::remove_dir_all(&staging_root).map_err(|error| {
@@ -504,17 +539,13 @@ impl EngramState {
                 )
             },
         )?;
-        // Removing the keystore ends with the shared directory barrier on the
-        // data directory, which also persists the staging and read-cache
-        // removals above. A failed or unconfirmed barrier reports no success.
-        kf.remove().map_err(crate::keystore::ceremony_failure)?;
-
-        Ok(json!({
-            "unenrolled": true,
-            "account": hex16(&account_id),
-            "stagedDataRemoved": true,
-            "detail": "deleted the purged account's local enrollment, staged backup data, session read cache, and account-bound Engram state",
-        }))
+        // The marker's directory barrier also persists the staging and cache
+        // removals, so a retry has only the remaining erasure steps to finish.
+        ceremony_guard
+            .begin_erasure(kf, &marker)
+            .map_err(erasure_failure)?;
+        ceremony_guard.finish_erasure(kf).map_err(erasure_failure)?;
+        Ok(unenrolled_reply(&marker.account_id))
     }
 
     /// `engram.quota_set` — set the account's data quota (arm-(a) bridge
@@ -579,6 +610,7 @@ impl EngramState {
             "no_storage".into(),
             "no managed storage: keystore has no home".into(),
         ))?;
+        kf.require_no_erasure().map_err(ceremony_failure)?;
         let existing_keystore = kf.load().map_err(crate::keystore::ceremony_failure)?;
         let target = self.cloud_target(params).ok_or((
             "invalid_request".into(),
@@ -749,7 +781,7 @@ impl EngramState {
             device_pseudonym: recovered.device_pseudonym,
             device_seed: recovered.device_key.to_bytes(),
             pending_device_seed: None,
-            bmks: recovered.bmks.clone(),
+            bmks: recovered.bmks.to_vec(),
             wrapper_locator: recovered.roster_after.wrapper_locator,
             control_head: recovered.roster_after.head,
             control_seq: recovered.roster_after.head_seq,

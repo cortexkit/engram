@@ -73,6 +73,8 @@ pub(crate) struct DerivedRotationPayload {
     pub(crate) wrapper_wire: Vec<u8>,
 }
 
+impl zeroize::ZeroizeOnDrop for DerivedRotationPayload {}
+
 impl Drop for DerivedRotationPayload {
     fn drop(&mut self) {
         use zeroize::Zeroize;
@@ -97,7 +99,12 @@ pub(crate) fn derive_rotation_payload(
         .first()
         .map(engram_core::control::record_hash)
         .ok_or(("chain_invalid".into(), "empty chain".into()))?;
-    let bmk = derive_rotation_bytes(ks, derivation_seed, new_epoch, b"backup-master-key");
+    let bmk = zeroize::Zeroizing::new(derive_rotation_bytes(
+        ks,
+        derivation_seed,
+        new_epoch,
+        b"backup-master-key",
+    ));
     let mut recovery_seed =
         derive_rotation_bytes(ks, derivation_seed, new_epoch, b"recovery-signing-seed");
     let code = derived_rotation_code(ks, derivation_seed, new_epoch);
@@ -109,20 +116,22 @@ pub(crate) fn derive_rotation_payload(
     use zeroize::Zeroize;
     recovery_seed.zeroize();
 
-    let mut bmks = ks
-        .bmks
-        .iter()
-        .filter(|(epoch, _)| *epoch < new_epoch)
-        .copied()
-        .collect::<Vec<_>>();
-    bmks.push((new_epoch, bmk));
-    let mut payload = engram_core::account::build_wrapper_payload(
+    // Reserve room for the new epoch before any key is copied in.
+    let mut bmks = zeroize::Zeroizing::new(Vec::with_capacity(ks.bmks.len() + 1));
+    bmks.extend(
+        ks.bmks
+            .iter()
+            .filter(|(epoch, _)| *epoch < new_epoch)
+            .copied(),
+    );
+    bmks.push((new_epoch, *bmk));
+    let payload = engram_core::account::build_wrapper_payload(
         &ks.keyset_id,
         &bmks,
         &recovery_key,
         &genesis_hash,
     );
-    let wrapper_result = engram_core::wrapper::seal_wrapper(
+    let wrapper_wire = engram_core::wrapper::seal_wrapper(
         &code,
         &ks.account_id,
         &ks.keyset_id,
@@ -131,19 +140,14 @@ pub(crate) fn derive_rotation_payload(
         wrapper_salt,
         wrapper_nonce,
         &payload,
-    );
-    payload.zeroize();
-    for (_, stored_bmk) in &mut bmks {
-        stored_bmk.zeroize();
-    }
-    let wrapper_wire = wrapper_result
-        .map_err(|error| ("rotation_failed".into(), format!("wrapper: {error:?}")))?;
+    )
+    .map_err(|error| ("rotation_failed".into(), format!("wrapper: {error:?}")))?;
     let mut locator_material = Vec::with_capacity(48);
     locator_material.extend_from_slice(&locator_salt);
     locator_material.extend_from_slice(b"engram/v1/wrapper");
 
     Ok(DerivedRotationPayload {
-        bmk,
+        bmk: *bmk,
         code,
         recovery_authority: recovery_key.verifying_key().to_bytes(),
         wrapper_locator: *blake3::hash(&locator_material).as_bytes(),
@@ -627,6 +631,8 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        kf.require_no_erasure()
+            .map_err(crate::keystore::ceremony_failure)?;
         let value = params["code"]
             .as_str()
             .or_else(|| params["recoveryCode"].as_str())

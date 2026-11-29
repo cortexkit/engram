@@ -46,7 +46,7 @@ impl Recovery {
             device_seed: recovered.device_key.to_bytes(),
             pending_device_seed: None,
             device_pseudonym: recovered.device_pseudonym,
-            bmks: recovered.bmks.clone(),
+            bmks: recovered.bmks.to_vec(),
             control_head: roster.head,
             control_seq: roster.head_seq,
             verified_key_epoch: Some(roster.key_epoch),

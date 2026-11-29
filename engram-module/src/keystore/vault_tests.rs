@@ -630,30 +630,6 @@ fn a_recovery_install_crash_leaves_an_orphan_the_next_install_deletes() {
 }
 
 #[test]
-fn an_unenroll_crash_leaves_keys_the_next_install_deletes() {
-    let _kdf_slot = crate::test_support::kdf();
-    let kf = KeystoreFile::new(&tempdir());
-    enroll(&kf);
-    crash_at(CrashPoint::RemoveFile);
-    assert!(kf.remove().is_err());
-    assert!(!kf.exists());
-    assert!(
-        kf.test_vault().item(KEYS_ITEM_NAME).is_some(),
-        "orphaned keys"
-    );
-    enroll(&kf);
-    assert!(kf.load().unwrap().is_some());
-
-    // Without a crash, unenroll deletes the keys at the version it last saw.
-    kf.remove().unwrap();
-    assert!(kf.test_vault().item(KEYS_ITEM_NAME).is_none());
-    assert_eq!(
-        kf.test_vault().state().calls.last(),
-        Some(&("delete", Some(1)))
-    );
-}
-
-#[test]
 fn concurrent_installs_end_with_one_enrollment_whose_keys_match_its_file() {
     let _kdf_slot = crate::test_support::kdf();
     let dir = tempdir();

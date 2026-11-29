@@ -183,6 +183,9 @@ fn resumes_recorded_operation(
     method: &str,
     params: &Value,
 ) -> Result<bool, Refusal> {
+    if !matches!(method, BACKUP_WIPE_OP | PURGE_OP) {
+        return Ok(false);
+    }
     let Some(store) = state.store.as_ref() else {
         return Ok(false);
     };
@@ -207,7 +210,26 @@ fn resumes_recorded_operation(
     })
 }
 
+fn enrollment_guard(
+    state: &EngramState,
+    method: &str,
+) -> Result<Option<crate::keystore::ceremony::CeremonyGuard>, Refusal> {
+    if !matches!(
+        method,
+        ENROLL_OP | ENROLL_APPROVE_OP | ENROLL_COMPLETE_OP | RECOVER_OP | RECOVERY_CONFIRM_OP
+    ) {
+        return Ok(None);
+    }
+    let guard = crate::keystore::ceremony::lock();
+    if let Some(file) = &state.keystore {
+        file.require_no_erasure()
+            .map_err(crate::keystore::ceremony_failure)?;
+    }
+    Ok(Some(guard))
+}
+
 fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<String>, Refusal> {
+    let lifecycle = enrollment_guard(state, method)?;
     let effect = match method {
         RETENTION_SET_OP => {
             let (generations, days) = retention_policy_params(params)?;
@@ -336,7 +358,9 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
                 return Ok(None);
             }
             let approve = decode_blob(params, "approveBlob")?;
-            let guard = crate::keystore::ceremony::lock();
+            let guard = lifecycle
+                .as_ref()
+                .expect("enroll completion holds the lifecycle lock");
             let pending = state
                 .store
                 .as_ref()
@@ -486,6 +510,10 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
 }
 
 fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Refusal> {
+    if method == UNENROLL_OP {
+        return state.unenroll_preflight();
+    }
+    let _lifecycle = enrollment_guard(state, method)?;
     let needs_enrollment = !matches!(
         method,
         ENROLL_OP
@@ -512,16 +540,6 @@ fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Re
             .keystore
             .as_ref()
             .ok_or_else(|| ("no_storage".into(), "no keystore home".into()))?;
-    }
-    if method == UNENROLL_OP
-        && current
-            .as_ref()
-            .is_some_and(|current| !current.cloud_purged)
-    {
-        return Err((
-            "account_still_live".into(),
-            "local enrollment can only be deleted after a completed cloud purge".into(),
-        ));
     }
     if method == RESTORE_UNIT_OP {
         let cfg = state

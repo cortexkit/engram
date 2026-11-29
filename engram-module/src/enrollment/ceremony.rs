@@ -64,6 +64,7 @@ pub(super) fn open<'a>(
     store: &EngramStore,
     kf: &KeystoreFile,
 ) -> Result<Ceremonies<'a>, Refusal> {
+    kf.require_no_erasure().map_err(ceremony_failure)?;
     // Expiry is an abandonment: drop the referring rows before erasing the
     // corresponding secrets. A crash between the two is safe to sweep again.
     store
@@ -108,7 +109,10 @@ pub(super) fn retire_approval(
 impl EngramState {
     pub(crate) fn reconcile_ceremony_vault(&self) -> Result<(), Refusal> {
         if let (Some(store), Some(kf)) = (&self.store, &self.keystore) {
-            open(&ceremony::lock(), store, kf)?;
+            let guard = ceremony::lock();
+            if !kf.erasure_pending().map_err(ceremony_failure)? {
+                open(&guard, store, kf)?;
+            }
         }
         Ok(())
     }

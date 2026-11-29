@@ -371,11 +371,7 @@ pub(crate) fn declared_store_is_empty(
 
 /// Keys for opening index pieces: one base key per epoch named by piece rows.
 pub(crate) fn pieced_keys_from_keystore(ks: &keystore::Keystore) -> engram_core::commit::PieceKeys {
-    engram_core::commit::PieceKeys {
-        bmks: ks.bmks.iter().cloned().collect(),
-        account_id: ks.account_id,
-        keyset_id: ks.keyset_id,
-    }
+    engram_core::commit::PieceKeys::from_bmks(ks.account_id, ks.keyset_id, &ks.bmks)
 }
 
 /// Authenticate either manifest body and return its authenticated root.

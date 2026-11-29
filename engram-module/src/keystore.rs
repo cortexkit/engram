@@ -26,6 +26,7 @@
 //! Serialization is serde_json (local config posture, never wire).
 
 pub(crate) mod ceremony;
+pub(crate) mod erasure;
 mod keys_item;
 #[cfg(test)]
 pub(crate) mod memory_vault;
@@ -243,7 +244,11 @@ impl Keystore {
     /// with no matching BMK is unopenable — return None, never a wrong
     /// key (which would fail AEAD anyway, but this is the honest miss).
     pub fn bmk_for_epoch(&self, epoch: u32) -> Option<[u8; 32]> {
-        self.bmks.iter().find(|(e, _)| *e == epoch).map(|(_, b)| *b)
+        self.bmk_ref_for_epoch(epoch).copied()
+    }
+
+    pub(crate) fn bmk_ref_for_epoch(&self, epoch: u32) -> Option<&[u8; 32]> {
+        self.bmks.iter().find(|(e, _)| *e == epoch).map(|(_, b)| b)
     }
 
     fn from_parts(state: PersistedState, keys: &KeysItem) -> Self {
@@ -344,6 +349,7 @@ pub enum KeystoreError {
     /// The file exists but does not parse as a keystore.
     Malformed,
     AlreadyEnrolled,
+    ErasurePending,
     /// A mutation needs an enrolled keystore and none exists.
     NotEnrolled,
     /// A control root that would move the persisted one backwards, or replace
@@ -439,6 +445,9 @@ pub(crate) fn vault_failure(error: &KeystoreError) -> Option<(String, String)> {
 /// The reply for a keystore failure during a ceremony or state update: a key
 /// failure keeps its own code, anything else is `keystore_failed`.
 pub(crate) fn ceremony_failure(error: KeystoreError) -> (String, String) {
+    if matches!(error, KeystoreError::ErasurePending) {
+        return erasure::erasure_failure(error);
+    }
     vault_failure(&error).unwrap_or_else(|| ("keystore_failed".into(), format!("{error:?}")))
 }
 
@@ -484,9 +493,9 @@ impl Custody {
         self.retry.record(None);
     }
 
-    /// Drop the cached keys, returning the version they were at.
-    fn forget(&self) -> Option<u64> {
-        self.cache().take().map(|(_, version)| version)
+    /// Drop the cached keys.
+    fn forget(&self) {
+        self.cache().take();
     }
 
     /// Cold reads, migrations and writes share one mutation guard, so only
@@ -543,6 +552,8 @@ pub(crate) enum CrashPoint {
     MigrationStrip,
     InstallPut,
     CeremonyPut,
+    EraseCeremony,
+    EraseKeys,
     RemoveFile,
 }
 
@@ -782,14 +793,20 @@ impl KeystoreFile {
     /// commit, so a concurrent installer in this process finds the winner's
     /// file and never touches its keys. A `keys` item with no state file is an
     /// orphan, left by an enrollment that crashed before its file was
-    /// committed or an unenroll that crashed after removing the file; it is
-    /// deleted at the version `list` reports. The fresh `keys` is put only
-    /// after a `list` on the same session shows none, and is read back and
+    /// committed; it is deleted at the version `list` reports. The fresh
+    /// `keys` is put only after a `list` on the same session shows none, and is read back and
     /// compared before the file makes the enrollment real.
     fn install(&self, ks: &Keystore) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
+        self.require_no_erasure()?;
         if self.exists() {
             return Err(KeystoreError::AlreadyEnrolled);
+        }
+        // Confirm the marker's absence before putting a new account's keys,
+        // even if a previous erasure's final directory barrier failed.
+        let data_dir = self.data_dir();
+        if data_dir.try_exists()? {
+            engram_core::durability::directory_barrier(&data_dir)?;
         }
         let keys = ks.keys();
         let encoded = keys.encode();
@@ -941,6 +958,9 @@ impl KeystoreFile {
     /// Read the state file, refusing loosened file modes (a keystore another
     /// user can read is treated as absent-with-alarm, never silently used).
     fn read_file(&self) -> Result<Option<FileContents>, KeystoreError> {
+        if self.erasure_pending()? {
+            return Ok(None);
+        }
         if !self.unrepaired_private_data.is_empty() {
             return Err(KeystoreError::NotPrivate(
                 self.unrepaired_private_data.join("; "),
@@ -979,6 +999,9 @@ impl KeystoreFile {
     /// if the vault does not answer, the load refuses with
     /// `KeysUnavailable` and the file's own keys are not used.
     pub fn load(&self) -> Result<Option<Keystore>, KeystoreError> {
+        // Do not assemble a warm keystore across the erasure marker's
+        // commit. Cold reads instead recheck the marker under mutation_guard.
+        let fence = self.hold_enrollment();
         let Some(file) = self.read_file()? else {
             return Ok(None);
         };
@@ -994,6 +1017,7 @@ impl KeystoreFile {
             }
         }
         drop(file);
+        drop(fence);
         // A cold read or migration must use the file as it stands under the
         // guard: a ceremony or a retry may have changed it while we waited.
         let _guard = mutation_guard();
@@ -1311,41 +1335,6 @@ impl KeystoreFile {
             state.cloud_account = true;
             Ok(changed)
         })
-    }
-
-    /// Delete the enrollment after its account-bound store and staging state
-    /// have already been removed. Removing the file is the commit point, and
-    /// syncing the parent makes the absence durable before the destructive
-    /// management operation reports success. The vault's `keys` goes after;
-    /// if that fails, or engram stops first, the next enrollment deletes it.
-    pub fn remove(&self) -> Result<(), KeystoreError> {
-        let _guard = mutation_guard();
-        self.commit_enrollment_change(|| {
-            fs::remove_file(&self.path)?;
-            self.sync_parent()
-        })?;
-        crash_point(CrashPoint::RemoveFile)?;
-        let version = self.custody.forget();
-        self.custody.retry.record(None);
-        if let Err(error) = self.delete_keys(version) {
-            eprintln!(
-                "engram: the vault's keys item outlived the unenrolled keystore and will be \
-                 deleted by the next enrollment: {error:?}"
-            );
-        }
-        Ok(())
-    }
-
-    fn delete_keys(&self, version: Option<u64>) -> Result<(), KeystoreError> {
-        let mut session = self.custody.vault.open()?;
-        let version = match version {
-            Some(version) => version,
-            None => match listed_keys(session.as_mut())? {
-                Some(version) => version,
-                None => return Ok(()),
-            },
-        };
-        Ok(session.delete(KEYS_ITEM_NAME, Some(version))?)
     }
 
     /// Persist typed confirmation before the SQLite pending row is removed.

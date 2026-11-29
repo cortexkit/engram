@@ -171,7 +171,7 @@ pub fn export_generation(
     let mut authorizing_chain = None;
     let loaded = {
         let bmk = keystore
-            .bmk_for_epoch(generation.key_epoch)
+            .bmk_ref_for_epoch(generation.key_epoch)
             .ok_or_else(|| ExportError::ManifestInvalid {
                 generation: generation_seq,
                 detail: "generation key epoch is unavailable".to_string(),
@@ -185,7 +185,7 @@ pub fn export_generation(
             encoding: engram_core::envelope::Encoding::Zstd,
         };
         let plaintext =
-            engram_core::envelope::open(&bmk, &context, &manifest_wire).map_err(|_| {
+            engram_core::envelope::open(bmk, &context, &manifest_wire).map_err(|_| {
                 ExportError::ManifestInvalid {
                     generation: generation_seq,
                     detail: "manifest failed to open".to_string(),
@@ -254,11 +254,11 @@ pub fn export_generation(
                 })
             }
         };
-        let piece_keys = engram_core::commit::PieceKeys {
-            bmks: keystore.bmks.iter().cloned().collect(),
-            account_id: keystore.account_id,
-            keyset_id: keystore.keyset_id,
-        };
+        let piece_keys = engram_core::commit::PieceKeys::from_bmks(
+            keystore.account_id,
+            keystore.keyset_id,
+            &keystore.bmks,
+        );
         let staging_dir_clone = staging_dir.clone();
         let mut fetch_piece = move |object_id: [u8; 16]| -> Result<Option<Vec<u8>>, String> {
             let name = super::hex16(&object_id);
@@ -517,7 +517,7 @@ impl<T: CloudObjectReader> ExportSource<'_, T> {
             verify_wire(
                 self.keystore.account_id,
                 self.keystore.keyset_id,
-                self.keystore.bmk_for_epoch(object.key_epoch),
+                self.keystore.bmk_ref_for_epoch(object.key_epoch),
                 object,
                 object_type,
                 wire,
@@ -569,12 +569,12 @@ impl<T: CloudObjectReader> engram_core::restore::ChunkSource for ExportSource<'_
 fn verify_wire(
     account_id: [u8; 16],
     keyset_id: [u8; 16],
-    bmk: Option<[u8; 32]>,
+    bmk: Option<&[u8; 32]>,
     object: &ObjRef,
     object_type: ObjectType,
     wire: &[u8],
 ) -> Option<Vec<u8>> {
-    let bmk = zeroize::Zeroizing::new(bmk?);
+    let bmk = bmk?;
     if wire.len() as u64 != object.wire_len || *blake3::hash(wire).as_bytes() != object.wire_b3 {
         return None;
     }
@@ -586,7 +586,7 @@ fn verify_wire(
         key_epoch: object.key_epoch,
         encoding: engram_core::envelope::Encoding::from_u8(object.encoding_id)?,
     };
-    let plaintext = engram_core::envelope::open(&bmk, &context, wire).ok()?;
+    let plaintext = engram_core::envelope::open(bmk, &context, wire).ok()?;
     (plaintext.len() as u64 == object.raw_len
         && *blake3::hash(&plaintext).as_bytes() == object.digest)
         .then_some(plaintext)
@@ -618,22 +618,10 @@ pub enum OpenExportError {
 #[cfg_attr(not(test), allow(dead_code))]
 pub struct OpenedExport {
     dir: PathBuf,
-    account_id: [u8; 16],
-    keyset_id: [u8; 16],
-    /// The BMKs the exported wrapper holds, by epoch. Scrubbed on drop.
-    bmks: BTreeMap<u32, [u8; 32]>,
+    keys: engram_core::commit::PieceKeys,
     pub generation_seq: u64,
     pub key_epoch: u32,
     pub entries: Vec<engram_core::commit::Entry>,
-}
-
-impl Drop for OpenedExport {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        for bmk in self.bmks.values_mut() {
-            bmk.zeroize();
-        }
-    }
 }
 
 impl engram_core::restore::ChunkSource for OpenedExport {
@@ -642,13 +630,13 @@ impl engram_core::restore::ChunkSource for OpenedExport {
         object: &ObjRef,
         object_type: ObjectType,
     ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
-        let bmk = self.bmks.get(&object.key_epoch).copied().ok_or(
+        let bmk = self.keys.bmks.get(&object.key_epoch).ok_or(
             engram_core::restore::RestoreError::KeyUnavailable(object.key_epoch),
         )?;
         let wire = fs::read(self.dir.join(hex16(&object.object_id)))?;
         verify_wire(
-            self.account_id,
-            self.keyset_id,
+            self.keys.account_id,
+            self.keys.keyset_id,
             Some(bmk),
             object,
             object_type,
@@ -707,24 +695,24 @@ pub fn open_export(dir: &Path, recovery_code: &str) -> Result<OpenedExport, Open
         .ok_or_else(|| malformed(KEYSTORE_EXPORT_NAME, "the wrapper payload".into()))?;
     let mut opened = OpenedExport {
         dir: dir.to_path_buf(),
-        account_id: state.account_id,
-        keyset_id: state.keyset_id,
-        bmks: payload.bmks.iter().copied().collect(),
+        keys: engram_core::commit::PieceKeys::from_bmks(
+            state.account_id,
+            state.keyset_id,
+            &payload.bmks,
+        ),
         generation_seq: record.generation_seq,
         key_epoch: record.key_epoch,
         entries: Vec::new(),
     };
     drop(payload);
 
-    let bmk = zeroize::Zeroizing::new(
-        opened
-            .bmks
-            .get(&record.key_epoch)
-            .copied()
-            .ok_or(OpenExportError::KeyEpochMissing(record.key_epoch))?,
-    );
+    let bmk = opened
+        .keys
+        .bmks
+        .get(&record.key_epoch)
+        .ok_or(OpenExportError::KeyEpochMissing(record.key_epoch))?;
     let plaintext = engram_core::envelope::open(
-        &bmk,
+        bmk,
         &engram_core::envelope::ObjectContext {
             account_id: state.account_id,
             keyset_id: state.keyset_id,
@@ -784,14 +772,9 @@ pub fn open_export(dir: &Path, recovery_code: &str) -> Result<OpenedExport, Open
         Err(error) => return Err(OpenExportError::ManifestInvalid(error.to_string())),
     };
 
-    let mut piece_keys = engram_core::commit::PieceKeys {
-        bmks: opened.bmks.clone(),
-        account_id: state.account_id,
-        keyset_id: state.keyset_id,
-    };
     let loaded = engram_core::commit::load_entries(
         &authenticated,
-        &piece_keys,
+        &opened.keys,
         |object_id| match fs::read(dir.join(hex16(&object_id))) {
             Ok(wire) => Ok(Some(wire)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -799,12 +782,6 @@ pub fn open_export(dir: &Path, recovery_code: &str) -> Result<OpenedExport, Open
         },
         engram_core::commit::Selection::All,
     );
-    {
-        use zeroize::Zeroize;
-        for bmk in piece_keys.bmks.values_mut() {
-            bmk.zeroize();
-        }
-    }
     opened.entries = loaded
         .map_err(|error| OpenExportError::ManifestInvalid(format!("loading entries: {error}")))?
         .entries;
@@ -2093,6 +2070,7 @@ mod transport_tests {
         let opened = open_export(&output, &code).unwrap();
         assert_eq!(
             opened
+                .keys
                 .bmks
                 .iter()
                 .map(|(e, k)| (*e, *k))

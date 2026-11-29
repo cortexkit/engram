@@ -36,6 +36,7 @@
 use super::*;
 use crate::envelope::ObjectType;
 use std::collections::{BTreeMap, BTreeSet};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Header feature bit: the manifest body is a pieced root.
 pub const PIECED_INDEX: u64 = 1;
@@ -1050,6 +1051,87 @@ pub struct PieceKeys {
     pub keyset_id: [u8; 16],
 }
 
+impl PieceKeys {
+    /// Copy the keys directly into their drop guard rather than collecting
+    /// an intermediate buffer of unguarded keys.
+    pub fn from_bmks(account_id: [u8; 16], keyset_id: [u8; 16], bmks: &[(u32, [u8; 32])]) -> Self {
+        let mut keys = Self {
+            account_id,
+            keyset_id,
+            bmks: BTreeMap::new(),
+        };
+        for (epoch, bmk) in bmks {
+            keys.bmks
+                .entry(*epoch)
+                .or_insert([0; 32])
+                .copy_from_slice(bmk);
+        }
+        keys
+    }
+}
+
+impl ZeroizeOnDrop for PieceKeys {}
+
+impl Drop for PieceKeys {
+    fn drop(&mut self) {
+        for bmk in self.bmks.values_mut() {
+            bmk.zeroize();
+        }
+        #[cfg(all(test, feature = "client"))]
+        PIECE_KEY_WIPE.with(|observed| {
+            if observed.take().is_some() {
+                observed.set(Some(
+                    !self.bmks.is_empty() && self.bmks.values().all(|bmk| *bmk == [0; 32]),
+                ));
+            }
+        });
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+thread_local! {
+    static PIECE_KEY_WIPE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, feature = "client"))]
+#[test]
+fn piece_key_map_is_wiped_when_loading_entries_returns_an_error() {
+    let header = CommitHeader {
+        fmt_features: 0,
+        writer_device_id: [1; 16],
+        writer_device_seq: 1,
+        control_head: [2; 32],
+        parents: vec![],
+        key_epoch: 0,
+        entries_hash: [0; 32],
+        state_root: [0; 32],
+        checkpoint: false,
+        checkpoint_anchors: vec![],
+        header_archives: vec![],
+    };
+    let commit = SignedCommit::build(header, &[], &SigningKey::from_bytes(&[3; 32])).unwrap();
+    let root = AuthenticatedManifest::Unpieced(VerifiedManifest {
+        commit,
+        entries: Vec::new(),
+        references: Vec::new(),
+    });
+    let load = || -> Result<(), ManifestResolveError> {
+        fn assert_zeroizes_on_drop<T: ZeroizeOnDrop>(_: &T) {}
+        let keys = PieceKeys::from_bmks([4; 16], [5; 16], &[(0, [42; 32]), (1, [43; 32])]);
+        assert_zeroizes_on_drop(&keys);
+        PIECE_KEY_WIPE.with(|observed| observed.set(Some(false)));
+        load_entries(
+            &root,
+            &keys,
+            |_| unreachable!("the requested entry is absent"),
+            Selection::Subset(["missing/entry".into()].into()),
+        )?;
+        Ok(())
+    };
+    assert!(matches!(load(), Err(ManifestResolveError::Malformed)));
+    assert_eq!(PIECE_KEY_WIPE.with(std::cell::Cell::take), Some(true));
+}
+
 /// The loaded entries of one [`load_entries`] call: the shape of
 /// [`VerifiedManifest`] plus the verified wire of each piece the loader
 /// fetched. Unpieced roots load with no fetches, so their map is empty.
@@ -1170,7 +1252,6 @@ pub fn load_entries(
                 let bmk = keys
                     .bmks
                     .get(&row.key_epoch)
-                    .copied()
                     .ok_or(ManifestResolveError::PieceKeyUnavailable(row.key_epoch))?;
                 let context = crate::envelope::ObjectContext {
                     account_id: keys.account_id,
@@ -1180,7 +1261,7 @@ pub fn load_entries(
                     object_id: row.object_id,
                     encoding,
                 };
-                let plaintext = crate::envelope::open(&bmk, &context, &wire)
+                let plaintext = crate::envelope::open(bmk, &context, &wire)
                     .map_err(|_| ManifestResolveError::PieceOpenFailed)?;
                 if plaintext.len() as u64 != row.raw_len || piece_digest(&plaintext) != row.digest {
                     return Err(ManifestResolveError::PieceDigestMismatch);

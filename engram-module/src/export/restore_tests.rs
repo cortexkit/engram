@@ -176,7 +176,7 @@ fn a_generation_after_rotations_restores_from_the_export_and_recovery_code_alone
     let opened = open_export(&output, &code).unwrap();
     assert_eq!(opened.key_epoch, 2);
     assert_eq!(
-        opened.bmks.keys().copied().collect::<Vec<_>>(),
+        opened.keys.bmks.keys().copied().collect::<Vec<_>>(),
         vec![0, 1, 2]
     );
     assert_restores(&opened, &output, &expected);

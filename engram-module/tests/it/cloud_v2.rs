@@ -18,6 +18,8 @@ use std::collections::BTreeSet;
 use subc_protocol::FrameType;
 #[path = "cloud_restore.rs"]
 mod cloud_restore;
+#[path = "joined_export.rs"]
+mod joined_export;
 #[path = "session_v3_f1.rs"]
 mod session_v3_f1;
 
@@ -3109,15 +3111,7 @@ fn second_device_enrollment(complete: bool) {
             serde_json::json!({ "recoveryCode": recovery_code }),
         )
         .await;
-        let source = daemon.temp_dir.join("approve-src");
-        std::fs::create_dir_all(source.join("tree")).unwrap();
-        std::fs::write(source.join("tree/notes.txt"), b"approval fixture\n").unwrap();
-        let descriptor = daemon.temp_dir.join("approve-catalog.json");
-        std::fs::write(
-            &descriptor,
-            r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#,
-        )
-        .unwrap();
+        let (descriptor, source) = joined_export::catalog_fixture(&daemon.temp_dir);
         let published = rpc(
             &mut consumer,
             route,
@@ -3132,16 +3126,15 @@ fn second_device_enrollment(complete: bool) {
         )
         .await;
         assert_eq!(published["result"]["published"], true, "{published}");
-        let approver_keystore_path = daemon.temp_dir.join("data/cortexkit/engram/keystore.json");
-        let before: Value =
-            serde_json::from_slice(&crate::support::keystore_bytes(&approver_keystore_path)).unwrap();
+        let before = read_keystore(&daemon.temp_dir);
         let approver_pseudonym = bytes::<16>(&before, "device_pseudonym");
         assert_eq!(before["control_seq"], 0, "{before}");
 
         // The new device asks; the enrolled device challenges and approves.
         let (daemon2, _module2, mut consumer2, route2) = support::open_engram_route_with_settings(
             json!({"workerUrl": proxy.url().replace("127.0.0.1", "localhost")}),
-        ).await;
+        )
+        .await;
         let requested = rpc(
             &mut consumer2,
             route2,
@@ -3181,8 +3174,7 @@ fn second_device_enrollment(complete: bool) {
         let new_pseudonym: [u8; 16] =
             fixed_hex(approved["result"]["devicePseudonym"].as_str().unwrap());
 
-        let keystore: Value =
-            serde_json::from_slice(&crate::support::keystore_bytes(&approver_keystore_path)).unwrap();
+        let keystore = read_keystore(&daemon.temp_dir);
         let local_head = bytes::<32>(&keystore, "control_head");
         assert_eq!(keystore["control_seq"], 1, "{keystore}");
 
@@ -3251,7 +3243,11 @@ fn second_device_enrollment(complete: bool) {
                 request.method == "GET" && request.path.contains("/chain?")
             })));
             let failed = rpc_error(
-                &mut consumer2, route2, 23, "engram.enroll_complete", blobs.clone(),
+                &mut consumer2,
+                route2,
+                23,
+                "engram.enroll_complete",
+                blobs.clone(),
             )
             .await;
             assert!(
@@ -3273,7 +3269,9 @@ fn second_device_enrollment(complete: bool) {
             let requests = proxy.take_requests();
             for suffix in ["/sync-challenge", "/sync", "/auth", "/chain?from=0"] {
                 assert!(
-                    requests.iter().any(|request| request.path.ends_with(suffix)),
+                    requests
+                        .iter()
+                        .any(|request| request.path.ends_with(suffix)),
                     "missing {suffix}: {requests:?}"
                 );
             }
@@ -3297,6 +3295,7 @@ fn second_device_enrollment(complete: bool) {
             });
             let status = rpc(&mut consumer2, route2, 25, "backup.status", json!({})).await;
             assert_eq!(status["result"]["enrolled"], true, "{status}");
+            joined_export::assert_export(&mut consumer2, route2, &daemon2.temp_dir).await;
         }
     });
 }
