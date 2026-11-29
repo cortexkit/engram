@@ -721,6 +721,7 @@ fn real_restore_preserves_work_directory_and_pre_restore_backup() {
         .unwrap();
 
     assert_eq!(result["restored"], json!(["configs/tree"]));
+    assert!(result.get("cleanupPending").is_none());
     assert_eq!(
         std::fs::read(live_entry.join("data.bin")).unwrap(),
         vec![0x5a; 96_000]
@@ -757,6 +758,58 @@ fn real_restore_preserves_work_directory_and_pre_restore_backup() {
 
     drop(state);
     let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn restore_small_committed_entry_reports_cleanup_pending_until_recovery() {
+    let _kdf_slot = crate::test_support::kdf();
+    for undo_already_removed in [false, true] {
+        assert_committed_cleanup_recovers(undo_already_removed);
+    }
+}
+
+fn assert_committed_cleanup_recovers(undo_already_removed: bool) {
+    let (home, state, generation, target_root, live_entry) = restore_safety_fixture(false);
+    std::fs::remove_dir_all(&live_entry).unwrap();
+    let marker = std::rc::Rc::new(std::cell::RefCell::new(PathBuf::new()));
+    let recorded = marker.clone();
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |entry, scratch| {
+            let key = engram_core::restore::restore_entry_key(entry).unwrap();
+            let blocker = scratch.join("undo").join(key).join("must-not-delete");
+            std::fs::write(&blocker, b"block retirement of the parked absence").unwrap();
+            *recorded.borrow_mut() = blocker;
+        }));
+    });
+    let result = state.restore_run(&json!({"generation": generation, "targetRoot": target_root}));
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| *hook.borrow_mut() = None);
+    let result = result.unwrap();
+    assert_eq!(result["restored"], json!(["configs/tree"]));
+    assert_eq!(result["cleanupPending"], json!(["configs/tree"]));
+    assert_eq!(
+        std::fs::read(live_entry.join("data.bin")).unwrap(),
+        vec![0x5a; 96_000]
+    );
+    let blocker = marker.borrow();
+    assert!(blocker.is_file());
+    let undo = blocker.parent().unwrap();
+    let absence_marker = undo
+        .parent()
+        .unwrap()
+        .with_file_name("absence")
+        .join("configs_tree");
+    assert!(absence_marker.is_file());
+    std::fs::remove_file(&*blocker).unwrap();
+    if undo_already_removed {
+        // A crash can occur after removing undo but before clearing the marker.
+        std::fs::remove_dir(undo).unwrap();
+    }
+    state.recover_pending_restore_runs().unwrap();
+    assert!(!undo.exists());
+    assert!(!absence_marker.exists());
+    assert!(live_entry.join("data.bin").is_file());
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]

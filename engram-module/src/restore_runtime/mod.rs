@@ -16,6 +16,9 @@ pub(crate) type RestoreEntryHook = Box<dyn FnMut(&str, &Path)>;
 std::thread_local! {
     pub(crate) static RESTORE_BEFORE_ENTRY_INSTALL: std::cell::RefCell<Option<RestoreEntryHook>> =
         const { std::cell::RefCell::new(None) };
+    // Runs after the swap so a test can make only undo retirement fail.
+    pub(crate) static RESTORE_AFTER_ENTRY_SWAP: std::cell::RefCell<Option<RestoreEntryHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The `target_in_use` refusal: another program holds the named restore target
@@ -40,6 +43,16 @@ pub(crate) fn target_in_use_refusal(path: &Path, already_done: &str) -> (String,
 /// mandatory sharing modes.
 pub(crate) fn is_sharing_violation(error: &std::io::Error) -> bool {
     cfg!(windows) && error.raw_os_error() == Some(32)
+}
+
+fn unsupported_reparse_point_refusal(path: &Path, tag: u32) -> (String, String) {
+    let path = path.display().to_string();
+    let message =
+        format!("restore cannot plan through {path}: unsupported reparse point (tag {tag:#010x})");
+    (
+        "target_unsupported_reparse_point".into(),
+        json!({"message": message, "path": path}).to_string(),
+    )
 }
 
 /// Map one entry's install failure in `restore.run` to its wire error.
@@ -87,6 +100,8 @@ pub(crate) fn restore_install_refusal(
                 )
             },
         ),
+        engram_core::restore::RestoreError::UnsupportedReparsePoint { path, tag } =>
+            unsupported_reparse_point_refusal(&path, tag),
         other => (
             "restore_failed".to_string(),
             format!("install {entry_id}: {other:?}"),
@@ -105,6 +120,25 @@ impl Drop for RestoreParentCleanup {
             // `remove_dir` fails exactly when the parent is not empty or is
             // already gone, and both mean it must be left as it is.
             let _ = std::fs::remove_dir(path);
+        }
+    }
+}
+
+fn restore_target_root(params: &serde_json::Value) -> Result<Option<&str>, (String, String)> {
+    match params.get("targetRoot") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => {
+            let root = value.as_str().ok_or((
+                "invalid_request".into(),
+                "targetRoot must be a string".into(),
+            ))?;
+            if !Path::new(root).is_absolute() {
+                return Err((
+                    "invalid_request".into(),
+                    "targetRoot must be absolute".into(),
+                ));
+            }
+            Ok(Some(root))
         }
     }
 }
@@ -130,6 +164,7 @@ impl EngramState {
     pub(crate) fn restore_unit_generation(
         &self,
         params: &serde_json::Value,
+        participants: &[config::RestoreParticipant],
     ) -> Result<VerifiedRestoreUnit, (String, String)> {
         let Some(ks) = self.enrollment_checked()? else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
@@ -207,13 +242,25 @@ impl EngramState {
                 std::collections::BTreeSet::new(),
             )),
         };
+        // The authenticated root names the owners without opening any piece.
+        // An unrelated owner's missing piece must not block this restore.
+        let prefixes = participants
+            .iter()
+            .map(|p| format!("{}/", p.module))
+            .collect::<Vec<_>>();
+        let selected = authenticated
+            .entry_ids()
+            .into_iter()
+            .filter(|id| prefixes.iter().any(|prefix| id.starts_with(prefix)))
+            .map(str::to_owned)
+            .collect();
         let piece_keys = pieced_keys_from_keystore(&ks);
         let mut fetch_piece = |object_id| source.find(&object_id, &hex16(&object_id));
         let loaded = engram_core::commit::load_entries(
             &authenticated,
             &piece_keys,
             &mut fetch_piece,
-            engram_core::commit::Selection::All,
+            engram_core::commit::Selection::Subset(selected),
         )
         .map_err(|error| {
             (
@@ -244,6 +291,7 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Restore)?;
+        restore_target_root(params)?;
         let cfg = self
             .settings
             .get()
@@ -255,18 +303,16 @@ impl EngramState {
             .as_str()
             .ok_or(("invalid_request".into(), "id required".into()))?;
         restore_unit::sanitize_unit_id(id).map_err(|error| ("id_invalid".into(), error))?;
-        if !cfg.restore_kinds.contains_key(kind) {
-            return Err((
-                "unknown_kind".into(),
-                format!("restore kind '{kind}' is not configured"),
-            ));
-        }
+        let participants = cfg.restore_kinds.get(kind).ok_or((
+            "unknown_kind".into(),
+            format!("restore kind '{kind}' is not configured"),
+        ))?;
         let VerifiedRestoreUnit {
             generation,
             entries,
             source,
             origin,
-        } = self.restore_unit_generation(params)?;
+        } = self.restore_unit_generation(params, participants)?;
         let Some(kf) = self.keystore.as_ref() else {
             return Err(("no_storage".into(), "no keystore home".into()));
         };
@@ -318,6 +364,7 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Restore)?;
+        let target_root = restore_target_root(params)?;
         let Some(ks) = self.enrollment_checked()? else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         };
@@ -327,13 +374,6 @@ impl EngramState {
         };
         let Some(kf) = self.keystore.as_ref() else {
             return Err(("no_storage".into(), "no keystore home".into()));
-        };
-        let target_root = match params.get("targetRoot") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(value) => Some(value.as_str().ok_or((
-                "invalid_request".into(),
-                "targetRoot must be a string".into(),
-            ))?),
         };
         let requested_paths = parse_restore_paths(params)?;
         let seq = params["generation"].as_u64();
@@ -810,7 +850,13 @@ impl EngramState {
         for entry in &entries {
             plan.extend(
                 run.plan_entry(&entry.entry_id)
-                    .map_err(|e| ("restore_failed".to_string(), format!("plan: {e:?}")))?,
+                    .map_err(|error| match error {
+                        engram_core::restore::RestoreError::UnsupportedReparsePoint {
+                            path,
+                            tag,
+                        } => unsupported_reparse_point_refusal(&path, tag),
+                        other => ("restore_failed".to_string(), format!("plan: {other:?}")),
+                    })?,
             );
         }
         journal.detail.consented_plan.clone_from(&plan);
@@ -903,6 +949,7 @@ impl EngramState {
         }
 
         let mut installed = Vec::new();
+        let mut cleanup_pending = Vec::new();
         let mut retained_unconsented_data = Vec::new();
         for entry in &entries {
             // Installing is the durable handoff: from its first journal
@@ -931,7 +978,15 @@ impl EngramState {
                             cleanup.disarm();
                         }
                     },
-                    &|_| Ok(()),
+                    &|_| {
+                        #[cfg(test)]
+                        RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+                            if let Some(hook) = hook.borrow_mut().as_mut() {
+                                hook(&entry.entry_id, &run.scratch_dirs[&entry.entry_id]);
+                            }
+                        });
+                        Ok(())
+                    },
                 )
                 .map_err(|error| restore_install_refusal(&entry.entry_id, error, &installed))?;
             if let Some(retained) = outcome.retained_unconsented_data {
@@ -941,19 +996,26 @@ impl EngramState {
                     "unconsentedPaths": retained.unconsented_paths,
                 }));
             }
+            if let Some(error) = outcome.cleanup_error {
+                eprintln!(
+                    "engram: restore {restore_hex} committed {}; undo retirement pending: {error}",
+                    entry.entry_id
+                );
+                cleanup_pending.push(entry.entry_id.clone());
+            }
             installed.push(entry.entry_id.clone());
         }
-        // Every entry is Committed and its undo tree retired, both recorded
-        // before this point, so the work directory now holds only empty `tmp`
-        // and `undo` trees. Removing it last keeps the journal's crash ordering:
-        // a crash before this line leaves a directory the boot sweep removes.
-        // Anything unexpected in it (such as an undo tree kept for safety) is
-        // refused and left in place.
-        if let Err(error) = engram_core::restore::remove_finished_work_dir(
-            &kf.data_dir().join("restore"),
-            &restore_hex,
-        ) {
-            eprintln!("engram: restore {restore_hex} left its work directory in place: {error:?}");
+        // Keep the work directory available for boot recovery when undo is
+        // still pending. The remover also preserves retained safety copies.
+        if cleanup_pending.is_empty() {
+            if let Err(error) = engram_core::restore::remove_finished_work_dir(
+                &kf.data_dir().join("restore"),
+                &restore_hex,
+            ) {
+                eprintln!(
+                    "engram: restore {restore_hex} left its work directory in place: {error:?}"
+                );
+            }
         }
 
         let backup_locations: std::collections::BTreeMap<_, _> = run
@@ -963,25 +1025,26 @@ impl EngramState {
             .collect();
         self.sweep_restore_retention(unix_now_secs())
             .log("restore completion");
-        Ok(echo_restore_paths(
-            json!({
-                "generation": generation_label,
-                "origin": origin.json(),
-                "warnings": origin_warnings,
-                "restored": installed,
-                "plan": plan_json,
-                "report": report,
-                "preRestoreBackup": backup_locations.values().next(),
-                "preRestoreBackups": backup_locations,
-                "retainedUnconsentedData": retained_unconsented_data,
-                "detail": if retained_unconsented_data.is_empty() {
-                    "restored; §9 journal in the module store"
-                } else {
-                    "restored; unconsented pre-restore data retained at the reported path"
-                },
-            }),
-            requested_paths.as_deref(),
-        ))
+        let mut result = json!({
+            "generation": generation_label,
+            "origin": origin.json(),
+            "warnings": origin_warnings,
+            "restored": installed,
+            "plan": plan_json,
+            "report": report,
+            "preRestoreBackup": backup_locations.values().next(),
+            "preRestoreBackups": backup_locations,
+            "retainedUnconsentedData": retained_unconsented_data,
+            "detail": if retained_unconsented_data.is_empty() {
+                "restored; §9 journal in the module store"
+            } else {
+                "restored; unconsented pre-restore data retained at the reported path"
+            },
+        });
+        if !cleanup_pending.is_empty() {
+            result["cleanupPending"] = json!(cleanup_pending);
+        }
+        Ok(echo_restore_paths(result, requested_paths.as_deref()))
     }
 }
 

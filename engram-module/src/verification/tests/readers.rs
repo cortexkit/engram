@@ -40,6 +40,40 @@ mod module_reader_tests {
     }
 
     #[test]
+    fn restore_small_unit_loads_only_participant_pieces() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (home, mut state, row) = two_groups();
+        let root = pieced_root_for_row(&state, &row);
+        let beta = root
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == "beta/state")
+            .unwrap();
+        let beta_piece = &root.pieces[beta.spans[0].piece as usize];
+        std::fs::remove_file(staging_dir_of(&state, &row).join(hex16(&beta_piece.object_id)))
+            .unwrap();
+        let config_path = home.join("unit-config.json");
+        std::fs::write(
+            &config_path,
+            json!({"restoreKinds": [{"kind": "fixture", "participants": [
+                {"module": "alpha", "paths": ["data.bin"], "source": "deliberately-absent"}
+            ]}]})
+            .to_string(),
+        )
+        .unwrap();
+        state.settings = settings::Current::for_test(config::load(&config_path).unwrap().unwrap());
+        // Reaching the configured source check proves alpha authenticated and
+        // materialized without needing beta's missing piece or a live owner.
+        let error = state
+            .restore_unit(&json!({"generation": row.device_seq, "kind": "fixture", "id": "test"}))
+            .unwrap_err();
+        assert_eq!(error.0, "materialization_failed", "{error:?}");
+        assert!(error.1.contains("source path is absent"), "{error:?}");
+        drop(state);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn restore_run_fetches_only_selected_pieces_and_resolves_paths_before_loading() {
         let _kdf_slot = crate::test_support::kdf();
         let (home, state, row) = two_groups();
@@ -309,15 +343,14 @@ mod module_reader_tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
-    #[test]
-    fn legacy_unpieced_generation_still_verifies_restores_exports_and_serves_head_readers() {
-        let _kdf_slot = crate::test_support::kdf();
-        let fixture = MixedGeneration::new();
+    fn stage_legacy_generation(
+        fixture: &MixedGeneration,
+        entries: &[engram_core::commit::Entry],
+    ) -> (u64, PathBuf) {
         let state = &fixture.state;
         let ks = state.enrollment().unwrap();
         let kf = state.keystore.as_ref().unwrap();
         let store = state.store.as_ref().unwrap();
-        let entries = local_generation_manifest_entries(&fixture.row, kf, &ks).unwrap();
         let reservation = store.reserve_generation().unwrap();
         let seq = reservation.device_seq();
         let mut header = staged_manifest_commit(state, &fixture.row).header;
@@ -325,7 +358,7 @@ mod module_reader_tests {
         header.writer_device_seq = seq;
         let commit = engram_core::commit::SignedCommit::build(
             header,
-            &entries,
+            entries,
             &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
         )
         .unwrap();
@@ -343,7 +376,7 @@ mod module_reader_tests {
             &ks.bmk_for_epoch(context.key_epoch).unwrap(),
             &context,
             &[0xa6; 24],
-            &commit.to_manifest_plaintext(&entries).unwrap(),
+            &commit.to_manifest_plaintext(entries).unwrap(),
         )
         .unwrap();
         let staging = kf.data_dir().join("staging").join(hex16(&pub_id));
@@ -369,6 +402,56 @@ mod module_reader_tests {
                 None,
             )
             .unwrap();
+        (seq, staging)
+    }
+
+    #[test]
+    fn restore_small_full_verify_checks_multi_reference_item_in_manifest_order() {
+        let _kdf_slot = crate::test_support::kdf();
+        for wrong_length in [false, true] {
+            let fixture = MixedGeneration::new();
+            let state = &fixture.state;
+            let ks = state.enrollment().unwrap();
+            let kf = state.keystore.as_ref().unwrap();
+            let mut entries = local_generation_manifest_entries(&fixture.row, kf, &ks).unwrap();
+            let item = entries
+                .iter_mut()
+                .flat_map(|entry| entry.items.iter_mut())
+                .find(|item| item.data.len() > 1)
+                .expect("fixture contains a multi-reference item");
+            if wrong_length {
+                item.raw_len += 1;
+            } else {
+                item.data.swap(0, 1);
+            }
+            let item_path = item.path.clone();
+            let (generation, _) = stage_legacy_generation(&fixture, &entries);
+            let sample = state
+                .backup_verify(&json!({"generation": generation, "sample": 1000}))
+                .unwrap();
+            assert_eq!(sample["ok"], true, "{sample}");
+            let full = state
+                .backup_verify(&json!({"generation": generation}))
+                .unwrap();
+            assert_eq!(full["ok"], false, "{full}");
+            assert_eq!(full["chunksChecked"], sample["chunksChecked"]);
+            let failures = full["failures"].as_array().unwrap();
+            assert_eq!(failures.len(), 1, "{full}");
+            assert_eq!(failures[0]["path"], item_path);
+            assert_eq!(failures[0]["kind"], "integrity");
+        }
+    }
+
+    #[test]
+    fn legacy_unpieced_generation_still_verifies_restores_exports_and_serves_head_readers() {
+        let _kdf_slot = crate::test_support::kdf();
+        let fixture = MixedGeneration::new();
+        let state = &fixture.state;
+        let ks = state.enrollment().unwrap();
+        let kf = state.keystore.as_ref().unwrap();
+        let store = state.store.as_ref().unwrap();
+        let entries = local_generation_manifest_entries(&fixture.row, kf, &ks).unwrap();
+        let (seq, staging) = stage_legacy_generation(&fixture, &entries);
         let row = store.generation(Some(seq)).unwrap().unwrap();
         assert_eq!(
             state.backup_verify(&json!({"generation": seq})).unwrap()["ok"],

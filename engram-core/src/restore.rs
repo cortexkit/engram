@@ -29,6 +29,10 @@ use crate::commit::{DataRef, Entry, ObjRef};
 use crate::envelope::ObjectType;
 use crate::private_fs::hex as hex_id;
 
+#[cfg(windows)]
+#[path = "restore_reparse.rs"]
+mod restore_reparse;
+
 #[cfg(test)]
 const ABSENT_MARKER: &str = ".engram-was-absent";
 const INCOMPLETE_ABSENT_UNDO_SUFFIX: &str = ".engram-absent-incomplete";
@@ -118,6 +122,10 @@ use page_db::restore_page_db_with_mode;
 
 #[derive(Debug)]
 pub enum RestoreError {
+    UnsupportedReparsePoint {
+        path: PathBuf,
+        tag: u32,
+    },
     Io(std::io::Error),
     /// Prepared plaintext no longer matches the verified materialization.
     PreparedContentChanged {
@@ -750,8 +758,8 @@ fn page_map_row(
 #[path = "restore/verification.rs"]
 mod verification;
 pub use verification::{
-    describe_verify_error, plan_entry_verification, verify_object, verify_objects, EntryVerifyPlan,
-    VerifyFailure, VerifyObject, VerifyRange,
+    describe_verify_error, plan_entry_verification, verify_multi_reference_items, verify_object,
+    verify_objects, EntryVerifyPlan, VerifyFailure, VerifyObject, VerifyRange,
 };
 
 /// Choose `count` of `len` positions spread evenly across the range: the
@@ -1105,6 +1113,8 @@ pub struct RetainedUnconsentedData {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstallOutcome {
     pub retained_unconsented_data: Option<RetainedUnconsentedData>,
+    /// The entry is committed, but boot must retry retiring its undo data.
+    pub cleanup_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1176,13 +1186,39 @@ fn fingerprint_bytes(domain: &[u8], content: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-fn fingerprint_path(path: &Path) -> std::io::Result<Option<PathFingerprint>> {
+fn fingerprint_path(path: &Path) -> Result<Option<PathFingerprint>, RestoreError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+        Err(source) => {
+            return Err(RestoreError::TargetRead {
+                path: path.into(),
+                source,
+            })
+        }
     };
-    let (domain, content) = if crate::native_paths::is_link(&metadata) {
+    let is_link = target_is_link(path, &metadata)?;
+    fingerprint_node(path, &metadata, is_link)
+        .map(Some)
+        .map_err(|source| RestoreError::TargetRead {
+            path: path.into(),
+            source,
+        })
+}
+
+fn target_is_link(_path: &Path, metadata: &fs::Metadata) -> Result<bool, RestoreError> {
+    #[cfg(windows)]
+    return restore_reparse::is_name_surrogate(_path, metadata);
+    #[cfg(not(windows))]
+    Ok(crate::native_paths::is_link(metadata))
+}
+
+fn fingerprint_node(
+    path: &Path,
+    metadata: &fs::Metadata,
+    is_link: bool,
+) -> std::io::Result<PathFingerprint> {
+    let (domain, content) = if is_link {
         (
             b"symlink\0".as_slice(),
             fs::read_link(path)?.into_os_string().into_encoded_bytes(),
@@ -1204,10 +1240,10 @@ fn fingerprint_path(path: &Path) -> std::io::Result<Option<PathFingerprint>> {
                 .checked_add(count as u64)
                 .ok_or_else(|| std::io::Error::other("restore fingerprint length overflow"))?;
         }
-        return Ok(Some(PathFingerprint {
+        return Ok(PathFingerprint {
             digest: *hasher.finalize().as_bytes(),
             bytes,
-        }));
+        });
     } else {
         // Special nodes have no readable payload. Identify their kind and mode
         // without opening a FIFO or socket, which could block the restore.
@@ -1227,10 +1263,10 @@ fn fingerprint_path(path: &Path) -> std::io::Result<Option<PathFingerprint>> {
             )
         }
     };
-    Ok(Some(PathFingerprint {
+    Ok(PathFingerprint {
         digest: fingerprint_bytes(domain, &content),
         bytes: content.len() as u64,
-    }))
+    })
 }
 
 #[derive(Default)]
@@ -1402,6 +1438,58 @@ fn set_item_mode(path: &Path, mode: u16) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+static RESTORE_UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// Record the process umask obtained at startup, before any threads exist.
+/// Restore itself never changes or queries the process umask.
+#[cfg(unix)]
+pub fn cache_restore_umask(mask: impl Into<u32>) {
+    let _ = RESTORE_UMASK.set(mask.into());
+}
+
+#[cfg(unix)]
+fn restore_directory_modes(live: &Path, parked: Option<PathBuf>) -> std::io::Result<()> {
+    use std::{io::ErrorKind, os::unix::fs::PermissionsExt};
+
+    let default_mode = 0o755 & !RESTORE_UMASK.get().copied().unwrap_or(0);
+    let mut pending = vec![(live.to_path_buf(), parked)];
+    let mut modes = Vec::new();
+    while let Some((path, mut parked)) = pending.pop() {
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_dir() {
+            continue;
+        }
+        let mode = match parked.as_ref().map(fs::symlink_metadata) {
+            Some(Ok(meta)) if meta.is_dir() => meta.permissions().mode() & 0o7777,
+            Some(Err(error)) if error.kind() != ErrorKind::NotFound => return Err(error),
+            _ => {
+                // Do not consult descendants of a missing original, file, or link.
+                parked = None;
+                default_mode
+            }
+        };
+        for child in fs::read_dir(&path)? {
+            let child = child?;
+            if child.file_type()?.is_dir() {
+                pending.push((
+                    child.path(),
+                    parked.as_ref().map(|old| old.join(child.file_name())),
+                ));
+            }
+        }
+        if mode != metadata.permissions().mode() & 0o7777 {
+            modes.push((path, mode));
+        }
+    }
+    // Apply child modes first, keeping every parent traversable until its
+    // children are complete.
+    for (path, mode) in modes.into_iter().rev() {
+        crate::durability::set_directory_mode(&path, mode)?;
+    }
+    Ok(())
+}
+
 fn fingerprint_key(root: &Path, path: &Path) -> Result<String, RestoreError> {
     crate::native_paths::protocol_path(path.strip_prefix(root).expect("walk stays below root"))
         .ok_or_else(|| {
@@ -1413,25 +1501,6 @@ fn fingerprint_key(root: &Path, path: &Path) -> Result<String, RestoreError> {
 }
 
 fn fingerprint_tree(root: &Path) -> Result<BTreeMap<String, PathFingerprint>, RestoreError> {
-    match fs::symlink_metadata(root) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(source) => {
-            return Err(RestoreError::TargetRead {
-                path: root.into(),
-                source,
-            })
-        }
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => {
-            return Err(RestoreError::TargetRead {
-                path: root.into(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::NotADirectory,
-                    "restore target is not a directory",
-                ),
-            })
-        }
-    }
     let mut nodes = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -1440,17 +1509,17 @@ fn fingerprint_tree(root: &Path) -> Result<BTreeMap<String, PathFingerprint>, Re
             // A symlink is a leaf even when its target is a directory. This also
             // prevents a manifest link to '.' from revisiting the prepared tree.
             let metadata = fs::symlink_metadata(&path)?;
-            if metadata.is_dir() && !crate::native_paths::is_link(&metadata) {
+            let is_link = target_is_link(&path, &metadata)?;
+            if metadata.is_dir() && !is_link {
                 stack.push(path.clone());
             }
-            if let Some(fingerprint) =
-                fingerprint_path(&path).map_err(|source| RestoreError::TargetRead {
+            let fingerprint = fingerprint_node(&path, &metadata, is_link).map_err(|source| {
+                RestoreError::TargetRead {
                     path: path.clone(),
                     source,
-                })?
-            {
-                nodes.insert(fingerprint_key(root, &path)?, fingerprint);
-            }
+                }
+            })?;
+            nodes.insert(fingerprint_key(root, &path)?, fingerprint);
         }
     }
     Ok(nodes)
@@ -1460,33 +1529,43 @@ fn fingerprint_entry(
     entry_id: &str,
     root: &Path,
 ) -> Result<BTreeMap<String, PathFingerprint>, RestoreError> {
-    if let Some(basename) = crate::repo_backup::file_basename(entry_id) {
-        match fs::symlink_metadata(root) {
-            Ok(meta) if !meta.is_file() => {
-                return Err(RestoreError::ValidationFailed(format!(
-                    "{entry_id}: repo file target is not a regular file"
-                )))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(source) => {
-                return Err(RestoreError::TargetRead {
-                    path: root.into(),
-                    source,
-                })
-            }
-            _ => {}
-        }
-        return fingerprint_path(root)
-            .map(|fingerprint| {
-                fingerprint
-                    .into_iter()
-                    .map(|f| (basename.clone(), f))
-                    .collect()
+    let metadata = match fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(source) => {
+            return Err(RestoreError::TargetRead {
+                path: root.into(),
+                source,
             })
+        }
+    };
+    if target_is_link(root, &metadata)? {
+        return Err(RestoreError::SymlinkInPath {
+            path: root.into(),
+            link_target: fs::read_link(root).ok(),
+        });
+    }
+    if let Some(basename) = crate::repo_backup::file_basename(entry_id) {
+        if !metadata.is_file() {
+            return Err(RestoreError::ValidationFailed(format!(
+                "{entry_id}: repo file target is not a regular file"
+            )));
+        }
+        return fingerprint_node(root, &metadata, false)
+            .map(|fingerprint| BTreeMap::from([(basename, fingerprint)]))
             .map_err(|source| RestoreError::TargetRead {
                 path: root.into(),
                 source,
             });
+    }
+    if !metadata.is_dir() {
+        return Err(RestoreError::TargetRead {
+            path: root.into(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                "restore target is not a directory",
+            ),
+        });
     }
     fingerprint_tree(root)
 }
@@ -1533,12 +1612,7 @@ fn preimage_mismatches(
             } else {
                 fingerprint_key(root, &path)?
             };
-            let Some(fingerprint) =
-                fingerprint_path(&path).map_err(|source| RestoreError::TargetRead {
-                    path: path.clone(),
-                    source,
-                })?
-            else {
+            let Some(fingerprint) = fingerprint_path(&path)? else {
                 continue;
             };
             let covered = consented
@@ -2077,6 +2151,18 @@ impl RestoreRun<'_> {
         // VALIDATE (offline).
         match offline_validate(&live) {
             Ok(()) => {
+                #[cfg(unix)]
+                if let Err(error) =
+                    restore_directory_modes(&live, (!original_was_absent).then_some(undo))
+                {
+                    self.rollback_entry_against_plan(
+                        entry_id,
+                        Some(consented_plan),
+                        true,
+                        journal,
+                    )?;
+                    return Err(error.into());
+                }
                 journal.record(entry_id, RestoreState::ValidatedOffline)?;
             }
             Err(why) => {
@@ -2098,13 +2184,18 @@ impl RestoreRun<'_> {
         // restore's correctness, so it runs after the commit record and is
         // finished by recovery if it is interrupted.
         journal.record(entry_id, RestoreState::Committed)?;
-        Ok(InstallOutcome {
-            retained_unconsented_data: self.finish_commit(
-                entry_id,
-                Some(consented_plan),
-                Some(original_was_absent),
-            )?,
-        })
+        Ok(
+            match self.finish_commit(entry_id, Some(consented_plan), Some(original_was_absent)) {
+                Ok(retained_unconsented_data) => InstallOutcome {
+                    retained_unconsented_data,
+                    cleanup_error: None,
+                },
+                Err(error) => InstallOutcome {
+                    retained_unconsented_data: None,
+                    cleanup_error: Some(format!("{error:?}")),
+                },
+            },
+        )
     }
 
     fn publish_absent_undo(
@@ -2170,7 +2261,7 @@ impl RestoreRun<'_> {
         // tree's whole path before reading, retiring, or renaming anything.
         refuse_symlinks_beneath(self.scratch_dir(entry_id), &undo)?;
         let mut changed = ChangedDirectories::default();
-        if !undo.exists() {
+        if !undo.try_exists()? {
             // A crash can retire undo before removing its separate absence
             // marker. Committed recovery must finish that bookkeeping as well.
             self.clear_absence_marker(entry_id)?;
@@ -2266,7 +2357,6 @@ impl RestoreRun<'_> {
             .targets
             .get(entry_id)
             .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?;
-        refuse_symlinks_beneath(live, live)?;
         refuse_symlinks_beneath(self.scratch_dir(entry_id), &tmp)?;
         let target_nodes = fingerprint_entry(entry_id, live)?;
         // Prepared plaintext can change after prepare returns, so planning
@@ -2646,6 +2736,10 @@ mod native_tests;
 #[cfg(test)]
 #[path = "restore_install_tests.rs"]
 mod install_tests;
+
+#[cfg(all(test, unix))]
+#[path = "restore/directory_mode_tests.rs"]
+mod directory_mode_tests;
 
 #[cfg(test)]
 mod tests {

@@ -122,6 +122,16 @@ pub(crate) fn main() -> Result<(), ModuleError> {
         return Ok(());
     }
 
+    #[cfg(unix)]
+    {
+        use rustix::{fs::Mode, process::umask};
+        // POSIX reads the old mask by changing it. Restore it immediately,
+        // before building the runtime and starting any worker threads.
+        let mask = umask(Mode::from_bits_truncate(0o777));
+        umask(mask);
+        engram_core::restore::cache_restore_umask(mask.bits());
+    }
+
     run_to_completion(async {
         let config = ModuleConfig::from_env()?;
         run(config).await
@@ -786,7 +796,7 @@ pub(crate) async fn send_route_error(
             error["stream"] = offset["stream"].clone();
         }
     }
-    if code == "target_in_use" {
+    if matches!(code, "target_in_use" | "target_unsupported_reparse_point") {
         if let Ok(refusal) = serde_json::from_str::<serde_json::Value>(message) {
             error["message"] = refusal["message"].clone();
             error["detail"] = json!({ "path": refusal["path"].clone() });

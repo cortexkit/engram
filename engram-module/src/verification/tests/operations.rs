@@ -27,7 +27,10 @@ fn scheduled_verify_cloud_read_errors_are_inconclusive_but_missing_or_corrupt_ob
         }
     }
 
-    for (index, fault) in [500, 503, 0, 404, 200, 403].into_iter().enumerate() {
+    for (index, fault) in [500, 503, 0, 404, 200, 401, 403, 429]
+        .into_iter()
+        .enumerate()
+    {
         *state.verify_cloud_override.lock().unwrap() = Some(Arc::new(FaultCloud {
             directory: Arc::clone(&fixture.cloud),
             object_id: map,
@@ -35,7 +38,7 @@ fn scheduled_verify_cloud_read_errors_are_inconclusive_but_missing_or_corrupt_ob
         }));
         let now = 1_900_000_000 + index as u64 * SCHEDULED_VERIFY_INTERVAL_SECS;
         let row = state.scheduled_verify_tick(&json!({}), now, true).unwrap();
-        let unavailable = matches!(fault, 500 | 503 | 0);
+        let unavailable = matches!(fault, 500 | 503 | 0 | 401 | 403 | 429);
         assert_eq!(
             row.outcome,
             if unavailable {
@@ -86,7 +89,7 @@ fn scheduled_verify_cloud_read_errors_are_inconclusive_but_missing_or_corrupt_ob
 
     // The manifest is fetched before per-entry failures can be collected.
     // Its read errors must retain the same unavailable-versus-damage verdict.
-    for fault in [500, 404, 200] {
+    for fault in [500, 401, 403, 429, 404, 200] {
         *state.verify_cloud_override.lock().unwrap() = Some(Arc::new(FaultCloud {
             directory: Arc::clone(&fixture.cloud),
             object_id: fixture.row.manifest_object_id,
@@ -96,7 +99,7 @@ fn scheduled_verify_cloud_read_errors_are_inconclusive_but_missing_or_corrupt_ob
             state.run_scheduled_verify(&json!({}), fixture.row.device_seq, 1_900_000_000, true);
         assert_eq!(
             row.outcome,
-            if fault == 500 {
+            if matches!(fault, 500 | 401 | 403 | 429) {
                 engram_store::ScheduledVerifyOutcome::Inconclusive
             } else {
                 engram_store::ScheduledVerifyOutcome::Failed

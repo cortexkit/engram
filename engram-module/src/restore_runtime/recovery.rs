@@ -1,5 +1,11 @@
 use crate::*;
 
+fn restore_retirement_has_work(work: &Path) -> std::io::Result<bool> {
+    // A committed absence marker can outlive the removal of its empty undo.
+    Ok(restore_undo_root_has_entries(&work.join("undo"))?
+        || restore_undo_root_has_entries(&work.join("absence"))?)
+}
+
 impl EngramState {
     /// Remove restore scratch trees that cannot contain parked live data.
     /// Rows whose only state is Prepared mean installation never began. A missing journal is
@@ -185,37 +191,33 @@ impl EngramState {
                 {
                     Ok(work_dirs) => work_dirs,
                     // Old completed records may lack readable recovery metadata. If
-                    // no store-local undo remains, leave them untouched rather than
+                    // no store-local retirement work remains, leave them untouched rather than
                     // preventing startup; unreadable paths never authorize mutation.
                     Err(_)
                         if !needs_rollback
-                            && matches!(
-                                restore_undo_root_has_entries(&work_dir.join("undo")),
-                                Ok(false)
-                            ) =>
+                            && matches!(restore_retirement_has_work(&work_dir), Ok(false)) =>
                     {
                         return Ok(None)
                     }
                     Err(error) => return Err(error),
                 };
                 if !needs_rollback
-                    && work_dirs.iter().all(|work| {
-                        matches!(restore_undo_root_has_entries(&work.join("undo")), Ok(false))
-                    })
+                    && work_dirs
+                        .iter()
+                        .all(|work| matches!(restore_retirement_has_work(work), Ok(false)))
                 {
                     return Ok(None);
                 }
                 if !needs_rollback && work_dirs.iter().all(|work| work == &work_dir) {
                     // Validate IDs only when rollback or undo cleanup must act on
-                    // per-entry paths. A missing undo directory, or one that can be
-                    // listed and is empty, has no committed cleanup to perform.
-                    match restore_undo_root_has_entries(&work_dir.join("undo")) {
+                    // per-entry paths, including when only an absence marker remains.
+                    match restore_retirement_has_work(&work_dir) {
                         Ok(false) => return Ok(None),
                         Ok(true) => {}
                         Err(error) => {
                             validate_restore_journal_rows(restore_id, &rows)?;
                             return Err(ModuleError::Message(format!(
-                                "inspect restore run {} undo root for recovery: {error}",
+                                "inspect restore run {} undo root or absence markers for recovery: {error}",
                                 hex16(&restore_id)
                             )));
                         }

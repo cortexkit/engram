@@ -184,13 +184,20 @@ fn resolve_participant_plan(
 fn participant_entries(
     participant: &ResolvedParticipant,
     entries: &[Entry],
+    participants: &[ResolvedParticipant],
 ) -> Result<Vec<Entry>, (String, String)> {
     let owner_prefix = format!("{}/", participant.module);
     if let Some(paths) = &participant.paths {
-        for entry in entries
-            .iter()
-            .filter(|entry| !entry.entry_id.starts_with(&owner_prefix))
-        {
+        // Only participants' pieces are read; an unrelated module's piece
+        // must not be required to resolve a path for this owner.
+        for entry in entries.iter().filter(|entry| {
+            !entry.entry_id.starts_with(&owner_prefix)
+                && entry.entry_id.split_once('/').is_some_and(|(owner, _)| {
+                    participants
+                        .iter()
+                        .any(|participant| participant.module == owner)
+                })
+        }) {
             if let Some(item) = entry.items.iter().find(|item| paths.contains(&item.path)) {
                 return Err((
                     "entry_owner_mismatch".into(),
@@ -631,7 +638,7 @@ fn execute_with_caller(
     // an owner, so a foreign path cannot cause a partial cross-module handoff.
     let owned_entries = resolved_plan
         .iter()
-        .map(|participant| participant_entries(participant, entries))
+        .map(|participant| participant_entries(participant, entries, &resolved_plan))
         .collect::<Result<Vec<_>, _>>()?;
     let mut request_hasher = blake3::Hasher::new();
     request_hasher.update(b"engram/restore-unit/request-plan/v2");
@@ -1383,7 +1390,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_path_owned_by_another_module_is_refused_before_owner_calls() {
+    fn explicit_path_owned_only_by_a_nonparticipant_is_refused_as_missing() {
         let (store_dir, store) = store();
         let staging = store_dir.join("staging");
         let (entries, source) = fixture();
@@ -1401,10 +1408,35 @@ mod tests {
             &mut owners,
         )
         .unwrap_err();
-        assert_eq!(error.0, "entry_owner_mismatch");
+        assert_eq!(error.0, "materialization_failed");
         assert!(error.1.contains("subconscious-broca"));
-        assert!(error.1.contains("magic-context/state"));
+        assert!(error.1.contains("selected restore paths were not found"));
         assert!(error.1.contains("state/mc.sqlite3"));
+        assert!(owners.calls.is_empty());
+        assert!(!staging.join("restore-unit").exists());
+    }
+
+    #[test]
+    fn explicit_path_collision_between_participants_is_refused_before_owner_calls() {
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
+        let mut cfg = config();
+        cfg.restore_kinds.get_mut("session").unwrap()[0].paths =
+            Some(vec!["state/mc.sqlite3".into()]);
+        let mut owners = SimOwners::with(Vec::<(String, SimResponse)>::new());
+        let error = execute_with_caller(
+            &params(),
+            &cfg,
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "entry_owner_mismatch");
+        assert!(error.1.contains("magic-context/state"));
         assert!(owners.calls.is_empty());
         assert!(!staging.exists());
     }

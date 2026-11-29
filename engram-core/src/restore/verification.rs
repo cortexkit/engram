@@ -8,6 +8,7 @@ use crate::{
     envelope::ObjectType,
 };
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 /// One object a verification pass fetches and checks on its own.
 #[derive(Debug, Clone)]
@@ -149,6 +150,72 @@ pub fn plan_entry_verification(entry: &Entry, source: &dyn ChunkSource) -> Entry
         }
     }
     plan
+}
+
+/// Full verification also checks that each multi-reference item reassembles.
+/// The object plan groups ranges by object across an entry, which does not
+/// preserve an individual item's order if it reuses objects. Re-read those
+/// items in manifest order through a bounded window instead of buffering
+/// all their plaintext. Objects already reported bad cannot prove reassembly.
+pub fn verify_multi_reference_items(
+    entry: &Entry,
+    source: &dyn ChunkSource,
+    failed_objects: &BTreeSet<[u8; 16]>,
+) -> Vec<VerifyFailure> {
+    entry
+        .items
+        .iter()
+        .filter(|item| {
+            item.data.len() > 1
+                && item.data.iter().all(|data| {
+                    let (object, _, _, _) = data_ref_parts(data);
+                    !failed_objects.contains(&object.object_id)
+                })
+        })
+        .filter_map(|item| verify_reassembled_item(item, source).err())
+        .collect()
+}
+
+fn verify_reassembled_item(
+    item: &crate::commit::Item,
+    source: &dyn ChunkSource,
+) -> Result<(), VerifyFailure> {
+    let refs = item.data.iter().map(data_ref_parts);
+    let mut reads = super::ReadAhead::new(
+        source,
+        refs.clone()
+            .map(|(object, kind, _, _)| Some((object.clone(), kind))),
+    );
+    let cache = super::SlabCache::default();
+    let mut hasher = blake3::Hasher::new();
+    let mut len = 0u64;
+    let failure = |object_id, problem| VerifyFailure {
+        item_path: item.path.clone(),
+        object_id,
+        problem,
+    };
+    for (object, kind, offset, length) in refs {
+        let bytes = reads
+            .next_verified(source, &cache, object, kind)
+            .and_then(|bytes| match bytes {
+                Some(bytes) => Ok(bytes),
+                None => super::fetch_verified_object(source, object, kind).map(std::rc::Rc::new),
+            })
+            .map_err(|error| failure(object.object_id, describe_verify_error(&error)))?;
+        let range = data_piece_range(&bytes, offset, length, &item.path)
+            .map_err(|error| failure(object.object_id, describe_verify_error(&error)))?;
+        len = len
+            .checked_add(range.len() as u64)
+            .ok_or_else(|| failure(object.object_id, "reassembled item length overflows".into()))?;
+        hasher.update(range);
+    }
+    if len != item.raw_len || *hasher.finalize().as_bytes() != item.digest {
+        return Err(failure(
+            data_ref_parts(&item.data[0]).0.object_id,
+            "reassembled item does not match its manifest length or digest".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "capture-db")]

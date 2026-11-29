@@ -69,6 +69,32 @@ pub fn directory_barrier(directory: &Path) -> io::Result<()> {
     result.map_err(|source| unconfirmed(directory, source))
 }
 
+/// Publish a directory mode and make it durable on the same handle. The final
+/// mode may not let us reopen the directory after chmod.
+#[cfg(unix)]
+pub(crate) fn set_directory_mode(directory: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let metadata = std::fs::symlink_metadata(directory)?;
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "not a directory",
+        ));
+    }
+    let handle = File::open(directory)?;
+    let opened = handle.metadata()?;
+    if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
+        return Err(io::Error::other(
+            "directory changed before its mode could be set",
+        ));
+    }
+    handle.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    handle
+        .sync_all()
+        .map_err(|source| unconfirmed(directory, source))
+}
+
 #[cfg(test)]
 type TestBarrier = Box<dyn FnMut(&Path) -> io::Result<()>>;
 
@@ -154,6 +180,22 @@ fn replace_using(
 mod tests {
     use super::*;
     use std::{cell::RefCell, io::Write};
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_mode_barrier_accepts_a_restrictive_final_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path =
+            std::env::temp_dir().join(format!("engram-durability-mode-{}", std::process::id()));
+        crate::private_fs::create_dir(&path).unwrap();
+        set_directory_mode(&path, 0o100).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o100
+        );
+        std::fs::remove_dir(path).unwrap();
+    }
 
     #[test]
     fn publication_faults_preserve_state_and_commit_order() {

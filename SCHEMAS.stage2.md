@@ -161,7 +161,17 @@ tracked `.engram` files; neither retired key belongs in the managed document.
 An invalid delivery is reported by Engram without replacing the last usable
 settings. The daemon reports invalid edits it does not deliver.
 
-## Restore refusals
+## Restore replies and refusals
+
+A successful `restore.run` reply lists the committed entry IDs in `restored`.
+If undo retirement fails after a commit, the entry is still in `restored` and
+also appears in `cleanupPending` (an array of entry IDs). This field is absent
+when every entry's retirement succeeded. Startup recovery retries the cleanup;
+the restored entry does not need to be installed again.
+
+On Windows, `target_unsupported_reparse_point` refuses a plan containing a
+reparse point that is not a link, such as a cloud-file placeholder. The error
+names the node in `detail.path`.
 
 ### `target_in_use`
 

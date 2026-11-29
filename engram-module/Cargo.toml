@@ -52,6 +52,9 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 zeroize = { workspace = true, features = ["serde"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
 # Startup repair reapplies owner-only DACLs to existing engram-private files
 # with the shared primitive engram-core already uses for creation.
 [target.'cfg(windows)'.dependencies]
@@ -68,5 +71,4 @@ hpke = { workspace = true }
 nkeys = "0.4.5"
 rusqlite = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-rustix = { version = "1", features = ["process"] }
 subc-daemon = { workspace = true, features = ["test-support"] }

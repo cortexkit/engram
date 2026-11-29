@@ -2,6 +2,21 @@ use crate::test_support::*;
 use crate::*;
 
 #[test]
+fn restore_small_relative_target_root_is_refused_by_both_operations() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (home, state, generation, _, _) = restore_safety_fixture(false);
+    let request = json!({"generation": generation, "targetRoot": "relative", "kind": "not-configured", "id": "test", "dryRun": true});
+    for result in [state.restore_run(&request), state.restore_unit(&request)] {
+        let (code, detail) = result.unwrap_err();
+        assert_eq!(code, "invalid_request", "{detail}");
+        assert!(detail.contains("targetRoot"), "{detail}");
+        assert!(detail.contains("absolute"), "{detail}");
+    }
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn fleet_refuses_restore_derived_entry_key_collision_before_staging_or_generation() {
     let _kdf_slot = crate::test_support::kdf();
     let (data_home, state) = fleet_backup_test_fixture();

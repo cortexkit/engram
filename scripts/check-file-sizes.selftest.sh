@@ -55,12 +55,12 @@ expect_pass below-limit
 rm large.rs
 git rm --cached -q large.rs
 mkdir -p engram-core/src
-make_lines engram-core/src/staging.rs 6098
+make_lines engram-core/src/staging.rs 6071
 git add engram-core/src/staging.rs
 expect_pass exception-at-ceiling
-make_lines engram-core/src/staging.rs 6099
-expect_fail exception-over-ceiling 'engram-core/src/staging.rs: 6099 lines, ceiling 6098'
-make_lines engram-core/src/staging.rs 6097
+make_lines engram-core/src/staging.rs 6072
+expect_fail exception-over-ceiling 'engram-core/src/staging.rs: 6072 lines, ceiling 6071'
+make_lines engram-core/src/staging.rs 6070
 output="$("$checker")"
 if [[ "$output" != *'ceiling can be lowered'* ]]; then
   echo 'self-test FAILED: shrinking an exception should suggest lowering its ceiling' >&2
@@ -82,6 +82,6 @@ expect_pass untracked-file
 printf 'last line' >> engram-core/src/staging.rs
 expect_pass unterminated-line-at-ceiling
 printf '\nanother' >> engram-core/src/staging.rs
-expect_fail unterminated-line-over-ceiling 'engram-core/src/staging.rs: 6099 lines, ceiling 6098'
+expect_fail unterminated-line-over-ceiling 'engram-core/src/staging.rs: 6072 lines, ceiling 6071'
 echo 'all file size self-tests passed'
 finished=1

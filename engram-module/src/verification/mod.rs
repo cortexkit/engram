@@ -37,7 +37,8 @@ impl CloudObjectReader for cloud::CloudTarget {
 impl From<cloud::CloudError> for CloudReadError {
     fn from(error: cloud::CloudError) -> Self {
         match error {
-            cloud::CloudError::Http(_) | cloud::CloudError::Rejected(500..=599, _) => {
+            cloud::CloudError::Http(_)
+            | cloud::CloudError::Rejected(401 | 403 | 429 | 500..=599, _) => {
                 Self::Unavailable(format!("{error:?}"))
             }
             _ => Self::Other(format!("{error:?}")),
@@ -474,7 +475,9 @@ impl EngramState {
         for entry in &entries {
             let plan = engram_core::restore::plan_entry_verification(entry, &source);
             map_objects += plan.map_objects_checked;
+            let mut failed_objects = std::collections::BTreeSet::new();
             for planned in plan.failures {
+                failed_objects.insert(planned.object_id);
                 failures.push(source.failure(
                     &entry.entry_id,
                     &planned.item_path,
@@ -527,13 +530,30 @@ impl EngramState {
                         }
                         // The failure names the item whose bytes failed, which for
                         // a pack is the member, not the first item of the pack.
-                        Err(failed) => failures.push(source.failure(
-                            &entry.entry_id,
-                            &failed.item_path,
-                            &failed.object_id,
-                            failed.problem,
-                        )),
+                        Err(failed) => {
+                            failed_objects.insert(failed.object_id);
+                            failures.push(source.failure(
+                                &entry.entry_id,
+                                &failed.item_path,
+                                &failed.object_id,
+                                failed.problem,
+                            ));
+                        }
                     }
+                }
+            }
+            if sample_per_entry.is_none() {
+                for failed in engram_core::restore::verify_multi_reference_items(
+                    entry,
+                    &source,
+                    &failed_objects,
+                ) {
+                    failures.push(source.failure(
+                        &entry.entry_id,
+                        &failed.item_path,
+                        &failed.object_id,
+                        failed.problem,
+                    ));
                 }
             }
             checked += entry_checked;
