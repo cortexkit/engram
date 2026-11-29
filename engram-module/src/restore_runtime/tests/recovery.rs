@@ -1185,12 +1185,99 @@ fn restore_recovery_before_park_leaves_zero_unrecovered_runs() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+fn seed_shared_startup_restore(
+    store: &engram_store::EngramStore,
+    restore_id: [u8; 16],
+    entry_id: &str,
+    mut detail: RestoreJournalDetail,
+    phase: &str,
+) {
+    use engram_core::restore::{RestoreJournal, RestoreState};
+    let (plan, preparation) = startup_restore_proofs(entry_id);
+    detail.consented_plan = plan;
+    store.delete_restore_run(restore_id).unwrap();
+    let mut journal = StoreJournal {
+        store,
+        restore_id,
+        detail,
+    };
+    journal
+        .record_preparation(entry_id, RestoreState::Prepared, preparation)
+        .unwrap();
+    let state = match phase {
+        "prepared" => RestoreState::Prepared,
+        "installing" => RestoreState::Installing,
+        "installed" => RestoreState::Installed,
+        "validated_offline" => RestoreState::ValidatedOffline,
+        "committed" => RestoreState::Committed,
+        _ => panic!("unknown phase {phase}"),
+    };
+    journal.record(entry_id, state).unwrap();
+}
+
+fn upgrade_startup_fixture_to_shared(
+    descriptor: &cortexkit_store_types::StorageDescriptor,
+    restore_id: [u8; 16],
+) {
+    let store = engram_store::EngramStore::open(descriptor).unwrap();
+    let row = store.restore_rows(restore_id).unwrap().remove(0);
+    let detail = serde_json::from_slice(row.detail_blob.as_ref().unwrap()).unwrap();
+    seed_shared_startup_restore(&store, restore_id, &row.entry_id, detail, &row.state);
+}
+
+#[test]
+fn ambiguous_restore_health_names_paths_and_manual_repair_allows_startup() {
+    let _kdf_slot = crate::test_support::kdf();
+    let id = [0x49; 16];
+    let (path, descriptor, live) = startup_restore_fixture(id, "installed", true, true);
+    upgrade_startup_fixture_to_shared(&descriptor, id);
+    let work = path.join("restore").join(hex16(&id));
+    let undo = work.join("undo/configs_tree");
+    let temp = work.join("tmp/configs_tree");
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(temp.join("kept"), b"temporary content").unwrap();
+    std::fs::write(live.join("data.bin"), b"owner wrote here").unwrap();
+
+    let state = startup_restore_state(&path, &descriptor);
+    state.recover_pending_restore_runs().unwrap();
+    let (health, detail, _) = state.health_report();
+    assert_eq!(health, HealthStatus::Degraded);
+    for name in [
+        "configs/tree",
+        &live.to_string_lossy(),
+        &undo.to_string_lossy(),
+        &temp.to_string_lossy(),
+    ] {
+        assert!(detail.contains(name), "health should name {name}: {detail}");
+    }
+    assert!(!boot_recovery_allows_work(&state, Ok(())).unwrap());
+    drop(state);
+
+    std::fs::rename(&live, path.join("saved-live")).unwrap();
+    std::fs::rename(&undo, &live).unwrap();
+    std::fs::rename(&temp, path.join("saved-temp")).unwrap();
+    let state = startup_restore_state(&path, &descriptor);
+    state.recover_pending_restore_runs().unwrap();
+    assert!(boot_recovery_allows_work(&state, Ok(())).unwrap());
+    assert_eq!(
+        state.store.as_ref().unwrap().restore_rows(id).unwrap()[0].state,
+        "rolled_back"
+    );
+    assert_eq!(
+        std::fs::read(live.join("data.bin")).unwrap(),
+        b"pre-restore data"
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn restore_recovery_continues_after_bad_run() {
     let _kdf_slot = crate::test_support::kdf();
     let bad = [0x01; 16];
     let good = [0x02; 16];
     let (path, descriptor, live) = startup_restore_fixture(good, "installed", true, true);
+    upgrade_startup_fixture_to_shared(&descriptor, good);
     let store = engram_store::EngramStore::open(&descriptor).unwrap();
     store
         .put_restore_state(&engram_store::RestoreRow {
@@ -1334,11 +1421,15 @@ fn legacy_and_shared_restore_plans_recover_every_crash_state() {
             let (path, descriptor, live) =
                 startup_restore_fixture(restore_id, phase, phase != "prepared", true);
             if phase == "installing" {
-                std::fs::remove_dir_all(&live).unwrap();
+                let temp = path
+                    .join("restore")
+                    .join(hex16(&restore_id))
+                    .join("tmp/configs_tree");
+                std::fs::create_dir_all(temp.parent().unwrap()).unwrap();
+                std::fs::rename(&live, temp).unwrap();
             }
             let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
-            // Seed a real consented preimage so recovery must read the
-            // journal's plan rather than treating the run as planless.
+            // Use the same preimage proof in the legacy row and shared formats.
             let blob: Vec<u8> = conn
                 .query_row(
                     "SELECT detail_blob FROM restore_journal WHERE restore_id=?1",
@@ -1346,25 +1437,16 @@ fn legacy_and_shared_restore_plans_recover_every_crash_state() {
                     |row| row.get(0),
                 )
                 .unwrap();
-            let mut detail: RestoreJournalDetail = serde_json::from_slice(&blob).unwrap();
-            detail
-                .consented_plan
-                .push(engram_core::restore::PlannedChange {
-                    entry_id: "configs/tree".into(),
-                    path: "data.bin".into(),
-                    action: engram_core::restore::PlannedAction::Replace,
-                    bytes: 13,
-                    target_fingerprint: Some(*blake3::hash(b"file\0pre-restore data").as_bytes()),
-                });
-            let blob = serde_json::to_vec(&detail).unwrap();
             if shared {
+                let preparation =
+                    serde_json::to_vec(&startup_restore_proofs("configs/tree").1).unwrap();
                 conn.execute(
                         "INSERT INTO restore_run_details(restore_id,detail_blob,plan_recorded) VALUES(?1,?2,1)",
                         rusqlite::params![restore_id,blob],
                     ).unwrap();
                 conn.execute(
-                    "UPDATE restore_journal SET detail_blob=NULL WHERE restore_id=?1",
-                    [restore_id],
+                    "UPDATE restore_journal SET detail_blob=?2 WHERE restore_id=?1",
+                    rusqlite::params![restore_id, preparation],
                 )
                 .unwrap();
             } else {
@@ -1377,7 +1459,9 @@ fn legacy_and_shared_restore_plans_recover_every_crash_state() {
             drop(conn);
             let state = startup_restore_state(&path, &descriptor);
             state.recover_pending_restore_runs().unwrap();
-            let expected: &[u8] = if matches!(phase, "prepared" | "committed") {
+            // Old rows can prove the original but not that live is prepared.
+            let ambiguous = !shared && matches!(phase, "installed" | "validated_offline");
+            let expected: &[u8] = if ambiguous || matches!(phase, "prepared" | "committed") {
                 b"restored data"
             } else {
                 b"pre-restore data"
@@ -1398,9 +1482,17 @@ fn legacy_and_shared_restore_plans_recover_every_crash_state() {
                 match phase {
                     "prepared" => "prepared",
                     "committed" => "committed",
+                    _ if ambiguous => phase,
                     _ => "rolled_back",
                 }
             );
+            if ambiguous {
+                let undo = path
+                    .join("restore")
+                    .join(hex16(&restore_id))
+                    .join("undo/configs_tree/data.bin");
+                assert_eq!(std::fs::read(undo).unwrap(), b"pre-restore data");
+            }
             drop(state);
             std::fs::remove_dir_all(path).unwrap();
         }
@@ -1428,7 +1520,9 @@ fn target_sibling_journal_recovers_every_crash_state_and_expires_backups() {
         if parked {
             std::fs::rename(&legacy, &scratch).unwrap();
             if phase == "installing" {
-                std::fs::remove_dir_all(&live).unwrap();
+                let temp = scratch.join("tmp/configs_tree");
+                std::fs::create_dir_all(temp.parent().unwrap()).unwrap();
+                std::fs::rename(&live, temp).unwrap();
             }
         } else {
             std::fs::create_dir_all(scratch.join("tmp/configs_tree")).unwrap();
@@ -1441,23 +1535,7 @@ fn target_sibling_journal_recovers_every_crash_state_and_expires_backups() {
         detail
             .scratch_dirs
             .insert(row.entry_id.clone(), scratch.clone());
-        let mut journal = StoreJournal {
-            store: &store,
-            restore_id,
-            detail,
-        };
-        engram_core::restore::RestoreJournal::record(
-            &mut journal,
-            &row.entry_id,
-            match phase {
-                "prepared" => engram_core::restore::RestoreState::Prepared,
-                "installing" => engram_core::restore::RestoreState::Installing,
-                "installed" => engram_core::restore::RestoreState::Installed,
-                "validated_offline" => engram_core::restore::RestoreState::ValidatedOffline,
-                _ => engram_core::restore::RestoreState::Committed,
-            },
-        )
-        .unwrap();
+        seed_shared_startup_restore(&store, restore_id, &row.entry_id, detail, phase);
         drop(store);
         let state = startup_restore_state(&path, &descriptor);
         state.recover_pending_restore_runs().unwrap();
@@ -1720,7 +1798,6 @@ async fn startup_recovers_workspace_targets_without_current_workspace_config() {
     )
     .unwrap();
     let store = engram_store::EngramStore::open(&descriptor).unwrap();
-    store.delete_restore_run(restore_id).unwrap();
     let detail = RestoreJournalDetail {
         paths: None,
         target_root: path.join("wrong-legacy-destination"),
@@ -1730,14 +1807,7 @@ async fn startup_recovers_workspace_targets_without_current_workspace_config() {
         targets: std::collections::BTreeMap::from([(id.into(), live.clone())]),
         preparations: Default::default(),
     };
-    store
-        .put_restore_state(&engram_store::RestoreRow {
-            restore_id,
-            entry_id: id.into(),
-            state: "installed".into(),
-            detail_blob: Some(serde_json::to_vec(&detail).unwrap()),
-        })
-        .unwrap();
+    seed_shared_startup_restore(&store, restore_id, id, detail, "installed");
     drop(store);
     drive_production_startup(&descriptor).await;
     assert_eq!(
@@ -2190,6 +2260,7 @@ async fn startup_rolls_back_installed_restore_to_pre_restore_bytes() {
     let restore_id = [0xA1; 16];
     let (path, descriptor, live_entry) =
         startup_restore_fixture(restore_id, "installed", true, true);
+    upgrade_startup_fixture_to_shared(&descriptor, restore_id);
 
     drive_production_startup(&descriptor).await;
 

@@ -60,10 +60,11 @@ fn failed_initial_rename_rolls_back_only_with_matching_live_preimage() {
                 if entry_id == "m" && path == undo)
             );
             assert_eq!(journal.0["m"], RestoreState::Installing);
-            assert!(matches!(
-                run.recover(&plan, &mut journal),
-                Err(RestoreError::UndoUnavailable { .. })
-            ));
+            // Missing undo is ambiguous at boot, not a run-wide error.
+            assert_eq!(
+                run.recover(&plan, &mut journal).unwrap().ambiguous_entries,
+                ["m"]
+            );
             assert_eq!(fs::read(live.join("original")).unwrap(), b"owner write");
         } else {
             assert!(matches!(error, RestoreError::Io(source)
@@ -157,7 +158,16 @@ fn rollback_failures_preserve_original_and_recovery_converges() {
         assert_eq!(live.exists(), fail_removal);
         assert!(!live.join("new").exists());
         let recovered = run.recover(&plan, &mut journal).unwrap();
-        assert_eq!(recovered.rolled_back, ["m"]);
+        // The interrupted in-run removal left no exact prepared tree in live
+        // or temp, so boot leaves undo parked until the operator restores it.
+        assert_eq!(recovered.ambiguous_entries, ["m"]);
+        assert_eq!(journal.0["m"], RestoreState::Installed);
+        assert_eq!(fs::read(undo.join("nested/original")).unwrap(), original);
+        if fail_removal {
+            fs::rename(&live, work.join("saved-live")).unwrap();
+        }
+        fs::rename(&undo, &live).unwrap();
+        assert_eq!(run.recover(&plan, &mut journal).unwrap().rolled_back, ["m"]);
         assert_eq!(journal.0["m"], RestoreState::RolledBack);
         assert_eq!(fs::read(live.join("nested/original")).unwrap(), original);
         assert!(!undo.exists());

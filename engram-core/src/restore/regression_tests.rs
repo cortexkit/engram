@@ -235,15 +235,35 @@ fn recovery_attempts_later_entries_after_io_failure() {
     let work = tempdir("recover-all");
     let source = MemSource(Default::default());
     let run = run(&work, &source);
-    fs::create_dir_all(work.join("absence/e")).unwrap();
-    fs::create_dir_all(work.join("undo/e")).unwrap();
-    fs::create_dir_all(work.join("undo/z")).unwrap();
-    fs::write(work.join("undo/z/original"), b"old").unwrap();
+    let mut plan = Vec::new();
+    for id in ["e", "z"] {
+        let live = &run.targets[id];
+        fs::create_dir_all(live).unwrap();
+        fs::write(live.join("original"), b"old").unwrap();
+        fs::create_dir_all(run.temp_root(id).unwrap()).unwrap();
+        plan.extend(run.plan_entry(id).unwrap());
+        let undo = run.undo_root(id).unwrap();
+        fs::create_dir_all(undo.parent().unwrap()).unwrap();
+        fs::rename(live, undo).unwrap();
+    }
     let mut journal = MemJournal::from(BTreeMap::from([
-        ("e".into(), RestoreState::Installed),
-        ("z".into(), RestoreState::Installed),
+        ("e".into(), RestoreState::Installing),
+        ("z".into(), RestoreState::Installing),
     ]));
-    assert!(run.recover(&[], &mut journal).is_err());
+    let blocked_undo = run.undo_root("e").unwrap();
+    let blocked = blocked_undo.clone();
+    crate::restore_fs::set_fault(Some(Box::new(move |operation, path, _| {
+        if operation == "rename" && path == blocked {
+            return Err(std::io::Error::other("undo rename failed"));
+        }
+        Ok(())
+    })));
+    let result = run.recover(&plan, &mut journal);
+    crate::restore_fs::set_fault(None);
+    assert!(
+        matches!(result, Err(RestoreError::Io(error)) if error.to_string() == "undo rename failed")
+    );
+    assert_eq!(fs::read(blocked_undo.join("original")).unwrap(), b"old");
     assert_eq!(fs::read(work.join("live-z/original")).unwrap(), b"old");
     fs::remove_dir_all(work).unwrap();
 }

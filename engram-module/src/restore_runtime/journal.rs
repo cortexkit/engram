@@ -14,8 +14,8 @@ pub(crate) struct RestoreJournalDetail {
     /// destinations locally so boot recovery does not depend on current config.
     #[serde(default)]
     pub(crate) targets: std::collections::BTreeMap<String, PathBuf>,
-    /// Missing in old journals; rollback does not need replacement evidence.
-    /// Installs always require an entry here, including for an empty tree.
+    /// Old journals lack this evidence and cannot prove live or temp prepared.
+    /// New installs always require it, including for an empty tree.
     #[serde(default, skip_serializing)]
     pub(crate) preparations:
         std::collections::BTreeMap<String, engram_core::restore::PreparedEntry>,

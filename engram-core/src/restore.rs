@@ -117,6 +117,10 @@ use read_ahead::{data_requests, ReadAhead};
 #[path = "restore/rollback.rs"]
 mod rollback;
 use rollback::{plan_preimage_matches, record_post_swap_state};
+
+#[path = "restore_recovery.rs"]
+mod recovery;
+
 #[cfg(feature = "capture-db")]
 #[path = "restore/page_db.rs"]
 mod page_db;
@@ -2456,12 +2460,9 @@ impl RestoreRun<'_> {
         Ok(())
     }
 
-    /// Crash recovery (§9): entries short of COMMITTED roll back only when the
-    /// journal and filesystem prove which tree is installed. A committed entry
-    /// is never rolled back,
-    /// but an interrupted undo retirement is completed. A legacy run whose
-    /// journal lacks a consented plan conservatively retains non-empty undo
-    /// content rather than guessing that deletion is safe.
+    /// Reconcile each interrupted restore while its owner is stopped. If the
+    /// journal and filesystem cannot prove a safe rollback, preserve the entry
+    /// for inspection. A committed entry only needs undo retirement.
     pub fn recover(
         &self,
         consented_plan: &[PlannedChange],
@@ -2474,23 +2475,14 @@ impl RestoreRun<'_> {
         for (entry_id, state) in states {
             let result = (|| -> Result<(), RestoreError> {
                 match state {
-                    RestoreState::Installing => {
-                        self.rollback_entry_against_plan(
-                            &entry_id,
-                            Some(consented_plan),
-                            false,
-                            journal,
-                        )?;
-                        outcome.rolled_back.push(entry_id.clone());
-                    }
-                    RestoreState::Installed | RestoreState::ValidatedOffline => {
-                        self.rollback_entry_against_plan(
-                            &entry_id,
-                            Some(consented_plan),
-                            true,
-                            journal,
-                        )?;
-                        outcome.rolled_back.push(entry_id.clone());
+                    RestoreState::Installing
+                    | RestoreState::Installed
+                    | RestoreState::ValidatedOffline => {
+                        if self.recover_entry(&entry_id, state, consented_plan, journal)? {
+                            outcome.rolled_back.push(entry_id.clone());
+                        } else {
+                            outcome.ambiguous_entries.push(entry_id.clone());
+                        }
                     }
                     RestoreState::Committed => {
                         if let Some(retained) =
@@ -2503,16 +2495,8 @@ impl RestoreRun<'_> {
                 }
                 Ok(())
             })();
-            match result {
-                Err(RestoreError::AmbiguousRollback { .. }) => {
-                    outcome.ambiguous_entries.push(entry_id)
-                }
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-                Ok(()) => {}
+            if first_error.is_none() {
+                first_error = result.err();
             }
         }
         first_error.map_or(Ok(outcome), Err)
@@ -2567,9 +2551,13 @@ impl RestoreRun<'_> {
         };
         if marker_present {
             fs::remove_file(&marker)?;
+            #[cfg(test)]
+            recovery::after_mutation("remove absence marker");
             let root = marker.parent().expect("absence marker has a parent");
             if fs::read_dir(root)?.next().is_none() {
                 fs::remove_dir(root)?;
+                #[cfg(test)]
+                recovery::after_mutation("remove marker parent");
                 sync_directory(root.parent().expect("marker directory has a parent"))?;
             } else {
                 sync_directory(root)?;
@@ -2794,7 +2782,7 @@ mod tests {
         }
     }
 
-    fn run_setup(label: &str) -> (PathBuf, PathBuf, MemSource, Vec<Entry>) {
+    pub(super) fn run_setup(label: &str) -> (PathBuf, PathBuf, MemSource, Vec<Entry>) {
         let work = tempdir(&format!("{label}-work"));
         let live = tempdir(&format!("{label}-live")).join("configs");
         let (item, (oid, bytes)) = item_for("a.toml", b"alpha = 2\n", [1; 16]);
@@ -2838,28 +2826,28 @@ mod tests {
         journal
             .record("configs/tree", RestoreState::Installing)
             .unwrap();
-        assert!(matches!(
-            run.recover(&plan, &mut journal),
-            Err(RestoreError::UndoUnavailable { .. })
-        ));
+        assert_eq!(
+            run.recover(&plan, &mut journal).unwrap().ambiguous_entries,
+            ["configs/tree"]
+        );
         assert_eq!(journal.0["configs/tree"], RestoreState::Installing);
         assert!(
             live.is_dir(),
             "even an unexpected empty live tree must be preserved"
         );
         journal.certify_absent("configs/tree");
-        assert!(matches!(
-            run.recover(&plan, &mut journal),
-            Err(RestoreError::UndoUnavailable { .. })
-        ));
+        assert_eq!(
+            run.recover(&plan, &mut journal).unwrap().ambiguous_entries,
+            ["configs/tree"]
+        );
         fs::rename(&live, work.join("unexpected-live")).unwrap();
         // A certified absence can resolve without live, but a legacy row with
         // no absence proof and no consented plan cannot.
         let mut journal = MemJournal::from(journal.states());
-        assert!(matches!(
-            run.recover(&[], &mut journal),
-            Err(RestoreError::UndoUnavailable { .. })
-        ));
+        assert_eq!(
+            run.recover(&[], &mut journal).unwrap().ambiguous_entries,
+            ["configs/tree"]
+        );
         for state in [RestoreState::Installed, RestoreState::ValidatedOffline] {
             journal.record("configs/tree", state).unwrap();
             let outcome = run.recover(&plan, &mut journal).unwrap();
@@ -3159,8 +3147,19 @@ mod tests {
         fs::rename(run.temp_root(id).unwrap(), &live).unwrap();
         fs::write(&live, b"installed after crash").unwrap();
         journal.record(id, RestoreState::Installed).unwrap();
-        run.recover(&plan, &mut journal).unwrap();
+        // A changed file-root entry is not proven prepared, just like a tree.
+        assert_eq!(
+            run.recover(&plan, &mut journal).unwrap().ambiguous_entries,
+            [id]
+        );
+        assert_eq!(fs::read(&live).unwrap(), b"installed after crash");
+        fs::write(&live, b"backup bytes").unwrap();
+        assert_eq!(run.recover(&plan, &mut journal).unwrap().rolled_back, [id]);
         assert_eq!(fs::read(&live).unwrap(), b"backup bytes");
+        assert_eq!(
+            fs::read(run.temp_root(id).unwrap()).unwrap(),
+            b"backup bytes"
+        );
 
         fs::remove_file(&live).unwrap();
         let run = RestoreRun {
@@ -5083,10 +5082,10 @@ mod tests {
             j.record("configs/tree", RestoreState::Installing).unwrap();
             // Missing undo cannot distinguish this window from unreachable
             // parked data, so preserve the original without a terminal record.
-            assert!(matches!(
-                run.recover(&[], &mut j),
-                Err(RestoreError::UndoUnavailable { .. })
-            ));
+            assert_eq!(
+                run.recover(&[], &mut j).unwrap().ambiguous_entries,
+                ["configs/tree"]
+            );
             assert_eq!(j.0["configs/tree"], RestoreState::Installing);
             assert_eq!(
                 fs::read(live.join("a.toml")).unwrap(),
@@ -5111,6 +5110,7 @@ mod tests {
             };
             let mut j = MemJournal::default();
             run.prepare(&entries, &mut j).unwrap();
+            let plan = run.plan_entry("configs/tree").unwrap();
             j.record("configs/tree", RestoreState::Installing).unwrap();
             // Simulate the partial mutation: original parked, live gone.
             let undo = run.undo_root("configs/tree").unwrap();
@@ -5120,7 +5120,7 @@ mod tests {
                 !live.exists(),
                 "precondition: live path emptied by the swap"
             );
-            let rolled = run.recover(&[], &mut j).unwrap();
+            let rolled = run.recover(&plan, &mut j).unwrap();
             assert_eq!(rolled.rolled_back, vec!["configs/tree".to_string()]);
             assert_eq!(
                 fs::read(live.join("a.toml")).unwrap(),
@@ -5282,13 +5282,14 @@ mod tests {
         // Simulate the crash: install manually without ever validating
         // (state stops at INSTALLED — the journal write precedes the
         // validation that never ran).
+        let plan = run.plan_entry("configs/tree").unwrap();
         let undo = run.undo_root("configs/tree").unwrap();
         fs::create_dir_all(undo.parent().unwrap()).unwrap();
         fs::rename(&live, &undo).unwrap();
         fs::rename(run.temp_root("configs/tree").unwrap(), &live).unwrap();
         j.record("configs/tree", RestoreState::Installed).unwrap();
 
-        let rolled = run.recover(&[], &mut j).unwrap();
+        let rolled = run.recover(&plan, &mut j).unwrap();
         assert_eq!(rolled.rolled_back, vec!["configs/tree".to_string()]);
         assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 1\n");
     }
@@ -5612,15 +5613,16 @@ mod safety_tests {
         run: &RestoreRun<'_>,
         entries: &[Entry],
         journal: &mut MemJournal,
-    ) -> PathBuf {
+    ) -> (PathBuf, Vec<PlannedChange>) {
         run.prepare(entries, journal).unwrap();
+        let plan = run.plan_entry("e").unwrap();
         let live = &run.targets["e"];
         let undo = run.undo_root("e").unwrap();
         fs::create_dir_all(undo.parent().unwrap()).unwrap();
         fs::rename(live, &undo).unwrap();
         fs::rename(run.temp_root("e").unwrap(), live).unwrap();
         journal.record("e", RestoreState::Installed).unwrap();
-        undo
+        (undo, plan)
     }
 
     #[cfg(unix)]
@@ -5724,11 +5726,11 @@ mod safety_tests {
             unconsented_backup_dir: None,
         };
         let mut journal = MemJournal::default();
-        let undo = simulate_crash_after_install(&run, &entries, &mut journal);
+        let (undo, plan) = simulate_crash_after_install(&run, &entries, &mut journal);
         let mut unreadable = UnreadablePathGuard::new(undo.parent().unwrap());
 
         let error = run
-            .recover(&[], &mut journal)
+            .recover(&plan, &mut journal)
             .expect_err("unknown undo metadata must keep recovery pending");
         unreadable.restore();
 
@@ -5736,7 +5738,7 @@ mod safety_tests {
         assert_eq!(fs::read(undo.join("f")).unwrap(), original);
         assert_eq!(fs::read(live.join("f")).unwrap(), b"installed replacement");
         assert_eq!(
-            run.recover(&[], &mut journal).unwrap().rolled_back,
+            run.recover(&plan, &mut journal).unwrap().rolled_back,
             vec!["e".to_string()]
         );
         assert_eq!(journal.0["e"], RestoreState::RolledBack);
@@ -5769,11 +5771,11 @@ mod safety_tests {
             unconsented_backup_dir: None,
         };
         let mut journal = MemJournal::default();
-        let undo = simulate_crash_after_install(&run, &entries, &mut journal);
+        let (undo, plan) = simulate_crash_after_install(&run, &entries, &mut journal);
         let mut unreadable = UnreadablePathGuard::new(&live_parent);
 
         let error = run
-            .recover(&[], &mut journal)
+            .recover(&plan, &mut journal)
             .expect_err("unknown live metadata must keep rollback pending");
         unreadable.restore();
 
@@ -5781,7 +5783,7 @@ mod safety_tests {
         assert_eq!(fs::read(undo.join("f")).unwrap(), original);
         assert_eq!(fs::read(live.join("f")).unwrap(), b"installed replacement");
         assert_eq!(
-            run.recover(&[], &mut journal).unwrap().rolled_back,
+            run.recover(&plan, &mut journal).unwrap().rolled_back,
             vec!["e".to_string()]
         );
         assert_eq!(journal.0["e"], RestoreState::RolledBack);
@@ -5813,13 +5815,13 @@ mod safety_tests {
             unconsented_backup_dir: None,
         };
         let mut journal = MemJournal::default();
-        let undo = simulate_crash_after_install(&run, &entries, &mut journal);
+        let (undo, plan) = simulate_crash_after_install(&run, &entries, &mut journal);
         let marker = run.absence_marker("e").unwrap();
         fs::create_dir_all(marker.parent().unwrap()).unwrap();
         let mut unreadable = UnreadablePathGuard::new(marker.parent().unwrap());
 
         let error = run
-            .recover(&[], &mut journal)
+            .recover(&plan, &mut journal)
             .expect_err("unknown absence-marker metadata must keep rollback pending");
         unreadable.restore();
 
@@ -5830,7 +5832,7 @@ mod safety_tests {
             "refusal must leave the user's original parked safely"
         );
         assert_eq!(
-            run.recover(&[], &mut journal).unwrap().rolled_back,
+            run.recover(&plan, &mut journal).unwrap().rolled_back,
             vec!["e".to_string()]
         );
         assert_eq!(journal.0["e"], RestoreState::RolledBack);

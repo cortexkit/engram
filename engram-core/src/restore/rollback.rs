@@ -1,3 +1,4 @@
+use super::recovery::{move_for_rollback, require_absent};
 use super::*;
 use std::io::{ErrorKind, Read};
 
@@ -48,19 +49,8 @@ impl RestoreRun<'_> {
 
         // Retain the replacement rather than deleting it. A failed rename,
         // flush or journal write leaves recovery the trees that still exist.
-        crate::restore_fs::rename(live, &tmp)?;
-        sync_rename_parents(live, &tmp)?;
-        require_absent(live)?;
-        if original_was_absent {
-            // Remove only the empty marker directory, never unexpected content.
-            fs::remove_dir(&undo)?;
-            sync_directory(undo.parent().expect("undo root has a parent"))?;
-            self.clear_absence_marker(entry_id)?;
-        } else {
-            crate::restore_fs::rename(&undo, live)?;
-            sync_rename_parents(&undo, live)?;
-        }
-        Ok(())
+        move_for_rollback(live, &tmp, "move prepared live to temp")?;
+        self.restore_parked_preimage(entry_id, live, &undo, original_was_absent)
     }
 }
 
@@ -78,23 +68,6 @@ pub(super) fn record_post_swap_state(
         Err(rollback) => Err(RestoreError::PostSwapJournalFailure {
             write: Box::new(write),
             rollback: Box::new(rollback),
-        }),
-    }
-}
-
-fn require_absent(path: &Path) -> Result<(), RestoreError> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(RestoreError::TargetRead {
-            path: path.into(),
-            source,
-        }),
-        Ok(_) => Err(RestoreError::TargetRead {
-            path: path.into(),
-            source: std::io::Error::new(
-                ErrorKind::AlreadyExists,
-                "rollback destination is occupied",
-            ),
         }),
     }
 }

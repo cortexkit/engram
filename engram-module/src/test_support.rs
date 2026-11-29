@@ -935,6 +935,35 @@ pub(crate) fn short_test_dir(label: &str) -> PathBuf {
     path
 }
 
+pub(crate) fn startup_restore_proofs(
+    entry_id: &str,
+) -> (
+    Vec<engram_core::restore::PlannedChange>,
+    engram_core::restore::PreparedEntry,
+) {
+    use engram_core::restore::{PlannedAction, PlannedChange, PreparedEntry, PreparedNode};
+    (
+        vec![PlannedChange {
+            entry_id: entry_id.into(),
+            path: "data.bin".into(),
+            action: PlannedAction::Replace,
+            bytes: b"restored data".len() as u64,
+            target_fingerprint: Some(*blake3::hash(b"file\0pre-restore data").as_bytes()),
+        }],
+        PreparedEntry {
+            nodes: std::collections::BTreeMap::from([(
+                "data.bin".into(),
+                PreparedNode {
+                    digest: *blake3::hash(b"restored data").as_bytes(),
+                    bytes: b"restored data".len() as u64,
+                    symlink: false,
+                },
+            )]),
+            original_absent: false,
+        },
+    )
+}
+
 pub(crate) fn startup_restore_fixture(
     restore_id: [u8; 16],
     state: &str,
@@ -972,12 +1001,17 @@ pub(crate) fn startup_restore_fixture(
         std::fs::write(undo_entry.join("data.bin"), b"pre-restore data").unwrap();
     }
     let detail_blob = if valid_detail {
+        let consented_plan = if park_original {
+            startup_restore_proofs(entry_id).0
+        } else {
+            Default::default()
+        };
         Some(
             serde_json::to_vec(&RestoreJournalDetail {
                 paths: None,
                 target_root: path.join("restore-target"),
                 keep_backup: true,
-                consented_plan: Vec::new(),
+                consented_plan,
                 scratch_dirs: Default::default(),
                 targets: Default::default(),
                 preparations: Default::default(),
@@ -2250,6 +2284,7 @@ pub(crate) fn ceremony_test_state_at(
             active_run: Default::default(),
             unrecovered_restore_runs: Default::default(),
             restore_recovery_failures: Default::default(),
+            restore_recovery_ambiguities: Default::default(),
             run_acquisitions: Default::default(),
             capture_environment_derivations: Default::default(),
             verify_cloud_override: Default::default(),

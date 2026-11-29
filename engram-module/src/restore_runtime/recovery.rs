@@ -1,5 +1,26 @@
 use crate::*;
 
+pub(crate) struct RestoreRecoveryAmbiguity {
+    restore_id: String,
+    entry_id: String,
+    live: PathBuf,
+    undo: PathBuf,
+    temp: PathBuf,
+}
+
+impl RestoreRecoveryAmbiguity {
+    fn sentence(&self) -> String {
+        format!(
+            "Restore {} entry {} needs inspection at live path {}, undo path {}, and temp root {}.",
+            self.restore_id,
+            self.entry_id,
+            self.live.display(),
+            self.undo.display(),
+            self.temp.display(),
+        )
+    }
+}
+
 fn restore_retirement_has_work(work: &Path) -> std::io::Result<bool> {
     // A committed absence marker can outlive the removal of its empty undo.
     Ok(restore_undo_root_has_entries(&work.join("undo"))?
@@ -100,6 +121,16 @@ impl EngramState {
             .collect::<Vec<_>>())
     }
 
+    pub(crate) fn restore_recovery_ambiguity_detail(&self) -> String {
+        self.restore_recovery_ambiguities
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .map(RestoreRecoveryAmbiguity::sentence)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     pub(crate) fn restore_recovery_refusal(&self) -> Option<(String, String)> {
         let count = self
             .unrecovered_restore_runs
@@ -161,6 +192,10 @@ impl EngramState {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clear();
+        self.restore_recovery_ambiguities
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
@@ -178,6 +213,7 @@ impl EngramState {
         let mut first_error = None;
         let mut unrecovered = 0;
         let mut failures = Vec::new();
+        let mut ambiguities = Vec::new();
 
         for restore_id in candidates {
             // A broken run must not prevent independent journals from being
@@ -283,14 +319,26 @@ impl EngramState {
                     ))
                 })?;
                 for entry_id in &outcome.ambiguous_entries {
-                    eprintln!("engram: restore run {} entry {} requires operator inspection; live and undo trees were preserved", hex16(&restore_id), entry_id);
+                    let scratch = run.scratch_dirs.get(entry_id).unwrap_or(&run.work_dir);
+                    let key = engram_core::restore::restore_entry_key(entry_id)
+                        .expect("validated entry ID");
+                    let ambiguity = RestoreRecoveryAmbiguity {
+                        restore_id: hex16(&restore_id),
+                        entry_id: entry_id.clone(),
+                        live: run.targets[entry_id].clone(),
+                        undo: scratch.join("undo").join(&key),
+                        temp: scratch.join("tmp").join(&key),
+                    };
+                    eprintln!("engram: {}", ambiguity.sentence());
+                    ambiguities.push(ambiguity);
                 }
                 if !outcome.ambiguous_entries.is_empty() {
+                    // The boot work gate must keep writers away from unresolved live trees.
                     unrecovered += 1;
                     if failures.len() < 16 {
                         failures.push((
                             hex16(&restore_id),
-                            "ambiguous_rollback: live and undo trees need operator inspection"
+                            "ambiguous_rollback: see the ambiguous restore entries in health"
                                 .into(),
                         ));
                     }
@@ -326,6 +374,10 @@ impl EngramState {
             .restore_recovery_failures
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = failures;
+        *self
+            .restore_recovery_ambiguities
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = ambiguities;
         self.unrecovered_restore_runs
             .store(unrecovered, std::sync::atomic::Ordering::Release);
         first_error.map_or(Ok(recovered), Err)

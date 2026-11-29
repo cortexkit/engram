@@ -861,6 +861,10 @@ impl EngramState {
         if let Some((_, reason)) = recovery_pending {
             detail = format!("{reason}. {detail}");
         }
+        let ambiguities = self.restore_recovery_ambiguity_detail();
+        if !ambiguities.is_empty() {
+            detail = format!("{ambiguities} {detail}");
+        }
         if let Some(halt) = &sweep_halted {
             detail = format!(
                 "Cloud cleanup stopped: {}; it needs an operator. {detail}",

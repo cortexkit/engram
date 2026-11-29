@@ -223,6 +223,16 @@ connections that close after the writer cannot checkpoint or delete the WAL.
 THALAMUS reproduced this in its own install. Engram does not stop modules
 before a `restore.run` install; stopping the owner is the caller's job.
 
+**Ambiguous restore recovery.** If boot cannot prove which tree to restore, it
+leaves live, undo and temp unchanged. Health names the entry and all three
+paths. Keep the owner stopped, and move any content you want to keep out of
+those paths into safe storage. Put the original, unchanged pre-restore tree
+back at the live path. If the path was absent before the restore, leave it
+absent rather than creating an empty directory. Remove the undo and temp roots
+once their contents are safe. Restart Engram. If it can verify the original at
+live, it records `RolledBack` and allows the owner to start. If health still
+reports the entry as ambiguous, leave the owner stopped. Do not edit the journal.
+
 **Fenced stores on another machine.** A module whose store uses
 cortexkit-store fenced writes must be built with cortexkit-store 0.2.5 or
 later on the 0.2 line, or 0.3.3 or later on the 0.3 line (both with
