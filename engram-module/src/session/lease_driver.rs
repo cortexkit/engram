@@ -4,7 +4,7 @@
 //! resumable state to engram-store.  This ordering is the crash boundary for
 //! both ordinary acquisitions and the two ambiguous protocol paths.
 
-use crate::session_wall_now_ms as wall_now_ms;
+use super::device_lease::admission_wall_now_ms as wall_now_ms;
 use engram_core::cloud::session_lease::{
     self, AcquireDecision, AcquireObservation, CasOutcome, ClientState, LeaseEvent, LeaseState,
     PubOk, TurnAdmission,
@@ -936,6 +936,16 @@ pub struct CloudLeaseTransport {
 }
 
 impl LeaseDriver<CloudLeaseTransport> {
+    pub(crate) fn recover_door_grant(&mut self) -> Result<AcquireReply, DriverError> {
+        if self.state.lease == LeaseState::Uncertain {
+            let renewal = self.resume_renewal(wall_now_ms());
+            if self.state.lease != LeaseState::LocalOnly {
+                renewal?;
+            }
+        }
+        self.recover_binding()
+    }
+
     pub fn require_process_binding(&self) -> Result<(), DriverError> {
         if !self
             .transport

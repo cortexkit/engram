@@ -928,6 +928,7 @@ fn writable_using(
     door_lane: Option<&crate::session_runtime::lane::UploadGuard<'_>>,
 ) -> Result<Option<WriteAuthority>> {
     use crate::session_runtime::lane::DoorVerification;
+    use session::device_lease::{check_door_grant, DoorGrant};
     let Some(ks) = checked_enrollment(state)? else {
         return Ok(Some(WriteAuthority::Local));
     };
@@ -935,21 +936,34 @@ fn writable_using(
         .store
         .as_ref()
         .ok_or_else(|| refusal("lease_unavailable"))?;
-    let mut lease = store
-        .get_lease_state(session_ref)
-        .map_err(storage)?
-        .map_or(LeaseState::Inactive, |row| row.state);
-    let grant = session::device_lease::admits(ks.account_id, ks.device_pseudonym, session_ref);
-    let checking_only = matches!(access, LeaseAccess::CheckOnly);
-    if (lease != LeaseState::TakeoverVerify || checking_only && grant)
-        && lease_admits(lease)?
-        && grant
-    {
-        return Ok(Some(WriteAuthority::Lease {
-            account: ks.account_id,
-            holder: ks.device_pseudonym,
-        }));
-    }
+    let row = store.get_lease_state(session_ref).map_err(storage)?;
+    let mut lease = row.as_ref().map_or(LeaseState::Inactive, |row| row.state);
+    let recover_grant = if lease != LeaseState::TakeoverVerify && lease_admits(lease)? {
+        match check_door_grant(
+            ks.account_id,
+            ks.device_pseudonym,
+            session_ref,
+            row.and_then(|row| row.renewal_deadline_unix_ms),
+        ) {
+            DoorGrant::Live => {
+                return Ok(Some(WriteAuthority::Lease {
+                    account: ks.account_id,
+                    holder: ks.device_pseudonym,
+                }))
+            }
+            DoorGrant::ClockRefused => return Err(refusal("lease_acquiring")),
+            DoorGrant::NeedsRecovery => true,
+            DoorGrant::Missing => false,
+        }
+    } else {
+        if lease == LeaseState::TakeoverVerify
+            && matches!(access, LeaseAccess::CheckOnly)
+            && session::device_lease::admits(ks.account_id, ks.device_pseudonym, session_ref)
+        {
+            return Err(refusal("lease_acquiring"));
+        }
+        false
+    };
     let (supplied, from_admit) = match access {
         LeaseAccess::CheckOnly => return Ok(None),
         LeaseAccess::Acquire(supplied) => (supplied, false),
@@ -1012,7 +1026,7 @@ fn writable_using(
         lane.set_restart_resume(false);
         return Err(refusal("lease_acquiring"));
     }
-    if matches!(lease, LeaseState::Active | LeaseState::Uncertain) {
+    if !recover_grant && matches!(lease, LeaseState::Active | LeaseState::Uncertain) {
         // The row says this computer holds the lease, but this process holds
         // no binding for it: the process restarted. Resuming it keeps the
         // history receipt, even if the previous instance's device lease makes
@@ -1046,7 +1060,9 @@ fn writable_using(
     // ambiguous acquisition (a lost bind reply, say) still replays history.
     let restart_resume = matches!(lease, LeaseState::LocalOnly | LeaseState::AcquireAmbiguous)
         && lane.restart_resume();
-    let mut acquired = if lease == LeaseState::AcquireAmbiguous {
+    let mut acquired = if recover_grant {
+        driver.recover_door_grant()
+    } else if lease == LeaseState::AcquireAmbiguous {
         driver.resume_acquire()
     } else {
         driver.acquire(false)
@@ -1212,7 +1228,12 @@ fn admit_locally(
             stream,
             from,
             bytes.len() as u64,
-            || session::device_lease::admits(account, holder, session_ref),
+            |deadline| {
+                matches!(
+                    session::device_lease::check_door_grant(account, holder, session_ref, deadline),
+                    session::device_lease::DoorGrant::Live
+                )
+            },
             frame,
         ),
     };
@@ -1234,8 +1255,8 @@ fn admit_locally(
         DoorAppend::LeaseNotWritable(lease) => {
             lease_admits(lease.unwrap_or(LeaseState::Inactive)).map(|_| None)
         }
-        // The grant lapsed after the check above; the caller re-acquires it.
-        DoorAppend::AuthorityLapsed => Ok(None),
+        // Leave recovery to the next call; the failed append changed no state.
+        DoorAppend::AuthorityLapsed => Err(refusal("lease_acquiring")),
     }
 }
 

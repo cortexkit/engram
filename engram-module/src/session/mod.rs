@@ -8,6 +8,9 @@ pub(crate) mod renewal;
 pub mod state;
 pub mod writer;
 
+#[cfg(test)]
+mod wall_clock_tests;
+
 /// Test databases need cleanup even when an assertion panics. The store is
 /// bound after this owner so its connection drops before the directory.
 #[cfg(test)]

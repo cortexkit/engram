@@ -2420,7 +2420,7 @@ pub(crate) fn activate_session_lease(state: &EngramState, session_ref: [u8; 16])
             last_token_hash: None,
             acquire_id: None,
             ack_through_seq: 0,
-            renewal_deadline_unix_ms: None,
+            renewal_deadline_unix_ms: Some(session_wall_now_ms() + 60_000),
         })
         .unwrap();
 }

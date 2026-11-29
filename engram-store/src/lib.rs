@@ -4905,18 +4905,16 @@ impl EngramStore {
     /// release request.
     ///
     /// The lease row does not change when the device's short-lived cloud
-    /// grant lapses, so `authorized` reports whether the caller still holds
-    /// that grant. It is called inside the transaction, right before the
-    /// append: a caller delayed after its own earlier check, for example
-    /// waiting for the store, cannot append once the grant has lapsed and
-    /// another device may have taken the container.
+    /// grant lapses. `authorized` receives the current persisted deadline
+    /// inside the transaction, so a caller waiting for the store cannot
+    /// append once the deadline or the in-process grant has lapsed.
     pub fn append_session_door_record(
         &self,
         session_ref: [u8; 16],
         stream: &str,
         from_offset: u64,
         payload_len: u64,
-        authorized: impl Fn() -> bool,
+        authorized: impl FnOnce(Option<u64>) -> bool,
         frame: impl Fn(u64) -> Result<Vec<u8>, String>,
     ) -> Result<DoorAppend, EngramStoreError> {
         if stream.is_empty() || stream.len() > 64 {
@@ -4929,12 +4927,12 @@ impl EngramStore {
             if let Some((cut_id, handed_off)) = cut_fence(conn, session_ref)? {
                 return Ok(DoorAppend::Fenced { cut_id, handed_off });
             }
-            let lease = session_lease_check::read(conn, session_ref)?;
+            let (lease, deadline) = session_lease_check::read(conn, session_ref)?;
             if !matches!(lease, Some(LeaseState::Active | LeaseState::Uncertain)) {
                 return Ok(DoorAppend::LeaseNotWritable(lease));
             }
-            if !authorized() {
-                return Ok(DoorAppend::AuthorityLapsed);
+            if !authorized(deadline) {
+                return Err(store_conflict(session_lease_check::AUTHORITY_LAPSED));
             }
             append_record_conn(
                 conn,
@@ -4946,6 +4944,7 @@ impl EngramStore {
             )
             .map(DoorAppend::Record)
         })
+        .or_else(session_lease_check::append_error)
     }
 
     pub fn session_cut_fence(
@@ -7353,7 +7352,7 @@ mod tests {
                         "reserved:mc",
                         3,
                         1,
-                        || true,
+                        |_| true,
                         |offset| engram_core::session_index::encode_record_frame(
                             "reserved:mc",
                             offset,
@@ -7638,7 +7637,7 @@ mod tests {
                         "reserved:mc",
                         3,
                         1,
-                        || true,
+                        |_| true,
                         esr("reserved:mc", b"d"),
                     )
                     .unwrap()
@@ -7674,7 +7673,7 @@ mod tests {
                 "reserved:mc",
                 3,
                 1,
-                || true,
+                |_| true,
                 esr("reserved:mc", b"d")
             )
             .unwrap(),
@@ -7700,7 +7699,7 @@ mod tests {
                 "reserved:mc",
                 from,
                 1,
-                || true,
+                |_| true,
                 esr("reserved:mc", b"d"),
             )
             .unwrap()
@@ -7738,7 +7737,7 @@ mod tests {
                 "reserved:mc",
                 0,
                 1,
-                || true,
+                |_| true,
                 esr("reserved:mc", b"d")
             )
             .unwrap(),
@@ -7753,7 +7752,7 @@ mod tests {
                     "reserved:mc",
                     from,
                     1,
-                    || true,
+                    |_| true,
                     esr("reserved:mc", b"d")
                 )
                 .unwrap(),
@@ -7779,7 +7778,7 @@ mod tests {
                 "reserved:mc",
                 0,
                 1,
-                || {
+                |_| {
                     checks.set(checks.get() + 1);
                     false
                 },
@@ -7887,7 +7886,7 @@ mod tests {
                 "reserved:mc",
                 3,
                 1,
-                || true,
+                |_| true,
                 esr("reserved:mc", b"d")
             )
             .unwrap(),
@@ -8173,7 +8172,7 @@ mod tests {
                 "reserved:mc",
                 3,
                 1,
-                || true,
+                |_| true,
                 esr("reserved:mc", b"d")
             )
             .unwrap(),
@@ -8231,7 +8230,7 @@ mod tests {
                 "reserved:mc",
                 3,
                 1,
-                || true,
+                |_| true,
                 esr("reserved:mc", b"d")
             )
             .unwrap(),

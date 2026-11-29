@@ -2,7 +2,7 @@
 //! daemon restart: a durable lease row alone never authorizes a local append.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -17,16 +17,65 @@ type Key = (String, [u8; 16], [u8; 16], [u8; 16]);
 type Registry = HashMap<Key, Arc<Mutex<DeviceLease>>>;
 static LEASES: OnceLock<Mutex<Registry>> = OnceLock::new();
 static INSTANCE: OnceLock<[u8; 16]> = OnceLock::new();
-static ADMISSION: OnceLock<Mutex<HashMap<Key, Admission>>> = OnceLock::new();
+static ADMISSION: OnceLock<Mutex<AdmissionCache>> = OnceLock::new();
+
+type SessionKey = ([u8; 16], [u8; 16], [u8; 16], [u8; 16]);
+
+#[derive(Default)]
+struct AdmissionCache {
+    grants: HashMap<Key, Admission>,
+    // Renewal can publish a new device expiry without checking the container.
+    // Only a fresh bind may reopen a session refused on clock grounds.
+    clock_refusals: HashSet<SessionKey>,
+}
 
 struct Admission {
     expires: Option<Instant>,
-    bound: Vec<[u8; 16]>,
+    bound: HashMap<[u8; 16], GrantTime>,
+}
+
+#[derive(Clone, Copy)]
+struct GrantTime {
+    wall_ms: u64,
+    instant: Instant,
+}
+
+impl GrantTime {
+    fn now() -> Self {
+        #[cfg(test)]
+        if let Some((wall_ms, instant)) = TEST_ADMISSION_CLOCK.get() {
+            return Self { wall_ms, instant };
+        }
+        Self {
+            wall_ms: crate::session_wall_now_ms(),
+            instant: Instant::now(),
+        }
+    }
+
+    fn clock_stepped(self, now: Self) -> bool {
+        // Signed elapsed wall time matters: a step back may put us before
+        // the grant, even if almost no monotonic time has passed.
+        let wall_ms = i128::from(now.wall_ms) - i128::from(self.wall_ms);
+        let elapsed_ms = now
+            .instant
+            .saturating_duration_since(self.instant)
+            .as_millis();
+        wall_ms.abs_diff(elapsed_ms as i128) > 5_000
+    }
 }
 
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_INSTANCE_ID: std::cell::Cell<Option<[u8; 16]>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_ADMISSION_CLOCK: std::cell::Cell<Option<(u64, Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn admission_wall_now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some((now, _)) = TEST_ADMISSION_CLOCK.get() {
+        return now;
+    }
+    crate::session_wall_now_ms()
 }
 
 pub(crate) fn instance_id() -> [u8; 16] {
@@ -72,10 +121,11 @@ pub(crate) fn forget_account(account: [u8; 16], device: [u8; 16]) {
             .retain(|key, _| keep(key));
     }
     if let Some(admission) = ADMISSION.get() {
+        let mut admission = admission.lock().expect("admission cache");
+        admission.grants.retain(|key, _| keep(key));
         admission
-            .lock()
-            .expect("admission cache")
-            .retain(|key, _| keep(key));
+            .clock_refusals
+            .retain(|(a, d, _, _)| (*a, *d) != (account, device));
     }
 }
 
@@ -98,19 +148,81 @@ pub(crate) fn bind_fixture(
             generation: 1,
             term: 1,
             acquire_id: [0; 16],
+            granted: GrantTime::now(),
         },
     );
     lease.publish();
 }
 
 pub(crate) fn admits(account: [u8; 16], device: [u8; 16], session: [u8; 16]) -> bool {
-    ADMISSION
+    let key = (account, device, instance_id(), session);
+    let cache = ADMISSION
         .get_or_init(Default::default)
         .lock()
-        .expect("admission cache")
-        .iter()
-        .filter(|((_, a, d, i), _)| *a == account && *d == device && *i == instance_id())
-        .any(|(_, a)| a.expires.is_some_and(|at| Instant::now() < at) && a.bound.contains(&session))
+        .expect("admission cache");
+    !cache.clock_refusals.contains(&key)
+        && cache
+            .bindings(key)
+            .any(|(expires, _)| expires.is_some_and(|at| Instant::now() < at))
+}
+
+impl AdmissionCache {
+    fn bindings(
+        &self,
+        (account, device, instance, session): SessionKey,
+    ) -> impl Iterator<Item = (Option<Instant>, GrantTime)> + '_ {
+        self.grants
+            .iter()
+            .filter_map(move |((_, a, d, i), admission)| {
+                if (*a, *d, *i) != (account, device, instance) {
+                    return None;
+                }
+                Some((admission.expires, *admission.bound.get(&session)?))
+            })
+    }
+}
+
+pub(crate) enum DoorGrant {
+    Live,
+    Missing,
+    ClockRefused,
+    NeedsRecovery,
+}
+
+/// Only take the admission lock, including when the caller holds the store's
+/// write transaction: the device lock can be held across network requests.
+pub(crate) fn check_door_grant(
+    account: [u8; 16],
+    device: [u8; 16],
+    session: [u8; 16],
+    deadline: Option<u64>,
+) -> DoorGrant {
+    let key = (account, device, instance_id(), session);
+    let mut cache = ADMISSION
+        .get_or_init(Default::default)
+        .lock()
+        .expect("admission cache");
+    if cache.clock_refusals.contains(&key) {
+        return DoorGrant::NeedsRecovery;
+    }
+    let now = GrantTime::now();
+    let mut live = false;
+    let mut refused = false;
+    for (expires, granted) in cache.bindings(key) {
+        if deadline.is_none_or(|deadline| now.wall_ms >= deadline) || granted.clock_stepped(now) {
+            refused = true;
+            break;
+        }
+        live |= expires.is_some_and(|expires| now.instant < expires);
+    }
+    if refused {
+        cache.clock_refusals.insert(key);
+        DoorGrant::ClockRefused
+    } else if live {
+        DoorGrant::Live
+    } else {
+        DoorGrant::Missing
+    }
 }
 
 #[cfg(test)]
@@ -135,6 +247,7 @@ struct Binding {
     generation: u64,
     term: u64,
     acquire_id: [u8; 16],
+    granted: GrantTime,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -252,23 +365,30 @@ impl DeviceLease {
     }
 
     fn publish(&self) {
+        self.publish_grant(None);
+    }
+
+    fn publish_grant(&self, rebound: Option<[u8; 16]>) {
         if let Some(key) = &self.key {
-            ADMISSION
+            let mut cache = ADMISSION
                 .get_or_init(Default::default)
                 .lock()
-                .expect("admission cache")
-                .insert(
-                    key.clone(),
-                    Admission {
-                        expires: self.expires,
-                        bound: self
-                            .bindings
-                            .iter()
-                            .filter(|(_, b)| b.term == self.term)
-                            .map(|(id, _)| *id)
-                            .collect(),
-                    },
-                );
+                .expect("admission cache");
+            if let Some(session) = rebound {
+                cache.clock_refusals.remove(&(key.1, key.2, key.3, session));
+            }
+            cache.grants.insert(
+                key.clone(),
+                Admission {
+                    expires: self.expires,
+                    bound: self
+                        .bindings
+                        .iter()
+                        .filter(|(_, b)| b.term == self.term)
+                        .map(|(id, b)| (*id, b.granted))
+                        .collect(),
+                },
+            );
         }
     }
 
@@ -361,6 +481,10 @@ impl DeviceLease {
     }
 
     pub(crate) fn traffic(&mut self, started: Instant) {
+        self.traffic_with_bind(started, None);
+    }
+
+    fn traffic_with_bind(&mut self, started: Instant, rebound: Option<[u8; 16]>) {
         if self
             .renewed_at
             .is_some_and(|at| started.saturating_duration_since(at) >= Duration::from_secs(20))
@@ -372,7 +496,7 @@ impl DeviceLease {
             self.expires = Some(started + Duration::from_secs(40));
         }
         self.renew_at = Some(started + Duration::from_secs(20));
-        self.publish();
+        self.publish_grant(rebound);
     }
 
     pub(crate) fn invalidate(&mut self, session: [u8; 16]) {
@@ -408,6 +532,7 @@ impl DeviceLease {
         acquire_id: [u8; 16],
         mode: BindMode,
     ) -> Result<(u64, u64), CloudError> {
+        let granted = GrantTime::now();
         self.acquire(target, account)?;
         let (_, container) = read(target, account, session)?;
         let force = mode == BindMode::Forced;
@@ -495,9 +620,10 @@ impl DeviceLease {
                 generation,
                 term: self.term,
                 acquire_id,
+                granted,
             },
         );
-        self.traffic(started);
+        self.traffic_with_bind(started, Some(session));
         Ok((
             self.term,
             self.expires
@@ -745,6 +871,7 @@ mod tests {
                 generation: 1,
                 term: 1,
                 acquire_id: [1; 16],
+                granted: GrantTime::now(),
             },
         );
         driver.publish();
@@ -763,6 +890,7 @@ mod tests {
                 generation: 3,
                 term: 2,
                 acquire_id: [2; 16],
+                granted: GrantTime::now(),
             },
         );
         driver.publish();
