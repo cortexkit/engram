@@ -396,7 +396,7 @@ fn lifecycle_effects(
 /// Refusals: `control_record_malformed`, `lifecycle_record_expected` (a
 /// control record of another type), `control_head_mismatch` (stale parent,
 /// including a replay of a record that already landed),
-/// `control_sequence_conflict`, `lifecycle_signer_unauthorized`,
+/// `control_sequence_conflict`, `control_chain_full`, `lifecycle_signer_unauthorized`,
 /// `control_record_invalid`, and the per-act refusals in `act_effects`.
 #[cfg(test)]
 fn signed_act_effects(
@@ -427,6 +427,9 @@ fn signed_act_effects_cached(
     let mut fold = verified_fold(rows, cache)?;
     if record.seq != fold.state().head_seq + 1 {
         return Err(RowsError::Conflict("control_sequence_conflict".into()));
+    }
+    if !fold.has_room_for(&record) {
+        return Err(RowsError::Conflict(CONTROL_CHAIN_FULL.into()));
     }
     let roster = fold.state().clone();
     // The fold is the signer check: roster device for every act, the current

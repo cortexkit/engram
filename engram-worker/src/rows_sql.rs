@@ -807,6 +807,8 @@ pub fn chain_bindings(projection: &engram_core::control::RosterState) -> Vec<Ros
         .collect()
 }
 
+pub(crate) const CONTROL_CHAIN_CAPACITY: usize = 4_096;
+
 /// Every stored control record in sequence order, decoded but not verified.
 pub fn stored_control_chain<S: AccountRows>(
     rows: &S,
@@ -821,7 +823,7 @@ pub fn stored_control_chain<S: AccountRows>(
                     RowsError::InvalidInput("stored_control_record_malformed".into())
                 })?,
             );
-            if chain.len() > 4_096 {
+            if chain.len() > CONTROL_CHAIN_CAPACITY {
                 return Err(RowsError::InvalidInput("control_chain_too_long".into()));
             }
         }

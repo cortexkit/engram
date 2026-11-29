@@ -116,6 +116,9 @@ fn roster_effects_cached(
             if seq == 0 || seq != fold.state().head_seq + 1 {
                 return Err(RowsError::Conflict("control_sequence_conflict".into()));
             }
+            if !fold.has_room_for(&candidate) {
+                return Err(RowsError::Conflict(CONTROL_CHAIN_FULL.into()));
+            }
             fold.push_new(&candidate)
                 .map_err(|_| RowsError::InvalidInput("control_record_invalid".into()))?;
             let projection = fold.state().clone();

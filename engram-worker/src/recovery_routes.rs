@@ -62,15 +62,26 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_recovery_request")),
     };
-    let (effects, bindings) =
-        match recovery_effects_cached(rows, request.record, Some(&account_do.verified_fold)) {
-            Ok(result) => result,
-            Err(Ok(refusal)) => return Some(typed_error(refusal.status, refusal.code)),
-            Err(Err(error)) => return Some(crate::internal_error("recovery", &error)),
-        };
+    let cache = std::rc::Rc::clone(&account_do.verified_fold);
     Some(
-        match apply_control_append(rows, account_do, effects, bindings).await {
-            Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
+        match account_do
+            .in_ownership_transaction(rows, move |write_rows| {
+                // Check the head and capacity in the transaction that moves
+                // the head; another device may have taken the last slot.
+                let (effects, bindings) =
+                    match recovery_effects_cached(&*write_rows, request.record, Some(&cache)) {
+                        Ok(result) => result,
+                        Err(Ok(refusal)) => return Ok(Err(refusal)),
+                        Err(Err(error)) => return Err(error),
+                    };
+                write_rows.apply(&effects)?;
+                write_rows.replace_roster_bindings(&bindings)?;
+                Ok(Ok(()))
+            })
+            .await
+        {
+            Ok(Ok(())) => Response::from_json(&serde_json::json!({"applied": true})),
+            Ok(Err(refusal)) => typed_error(refusal.status, refusal.code),
             Err(error) => crate::internal_error("recovery", &error),
         },
     )
@@ -116,6 +127,9 @@ fn recovery_effects_cached(
     let mut fold = verified_fold(rows, cache).map_err(Err)?;
     if candidate.seq != fold.state().head_seq + 1 {
         return Err(Ok(Refusal::new(409, "control_sequence_conflict")));
+    }
+    if !fold.has_room_for(&candidate) {
+        return Err(Ok(Refusal::new(409, CONTROL_CHAIN_FULL)));
     }
     let new_head = engram_core::control::record_hash(&candidate);
     // The fold is the signer check: a RECOVERY_RESET verifies only when the

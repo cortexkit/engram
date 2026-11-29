@@ -7,17 +7,59 @@
 //! `super` is `account_do`, which mounts this file with `#[path]`.
 
 use super::*;
+use engram_core::control::{ChainError, ControlRecord, RecordBody, RosterFold, RosterState};
 use rows_sql::AccountRows;
+use std::collections::BTreeSet;
 use worker::{Method, Request, Response, Result};
+
+const CONTROL_CHAIN_ROTATION_RESERVE: usize = 8;
+const CONTROL_CHAIN_FULL: &str = "control_chain_full";
+
+#[derive(Clone, Default)]
+struct VerifiedControlFold {
+    roster: RosterFold,
+    pending_rotations: BTreeSet<[u8; 32]>,
+}
+
+impl VerifiedControlFold {
+    fn state(&self) -> &RosterState {
+        self.roster.state()
+    }
+
+    fn track_rotation(&mut self, record: &ControlRecord) {
+        match record.body {
+            RecordBody::RosterRevoke { .. } => {
+                self.pending_rotations.insert(record.signer_pubkey);
+            }
+            RecordBody::KeyRotate { .. } => {
+                self.pending_rotations.remove(&record.signer_pubkey);
+            }
+            _ => {}
+        }
+    }
+
+    fn push_new(&mut self, record: &ControlRecord) -> std::result::Result<(), ChainError> {
+        self.roster.push_new(record)?;
+        self.track_rotation(record);
+        Ok(())
+    }
+
+    // Call after checking the parent and sequence: the next sequence equals
+    // the number of records already committed (genesis is sequence zero).
+    fn has_room_for(&self, record: &ControlRecord) -> bool {
+        let ordinary_capacity = rows_sql::CONTROL_CHAIN_CAPACITY - CONTROL_CHAIN_ROTATION_RESERVE;
+        record.seq < ordinary_capacity as u64
+            || (record.seq < rows_sql::CONTROL_CHAIN_CAPACITY as u64
+                && matches!(record.body, RecordBody::KeyRotate { .. })
+                && self.state().devices.contains_key(&record.signer_pubkey)
+                && self.pending_rotations.contains(&record.signer_pubkey))
+    }
+}
+
 #[derive(Default)]
-pub(super) struct VerifiedFoldCache(
-    std::cell::RefCell<Option<(u64, engram_core::control::RosterFold)>>,
-);
+pub(super) struct VerifiedFoldCache(std::cell::RefCell<Option<(u64, VerifiedControlFold)>>);
 impl VerifiedFoldCache {
-    fn load(
-        &self,
-        rows: &impl rows_sql::AccountRows,
-    ) -> rows_sql::R<(engram_core::control::RosterFold, bool)> {
+    fn load(&self, rows: &impl rows_sql::AccountRows) -> rows_sql::R<(VerifiedControlFold, bool)> {
         let head = rows.control_head()?;
         let generation = rows.registers()?.account_generation;
         if let Some((_, fold)) = self
@@ -30,11 +72,12 @@ impl VerifiedFoldCache {
         {
             return Ok((fold.clone(), true));
         }
-        let mut fold = engram_core::control::RosterFold::default();
+        let mut fold = VerifiedControlFold::default();
         for record in rows_sql::stored_control_chain(rows)? {
-            fold.push(&record).map_err(|_| {
+            fold.roster.push(&record).map_err(|_| {
                 rows_sql::RowsError::InvalidInput("stored_control_chain_invalid".into())
             })?;
+            fold.track_rotation(&record);
         }
         if fold.state().head != head {
             return Err(rows_sql::RowsError::InvalidInput(
@@ -44,7 +87,7 @@ impl VerifiedFoldCache {
         self.remember(generation, fold.clone());
         Ok((fold, false))
     }
-    fn remember(&self, generation: u64, fold: engram_core::control::RosterFold) {
+    fn remember(&self, generation: u64, fold: VerifiedControlFold) {
         // A speculative append is safe: a failed transaction leaves a different
         // durable head, so no subsequent request can hit this cache entry.
         *self.0.borrow_mut() = Some((generation, fold));
@@ -54,7 +97,7 @@ impl VerifiedFoldCache {
 fn verified_fold(
     rows: &impl rows_sql::AccountRows,
     cache: Option<&VerifiedFoldCache>,
-) -> rows_sql::R<engram_core::control::RosterFold> {
+) -> rows_sql::R<VerifiedControlFold> {
     match cache {
         Some(cache) => cache.load(rows).map(|(fold, _)| fold),
         None => VerifiedFoldCache::default()
@@ -108,7 +151,9 @@ async fn apply_effects<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
     effects: Vec<rows_sql::Effect>,
 ) -> std::result::Result<(), rows_sql::RowsError> {
-    apply_effects_and_bindings(rows, account_do, effects, None).await
+    account_do
+        .in_ownership_transaction(rows, move |write_rows| write_rows.apply(&effects))
+        .await
 }
 
 /// Record the nonce a token mint or sealed sync consumed, admitted while a
@@ -123,38 +168,6 @@ async fn record_nonce_during_wipe<B: rows_sql::SqlBackend + 'static>(
     account_do
         .in_wipe_admitted_transaction(rows, move |write_rows| {
             write_rows.apply(&[rows_sql::Effect::RecordNonce { nonce, seen_at }])
-        })
-        .await
-}
-
-/// Apply a control-chain append's effects and replace the roster key
-/// bindings with the chain's new projection, in one storage transaction, so
-/// the Worker never holds a roster whose keys disagree with its chain.
-async fn apply_control_append<B: rows_sql::SqlBackend + 'static>(
-    rows: &rows_sql::SqlRows<B>,
-    account_do: &EngramAccountDo,
-    effects: Vec<rows_sql::Effect>,
-    bindings: Vec<rows_sql::RosterKeyBinding>,
-) -> std::result::Result<(), rows_sql::RowsError> {
-    apply_effects_and_bindings(rows, account_do, effects, Some(bindings)).await
-}
-
-/// Every route write goes through `EngramAccountDo::in_row_transaction`,
-/// which reports a failed commit as a failure (`transaction_outcome`) rather
-/// than the success its work closure captured before the commit.
-async fn apply_effects_and_bindings<B: rows_sql::SqlBackend + 'static>(
-    rows: &rows_sql::SqlRows<B>,
-    account_do: &EngramAccountDo,
-    effects: Vec<rows_sql::Effect>,
-    bindings: Option<Vec<rows_sql::RosterKeyBinding>>,
-) -> std::result::Result<(), rows_sql::RowsError> {
-    account_do
-        .in_ownership_transaction(rows, move |write_rows| {
-            write_rows.apply(&effects)?;
-            match &bindings {
-                Some(bindings) => write_rows.replace_roster_bindings(bindings),
-                None => Ok(()),
-            }
         })
         .await
 }
