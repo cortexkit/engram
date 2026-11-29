@@ -16,7 +16,7 @@ pub(crate) type RestoreEntryHook = Box<dyn FnMut(&str, &Path)>;
 std::thread_local! {
     pub(crate) static RESTORE_BEFORE_ENTRY_INSTALL: std::cell::RefCell<Option<RestoreEntryHook>> =
         const { std::cell::RefCell::new(None) };
-    // Runs after the swap so a test can make only undo retirement fail.
+    // Runs after the swap, before offline validation is recorded.
     pub(crate) static RESTORE_AFTER_ENTRY_SWAP: std::cell::RefCell<Option<RestoreEntryHook>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -74,6 +74,10 @@ pub(crate) fn restore_install_refusal(
         engram_core::restore::RestoreError::JournalWrite(error) => (
             "restore_journal_failed".to_string(),
             format!("install {entry_id}: {error}"),
+        ),
+        engram_core::restore::RestoreError::PostSwapJournalFailure { write, rollback } => (
+            "restore_journal_failed".into(),
+            format!("install {entry_id}: {write:?}; rollback incomplete: {rollback:?}"),
         ),
         engram_core::restore::RestoreError::PlanChanged {
             entry_id,
@@ -988,7 +992,22 @@ impl EngramState {
                         Ok(())
                     },
                 )
-                .map_err(|error| restore_install_refusal(&entry.entry_id, error, &installed))?;
+                .map_err(|error| {
+                    let unrecovered = matches!(
+                        error,
+                        engram_core::restore::RestoreError::PostSwapJournalFailure { .. }
+                    );
+                    let refusal = restore_install_refusal(&entry.entry_id, error, &installed);
+                    if unrecovered {
+                        // Leave the run's trees for recovery; the live owner must
+                        // not restart while the journal and disk can disagree.
+                        for cleanup in scratch_cleanup.values_mut() {
+                            cleanup.disarm();
+                        }
+                        self.mark_restore_run_unrecovered(restore_hex.clone(), &refusal.1);
+                    }
+                    refusal
+                })?;
             if let Some(retained) = outcome.retained_unconsented_data {
                 retained_unconsented_data.push(json!({
                     "entry": retained.entry_id,

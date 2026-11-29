@@ -114,6 +114,9 @@ pub trait ChunkSource {
 #[path = "restore/read_ahead.rs"]
 mod read_ahead;
 use read_ahead::{data_requests, ReadAhead};
+#[path = "restore/rollback.rs"]
+mod rollback;
+use rollback::{plan_preimage_matches, record_post_swap_state};
 #[cfg(feature = "capture-db")]
 #[path = "restore/page_db.rs"]
 mod page_db;
@@ -150,6 +153,11 @@ pub enum RestoreError {
     /// The durable transition failed; callers must not report a generic swap
     /// failure or assume the next state was recorded.
     JournalWrite(std::io::Error),
+    /// The post-swap transition failed and rollback did not finish durably.
+    PostSwapJournalFailure {
+        write: Box<RestoreError>,
+        rollback: Box<RestoreError>,
+    },
     /// The current filesystem target could not be read, so restore cannot
     /// determine which action to perform for that path.
     TargetRead {
@@ -1649,74 +1657,6 @@ fn preimage_mismatches(
 }
 
 impl RestoreRun<'_> {
-    fn verify_prepared_entry(
-        &self,
-        entry_id: &str,
-        preparation: &PreparedEntry,
-    ) -> Result<(), RestoreError> {
-        let tmp = self.temp_root(entry_id)?;
-        refuse_symlinks_beneath(self.scratch_dir(entry_id), &tmp)?;
-        let changed = |path: PathBuf| RestoreError::PreparedContentChanged {
-            entry_id: entry_id.into(),
-            path,
-        };
-        let mut found = BTreeSet::new();
-        let basename = crate::repo_backup::file_basename(entry_id);
-        let mut stack = vec![tmp.clone()];
-        while let Some(path) = stack.pop() {
-            let metadata = fs::symlink_metadata(&path).map_err(|_| changed(path.clone()))?;
-            let symlink = crate::native_paths::is_link(&metadata);
-            if metadata.is_dir() && !symlink && basename.is_none() {
-                for child in fs::read_dir(&path)? {
-                    stack.push(child?.path());
-                }
-                continue;
-            }
-            let rel = match &basename {
-                Some(name) => name.clone(),
-                None => fingerprint_key(&tmp, &path)?,
-            };
-            let expected = preparation
-                .nodes
-                .get(&rel)
-                .ok_or_else(|| changed(path.clone()))?;
-            if symlink != expected.symlink || (!symlink && !metadata.is_file()) {
-                return Err(changed(path));
-            }
-            let (digest, bytes) = if symlink {
-                let bytes = fs::read_link(&path)?.into_os_string().into_encoded_bytes();
-                (*blake3::hash(&bytes).as_bytes(), bytes.len() as u64)
-            } else {
-                use std::io::Read as _;
-                let mut file = fs::File::open(&path)?;
-                let mut hasher = blake3::Hasher::new();
-                let mut buffer = [0; 64 * 1024];
-                let mut bytes = 0u64;
-                loop {
-                    let count = file.read(&mut buffer)?;
-                    if count == 0 {
-                        break;
-                    }
-                    hasher.update(&buffer[..count]);
-                    bytes += count as u64;
-                }
-                (*hasher.finalize().as_bytes(), bytes)
-            };
-            if digest != expected.digest || bytes != expected.bytes {
-                return Err(changed(path));
-            }
-            found.insert(rel);
-        }
-        if let Some(missing) = preparation.nodes.keys().find(|path| !found.contains(*path)) {
-            return Err(changed(if basename.is_some() {
-                tmp
-            } else {
-                tmp.join(missing)
-            }));
-        }
-        Ok(())
-    }
-
     /// Phase 1 — PREPARE: materialize + verify every entry into the
     /// temp tree. Only the entry's scratch directory is written. Placeholder
     /// rule: symlink items with absolute/../out-of-root targets
@@ -2114,9 +2054,7 @@ impl RestoreRun<'_> {
             #[cfg(windows)]
             crate::private_fs::reset_to_inherited(&live, true)?;
             changed.renamed(&tmp, &live);
-            // Installed certifies both the parked original and installed tree.
             changed.flush()?;
-            journal.record(entry_id, RestoreState::Installed)?;
             Ok(original_was_absent)
         })();
         let original_was_absent = match swap {
@@ -2147,6 +2085,17 @@ impl RestoreRun<'_> {
                 return Err(error);
             }
         };
+        let record = |state, journal: &mut dyn RestoreJournal| {
+            record_post_swap_state(entry_id, state, journal, || {
+                self.rollback_failed_journal_write(
+                    entry_id,
+                    &preparation,
+                    consented_plan,
+                    original_was_absent,
+                )
+            })
+        };
+        record(RestoreState::Installed, journal)?;
 
         // VALIDATE (offline).
         match offline_validate(&live) {
@@ -2163,7 +2112,7 @@ impl RestoreRun<'_> {
                     )?;
                     return Err(error.into());
                 }
-                journal.record(entry_id, RestoreState::ValidatedOffline)?;
+                record(RestoreState::ValidatedOffline, journal)?;
             }
             Err(why) => {
                 self.rollback_entry_against_plan(entry_id, Some(consented_plan), true, journal)?;
@@ -2183,7 +2132,7 @@ impl RestoreRun<'_> {
         // tree is bookkeeping about where the backup lives, not part of the
         // restore's correctness, so it runs after the commit record and is
         // finished by recovery if it is interrupted.
-        journal.record(entry_id, RestoreState::Committed)?;
+        record(RestoreState::Committed, journal)?;
         Ok(
             match self.finish_commit(entry_id, Some(consented_plan), Some(original_was_absent)) {
                 Ok(retained_unconsented_data) => InstallOutcome {
@@ -2411,36 +2360,11 @@ impl RestoreRun<'_> {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let state = journal.try_states()?.get(entry_id).copied();
-                let installing =
-                    state == Some(RestoreState::Installing) && !installed_state_recorded;
                 let original_absent = journal
                     .preparation(entry_id)
                     .is_some_and(|p| p.original_absent);
-                // Installing is recorded before the original live tree is moved
-                // to undo. A live tree matching the recorded preimage is already
-                // the rollback result; no rename or deletion is needed. Absence
-                // also matches when the plan records no original and live is
-                // still absent. A missing plan or unreadable live tree is no proof.
-                let plan_preimage_matches = installing
-                    && !original_absent
-                    && consented_plan.is_some_and(|plan| {
-                        if !plan.iter().any(|change| change.entry_id == entry_id) {
-                            return false;
-                        }
-                        let recorded_present = plan.iter().any(|change| {
-                            change.entry_id == entry_id && change.target_fingerprint.is_some()
-                        });
-                        match fs::symlink_metadata(live) {
-                            Ok(_) if recorded_present => preimage_mismatches(entry_id, live, plan)
-                                .is_ok_and(|mismatches| mismatches.is_empty()),
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                                !recorded_present
-                            }
-                            _ => false,
-                        }
-                    });
                 let nothing_parked = state == Some(RestoreState::Prepared)
-                    || (installing && (original_absent || plan_preimage_matches));
+                    || plan_preimage_matches(entry_id, live, consented_plan, original_absent);
                 if state == Some(RestoreState::RolledBack) {
                     return Ok(());
                 }
@@ -2737,6 +2661,10 @@ mod native_tests;
 #[path = "restore_install_tests.rs"]
 mod install_tests;
 
+#[cfg(test)]
+#[path = "restore/prepared_tests.rs"]
+mod prepared_tests;
+
 #[cfg(all(test, unix))]
 #[path = "restore/directory_mode_tests.rs"]
 mod directory_mode_tests;
@@ -2919,18 +2847,25 @@ mod tests {
             live.is_dir(),
             "even an unexpected empty live tree must be preserved"
         );
-        fs::remove_dir(&live).unwrap();
+        journal.certify_absent("configs/tree");
+        assert!(matches!(
+            run.recover(&plan, &mut journal),
+            Err(RestoreError::UndoUnavailable { .. })
+        ));
+        fs::rename(&live, work.join("unexpected-live")).unwrap();
+        // A certified absence can resolve without live, but a legacy row with
+        // no absence proof and no consented plan cannot.
+        let mut journal = MemJournal::from(journal.states());
         assert!(matches!(
             run.recover(&[], &mut journal),
             Err(RestoreError::UndoUnavailable { .. })
         ));
         for state in [RestoreState::Installed, RestoreState::ValidatedOffline] {
             journal.record("configs/tree", state).unwrap();
-            assert!(matches!(
-                run.recover(&plan, &mut journal),
-                Err(RestoreError::UndoUnavailable { .. })
-            ));
-            assert_eq!(journal.0["configs/tree"], state);
+            let outcome = run.recover(&plan, &mut journal).unwrap();
+            assert_eq!(outcome.rolled_back, ["configs/tree"]);
+            assert_eq!(journal.0["configs/tree"], RestoreState::RolledBack);
+            assert!(!live.exists());
         }
         fs::remove_dir_all(work).unwrap();
         fs::remove_dir_all(live.parent().unwrap()).unwrap();
@@ -2972,11 +2907,10 @@ mod tests {
         );
         for state in [RestoreState::Installed, RestoreState::ValidatedOffline] {
             journal.record("configs/tree", state).unwrap();
-            assert!(matches!(
-                run.recover(&plan, &mut journal),
-                Err(RestoreError::UndoUnavailable { .. })
-            ));
-            assert_eq!(journal.0["configs/tree"], state);
+            let outcome = run.recover(&plan, &mut journal).unwrap();
+            assert_eq!(outcome.rolled_back, ["configs/tree"]);
+            assert_eq!(journal.0["configs/tree"], RestoreState::RolledBack);
+            assert_eq!(fs::read(live.join("a.toml")).unwrap(), before);
         }
         fs::remove_dir_all(work).unwrap();
         fs::remove_dir_all(live.parent().unwrap()).unwrap();

@@ -134,6 +134,18 @@ impl EngramState {
         })
     }
 
+    pub(super) fn mark_restore_run_unrecovered(&self, restore_hex: String, reason: &str) {
+        let mut failures = self
+            .restore_recovery_failures
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if failures.len() < 16 {
+            failures.push((restore_hex, reason.chars().take(512).collect()));
+        }
+        self.unrecovered_restore_runs
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn recover_pending_restore_runs(
         &self,
     ) -> Result<Vec<RecoveredRestoreRun>, ModuleError> {

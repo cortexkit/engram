@@ -602,8 +602,14 @@ fn explicit_overwrite_without_backup_permanently_deletes_live_only_file() {
 }
 
 #[test]
-fn real_restore_error_after_install_preserves_work_directory_and_undo_tree() {
+fn restore_journal_failure_with_changed_live_preserves_all_trees_and_refuses_work() {
     let _kdf_slot = crate::test_support::kdf();
+    for temp_present in [false, true] {
+        assert_changed_live_is_preserved(temp_present);
+    }
+}
+
+fn assert_changed_live_is_preserved(temp_present: bool) {
     let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
     let original = b"the only pre-restore copy";
     std::fs::write(live_entry.join("data.bin"), original).unwrap();
@@ -612,24 +618,76 @@ fn real_restore_error_after_install_preserves_work_directory_and_undo_tree() {
             "CREATE TRIGGER fail_post_install_record BEFORE INSERT ON restore_journal
              WHEN NEW.state = 'validated_offline' BEGIN SELECT RAISE(FAIL, 'journal unavailable'); END;"
         ).unwrap();
+    let changed_live = live_entry.clone();
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_, scratch| {
+            std::fs::write(changed_live.join("data.bin"), b"new owner data").unwrap();
+            if temp_present {
+                let temp = scratch.join("tmp/configs_tree");
+                std::fs::create_dir(&temp).unwrap();
+                std::fs::write(temp.join("kept"), b"unexpected temp data").unwrap();
+            }
+        }));
+    });
 
-    let error = state
-        .restore_run(&json!({
-            "generation": generation,
-            "targetRoot": target_root,
-            "overwrite": true,
-            "captureOnly": true,
-        }))
-        .unwrap_err();
+    let result = state.restore_run(&json!({
+        "generation": generation,
+        "targetRoot": target_root,
+        "overwrite": true,
+        "captureOnly": true,
+    }));
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| *hook.borrow_mut() = None);
 
+    let error = result.unwrap_err();
     assert_eq!(error.0, "restore_journal_failed");
     assert!(error.1.contains("install configs/tree"), "{}", error.1);
+    let scratch = journal_failure_scratch(&target_root);
+    assert_single_file(&live_entry, "data.bin", b"new owner data");
+    assert_single_file(&scratch.join("undo/configs_tree"), "data.bin", original);
+    let tmp = scratch.join("tmp/configs_tree");
+    if temp_present {
+        assert_single_file(&tmp, "kept", b"unexpected temp data");
+    } else {
+        assert!(
+            matches!(std::fs::symlink_metadata(&tmp), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        );
+    }
+    let (code, _) = state
+        .recovery_request_refusal()
+        .expect("must refuse work without a restart");
+    assert_eq!(code, "restore_recovery_pending");
     assert_eq!(
-        std::fs::read(live_entry.join("data.bin")).unwrap(),
-        vec![0x5a; 96_000],
-        "the failure happens after the prepared tree is installed"
+        state
+            .restore_recovery_failures_json()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
     );
-    let work_dirs = std::fs::read_dir(&target_root)
+    assert_eq!(latest_restore_state(&conn), "installed");
+
+    drop(conn);
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+fn assert_single_file(root: &Path, name: &str, bytes: &[u8]) {
+    let entries = std::fs::read_dir(root)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(entries.len(), 1, "{}", root.display());
+    assert!(entries[0].file_type().unwrap().is_file());
+    assert_eq!(entries[0].file_name(), name);
+    assert!(
+        std::fs::read(entries[0].path()).unwrap() == bytes,
+        "contents changed at {}",
+        entries[0].path().display()
+    );
+}
+
+fn journal_failure_scratch(target_root: &Path) -> PathBuf {
+    let mut work_dirs = std::fs::read_dir(target_root)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| {
@@ -640,27 +698,18 @@ fn real_restore_error_after_install_preserves_work_directory_and_undo_tree() {
         })
         .collect::<Vec<_>>();
     assert_eq!(work_dirs.len(), 1);
-    assert_eq!(
-        std::fs::read(work_dirs[0].join("undo/configs_tree/data.bin")).unwrap(),
-        original,
-        "an install-phase failure must preserve the parked original for recovery"
-    );
+    work_dirs.pop().unwrap()
+}
 
-    drop(conn);
-    drop(state);
-    let _ = std::fs::remove_dir_all(path);
+fn latest_restore_state(conn: &rusqlite::Connection) -> String {
+    conn.query_row("SELECT state FROM restore_journal", [], |row| row.get(0))
+        .unwrap()
 }
 
 #[test]
 fn restore_journal_write_failures_have_their_own_code_and_preserve_originals() {
     let _kdf_slot = crate::test_support::kdf();
-    for failed_state in [
-        "prepared",
-        "installing",
-        "installed",
-        "validated_offline",
-        "committed",
-    ] {
+    for failed_state in ["prepared", "installing"] {
         let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
         std::fs::write(live_entry.join("data.bin"), b"original").unwrap();
         let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
@@ -678,33 +727,101 @@ fn restore_journal_write_failures_have_their_own_code_and_preserve_originals() {
             error.0, "restore_journal_failed",
             "{failed_state}: {error:?}"
         );
-        // Failures after the swap leave the installed tree and the only
-        // original in undo for boot recovery if validation was entered.
-        if matches!(failed_state, "validated_offline" | "committed") {
-            let scratch = std::fs::read_dir(&target_root)
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .find(|p| {
-                    p.file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .contains(".engram-restore-")
-                })
-                .unwrap();
-            assert_eq!(
-                std::fs::read(scratch.join("undo/configs_tree/data.bin")).unwrap(),
-                b"original"
-            );
-        } else {
-            assert_eq!(
-                std::fs::read(live_entry.join("data.bin")).unwrap(),
-                b"original"
-            );
-        }
+        assert_single_file(&live_entry, "data.bin", b"original");
+        assert!(state.recovery_request_refusal().is_none());
         drop(conn);
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
+}
+
+#[test]
+fn restore_post_swap_journal_failures_park_prepared_and_restore_preimage() {
+    let _kdf_slot = crate::test_support::kdf();
+    for failed_state in ["installed", "validated_offline", "committed"] {
+        for absent in [false, true] {
+            let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
+            if absent {
+                std::fs::rename(&live_entry, path.join("fixture-original")).unwrap();
+            } else {
+                std::fs::write(live_entry.join("data.bin"), b"original").unwrap();
+            }
+            let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER fail_restore_record BEFORE INSERT ON restore_journal
+                 WHEN NEW.state = '{failed_state}' BEGIN SELECT RAISE(FAIL, 'journal unavailable'); END;"
+            )).unwrap();
+            let error = state
+                .restore_run(&json!({
+                    "generation": generation, "targetRoot": target_root,
+                    "overwrite": true, "keepBackup": false, "captureOnly": true,
+                }))
+                .unwrap_err();
+            assert_eq!(
+                error.0, "restore_journal_failed",
+                "{failed_state}: {error:?}"
+            );
+            assert_eq!(
+                latest_restore_state(&conn),
+                "rolled_back",
+                "failed transition: {failed_state}"
+            );
+            let scratch = journal_failure_scratch(&target_root);
+            assert_single_file(
+                &scratch.join("tmp/configs_tree"),
+                "data.bin",
+                &vec![0x5a; 96_000],
+            );
+            assert!(!scratch.join("undo/configs_tree").exists());
+            assert!(!scratch.join("absence/configs_tree").exists());
+            if absent {
+                assert!(
+                    matches!(std::fs::symlink_metadata(&live_entry), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                );
+            } else {
+                assert_single_file(&live_entry, "data.bin", b"original");
+            }
+            assert!(state.recovery_request_refusal().is_none());
+            drop(conn);
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+}
+
+#[test]
+fn restore_failed_rolled_back_write_keeps_both_trees_and_refuses_work() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
+    std::fs::write(live_entry.join("data.bin"), b"original").unwrap();
+    let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_restore_record BEFORE INSERT ON restore_journal
+         WHEN NEW.state IN ('committed', 'rolled_back') BEGIN SELECT RAISE(FAIL, 'journal unavailable'); END;"
+    ).unwrap();
+    let error = state
+        .restore_run(&json!({
+            "generation": generation, "targetRoot": target_root,
+            "overwrite": true, "keepBackup": false, "captureOnly": true,
+        }))
+        .unwrap_err();
+    assert_eq!(error.0, "restore_journal_failed");
+    assert_eq!(latest_restore_state(&conn), "validated_offline");
+    let scratch = journal_failure_scratch(&target_root);
+    assert_single_file(&live_entry, "data.bin", b"original");
+    assert_single_file(
+        &scratch.join("tmp/configs_tree"),
+        "data.bin",
+        &vec![0x5a; 96_000],
+    );
+    assert!(!scratch.join("undo/configs_tree").exists());
+    assert_eq!(
+        state.recovery_request_refusal().unwrap().0,
+        "restore_recovery_pending"
+    );
+    drop(conn);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]
