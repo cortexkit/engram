@@ -158,6 +158,139 @@ fn read(state: &EngramState, id: [u8; 16], stream: &str, limit: usize) -> DoorRe
     )
 }
 
+#[tokio::test(start_paused = true)]
+async fn s15_aborted_cut_retries_deletes_after_restart_without_resealing() {
+    let (_dir, descriptor, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    let access = FixtureHub::default();
+    let items = [append(store, A, b"payload")];
+    let request = json!({"cutId":crate::hex16(&ID)});
+    let call = |state: &EngramState, method: &str| {
+        cut_ops::execute(state, "reserved:entorhinal", method, &request)
+    };
+    let assert_work = |store: &EngramStore, expected| {
+        let row = store
+            .session_cut(ID)
+            .unwrap()
+            .expect("the cut row must be retained");
+        let upload = row.local && row.state == CutState::Pending && !row.abort_requested;
+        let delete = store.hub_outstanding_delete_count().unwrap() != 0;
+        let indexed: i64 = db(&descriptor)
+            .query_row(
+                "SELECT hub_work FROM session_cuts WHERE cut_id=?1",
+                [&ID],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed, i64::from(upload) + 2 * i64::from(delete));
+        assert_eq!(indexed, expected);
+    };
+    assert_eq!(seal(&state, ID, &items).unwrap()["state"], "pending");
+    assert_work(store, 1);
+    Driver::default().tick(store, &access).await.unwrap();
+    assert_work(store, 0);
+    assert_eq!(
+        call(&state, "cut.read").unwrap()["items"],
+        params(ID, &items)["items"]
+    );
+    assert_eq!(
+        read(&state, ID, A, 64).unwrap()["bytes"],
+        crate::hex_bytes(b"payload")
+    );
+
+    let abort = json!({"outcome":"aborted","reservationDropped":true});
+    assert_eq!(call(&state, "cut.abort").unwrap(), abort);
+    assert_work(store, 2);
+    assert_eq!(store.hub_outstanding_deletes().unwrap().len(), 2);
+    let defer_delete = || {
+        access
+            .objects
+            .inject(Operation::Tombstone, Fault::Fail(HubError::Unavailable));
+    };
+    defer_delete();
+    assert!(delete_objects(store, &access).await.is_err());
+    assert_eq!(store.hub_outstanding_deletes().unwrap().len(), 1);
+    assert_work(store, 2);
+
+    let answers = |state: &EngramState| {
+        let mut answers = [
+            "cut.status",
+            "cut.read",
+            "cut.handoff",
+            "cut.release",
+            "cut.abort",
+            "cut.takeover",
+            "cut.accept",
+        ]
+        .map(|method| call(state, method))
+        .to_vec();
+        answers.push(seal(state, ID, &items));
+        answers.push(read(state, ID, A, 64));
+        answers
+    };
+    let before_cleanup = answers(&state);
+    assert_eq!(
+        before_cleanup[0],
+        Ok(json!({"state":"aborted","handoff":{"state":"not_started"}}))
+    );
+    assert_eq!(before_cleanup[1], Err(json!({"error":"cut_not_published"})));
+    assert_eq!(before_cleanup[2], Err(json!({"error":"cut_not_published"})));
+    assert_eq!(before_cleanup[3], Ok(abort.clone()));
+    assert_eq!(before_cleanup[4], Ok(abort));
+    assert_eq!(before_cleanup[5], Err(step_unavailable()));
+    assert_eq!(before_cleanup[6], Err(step_unavailable()));
+    assert_eq!(
+        before_cleanup[7],
+        Ok(json!({"state":"aborted","handoff":{"state":"not_started"},"cancelledFloors":[]}))
+    );
+    assert_eq!(before_cleanup[8], Err(json!({"error":"cut_not_published"})));
+    assert_work(store, 2);
+    drop(state);
+
+    let restarted = EngramState {
+        store: Some(EngramStore::open(&descriptor).unwrap()),
+        ..Default::default()
+    };
+    let store = restarted.store.as_ref().unwrap();
+    store.recover_hub_source_uploads().unwrap();
+    assert_eq!(store.hub_outstanding_deletes().unwrap().len(), 1);
+    assert_work(store, 2);
+    defer_delete();
+    defer_delete();
+    let wake = Notify::new();
+    let (tx, mut passes) = tokio::sync::mpsc::unbounded_channel();
+    tokio::select! {
+        () = run_delete_passes(&wake, || async {
+            let result = delete_objects(store, &access).await;
+            assert_work(store, if result.is_ok() { 0 } else { 2 });
+            tx.send((tokio::time::Instant::now(), result.is_ok(), store.hub_outstanding_deletes().unwrap().len())).unwrap();
+            result
+        }) => unreachable!("the production delete loop does not exit"),
+        () = async {
+            let (first, false, 1) = passes.recv().await.unwrap() else { panic!("the first retry did not defer") };
+            let (second, false, 1) = passes.recv().await.unwrap() else { panic!("the second retry did not defer") };
+            let (third, true, 0) = passes.recv().await.unwrap() else { panic!("the third retry did not finish cleanup") };
+            assert_eq!(second - first, Duration::from_secs(1));
+            assert_eq!(third - second, Duration::from_secs(2));
+        } => {}
+    }
+
+    let calls = access.objects.calls();
+    assert_eq!(answers(&restarted), before_cleanup);
+    assert_eq!(seal(&restarted, ID, &[]).unwrap_err()["error"], "id_reused");
+    assert_work(store, 0);
+    Driver::default().tick(store, &access).await.unwrap();
+    assert_eq!(
+        access.objects.calls(),
+        calls,
+        "terminal seal replay must not reupload or requeue deletes"
+    );
+    assert!(
+        store.pending_hub_source_cuts().unwrap().is_empty(),
+        "a cleaned-up terminal cut must leave the periodic upload set"
+    );
+}
+
 #[tokio::test]
 async fn seals_zero_one_and_three_streams_with_manifest_last_and_replays_after_restart() {
     for count in [0, 1, 3] {

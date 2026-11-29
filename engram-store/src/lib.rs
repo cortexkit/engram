@@ -1427,6 +1427,7 @@ const MIGRATIONS: &[Migration] = &[
     ceremony_scrub::MIGRATION,
     revoke_journal::MIGRATION,
     enrollment::APPROVAL_RETENTION_MIGRATION,
+    hub_cuts::HUB_WORK_MIGRATION,
 ];
 
 /// Captured dead-slot observations to apply when the new head is published.

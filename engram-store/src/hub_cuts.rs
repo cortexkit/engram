@@ -123,6 +123,36 @@ pub(crate) const MIGRATION_61: &str = r#"
     ) STRICT;
 "#;
 
+// Bit 0 tracks a pending source upload. Bit 1 tracks any outstanding delete,
+// including deletes held until a live uploader stops and deletes backing off.
+pub(crate) const HUB_WORK_MIGRATION: Migration = Migration {
+    version: 69,
+    statements: r#"
+    ALTER TABLE session_cuts ADD COLUMN hub_work INTEGER NOT NULL DEFAULT 0
+        CHECK(hub_work BETWEEN 0 AND 3);
+
+    UPDATE session_cuts SET hub_work=1
+        WHERE route='hub'
+            AND json_extract(CAST(data AS TEXT), '$.local')=1
+            AND json_extract(CAST(data AS TEXT), '$.state')='pending'
+            AND json_extract(CAST(data AS TEXT), '$.abort_requested')=0;
+    UPDATE session_cuts SET hub_work=hub_work | 2
+        WHERE route='hub' AND cut_id IN (SELECT cut_id FROM session_hub_outstanding_deletes);
+
+    CREATE INDEX session_cuts_hub_work ON session_cuts(hub_work,cut_id) WHERE hub_work<>0;
+
+    CREATE TRIGGER session_hub_delete_queued AFTER INSERT ON session_hub_outstanding_deletes
+    BEGIN
+        UPDATE session_cuts SET hub_work=hub_work | 2 WHERE cut_id=NEW.cut_id AND (hub_work & 2)=0;
+    END;
+    CREATE TRIGGER session_hub_delete_finished AFTER DELETE ON session_hub_outstanding_deletes
+    BEGIN
+        UPDATE session_cuts SET hub_work=hub_work & ~2 WHERE cut_id=OLD.cut_id
+            AND NOT EXISTS (SELECT 1 FROM session_hub_outstanding_deletes WHERE cut_id=OLD.cut_id);
+    END;
+    "#,
+};
+
 /// Local participant data and hub coordination are not owned by an enrollment.
 /// Every table created for those purposes must be named here so all lifecycle
 /// clears preserve it. Shared cloud/hub cut tables are handled row-by-row by
@@ -877,6 +907,7 @@ impl EngramStore {
             if let Some(receiver) = receiver {
                 conn.execute("UPDATE session_cuts SET route='hub',receiver=?2 WHERE cut_id=?1", params![id, receiver])?;
                 conn.execute("INSERT INTO session_hub_upload_jobs(cut_id,state,object_count) VALUES(?1,'queued',?2)", params![id, sql_u64(items.len() + 1)?])?;
+                set_hub_upload_pending(conn, id, true)?;
             }
             for session in sessions {
                 conn.execute("INSERT INTO session_cut_containers(cut_id,session_ref) VALUES(?1,?2)", params![id,session])?;
@@ -967,10 +998,20 @@ impl EngramStore {
     }
 }
 
-fn cut_rows(conn: &rusqlite::Connection, route: &str) -> rusqlite::Result<Vec<CutRow>> {
-    let mut q = conn.prepare("SELECT data FROM session_cuts WHERE route=?1 ORDER BY cut_id")?;
+const HUB_UPLOADS_SQL: &str = "SELECT data FROM session_cuts INDEXED BY session_cuts_hub_work
+    WHERE hub_work<>0 AND hub_work IN (1,3) ORDER BY cut_id";
+// Start from indexed cuts, not from the delete table: held deletes remain work
+// for the cut, but the loop cannot act on them until the uploader stops.
+const HUB_DELETES_SQL: &str = "SELECT d.cut_id,d.name,d.chunk_token,d.complete
+    FROM session_cuts AS c INDEXED BY session_cuts_hub_work
+    CROSS JOIN session_hub_outstanding_deletes AS d ON d.cut_id=c.cut_id
+    WHERE c.hub_work<>0 AND c.hub_work IN (2,3) AND d.held=0
+    ORDER BY d.cut_id,d.name,d.chunk_token";
+
+fn cut_rows(conn: &rusqlite::Connection, sql: &str) -> rusqlite::Result<Vec<CutRow>> {
+    let mut q = conn.prepare(sql)?;
     let rows = q
-        .query_map(params![route], |r| {
+        .query_map([], |r| {
             let data: Vec<u8> = r.get(0)?;
             serde_json::from_slice(&data).map_err(|e| index_error(&e.to_string()))
         })?
@@ -1019,6 +1060,18 @@ fn pending_source(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result
         .filter(|row| row.local && row.state == CutState::Pending && !row.abort_requested))
 }
 
+fn set_hub_upload_pending(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+    pending: bool,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE session_cuts SET hub_work=(hub_work & ~1) | ?2 WHERE cut_id=?1",
+        params![id, pending],
+    )?;
+    Ok(())
+}
+
 fn queue_source_deletes(
     conn: &rusqlite::Connection,
     id: [u8; 16],
@@ -1054,6 +1107,7 @@ fn abort_source(conn: &rusqlite::Connection, row: &mut CutRow, held: bool) -> ru
     row.abort_requested = true;
     row.fenced = false;
     cut_save(conn, row)?;
+    set_hub_upload_pending(conn, row.cut_id, false)?;
     drop_source_reservation(conn, row.cut_id)?;
     // Failure cleanup may already have deleted these tokens. Do not enqueue
     // them again or disturb any outstanding rows from that attempt.
@@ -1123,21 +1177,27 @@ fn fail_source(conn: &rusqlite::Connection, id: [u8; 16], code: &str) -> rusqlit
     row.state = CutState::Failed;
     row.fenced = false;
     cut_save(conn, &row)?;
+    set_hub_upload_pending(conn, id, false)?;
     drop_source_reservation(conn, id)
 }
 
 impl EngramStore {
     pub fn cloud_session_cuts(&self) -> Result<Vec<CutRow>, EngramStoreError> {
         self.inner
-            .with_conn(|conn| cut_rows(conn, "cloud"))
+            .with_conn(|conn| {
+                cut_rows(
+                    conn,
+                    "SELECT data FROM session_cuts WHERE route='cloud' ORDER BY cut_id",
+                )
+            })
             .map_err(Into::into)
     }
 
-    pub fn hub_source_cuts(&self) -> Result<Vec<HubSourceCut>, EngramStoreError> {
+    pub fn pending_hub_source_cuts(&self) -> Result<Vec<HubSourceCut>, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
                 let mut sources = Vec::new();
-                for row in cut_rows(conn, "hub")? {
+                for row in cut_rows(conn, HUB_UPLOADS_SQL)? {
                     sources.extend(source_cut(conn, row)?);
                 }
                 Ok(sources)
@@ -1167,10 +1227,8 @@ impl EngramStore {
 
     pub fn recover_hub_source_uploads(&self) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
-            for row in cut_rows(conn, "hub")? {
-                if row.local && row.state == CutState::Pending {
-                    fail_source(conn, row.cut_id, "cut_upload_interrupted")?;
-                }
+            for row in cut_rows(conn, HUB_UPLOADS_SQL)? {
+                fail_source(conn, row.cut_id, "cut_upload_interrupted")?;
             }
             conn.execute(
                 "UPDATE session_hub_outstanding_deletes SET held=0 WHERE held=1",
@@ -1408,18 +1466,28 @@ impl EngramStore {
             // manifest; the hub door renders it as `sealed`.
             row.state = CutState::Published;
             cut_save(conn, &row)?;
+            set_hub_upload_pending(conn, id, false)?;
             Ok(true)
         })
     }
 
     pub fn hub_outstanding_deletes(&self) -> Result<Vec<HubOutstandingDelete>, EngramStoreError> {
-        self.inner.with_conn(|conn| {
-            let mut q = conn.prepare("SELECT cut_id,name,chunk_token,complete FROM session_hub_outstanding_deletes WHERE held=0 ORDER BY cut_id,name,chunk_token")?;
-            let deletes = q.query_map([], |r| Ok(HubOutstandingDelete {
-                cut_id: fixed_bytes(r.get(0)?, "bad hub delete cut id")?, name: r.get(1)?, chunk_token: r.get(2)?, complete: r.get(3)?,
-            }))?.collect();
-            deletes
-        }).map_err(Into::into)
+        self.inner
+            .with_conn(|conn| {
+                let mut q = conn.prepare(HUB_DELETES_SQL)?;
+                let deletes = q
+                    .query_map([], |r| {
+                        Ok(HubOutstandingDelete {
+                            cut_id: fixed_bytes(r.get(0)?, "bad hub delete cut id")?,
+                            name: r.get(1)?,
+                            chunk_token: r.get(2)?,
+                            complete: r.get(3)?,
+                        })
+                    })?
+                    .collect();
+                deletes
+            })
+            .map_err(Into::into)
     }
 
     pub fn hub_outstanding_delete_count(&self) -> Result<u64, EngramStoreError> {
@@ -2425,5 +2493,222 @@ impl EngramStore {
             self.session_changes.notify(Some(item.session_ref));
         }
         Ok(imported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::StatementStatus;
+
+    struct TestStore(std::path::PathBuf);
+
+    impl TestStore {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("engram-hub-work-{name}-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn descriptor(&self) -> StorageDescriptor {
+            StorageDescriptor {
+                module_id: "engram".into(),
+                storage_namespace: "default".into(),
+                isolation: cortexkit_store_types::Isolation::Module,
+                backend: cortexkit_store_types::StorageBackend::Sqlite {
+                    path: self.0.join("store.db").to_string_lossy().into(),
+                },
+            }
+        }
+    }
+
+    impl Drop for TestStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn assert_hub_work(store: &EngramStore, id: [u8; 16], expected: i64) {
+        store
+            .inner
+            .with_conn(|conn| {
+                let row = cut_load(conn, id)?.expect("hub cut row must be retained");
+                let upload = is_hub_cut(conn, id)?
+                    && row.local
+                    && row.state == CutState::Pending
+                    && !row.abort_requested;
+                let delete: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_hub_outstanding_deletes WHERE cut_id=?1)",
+                    params![id],
+                    |row| row.get(0),
+                )?;
+                let indexed: i64 = conn.query_row(
+                    "SELECT hub_work FROM session_cuts WHERE cut_id=?1",
+                    params![id],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(indexed, expected, "indexed work for cut {}", cut_hex(&id));
+                assert_eq!(
+                    indexed,
+                    i64::from(upload) + 2 * i64::from(delete),
+                    "durable work for cut {}",
+                    cut_hex(&id)
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn enqueue_test_delete(
+        conn: &rusqlite::Connection,
+        id: [u8; 16],
+        held: bool,
+    ) -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO session_hub_outstanding_deletes(cut_id,name,chunk_token,complete,held)
+             VALUES(?1,'manifest','1111111111111111111111',1,?2)",
+            params![id, held],
+        )?;
+        Ok(())
+    }
+
+    fn query_work(store: &EngramStore, sql: &str) -> (i32, i32) {
+        store
+            .inner
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(sql)?;
+                let mut rows = stmt.query([])?;
+                while rows.next()?.is_some() {}
+                drop(rows);
+                Ok((
+                    stmt.get_status(StatementStatus::VmStep),
+                    stmt.get_status(StatementStatus::FullscanStep),
+                ))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn s15_old_terminal_hub_cuts_add_no_periodic_sql_work() {
+        let dir = TestStore::new("query");
+        let store = EngramStore::open(&dir.descriptor()).unwrap();
+        let queries = [HUB_UPLOADS_SQL, HUB_DELETES_SQL];
+        let idle = queries.map(|sql| query_work(&store, sql));
+
+        let active = [255; 16];
+        store
+            .seal_hub_session_cut(active, &[], [1; 16], [2; 16])
+            .unwrap();
+        assert_hub_work(&store, active, 1);
+        store
+            .inner
+            .with_conn_fenced(|conn| enqueue_test_delete(conn, active, true))
+            .unwrap();
+        assert_hub_work(&store, active, 3);
+        assert!(store.hub_outstanding_deletes().unwrap().is_empty());
+        store.unhold_hub_source_deletes(active).unwrap();
+        assert_hub_work(&store, active, 3);
+        let busy = queries.map(|sql| query_work(&store, sql));
+
+        for n in 0u128..256 {
+            let id = n.to_be_bytes();
+            store
+                .seal_hub_session_cut(id, &[], [1; 16], [2; 16])
+                .unwrap();
+            assert_hub_work(&store, id, 1);
+            store.abort_hub_source(id, false).unwrap();
+            assert_hub_work(&store, id, 0);
+        }
+        assert_eq!(
+            queries.map(|sql| query_work(&store, sql)),
+            busy,
+            "(VM steps, full-scan steps) for busy upload and delete queries"
+        );
+        assert_eq!(busy.map(|(_, scans)| scans), [0, 0]);
+        let uploads = store.pending_hub_source_cuts().unwrap();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].row.cut_id, active);
+        let deletes = store.hub_outstanding_deletes().unwrap();
+        assert_eq!(deletes.len(), 1);
+        assert_eq!(deletes[0].cut_id, active);
+        store.complete_hub_outstanding_delete(&deletes[0]).unwrap();
+        assert_hub_work(&store, active, 1);
+        store
+            .fail_hub_source_upload(active, "cut_upload_interrupted")
+            .unwrap();
+        assert_hub_work(&store, active, 0);
+
+        assert_eq!(
+            queries.map(|sql| query_work(&store, sql)),
+            idle,
+            "(VM steps, full-scan steps) for idle upload and delete queries"
+        );
+        assert_eq!(idle.map(|(_, scans)| scans), [0, 0]);
+        eprintln!("(VM steps, full-scan steps), upload and delete: idle {idle:?}, busy {busy:?}");
+    }
+
+    #[test]
+    fn s15_backfills_only_outstanding_work_and_preserves_cut_rows() {
+        let dir = TestStore::new("backfill");
+        let descriptor = dir.descriptor();
+        let legacy = EngramStore::open_with_chain(
+            &descriptor,
+            &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version < 69)],
+        )
+        .unwrap();
+        let cases = [
+            (CutState::Pending, "hub", true, None, 1),
+            (CutState::Pending, "hub", true, Some(true), 3),
+            (CutState::Aborted, "hub", true, Some(false), 2),
+            (CutState::Failed, "hub", true, None, 0),
+            (CutState::Published, "hub", true, None, 0),
+            (CutState::Pending, "hub", false, None, 0),
+            (CutState::Pending, "cloud", true, None, 0),
+        ];
+        let mut original = Vec::new();
+        legacy
+            .inner
+            .with_conn_fenced(|conn| {
+                for (n, (state, route, local, held, expected)) in cases.into_iter().enumerate() {
+                    let id = (n as u128).to_be_bytes();
+                    let row = CutRow {
+                        cut_id: id,
+                        items: engram_core::cut::encode_items(&[]).unwrap(),
+                        digest: engram_core::cut::items_digest(&[]).unwrap(),
+                        author: [1; 16],
+                        local,
+                        state,
+                        publish_sent: false,
+                        fenced: local && state == CutState::Pending,
+                        abort_requested: state == CutState::Aborted,
+                        failure: None,
+                        handoff: BTreeMap::new(),
+                        takeover: BTreeMap::new(),
+                        handoff_started: false,
+                        hub_seq_heads: BTreeMap::new(),
+                        hub_floors: BTreeMap::new(),
+                        hub_stream_indexes: BTreeMap::new(),
+                    };
+                    cut_save(conn, &row)?;
+                    conn.execute(
+                        "UPDATE session_cuts SET route=?2 WHERE cut_id=?1",
+                        params![id, route],
+                    )?;
+                    if let Some(held) = held {
+                        enqueue_test_delete(conn, id, held)?;
+                    }
+                    original.push((id, row, expected));
+                }
+                Ok(())
+            })
+            .unwrap();
+        drop(legacy);
+
+        let migrated = EngramStore::open(&descriptor).unwrap();
+        for (id, row, expected) in original {
+            assert_eq!(migrated.session_cut(id).unwrap(), Some(row));
+            assert_hub_work(&migrated, id, expected);
+        }
     }
 }

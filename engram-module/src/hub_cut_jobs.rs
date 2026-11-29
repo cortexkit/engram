@@ -578,11 +578,8 @@ impl Driver {
             runtime.delete_wake.notify_one();
         }
         self.failures.clear();
-        for source in store.hub_source_cuts()? {
+        for source in store.pending_hub_source_cuts()? {
             let id = source.row.cut_id;
-            if source.row.state != CutState::Pending || source.row.abort_requested {
-                continue;
-            }
             {
                 let mut live = runtime.uploading.lock().unwrap();
                 if !store.hub_source_upload_pending(id)? {
