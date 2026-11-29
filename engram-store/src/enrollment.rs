@@ -1,5 +1,40 @@
 use super::*;
 
+pub(super) const APPROVAL_RETENTION_MIGRATION: Migration = Migration {
+    version: 68,
+    statements: r#"
+    ALTER TABLE enrollment_intents ADD COLUMN committed_at INTEGER;
+    ALTER TABLE enrollment_intents ADD COLUMN approve_key_epoch INTEGER CHECK(approve_key_epoch >= 0);
+    ALTER TABLE enrollment_intents ADD COLUMN approve_blob BLOB
+        CHECK((approve_blob IS NULL) = (approve_key_epoch IS NULL)
+              AND (approve_blob IS NULL OR committed_at IS NOT NULL));
+    "#,
+};
+
+const APPROVAL_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+
+fn retire_ended_approvals(
+    conn: &rusqlite::Connection,
+    now_ms: i64,
+    id: Option<[u8; 32]>,
+) -> rusqlite::Result<bool> {
+    let mut expired = conn.prepare(
+        "DELETE FROM enrollment_intents
+         WHERE (?3 IS NULL OR challenge_id=?3) AND ?1 >= committed_at + ?2
+         RETURNING challenge_id",
+    )?;
+    let mut ids = expired.query(params![now_ms, APPROVAL_RETENTION_MS, id])?;
+    let mut retired = false;
+    while let Some(row) = ids.next()? {
+        conn.execute(
+            "DELETE FROM enrollment_challenges WHERE challenge_id=?1",
+            [row.get::<_, Vec<u8>>(0)?],
+        )?;
+        retired = true;
+    }
+    Ok(retired)
+}
+
 /// Public transcript of the current request. Its secrets live in the vault.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingEnrollmentRow {
@@ -137,18 +172,94 @@ impl EngramStore {
         Ok(())
     }
 
-    /// Retire expired witnesses before their vault entries are reclaimed.
-    pub fn clear_expired_enrollment_ceremonies(&self, now: i64) -> Result<(), EngramStoreError> {
+    /// A committed intent's retention starts at verified observation, not at
+    /// challenge creation. An unobserved intent may already be on the chain.
+    pub fn clear_expired_enrollment_ceremonies(&self, now_ms: i64) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.execute(
-                "DELETE FROM enrollment_challenges WHERE expires_at <= ?1",
-                [now],
+                "DELETE FROM enrollment_challenges
+                 WHERE expires_at <= ?1 AND NOT EXISTS (
+                    SELECT 1 FROM enrollment_intents WHERE challenge_id=enrollment_challenges.challenge_id
+                 )",
+                [now_ms / 1_000],
             )?;
+            retire_ended_approvals(conn, now_ms, None)?;
+            Ok(())
+        })
+    }
+
+    pub fn retire_ended_enrollment_intent(
+        &self,
+        id: [u8; 32],
+        now_ms: i64,
+    ) -> Result<bool, EngramStoreError> {
+        self.with_conn_fenced(|conn| retire_ended_approvals(conn, now_ms, Some(id)))
+    }
+
+    pub fn retire_enrollment_intent(&self, id: [u8; 32]) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
             conn.execute(
-                "DELETE FROM enrollment_intents WHERE expires_at <= ?1",
-                [now],
+                "DELETE FROM enrollment_challenges WHERE challenge_id=?1",
+                [id],
+            )?;
+            conn.execute("DELETE FROM enrollment_intents WHERE challenge_id=?1", [id])?;
+            Ok(())
+        })
+    }
+
+    /// Store the first verified observation in Unix milliseconds. Never
+    /// recreate a row, even when its exact record is still on the chain.
+    pub fn observe_enrollment_add(
+        &self,
+        id: [u8; 32],
+        now_ms: i64,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE enrollment_intents SET committed_at=?2
+                 WHERE challenge_id=?1 AND committed_at IS NULL",
+                params![id, now_ms],
             )?;
             Ok(())
+        })
+    }
+
+    pub fn enrollment_add_observed(&self, id: [u8; 32]) -> Result<bool, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM enrollment_intents WHERE challenge_id=?1 AND committed_at IS NOT NULL)",
+                [id],
+                |row| row.get(0),
+            )
+        })?)
+    }
+
+    pub fn enrollment_approval(
+        &self,
+        id: [u8; 32],
+        key_epoch: u32,
+    ) -> Result<Option<Vec<u8>>, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT approve_blob FROM enrollment_intents WHERE challenge_id=?1 AND approve_key_epoch=?2",
+                params![id, key_epoch],
+                |row| row.get(0),
+            ).optional()
+        })?)
+    }
+
+    pub fn put_enrollment_approval(
+        &self,
+        id: [u8; 32],
+        key_epoch: u32,
+        ciphertext: &[u8],
+    ) -> Result<bool, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            Ok(conn.execute(
+                "UPDATE enrollment_intents SET approve_key_epoch=?2,approve_blob=?3
+                 WHERE challenge_id=?1 AND committed_at IS NOT NULL",
+                params![id, key_epoch, ciphertext],
+            )? == 1)
         })
     }
 
@@ -330,7 +441,6 @@ impl EngramStore {
         &self,
         challenge_id: [u8; 32],
     ) -> Result<Option<EnrollmentIntentRow>, EngramStoreError> {
-        let now = unix_now();
         self.inner
             .with_conn(|conn| {
                 let row = conn
@@ -340,8 +450,8 @@ impl EngramStore {
                                 initiator_signing_public,initiator_ephemeral_public,expected_head,
                                 expected_seq,new_pseudonym,record_wire,created_at,expires_at
                          FROM enrollment_intents
-                         WHERE challenge_id=?1 AND expires_at > ?2",
-                        params![challenge_id, now],
+                         WHERE challenge_id=?1",
+                        params![challenge_id],
                         |r| {
                             Ok((
                                 r.get::<_, Vec<u8>>(0)?,

@@ -176,7 +176,7 @@ fn approval_vault_secret_survives_challenge_to_intent_and_boot_without_entering_
     let other_dh = Zeroizing::new(*lock().open(kf).unwrap().responder(other_id).unwrap());
     let db = rusqlite::Connection::open(approver_path.join("store.db")).unwrap();
     db.execute(
-        "UPDATE enrollment_intents SET expires_at=0 WHERE challenge_id=?1",
+        "UPDATE enrollment_intents SET committed_at=0 WHERE challenge_id=?1",
         [id],
     )
     .unwrap();

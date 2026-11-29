@@ -1,3 +1,4 @@
+mod approval;
 mod ceremony;
 pub(crate) mod chain;
 pub(crate) mod cloud_target;
@@ -209,7 +210,8 @@ impl EngramState {
             .store
             .as_ref()
             .ok_or(("no_storage".into(), "no managed storage".into()))?;
-        let _ceremony_guard = ceremony_lock();
+        let ceremony_guard = ceremony_lock();
+        ceremony::open(&ceremony_guard, store, kf)?;
         let pending = store.pending_recovery_confirm().map_err(store_error)?;
         if let Some(ks) = kf.load().map_err(crate::keystore::ceremony_failure)? {
             if ks.genesis_recovery_confirmed {
@@ -375,25 +377,25 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let guard = ceremony_lock();
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let mut ceremonies = ceremony::open(&guard, store, kf)?;
         if self.enrollment_checked()?.is_some() {
             return Err((
                 "already_enrolled".into(),
                 "this device already holds an enrollment".into(),
             ));
         }
-        let store = self
-            .store
-            .as_ref()
-            .ok_or(("no_storage".into(), "no managed storage".into()))?;
         let account_id = params["accountId"].as_str().and_then(hex_to_16).ok_or((
             "invalid_request".into(),
             "accountId must be 32 hex chars".into(),
         ))?;
-        let kf = self
-            .keystore
-            .as_ref()
-            .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let mut ceremonies = ceremony::open(&guard, store, kf)?;
         if let Some(pending) = store.pending_enrollment().map_err(store_error)? {
             if pending.account_id == account_id {
                 ceremonies
@@ -459,6 +461,11 @@ impl EngramState {
             .store
             .as_ref()
             .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let mut ceremonies = ceremony::open(&guard, store, kf)?;
         let ks = self.enrollment_checked()?.ok_or((
             "not_enrolled".into(),
             "an enrolled device must issue the enrollment challenge".into(),
@@ -472,11 +479,6 @@ impl EngramState {
                 "request belongs to another account".into(),
             ));
         }
-        let kf = self
-            .keystore
-            .as_ref()
-            .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let mut ceremonies = ceremony::open(&guard, store, kf)?;
         let request_digest = engram_core::enrollment::EnrollmentRequest::digest(&request_blob);
         if let Some(existing) = store
             .enrollment_challenge_for_request(request_digest)
@@ -526,7 +528,7 @@ impl EngramState {
         ceremonies
             .insert_responder(material.challenge_digest, responder_ephemeral_secret)
             .map_err(ceremony_failure)?;
-        let now = (now_micros() / 1_000_000) as i64;
+        let now = ceremony::approval_now_ms() / 1_000;
         store
             .put_enrollment_challenge(&engram_store::EnrollmentChallengeRow {
                 challenge_id: material.challenge_digest,
@@ -554,12 +556,6 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        if params["confirm"].as_bool() != Some(true) {
-            return Err((
-                "confirmation_required".into(),
-                "confirm:true is required only after both devices display the same SAS".into(),
-            ));
-        }
         let guard = ceremony_lock();
         let store = self
             .store
@@ -569,12 +565,18 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let mut ceremonies = ceremony::open(&guard, store, kf)?;
+        if params["confirm"].as_bool() != Some(true) {
+            return Err((
+                "confirmation_required".into(),
+                "confirm:true is required only after both devices display the same SAS".into(),
+            ));
+        }
         let ks = self.enrollment_checked()?.ok_or((
             "not_enrolled".into(),
             "an enrolled device must approve this enrollment".into(),
         ))?;
         let challenge_id = decode_fixed_blob(params, "challengeId")?;
-        let ceremonies = ceremony::open(&guard, store, kf)?;
 
         // A confirmed intent is the only resumability proof.  Do not infer
         // intent from roster membership: a crash can leave a roster record
@@ -588,9 +590,6 @@ impl EngramState {
             engram_core::control::RosterState,
         )> = None;
         let intent = if let Some(intent) = existing_intent {
-            ceremonies
-                .responder(challenge_id)
-                .map_err(ceremony_failure)?;
             if intent.account_id != ks.account_id {
                 return Err((
                     "account_mismatch".into(),
@@ -625,10 +624,7 @@ impl EngramState {
             let challenge = store
                 .enrollment_challenge(challenge_id)
                 .map_err(store_error)?
-                .ok_or((
-                    "enrollment_expired".into(),
-                    "the enrollment challenge is missing or expired".into(),
-                ))?;
+                .ok_or_else(approval::expired)?;
             ceremonies
                 .responder(challenge_id)
                 .map_err(ceremony_failure)?;
@@ -678,24 +674,7 @@ impl EngramState {
                     "enrollment approval requires the cloud control plane".into(),
                 ));
             };
-            let wires = target
-                .get_chain(&ks.account_id, 0)
-                .map_err(cloud_route_error)?;
-            if wires.is_empty() {
-                return Err((
-                    "genesis_unresolved".into(),
-                    "enrollment is refused until genesis is resolved".into(),
-                ));
-            }
-            let chain = decode_verified_chain(&wires)?;
-            let roster = engram_core::control::verify_chain(&chain)
-                .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
-            if roster.account_id != ks.account_id {
-                return Err((
-                    "account_mismatch".into(),
-                    "served control chain names another account".into(),
-                ));
-            }
+            let (chain, roster) = approval::read_chain(&target, &ks)?;
             // A key already in the roster with NO persisted intent is not a
             // resumable ceremony (amendment E: never infer intent from roster
             // membership). Refuse before any append — re-appending would be a
@@ -732,7 +711,7 @@ impl EngramState {
                 "new_key_refused",
                 "the enrolling device's key",
             )?;
-            let now = (now_micros() / 1_000_000) as i64;
+            let now = ceremony::approval_now_ms() / 1_000;
             let intent = engram_store::EnrollmentIntentRow {
                 challenge_id,
                 account_id: ks.account_id,
@@ -757,7 +736,7 @@ impl EngramState {
             intent
         };
 
-        let (target, chain, roster) = match fresh_read {
+        let (target, mut chain, mut roster) = match fresh_read {
             Some(read) => read,
             None => {
                 let Some(target) = self
@@ -769,18 +748,7 @@ impl EngramState {
                         "enrollment approval requires the cloud control plane".into(),
                     ));
                 };
-                let wires = target
-                    .get_chain(&ks.account_id, 0)
-                    .map_err(cloud_route_error)?;
-                let chain = decode_verified_chain(&wires)?;
-                let roster = engram_core::control::verify_chain(&chain)
-                    .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
-                if roster.account_id != ks.account_id {
-                    return Err((
-                        "account_mismatch".into(),
-                        "served control chain names another account".into(),
-                    ));
-                }
+                let (chain, roster) = approval::read_chain(&target, &ks)?;
                 (target, chain, roster)
             }
         };
@@ -788,9 +756,6 @@ impl EngramState {
             "intent_invalid".into(),
             "persisted ROSTER_ADD is undecodable".into(),
         ))?;
-        let committed = chain
-            .iter()
-            .any(|record| engram_core::control::record_to_bytes(record) == intent.record_wire);
         let intended_new_key = match &intended.body {
             engram_core::control::RecordBody::RosterAdd { new_pubkey, .. } => *new_pubkey,
             _ => {
@@ -800,14 +765,34 @@ impl EngramState {
                 ))
             }
         };
-        if committed && roster.devices.get(&intended_new_key) != Some(&intent.new_pseudonym) {
-            return Err((
-                "enrollment_conflict".into(),
-                "the committed ROSTER_ADD has unexpected roster data".into(),
-            ));
-        }
-        require_verified_roster_bmks(&ks, kf, &roster)?;
-        if !committed {
+        let exact_add = |chain: &[engram_core::control::ControlRecord]| {
+            usize::try_from(intended.seq)
+                .ok()
+                .and_then(|seq| chain.get(seq))
+                .is_some_and(|record| {
+                    engram_core::control::record_to_bytes(record) == intent.record_wire
+                })
+        };
+        if !exact_add(&chain) {
+            // An unobserved intent is only known to have expired once a
+            // verified read has resolved the otherwise ambiguous append.
+            if store
+                .enrollment_add_observed(challenge_id)
+                .map_err(store_error)?
+            {
+                return Err((
+                    "enrollment_conflict".into(),
+                    "the verified chain does not contain the previously observed ROSTER_ADD".into(),
+                ));
+            }
+            if ceremony::approval_now_ms() / 1_000 >= intent.expires_at {
+                ceremony::retire_approval(store, &mut ceremonies, challenge_id)?;
+                return Err(approval::expired());
+            }
+            ceremonies
+                .responder(challenge_id)
+                .map_err(ceremony_failure)?;
+            require_verified_roster_bmks(&ks, kf, &roster)?;
             if roster.head != intent.expected_head || roster.head_seq != intent.expected_seq {
                 return Err((
                     "enrollment_conflict".into(),
@@ -831,67 +816,28 @@ impl EngramState {
                     intent.record_wire.clone(),
                 )
                 .map_err(cloud_route_error)?;
+            (chain, roster) = approval::read_chain(&target, &ks)?;
+            if !exact_add(&chain) {
+                return Err((
+                    "enrollment_conflict".into(),
+                    "the intended ROSTER_ADD is not present in the cloud chain".into(),
+                ));
+            }
         }
-        let fresh_wires = target
-            .get_chain(&ks.account_id, 0)
-            .map_err(cloud_route_error)?;
-        let fresh_chain = decode_verified_chain(&fresh_wires)?;
-        if !fresh_chain
-            .iter()
-            .any(|record| engram_core::control::record_to_bytes(record) == intent.record_wire)
-        {
+
+        store
+            .observe_enrollment_add(challenge_id, ceremony::approval_now_ms())
+            .map_err(store_error)?;
+        if roster.devices.get(&intended_new_key) != Some(&intent.new_pseudonym) {
+            ceremony::retire_approval(store, &mut ceremonies, challenge_id)?;
             return Err((
-                "enrollment_conflict".into(),
-                "the intended ROSTER_ADD is not present in the cloud chain".into(),
+                "enrollment_recipient_revoked".into(),
+                "the recipient is no longer active under the committed ROSTER_ADD".into(),
             ));
         }
-        let fresh_roster = engram_core::control::verify_chain(&fresh_chain)
-            .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
-        if fresh_roster.devices.get(&intended_new_key) != Some(&intent.new_pseudonym) {
-            return Err((
-                "enrollment_conflict".into(),
-                "the committed ROSTER_ADD has unexpected roster data".into(),
-            ));
-        }
-        require_verified_roster_bmks(&ks, kf, &fresh_roster)?;
-        persist_verified_roster(kf, &fresh_roster)?;
-        let data_root = local_root_set(store)?
-            .canonical_bytes()
-            .map_err(|e| ("roots_invalid".into(), format!("{e:?}")))?;
-        let transfer = engram_core::enrollment::EnrollmentTransfer {
-            account_id: ks.account_id,
-            keyset_id: ks.keyset_id,
-            bmks: ks.bmks.clone(),
-            genesis_wire: fresh_chain
-                .first()
-                .map(engram_core::control::record_to_bytes)
-                .unwrap_or_default(),
-            control_records: fresh_chain
-                .iter()
-                .map(engram_core::control::record_to_bytes)
-                .collect(),
-            last_data_root: data_root,
-            last_control_root: fresh_roster.head,
-            token_roots: local_token_roots(store).map_err(store_error)?,
-            // Preserve the enrollment wire field; session retirement has no emitter.
-            retired_terminal_roots: Vec::new(),
-        };
-        let approve_blob = engram_core::enrollment::seal_approve_blob(
-            &intent.request_blob,
-            &intent.challenge_blob,
-            *ceremonies
-                .responder(challenge_id)
-                .map_err(ceremony_failure)?,
-            &transfer,
-        )
-        .map_err(|e| ("transfer_failed".into(), format!("{e}")))?;
-        Ok(json!({
-            "account": hex16(&ks.account_id),
-            "devicePseudonym": hex16(&intent.new_pseudonym),
-            "challengeId": engram_core::jwt::b64url_encode(&intent.challenge_id),
-            "approveBlob": engram_core::jwt::b64url_encode(&approve_blob),
-            "detail": "copy this approval blob back to the new device; it is bound to the displayed challenge",
-        }))
+        require_verified_roster_bmks(&ks, kf, &roster)?;
+        persist_verified_roster(kf, &roster)?;
+        approval::retained_reply(store, &mut ceremonies, &ks, &chain, &roster, challenge_id)
     }
 
     pub(crate) fn enroll_complete(
@@ -899,7 +845,6 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let guard = ceremony_lock();
-        let installed = self.enrollment_checked()?;
         let already_enrolled = || {
             (
                 "already_enrolled".into(),
@@ -917,6 +862,7 @@ impl EngramState {
         // Opening the map sweeps a requester left behind after its row was
         // deleted, before returning already_enrolled for a finished promotion.
         let mut ceremonies = ceremony::open(&guard, store, kf)?;
+        let installed = self.enrollment_checked()?;
         let Some(pending) = store.pending_enrollment().map_err(store_error)? else {
             return Err(if installed.is_some() {
                 already_enrolled()
