@@ -107,10 +107,10 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
     else {
         return typed_error(413, "wrapper_body_too_large");
     };
-    let signed_device = req.headers().get(wrapper_routes::SIGNER_HEADER)?;
-    if signed_device.is_none() && (body.len() < 78 || body[..4] != *b"ENGW") {
+    if body.len() < wrapper_routes::MIN_WRAPPER_BYTES || !body.starts_with(b"ENGW") {
         return typed_error(400, "malformed_wrapper_binding");
     }
+    let signed_device = req.headers().get(wrapper_routes::SIGNER_HEADER)?;
     let row = WrapperRow {
         locator,
         wire_b3: *blake3::hash(&body).as_bytes(),
@@ -165,9 +165,6 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
                 .is_ok()
         }) {
             return typed_error(403, "wrapper_signature_invalid");
-        }
-        if body.len() < 78 || body[..4] != *b"ENGW" {
-            return typed_error(400, "malformed_wrapper_binding");
         }
         authorization = Some((device, pubkey, headers.epoch));
         rotation_epochs = Some((headers.epoch, roster.key_epoch));

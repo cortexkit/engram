@@ -58,6 +58,8 @@ impl SignedHeaders {
     }
 }
 
+// The smallest ENGW frame is 62 bytes plus the AEAD tag.
+pub(crate) const MIN_WRAPPER_BYTES: usize = 78;
 pub(crate) const MAX_WRAPPER_BYTES: u64 = 1024 * 1024;
 pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<Response> {
     let claims = match auth::verify_request_jwt(&req, env).await {
@@ -89,15 +91,11 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
     let Some(body) = crate::read_limited_body(&mut req, MAX_WRAPPER_BYTES).await? else {
         return crate::typed_error(413, "wrapper_body_too_large");
     };
-    // The ENGW frame is at least 62 bytes + AEAD tag; cap at 1 MiB
-    // whole-wire (§12.3).
-    if signed.is_none() {
-        if body.len() < 78 || body.len() as u64 > MAX_WRAPPER_BYTES {
-            return Response::error("implausible wrapper size", 400);
-        }
-        if body[0..4] != *b"ENGW" {
-            return Response::error("not a wrapper frame", 400);
-        }
+    if body.len() < MIN_WRAPPER_BYTES || body.len() as u64 > MAX_WRAPPER_BYTES {
+        return Response::error("implausible wrapper size", 400);
+    }
+    if !body.starts_with(b"ENGW") {
+        return Response::error("not a wrapper frame", 400);
     }
 
     // When enforcement is active, an account JWT needs an engram-enable

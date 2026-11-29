@@ -181,12 +181,23 @@ fn wrapper_signed_vectors_and_admission_order() {
         Some(&signature),
         (403, "wrapper_signature_invalid"),
     );
+    let non_frame = vec![0x96; body.len()];
+    let non_frame_signature = vector::signature(token, &locator, &non_frame, 1);
     check(
         token,
-        b"damaged frame",
+        &non_frame,
         "1",
-        Some(&signature),
-        (403, "wrapper_signature_invalid"),
+        Some(&non_frame_signature),
+        (400, "not a wrapper frame"),
+    );
+    let short_frame = &body[..77];
+    let short_frame_signature = vector::signature(token, &locator, short_frame, 1);
+    check(
+        token,
+        short_frame,
+        "1",
+        Some(&short_frame_signature),
+        (400, "implausible wrapper size"),
     );
     let wrong_epoch = vector::signature(token, &locator, &body, 2);
     check(
