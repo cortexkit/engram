@@ -2107,6 +2107,12 @@ pub enum CloudError {
     },
     /// Typed server rejection: (status, body).
     Rejected(u16, #[allow(dead_code)] String),
+    /// The Worker refused a device-signed wrapper upload with a known code.
+    WrapperRefusal {
+        status: u16,
+        code: &'static str,
+        detail: String,
+    },
     /// §7 AMBIGUOUS case 2: the CAS returned success but the readback
     /// shows our head did NOT move to the published commit (still at the
     /// expected/prior value). The publication is NOT durable; never
@@ -2157,7 +2163,7 @@ impl CloudError {
     /// The HTTP status of a server answer, for the variants that carry one.
     fn http_status(&self) -> Option<u16> {
         match self {
-            Self::Rejected(status, _) => Some(*status),
+            Self::Rejected(status, _) | Self::WrapperRefusal { status, .. } => Some(*status),
             Self::PublishRefusal(refusal) => Some(refusal.status),
             _ => None,
         }

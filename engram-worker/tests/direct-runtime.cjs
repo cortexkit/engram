@@ -52,6 +52,11 @@ async function main() {
   if (fs.existsSync(path.join(persistence, "account-state-enabled"))) {
     worker.bindings.ENGRAM_ACCOUNT_STATE = "1";
   }
+  // Let a scenario enroll before enforcing attestation, then restart the same
+  // account under the production binding to exercise ordinary device traffic.
+  if (fs.existsSync(path.join(persistence, "attestation-enforced"))) {
+    worker.bindings.ENGRAM_ENFORCE_ATTESTATION = "1";
+  }
   const stub = resolveWorker(stubConfig);
   stub.name = "cortexkit-account";
   const runtime = new Miniflare(convertV4MiniflareOptions({

@@ -9,11 +9,16 @@
 //! the recovery code (Argon2id + AEAD), and total-loss recovery is
 //! exactly the state where no device key exists to sign anything.
 
-use crate::auth;
 use crate::decode_hex as hex_to_32;
+use crate::{auth, hex};
+use engram_core::wrapper_put::{EPOCH_HEADER, SIGNATURE_HEADER};
 use worker::*;
 
-fn key(account: &str, locator: &str) -> String {
+// The account object's generic device gate runs before wrapper admission.
+// Forward a route-local identity so the wrapper can enforce its own order.
+pub(crate) const SIGNER_HEADER: &str = "x-engram-wrapper-signer";
+
+pub(crate) fn key(account: &str, locator: &str) -> String {
     format!("{account}/wrapper/{locator}")
 }
 
@@ -31,21 +36,47 @@ fn attach_row_counters(mut response: Response, headers: &[(String, String)]) -> 
     Ok(response)
 }
 
+pub(crate) struct SignedHeaders {
+    pub epoch: u64,
+    pub signature: [u8; 64],
+}
+
+impl SignedHeaders {
+    pub(crate) fn parse(headers: &Headers) -> Result<Option<Self>> {
+        let epoch = headers.get(EPOCH_HEADER)?.and_then(|text| {
+            if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            text.parse::<u64>().ok()
+        });
+        let signature = headers
+            .get(SIGNATURE_HEADER)?
+            .and_then(|text| engram_core::jwt::b64url_decode(&text)?.try_into().ok());
+        Ok(epoch
+            .zip(signature)
+            .map(|(epoch, signature)| Self { epoch, signature }))
+    }
+}
+
 pub(crate) const MAX_WRAPPER_BYTES: u64 = 1024 * 1024;
 pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<Response> {
     let claims = match auth::verify_request_jwt(&req, env).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    if claims.is_worker_token() {
-        return Ok(Response::from_json(&serde_json::json!({
-            "code": "worker_token_forbidden"
-        }))?
-        .with_status(403));
-    }
-    let account_hex = match auth::account_hex_from_sub(&claims.sub) {
-        Some(hex) => hex,
-        None => return Response::error("malformed account identity", 401),
+    let (account_hex, signed) = if let Some(token) = &claims.worker {
+        if engram_core::wire_hex::decode::<16>(&token.sub).is_none() {
+            return Response::error("malformed account identity", 401);
+        }
+        let Some(headers) = SignedHeaders::parse(req.headers())? else {
+            return crate::typed_error(400, "wrapper_header_invalid");
+        };
+        (token.sub.clone(), Some((token.device_pseudonym, headers)))
+    } else {
+        let Some(account) = auth::account_hex_from_sub(&claims.sub) else {
+            return Response::error("malformed account identity", 401);
+        };
+        (account, None)
     };
     if !locator_ok(locator) {
         return Response::error("locator must be 64 lowercase hex chars", 400);
@@ -60,20 +91,18 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
     };
     // The ENGW frame is at least 62 bytes + AEAD tag; cap at 1 MiB
     // whole-wire (§12.3).
-    if body.len() < 78 || body.len() as u64 > MAX_WRAPPER_BYTES {
-        return Response::error("implausible wrapper size", 400);
-    }
-    if body[0..4] != *b"ENGW" {
-        return Response::error("not a wrapper frame", 400);
+    if signed.is_none() {
+        if body.len() < 78 || body.len() as u64 > MAX_WRAPPER_BYTES {
+            return Response::error("implausible wrapper size", 400);
+        }
+        if body[0..4] != *b"ENGW" {
+            return Response::error("not a wrapper frame", 400);
+        }
     }
 
-    let digest = blake3::hash(&body);
-
-    // §2A.5a bootstrap authorization: when enforcement is active, the
-    // wrapper PUT requires an engram-enable attestation whose tuple
-    // binds THIS wrapper (locator == path, wrapper_ct_hash == BLAKE3 of
-    // the body). Off in the pre-prod fixture posture.
-    if auth::attestation_enforced(env) {
+    // When enforcement is active, an account JWT needs an engram-enable
+    // attestation binding this locator and the hash of the whole frame.
+    if signed.is_none() && auth::attestation_enforced(env) {
         let att = match auth::verify_request_attestation(&req, env).await {
             Ok(Some(a)) => a,
             Ok(None) => {
@@ -84,7 +113,7 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
         let locator_bytes = hex_to_32::<32>(locator);
         if att.sub != claims.sub
             || locator_bytes != Some(att.wrapper_locator)
-            || *digest.as_bytes() != att.wrapper_ct_hash
+            || *blake3::hash(&body).as_bytes() != att.wrapper_ct_hash
         {
             return Response::error("attestation does not bind this wrapper", 403);
         }
@@ -100,6 +129,19 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
         .headers()
         .set("x-engram-wrapper-locator", locator)?;
     forwarded.headers().set("x-engram-edge-request", "1")?;
+    if let Some((device, headers)) = signed {
+        // This header comes only from verified token claims, never from the
+        // public request. The DO URL carries the account; the validated
+        // locator is forwarded separately.
+        forwarded.headers().set(SIGNER_HEADER, &hex(&device))?;
+        forwarded
+            .headers()
+            .set(EPOCH_HEADER, &headers.epoch.to_string())?;
+        forwarded.headers().set(
+            SIGNATURE_HEADER,
+            &engram_core::jwt::b64url_encode(&headers.signature),
+        )?;
+    }
     if crate::test_hooks_enabled(env)
         && req
             .headers()

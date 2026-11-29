@@ -79,6 +79,14 @@ pub(crate) fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
         );
     }
     match error {
+        cloud::CloudError::WrapperRefusal {
+            status,
+            code,
+            detail,
+        } => (
+            code.into(),
+            format!("gateway rejected rotation wrapper ({status}): {detail}"),
+        ),
         cloud::CloudError::Rejected(status, detail) => (
             "gateway_refused".into(),
             format!("gateway rejected operation ({status}): {detail}"),

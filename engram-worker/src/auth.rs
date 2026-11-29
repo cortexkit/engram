@@ -29,12 +29,6 @@ pub struct AuthenticatedRequest {
     pub worker: Option<WorkerTokenClaims>,
 }
 
-impl AuthenticatedRequest {
-    pub fn is_worker_token(&self) -> bool {
-        self.profile == CredentialProfile::WorkerToken
-    }
-}
-
 pub fn is_truthy(value: &str) -> bool {
     let value = value.trim().to_ascii_lowercase();
     value == "true" || value == "1" || value == "on" || value == "yes"

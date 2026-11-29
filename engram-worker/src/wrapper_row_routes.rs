@@ -1,5 +1,7 @@
 use super::*;
 use crate::typed_error;
+use crate::wrapper_routes::{self, SignedHeaders};
+use ed25519_dalek::{Signature, VerifyingKey};
 use rows_sql::{AccountRows, Effect, RowsError, WrapperRow};
 use worker::{Method, Request, Response, Result};
 
@@ -12,6 +14,7 @@ fn wrapper_effects(
     rows: &impl AccountRows,
     account: &str,
     row: &WrapperRow,
+    rotation_epochs: Option<(u64, u32)>,
 ) -> rows_sql::R<Vec<Effect>> {
     let mut registers = rows.registers()?;
     if registers.purging {
@@ -27,6 +30,9 @@ fn wrapper_effects(
                 "wrapper_locator_bound_differently".into(),
             ))
         };
+    }
+    if rotation_epochs.is_some_and(|(requested, committed)| requested != u64::from(committed) + 1) {
+        return Err(RowsError::Conflict("wrapper_epoch_mismatch".into()));
     }
     let enrolled = rows.control_head()? != [0; 32];
     let (count, _) = rows.wrapper_totals()?;
@@ -62,6 +68,17 @@ fn wrapper_effects(
     Ok(effects)
 }
 
+fn active_signing_key(
+    roster: &engram_core::control::RosterState,
+    device: &[u8; 16],
+) -> rows_sql::R<[u8; 32]> {
+    roster
+        .devices
+        .iter()
+        .find_map(|(key, pseudonym)| (pseudonym == device).then_some(*key))
+        .ok_or_else(|| RowsError::Conflict("wrapper_signer_inactive".into()))
+}
+
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     req: &mut Request,
     rows: &rows_sql::SqlRows<B>,
@@ -90,7 +107,8 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
     else {
         return typed_error(413, "wrapper_body_too_large");
     };
-    if body.len() < 78 || body[..4] != *b"ENGW" {
+    let signed_device = req.headers().get(wrapper_routes::SIGNER_HEADER)?;
+    if signed_device.is_none() && (body.len() < 78 || body[..4] != *b"ENGW") {
         return typed_error(400, "malformed_wrapper_binding");
     }
     let row = WrapperRow {
@@ -115,10 +133,49 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
         .nth(1)
         .unwrap_or_default()
         .to_owned();
-    if let Err(error) = wrapper_effects(rows, &account, &row) {
+    let mut authorization = None;
+    let mut rotation_epochs = None;
+    if let Some(device) = signed_device {
+        let Some(device) = crate::decode_hex::<16>(&device) else {
+            return typed_error(400, "malformed_wrapper_binding");
+        };
+        let Some(headers) = SignedHeaders::parse(req.headers())? else {
+            return typed_error(400, "wrapper_header_invalid");
+        };
+        let Some(account_id) = engram_core::wire_hex::decode::<16>(&account) else {
+            return typed_error(400, "malformed_wrapper_binding");
+        };
+        let fold = match verified_fold(rows, Some(&account_do.verified_fold)) {
+            Ok(fold) => fold,
+            Err(error) => return crate::internal_error("wrapper roster", &error),
+        };
+        let roster = fold.state();
+        let pubkey = match active_signing_key(roster, &device) {
+            Ok(key) => key,
+            Err(error) => return wrapper_error(error),
+        };
+        let message = engram_core::wrapper_put::signing_message(
+            &account_id,
+            &locator,
+            &row.wire_b3,
+            headers.epoch,
+        );
+        if !VerifyingKey::from_bytes(&pubkey).is_ok_and(|key| {
+            key.verify_strict(&message, &Signature::from_bytes(&headers.signature))
+                .is_ok()
+        }) {
+            return typed_error(403, "wrapper_signature_invalid");
+        }
+        if body.len() < 78 || body[..4] != *b"ENGW" {
+            return typed_error(400, "malformed_wrapper_binding");
+        }
+        authorization = Some((device, pubkey, headers.epoch));
+        rotation_epochs = Some((headers.epoch, roster.key_epoch));
+    }
+    if let Err(error) = wrapper_effects(rows, &account, &row, rotation_epochs) {
         return wrapper_error(error);
     }
-    let key = format!("{account}/wrapper/{}", hex(&locator));
+    let key = wrapper_routes::key(&account, &hex(&locator));
     let bucket = account_do.env.bucket("ENGRAM_OBJECTS")?;
     rows.counting()
         .counters()
@@ -166,13 +223,25 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
             .await?;
     }
     // No ownership row or quota debit exists until R2 accepts the bytes.
-    // Recheck after the await: purge or genesis may have changed admission.
+    // Recheck after R2: the control chain or ownership may have changed while
+    // the write was pending. The signature remains valid only for the same key.
     if crate::test_hooks_enabled(&account_do.env) {
         account_do.test_wrapper_commit_pause.wait().await?;
     }
+    let cache = std::rc::Rc::clone(&account_do.verified_fold);
     let committed = account_do
         .in_ownership_transaction(rows, move |page| {
-            let effects = wrapper_effects(&*page, &account, &row)?;
+            let epochs = if let Some((device, signed_by, epoch)) = authorization {
+                let fold = verified_fold(&*page, Some(&cache))?;
+                let roster = fold.state();
+                if active_signing_key(roster, &device)? != signed_by {
+                    return Err(RowsError::Conflict("wrapper_signature_invalid".into()));
+                }
+                Some((epoch, roster.key_epoch))
+            } else {
+                None
+            };
+            let effects = wrapper_effects(&*page, &account, &row, epochs)?;
             page.apply(&effects)
         })
         .await;
@@ -201,6 +270,14 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
 
 fn wrapper_error(error: RowsError) -> Result<Response> {
     match error {
+        RowsError::Conflict(code)
+            if matches!(
+                code.as_str(),
+                "wrapper_signer_inactive" | "wrapper_signature_invalid"
+            ) =>
+        {
+            typed_error(403, &code)
+        }
         RowsError::Conflict(code) => typed_error(409, &code),
         RowsError::InvalidInput(code) => typed_error(400, &code),
         error => crate::internal_error("wrapper", &error),
@@ -244,20 +321,20 @@ mod tests {
     fn zero_quota_wrapper_upload_uses_the_default_ceiling() {
         assert_eq!(effective_quota(0), DEFAULT_QUOTA_BYTES);
         let fresh = enrolled_zero_quota(0);
-        let effects = wrapper_effects(&fresh, "acct", &wrapper(1, 96)).unwrap();
+        let effects = wrapper_effects(&fresh, "acct", &wrapper(1, 96), None).unwrap();
         assert!(
             matches!(effects.last(), Some(Effect::UpdateRegisters(registers)) if registers.used_bytes == 96 && registers.quota_bytes == 0),
             "{effects:?}"
         );
 
         let rows = enrolled_zero_quota(DEFAULT_QUOTA_BYTES - 100);
-        let effects = wrapper_effects(&rows, "acct", &wrapper(2, 100)).unwrap();
+        let effects = wrapper_effects(&rows, "acct", &wrapper(2, 100), None).unwrap();
         assert!(
             matches!(effects.last(), Some(Effect::UpdateRegisters(registers)) if registers.used_bytes == DEFAULT_QUOTA_BYTES && registers.quota_bytes == 0),
             "{effects:?}"
         );
         assert_eq!(
-            wrapper_effects(&rows, "acct", &wrapper(3, 101)),
+            wrapper_effects(&rows, "acct", &wrapper(3, 101), None),
             Err(RowsError::Conflict(
                 super::rows_sql::STORAGE_CEILING_EXCEEDED.into()
             ))

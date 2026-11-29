@@ -274,11 +274,9 @@ impl EngramState {
             .enrollment_checked()?
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
         if let Some(wal) = store.rotation_wal().map_err(store_error)? {
-            // The keystore file is deliberately withheld, so a stale-head mint
-            // refusal is not re-synced here. A resumed rotation instead mints
-            // at the head its saved KEY_ROTATE record produces once it has
-            // landed (that record's hash, below), and `resume_rotation` reads
-            // the chain itself to learn whether it did.
+            // The normal sync cannot apply a rotation whose BMK is still in
+            // the WAL. Mint at the journaled parent or the resulting head so
+            // resume_rotation can check which record actually landed.
             let target = self
                 .cloud_worker_target(params, &ks, None)
                 .or_else(|| self.cloud_target(params))
@@ -288,16 +286,12 @@ impl EngramState {
                 ))?;
             if target.ensure_worker_token(&ks).is_err() {
                 if let Some(record) = engram_core::control::record_from_bytes(&wal.control_record) {
-                    let projected = engram_core::control::record_hash(&record);
-                    // Best effort: the resume reads the chain itself and the
-                    // append is refused if no usable token exists, so the
-                    // mint failure is logged rather than raised here.
-                    if let Err(error) =
-                        target.mint_with_synced_head(&ks, projected, ks.account_generation)
-                    {
-                        eprintln!(
-                            "engram revoke: worker token mint at the rotation's projected head failed: {error:?}"
-                        );
+                    let landed = engram_core::control::record_hash(&record);
+                    for head in [record.parent, landed] {
+                        match target.mint_with_synced_head(&ks, head, ks.account_generation) {
+                            Ok(_) => break,
+                            Err(error) => eprintln!("engram revoke: worker token mint at a journaled rotation head failed: {error:?}"),
+                        }
                     }
                 }
             }
@@ -611,10 +605,16 @@ impl EngramState {
                     .map_err(store_error)?;
                 return Err(refusal);
             }
-            target
-                .put_wrapper(&material.wrapper_locator, &material.wrapper_wire)
-                .map_err(cloud_route_error)?;
             let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+            target
+                .put_rotation_wrapper(
+                    &ks.account_id,
+                    &signer,
+                    &material.wrapper_locator,
+                    &material.wrapper_wire,
+                    u64::from(wal.new_epoch),
+                )
+                .map_err(cloud_route_error)?;
             let append_error = target
                 .control_append(
                     ks.account_id,

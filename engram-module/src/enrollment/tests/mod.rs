@@ -9,3 +9,4 @@ mod lifecycle;
 mod promotion;
 mod rotation;
 mod test_cloud;
+mod wrapper_signed;

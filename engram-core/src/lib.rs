@@ -69,6 +69,7 @@ pub mod windows_power;
 pub mod wire_hex;
 pub mod worker_token;
 pub mod wrapper;
+pub mod wrapper_put;
 
 /// Test teardown must not turn a capture deadlock into an unbounded suite hang.
 #[cfg(test)]
